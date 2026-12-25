@@ -106,6 +106,7 @@ fn settings() -> Value {
             "trials":whole(1, 1000, "Repetitions of each policy with other random events. Default 1."),
             "seed":whole(0, (1 << 53) - 1, "Start value of the random events. Default 0."),
             "threads":nullable(json!({"type":"integer","minimum":1,"description":"Threads of the calculation. At most and by default the number of processors of the service. The results do not depend on it."})),
+            "stock_items":{"type":["array","null"],"items":{"type":"string"},"maxItems":100,"description":"Numbers of items whose stock history comes first. The items with the highest sales value in the counted days follow, until the limit of 50000 rows or 2000000 values for all trials. One row is one policy, item, site and week. The run gets a warning if it leaves out an item with sales or a chosen item. Default empty."},
             "policies":policies,
             "events":events()
         }),
@@ -463,6 +464,7 @@ pub(super) fn add(paths: &mut Value, all: &mut Value, types: &TableColumns) {
     paths["/api/simulation/{id}"]["get"] = detail();
     paths["/api/simulation/{id}/cancel"]["post"] = cancel();
     paths["/api/simulation/delete"]["post"] = delete();
+    super::metric::add(paths, all);
     let page = &mut paths["/api/simulation/table/{table}"];
     page["get"] = tables_page();
     super::calls::list_columns(page, tables::SIMULATION_RESULTS, all, types);

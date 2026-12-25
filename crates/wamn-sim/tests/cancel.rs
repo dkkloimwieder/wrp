@@ -493,6 +493,10 @@ async fn every_table_of_a_run_has_an_index_for_the_delete(pool: PgPool) -> TestR
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_schema_refuses_a_request_that_contradicts_the_status(pool: PgPool) -> TestResult {
     completed(&pool, keys(&pool).await?).await?;
+    // The guard of a finished run answers before the checks.
+    sqlx::raw_sql("ALTER TABLE sim_run DISABLE TRIGGER sim_run_update_guard")
+        .execute(&pool)
+        .await?;
     for change in [
         "status = 'canceled'",
         "cancel_requested_at = now()",

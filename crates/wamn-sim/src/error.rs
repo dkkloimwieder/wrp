@@ -11,6 +11,7 @@ use sim_core::settings::SettingFault;
 use sqlx::postgres::{PgDatabaseError, PgSeverity};
 use uuid::Uuid;
 
+use crate::metric::{MetricFault, status_text};
 use crate::{DataProblem, MAX_DELETED_RUNS, RunStatus};
 
 /// An operation failure with a capture-site backtrace.
@@ -30,6 +31,10 @@ enum ErrorType {
     InvalidSettings(Vec<SettingFault>),
     #[error("{}", .0.iter().map(|problem| problem.message.as_str()).collect::<Vec<_>>().join(" "))]
     UnsupportedData(Vec<DataProblem>),
+    #[error("{}", status_text(*.1))]
+    RunWithoutResults(Uuid, RunStatus),
+    #[error("the metric request is not possible: {}", .0.iter().map(|fault| fault.message.as_str()).collect::<Vec<_>>().join(" "))]
+    InvalidMetricRequest(Vec<MetricFault>),
     #[error("unknown simulation run {0}")]
     UnknownRun(Uuid),
     #[error("unknown simulation runs: {}", list(.0))]
@@ -122,6 +127,16 @@ pub(crate) fn too_many_runs(count: usize) -> Error {
 /// Reports to the process of a run that its row now has the status canceled.
 pub(crate) fn run_canceled(id: Uuid) -> Error {
     capture(ErrorType::RunCanceled(id))
+}
+
+/// Reports a read of results that do not exist yet or never will.
+pub(crate) fn run_without_results(id: Uuid, status: RunStatus) -> Error {
+    capture(ErrorType::RunWithoutResults(id, status))
+}
+
+/// Reports all faults of a metric request together.
+pub(crate) fn invalid_metric_request(faults: Vec<MetricFault>) -> Error {
+    capture(ErrorType::InvalidMetricRequest(faults))
 }
 
 pub(crate) fn session_lost(id: Uuid, source: sqlx::Error) -> Error {
@@ -293,6 +308,32 @@ impl Error {
     /// Returns whether somebody canceled the run. Its row has the status canceled.
     pub fn is_run_canceled(&self) -> bool {
         matches!(self.error_type, ErrorType::RunCanceled(_))
+    }
+
+    /// Returns the state of a run whose results do not exist, otherwise nothing.
+    pub fn run_without_results(&self) -> Option<RunStatus> {
+        match self.error_type {
+            ErrorType::RunWithoutResults(_, status) => Some(status),
+            _ => None,
+        }
+    }
+
+    /// Returns whether the run is not completed, so it has no results to read.
+    pub fn is_run_without_results(&self) -> bool {
+        self.run_without_results().is_some()
+    }
+
+    /// Returns whether a metric request is well formed but not possible.
+    pub fn is_invalid_metric_request(&self) -> bool {
+        matches!(self.error_type, ErrorType::InvalidMetricRequest(_))
+    }
+
+    /// Returns each fault of a metric request, otherwise nothing.
+    pub fn metric_faults(&self) -> &[MetricFault] {
+        match &self.error_type {
+            ErrorType::InvalidMetricRequest(faults) => faults,
+            _ => &[],
+        }
     }
 
     /// Returns whether the run lost its session, was deleted or was ended by another run.

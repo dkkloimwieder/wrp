@@ -2,12 +2,14 @@
 
 #![warn(missing_docs)]
 
+mod charts;
 mod control;
 mod engine;
 mod error;
 mod launch;
 mod manage;
 mod message;
+pub mod metric;
 mod problems;
 mod run;
 mod settings;

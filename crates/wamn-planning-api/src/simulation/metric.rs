@@ -1,0 +1,159 @@
+//! List and read of the metrics of a simulation.
+//!
+//! This module only reads the text of a request. The registry of `wamn-sim`
+//! has the metrics, their rules and their values.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    str::FromStr,
+};
+
+use axum::{
+    Json,
+    extract::{Path, Query, State, rejection::PathRejection},
+    http::Uri,
+};
+use chrono::{Datelike, NaiveDate};
+use sqlx::PgPool;
+use uuid::Uuid;
+use wamn_sim::metric::{
+    DEFAULT_METRIC_LIMIT, Dimension, LateClass, MAX_METRIC_LIMIT, MetricAnswer, MetricList,
+    MetricRequest,
+};
+
+use super::{invalid, run_id};
+use crate::error::Error;
+
+/// Reads the parameters of a request. Each one can occur once.
+fn parameters(uri: &Uri) -> Result<BTreeMap<String, String>, Error> {
+    let Query(pairs) =
+        Query::<Vec<(String, String)>>::try_from_uri(uri).map_err(|_| invalid("query"))?;
+    let mut found = BTreeMap::new();
+    for (name, value) in pairs {
+        if found.contains_key(&name) {
+            return Err(invalid(&name));
+        }
+        found.insert(name, value);
+    }
+    Ok(found)
+}
+
+// Reads a list with commas. An empty entry is an error.
+fn words(name: &str, text: &str) -> Result<Vec<String>, Error> {
+    let words = text.split(',').map(|word| match word {
+        "" => Err(invalid(name)),
+        word => Ok(word.to_owned()),
+    });
+    words.collect()
+}
+
+fn values<T: Ord>(
+    name: &str,
+    text: &str,
+    read: impl Fn(&str) -> Option<T>,
+) -> Result<BTreeSet<T>, Error> {
+    let values = text.split(',').map(|word| read(word).ok_or(()));
+    values.collect::<Result<_, _>>().map_err(|()| invalid(name))
+}
+
+// Digits only, because the parser of Rust also accepts a plus sign.
+fn number(text: &str) -> Option<u32> {
+    let digits = text.bytes().all(|byte| byte.is_ascii_digit());
+    text.parse().ok().filter(|_| digits)
+}
+
+// The parser also accepts 2026-1-5 and years that PostgreSQL cannot store. The dates
+// of the settings have the same limits.
+fn date(text: &str) -> Option<NaiveDate> {
+    let date = NaiveDate::from_str(text).ok()?;
+    ((1..=9999).contains(&date.year()) && date.to_string() == text).then_some(date)
+}
+
+fn read_filter(
+    request: &mut MetricRequest,
+    dimension: Dimension,
+    name: &str,
+    text: &str,
+) -> Result<(), Error> {
+    let filters = &mut request.filters;
+    let numbers = || values(name, text, |word| number(word).filter(|n| *n > 0));
+    match dimension {
+        Dimension::Policy => filters.policy = Some(numbers()?),
+        Dimension::Condition => filters.condition = Some(numbers()?),
+        Dimension::Trial => filters.trial = Some(numbers()?),
+        Dimension::LateClass => {
+            filters.late_class = Some(values(name, text, LateClass::from_key)?);
+        }
+        Dimension::Day | Dimension::Week => {
+            let dates = if dimension == Dimension::Day {
+                &mut filters.day
+            } else {
+                &mut filters.week
+            };
+            let limit = || date(text).ok_or_else(|| invalid(name));
+            let names = dimension.filters();
+            if name == names[1] {
+                dates.from = Some(limit()?);
+            } else if name == names[2] {
+                dates.to = Some(limit()?);
+            } else {
+                dates.list = Some(values(name, text, date)?);
+            }
+        }
+        _ => {
+            let ids = values(name, text, |word| Uuid::try_parse(word).ok())?;
+            filters.ids.insert(dimension, ids);
+        }
+    }
+    Ok(())
+}
+
+fn request(uri: &Uri) -> Result<MetricRequest, Error> {
+    let mut request = MetricRequest {
+        limit: DEFAULT_METRIC_LIMIT,
+        ..MetricRequest::default()
+    };
+    for (name, text) in parameters(uri)? {
+        match name.as_str() {
+            "metric" => request.metrics = words(&name, &text)?,
+            "by" => request.by = words(&name, &text)?,
+            "stat" => request.statistics = Some(words(&name, &text)?),
+            "sort" => request.sort = words(&name, &text)?,
+            "limit" => {
+                let limit = number(&text).filter(|limit| (1..=MAX_METRIC_LIMIT).contains(limit));
+                request.limit = limit.ok_or_else(|| invalid(&name))?;
+            }
+            "offset" => request.offset = number(&text).ok_or_else(|| invalid(&name))?,
+            _ => {
+                let mut dimensions = Dimension::ALL.into_iter();
+                let dimension = dimensions.find(|row| row.filters().contains(&name.as_str()));
+                let dimension = dimension.ok_or_else(|| invalid(&name))?;
+                read_filter(&mut request, dimension, &name, &text)?;
+            }
+        }
+    }
+    Ok(request)
+}
+
+pub(crate) async fn list(State(pool): State<PgPool>, uri: Uri) -> Result<Json<MetricList>, Error> {
+    let mut run = None;
+    for (name, text) in parameters(&uri)? {
+        if name != "run" {
+            return Err(invalid(&name));
+        }
+        run = Some(Uuid::try_parse(&text).map_err(|_| invalid(&name))?);
+    }
+    Ok(Json(wamn_sim::metric::list_metrics(&pool, run).await?))
+}
+
+pub(crate) async fn read(
+    State(pool): State<PgPool>,
+    path: Result<Path<String>, PathRejection>,
+    uri: Uri,
+) -> Result<Json<MetricAnswer>, Error> {
+    let id = run_id(path)?;
+    let request = request(&uri)?;
+    Ok(Json(
+        wamn_sim::metric::read_metrics(&pool, id, &request).await?,
+    ))
+}

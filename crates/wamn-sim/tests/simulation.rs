@@ -3,6 +3,8 @@
 #[path = "common/factory.rs"]
 mod factory;
 
+use std::collections::BTreeSet;
+
 use factory::mrp::allocation::{Demand, Supply};
 use factory::{Factory, TestResult, decimal, prepare, settings};
 use mrp_core::fixture::day;
@@ -15,6 +17,9 @@ use sim_core::settings::{
 };
 use sqlx::PgPool;
 use uuid::Uuid;
+use wamn_sim::metric::{
+    Cell, Dimension, KeyValue, METRICS, MetricFilters, MetricRequest, read_metrics,
+};
 use wamn_sim::{
     DataProblemCode, Error, NewRun, RunRecord, RunStatus, SimulationSettings, StartedRun, admit,
     execute, read_run, start_data, start_run,
@@ -134,6 +139,136 @@ async fn one_call_runs_and_stores_a_complete_simulation(pool: PgPool) -> TestRes
     assert_eq!(found, warnings);
     let again = read_run(&pool, again).await?.policies.ok_or("no results")?;
     assert_eq!(again, policies);
+    Ok(())
+}
+
+/// Reads all metrics that have a value by day, for each policy and trial.
+async fn by_trial(
+    pool: &PgPool,
+    run: Uuid,
+    filters: &MetricFilters,
+) -> TestResult<Vec<(&'static str, KeyValue, KeyValue, Option<Decimal>)>> {
+    let dated = METRICS
+        .iter()
+        .filter(|row| row.dimensions().contains(&Dimension::Day));
+    let mut values = Vec::new();
+    for metric in dated {
+        let request = MetricRequest {
+            metrics: vec![metric.key.into()],
+            by: vec!["policy".into(), "trial".into()],
+            filters: filters.clone(),
+            limit: 100,
+            ..MetricRequest::default()
+        };
+        for row in read_metrics(pool, run, &request).await?.rows {
+            let Cell::Value(value) = row.values[metric.key]["value"] else {
+                return Err("a number of trials".into());
+            };
+            values.push((metric.key, row.by["policy"], row.by["trial"], value));
+        }
+    }
+    Ok(values)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_charts_of_a_real_run_agree_with_its_report(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut settings = two_policies();
+    settings.events = Some(events());
+    settings.stock_items = vec!["test-wire".into()];
+    let (run, warnings) = simulate(&pool, settings).await?;
+    assert_eq!(warnings, [] as [String; 0]);
+
+    // The first date is before the run, so the filter leaves every day. But it
+    // makes the read use the days and the lines, not the values of the report.
+    let mut every_day = MetricFilters::default();
+    let report = by_trial(&pool, run, &every_day).await?;
+    every_day.day.from = Some(day(-30));
+    let charts = by_trial(&pool, run, &every_day).await?;
+    assert_eq!(report.len(), charts.len());
+    let mut present = 0;
+    for (one, other) in report.iter().zip(&charts) {
+        assert_eq!((one.0, one.1, one.2), (other.0, other.1, other.2));
+        match (one.3, other.3) {
+            (Some(a), Some(b)) => {
+                // The costs of all days and sites make the largest sum of rounded values.
+                let limit = decimal("0.00005");
+                assert!((a - b).abs() <= limit, "{one:?} {other:?}");
+                present += usize::from(!a.is_zero());
+            }
+            (a, b) => assert_eq!(a, b, "{one:?}"),
+        }
+    }
+    assert!(present > 40, "{present}");
+
+    let items: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT number FROM sim_item_stock JOIN item ON item.id = item_id ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await?;
+    // The five items with sales, and the one from the settings.
+    let expected = ["bolt", "cap", "motor", "pump", "valve", "wire"];
+    assert_eq!(items, expected.map(|name| format!("test-{name}")));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sales_line_without_an_estimated_cost_gives_a_warning(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    // MRP does not plan this item, so it needs no source.
+    let odd = f.west.item("odd").await?;
+    let order = f.west.sales_order("odd").await?;
+    f.west.sales_line(order, 1, odd, 5, 0, 3).await?;
+    f.west.sales_line(order, 2, odd, 5, 0, 4).await?;
+    sqlx::query("UPDATE item_planning_policy SET planning_method = 'none' WHERE item_id = $1")
+        .bind(odd)
+        .execute(&pool)
+        .await?;
+    let (run, warnings) = simulate(&pool, two_policies()).await?;
+    assert_eq!(
+        warnings,
+        [
+            "2 sales lines have no estimated cost, so the values of late sales leave them out: \
+          test-odd-1, test-odd-2."
+        ]
+    );
+    let without: Vec<(i32, i64, i64)> = sqlx::query_as(
+        "SELECT policy_number, count(*) FILTER (WHERE standard_cost IS NULL),
+                count(*) FILTER (WHERE standard_cost > 0)
+         FROM sim_line_result WHERE sim_run_id = $1 GROUP BY 1 ORDER BY 1",
+    )
+    .bind(run)
+    .fetch_all(&pool)
+    .await?;
+    let lines = without.first().map_or(0, |row| row.2);
+    assert_eq!(without, [(1, 2, lines), (2, 2, lines)]);
+    assert!(lines > 0);
+    Ok(())
+}
+
+// A database can have many years of finished orders.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_start_data_leaves_out_the_owners_of_finished_sales(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let old = f.west.sales_order("old").await?;
+    let closed = f.west.sales_line(old, 1, f.pump, 5, 0, 8).await?;
+    f.west.sales_line(old, 2, f.pump, 3, 3, 9).await?;
+    sqlx::query(
+        "UPDATE sales_order_line SET status_id = (SELECT id FROM sales_order_line_status WHERE NOT open LIMIT 1)
+         WHERE id = $1",
+    )
+    .bind(closed)
+    .execute(&pool)
+    .await?;
+    let complete = prepare(&pool, two_policies()).await?;
+    let data = start_data(&pool, &complete).await?;
+    let sales = data.policies.iter().flat_map(|row| &row.opening.sales);
+    let lines: BTreeSet<_> = sales.map(|sale| &sale.line).collect();
+    assert_eq!(lines.len(), 10);
+    assert_eq!(data.owners.keys().collect::<BTreeSet<_>>(), lines);
     Ok(())
 }
 

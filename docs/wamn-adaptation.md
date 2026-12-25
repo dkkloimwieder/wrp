@@ -191,7 +191,16 @@ The calculation reads costs, rates, setup times and run rates with 15 decimals. 
 
 ## Adapt the simulation
 
-Keep the three tables of [migration 0014](../migrations/0014_simulation.sql) and the columns of `sim_run` from [migration 0015](../migrations/0015_simulation_warnings.sql) and [migration 0016](../migrations/0016_simulation_cancel.sql). Only `wamn-sim` writes them. Exclude them from the generated write operations.
+Keep these tables. Only `wamn-sim` writes them. Exclude them from the generated write operations.
+
+| Migration | Tables and columns |
+| --- | --- |
+| [0014](../migrations/0014_simulation.sql) | `sim_run`, `sim_result`, `sim_item_cost` |
+| [0015](../migrations/0015_simulation_warnings.sql) | `sim_run.warnings` |
+| [0016](../migrations/0016_simulation_cancel.sql) | `sim_run.cancel_requested_at` and the status `canceled` |
+| [0017](../migrations/0017_simulation_charts.sql) | `sim_daily`, `sim_site_daily`, `sim_line_result`, `sim_item_stock`, `condition_number` and `condition_name` in `sim_result` and `sim_item_cost`, `sim_result.extra_days` |
+
+Also keep the triggers of migration 0017. They refuse each change of a finished run and of its results. Only the delete of the run removes them.
 The [simulation document](plan/wamn_sim_v0_1.md) defines the loop and the results.
 
 - One database session owns a run from its start to its end. It holds the advisory lock `WAMN-SIM`, the 64-bit number of these eight ASCII bytes. Reserve this key.
@@ -199,7 +208,8 @@ The [simulation document](plan/wamn_sim_v0_1.md) defines the loop and the result
 - The calculation needs one process for the whole run, with several threads and minutes or hours of time. It cannot continue after a stop.
 - Call `wamn_sim::fail_lost_runs` when a service starts. It marks runs without a lock as failed, or as canceled after a request to cancel them.
 - Stop and delete runs only with `wamn_sim::cancel_run` and `wamn_sim::delete_runs`. They lock the row of the run, so a cancel and the end of a run never contradict each other.
-- `sim_item_cost` refers to `item` and `location`. An item with simulation results cannot be deleted. Delete the run first, which also deletes its results.
+- `sim_item_cost`, `sim_line_result` and `sim_item_stock` refer to `item` and `location`. PostgreSQL refuses the delete of an item with simulation results. Even an item with sales but without supply in the run can have results. Delete the run first, which also deletes its results. `sim_site_daily` refers only to `location`.
+- `sim_line_result` has the IDs of the sales line, the order and the customer without a foreign key. A planner can delete them after the run.
 - `sim_run.settings` contains the complete settings. `sim_result.work_centers` has the ID of each work center in JSON without a foreign key.
 - All values use one currency.
 

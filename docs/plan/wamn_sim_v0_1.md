@@ -59,6 +59,7 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | `trials` | 1 to 1000 | 1 |
 | `seed` | 0 to 9007199254740991 | 0 |
 | `threads` | from 1 to the number of processors | number of processors |
+| `stock_items` | list of at most 100 different item numbers. Their stock history comes first, see section 10. | empty |
 | `policies` | 1 to 50 | required |
 | `events` | see section 8 | no events |
 
@@ -78,6 +79,7 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 
 - A limit on a work center wins over `capacity_limit_pct` of the policy.
 - The first policy is the base of the comparison.
+- Each number in `stock_items` must be the number of an item.
 - `forecast_scenario` must name a scenario with at least one forecast row. Only `baseline` can have none.
 - The run stores the settings with a value for every default. It also stores the planning time zone, the first counted date and the end date.
   A later change of the system settings has no effect on the run.
@@ -338,6 +340,44 @@ A job starts 20 units and gives 18. It uses 41 P, 0.55 h of setup and 1.1 h of r
 - An item that any make source uses is an assembly. This includes an item that is also sold. A purchased item stays a purchased item. All others are finished items. A transfer follows the item to its origin.
 - Load of a work center = (setup hours + run hours) / open hours. Stop hours are not load.
 
+### Values for charts
+
+Each row has one value for each trial, in the order of the trials. The database stores no statistic over trials.
+So a reader can calculate a percentile of a day, a week, an item or a customer. A percentile of percentiles is wrong.
+
+- The value of a day is the average over all seconds of the local day at standard cost. The first midnight starts a day.
+  Each average of the run is the average of its days, weighted by their length.
+- An open late line has a counted release that is due and not shipped at the end of the day. A line counts once.
+  The last day has the lines that are still open at T.
+- A day of a site has the average stock value of the site and four sums. These are the output and the cost of the completed jobs, their cost difference from the scrap, and the shipped goods at standard cost.
+  A job counts completely at its site on the day of its end. An end or a shipment exactly at midnight belongs to the day before. The costs of all sites and days together are the costs of the run.
+- The result of a shipped line is its days late. Zero means on time. The result of an open line is its days past the need date at T.
+  The line also has the standard cost of one unit. An item without a source at the site has none, and the run then has a warning that names the lines.
+- A week starts on Monday. The stock of an item in a week is the average of the usable units in all pools over the counted seconds. The run also counts the seconds without a usable unit.
+- An item has a stock history at all its sites or at none. First come the items of `stock_items`. The items with counted sales follow, the highest value at standard cost first.
+  The first policy decides, and the choice stops at the first item that does not fit.
+
+| Values | Most rows | Most values for all trials | If a run needs more |
+| --- | ---: | ---: | --- |
+| Days | 50,000 | 400,000 | no days and no sites |
+| Days of sites | 50,000 | 700,000 | no sites |
+| Sales lines | 100,000 | 4,000,000 | no lines |
+| Stock of items | 50,000 | 2,000,000 | fewer items |
+
+The run then stores a warning and all other results.
+
+### Metrics
+
+A metric is one value that a chart can show, for example the stock value or the missed lines. One registry in `wamn-sim` has all of them.
+Each metric has its dimensions, for example policy, trial, week and item. For each group, the reader first calculates one value for each trial. Then it calculates the statistics over these values.
+A station of two work centers stops only once. So stop hours of several work centers have no sum, and a request must separate them.
+The costs of completed jobs are sums over the days, so a day without a completed job has zero. The stock value and these costs also have the dimension site.
+Only by policy and trial, a value comes from `sim_result`, so it is equal to the report. With another dimension it comes from the tables for charts.
+For sales lines, day and week are those of the need date. For all other values they are calendar days.
+A request that the stored values cannot answer is an error that names the possible choices.
+With several conditions, a request must choose one of them or separate the rows by them.
+Each answer lists the selected policies and conditions without results. They have no rows. A missing row of a count means zero only for the others.
+
 ### Report
 
 - With several trials, each value has the mean and the values at 10, 50 and 90 percent. The value at p percent is number ceil(p * n / 100) of n sorted values.
@@ -353,12 +393,18 @@ Example: 95 lines on time and 5 late is better than 90 on time and 10 not shippe
 | Table | Rows |
 | --- | --- |
 | `sim_run` | One for each run: settings, state, counters, last sign of life, request to cancel, error message, warnings about the start data |
-| `sim_result` | One for each policy and trial |
+| `sim_result` | One for each policy, condition and trial |
 | `sim_item_cost` | One for each policy, item and site over all trials: units, standard cost, run cost for one unit and the six differences |
+| `sim_daily` | One for each policy and counted day: length of the day, average values and open late lines. Each value is an array of the trials |
+| `sim_site_daily` | One for each policy, site and counted day: average stock value, costs of the completed jobs and shipped value as arrays of the trials |
+| `sim_line_result` | One for each policy and counted sales line: standard cost of one unit, arrays of the days late and of the days past the need date of an open line |
+| `sim_item_stock` | One for each policy, recorded item, site and week: average units and seconds without a unit as arrays of the trials |
 
 The run cost of an item is its total cost, including the jobs without good units, divided by its good, bought and transferred units.
 Storage rounds each value half-up to six places. The sum of rounded values can differ in the last place.
-`sim_result` and `sim_item_cost` are empty until the run is completed.
+A condition is one entry of the world outside of a policy, for example a slower supplier. Each row of the six result tables has the number of its condition. Every run has one condition today, with the number 1 and the name `stored data`.
+All result tables are empty until the run is completed. Then nobody can change their rows or the row of the run. The delete of the run also deletes them.
+`sim_line_result` has the IDs of the sales line, the order and the customer without a foreign key. So a planner can delete sales data after the run.
 
 ## 11. One run in the database
 
@@ -401,6 +447,7 @@ Ctrl-C during `run` cancels the run. After a cancel, also from another process, 
 - A late purchase can lead to a second purchase. On the promised date MRP learns the new date. If a new purchase can arrive earlier, MRP buys again. This increases stock with long delays and short lead times.
 - With `replan_days` above 1, a sale cannot take units that the plan assigned to a forecast before the next replan.
 - Unfinished work at T has no labor for its running operation yet.
+- The stock history covers items with sales and up to 100 chosen items, not all items.
 - A warm-up that is shorter than the longest chain of lead times gives results that depend on the start.
 
 ## 13. Decisions
@@ -466,3 +513,12 @@ The order of the owner did not settle these points.
 37. A failure after a request does not appear. The run is `canceled` without a message.
 38. The command returns one exit code for a cancel by Ctrl-C and by another process. A second Ctrl-C ends the command at once with the code 130, and the next start marks the run as `canceled`. After the end of the run, the first Ctrl-C does this, for example during the read of the results. The stored results stay.
 39. A delete names all unknown runs before it looks for running ones. An ID that appears several times counts once.
+
+### Values for charts
+
+40. The value of a day is an average and not the value at a fixed time. Only then do the days agree with the averages of the run.
+41. Each run records the values for charts. There is no setting to turn this off.
+42. A run above a limit loses a chart and not its result.
+43. The run ends at the first midnight after the last counted day, also if the clock shows midnight twice on that date. If the start date has two midnights, the run starts at the second one, and the counted time does too.
+44. A read of metrics needs a completed run. An empty chart looks like a result.
+45. A stored request to cancel cannot disappear or change, because it decides the end of the run.

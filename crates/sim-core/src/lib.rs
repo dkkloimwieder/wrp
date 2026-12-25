@@ -6,6 +6,7 @@ pub mod assign;
 pub mod basis;
 pub mod calendar;
 pub mod causes;
+pub mod charts;
 pub mod engine;
 mod error;
 #[cfg(feature = "test-util")]

@@ -6,6 +6,7 @@ use common::{TestResult, keys, millionths, new_run, result, result_rows, trial};
 use mrp_core::ExtKey;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use sim_core::charts::Charts;
 use sim_core::report::report;
 use sim_core::result::{PolicyTrials, SimulationResult, TrialValues};
 use sqlx::PgPool;
@@ -84,6 +85,7 @@ async fn the_report_of_stored_rows_equals_the_report_of_the_result(pool: PgPool)
     let result = SimulationResult {
         policies: policies.to_vec(),
         item_costs: vec![],
+        charts: Charts::default(),
     };
     let mut run = admit(&pool, &new_run()).await?;
     run.finish(&result, DONE).await?;
@@ -330,6 +332,11 @@ async fn the_schema_refuses_contradictory_rows(pool: PgPool) -> TestResult {
     let keys = keys(&pool).await?;
     let mut run = admit(&pool, &new_run()).await?;
     run.finish(&result(keys), DONE).await?;
+    // The guards against a change of a finished run would answer before the rules.
+    for table in ["sim_run", "sim_result", "sim_item_cost"] {
+        let sql = format!("ALTER TABLE {table} DISABLE TRIGGER USER");
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await?;
+    }
     for change in [
         "sim_result SET lines_on_time = lines_on_time + 1",
         "sim_result SET lines_due = 0, lines_on_time = -lines_late - 1",

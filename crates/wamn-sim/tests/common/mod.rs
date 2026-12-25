@@ -5,6 +5,7 @@ mod mrp;
 use mrp_core::ExtKey;
 use rust_decimal::Decimal;
 use serde_json::json;
+use sim_core::charts::Charts;
 use sim_core::result::{
     ItemCost, PolicyTrials, SimulationResult, TrialValues, run_cost, work_center_hours,
 };
@@ -115,6 +116,7 @@ pub fn result(keys: Keys) -> SimulationResult {
     SimulationResult {
         policies: vec![policy("base", [10, 1]), policy("combine 30", [5, 1])],
         item_costs: vec![cost(1, 4), cost(2, 0)],
+        charts: Charts::default(),
     }
 }
 

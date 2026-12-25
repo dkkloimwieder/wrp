@@ -847,6 +847,31 @@ curl -fsS --json "{\"ids\":[\"$run_id\"]}" "$api/simulation/delete" | jq
 - The delete accepts up to 100 different IDs of completed, failed and canceled runs. It deletes all of them with their results, or none.
 - Unknown IDs give HTTP 404 and running simulations give HTTP 409. `run_ids` names them.
 
+#### Read metrics for charts
+
+A metric is one value that a chart can show, for example the stock value or the missed lines.
+The first call lists the metrics that the run can answer, with their dimensions and statistics. The other calls read values.
+
+```bash
+curl -fsS "$api/simulation/metric?run=$run_id" | jq '.metrics[] | {key,unit,better,date_basis,dimensions}'
+curl -fsS "$api/simulation/$run_id/metric?metric=stock_value&by=day,policy&stat=mean,p10,p90" | jq '.rows[:4]'
+curl -fsS "$api/simulation/$run_id/metric?metric=stock_value,missed_lines&by=policy,trial" | jq '.rows'
+curl -fsS "$api/simulation/$run_id/metric?metric=lines_due&by=item,late_class&policy=1&stat=mean,sum" | jq '.rows[:4]'
+curl -fsS "$api/simulation/$run_id/metric?metric=job_cost_difference&by=week,site&policy=1&stat=mean,p25,p75" | jq '.rows[:4]'
+```
+
+- `metric` takes up to four metrics and `by` up to three dimensions. With `trial` in `by`, each row has the single value of its trial.
+- Every statistic comes from the values of the trials. The service never calculates a percentile from other percentiles.
+- For sales lines, day and week are those of the need date. For all other metrics they are calendar days. `date_basis` names the meaning.
+- The stock value and the costs of completed jobs can also have the dimension `site`. A job counts completely on the day of its end.
+- Two work centers can share a station, so `stop_hours` of several work centers have no sum. Then `work_center` must be in `by`. The list names such dimensions in `single_value`.
+- If the stored values cannot answer a combination, the answer is HTTP 422. It lists all faults and the possible choices.
+- The dimension `condition` is ready for runs under several conditions. Today each run has one condition, number 1 with the name `stored data`.
+- `failed` lists the selected policies and conditions without results. A missing row of a count means 0 only for the others.
+- A run that is not completed gives HTTP 409. Runs from before migration 0017 answer only by policy, condition, trial and work center.
+- The stock history covers the items with the highest sales. Name up to 100 other items in the setting `stock_items`.
+- You can delete sales orders after a run. The metrics then show the ID in place of the number.
+
 ### Change the forecast
 
 Export the baseline forecast for the demo site.
@@ -937,6 +962,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0014](migrations/0014_simulation.sql) creates `sim_run`, `sim_result` and `sim_item_cost` for the factory simulation.
 - [0015](migrations/0015_simulation_warnings.sql) adds `warnings` to `sim_run`.
 - [0016](migrations/0016_simulation_cancel.sql) adds the state `canceled` and `cancel_requested_at` to `sim_run`.
+- [0017](migrations/0017_simulation_charts.sql) creates `sim_daily`, `sim_site_daily`, `sim_line_result` and `sim_item_stock` with the values for charts. It adds `condition_number` and `condition_name` to `sim_result` and `sim_item_cost`, adds the nullable `extra_days` to `sim_result` and refuses later changes of finished simulations and their results.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

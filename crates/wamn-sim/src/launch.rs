@@ -78,14 +78,15 @@ impl StartedRun {
 /// # Errors
 ///
 /// Returns [invalid settings](Error::is_invalid_settings) for a forecast
-/// scenario without a forecast, [unsupported data](Error::is_unsupported_data)
+/// scenario without a forecast and for an unknown item number, [unsupported data](Error::is_unsupported_data)
 /// and [a run in progress](Error::is_run_in_progress). None of them stores a run.
 pub async fn start_run(pool: &PgPool, settings: SimulationSettings) -> Result<StartedRun, Error> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .await?;
     let settings = complete(&mut tx, settings).await?;
-    let faults = unknown_scenarios(&mut tx, &settings.run).await?;
+    let mut faults = unknown_items(&mut tx, &settings.run).await?;
+    faults.extend(unknown_scenarios(&mut tx, &settings.run).await?);
     if !faults.is_empty() {
         return Err(error::invalid_settings(faults));
     }
@@ -113,6 +114,27 @@ fn new_run(settings: &CompleteSettings, document: Value) -> NewRun {
         trials_total: policies.saturating_mul(run.trials),
         replans_total: replans.unwrap_or(u32::MAX),
     }
+}
+
+async fn unknown_items(
+    db: &mut PgConnection,
+    settings: &RunSettings,
+) -> Result<Vec<SettingFault>, Error> {
+    let positions: Vec<i64> = sqlx::query_scalar(
+        "SELECT n FROM unnest($1::text[]) WITH ORDINALITY AS p(number, n)
+         WHERE NOT EXISTS (SELECT 1 FROM item WHERE item.number = p.number)
+         ORDER BY n",
+    )
+    .bind(&settings.stock_items)
+    .fetch_all(db)
+    .await?;
+    let positions = positions.into_iter();
+    Ok(positions
+        .map(|position| SettingFault {
+            field: format!("stock_items[{}]", position - 1),
+            message: "is not the number of an item".into(),
+        })
+        .collect())
 }
 
 // A name without a forecast is more likely a mistake. Only the default name may have none.

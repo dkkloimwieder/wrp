@@ -187,6 +187,8 @@ The repository separates planning, database access, and migrations.
   `crates/wamn-sim/src/manage.rs` cancels and deletes runs of any process. Each end of a run locks its `sim_run` row and obeys `cancel_requested_at`.
   A new result table needs a foreign key to `sim_run` with ON DELETE CASCADE and an index that starts with `sim_run_id`.
   Add a new simulation setting to `sim-core/src/settings.rs`, to the field list in `wamn-sim/src/settings.rs` and to the OpenAPI example.
+- `crates/sim-core/src/charts.rs` records the values of days, sites, sales lines and items for charts, one value for each trial. Never store a statistic over trials there. Only the counted days change these values, also if the factory works on after them.
+  `crates/wamn-sim/src/metric.rs` is the registry of the metrics. A new metric is one entry there. Do not add an endpoint for a chart. Rebuild `docs/openapi.json` after a change.
 - `crates/wamn-sim/src/start.rs` reads and checks the start data of a simulation. `crates/sim-core/src/planner.rs` gives both planners the state of the simulated factory.
   Do not repeat a rule of `wamn-mrp` or `wamn-sched` there. Move such a rule to `mrp-core` or `sched-core`. The `row_23` and `row_24` tests compare both paths.
   `crates/wamn-sim/src/problems.rs` has the texts for data that prevents a run. Keep each message on one line, because the API shows only the first line of `error_message`.
@@ -207,6 +209,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0014_simulation.sql` creates `sim_run`, `sim_result` and `sim_item_cost` for the runs and results of the factory simulation.
 - `migrations/0015_simulation_warnings.sql` adds `warnings` to `sim_run`.
 - `migrations/0016_simulation_cancel.sql` adds the state `canceled` and `cancel_requested_at` to `sim_run`.
+- `migrations/0017_simulation_charts.sql` creates `sim_daily`, `sim_site_daily`, `sim_line_result` and `sim_item_stock` for charts, adds `condition_number` and `condition_name` to the other results, adds the nullable `extra_days` to `sim_result` and protects finished simulations and all their results.
 
 ### Scheduling milestone 3
 

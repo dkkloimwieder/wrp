@@ -102,6 +102,27 @@ impl DataProblemCode {
     }
 }
 
+/// Returns the number of the names and a sentence that lists at most [SHOWN] of them.
+///
+/// The sentence starts with the matching text for one or for several names.
+pub(crate) fn named(
+    names: impl IntoIterator<Item = String>,
+    (one, several): (&str, &str),
+) -> Option<(usize, String)> {
+    let names: BTreeSet<_> = names.into_iter().collect();
+    let count = names.len();
+    if count == 0 {
+        return None;
+    }
+    let text = if count == 1 { one } else { several };
+    let shown: Vec<_> = names.into_iter().take(SHOWN).collect();
+    let mut message = format!("{count} {text}: {}", shown.join(", "));
+    if count > SHOWN {
+        message += &format!(" and {} more", count - SHOWN);
+    }
+    Some((count, message + "."))
+}
+
 impl DataProblem {
     // The API shows only the first line of a failed run, so a name must not break the line.
     fn new(code: DataProblemCode, count: usize, message: &str) -> Self {
@@ -118,20 +139,10 @@ impl DataProblem {
     pub(crate) fn named(
         code: DataProblemCode,
         names: impl IntoIterator<Item = String>,
-        (one, several): (&str, &str),
+        texts: (&str, &str),
     ) -> Option<Self> {
-        let names: BTreeSet<_> = names.into_iter().collect();
-        let count = names.len();
-        if count == 0 {
-            return None;
-        }
-        let text = if count == 1 { one } else { several };
-        let shown: Vec<_> = names.into_iter().take(SHOWN).collect();
-        let mut message = format!("{count} {text}: {}", shown.join(", "));
-        if count > SHOWN {
-            message += &format!(" and {} more", count - SHOWN);
-        }
-        Some(Self::new(code, count, &(message + ".")))
+        let (count, message) = named(names, texts)?;
+        Some(Self::new(code, count, &message))
     }
 
     /// Joins the first sentences of `count` problems, one for each problem.

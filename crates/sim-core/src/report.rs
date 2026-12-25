@@ -148,23 +148,17 @@ fn statistics<T>(infos: &[ValueInfo<T>], entries: &[&T]) -> BTreeMap<&'static st
     infos
         .iter()
         .map(|info| {
-            let mut values: Vec<_> = entries
-                .iter()
-                .filter_map(|entry| info.read(entry))
-                .collect();
-            values.sort_unstable();
+            let values = entries.iter().filter_map(|entry| info.read(entry));
+            let values = summary(values.collect());
             let statistic = if entries.len() == 1 {
-                Statistic::Single {
-                    value: values.first().copied(),
-                }
+                Statistic::Single { value: values.max }
             } else {
-                let rank = |percent| (!values.is_empty()).then(|| nearest_rank(&values, percent));
                 Statistic::Several {
-                    mean: mean(&values),
-                    p10: rank(10),
-                    p50: rank(50),
-                    p90: rank(90),
-                    trials_with_value: values.len(),
+                    mean: values.mean,
+                    p10: values.p10,
+                    p50: values.p50,
+                    p90: values.p90,
+                    trials_with_value: values.count,
                 }
             };
             (info.name, statistic)
@@ -172,9 +166,54 @@ fn statistics<T>(infos: &[ValueInfo<T>], entries: &[&T]) -> BTreeMap<&'static st
         .collect()
 }
 
-fn mean(values: &[Decimal]) -> Option<Decimal> {
-    let sum: Decimal = values.iter().sum();
-    sum.checked_div(values.len().into()).map(round_stored)
+/// Every statistic of the values of some trials. All are absent without a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Summary {
+    /// The mean, rounded to six places.
+    pub mean: Option<Decimal>,
+    /// The lowest value.
+    pub min: Option<Decimal>,
+    /// The value at 10 percent by nearest rank.
+    pub p10: Option<Decimal>,
+    /// The value at 25 percent by nearest rank.
+    pub p25: Option<Decimal>,
+    /// The value at 50 percent by nearest rank.
+    pub p50: Option<Decimal>,
+    /// The value at 75 percent by nearest rank.
+    pub p75: Option<Decimal>,
+    /// The value at 90 percent by nearest rank.
+    pub p90: Option<Decimal>,
+    /// The highest value.
+    pub max: Option<Decimal>,
+    /// The sum, also absent if it is too large.
+    pub sum: Option<Decimal>,
+    /// The number of values.
+    pub count: usize,
+}
+
+/// Calculates the statistics of one value for each trial that has it.
+///
+/// The report and every chart use this function, so they show the same digits.
+#[must_use]
+pub fn summary(mut values: Vec<Decimal>) -> Summary {
+    values.sort_unstable();
+    let rank = |percent| (!values.is_empty()).then(|| nearest_rank(&values, percent));
+    let mut sum = values.first().map(|_| Decimal::ZERO);
+    for value in &values {
+        sum = sum.and_then(|sum| sum.checked_add(*value));
+    }
+    Summary {
+        mean: sum.and_then(|sum| Some(round_stored(sum.checked_div(values.len().into())?))),
+        min: values.first().copied(),
+        p10: rank(10),
+        p25: rank(25),
+        p50: rank(50),
+        p75: rank(75),
+        p90: rank(90),
+        max: values.last().copied(),
+        sum,
+        count: values.len(),
+    }
 }
 
 /// Takes the value with the number ceil(percent * n / 100) of n sorted values.

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use mrp_core::ExtKey;
 use rust_decimal::Decimal;
 use serde_json::json;
+use sim_core::charts::Charts;
 use sim_core::report::{Outcomes, Statistic, nearest_rank, report};
 use sim_core::result::{
     ItemCost, PolicyTrials, SimulationResult, TRIAL_VALUES, TrialValues, Unit, ValueType, run_cost,
@@ -52,6 +53,7 @@ fn result(policies: Vec<PolicyTrials>, item_costs: Vec<ItemCost>) -> SimulationR
     SimulationResult {
         policies,
         item_costs,
+        charts: Charts::default(),
     }
 }
 

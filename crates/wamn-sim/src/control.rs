@@ -57,7 +57,7 @@ pub struct RunHandle {
 
 /// The end of a run that its own session stores.
 enum End<'a> {
-    Completed(&'a store::Rows),
+    Completed(&'a store::Rows<'a>),
     Failed(&'a str),
     Canceled,
 }

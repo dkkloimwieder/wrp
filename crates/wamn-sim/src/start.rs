@@ -20,6 +20,7 @@ use sim_core::SimError;
 use sim_core::assign::{RouteLine, Routes};
 use sim_core::basis::{CostBasis, Period, StationCalendar};
 use sim_core::calendar::{ClockDay, SimClock};
+use sim_core::charts::SalesLineOwner;
 use sim_core::engine::Names;
 use sim_core::input::{FactoryData, PlanningInputs, SalesDetails, StartData};
 use sim_core::settings::{CombineDays, Policy};
@@ -221,11 +222,12 @@ async fn read(
     let clock = clock(db, &timezone, settings.start_date, start_at, &schedule).await?;
     let stations = stations(db, &schedule).await?;
     let details = sales_details(db).await?;
+    let owners = owners(db, &longs, &details).await?;
     let pools = pools(db).await?;
     let lines = route_lines(db, &longs, &schedule).await?;
 
     let settings = settings.clone();
-    let complete = move |_: &Progress| -> Result<StartData, Error> {
+    let complete = move |_: &Progress| -> Result<(StartData, Vec<ExtKey>), Error> {
         let ids: Vec<_> = schedule
             .resources
             .iter()
@@ -269,7 +271,7 @@ async fn read(
                 .collect(),
             lines,
         };
-        Ok(StartData {
+        let mut data = StartData {
             policies: group_of
                 .iter()
                 .map(|index| inputs[*index].clone())
@@ -287,10 +289,18 @@ async fn read(
                 pools,
             },
             basis,
+            owners,
             warnings: warnings.into_iter().collect(),
-        })
+        };
+        // The run makes the same plan again. The user learns now what it leaves out.
+        let charts = data.chart_plan()?;
+        data.warnings.extend_from_slice(charts.warnings());
+        let lines = charts.lines_without_cost().into_iter().cloned().collect();
+        Ok((data, lines))
     };
-    progress.blocking(complete).await?
+    let (mut data, lines) = progress.blocking(complete).await??;
+    data.warnings.extend(lines_without_cost(db, &lines).await?);
+    Ok(data)
 }
 
 /// Returns the later of two midnights, as the MRP and scheduling runs do.
@@ -856,6 +866,64 @@ async fn sales_details(db: &mut PgConnection) -> Result<SalesDetails, Error> {
             .map(|id| DemandRef::SalesOrderLine(key(id)))
             .collect(),
     })
+}
+
+/// Reads the order and the customer of each open sales line of the snapshots.
+///
+/// A database can have many years of finished orders, so do not read all lines.
+async fn owners(
+    db: &mut PgConnection,
+    longs: &[Long],
+    details: &SalesDetails,
+) -> Result<BTreeMap<ExtKey, SalesLineOwner>, Error> {
+    let demands = longs.iter().flat_map(|long| &long.snapshot.demands);
+    let lines: BTreeSet<_> = demands
+        .filter(|row| row.quantity > Decimal::ZERO)
+        .filter_map(|row| match &row.demand {
+            DemandRef::SalesOrderLine(line) => Some(line),
+            DemandRef::SalesOrderLineRelease(release) => details.release_lines.get(release),
+            _ => None,
+        })
+        .filter_map(|line| Uuid::try_parse(&line.0).ok())
+        .collect();
+    let lines: Vec<_> = lines.into_iter().collect();
+    let rows: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT l.id, h.id, h.customer_id
+         FROM sales_order_line l JOIN sales_order h ON h.id = l.sales_order_id
+         WHERE l.id = ANY($1)",
+    )
+    .bind(&lines)
+    .fetch_all(db)
+    .await?;
+    let rows = rows.into_iter().map(|(line, order, customer)| {
+        let owner = SalesLineOwner {
+            sales_order_id: ExtKey(order.to_string()),
+            customer_id: ExtKey(customer.to_string()),
+        };
+        (ExtKey(line.to_string()), owner)
+    });
+    Ok(rows.collect())
+}
+
+/// Names the sales lines whose value nobody can calculate.
+async fn lines_without_cost(
+    db: &mut PgConnection,
+    lines: &[ExtKey],
+) -> Result<Option<String>, Error> {
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    let ids = lines.iter().filter_map(|id| Uuid::try_parse(&id.0).ok());
+    let numbers: Vec<String> =
+        sqlx::query_scalar("SELECT number FROM sales_order_line WHERE id = ANY($1)")
+            .bind(ids.collect::<Vec<_>>())
+            .fetch_all(db)
+            .await?;
+    let texts = (
+        "sales line has no estimated cost, so the values of late sales leave it out",
+        "sales lines have no estimated cost, so the values of late sales leave them out",
+    );
+    Ok(problems::named(numbers, texts).map(|(_, sentence)| sentence))
 }
 
 async fn pools(db: &mut PgConnection) -> Result<BTreeMap<ExtKey, String>, Error> {

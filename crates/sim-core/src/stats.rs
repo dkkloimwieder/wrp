@@ -1,4 +1,8 @@
 //! Averages, highest values, hours and sales lines of the counted days.
+//!
+//! Each average has one calculation. The area of the run is the sum of the
+//! areas of its days, and the counters of the sales lines come from the same
+//! results as the charts.
 
 use std::collections::BTreeMap;
 
@@ -8,6 +12,7 @@ use sched_core::{BookingPhase, SchedTime, TimeInterval};
 
 use crate::basis::{CostBasis, Period, StockGroup, hours, per, plus, times};
 use crate::calendar::SimClock;
+use crate::charts::LineResult;
 use crate::result::{TrialValues, work_center_hours};
 use crate::stock::add;
 use crate::world::{Sale, WorkSegment};
@@ -82,14 +87,6 @@ impl Holdings<Decimal> {
     }
 }
 
-/// Average and highest value over the counted time.
-#[derive(Debug, Clone, Copy, Default)]
-struct Track {
-    // Value times seconds.
-    area: Decimal,
-    highest: Decimal,
-}
-
 /// Counted seconds of a work center.
 #[derive(Debug, Clone, Copy, Default)]
 struct Seconds {
@@ -100,24 +97,32 @@ struct Seconds {
 
 /// Values that grow while the factory runs.
 #[derive(Debug)]
-pub(crate) struct Stats {
+pub(crate) struct Stats<'a> {
     period: Period,
+    // Midnights after the counted days, or nothing if nobody needs the days.
+    day_ends: &'a [SchedTime],
     now: SchedTime,
     held: Holdings<Decimal>,
-    tracks: Holdings<Track>,
+    highest: Holdings<Decimal>,
+    // Value times seconds of each complete day, then of the time after them.
+    days: Vec<Holdings<Decimal>>,
+    area: Holdings<Decimal>,
     centers: Vec<Seconds>,
     // A station of two work centers stops once.
     stop_s: u64,
 }
 
-impl Stats {
+impl<'a> Stats<'a> {
     /// Starts at time zero without any goods.
-    pub(crate) fn new(basis: &CostBasis) -> Self {
+    pub(crate) fn new(basis: &CostBasis, day_ends: &'a [SchedTime]) -> Self {
         Self {
             period: basis.period(),
+            day_ends,
             now: SchedTime(0),
             held: Holdings::default(),
-            tracks: Holdings::default(),
+            highest: Holdings::default(),
+            days: Vec::with_capacity(day_ends.len()),
+            area: Holdings::default(),
             centers: vec![Seconds::default(); basis.work_centers().len()],
             stop_s: 0,
         }
@@ -144,6 +149,16 @@ impl Stats {
             "time runs back from {:?} to {now:?}",
             self.now
         );
+        while let Some(&end) = self.day_ends.get(self.days.len())
+            && end <= now
+        {
+            self.count_until(end)?;
+            self.days.push(std::mem::take(&mut self.area));
+        }
+        self.count_until(now)
+    }
+
+    fn count_until(&mut self, now: SchedTime) -> Result<(), SimError> {
         let span = TimeInterval {
             start_at: self.now,
             end_at: now,
@@ -151,12 +166,19 @@ impl Stats {
         self.now = now;
         let seconds = self.period.counted_s(span);
         if seconds > 0 {
-            for (track, value) in self.tracks.all_mut().into_iter().zip(self.held.all()) {
-                track.area = plus(track.area, times(*value, seconds.into())?)?;
-                track.highest = track.highest.max(*value);
+            for (area, value) in self.area.all_mut().into_iter().zip(self.held.all()) {
+                *area = plus(*area, times(*value, seconds.into())?)?;
+            }
+            for (highest, value) in self.highest.all_mut().into_iter().zip(self.held.all()) {
+                *highest = (*highest).max(*value);
             }
         }
         Ok(())
+    }
+
+    /// Returns the value times seconds of each complete counted day.
+    pub(crate) fn days(&self) -> &[Holdings<Decimal>] {
+        &self.days
     }
 
     /// Counts the hours of an operation at a work center.
@@ -186,46 +208,59 @@ impl Stats {
     /// Writes the values and hours into the result of the trial.
     pub(crate) fn fill(&self, basis: &CostBasis, values: &mut TrialValues) -> Result<(), SimError> {
         let seconds = Decimal::from(self.period.seconds());
-        let tracks = &self.tracks;
-        for (track, average, highest) in [
+        let mut areas = self.area;
+        for day in &self.days {
+            for (sum, area) in areas.all_mut().into_iter().zip(day.all()) {
+                *sum = plus(*sum, *area)?;
+            }
+        }
+        let tops = &self.highest;
+        for (area, top, average, highest) in [
             (
-                &tracks.purchased,
+                areas.purchased,
+                tops.purchased,
                 &mut values.purchased_value_avg,
                 &mut values.purchased_value_max,
             ),
             (
-                &tracks.assembly,
+                areas.assembly,
+                tops.assembly,
                 &mut values.assembly_value_avg,
                 &mut values.assembly_value_max,
             ),
             (
-                &tracks.finished,
+                areas.finished,
+                tops.finished,
                 &mut values.finished_value_avg,
                 &mut values.finished_value_max,
             ),
             (
-                &tracks.stock,
+                areas.stock,
+                tops.stock,
                 &mut values.stock_value_avg,
                 &mut values.stock_value_max,
             ),
             (
-                &tracks.wip,
+                areas.wip,
+                tops.wip,
                 &mut values.wip_value_avg,
                 &mut values.wip_value_max,
             ),
             (
-                &tracks.transit,
+                areas.transit,
+                tops.transit,
                 &mut values.transit_value_avg,
                 &mut values.transit_value_max,
             ),
             (
-                &tracks.processing,
+                areas.processing,
+                tops.processing,
                 &mut values.processing_value_avg,
                 &mut values.processing_value_max,
             ),
         ] {
-            *average = per(track.area, seconds)?;
-            *highest = track.highest;
+            *average = per(area, seconds)?;
+            *highest = top;
         }
         let sum = |read: fn(&Seconds) -> u64| hours(self.centers.iter().map(read).sum());
         values.setup_hours = sum(|row| row.setup);
@@ -249,13 +284,35 @@ impl Stats {
     }
 }
 
-/// Counted releases of one sales line.
-#[derive(Debug, Clone, Copy, Default)]
-struct Line {
+/// The counted releases of one sales line at the end of the run.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LineEnd {
     /// Most days late of a shipped release, zero if all were on time.
     days_late: u32,
     /// Most days past the need date of a release that is not shipped.
     age: Option<u32>,
+    /// Days at whose end a release was due and not shipped, without the last date.
+    open_late: Vec<(NaiveDate, NaiveDate)>,
+}
+
+impl LineEnd {
+    pub(crate) fn result(&self) -> LineResult {
+        // The settings limit a run to 3650 days.
+        let days = |days| u16::try_from(days).unwrap_or(u16::MAX);
+        match self.age {
+            Some(age) => LineResult::NotShipped {
+                open_days: days(age),
+            },
+            None => LineResult::Shipped {
+                days_late: days(self.days_late),
+            },
+        }
+    }
+
+    /// Returns the open and late days of each release, the earliest need date first.
+    pub(crate) fn open_late(&self) -> &[(NaiveDate, NaiveDate)] {
+        &self.open_late
+    }
 }
 
 fn days_after(date: NaiveDate, need_date: NaiveDate) -> u32 {
@@ -266,15 +323,16 @@ fn days_after(date: NaiveDate, need_date: NaiveDate) -> u32 {
 /// Counts the sales lines with a need date in the counted days.
 ///
 /// Only the releases with such a need date decide about their line. Goods
-/// that leave exactly at midnight leave at the end of the day before.
+/// that leave exactly at midnight leave at the end of the day before. The
+/// answer has one entry for each line in the order of the keys.
 pub(crate) fn count_sales(
     sales: &[Sale],
     clock: &SimClock,
     period: Period,
     values: &mut TrialValues,
-) -> Result<(), SimError> {
+) -> Result<Vec<LineEnd>, SimError> {
     let last_day = period.end_date().pred_opt().unwrap_or(period.end_date());
-    let mut lines = BTreeMap::<_, Line>::new();
+    let mut lines = BTreeMap::<_, LineEnd>::new();
     for sale in sales {
         let need_date = sale.order.need_date;
         if !period.contains_date(need_date) {
@@ -284,11 +342,22 @@ pub(crate) fn count_sales(
         match sale.shipped_at {
             Some(at) if at > clock.day(need_date)?.first_midnight_at => {
                 let shipped_on = clock.date_at(SchedTime(at.0 - 1))?;
-                line.days_late = line.days_late.max(days_after(shipped_on, need_date));
+                let days_late = days_after(shipped_on, need_date);
+                if days_late > 0 {
+                    line.open_late.push((need_date, shipped_on));
+                }
+                line.days_late = line.days_late.max(days_late);
             }
             Some(_) => {}
-            None => line.age = line.age.max(Some(days_after(last_day, need_date))),
+            None => {
+                line.age = line.age.max(Some(days_after(last_day, need_date)));
+                line.open_late.push((need_date, period.end_date()));
+            }
         }
+    }
+    let mut lines: Vec<_> = lines.into_values().collect();
+    for line in &mut lines {
+        line.open_late.sort_unstable();
     }
     let average = |days: &[u32]| {
         let sum: u64 = days.iter().copied().map(u64::from).sum();
@@ -297,9 +366,9 @@ pub(crate) fn count_sales(
     let count = |lines: usize| {
         u32::try_from(lines).map_err(|_| error::arithmetic_overflow("number of sales lines"))
     };
-    let ages: Vec<_> = lines.values().filter_map(|line| line.age).collect();
+    let ages: Vec<_> = lines.iter().filter_map(|line| line.age).collect();
     let late: Vec<_> = lines
-        .values()
+        .iter()
         .filter(|line| line.age.is_none() && line.days_late > 0)
         .map(|line| line.days_late)
         .collect();
@@ -310,5 +379,5 @@ pub(crate) fn count_sales(
     values.average_days_late = average(&late);
     values.max_days_late = late.iter().max().copied();
     values.average_age_not_shipped = average(&ages);
-    Ok(())
+    Ok(lines)
 }

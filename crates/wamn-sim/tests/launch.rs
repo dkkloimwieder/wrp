@@ -57,7 +57,7 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
     let record = read_record(&pool, id).await?;
     let expected = json!({
         "note": "invented", "start_date": day(0), "warm_up_days": 5, "days": 10, "trials": 2,
-        "seed": 0, "threads": processors(),
+        "seed": 0, "threads": processors(), "stock_items": [],
         "policies": [{
             "name": "system", "replan_days": 1, "display_horizon_days": 180, "combine_days": 14,
             "plan_capacity": true, "capacity_limit_pct": "92.5", "capacity_buffer_days": 3,
@@ -102,6 +102,28 @@ async fn empty_system_settings_store_the_settings_of_the_items(pool: PgPool) -> 
     let events = settings["events"].as_object().ok_or("events")?;
     assert_eq!(events.len(), 7);
     assert!(events.values().all(Value::is_null));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unknown_item_of_the_stock_history_is_a_wrong_setting(pool: PgPool) -> TestResult {
+    let fixture = mrp::Fixture::new(pool.clone()).await?;
+    fixture.item("gear").await?;
+    let mut settings = document();
+    settings["stock_items"] = json!(["test-gear", "test-gears"]);
+    let error = begin(&pool, &settings).await.expect_err("no such item");
+    assert!(error.is_invalid_settings(), "{error}");
+    let [fault] = error.setting_faults() else {
+        return Err(format!("one fault, got {error}").into());
+    };
+    assert_eq!(fault.field, "stock_items[1]");
+    assert_eq!(fault.message, "is not the number of an item");
+    assert_eq!(runs(&pool).await?, 0);
+
+    settings["stock_items"] = json!(["test-gear"]);
+    let id = begin(&pool, &settings).await?;
+    let stored = read_record(&pool, id).await?.settings;
+    assert_eq!(stored["stock_items"], json!(["test-gear"]));
     Ok(())
 }
 

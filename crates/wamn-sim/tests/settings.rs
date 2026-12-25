@@ -77,6 +77,28 @@ fn null_and_an_omitted_value_mean_the_default() {
 }
 
 #[test]
+fn the_items_of_the_stock_history_are_a_list_of_texts() {
+    let with = |items: Value| {
+        let mut document = small();
+        document["stock_items"] = items;
+        document
+    };
+    let read = parse_settings(&with(json!(["A20", "A21"]))).unwrap();
+    assert_eq!(read.run.stock_items, ["A20", "A21"]);
+    assert_eq!(faults(&with(Value::Null)), Vec::<String>::new());
+    assert_eq!(faults(&with(json!("A20"))), ["stock_items must be a list"]);
+    assert_eq!(
+        faults(&with(json!(["A20", 7, 8]))),
+        ["stock_items[1] must be text", "stock_items[2] must be text"]
+    );
+    let many: Vec<_> = (0..100_000).map(|n| n.to_string()).collect();
+    assert_eq!(
+        faults(&with(json!(many))),
+        ["stock_items must have at most 100 entries"]
+    );
+}
+
+#[test]
 fn combined_days_are_a_number_or_the_word_item() {
     let read = |value: Value| {
         let mut document = small();

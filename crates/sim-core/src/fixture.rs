@@ -82,6 +82,7 @@ pub fn settings(days: u32, policies: &[&str]) -> RunSettings {
         trials: 1,
         seed: 0,
         threads: None,
+        stock_items: Vec::new(),
         policies: policies.iter().map(|&name| Policy::new(name)).collect(),
         events: None,
     }

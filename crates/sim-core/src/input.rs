@@ -14,6 +14,7 @@ use sched_core::StaticSchedule;
 use crate::assign::Routes;
 use crate::basis::CostBasis;
 use crate::calendar::SimClock;
+use crate::charts::{ChartInput, ChartPlan, SalesLineOwner};
 use crate::engine::{Factory, Names};
 use crate::settings::RunSettings;
 use crate::world::{OpenPurchase, OpenSale, Opening};
@@ -206,6 +207,50 @@ pub struct StartData {
     pub basis: CostBasis,
     /// Inputs of each policy in the order of the settings.
     pub policies: Vec<Arc<PlanningInputs>>,
+    /// Order and customer of each open sales line.
+    pub owners: BTreeMap<ExtKey, SalesLineOwner>,
     /// Facts about the data that do not prevent the run.
     pub warnings: Vec<String>,
+}
+
+impl StartData {
+    /// Decides what every trial records for the charts.
+    ///
+    /// An item of the settings without a source records nothing and gives a warning.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [ChartPlan::new].
+    pub fn chart_plan(&self) -> Result<ChartPlan, SimError> {
+        let names = self.factory.names.items.iter();
+        let ids: BTreeMap<_, _> = names.map(|(id, number)| (number, id)).collect();
+        let listed = self.settings.stock_items.iter();
+        let mut plan = ChartPlan::new(&ChartInput {
+            clock: &self.factory.clock,
+            basis: &self.basis,
+            trials: self.settings.trials,
+            sales: self
+                .policies
+                .iter()
+                .map(|inputs| inputs.opening.sales.as_slice())
+                .collect(),
+            owners: &self.owners,
+            stock_items: listed
+                .clone()
+                .filter_map(|number| ids.get(number).copied().cloned())
+                .collect(),
+        })?;
+        let absent = listed.filter(|number| {
+            let id = ids.get(number);
+            id.is_none_or(|id| self.basis.places_of(id).len() == 0)
+        });
+        let absent: Vec<_> = absent.map(String::as_str).collect();
+        if !absent.is_empty() {
+            plan.warn(format!(
+                "The stock history leaves out chosen items without a source: {}.",
+                absent.join(", ")
+            ));
+        }
+        Ok(plan)
+    }
 }

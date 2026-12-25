@@ -83,7 +83,8 @@ impl Period {
             return Err(error::invalid_clock("the run needs a counted day"));
         }
         Ok(Self {
-            counted_from: clock.day(first_date)?.first_midnight_at,
+            // Time zero is the later midnight if the clock shows two of them.
+            counted_from: clock.day(first_date)?.first_midnight_at.max(SchedTime(0)),
             end_at: clock.day(end_date)?.first_midnight_at,
             first_date,
             end_date,
@@ -115,6 +116,11 @@ impl Period {
     /// Whether a sale with this need date counts.
     pub(crate) fn contains_date(self, date: NaiveDate) -> bool {
         (self.first_date..self.end_date).contains(&date)
+    }
+
+    /// Returns the first counted date.
+    pub(crate) fn first_date(self) -> NaiveDate {
+        self.first_date
     }
 
     /// Returns the first date after the run.
@@ -434,6 +440,12 @@ impl CostBasis {
                 let item = text(&node.item_id, &node.site_location_id);
                 error::invalid_start(format!("{item} has no estimated cost"))
             })
+    }
+
+    /// Returns the positions of an item at all its sites.
+    pub(crate) fn places_of(&self, item: &ExtKey) -> impl ExactSizeIterator<Item = usize> {
+        static NONE: BTreeMap<ExtKey, usize> = BTreeMap::new();
+        self.positions.get(item).unwrap_or(&NONE).values().copied()
     }
 
     pub(crate) fn source(&self, id: &ExtKey) -> Result<&SourceBasis, SimError> {

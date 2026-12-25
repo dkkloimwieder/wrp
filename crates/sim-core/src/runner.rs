@@ -13,6 +13,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chrono::NaiveDate;
 
+use crate::charts::{ChartPlan, Charts};
 use crate::engine::{RandomEvents, TrialPlan, simulate};
 use crate::input::StartData;
 use crate::ledger::{ItemSums, Ledger, TrialResult};
@@ -88,12 +89,21 @@ pub fn run(data: &StartData, watch: &impl RunWatch) -> Result<SimulationResult, 
         .unwrap_or(processors)
         .clamp(1, pairs.max(1));
 
+    let mut charts = data.chart_plan()?;
+    let rows = charts.take_rows(&data.basis).into_iter();
+    let policies = rows.map(|charts| {
+        Mutex::new(Results {
+            charts,
+            ..Results::default()
+        })
+    });
     let run = Run {
         data,
         trials,
+        policies: policies.collect(),
+        charts: &charts,
         next: AtomicUsize::new(0),
         failed: AtomicUsize::new(usize::MAX),
-        policies: settings.policies.iter().map(|_| Mutex::default()).collect(),
         failure: Mutex::new(None),
         pairs,
     };
@@ -113,10 +123,13 @@ struct Results {
     added: usize,
     // Trials that ended before an earlier one.
     waiting: BTreeMap<usize, ItemSums>,
+    // Has a place for each trial from the start.
+    charts: Charts,
 }
 
 impl Results {
     fn add(&mut self, trial: usize, result: TrialResult) -> Result<(), SimError> {
+        self.charts.record(trial, result.charts);
         self.values.insert(trial, result.values);
         self.waiting.insert(trial, result.items);
         // Dropped after the sum, because the items of all trials need much memory.
@@ -150,6 +163,7 @@ fn panic_text(panic: &(dyn Any + Send)) -> &str {
 
 struct Run<'a> {
     data: &'a StartData,
+    charts: &'a ChartPlan,
     trials: usize,
     pairs: usize,
     next: AtomicUsize,
@@ -187,7 +201,7 @@ impl Run<'_> {
             // The panic of a scoped thread loses its text, so catch it here. The
             // run then fails, and nobody reads what the trial left behind.
             let result = catch_unwind(AssertUnwindSafe(|| {
-                let result = run_trial(self.data, id, &watch)?;
+                let result = run_trial(self.data, self.charts, id, &watch)?;
                 lock(&self.policies[id.policy]).add(trial, result)?;
                 watch.outer.trial_done(id);
                 Ok(())
@@ -230,6 +244,7 @@ impl Run<'_> {
         let mut result = SimulationResult {
             policies: Vec::with_capacity(self.policies.len()),
             item_costs: Vec::new(),
+            charts: Charts::default(),
         };
         for ((policy, results), number) in settings.policies.iter().zip(self.policies).zip(1..) {
             let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -239,6 +254,7 @@ impl Run<'_> {
             });
             let costs = results.sums.costs(&self.data.basis, number);
             result.item_costs.extend(costs);
+            result.charts.append(results.charts);
         }
         Ok(result)
     }
@@ -273,6 +289,7 @@ impl<W: RunWatch> PlanWatch for &PairWatch<'_, W> {
 
 fn run_trial(
     data: &StartData,
+    charts: &ChartPlan,
     id: TrialId,
     watch: &PairWatch<'_, impl RunWatch>,
 ) -> Result<TrialResult, SimError> {
@@ -280,7 +297,7 @@ fn run_trial(
     let policy = &settings.policies[id.policy];
     let inputs = &data.policies[id.policy];
     let world = World::new(inputs.opening.clone())?;
-    let mut ledger = Ledger::new(&data.basis, &world)?;
+    let mut ledger = Ledger::recording(&data.basis, &world, charts)?;
     let mut planner = PolicyPlanner::new(&data.factory, inputs, policy, watch)?;
     let dates: Vec<_> = settings.replan_dates(policy).collect();
     let trial = Trial {

@@ -6,6 +6,8 @@ mod common;
 #[path = "../../wamn-sim/tests/common/mod.rs"]
 mod fake;
 
+use std::io::{BufRead, BufReader};
+use std::process::Child;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -13,6 +15,7 @@ use client::{RUN, call, get, post, service, stop, wait_for_end};
 use fake::{TestResult, keys, new_run, result, result_rows};
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool};
+use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use wamn_sim::{Counters, RunHandle, RunStatus, admit, read_record};
@@ -96,6 +99,27 @@ async fn row_45_one_of_two_starts_runs_and_the_other_gets_409(pool: PgPool) -> T
     Ok(())
 }
 
+/// Waits until the log has this text, then stops the program and returns its log.
+///
+/// The service writes some lines only after the database shows their reason.
+async fn stop_after(mut service: Child, text: String) -> Result<String> {
+    let mut lines = BufReader::new(service.stderr.take().context("stderr")?);
+    let mut reader = spawn_blocking(move || {
+        let mut log = String::new();
+        while !log.contains(&text) && lines.read_line(&mut log)? > 0 {}
+        std::io::Result::Ok(log)
+    });
+    let found = timeout(Duration::from_secs(60), &mut reader).await;
+    // The end of the program also ends a reader that still waits.
+    service.kill()?;
+    service.wait()?;
+    let log = match found {
+        Ok(log) => log,
+        Err(_) => reader.await,
+    };
+    Ok(log??)
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_run_without_its_session_becomes_failed_and_is_in_the_log(pool: PgPool) -> TestResult {
     let barrier = hold_ends(&pool).await?;
@@ -128,9 +152,11 @@ async fn a_run_without_its_session_becomes_failed_and_is_in_the_log(pool: PgPool
         barrier.close().await?;
         anyhow::Ok((id, wait_for_end(&pool, id).await?))
     };
-    let end = work.await;
-    let log = stop(program)?;
-    let (id, status) = end.with_context(|| format!("log: {log}"))?;
+    let (id, status) = match work.await {
+        Ok(end) => end,
+        Err(error) => return Err(error.context(format!("log: {}", stop(program)?)).into()),
+    };
+    let log = stop_after(program, id.to_string()).await?;
     assert_eq!(status, RunStatus::Failed);
     let message = read_record(&pool, id).await?.error_message;
     let message = message.context("message")?;
@@ -337,9 +363,14 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
     assert!(first.get("trials").is_none());
 
     // The trials are read once. A deleted run is still unknown at once.
-    sqlx::query("UPDATE sim_result SET setup_hours = 99")
-        .execute(&pool)
-        .await?;
+    // Nothing can change a finished result, so the test turns its guard off.
+    sqlx::raw_sql(
+        "ALTER TABLE sim_result DISABLE TRIGGER sim_result_write_guard;
+         UPDATE sim_result SET setup_hours = 99;
+         ALTER TABLE sim_result ENABLE TRIGGER sim_result_write_guard",
+    )
+    .execute(&pool)
+    .await?;
     assert_eq!(read().await?, (200, body));
     // The names come from the present catalog, also for a run that was read before.
     let center = async || {

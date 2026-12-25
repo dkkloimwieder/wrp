@@ -2286,6 +2286,911 @@
         ],
         "type": "object"
       },
+      "SimulationMetric": {
+        "additionalProperties": false,
+        "properties": {
+          "available": {
+            "description": "Whether the run can answer the metric. Null without run.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "better": {
+            "description": "The better direction. Null if it depends on the view.",
+            "enum": [
+              "lower",
+              "higher",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "date_basis": {
+            "description": "Meaning of day and week. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Null if the metric has neither.",
+            "enum": [
+              "calendar_day",
+              "need_date",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "dimensions": {
+            "description": "Possible dimensions for by and for filters. With run, only those that this run can answer.",
+            "items": {
+              "enum": [
+                "policy",
+                "condition",
+                "trial",
+                "day",
+                "week",
+                "item",
+                "site",
+                "customer",
+                "order",
+                "line",
+                "work_center",
+                "late_class"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "key": {
+            "enum": [
+              "stock_value",
+              "purchased_value",
+              "assembly_value",
+              "finished_value",
+              "wip_value",
+              "transit_value",
+              "processing_value",
+              "inventory_value",
+              "stock_value_peak",
+              "purchased_value_peak",
+              "assembly_value_peak",
+              "finished_value_peak",
+              "wip_value_peak",
+              "transit_value_peak",
+              "processing_value_peak",
+              "open_late_lines",
+              "lines_due",
+              "lines_on_time",
+              "lines_late",
+              "lines_not_shipped",
+              "missed_lines",
+              "average_days_late",
+              "max_days_late",
+              "days_past_need",
+              "setup_hours",
+              "run_hours",
+              "stop_hours",
+              "load_pct",
+              "output_standard_cost",
+              "job_cost_at_standard",
+              "job_cost_difference",
+              "cause_lot_size",
+              "cause_run_time",
+              "cause_material",
+              "cause_scrap",
+              "cause_source",
+              "cause_source_received",
+              "loss_value",
+              "item_stock_quantity",
+              "item_stock_value"
+            ],
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "reason": {
+            "description": "What the run did not store. Present if at least one dimension is missing.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "required": {
+            "description": "Each of them must be in by, or must have a filter with exactly one value. With run, it contains condition if the run has more than one.",
+            "items": {
+              "enum": [
+                "policy",
+                "condition",
+                "trial",
+                "day",
+                "week",
+                "item",
+                "site",
+                "customer",
+                "order",
+                "line",
+                "work_center",
+                "late_class"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "single_value": {
+            "description": "If one of them has a filter with several values, it must be in by, because their sum is not exact. For example, two work centers can share the stops of one station.",
+            "items": {
+              "enum": [
+                "policy",
+                "condition",
+                "trial",
+                "day",
+                "week",
+                "item",
+                "site",
+                "customer",
+                "order",
+                "line",
+                "work_center",
+                "late_class"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "statistics": {
+            "description": "Possible values of stat.",
+            "items": {
+              "enum": [
+                "mean",
+                "min",
+                "p10",
+                "p25",
+                "p50",
+                "p75",
+                "p90",
+                "max",
+                "sum",
+                "count"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "unit": {
+            "description": "money is the one currency of the catalog. item_unit is the base unit of the item, see details.unit of its member.",
+            "enum": [
+              "money",
+              "days",
+              "hours",
+              "percent",
+              "count",
+              "item_unit"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "available",
+          "better",
+          "date_basis",
+          "description",
+          "dimensions",
+          "key",
+          "label",
+          "reason",
+          "required",
+          "single_value",
+          "statistics",
+          "unit"
+        ],
+        "type": "object"
+      },
+      "SimulationMetricAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "dimensions": {
+            "description": "The dimensions of by in their order.",
+            "items": {
+              "$ref": "#/components/schemas/SimulationMetricDimension"
+            },
+            "type": "array"
+          },
+          "failed": {
+            "description": "The selected policies and conditions without results. They have no rows. A missing row of a count means 0 only for the others.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "condition": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "error_message": {
+                  "type": "string"
+                },
+                "policy": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "condition",
+                "error_message",
+                "policy"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "filters": {
+            "description": "Each other dimension with a filter, for a title.",
+            "items": {
+              "$ref": "#/components/schemas/SimulationMetricDimension"
+            },
+            "type": "array"
+          },
+          "metrics": {
+            "description": "The requested metrics in their order. One answer can mix both meanings of day and week.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "better": {
+                  "description": "The better direction. Null if it depends on the view.",
+                  "enum": [
+                    "lower",
+                    "higher",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "date_basis": {
+                  "description": "Meaning of day and week. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Null if the metric has neither.",
+                  "enum": [
+                    "calendar_day",
+                    "need_date",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "key": {
+                  "enum": [
+                    "stock_value",
+                    "purchased_value",
+                    "assembly_value",
+                    "finished_value",
+                    "wip_value",
+                    "transit_value",
+                    "processing_value",
+                    "inventory_value",
+                    "stock_value_peak",
+                    "purchased_value_peak",
+                    "assembly_value_peak",
+                    "finished_value_peak",
+                    "wip_value_peak",
+                    "transit_value_peak",
+                    "processing_value_peak",
+                    "open_late_lines",
+                    "lines_due",
+                    "lines_on_time",
+                    "lines_late",
+                    "lines_not_shipped",
+                    "missed_lines",
+                    "average_days_late",
+                    "max_days_late",
+                    "days_past_need",
+                    "setup_hours",
+                    "run_hours",
+                    "stop_hours",
+                    "load_pct",
+                    "output_standard_cost",
+                    "job_cost_at_standard",
+                    "job_cost_difference",
+                    "cause_lot_size",
+                    "cause_run_time",
+                    "cause_material",
+                    "cause_scrap",
+                    "cause_source",
+                    "cause_source_received",
+                    "loss_value",
+                    "item_stock_quantity",
+                    "item_stock_value"
+                  ],
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "unit": {
+                  "description": "money is the one currency of the catalog. item_unit is the base unit of the item, see details.unit of its member.",
+                  "enum": [
+                    "money",
+                    "days",
+                    "hours",
+                    "percent",
+                    "count",
+                    "item_unit"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "better",
+                "date_basis",
+                "key",
+                "label",
+                "unit"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "rows": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "by": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "condition": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "customer": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "day": {
+                      "format": "date",
+                      "type": "string"
+                    },
+                    "item": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "late_class": {
+                      "enum": [
+                        "0",
+                        "1",
+                        "2-3",
+                        "4-7",
+                        "8-14",
+                        "15-30",
+                        "over_30",
+                        "not_shipped"
+                      ],
+                      "type": "string"
+                    },
+                    "line": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "order": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "policy": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "site": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "trial": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "week": {
+                      "format": "date",
+                      "type": "string"
+                    },
+                    "work_center": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [],
+                  "type": "object"
+                },
+                "values": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "assembly_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "assembly_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "average_days_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_lot_size": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_material": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_run_time": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_scrap": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_source": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_source_received": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "days_past_need": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "finished_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "finished_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "inventory_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_stock_quantity": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "job_cost_at_standard": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "job_cost_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "lines_due": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "lines_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "lines_not_shipped": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "lines_on_time": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "load_pct": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "loss_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "max_days_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "missed_lines": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "open_late_lines": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "output_standard_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "processing_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "processing_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "purchased_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "purchased_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "run_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "setup_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "stock_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "stop_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "transit_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "transit_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "wip_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "wip_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    }
+                  },
+                  "required": [],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "by",
+                "values"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "statistics": {
+            "description": "Names of the values in each row. With trial in by, only value.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "Rows of all pages.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dimensions",
+          "failed",
+          "filters",
+          "metrics",
+          "rows",
+          "statistics",
+          "total"
+        ],
+        "type": "object"
+      },
+      "SimulationMetricDimension": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "enum": [
+              "policy",
+              "condition",
+              "trial",
+              "day",
+              "week",
+              "item",
+              "site",
+              "customer",
+              "order",
+              "line",
+              "work_center",
+              "late_class"
+            ],
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "members": {
+            "description": "The text of each value on this page. Null for day, week and trial, because the value is the text. late_class always has all classes from early to late.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "details": {
+                  "additionalProperties": true,
+                  "description": "More facts. A policy and a condition have their settings with the names and types of the start request, but without name. An item has unit, and a work center has site. A sales line has order, item, item_name, site, customer, customer_name, need_date, quantity and unit.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "label": {
+                  "description": "Number or name to show. A deleted record has its ID.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Name of the record, if it has one apart from its number.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "value": {
+                  "description": "The value in the rows.",
+                  "type": [
+                    "integer",
+                    "string"
+                  ]
+                }
+              },
+              "required": [
+                "details",
+                "label",
+                "name",
+                "value"
+              ],
+              "type": "object"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "type": {
+            "enum": [
+              "number",
+              "date",
+              "id",
+              "class"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "members",
+          "type"
+        ],
+        "type": "object"
+      },
+      "SimulationMetricError": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "code": {
+            "enum": [
+              "missing_parameter",
+              "unknown_metric",
+              "unknown_dimension",
+              "unknown_statistic",
+              "too_many",
+              "repeated_value",
+              "unsupported_dimension",
+              "missing_dimension",
+              "unsupported_statistic",
+              "statistic_of_one_trial",
+              "unsupported_sort",
+              "not_recorded"
+            ],
+            "type": "string"
+          },
+          "field": {
+            "description": "Name of the parameter.",
+            "type": "string"
+          },
+          "message": {
+            "description": "A sentence for the user.",
+            "type": "string"
+          },
+          "metric": {
+            "description": "The metric that does not support the request.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "allowed",
+          "code",
+          "field",
+          "message",
+          "metric"
+        ],
+        "type": "object"
+      },
+      "SimulationMetricList": {
+        "additionalProperties": false,
+        "properties": {
+          "dimensions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "filters": {
+                  "description": "Names of the parameters.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "key": {
+                  "enum": [
+                    "policy",
+                    "condition",
+                    "trial",
+                    "day",
+                    "week",
+                    "item",
+                    "site",
+                    "customer",
+                    "order",
+                    "line",
+                    "work_center",
+                    "late_class"
+                  ],
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "type": {
+                  "enum": [
+                    "number",
+                    "date",
+                    "id",
+                    "class"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "label",
+                "type",
+                "filters"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "max_dimensions": {
+            "type": "integer"
+          },
+          "max_metrics": {
+            "type": "integer"
+          },
+          "metrics": {
+            "items": {
+              "$ref": "#/components/schemas/SimulationMetric"
+            },
+            "type": "array"
+          },
+          "statistics": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "key": {
+                  "enum": [
+                    "mean",
+                    "min",
+                    "p10",
+                    "p25",
+                    "p50",
+                    "p75",
+                    "p90",
+                    "max",
+                    "sum",
+                    "count"
+                  ],
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "label"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "dimensions",
+          "max_dimensions",
+          "max_metrics",
+          "metrics",
+          "statistics"
+        ],
+        "type": "object"
+      },
+      "SimulationMetricValues": {
+        "additionalProperties": false,
+        "description": "The requested statistics. Numbers are decimal strings, also counts of records. Only trials with a value count. If no trial has one, the numbers are null.",
+        "properties": {
+          "count": {
+            "description": "Trials with a value.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max": {
+            "description": "Highest value of a trial.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mean": {
+            "description": "Mean over the trials, rounded to six decimal places.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "min": {
+            "description": "Lowest value of a trial.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "p10": {
+            "description": "Value at 10 percent. Of n sorted values, the number ceil(0.1 * n).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "p25": {
+            "description": "Value at 25 percent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "p50": {
+            "description": "Value at 50 percent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "p75": {
+            "description": "Value at 75 percent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "p90": {
+            "description": "Value at 90 percent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sum": {
+            "description": "Sum over the trials.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value": {
+            "description": "Value of the trial. Only with trial in by.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
       "SimulationOutcomes": {
         "additionalProperties": false,
         "description": "Number of trials. Each trial is compared with the same trial of the first policy.",
@@ -2700,6 +3605,17 @@
             "description": "First simulated date in the planning time zone.",
             "format": "date",
             "type": "string"
+          },
+          "stock_items": {
+            "description": "Numbers of items whose stock history comes first. The items with the highest sales value in the counted days follow, until the limit of 50000 rows or 2000000 values for all trials. One row is one policy, item, site and week. The run gets a warning if it leaves out an item with sales or a chosen item. Default empty.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "threads": {
             "description": "Threads of the calculation. At most and by default the number of processors of the service. The results do not depend on it.",
@@ -11733,6 +12649,13 @@
             "description": "Decimal without trailing fractional zeros.",
             "type": "string"
           },
+          "condition_name": {
+            "type": "string"
+          },
+          "condition_number": {
+            "description": "Number of the condition from 1, one entry of the world outside of the policies. Every run has only number 1 today.",
+            "type": "integer"
+          },
           "cost_difference": {
             "description": "run_cost minus standard_cost. Null if units is 0.",
             "type": [
@@ -11781,6 +12704,8 @@
           "cause_run_time",
           "cause_scrap",
           "cause_source",
+          "condition_name",
+          "condition_number",
           "cost_difference",
           "item_id",
           "policy_name",
@@ -11841,6 +12766,19 @@
           "cause_source_received": {
             "description": "Decimal without trailing fractional zeros.",
             "type": "string"
+          },
+          "condition_name": {
+            "type": "string"
+          },
+          "condition_number": {
+            "description": "Number of the condition from 1, one entry of the world outside of the policies. Every run has only number 1 today.",
+            "type": "integer"
+          },
+          "extra_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "finished_value_avg": {
             "description": "Decimal without trailing fractional zeros.",
@@ -11964,6 +12902,9 @@
           "cause_scrap",
           "cause_source",
           "cause_source_received",
+          "condition_name",
+          "condition_number",
+          "extra_days",
           "finished_value_avg",
           "finished_value_max",
           "job_cost_at_standard",
@@ -25756,6 +26697,65 @@
         "summary": "Delete simulations with all their results."
       }
     },
+    "/api/simulation/metric": {
+      "get": {
+        "description": "A request for GET /api/simulation/{id}/metric is possible if it follows six rules. It has from 1 to 4 metrics. It has from 1 to 3 dimensions in by, and each metric has all of them and all dimensions of the filters. Each required dimension of a metric is in by or has a filter with exactly one value. A dimension of single_value whose filter has several values is in by. With trial in by, there is no stat. Otherwise each metric has every statistic of stat.",
+        "parameters": [
+          {
+            "description": "ID of a simulation run. The list then has only what this run can answer. A run that is not completed has available false for every metric.",
+            "in": "query",
+            "name": "run",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SimulationMetricList"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "List the metrics of a simulation."
+      }
+    },
     "/api/simulation/run": {
       "post": {
         "description": "One simulation can run in a database at a time. The service checks the settings and counts unsupported data before it answers. Other problems of the data appear later as a failed run.",
@@ -26107,6 +27107,7 @@
       },
       "x-search-columns": {
         "sim_item_cost": [
+          "condition_name",
           "policy_name",
           "item.number",
           "item.base_uom.code",
@@ -26115,6 +27116,7 @@
           "site_location.name"
         ],
         "sim_result": [
+          "condition_name",
           "policy_name"
         ]
       }
@@ -26992,6 +27994,464 @@
           }
         },
         "summary": "Cancel a simulation."
+      }
+    },
+    "/api/simulation/{id}/metric": {
+      "get": {
+        "description": "For each group, the service first calculates one value for each trial and then the statistics over these values. It never calculates a statistic from another statistic. A group without any fact has no row. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. With several metrics, a metric without a fact in the group has 0 for a count or a cost of completed jobs, and null for all others. A record that does not exist gives total 0. A run that is not completed gives 409.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Keys of the metrics with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "metric",
+            "required": true,
+            "schema": {
+              "items": {
+                "enum": [
+                  "stock_value",
+                  "purchased_value",
+                  "assembly_value",
+                  "finished_value",
+                  "wip_value",
+                  "transit_value",
+                  "processing_value",
+                  "inventory_value",
+                  "stock_value_peak",
+                  "purchased_value_peak",
+                  "assembly_value_peak",
+                  "finished_value_peak",
+                  "wip_value_peak",
+                  "transit_value_peak",
+                  "processing_value_peak",
+                  "open_late_lines",
+                  "lines_due",
+                  "lines_on_time",
+                  "lines_late",
+                  "lines_not_shipped",
+                  "missed_lines",
+                  "average_days_late",
+                  "max_days_late",
+                  "days_past_need",
+                  "setup_hours",
+                  "run_hours",
+                  "stop_hours",
+                  "load_pct",
+                  "output_standard_cost",
+                  "job_cost_at_standard",
+                  "job_cost_difference",
+                  "cause_lot_size",
+                  "cause_run_time",
+                  "cause_material",
+                  "cause_scrap",
+                  "cause_source",
+                  "cause_source_received",
+                  "loss_value",
+                  "item_stock_quantity",
+                  "item_stock_value"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Dimensions that separate the rows, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "by",
+            "required": true,
+            "schema": {
+              "items": {
+                "enum": [
+                  "policy",
+                  "condition",
+                  "trial",
+                  "day",
+                  "week",
+                  "item",
+                  "site",
+                  "customer",
+                  "order",
+                  "line",
+                  "work_center",
+                  "late_class"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Statistics over the trials with commas. The default is mean. Not possible with trial in by.",
+            "explode": false,
+            "in": "query",
+            "name": "stat",
+            "required": false,
+            "schema": {
+              "items": {
+                "enum": [
+                  "mean",
+                  "min",
+                  "p10",
+                  "p25",
+                  "p50",
+                  "p75",
+                  "p90",
+                  "max",
+                  "sum",
+                  "count"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "policy",
+            "schema": {
+              "items": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "condition",
+            "schema": {
+              "items": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Calculates the statistics only over these trials.",
+            "explode": false,
+            "in": "query",
+            "name": "trial",
+            "schema": {
+              "items": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "day",
+            "schema": {
+              "items": {
+                "format": "date",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "First date, included.",
+            "in": "query",
+            "name": "day_from",
+            "schema": {
+              "format": "date",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Last date, included.",
+            "in": "query",
+            "name": "day_to",
+            "schema": {
+              "format": "date",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only these weeks. The date of a week is its Monday.",
+            "explode": false,
+            "in": "query",
+            "name": "week",
+            "schema": {
+              "items": {
+                "format": "date",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "First date, included.",
+            "in": "query",
+            "name": "week_from",
+            "schema": {
+              "format": "date",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Last date, included.",
+            "in": "query",
+            "name": "week_to",
+            "schema": {
+              "format": "date",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "item",
+            "schema": {
+              "items": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "site",
+            "schema": {
+              "items": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "customer",
+            "schema": {
+              "items": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "order",
+            "schema": {
+              "items": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "line",
+            "schema": {
+              "items": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "work_center",
+            "schema": {
+              "items": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "late_class",
+            "schema": {
+              "items": {
+                "enum": [
+                  "0",
+                  "1",
+                  "2-3",
+                  "4-7",
+                  "8-14",
+                  "15-30",
+                  "over_30",
+                  "not_shipped"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Dimensions of by, or a metric and a statistic such as missed_lines.mean. With trial in by, the statistic is value. A minus sign in front sorts from high to low. Missing values come last. The default is the order of by.",
+            "explode": false,
+            "in": "query",
+            "name": "sort",
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 1000,
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SimulationMetricAnswer"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "description": "The options or data failed validation.",
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "invalid_data"
+                      ],
+                      "type": "string"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/SimulationMetricError"
+                      },
+                      "type": "array"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "errors",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The request is well formed, but this combination is not possible. The answer lists every fault."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Read metrics of a completed simulation."
       }
     }
   }

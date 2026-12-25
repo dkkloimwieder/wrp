@@ -3,6 +3,7 @@
 mod calls;
 #[path = "../../src/import/catalog.rs"]
 mod catalog;
+mod metric;
 #[path = "../../src/readable.rs"]
 mod readable;
 #[path = "../../src/import/records.rs"]
@@ -115,6 +116,7 @@ fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
             ),
         ],
         "sim_result" => &[
+            ("condition_number", CONDITION),
             (
                 "work_centers",
                 "Hours of each work center in this trial, also of one without work.",
@@ -129,6 +131,7 @@ fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
             ),
         ],
         "sim_item_cost" => &[
+            ("condition_number", CONDITION),
             (
                 "units",
                 "Good units made, bought and transferred, over all trials.",
@@ -254,6 +257,7 @@ fn import_key(table: &catalog::Table, key: &catalog::Unique) -> Value {
     choice
 }
 
+const CONDITION: &str = "Number of the condition from 1, one entry of the world outside of the policies. Every run has only number 1 today.";
 const YIELD: &str = "Good units per 100 units started, as a decimal string above 0 and at most 100. Up to six decimal places. Only a make source can differ from 100. Use 100 for phantom items.";
 
 fn import_row(name: &str, tables: &BTreeMap<String, catalog::Table>, read: &Value) -> Value {

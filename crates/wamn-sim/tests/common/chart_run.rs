@@ -1,0 +1,232 @@
+//! A completed run with five trials whose rows for charts are simple numbers.
+
+#[path = "../../../wamn-mrp/tests/common/mod.rs"]
+pub mod mrp;
+
+use mrp_core::ExtKey;
+use mrp_core::fixture::day;
+use rust_decimal::Decimal;
+use serde_json::json;
+use sim_core::charts::{Charts, DayRow, LineResult, LineRow, SalesLineOwner, SiteDayRow, StockRow};
+use sim_core::result::{PolicyTrials, SimulationResult, TrialValues};
+use sqlx::PgPool;
+use uuid::Uuid;
+use wamn_sim::{Counters, NewRun, RunHandle, admit};
+
+pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Records of the catalog that the rows name.
+#[derive(Debug, Clone)]
+pub struct ChartRun {
+    pub run: Uuid,
+    /// The items `test-gear` and `test-axle`.
+    pub items: [Uuid; 2],
+    /// The sites `test-site` and `test-west`.
+    pub sites: [Uuid; 2],
+    /// Two lines of the order `test-first` for gears, and one of `test-second` for axles.
+    pub lines: [Uuid; 3],
+    pub orders: [Uuid; 2],
+    pub customer: Uuid,
+}
+
+type Trials = [i64; 5];
+
+fn decimals(values: Trials) -> Vec<Decimal> {
+    values.map(Decimal::from).to_vec()
+}
+
+fn key(id: Uuid) -> ExtKey {
+    ExtKey(id.to_string())
+}
+
+/// Days late of a shipped line, or below zero the days of an open line minus one.
+fn results(days: [i16; 5]) -> Vec<LineResult> {
+    let result = |days: i16| match u16::try_from(days) {
+        Ok(days_late) => LineResult::Shipped { days_late },
+        Err(_) => LineResult::NotShipped {
+            open_days: days.unsigned_abs() - 1,
+        },
+    };
+    days.map(result).to_vec()
+}
+
+fn day_row(policy_number: u32, offset: i32, seconds: u32, stock: Trials) -> DayRow {
+    let values = decimals;
+    DayRow {
+        policy_number,
+        day: day(offset),
+        seconds,
+        purchased_value: values(stock),
+        assembly_value: values([0; 5]),
+        finished_value: values([0; 5]),
+        stock_value: values(stock),
+        wip_value: values([1; 5]),
+        transit_value: values([2; 5]),
+        processing_value: values([3; 5]),
+        open_late_lines: vec![0, 1, 1, 1, 2],
+    }
+}
+
+/// Admits a run of two policies with five trials.
+pub async fn begin(pool: &PgPool) -> TestResult<RunHandle> {
+    let policy = |name: &str, combine_days: u32| {
+        json!({"name": name, "replan_days": 1, "combine_days": combine_days,
+               "capacity_limit_pct": "90", "plan_capacity": true})
+    };
+    let new = NewRun {
+        settings: json!({"trials": 5, "policies": [policy("base", 7), policy("combine 30", 30)]}),
+        trials_total: 10,
+        replans_total: 10,
+    };
+    loop {
+        match admit(pool, &new).await {
+            Err(error) if error.is_run_in_progress() => {}
+            run => return Ok(run?),
+        }
+    }
+}
+
+/// Stores the run. Without charts, it is like a run from before their tables.
+pub async fn store(pool: &PgPool, with_charts: bool) -> TestResult<ChartRun> {
+    let f = mrp::Fixture::new(pool.clone()).await?;
+    let west = f.site("west", f.site.subsidiary, 127).await?;
+    let items = [f.item("gear").await?, f.item("axle").await?];
+    let orders = [
+        f.sales_order("first").await?,
+        f.sales_order("second").await?,
+    ];
+    let lines = [
+        f.sales_line(orders[0], 1, items[0], 4, 0, 0).await?,
+        f.sales_line(orders[0], 2, items[0], 5, 0, 0).await?,
+        f.sales_line(orders[1], 1, items[1], 6, 0, 7).await?,
+    ];
+    let sites = [f.site.id, west.id];
+    let line = |policy_number, place: usize, results: [i16; 5]| LineRow {
+        policy_number,
+        sales_order_line_id: key(lines[place]),
+        owner: SalesLineOwner {
+            sales_order_id: key(orders[place / 2]),
+            customer_id: key(f.customer),
+        },
+        item_id: key(items[place / 2]),
+        site_location_id: key(sites[0]),
+        need_date: day(if place == 2 { 7 } else { 0 }),
+        standard_cost: Some(Decimal::from(2)),
+        // The second policy sells ten times as many units.
+        quantity: Decimal::from(4 + place) * Decimal::from(if policy_number == 1 { 1 } else { 10 }),
+        results: self::results(results),
+    };
+    let stock = |policy_number, site: usize, week: i32, seconds, quantity: Trials| StockRow {
+        policy_number,
+        item_id: key(items[0]),
+        site_location_id: key(sites[site]),
+        week: day(week),
+        seconds,
+        standard_cost: Decimal::from(2 + site),
+        quantity: decimals(quantity),
+        empty_seconds: vec![0; 5],
+    };
+    // The stock, then the output, the cost and the scrap of the completed jobs.
+    let site_day = |policy_number, site: usize, (offset, seconds), values: [Trials; 4]| {
+        let [stock, output, cost, scrap] = values.map(decimals);
+        SiteDayRow {
+            policy_number,
+            site_location_id: key(sites[site]),
+            day: day(offset),
+            seconds,
+            stock_value: stock,
+            output_standard_cost: output,
+            job_cost_at_standard: cost,
+            cause_scrap: scrap,
+            shipped_value: vec![Decimal::ONE; 5],
+        }
+    };
+    let dates = [(0, 86_400), (1, 43_200), (7, 86_400)];
+    // Both sites together have the stock of the days.
+    let site_days = |date: (i32, u32), here: [Trials; 4], there: [Trials; 4]| {
+        [
+            site_day(1, 0, date, here),
+            site_day(1, 1, date, there),
+            site_day(2, 0, date, [[60; 5], [0; 5], [0; 5], [0; 5]]),
+            site_day(2, 1, date, [[40; 5], [0; 5], [0; 5], [0; 5]]),
+        ]
+    };
+    let charts = Charts {
+        days: vec![
+            day_row(1, 0, 86_400, [10, 20, 30, 40, 50]),
+            day_row(1, 1, 43_200, [20; 5]),
+            day_row(1, 7, 86_400, [5, 1, 4, 2, 3]),
+            day_row(2, 0, 86_400, [100; 5]),
+            day_row(2, 1, 43_200, [100; 5]),
+            day_row(2, 7, 86_400, [100; 5]),
+        ],
+        site_days: [
+            site_days(
+                dates[0],
+                [
+                    [6, 12, 18, 24, 30],
+                    [100, 110, 120, 130, 140],
+                    [112, 111, 125, 131, 150],
+                    [1, 2, 3, 4, 5],
+                ],
+                [[4, 8, 12, 16, 20], [20; 5], [21; 5], [1; 5]],
+            ),
+            site_days(
+                dates[1],
+                [[15; 5], [10; 5], [8; 5], [-1; 5]],
+                [[5; 5], [0; 5], [0; 5], [0; 5]],
+            ),
+            site_days(
+                dates[2],
+                [[5, 1, 4, 2, 3], [0; 5], [0; 5], [0; 5]],
+                [[0; 5]; 4],
+            ),
+        ]
+        .concat(),
+        lines: vec![
+            line(1, 0, [0, 1, 3, 8, -7]),
+            line(1, 1, [0; 5]),
+            line(1, 2, [0, 2, -1, -1, 40]),
+            line(2, 0, [0; 5]),
+            line(2, 1, [0; 5]),
+            line(2, 2, [0; 5]),
+        ],
+        item_stock: vec![
+            stock(1, 0, 0, 200, [1, 2, 3, 4, 5]),
+            stock(1, 0, 7, 100, [4; 5]),
+            stock(1, 1, 0, 200, [10; 5]),
+            stock(1, 1, 7, 100, [1; 5]),
+        ],
+    };
+    let trial = |number: i64| TrialValues {
+        lines_due: 3,
+        lines_on_time: 3,
+        stock_value_avg: number.into(),
+        stock_value_max: (10 * number).into(),
+        cause_scrap: (-number).into(),
+        ..TrialValues::default()
+    };
+    let policy = |name: &str, first: i64| PolicyTrials {
+        name: name.into(),
+        trials: (first..first + 5).map(trial).collect(),
+    };
+    let result = SimulationResult {
+        policies: vec![policy("base", 1), policy("combine 30", 11)],
+        item_costs: Vec::new(),
+        charts: if with_charts {
+            charts
+        } else {
+            Charts::default()
+        },
+    };
+    let mut run = begin(pool).await?;
+    run.finish(&result, Counters::default()).await?;
+    Ok(ChartRun {
+        run: run.run_id(),
+        items,
+        sites,
+        lines,
+        orders,
+        customer: f.customer,
+    })
+}

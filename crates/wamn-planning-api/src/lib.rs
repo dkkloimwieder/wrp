@@ -121,6 +121,8 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
         )
         .route("/api/simulation/{id}/cancel", post(simulation::cancel))
         .route("/api/simulation/delete", post(simulation::delete))
+        .route("/api/simulation/metric", get(simulation::metric::list))
+        .route("/api/simulation/{id}/metric", get(simulation::metric::read))
         .route("/api/simulation/table/{table}", get(read::simulation_table))
         .route("/api/demo/catalog", get(demo_catalog::get))
         .route("/api/demo/demand", post(demo_demand::post))

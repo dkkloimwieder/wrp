@@ -11,7 +11,9 @@ use std::thread::available_parallelism;
 use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
-use sim_core::settings::{CombineDays, Events, MAX_POLICIES, RunSettings, SettingFault};
+use sim_core::settings::{
+    CombineDays, Events, MAX_POLICIES, MAX_STOCK_ITEMS, RunSettings, SettingFault,
+};
 use sqlx::{PgConnection, PgPool};
 
 use crate::{Error, error};
@@ -60,6 +62,7 @@ enum Shape {
     OneOf(&'static [&'static str]),
     Object(&'static [Field]),
     List(&'static [Field]),
+    Texts,
 }
 
 const fn required(name: &'static str, shape: Shape) -> Field {
@@ -134,6 +137,7 @@ const RUN: &[Field] = &[
     optional("trials", Shape::Whole(1, DAYS)),
     optional("seed", Shape::Whole(0, EXACT)),
     optional("threads", Shape::Whole(1, DAYS)),
+    optional("stock_items", Shape::Texts),
     required("policies", Shape::List(POLICY)),
     optional("events", Shape::Object(EVENTS)),
 ];
@@ -293,6 +297,16 @@ fn read_value(value: &Value, shape: &Shape, path: &str, found: &mut Found) -> Va
             }
             _ => "must be a list".to_owned(),
         },
+        Shape::Texts => match value {
+            Value::Array(entries) => {
+                let read = entries.iter().take(MAX_STOCK_ITEMS + 1).enumerate();
+                let read = read.map(|(index, entry)| {
+                    read_value(entry, &Shape::Text, &format!("{path}[{index}]"), found)
+                });
+                return Value::Array(read.collect());
+            }
+            _ => "must be a list".to_owned(),
+        },
         Shape::Text => match text {
             // PostgreSQL cannot store this character.
             Some(text) if text.contains('\0') => "must not contain a null character".to_owned(),
@@ -346,7 +360,7 @@ fn placeholder(shape: &Shape) -> Value {
         Shape::Flag => json!(false),
         Shape::CombineDays => json!("item"),
         Shape::OneOf(names) => json!(names[0]),
-        Shape::List(_) => json!([]),
+        Shape::List(_) | Shape::Texts => json!([]),
         Shape::Object(fields) => fields
             .iter()
             .filter(|field| field.required)

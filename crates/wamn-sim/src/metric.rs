@@ -1,0 +1,1661 @@
+//! Metrics of a stored run: one registry and the check of a request.
+//!
+//! A new metric is one entry of [METRICS]. The list and the read of the
+//! interface follow from it. For each group of an answer, the read first
+//! calculates one value for each trial and then the statistics over the
+//! trials. So it never calculates a statistic from another statistic.
+
+mod read;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+use serde::Serialize;
+use serde_json::{Map, Value};
+use sim_core::result::{TrialValues, WorkCenterHours};
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+pub use read::{
+    AnswerDimension, AnswerMetric, Cell, FailedCase, KeyValue, Member, MetricAnswer, MetricRow,
+};
+
+use crate::store::{READ_ONLY, STORED_DATA, record};
+use crate::{Error, RunStatus};
+
+/// Most metrics of one request.
+pub const MAX_METRICS: usize = 4;
+/// Most dimensions of one request.
+pub const MAX_DIMENSIONS: usize = 3;
+/// Most rows of one page.
+pub const MAX_METRIC_LIMIT: u32 = 10_000;
+/// Rows of a page without a limit.
+pub const DEFAULT_METRIC_LIMIT: u32 = 1_000;
+
+/// A value that can separate the rows of an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Dimension {
+    /// The number of a policy.
+    Policy,
+    /// The number of a condition, one entry of the world outside of a policy.
+    Condition,
+    /// The number of a trial.
+    Trial,
+    /// A calendar day or the need date.
+    Day,
+    /// The Monday of the calendar week.
+    Week,
+    /// An item.
+    Item,
+    /// A site.
+    Site,
+    /// A customer.
+    Customer,
+    /// A sales order.
+    Order,
+    /// A sales line.
+    Line,
+    /// A work center.
+    WorkCenter,
+    /// A class of days late.
+    LateClass,
+}
+
+impl Dimension {
+    /// All dimensions in the order of the list.
+    pub const ALL: [Self; 12] = [
+        Self::Policy,
+        Self::Condition,
+        Self::Trial,
+        Self::Day,
+        Self::Week,
+        Self::Item,
+        Self::Site,
+        Self::Customer,
+        Self::Order,
+        Self::Line,
+        Self::WorkCenter,
+        Self::LateClass,
+    ];
+
+    /// Returns the key in requests and answers.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Policy => "policy",
+            Self::Condition => "condition",
+            Self::Trial => "trial",
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Item => "item",
+            Self::Site => "site",
+            Self::Customer => "customer",
+            Self::Order => "order",
+            Self::Line => "line",
+            Self::WorkCenter => "work_center",
+            Self::LateClass => "late_class",
+        }
+    }
+
+    /// Returns the text for a user.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Policy => "Policy",
+            Self::Condition => "Condition",
+            Self::Trial => "Trial",
+            Self::Day => "Day",
+            Self::Week => "Week",
+            Self::Item => "Item",
+            Self::Site => "Site",
+            Self::Customer => "Customer",
+            Self::Order => "Sales order",
+            Self::Line => "Sales line",
+            Self::WorkCenter => "Work center",
+            Self::LateClass => "Days late",
+        }
+    }
+
+    /// Returns the type of its values.
+    #[must_use]
+    pub const fn value_type(self) -> DimensionType {
+        match self {
+            Self::Policy | Self::Condition | Self::Trial => DimensionType::Number,
+            Self::Day | Self::Week => DimensionType::Date,
+            Self::LateClass => DimensionType::Class,
+            _ => DimensionType::Id,
+        }
+    }
+
+    /// Returns the names of its filters. The second and third one of a date are its limits.
+    #[must_use]
+    pub const fn filters(self) -> &'static [&'static str] {
+        match self {
+            Self::Policy => &["policy"],
+            Self::Condition => &["condition"],
+            Self::Trial => &["trial"],
+            Self::Day => &["day", "day_from", "day_to"],
+            Self::Week => &["week", "week_from", "week_to"],
+            Self::Item => &["item"],
+            Self::Site => &["site"],
+            Self::Customer => &["customer"],
+            Self::Order => &["order"],
+            Self::Line => &["line"],
+            Self::WorkCenter => &["work_center"],
+            Self::LateClass => &["late_class"],
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|row| row.key() == key)
+    }
+}
+
+/// The type of the values of a dimension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DimensionType {
+    /// A whole number from 1.
+    Number,
+    /// A date.
+    Date,
+    /// The ID of a record.
+    Id,
+    /// One of a few fixed keys.
+    Class,
+}
+
+/// A class of days late.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LateClass {
+    /// Shipped by the end of the need date.
+    OnTime,
+    /// 1 day late.
+    One,
+    /// 2 or 3 days late.
+    UpTo3,
+    /// 4 to 7 days late.
+    UpTo7,
+    /// 8 to 14 days late.
+    UpTo14,
+    /// 15 to 30 days late.
+    UpTo30,
+    /// More than 30 days late.
+    Over30,
+    /// Not shipped at the end of the run.
+    NotShipped,
+}
+
+impl LateClass {
+    /// All classes from early to late.
+    pub const ALL: [Self; 8] = [
+        Self::OnTime,
+        Self::One,
+        Self::UpTo3,
+        Self::UpTo7,
+        Self::UpTo14,
+        Self::UpTo30,
+        Self::Over30,
+        Self::NotShipped,
+    ];
+
+    /// Returns the key in requests and answers.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::OnTime => "0",
+            Self::One => "1",
+            Self::UpTo3 => "2-3",
+            Self::UpTo7 => "4-7",
+            Self::UpTo14 => "8-14",
+            Self::UpTo30 => "15-30",
+            Self::Over30 => "over_30",
+            Self::NotShipped => "not_shipped",
+        }
+    }
+
+    /// Returns the text for a user.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OnTime => "On time",
+            Self::One => "1 day",
+            Self::UpTo3 => "2 to 3 days",
+            Self::UpTo7 => "4 to 7 days",
+            Self::UpTo14 => "8 to 14 days",
+            Self::UpTo30 => "15 to 30 days",
+            Self::Over30 => "More than 30 days",
+            Self::NotShipped => "Not shipped",
+        }
+    }
+
+    /// Reads a class from its key.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|class| class.key() == key)
+    }
+
+    // The days late of a shipped line.
+    fn of_days(days: u32) -> Self {
+        match days {
+            0 => Self::OnTime,
+            1 => Self::One,
+            2..=3 => Self::UpTo3,
+            4..=7 => Self::UpTo7,
+            8..=14 => Self::UpTo14,
+            15..=30 => Self::UpTo30,
+            _ => Self::Over30,
+        }
+    }
+}
+
+/// A statistic over the trials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricStatistic {
+    /// The mean, rounded to six places.
+    Mean,
+    /// The lowest value.
+    Min,
+    /// The value at 10 percent by nearest rank.
+    P10,
+    /// The value at 25 percent by nearest rank.
+    P25,
+    /// The value at 50 percent by nearest rank.
+    P50,
+    /// The value at 75 percent by nearest rank.
+    P75,
+    /// The value at 90 percent by nearest rank.
+    P90,
+    /// The highest value.
+    Max,
+    /// The sum.
+    Sum,
+    /// The number of trials with a value.
+    Count,
+}
+
+impl MetricStatistic {
+    /// All statistics in the order of the list.
+    pub const ALL: [Self; 10] = [
+        Self::Mean,
+        Self::Min,
+        Self::P10,
+        Self::P25,
+        Self::P50,
+        Self::P75,
+        Self::P90,
+        Self::Max,
+        Self::Sum,
+        Self::Count,
+    ];
+
+    /// Returns the key in requests and answers.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Mean => "mean",
+            Self::Min => "min",
+            Self::P10 => "p10",
+            Self::P25 => "p25",
+            Self::P50 => "p50",
+            Self::P75 => "p75",
+            Self::P90 => "p90",
+            Self::Max => "max",
+            Self::Sum => "sum",
+            Self::Count => "count",
+        }
+    }
+
+    /// Returns the text for a user.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mean => "Mean",
+            Self::Min => "Lowest value",
+            Self::P10 => "10 percent",
+            Self::P25 => "25 percent",
+            Self::P50 => "50 percent",
+            Self::P75 => "75 percent",
+            Self::P90 => "90 percent",
+            Self::Max => "Highest value",
+            Self::Sum => "Sum over the trials",
+            Self::Count => "Trials with a value",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|row| row.key() == key)
+    }
+}
+
+/// The unit of a metric.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricUnit {
+    /// The one currency of the catalog.
+    Money,
+    /// Calendar days.
+    Days,
+    /// Decimal hours.
+    Hours,
+    /// Percent, where 100 is the whole.
+    Percent,
+    /// A number of records.
+    Count,
+    /// The base unit of the item.
+    ItemUnit,
+}
+
+/// The direction in which a metric is better.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Better {
+    /// A lower value is better.
+    Lower,
+    /// A higher value is better.
+    Higher,
+}
+
+/// The meaning of the day and the week of a metric.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DateBasis {
+    /// The day of the simulation.
+    CalendarDay,
+    /// The date on which the customer needs the goods.
+    NeedDate,
+}
+
+/// Value columns of `sim_daily`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DayColumn {
+    Purchased,
+    Assembly,
+    Finished,
+    Stock,
+    Wip,
+    Transit,
+    Processing,
+    OpenLateLines,
+}
+
+/// The completed jobs of one group in one trial.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct JobCosts {
+    output: Decimal,
+    at_standard: Decimal,
+    scrap: Decimal,
+}
+
+impl JobCosts {
+    fn difference(&self) -> Option<Decimal> {
+        self.at_standard.checked_sub(self.output)
+    }
+}
+
+/// Results of the sales lines of one group in one trial.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Tally {
+    due: u32,
+    on_time: u32,
+    late: u32,
+    /// Sum of the days late.
+    late_days: u32,
+    most_late: u32,
+    /// Sum of the days late and of the days past the need date of open lines.
+    past_days: u32,
+}
+
+type OfTrial = fn(&TrialValues) -> Option<Decimal>;
+
+/// The place of the values of a metric.
+#[derive(Debug, Clone, Copy)]
+enum Source {
+    /// A column of `sim_result`.
+    Trial(OfTrial),
+    /// The sum of columns of `sim_daily`. Without days, a column of `sim_result` has the average.
+    /// Only the stock value also comes from `sim_site_daily`.
+    Days(Option<OfTrial>, &'static [DayColumn]),
+    /// Sums over the days of `sim_site_daily`. Without days, `sim_result` has the total.
+    Jobs(OfTrial, fn(&JobCosts) -> Option<Decimal>),
+    /// `sim_line_result`. Without lines, a column of `sim_result` has the same value.
+    Lines(Option<OfTrial>, fn(&Tally) -> Option<Decimal>),
+    /// The work centers of `sim_result`. Without them, a column has the total.
+    Centers(Option<OfTrial>, fn(&WorkCenterHours) -> Option<Decimal>),
+    /// `sim_item_stock`, as units or as value.
+    Items { value: bool },
+}
+
+/// One metric that a user can read.
+#[derive(Debug, Clone, Copy)]
+pub struct Metric {
+    /// The key in requests and answers.
+    pub key: &'static str,
+    /// The text for a user.
+    pub label: &'static str,
+    /// The unit of its values.
+    pub unit: MetricUnit,
+    /// What a value means.
+    pub description: &'static str,
+    /// The better direction. Absent if it depends on the view.
+    pub better: Option<Better>,
+    source: Source,
+}
+
+const TRIALS: &[Dimension] = &[Dimension::Policy, Dimension::Condition, Dimension::Trial];
+const DAYS: &[Dimension] = &[
+    Dimension::Policy,
+    Dimension::Condition,
+    Dimension::Trial,
+    Dimension::Day,
+    Dimension::Week,
+];
+const SITE_DAYS: &[Dimension] = &[
+    Dimension::Policy,
+    Dimension::Condition,
+    Dimension::Trial,
+    Dimension::Day,
+    Dimension::Week,
+    Dimension::Site,
+];
+const LINES: &[Dimension] = &[
+    Dimension::Policy,
+    Dimension::Condition,
+    Dimension::Trial,
+    Dimension::Day,
+    Dimension::Week,
+    Dimension::Item,
+    Dimension::Site,
+    Dimension::Customer,
+    Dimension::Order,
+    Dimension::Line,
+];
+const CLASSES: &[Dimension] = &[
+    Dimension::Policy,
+    Dimension::Condition,
+    Dimension::Trial,
+    Dimension::Day,
+    Dimension::Week,
+    Dimension::Item,
+    Dimension::Site,
+    Dimension::Customer,
+    Dimension::Order,
+    Dimension::Line,
+    Dimension::LateClass,
+];
+const CENTERS: &[Dimension] = &[
+    Dimension::Policy,
+    Dimension::Condition,
+    Dimension::Trial,
+    Dimension::WorkCenter,
+];
+const ITEMS: &[Dimension] = &[
+    Dimension::Policy,
+    Dimension::Condition,
+    Dimension::Trial,
+    Dimension::Week,
+    Dimension::Item,
+    Dimension::Site,
+];
+
+const NO_SUM: &[MetricStatistic] = &[
+    MetricStatistic::Mean,
+    MetricStatistic::Min,
+    MetricStatistic::P10,
+    MetricStatistic::P25,
+    MetricStatistic::P50,
+    MetricStatistic::P75,
+    MetricStatistic::P90,
+    MetricStatistic::Max,
+    MetricStatistic::Count,
+];
+
+/// The key of the only average over time that a run stores by site.
+const STOCK_VALUE: &str = "stock_value";
+/// The key of the metric that also counts lines by class of days late.
+const LINES_DUE: &str = "lines_due";
+/// The key of the metric that counts a shared station for each of its work centers.
+const STOP_HOURS: &str = "stop_hours";
+
+impl Metric {
+    /// Returns every dimension that a complete run can answer.
+    #[must_use]
+    pub fn dimensions(&self) -> &'static [Dimension] {
+        match self.source {
+            Source::Trial(_) => TRIALS,
+            Source::Days(..) if self.key == STOCK_VALUE => SITE_DAYS,
+            Source::Days(..) => DAYS,
+            Source::Jobs(..) => SITE_DAYS,
+            // Any other count of lines already selects some classes.
+            Source::Lines(..) if self.key == LINES_DUE => CLASSES,
+            Source::Lines(..) => LINES,
+            Source::Centers(..) => CENTERS,
+            Source::Items { .. } => ITEMS,
+        }
+    }
+
+    /// Returns the dimensions that need a place in the answer or exactly one value.
+    ///
+    /// A run with several conditions also needs one of them, because no answer
+    /// mixes two conditions.
+    #[must_use]
+    pub fn required(&self, several_conditions: bool) -> Vec<Dimension> {
+        let mut required = vec![Dimension::Policy];
+        if several_conditions {
+            required.push(Dimension::Condition);
+        }
+        match self.source {
+            Source::Items { .. } => required.push(Dimension::Item),
+            Source::Centers(None, _) => required.push(Dimension::WorkCenter),
+            _ => {}
+        }
+        required
+    }
+
+    /// Returns the dimensions with values that have no exact sum.
+    ///
+    /// A filter with several values of such a dimension needs the dimension in
+    /// the rows. The stops of two work centers can be those of one station.
+    #[must_use]
+    pub fn single_value(&self) -> &'static [Dimension] {
+        if self.key == STOP_HOURS {
+            &[Dimension::WorkCenter]
+        } else {
+            &[]
+        }
+    }
+
+    /// Whether a group without any fact has zero and not an unknown value.
+    fn is_sum(&self) -> bool {
+        self.unit == MetricUnit::Count || matches!(self.source, Source::Jobs(..))
+    }
+
+    /// Returns the statistics over the trials. Only a number of lines has a sum.
+    #[must_use]
+    pub fn statistics(&self) -> &'static [MetricStatistic] {
+        match self.source {
+            Source::Lines(..) if self.unit == MetricUnit::Count => &MetricStatistic::ALL,
+            _ => NO_SUM,
+        }
+    }
+
+    /// Returns what day and week mean, or nothing if the metric has neither.
+    #[must_use]
+    pub fn date_basis(&self) -> Option<DateBasis> {
+        match self.source {
+            Source::Days(..) | Source::Jobs(..) | Source::Items { .. } => {
+                Some(DateBasis::CalendarDay)
+            }
+            Source::Lines(..) => Some(DateBasis::NeedDate),
+            Source::Trial(_) | Source::Centers(..) => None,
+        }
+    }
+
+    /// Returns the dimensions that a run with these tables can answer.
+    fn recorded(&self, tables: Recorded) -> &'static [Dimension] {
+        let (stored, total) = match self.source {
+            Source::Trial(_) | Source::Centers(..) => return self.dimensions(),
+            // A run records the sites only together with the days.
+            Source::Days(..) if tables.days && !tables.sites => return DAYS,
+            Source::Days(total, _) => (tables.days, total),
+            Source::Jobs(total, _) => (tables.sites, Some(total)),
+            Source::Lines(total, _) => (tables.lines, total),
+            Source::Items { .. } => (tables.items, None),
+        };
+        match (stored, total) {
+            (true, _) => self.dimensions(),
+            (false, Some(_)) => TRIALS,
+            (false, None) => &[],
+        }
+    }
+
+    /// Returns why a run without the table of this metric answers less.
+    fn reason(&self, tables: Recorded) -> &'static str {
+        match self.source {
+            Source::Jobs(..) => "This run has no values by day and site.",
+            Source::Days(..) if tables.days => "This run has no values by site.",
+            Source::Items { .. } => "This run has no stock history of items.",
+            Source::Lines(..) => "This run has no single sales lines.",
+            _ => "This run has no values by day.",
+        }
+    }
+}
+
+const fn metric(
+    key: &'static str,
+    label: &'static str,
+    unit: MetricUnit,
+    better: Option<Better>,
+    source: Source,
+    description: &'static str,
+) -> Metric {
+    Metric {
+        key,
+        label,
+        unit,
+        description,
+        better,
+        source,
+    }
+}
+
+const LOWER: Option<Better> = Some(Better::Lower);
+
+// The average over time of a value at standard cost.
+const fn average(
+    key: &'static str,
+    label: &'static str,
+    total: OfTrial,
+    columns: &'static [DayColumn],
+    description: &'static str,
+) -> Metric {
+    let source = Source::Days(Some(total), columns);
+    metric(key, label, MetricUnit::Money, LOWER, source, description)
+}
+
+const fn trial_money(
+    key: &'static str,
+    label: &'static str,
+    better: Option<Better>,
+    read: OfTrial,
+    description: &'static str,
+) -> Metric {
+    let source = Source::Trial(read);
+    metric(key, label, MetricUnit::Money, better, source, description)
+}
+
+// A sum over the completed jobs.
+const fn job_cost(
+    key: &'static str,
+    label: &'static str,
+    better: Option<Better>,
+    total: OfTrial,
+    read: fn(&JobCosts) -> Option<Decimal>,
+    description: &'static str,
+) -> Metric {
+    let source = Source::Jobs(total, read);
+    metric(key, label, MetricUnit::Money, better, source, description)
+}
+
+const fn hours(
+    key: &'static str,
+    label: &'static str,
+    better: Option<Better>,
+    total: OfTrial,
+    center: fn(&WorkCenterHours) -> Option<Decimal>,
+    description: &'static str,
+) -> Metric {
+    let source = Source::Centers(Some(total), center);
+    metric(key, label, MetricUnit::Hours, better, source, description)
+}
+
+const fn lines(
+    key: &'static str,
+    label: &'static str,
+    better: Option<Better>,
+    total: OfTrial,
+    read: fn(&Tally) -> Option<Decimal>,
+    description: &'static str,
+) -> Metric {
+    let source = Source::Lines(Some(total), read);
+    metric(key, label, MetricUnit::Count, better, source, description)
+}
+
+const fn days_late(
+    key: &'static str,
+    label: &'static str,
+    total: Option<OfTrial>,
+    read: fn(&Tally) -> Option<Decimal>,
+    description: &'static str,
+) -> Metric {
+    let source = Source::Lines(total, read);
+    metric(key, label, MetricUnit::Days, LOWER, source, description)
+}
+
+fn ratio(sum: u32, count: u32) -> Option<Decimal> {
+    Decimal::from(sum).checked_div(count.into())
+}
+
+/// Every metric in the order of the list.
+pub const METRICS: &[Metric] = &[
+    average(
+        STOCK_VALUE,
+        "Stock value",
+        |v| Some(v.stock_value_avg),
+        &[DayColumn::Stock],
+        "Average value of the usable stock at estimated cost.",
+    ),
+    average(
+        "purchased_value",
+        "Stock value of purchased items",
+        |v| Some(v.purchased_value_avg),
+        &[DayColumn::Purchased],
+        "Average value of the usable stock of purchased items at estimated cost.",
+    ),
+    average(
+        "assembly_value",
+        "Stock value of assemblies",
+        |v| Some(v.assembly_value_avg),
+        &[DayColumn::Assembly],
+        "Average value of the usable stock of assemblies that other items use, at estimated cost.",
+    ),
+    average(
+        "finished_value",
+        "Stock value of finished items",
+        |v| Some(v.finished_value_avg),
+        &[DayColumn::Finished],
+        "Average value of the usable stock of finished items at estimated cost.",
+    ),
+    average(
+        "wip_value",
+        "Work in progress",
+        |v| Some(v.wip_value_avg),
+        &[DayColumn::Wip],
+        "Average value of the parts and the finished work of open jobs at estimated cost.",
+    ),
+    average(
+        "transit_value",
+        "Goods in transit",
+        |v| Some(v.transit_value_avg),
+        &[DayColumn::Transit],
+        "Average value of the goods between two sites at estimated cost.",
+    ),
+    average(
+        "processing_value",
+        "Received goods in processing",
+        |v| Some(v.processing_value_avg),
+        &[DayColumn::Processing],
+        "Average value of the received goods that are not usable yet, at estimated cost.",
+    ),
+    average(
+        "inventory_value",
+        "Inventory with work in progress and transit",
+        |v| {
+            v.stock_value_avg
+                .checked_add(v.wip_value_avg)?
+                .checked_add(v.transit_value_avg)?
+                .checked_add(v.processing_value_avg)
+        },
+        &[
+            DayColumn::Stock,
+            DayColumn::Wip,
+            DayColumn::Transit,
+            DayColumn::Processing,
+        ],
+        "Average value of the stock, the work in progress, the goods in transit and the received goods in processing at estimated cost.",
+    ),
+    trial_money(
+        "stock_value_peak",
+        "Highest stock value",
+        LOWER,
+        |v| Some(v.stock_value_max),
+        "Highest value of the usable stock in a trial at estimated cost.",
+    ),
+    trial_money(
+        "purchased_value_peak",
+        "Highest stock value of purchased items",
+        LOWER,
+        |v| Some(v.purchased_value_max),
+        "Highest value of the usable stock of purchased items in a trial at estimated cost.",
+    ),
+    trial_money(
+        "assembly_value_peak",
+        "Highest stock value of assemblies",
+        LOWER,
+        |v| Some(v.assembly_value_max),
+        "Highest value of the usable stock of assemblies in a trial at estimated cost.",
+    ),
+    trial_money(
+        "finished_value_peak",
+        "Highest stock value of finished items",
+        LOWER,
+        |v| Some(v.finished_value_max),
+        "Highest value of the usable stock of finished items in a trial at estimated cost.",
+    ),
+    trial_money(
+        "wip_value_peak",
+        "Highest work in progress",
+        LOWER,
+        |v| Some(v.wip_value_max),
+        "Highest value of the work in progress in a trial at estimated cost.",
+    ),
+    trial_money(
+        "transit_value_peak",
+        "Highest value of goods in transit",
+        LOWER,
+        |v| Some(v.transit_value_max),
+        "Highest value of the goods between two sites in a trial at estimated cost.",
+    ),
+    trial_money(
+        "processing_value_peak",
+        "Highest value of received goods in processing",
+        LOWER,
+        |v| Some(v.processing_value_max),
+        "Highest value of the received goods that are not usable yet in a trial, at estimated cost.",
+    ),
+    metric(
+        "open_late_lines",
+        "Late lines at the end of the day",
+        MetricUnit::Count,
+        LOWER,
+        Source::Days(None, &[DayColumn::OpenLateLines]),
+        "Sales lines that were due and not shipped at the end of a day. Over several days this is the average.",
+    ),
+    lines(
+        LINES_DUE,
+        "Sales lines",
+        None,
+        |v| Some(v.lines_due.into()),
+        |t| Some(t.due.into()),
+        "Sales lines with a need date in the counted days. Day and week are those of the need date.",
+    ),
+    lines(
+        "lines_on_time",
+        "Lines on time",
+        Some(Better::Higher),
+        |v| Some(v.lines_on_time.into()),
+        |t| Some(t.on_time.into()),
+        "Sales lines that shipped by the end of their need date.",
+    ),
+    lines(
+        "lines_late",
+        "Lines shipped late",
+        LOWER,
+        |v| Some(v.lines_late.into()),
+        |t| Some(t.late.into()),
+        "Sales lines that shipped after their need date.",
+    ),
+    lines(
+        "lines_not_shipped",
+        "Lines not shipped",
+        LOWER,
+        |v| Some(v.lines_not_shipped.into()),
+        |t| Some((t.due - t.on_time - t.late).into()),
+        "Sales lines that did not ship before the end of the run.",
+    ),
+    lines(
+        "missed_lines",
+        "Missed lines",
+        LOWER,
+        |v| Some(v.missed_lines().into()),
+        |t| Some((t.due - t.on_time).into()),
+        "Sales lines that shipped late or did not ship.",
+    ),
+    days_late(
+        "average_days_late",
+        "Average days late",
+        Some(|v| v.average_days_late),
+        |t| ratio(t.late_days, t.late),
+        "Average days late of the lines that shipped late. Lines that did not ship are not in it.",
+    ),
+    days_late(
+        "max_days_late",
+        "Most days late",
+        Some(|v| v.max_days_late.map(Decimal::from)),
+        |t| (t.late > 0).then(|| t.most_late.into()),
+        "Highest number of days late of the lines that shipped late. Lines that did not ship are not in it.",
+    ),
+    days_late(
+        "days_past_need",
+        "Days past the need date",
+        None,
+        |t| ratio(t.past_days, t.due),
+        "Average over all lines. A line on time has 0 days. A line that did not ship has the days until the end of the run.",
+    ),
+    hours(
+        "setup_hours",
+        "Setup hours",
+        LOWER,
+        |v| Some(v.setup_hours),
+        |c| Some(c.setup_hours),
+        "Hours of setup.",
+    ),
+    hours(
+        "run_hours",
+        "Run hours",
+        None,
+        |v| Some(v.run_hours),
+        |c| Some(c.run_hours),
+        "Hours of production.",
+    ),
+    hours(
+        STOP_HOURS,
+        "Stop hours",
+        LOWER,
+        |v| Some(v.stop_hours),
+        |c| Some(c.stop_hours),
+        "Hours of station stops. A station of two work centers counts for both of them, but only once in the total.",
+    ),
+    metric(
+        "load_pct",
+        "Load",
+        MetricUnit::Percent,
+        None,
+        Source::Centers(None, |c| c.load_pct),
+        "Setup and run hours in percent of the open hours of a work center.",
+    ),
+    job_cost(
+        "output_standard_cost",
+        "Output at estimated cost",
+        None,
+        |v| Some(v.output_standard_cost),
+        |c| Some(c.output),
+        "Good units of the completed jobs at estimated cost. The day is the one on which the job was completed.",
+    ),
+    job_cost(
+        "job_cost_at_standard",
+        "Cost of completed jobs",
+        None,
+        |v| Some(v.job_cost_at_standard),
+        |c| Some(c.at_standard),
+        "Cost of the completed jobs with parts at estimated cost. The output and the five differences of lot size, run time, material, scrap and source add up to it. The day is the one on which the job was completed.",
+    ),
+    job_cost(
+        "job_cost_difference",
+        "Cost of completed jobs above the estimate",
+        LOWER,
+        |v| v.job_cost_at_standard.checked_sub(v.output_standard_cost),
+        JobCosts::difference,
+        "Cost of the completed jobs minus their output at estimated cost. It is the sum of the five differences of lot size, run time, material, scrap and source. The day is the one on which the job was completed.",
+    ),
+    trial_money(
+        "cause_lot_size",
+        "Cost difference from the lot size",
+        LOWER,
+        |v| Some(v.cause_lot_size),
+        "Cost of the jobs above the estimate, because their lots differ from the normal lot size.",
+    ),
+    trial_money(
+        "cause_run_time",
+        "Cost difference from the run time",
+        LOWER,
+        |v| Some(v.cause_run_time),
+        "Cost of the jobs above the estimate, because the run time differs from the rate of the operation.",
+    ),
+    trial_money(
+        "cause_material",
+        "Cost difference from the material",
+        LOWER,
+        |v| Some(v.cause_material),
+        "Cost of the jobs above the estimate, because the quantity of parts used differs from the plan.",
+    ),
+    job_cost(
+        "cause_scrap",
+        "Cost difference from the scrap",
+        LOWER,
+        |v| Some(v.cause_scrap),
+        |c| Some(c.scrap),
+        "Cost of the jobs above the estimate, because the number of good units differs from the planned yield. The day is the one on which the job was completed.",
+    ),
+    trial_money(
+        "cause_source",
+        "Cost difference from the source",
+        LOWER,
+        |v| Some(v.cause_source),
+        "Cost of the jobs above the estimate, because they used a source that is not the preferred one.",
+    ),
+    trial_money(
+        "cause_source_received",
+        "Cost difference from the source of received goods",
+        LOWER,
+        |v| Some(v.cause_source_received),
+        "Cost of the units bought or received by transfer above the estimate, because their source is not the preferred one. It is not part of the cost of completed jobs.",
+    ),
+    trial_money(
+        "loss_value",
+        "Cost of jobs without good units",
+        LOWER,
+        |v| Some(v.loss_value),
+        "Cost of the completed jobs without a good unit. It is already part of the cost of completed jobs.",
+    ),
+    metric(
+        "item_stock_quantity",
+        "Stock quantity of an item",
+        MetricUnit::ItemUnit,
+        None,
+        Source::Items { value: false },
+        "Average usable units in all demand pools.",
+    ),
+    metric(
+        "item_stock_value",
+        "Stock value of an item",
+        MetricUnit::Money,
+        LOWER,
+        Source::Items { value: true },
+        "Average value of the usable units in all demand pools at estimated cost.",
+    ),
+];
+
+/// Returns the name and the settings of each condition of a run.
+///
+/// A run without a list has one condition with the stored data and the events of the run.
+fn conditions(settings: &Value) -> Vec<(String, Map<String, Value>)> {
+    let entries = settings.get("conditions").and_then(Value::as_array);
+    let entries = entries.into_iter().flatten().filter_map(Value::as_object);
+    let mut conditions: Vec<_> = entries.map(named).collect();
+    if conditions.is_empty() {
+        let events = settings.get("events").cloned().unwrap_or_default();
+        let details = Map::from_iter([("events".to_owned(), events)]);
+        conditions.push((STORED_DATA.to_owned(), details));
+    }
+    conditions
+}
+
+/// Separates the name of a policy or a condition from its other settings.
+fn named(settings: &Map<String, Value>) -> (String, Map<String, Value>) {
+    let mut settings = settings.clone();
+    let name = match settings.remove("name") {
+        Some(Value::String(name)) => name,
+        _ => String::new(),
+    };
+    (name, settings)
+}
+
+/// The tables for charts that have rows of a run.
+#[derive(Debug, Clone, Copy)]
+struct Recorded {
+    days: bool,
+    sites: bool,
+    lines: bool,
+    items: bool,
+}
+
+async fn recorded(db: &mut PgConnection, run: Uuid) -> sqlx::Result<Recorded> {
+    let (days, sites, lines, items) = sqlx::query_as(
+        // A run without due lines has no rows of lines, and zero lines are the right answer.
+        "SELECT EXISTS (SELECT FROM sim_daily WHERE sim_run_id = $1),
+                EXISTS (SELECT FROM sim_site_daily WHERE sim_run_id = $1),
+                EXISTS (SELECT FROM sim_line_result WHERE sim_run_id = $1)
+                    OR NOT EXISTS (SELECT FROM sim_result WHERE sim_run_id = $1 AND lines_due > 0),
+                EXISTS (SELECT FROM sim_item_stock WHERE sim_run_id = $1)",
+    )
+    .bind(run)
+    .fetch_one(db)
+    .await?;
+    Ok(Recorded {
+        days,
+        sites,
+        lines,
+        items,
+    })
+}
+
+/// Everything that a user can choose for [read_metrics].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MetricList {
+    /// All metrics.
+    pub metrics: Vec<ListedMetric>,
+    /// All dimensions.
+    pub dimensions: Vec<ListedDimension>,
+    /// All statistics.
+    pub statistics: Vec<Label>,
+    /// Most metrics of one request.
+    pub max_metrics: usize,
+    /// Most dimensions of one request.
+    pub max_dimensions: usize,
+}
+
+/// A metric of the list.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ListedMetric {
+    /// The key in requests and answers.
+    pub key: &'static str,
+    /// The text for a user.
+    pub label: &'static str,
+    /// The unit of its values.
+    pub unit: MetricUnit,
+    /// What a value means.
+    pub description: &'static str,
+    /// The better direction, or null if it depends on the view.
+    pub better: Option<Better>,
+    /// The meaning of day and week, or null without these dimensions.
+    pub date_basis: Option<DateBasis>,
+    /// Keys of the possible dimensions and filters.
+    pub dimensions: Vec<&'static str>,
+    /// Keys of the dimensions that need a place in the answer or exactly one value.
+    pub required: Vec<&'static str>,
+    /// Keys of the dimensions that need a place in the answer if their filter has several values.
+    pub single_value: Vec<&'static str>,
+    /// Keys of the possible statistics.
+    pub statistics: Vec<&'static str>,
+    /// Whether the run can answer the metric, or null without a run.
+    pub available: Option<bool>,
+    /// What the run did not store.
+    pub reason: Option<String>,
+}
+
+/// A dimension of the list.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ListedDimension {
+    /// The key in requests and answers.
+    pub key: &'static str,
+    /// The text for a user.
+    pub label: &'static str,
+    /// The type of its values.
+    #[serde(rename = "type")]
+    pub value_type: DimensionType,
+    /// Names of its filters.
+    pub filters: &'static [&'static str],
+}
+
+/// A key with its text.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Label {
+    /// The key in requests and answers.
+    pub key: &'static str,
+    /// The text for a user.
+    pub label: &'static str,
+}
+
+fn keys(dimensions: &[Dimension]) -> Vec<&'static str> {
+    dimensions.iter().map(|row| row.key()).collect()
+}
+
+/// Lists all metrics. With a run, only the dimensions that this run can answer.
+///
+/// # Errors
+///
+/// Returns [an unknown run](Error::is_unknown_run) or a database failure.
+pub async fn list_metrics(pool: &PgPool, run: Option<Uuid>) -> Result<MetricList, Error> {
+    // The tables of the run, or its state if it has no results.
+    let mut state = None;
+    let mut several = false;
+    if let Some(id) = run {
+        let mut tx = pool.begin_with(READ_ONLY).await?;
+        let record = record(&mut tx, id).await?;
+        let status = record.status;
+        several = conditions(&record.settings).len() > 1;
+        state = Some(if status == RunStatus::Completed {
+            Ok(recorded(&mut tx, id).await?)
+        } else {
+            Err(status)
+        });
+        tx.commit().await?;
+    }
+    let metrics = METRICS.iter().map(|metric| {
+        let all = metric.dimensions();
+        let (dimensions, reason) = match state {
+            None => (all, None),
+            Some(Err(status)) => (&[][..], Some(status_text(status))),
+            Some(Ok(tables)) => {
+                let found = metric.recorded(tables);
+                let missing = found.len() < all.len();
+                (found, missing.then(|| metric.reason(tables).to_owned()))
+            }
+        };
+        ListedMetric {
+            key: metric.key,
+            label: metric.label,
+            unit: metric.unit,
+            description: metric.description,
+            better: metric.better,
+            date_basis: metric.date_basis(),
+            dimensions: keys(dimensions),
+            required: keys(&metric.required(several)),
+            single_value: keys(metric.single_value()),
+            statistics: metric.statistics().iter().map(|row| row.key()).collect(),
+            available: state.map(|_| !dimensions.is_empty()),
+            reason,
+        }
+    });
+    let dimensions = Dimension::ALL.map(|row| ListedDimension {
+        key: row.key(),
+        label: row.label(),
+        value_type: row.value_type(),
+        filters: row.filters(),
+    });
+    let statistics = MetricStatistic::ALL.map(|row| Label {
+        key: row.key(),
+        label: row.label(),
+    });
+    Ok(MetricList {
+        metrics: metrics.collect(),
+        dimensions: dimensions.into(),
+        statistics: statistics.into(),
+        max_metrics: MAX_METRICS,
+        max_dimensions: MAX_DIMENSIONS,
+    })
+}
+
+/// Returns the sentence for a user about the state of a run.
+#[must_use]
+pub fn status_text(status: RunStatus) -> String {
+    format!("The simulation has status '{}'.", status.name())
+}
+
+/// A request for [read_metrics] with keys that nobody has checked yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MetricRequest {
+    /// Keys of the metrics.
+    pub metrics: Vec<String>,
+    /// Keys of the dimensions that separate the rows.
+    pub by: Vec<String>,
+    /// Keys of the statistics. Absent means the mean.
+    pub statistics: Option<Vec<String>>,
+    /// The values of the dimensions to read.
+    pub filters: MetricFilters,
+    /// Sort keys. A key with `-` in front sorts from high to low.
+    pub sort: Vec<String>,
+    /// Most rows of the answer.
+    pub limit: u32,
+    /// Rows to skip.
+    pub offset: u32,
+}
+
+/// The values of each dimension to read. An absent filter means all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MetricFilters {
+    /// Numbers of policies.
+    pub policy: Option<BTreeSet<u32>>,
+    /// Numbers of conditions.
+    pub condition: Option<BTreeSet<u32>>,
+    /// Numbers of trials.
+    pub trial: Option<BTreeSet<u32>>,
+    /// Days.
+    pub day: DateFilter,
+    /// Mondays of weeks.
+    pub week: DateFilter,
+    /// Records of the dimensions with an ID.
+    pub ids: BTreeMap<Dimension, BTreeSet<Uuid>>,
+    /// Classes of days late.
+    pub late_class: Option<BTreeSet<LateClass>>,
+}
+
+/// Dates to read. All present limits apply together.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DateFilter {
+    /// Single dates.
+    pub list: Option<BTreeSet<NaiveDate>>,
+    /// First date.
+    pub from: Option<NaiveDate>,
+    /// Last date.
+    pub to: Option<NaiveDate>,
+}
+
+impl MetricFilters {
+    /// Returns the name of each filter in use with its dimension and its number of values.
+    ///
+    /// A limit of a date has no number of values.
+    fn used(&self) -> Vec<(&'static str, Dimension, Option<usize>)> {
+        let mut used = Vec::new();
+        for dimension in Dimension::ALL {
+            let names = dimension.filters();
+            let count = match dimension {
+                Dimension::Policy => self.policy.as_ref().map(BTreeSet::len),
+                Dimension::Condition => self.condition.as_ref().map(BTreeSet::len),
+                Dimension::Trial => self.trial.as_ref().map(BTreeSet::len),
+                Dimension::LateClass => self.late_class.as_ref().map(BTreeSet::len),
+                Dimension::Day | Dimension::Week => {
+                    let dates = if dimension == Dimension::Day {
+                        &self.day
+                    } else {
+                        &self.week
+                    };
+                    for (name, limit) in names[1..].iter().zip([dates.from, dates.to]) {
+                        used.extend(limit.map(|_| (*name, dimension, None)));
+                    }
+                    dates.list.as_ref().map(BTreeSet::len)
+                }
+                _ => self.ids.get(&dimension).map(BTreeSet::len),
+            };
+            used.extend(count.map(|count| (names[0], dimension, Some(count))));
+        }
+        used
+    }
+}
+
+/// Why a metric request is well formed but not possible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MetricFault {
+    /// The type of the fault.
+    pub code: MetricFaultCode,
+    /// The name of the parameter.
+    pub field: String,
+    /// The metric that does not support the request.
+    pub metric: Option<String>,
+    /// A sentence for a user.
+    pub message: String,
+    /// The possible keys, if there is a list of them.
+    pub allowed: Option<Vec<String>>,
+}
+
+/// The type of a [MetricFault].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricFaultCode {
+    /// `metric` or `by` is absent.
+    MissingParameter,
+    /// There is no such metric.
+    UnknownMetric,
+    /// There is no such dimension.
+    UnknownDimension,
+    /// There is no such statistic.
+    UnknownStatistic,
+    /// The request has too many metrics or dimensions.
+    TooMany,
+    /// The same key occurs twice.
+    RepeatedValue,
+    /// The metric does not have the dimension.
+    UnsupportedDimension,
+    /// The metric needs a dimension or one value of it.
+    MissingDimension,
+    /// The metric does not have the statistic.
+    UnsupportedStatistic,
+    /// Single trials have no statistic.
+    StatisticOfOneTrial,
+    /// The answer does not contain the sort key.
+    UnsupportedSort,
+    /// The run did not store the values that the request needs.
+    NotRecorded,
+}
+
+impl MetricFaultCode {
+    /// All codes.
+    pub const ALL: [Self; 12] = [
+        Self::MissingParameter,
+        Self::UnknownMetric,
+        Self::UnknownDimension,
+        Self::UnknownStatistic,
+        Self::TooMany,
+        Self::RepeatedValue,
+        Self::UnsupportedDimension,
+        Self::MissingDimension,
+        Self::UnsupportedStatistic,
+        Self::StatisticOfOneTrial,
+        Self::UnsupportedSort,
+        Self::NotRecorded,
+    ];
+}
+
+/// What one sort key compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortKey {
+    /// Position of the dimension in the request.
+    Dimension(usize),
+    /// Position of the metric and of the statistic in the request.
+    Value(usize, usize),
+}
+
+/// A possible request.
+#[derive(Debug, Clone)]
+struct Query {
+    metrics: Vec<&'static Metric>,
+    by: Vec<Dimension>,
+    /// Absent if each row has the values of a single trial.
+    statistics: Option<Vec<MetricStatistic>>,
+    filters: MetricFilters,
+    /// Whether the sort goes from high to low.
+    sort: Vec<(SortKey, bool)>,
+    limit: usize,
+    offset: usize,
+}
+
+struct Faults(Vec<MetricFault>);
+
+impl Faults {
+    fn add(
+        &mut self,
+        code: MetricFaultCode,
+        field: &str,
+        metric: Option<&Metric>,
+        message: String,
+        allowed: Option<Vec<&str>>,
+    ) {
+        let fault = MetricFault {
+            code,
+            field: field.to_owned(),
+            metric: metric.map(|metric| metric.key.to_owned()),
+            message,
+            allowed: allowed.map(|keys| keys.into_iter().map(str::to_owned).collect()),
+        };
+        // Several dimensions of by can have the same reason. A user needs it once.
+        if !self.0.contains(&fault) {
+            self.0.push(fault);
+        }
+    }
+
+    /// Reads a list of keys. An unknown or repeated key is a fault.
+    fn read<T: Copy + PartialEq>(
+        &mut self,
+        field: &str,
+        noun: &str,
+        given: &[String],
+        unknown: MetricFaultCode,
+        all: &[&str],
+        find: impl Fn(&str) -> Option<T>,
+    ) -> Vec<T> {
+        let mut found = Vec::new();
+        for key in given {
+            match find(key) {
+                None => {
+                    let message = format!("There is no {noun} {key}.");
+                    self.add(unknown, field, None, message, Some(all.to_vec()));
+                }
+                Some(value) if found.contains(&value) => {
+                    let message = format!("{field} contains {key} twice.");
+                    self.add(MetricFaultCode::RepeatedValue, field, None, message, None);
+                }
+                Some(value) => found.push(value),
+            }
+        }
+        found
+    }
+
+    fn size(&mut self, field: &str, nouns: &str, given: usize, most: usize, all: &[&str]) {
+        if given == 0 {
+            let message = format!("Add the parameter {field}.");
+            let code = MetricFaultCode::MissingParameter;
+            self.add(code, field, None, message, Some(all.to_vec()));
+        } else if given > most {
+            let message = format!("A request can have at most {most} {nouns}.");
+            self.add(MetricFaultCode::TooMany, field, None, message, None);
+        }
+    }
+}
+
+fn list(keys: &[&str]) -> String {
+    keys.join(", ")
+}
+
+/// Checks a request against the registry, the tables and the conditions of the run.
+fn check(
+    request: &MetricRequest,
+    tables: Recorded,
+    several_conditions: bool,
+) -> Result<Query, Vec<MetricFault>> {
+    let mut faults = Faults(Vec::new());
+    let all_metrics: Vec<_> = METRICS.iter().map(|metric| metric.key).collect();
+    let all_dimensions = keys(&Dimension::ALL);
+    let all_statistics = MetricStatistic::ALL.map(MetricStatistic::key);
+
+    faults.size(
+        "metric",
+        "metrics",
+        request.metrics.len(),
+        MAX_METRICS,
+        &all_metrics,
+    );
+    let places = faults.read(
+        "metric",
+        "metric",
+        &request.metrics,
+        MetricFaultCode::UnknownMetric,
+        &all_metrics,
+        |key| METRICS.iter().position(|metric| metric.key == key),
+    );
+    let metrics: Vec<_> = places.into_iter().map(|place| &METRICS[place]).collect();
+    faults.size(
+        "by",
+        "dimensions",
+        request.by.len(),
+        MAX_DIMENSIONS,
+        &all_dimensions,
+    );
+    let by = faults.read(
+        "by",
+        "dimension",
+        &request.by,
+        MetricFaultCode::UnknownDimension,
+        &all_dimensions,
+        Dimension::from_key,
+    );
+    let given = request.statistics.as_deref().unwrap_or_default();
+    let mut statistics = faults.read(
+        "stat",
+        "statistic",
+        given,
+        MetricFaultCode::UnknownStatistic,
+        &all_statistics,
+        MetricStatistic::from_key,
+    );
+    let single = by.contains(&Dimension::Trial);
+    if single && request.statistics.is_some() {
+        faults.add(
+            MetricFaultCode::StatisticOfOneTrial,
+            "stat",
+            None,
+            "Rows by trial have single values. Remove stat, or remove trial from by.".into(),
+            None,
+        );
+    }
+    if request.statistics.is_none() {
+        statistics.push(MetricStatistic::Mean);
+    }
+
+    let filters = request.filters.used();
+    let grouped = by.iter().map(|row| ("by", *row));
+    let used: Vec<_> = grouped
+        .chain(filters.iter().map(|(name, row, _)| (*name, *row)))
+        .collect();
+    for metric in &metrics {
+        let (possible, stored) = (metric.dimensions(), metric.recorded(tables));
+        for (field, dimension) in &used {
+            let key = dimension.key();
+            if !possible.contains(dimension) {
+                let allowed = keys(possible);
+                let label = metric.label;
+                let message = format!(
+                    "{label} has no dimension {key}. Possible are {}.",
+                    list(&allowed)
+                );
+                let code = MetricFaultCode::UnsupportedDimension;
+                faults.add(code, field, Some(metric), message, Some(allowed));
+            } else if !stored.contains(dimension) {
+                let allowed = keys(stored);
+                let possible = if allowed.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Possible are {}.", list(&allowed))
+                };
+                let message = format!("{}{possible}", metric.reason(tables));
+                let code = MetricFaultCode::NotRecorded;
+                faults.add(code, field, Some(metric), message, Some(allowed));
+            }
+        }
+        let required = metric.required(several_conditions);
+        for dimension in required.iter().chain(metric.single_value()) {
+            let mut filter = filters.iter().filter(|(_, row, _)| row == dimension);
+            let possible = match filter.next() {
+                Some((_, _, count)) => *count == Some(1),
+                None => !required.contains(dimension),
+            };
+            if !possible && !by.contains(dimension) {
+                let key = dimension.key();
+                let name = dimension.label().to_lowercase();
+                let message = format!("Add {key} to by, or select one {name}.");
+                let code = MetricFaultCode::MissingDimension;
+                faults.add(code, key, Some(metric), message, None);
+            }
+        }
+        // Rows of single trials already gave the fault about stat.
+        for statistic in statistics.iter().filter(|_| !single) {
+            if !metric.statistics().contains(statistic) {
+                let allowed: Vec<_> = metric.statistics().iter().map(|row| row.key()).collect();
+                let message = format!(
+                    "{} has no statistic {}. Possible are {}.",
+                    metric.label,
+                    statistic.key(),
+                    list(&allowed)
+                );
+                let code = MetricFaultCode::UnsupportedStatistic;
+                faults.add(code, "stat", Some(metric), message, Some(allowed));
+            }
+        }
+    }
+
+    let statistics = (!single).then_some(statistics);
+    let mut possible = BTreeMap::new();
+    for (place, dimension) in by.iter().enumerate() {
+        possible.insert(dimension.key().to_owned(), SortKey::Dimension(place));
+    }
+    for (place, metric) in metrics.iter().enumerate() {
+        for (number, name) in statistic_names(statistics.as_deref()).iter().enumerate() {
+            let key = format!("{}.{name}", metric.key);
+            possible.insert(key, SortKey::Value(place, number));
+        }
+    }
+    let mut sort = Vec::with_capacity(request.sort.len());
+    for text in &request.sort {
+        let (key, descending) = match text.strip_prefix('-') {
+            Some(key) => (key, true),
+            None => (text.as_str(), false),
+        };
+        match possible.get(key) {
+            Some(found) => sort.push((*found, descending)),
+            None => {
+                let allowed: Vec<_> = possible.keys().map(String::as_str).collect();
+                let message = format!("The answer has no {key} to sort by.");
+                let code = MetricFaultCode::UnsupportedSort;
+                faults.add(code, "sort", None, message, Some(allowed));
+            }
+        }
+    }
+    if !faults.0.is_empty() {
+        return Err(faults.0);
+    }
+    Ok(Query {
+        metrics,
+        by,
+        statistics,
+        filters: request.filters.clone(),
+        sort,
+        limit: usize::try_from(request.limit).unwrap_or(usize::MAX),
+        offset: usize::try_from(request.offset).unwrap_or(usize::MAX),
+    })
+}
+
+/// Returns the names of the values in a row of the answer.
+fn statistic_names(statistics: Option<&[MetricStatistic]>) -> Vec<&'static str> {
+    match statistics {
+        Some(rows) => rows.iter().map(|row| row.key()).collect(),
+        None => vec!["value"],
+    }
+}
+
+/// Reads metrics of a completed run.
+///
+/// # Errors
+///
+/// Returns [an unknown run](Error::is_unknown_run),
+/// [a run without results](Error::is_run_without_results),
+/// [a request that is not possible](Error::is_invalid_metric_request) with
+/// [every fault](Error::metric_faults), or a database failure.
+pub async fn read_metrics(
+    pool: &PgPool,
+    run: Uuid,
+    request: &MetricRequest,
+) -> Result<MetricAnswer, Error> {
+    // All reads must see the same state of the catalog.
+    let mut tx = pool.begin_with(READ_ONLY).await?;
+    let record = record(&mut tx, run).await?;
+    if record.status != RunStatus::Completed {
+        return Err(crate::error::run_without_results(run, record.status));
+    }
+    let tables = recorded(&mut tx, run).await?;
+    let several = conditions(&record.settings).len() > 1;
+    let query = check(request, tables, several).map_err(crate::error::invalid_metric_request)?;
+    let answer = read::answer(&mut tx, &record, query).await?;
+    tx.commit().await?;
+    Ok(answer)
+}

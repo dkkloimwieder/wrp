@@ -12,6 +12,8 @@ use mrp_core::ExtKey;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
+use crate::charts::{Charts, LineResult};
+
 // Decimal columns have the type numeric(24,6).
 const STORED_SCALE: u32 = 6;
 const STORED_LIMIT: Decimal = Decimal::from_parts(2_808_348_672, 232_830_643, 0, false, 0);
@@ -157,6 +159,8 @@ pub struct SimulationResult {
     pub policies: Vec<PolicyTrials>,
     /// One entry for each policy, item and site, in any order.
     pub item_costs: Vec<ItemCost>,
+    /// Values of the days, sales lines and weeks for charts.
+    pub charts: Charts,
 }
 
 /// The values of all trials of one policy.
@@ -355,12 +359,14 @@ pub fn round_stored(value: Decimal) -> Decimal {
 /// no policy, an empty or repeated policy name, no trial, policies with a
 /// different number of trials, sales lines that do not add up, days without
 /// a line that they describe, a trial with other or repeated work centers, a
-/// value without a place in its column, or an
+/// value without a place in its column, an
 /// item cost with a wrong policy number, a repeated key, negative units or a
-/// run cost that does not agree with the units.
+/// run cost that does not agree with the units, or a row of the charts with a
+/// wrong policy number, a repeated key or another number of trials.
 pub fn validate(result: &SimulationResult) -> Result<(), ResultError> {
     validate_trials(&result.policies)?;
-    validate_items(result)
+    validate_items(result)?;
+    validate_charts(result).map_err(fault)
 }
 
 /// Checks the policies and trials as [validate] does, without the item costs.
@@ -505,6 +511,116 @@ fn validate_items(result: &SimulationResult) -> Result<(), ResultError> {
             ("cause_parts_cost", cost.cause_parts_cost),
         ] {
             check_range(name, value).map_err(|text| fault(format!("{place}: {text}")))?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_charts(result: &SimulationResult) -> Result<(), String> {
+    let trials = result.policies.first().map_or(0, |p| p.trials.len());
+    let check = |place: &str, policy_number: u32, counts: &[usize]| {
+        let known = usize::try_from(policy_number)
+            .is_ok_and(|number| (1..=result.policies.len()).contains(&number));
+        if !known {
+            return Err(format!("{place}: unknown policy number {policy_number}"));
+        }
+        match counts.iter().find(|count| **count != trials) {
+            Some(count) => Err(format!("{place} has {count} values for {trials} trials")),
+            None => Ok(()),
+        }
+    };
+    let Charts {
+        days,
+        site_days,
+        lines,
+        item_stock,
+    } = &result.charts;
+    let mut keys = BTreeSet::new();
+    for row in days {
+        let place = format!("policy {}, day {}", row.policy_number, row.day);
+        let columns = [
+            ("purchased_value", &row.purchased_value),
+            ("assembly_value", &row.assembly_value),
+            ("finished_value", &row.finished_value),
+            ("stock_value", &row.stock_value),
+            ("wip_value", &row.wip_value),
+            ("transit_value", &row.transit_value),
+            ("processing_value", &row.processing_value),
+        ];
+        let mut counts: Vec<_> = columns.iter().map(|(_, values)| values.len()).collect();
+        counts.push(row.open_late_lines.len());
+        check(&place, row.policy_number, &counts)?;
+        for (name, values) in columns {
+            for value in values {
+                check_range(name, *value).map_err(|text| format!("{place}: {text}"))?;
+            }
+        }
+        if !keys.insert((row.policy_number, row.day)) {
+            return Err(format!("{place} occurs twice"));
+        }
+    }
+    let mut keys = BTreeSet::new();
+    for row in site_days {
+        let site = &row.site_location_id;
+        let place = format!(
+            "policy {}, site {}, day {}",
+            row.policy_number, site.0, row.day
+        );
+        let columns = [
+            ("stock_value", &row.stock_value),
+            ("output_standard_cost", &row.output_standard_cost),
+            ("job_cost_at_standard", &row.job_cost_at_standard),
+            ("cause_scrap", &row.cause_scrap),
+            ("shipped_value", &row.shipped_value),
+        ];
+        check(
+            &place,
+            row.policy_number,
+            &columns.map(|(_, values)| values.len()),
+        )?;
+        for (name, values) in columns {
+            for value in values {
+                check_range(name, *value).map_err(|text| format!("{place}: {text}"))?;
+            }
+        }
+        if !keys.insert((row.policy_number, site, row.day)) {
+            return Err(format!("{place} occurs twice"));
+        }
+    }
+    let mut keys = BTreeSet::new();
+    for row in lines {
+        let id = &row.sales_order_line_id;
+        let place = format!("policy {}, sales line {}", row.policy_number, id.0);
+        check(&place, row.policy_number, &[row.results.len()])?;
+        check_range("quantity", row.quantity).map_err(|text| format!("{place}: {text}"))?;
+        for result in &row.results {
+            let (LineResult::Shipped { days_late: days }
+            | LineResult::NotShipped { open_days: days }) = result;
+            if i16::try_from(*days).is_err() {
+                return Err(format!("{place}: {days} days are too many"));
+            }
+        }
+        if !keys.insert((row.policy_number, id)) {
+            return Err(format!("{place} occurs twice"));
+        }
+    }
+    let mut keys = BTreeSet::new();
+    for row in item_stock {
+        let (item, site) = (&row.item_id, &row.site_location_id);
+        let place = format!(
+            "policy {}, item {}, site {}, week {}",
+            row.policy_number, item.0, site.0, row.week
+        );
+        let counts = [row.quantity.len(), row.empty_seconds.len()];
+        check(&place, row.policy_number, &counts)?;
+        if let Some(empty) = row.empty_seconds.iter().find(|n| **n > row.seconds) {
+            return Err(format!("{place}: {empty} empty seconds of {}", row.seconds));
+        }
+        for value in &row.quantity {
+            check_range("quantity", *value).map_err(|text| format!("{place}: {text}"))?;
+        }
+        if !keys.insert((row.policy_number, item, site, row.week)) {
+            return Err(format!("{place} occurs twice"));
         }
     }
     Ok(())

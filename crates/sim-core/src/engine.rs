@@ -534,7 +534,8 @@ impl<'a, P: Planner, O: Observer> Engine<'a, P, O> {
         } = *factory;
         // PostgreSQL uses the later of two midnights, so the plans do too.
         let midnight = |date| Ok::<_, SimError>(clock.day(date)?.local.start_at);
-        let end_at = midnight(trial.end_date)?;
+        // The counted days end at the first midnight, as the dates of the clock do.
+        let end_at = clock.day(trial.end_date)?.first_midnight_at;
         let mut replans = Vec::with_capacity(trial.replan_dates.len());
         for &date in trial.replan_dates {
             replans.push((midnight(date)?, date));

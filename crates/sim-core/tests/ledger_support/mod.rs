@@ -14,6 +14,7 @@ use sim_core::SimError;
 use sim_core::assign::NewPlan;
 use sim_core::basis::{CostBasis, Period, StationCalendar};
 use sim_core::calendar::SimClock;
+use sim_core::charts::{ChartInput, ChartPlan, SalesLineOwner};
 use sim_core::fixture::{clock, lot, need, part, settings};
 use sim_core::ids::{JobId, NeedKey, SaleId, SupplyKey, TransferId, WorkRef};
 use sim_core::ledger::{Ledger, TrialResult};
@@ -186,15 +187,46 @@ impl Catalog {
 
     /// Prepares the costs for a run of some days with an uncounted part before them.
     pub fn basis(self, warm_up_days: u32, days: u32) -> (CostBasis, SimClock) {
-        let (snapshot, costs, input, stations) = self.finish();
         let clock = clock(warm_up_days + days + 1, &[]);
+        (self.basis_with(&clock, warm_up_days, days), clock)
+    }
+
+    /// Prepares the costs for a run with another clock.
+    pub fn basis_with(self, clock: &SimClock, warm_up_days: u32, days: u32) -> CostBasis {
+        let (snapshot, costs, input, stations) = self.finish();
         let mut settings = settings(days, &["base"]);
         settings.warm_up_days = warm_up_days;
-        let period = Period::new(&clock, &settings).unwrap();
-        let basis =
-            CostBasis::new(&snapshot, &input.unit_costs, &costs, &stations, period).unwrap();
-        (basis, clock)
+        let period = Period::new(clock, &settings).unwrap();
+        CostBasis::new(&snapshot, &input.unit_costs, &costs, &stations, period).unwrap()
     }
+}
+
+/// Plans the charts of one policy with one trial.
+pub fn chart_plan(
+    basis: &CostBasis,
+    clock: &SimClock,
+    sales: &[OpenSale],
+    stock_items: &[&PoolNodeKey],
+) -> ChartPlan {
+    let owners = sales.iter().map(|sale| {
+        let owner = SalesLineOwner {
+            sales_order_id: key("order"),
+            customer_id: key("customer"),
+        };
+        (sale.line.clone(), owner)
+    });
+    ChartPlan::new(&ChartInput {
+        clock,
+        basis,
+        trials: 1,
+        sales: vec![sales],
+        owners: &owners.collect(),
+        stock_items: stock_items
+            .iter()
+            .map(|node| node.item_id.clone())
+            .collect(),
+    })
+    .unwrap()
 }
 
 /// The work of one job.
@@ -223,6 +255,18 @@ impl<'a> Factory<'a> {
         sales: Vec<OpenSale>,
         stations: &[&str],
     ) -> Self {
+        Self::with_charts(basis, None, stock, purchases, sales, stations)
+    }
+
+    /// Records the charts if there is a plan.
+    pub fn with_charts(
+        basis: &'a CostBasis,
+        charts: Option<&'a ChartPlan>,
+        stock: &[(&PoolNodeKey, &str)],
+        purchases: Vec<OpenPurchase>,
+        sales: Vec<OpenSale>,
+        stations: &[&str],
+    ) -> Self {
         let stock = stock.iter().map(|(node, n)| ((*node).clone(), d(n)));
         let world = World::new(Opening {
             stock: stock.collect(),
@@ -231,7 +275,11 @@ impl<'a> Factory<'a> {
             stations: stations.iter().map(|name| station(name)).collect(),
         })
         .unwrap();
-        let ledger = Ledger::new(basis, &world).unwrap();
+        let ledger = match charts {
+            Some(charts) => Ledger::recording(basis, &world, charts),
+            None => Ledger::new(basis, &world),
+        };
+        let ledger = ledger.unwrap();
         Self {
             world,
             ledger,

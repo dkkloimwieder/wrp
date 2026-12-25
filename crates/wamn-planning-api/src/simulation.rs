@@ -1,4 +1,6 @@
-//! Start, list, detail, cancel and delete of factory simulations.
+//! Start, list, detail, cancel, delete and metrics of factory simulations.
+pub(crate) mod metric;
+
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, PoisonError},
@@ -94,6 +96,11 @@ impl From<wamn_sim::Error> for Error {
             )
         } else if error.is_unknown_run() {
             Self::new(StatusCode::NOT_FOUND, "Unknown run.")
+        } else if error.is_invalid_metric_request() {
+            let faults = error.metric_faults();
+            refused("The request has", faults.len(), "error", json!(faults))
+        } else if let Some(status) = error.run_without_results() {
+            Self::new(StatusCode::CONFLICT, wamn_sim::metric::status_text(status))
         } else {
             Self::from_source(error)
         }

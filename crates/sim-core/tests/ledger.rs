@@ -9,13 +9,14 @@
 
 mod ledger_support;
 
-use ledger_support::{Catalog, Factory, HOUR, Work, assert_near, assert_six, d, key};
+use ledger_support::{Catalog, Factory, HOUR, Work, assert_near, assert_six, chart_plan, d, key};
 use mrp_core::fixture::day;
 use mrp_core::{ExtKey, PoolNodeKey};
 use proptest::{collection::vec, proptest};
 use rust_decimal::Decimal;
 use sim_core::basis::CostBasis;
 use sim_core::calendar::SimClock;
+use sim_core::charts::{Charts, SiteDayValues};
 use sim_core::fixture::{DAY_S, purchase, sale};
 use sim_core::ids::{PurchaseId, SupplyKey};
 use sim_core::ledger::{ItemSums, ItemTotals, Ledger, TrialResult};
@@ -260,6 +261,7 @@ fn row_31_the_plant_total_leaves_out_the_cost_of_lower_levels() {
             trials: vec![v.clone()],
         }],
         item_costs,
+        charts: Charts::default(),
     };
     // 18 A, then 9 B and 7 B.
     let units = result.item_costs.iter().map(|row| row.units);
@@ -549,6 +551,74 @@ fn results_before_the_end_of_the_warm_up_do_not_count() {
     // But only the hours of the counted day count.
     assert_eq!(trial.values.run_hours, d("3"));
     assert_eq!(trial.values.work_centers[0].work_center_id, key("W"));
+}
+
+#[test]
+fn costs_count_at_the_site_on_the_day_of_the_end() {
+    let example = example_for(1, 3);
+    let sales = vec![
+        sale("1", &example.a, 2, 0),
+        sale("2", &example.a, 3, 2),
+        sale("3", &example.a_west, 1, 2),
+    ];
+    let mut plan = chart_plan(&example.basis, &example.clock, &sales, &[]);
+    let stock = [
+        (&example.a, "10"),
+        (&example.p, "150"),
+        (&example.a_west, "5"),
+    ];
+    let mut factory = Factory::with_charts(
+        &example.basis,
+        Some(&plan),
+        &stock,
+        Vec::new(),
+        sales,
+        &["W"],
+    );
+    // Job 4 works 0.7 hours and has no good unit. Job 1 works 1.65 hours.
+    let loss_s = 2_520;
+    // These two end with the warm-up, so they do not count.
+    factory.at(DAY_S - loss_s);
+    example.job(&mut factory, 4);
+    factory.ship(0);
+    // An end exactly at midnight belongs to the day before.
+    factory.at(2 * DAY_S - loss_s);
+    example.job(&mut factory, 4);
+    factory.ship(2);
+    example.job(&mut factory, 1);
+    factory.ship(1);
+    factory.at(4 * DAY_S - loss_s);
+    example.job(&mut factory, 4);
+
+    let TrialResult { values, charts, .. } = factory.finish(&example.clock);
+    let rows = plan.take_rows(&example.basis).remove(0).site_days;
+    let cells = |read: fn(&SiteDayValues) -> Decimal, site: &PoolNodeKey| {
+        let days = rows.iter().zip(&charts.site_days);
+        let days = days.filter(|(row, _)| row.site_location_id == site.site_location_id);
+        days.map(|(_, day)| read(day)).collect::<Vec<_>>()
+    };
+    // 18 units of 17.010526. The planned yield of 4 units is 3.8, all of them scrap.
+    let here = &example.a;
+    let output = cells(|day| day.output_standard_cost, here);
+    assert_eq!(output, [d("0"), d("306.189474"), d("0")]);
+    let cost = cells(|day| day.job_cost_at_standard, here);
+    assert_eq!(cost, [d("88.64"), d("296"), d("88.64")]);
+    let scrap = cells(|day| day.cause_scrap, here);
+    assert_eq!(scrap, [d("64.64"), d("17.010526"), d("64.64")]);
+    let shipped = cells(|day| day.shipped_value, here);
+    assert_eq!(shipped, [d("0"), d("51.031579"), d("0")]);
+    let zero = [Decimal::ZERO; 3];
+    let there = &example.a_west;
+    assert_eq!(cells(|day| day.output_standard_cost, there), zero);
+    assert_eq!(cells(|day| day.job_cost_at_standard, there), zero);
+    let shipped = cells(|day| day.shipped_value, there);
+    assert_eq!(shipped, [d("18.5"), d("0"), d("0")]);
+    let stock = cells(|day| day.stock_value, there);
+    assert_eq!(stock, [d("92.5"), d("74"), d("74")]);
+
+    assert_six(values.output_standard_cost, "306.189474", "output");
+    assert_six(values.job_cost_at_standard, "473.28", "cost of the jobs");
+    assert_six(values.cause_scrap, "146.290526", "scrap");
 }
 
 #[test]

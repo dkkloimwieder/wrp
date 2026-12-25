@@ -24,6 +24,7 @@ use sim_core::SimError;
 use sim_core::assign::{NewPlan, RouteLine, Routes};
 use sim_core::basis::{CostBasis, Period, StationCalendar};
 use sim_core::calendar::{ClockDay, SimClock};
+use sim_core::charts::SalesLineOwner;
 use sim_core::engine::{
     Factory, Names, NoObserver, Observer, Planner, RandomEvents, TrialPlan, simulate,
 };
@@ -477,8 +478,17 @@ impl Plant {
         });
         let resources = self.schedule.resources.iter();
         prepared.inputs.opening.stations = resources.map(|row| row.id.clone()).collect();
+        let owners = self.opening.sales.iter().map(|sale| {
+            let owner = SalesLineOwner {
+                sales_order_id: ExtKey(format!("order of {}", sale.line.0)),
+                customer_id: ExtKey("customer".into()),
+            };
+            (sale.line.clone(), owner)
+        });
+        let owners = owners.collect();
         let inputs = Arc::new(prepared.inputs);
         StartData {
+            owners,
             policies: settings.policies.iter().map(|_| inputs.clone()).collect(),
             settings,
             factory: prepared.factory,

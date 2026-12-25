@@ -18,6 +18,7 @@ use crate::SimError;
 use crate::basis::{CostBasis, MakeBasis, per, plus, round_value, times};
 use crate::calendar::SimClock;
 use crate::causes::{self, Causes, JobCost};
+use crate::charts::{ChartPlan, Recorder, TrialCharts};
 use crate::engine::Observer;
 use crate::error;
 use crate::ids::{JobId, PurchaseId, SaleId, SupplyKey, TransferId};
@@ -154,6 +155,8 @@ pub struct TrialResult {
     pub values: TrialValues,
     /// Every item that a job, a purchase or a transfer supplied.
     pub items: ItemSums,
+    /// What the plan of the charts records, empty without a plan.
+    pub charts: TrialCharts,
 }
 
 /// Sums over the completed jobs of the counted days.
@@ -203,10 +206,11 @@ pub struct Ledger<'a> {
     // One entry for each place of the basis.
     books: Vec<Book>,
     totals: Totals,
-    stats: Stats,
+    stats: Stats<'a>,
     items: ItemSums,
     jobs: Jobs,
     source_received: Decimal,
+    recorder: Option<Recorder<'a>>,
 }
 
 impl<'a> Ledger<'a> {
@@ -218,14 +222,39 @@ impl<'a> Ledger<'a> {
     /// standard cost, or if an open purchase has no unit cost. Also fails if
     /// a sum is too large.
     pub fn new(basis: &'a CostBasis, world: &World) -> Result<Self, SimError> {
+        Self::open(basis, world, None)
+    }
+
+    /// Opens the books as [Self::new] does and records the rows of the charts.
+    ///
+    /// The plan must come from the same basis and from the sales of this world.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [Self::new].
+    pub fn recording(
+        basis: &'a CostBasis,
+        world: &World,
+        charts: &'a ChartPlan,
+    ) -> Result<Self, SimError> {
+        Self::open(basis, world, Some(charts))
+    }
+
+    fn open(
+        basis: &'a CostBasis,
+        world: &World,
+        charts: Option<&'a ChartPlan>,
+    ) -> Result<Self, SimError> {
+        let day_ends = charts.map(ChartPlan::day_ends).unwrap_or_default();
         let mut ledger = Self {
             basis,
             books: vec![Book::default(); basis.places().len()],
             totals: Totals::default(),
-            stats: Stats::new(basis),
+            stats: Stats::new(basis, day_ends),
             items: ItemSums::default(),
             jobs: Jobs::default(),
             source_received: Decimal::ZERO,
+            recorder: charts.map(Recorder::new),
         };
         let mut opening = BTreeMap::<_, Decimal>::new();
         for (node, balance) in world.stock().iter() {
@@ -310,6 +339,9 @@ impl<'a> Ledger<'a> {
             self.at_standard(place, units)?,
             self.at_standard(place, before)?,
         )?;
+        if let Some(recorder) = &mut self.recorder {
+            recorder.stock(place, before, change, self.stats.now())?;
+        }
         let group = self.basis.places()[place].group;
         self.stats.held_mut().change(Holding::Stock(group), change)
     }
@@ -572,9 +604,15 @@ impl<'a> Ledger<'a> {
             let place = self.basis.position(&job.node)?;
             let preferred = self.standard(place);
             let causes = causes::of_job((source, make), preferred, job.start_qty, good, &cost)?;
+            let output = times(good, preferred)?;
+            let at_standard = cost.at_standard()?;
+            if let Some(recorder) = &mut self.recorder {
+                let values = [output, at_standard, causes.scrap];
+                recorder.job(place, values, self.stats.now())?;
+            }
             let jobs = &mut self.jobs;
-            jobs.output = plus(jobs.output, times(good, preferred)?)?;
-            jobs.at_standard = plus(jobs.at_standard, cost.at_standard()?)?;
+            jobs.output = plus(jobs.output, output)?;
+            jobs.at_standard = plus(jobs.at_standard, at_standard)?;
             jobs.causes.add(&causes)?;
             if good.is_zero() {
                 jobs.losses = add(jobs.losses, value)?;
@@ -602,6 +640,12 @@ impl<'a> Ledger<'a> {
         let now = self.stats.now();
         let value = world.ship(sale, now, |node, units| self.take(node, units))?;
         self.totals.shipped = add(self.totals.shipped, value)?;
+        if let Some(recorder) = &mut self.recorder {
+            let order = &world.sales()[sale.0].order;
+            let place = self.basis.position(&order.node)?;
+            let standard = self.basis.places()[place].standard;
+            recorder.shipment(place, times(order.quantity, standard)?, now)?;
+        }
         Ok(value)
     }
 
@@ -763,10 +807,18 @@ impl<'a> Ledger<'a> {
             ..TrialValues::default()
         };
         self.stats.fill(self.basis, &mut values)?;
-        stats::count_sales(world.sales(), clock, period, &mut values)?;
+        let lines = stats::count_sales(world.sales(), clock, period, &mut values)?;
+        let charts = match self.recorder {
+            Some(recorder) => {
+                let units = |place: usize| self.books[place].units;
+                recorder.finish(self.stats.days(), &lines, units, period.end_at())?
+            }
+            None => TrialCharts::default(),
+        };
         Ok(TrialResult {
             values,
             items: self.items,
+            charts,
         })
     }
 }

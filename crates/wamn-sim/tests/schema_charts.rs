@@ -1,0 +1,431 @@
+//! The tables for charts: arrays of trials, their rules and the guards of finished runs.
+
+#![expect(clippy::expect_used, reason = "a failed step stops the test")]
+
+mod common;
+
+use chrono::NaiveDate;
+use common::{Keys, TestResult, keys, new_run, result, result_rows, trial};
+use mrp_core::ExtKey;
+use rust_decimal::Decimal;
+use sim_core::charts::{Charts, DayRow, LineResult, LineRow, SalesLineOwner, SiteDayRow, StockRow};
+use sim_core::fixture::date;
+use sim_core::result::SimulationResult;
+use sqlx::{AssertSqlSafe, PgPool};
+use uuid::Uuid;
+use wamn_sim::{Counters, admit};
+
+const DONE: Counters = Counters {
+    trials: 4,
+    replans: 40,
+};
+
+const TABLES: [&str; 6] = [
+    "sim_result",
+    "sim_item_cost",
+    "sim_daily",
+    "sim_site_daily",
+    "sim_line_result",
+    "sim_item_stock",
+];
+
+fn key(id: Uuid) -> ExtKey {
+    ExtKey(id.to_string())
+}
+
+/// Two trials with another number in each column.
+fn day(policy_number: u32) -> DayRow {
+    let values = |first: i64| vec![Decimal::new(first, 1), Decimal::new(12_345_675 + first, 7)];
+    DayRow {
+        policy_number,
+        day: date(0),
+        seconds: 82_800,
+        purchased_value: values(1),
+        assembly_value: values(2),
+        finished_value: values(3),
+        stock_value: values(4),
+        wip_value: values(5),
+        transit_value: values(6),
+        processing_value: values(7),
+        open_late_lines: vec![8, 9],
+    }
+}
+
+fn site_day(keys: Keys, policy_number: u32) -> SiteDayRow {
+    let day = day(policy_number);
+    SiteDayRow {
+        policy_number,
+        site_location_id: key(keys.site),
+        day: day.day,
+        seconds: day.seconds,
+        stock_value: day.purchased_value,
+        output_standard_cost: day.assembly_value,
+        job_cost_at_standard: day.finished_value,
+        cause_scrap: day.stock_value,
+        shipped_value: day.wip_value,
+    }
+}
+
+fn line(keys: Keys, policy_number: u32, results: Vec<LineResult>) -> LineRow {
+    LineRow {
+        policy_number,
+        // No sales order has these keys.
+        sales_order_line_id: key(Uuid::now_v7()),
+        owner: SalesLineOwner {
+            sales_order_id: key(Uuid::from_u128(1)),
+            customer_id: key(Uuid::from_u128(2)),
+        },
+        item_id: key(keys.item),
+        site_location_id: key(keys.site),
+        need_date: date(3),
+        quantity: 4.into(),
+        // The item of the first policy has no source.
+        standard_cost: (policy_number > 1).then(|| Decimal::ONE / Decimal::from(3)),
+        results,
+    }
+}
+
+fn with_charts(keys: Keys) -> SimulationResult {
+    let results = vec![
+        LineResult::Shipped { days_late: 3 },
+        LineResult::NotShipped { open_days: 0 },
+    ];
+    let stock = |policy_number| StockRow {
+        policy_number,
+        item_id: key(keys.item),
+        site_location_id: key(keys.site),
+        week: date(0),
+        seconds: 500_000,
+        standard_cost: Decimal::ONE / Decimal::from(3),
+        quantity: vec![Decimal::new(25, 1), Decimal::ZERO],
+        empty_seconds: vec![0, 500_000],
+    };
+    SimulationResult {
+        charts: Charts {
+            days: vec![day(1), day(2)],
+            site_days: vec![site_day(keys, 1), site_day(keys, 2)],
+            lines: vec![line(keys, 1, results.clone()), line(keys, 2, results)],
+            item_stock: vec![stock(1), stock(2)],
+        },
+        ..result(keys)
+    }
+}
+
+async fn count(pool: &PgPool, table: &str) -> sqlx::Result<i64> {
+    sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+        .fetch_one(pool)
+        .await
+}
+
+/// Runs a statement that must fail and returns its error code.
+async fn refused(pool: &PgPool, sql: &str) -> Option<String> {
+    let answer = sqlx::query(AssertSqlSafe(sql)).execute(pool).await;
+    let error = answer.expect_err(sql);
+    let code = error.as_database_error()?.code()?;
+    Some(code.into_owned())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_array_has_one_element_for_each_trial(pool: PgPool) -> TestResult {
+    let result = with_charts(keys(&pool).await?);
+    let mut run = admit(&pool, &new_run()).await?;
+    run.finish(&result, DONE).await?;
+
+    let days: Vec<(i32, NaiveDate, i32, Vec<i32>)> = sqlx::query_as(
+        "SELECT policy_number, day, seconds, open_late_lines FROM sim_daily ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await?;
+    let expected = |number| (number, date(0), 82_800, vec![8, 9]);
+    assert_eq!(days, [expected(1), expected(2)]);
+    // 1.2345675 plus the number of the column in the seventh place, rounded half-up.
+    let rounded = 1_234_568;
+    for (number, table, column) in [
+        (1, "sim_daily", "purchased_value"),
+        (2, "sim_daily", "assembly_value"),
+        (3, "sim_daily", "finished_value"),
+        (4, "sim_daily", "stock_value"),
+        (5, "sim_daily", "wip_value"),
+        (6, "sim_daily", "transit_value"),
+        (7, "sim_daily", "processing_value"),
+        (1, "sim_site_daily", "stock_value"),
+        (2, "sim_site_daily", "output_standard_cost"),
+        (3, "sim_site_daily", "job_cost_at_standard"),
+        (4, "sim_site_daily", "cause_scrap"),
+        (5, "sim_site_daily", "shipped_value"),
+    ] {
+        let sql = format!("SELECT {column} FROM {table} WHERE policy_number = 1");
+        let values: Vec<Decimal> = sqlx::query_scalar(AssertSqlSafe(sql))
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(
+            values,
+            [Decimal::new(number, 1), Decimal::new(rounded, 6)],
+            "{table} {column}"
+        );
+    }
+    type Days = Vec<Option<i16>>;
+    let lines: Vec<(Days, Days, Decimal)> =
+        sqlx::query_as("SELECT days_late, open_days, quantity FROM sim_line_result")
+            .fetch_all(&pool)
+            .await?;
+    let expected = (vec![Some(3), None], vec![None, Some(0)], 4.into());
+    assert_eq!(lines, [expected.clone(), expected]);
+    let costs: Vec<Option<Decimal>> =
+        sqlx::query_scalar("SELECT standard_cost FROM sim_line_result ORDER BY policy_number")
+            .fetch_all(&pool)
+            .await?;
+    let third = Decimal::ONE / Decimal::from(3);
+    assert_eq!(costs, [None, Some(third)]);
+    let (cost, quantity, empty): (Decimal, Vec<Decimal>, Vec<i32>) = sqlx::query_as(
+        "SELECT standard_cost, quantity, empty_seconds FROM sim_item_stock WHERE policy_number = 2",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(cost, third);
+    assert_eq!(quantity, [Decimal::new(25, 1), Decimal::ZERO]);
+    assert_eq!(empty, [0, 500_000]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_finished_run_keeps_its_results_until_it_is_deleted(pool: PgPool) -> TestResult {
+    let result = with_charts(keys(&pool).await?);
+    let mut run = admit(&pool, &new_run()).await?;
+    run.finish(&result, DONE).await?;
+    let write_once = Some("SM001".to_owned());
+    for table in TABLES {
+        assert_eq!(
+            count(&pool, table).await?,
+            if table == "sim_result" { 4 } else { 2 }
+        );
+        let change = format!("UPDATE {table} SET policy_number = policy_number + 5");
+        assert_eq!(refused(&pool, &change).await, write_once, "{change}");
+        let delete = format!("DELETE FROM {table}");
+        assert_eq!(refused(&pool, &delete).await, write_once, "{delete}");
+        // Only a run in progress accepts rows.
+        let columns: String = sqlx::query_scalar(
+            "SELECT string_agg(attname, ', ' ORDER BY attnum) FROM pg_attribute
+             WHERE attrelid = $1::regclass AND attnum > 1 AND attgenerated = '' AND NOT attisdropped
+               AND attname <> 'policy_number'",
+        )
+        .bind(table)
+        .fetch_one(&pool)
+        .await?;
+        let copy = format!(
+            "INSERT INTO {table} (sim_run_id, policy_number, {columns})
+             SELECT sim_run_id, policy_number + 5, {columns} FROM {table}"
+        );
+        assert_eq!(refused(&pool, &copy).await, write_once, "{copy}");
+    }
+    sqlx::query("DELETE FROM sim_run").execute(&pool).await?;
+    assert_eq!(result_rows(&pool).await?, (0, 0));
+    for table in TABLES {
+        assert_eq!(count(&pool, table).await?, 0, "{table}");
+    }
+    Ok(())
+}
+
+// The settings have the names of the policies, and the state protects the results.
+#[sqlx::test(migrations = "../../migrations")]
+async fn nobody_can_change_a_finished_run(pool: PgPool) -> TestResult {
+    let result = with_charts(keys(&pool).await?);
+    let mut run = admit(&pool, &new_run()).await?;
+    let refuse = |change: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let sql = format!("UPDATE sim_run SET {change}");
+            assert_eq!(
+                refused(&pool, &sql).await,
+                Some("SM002".to_owned()),
+                "{sql}"
+            );
+        }
+    };
+    // A running run keeps what its start stored.
+    refuse("settings = '{}'").await;
+    refuse("trials_total = 5").await;
+    run.finish(&result, DONE).await?;
+    refuse("status = 'running', completed_at = NULL").await;
+    refuse("status = 'failed', error_message = 'x'").await;
+    refuse("settings = '{}'").await;
+    refuse("trials_done = 1").await;
+    refuse("warnings = '[]'").await;
+    // An update without a change is no change of the run.
+    sqlx::query("UPDATE sim_run SET status = status")
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM sim_run").execute(&pool).await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_that_ends_with_its_counted_days_has_no_extra_days(pool: PgPool) -> TestResult {
+    let mut run = admit(&pool, &new_run()).await?;
+    run.finish(&result(keys(&pool).await?), DONE).await?;
+    let days: Vec<Option<i32>> = sqlx::query_scalar("SELECT extra_days FROM sim_result")
+        .fetch_all(&pool)
+        .await?;
+    assert_eq!(days, [None; 4]);
+    sqlx::raw_sql("ALTER TABLE sim_result DISABLE TRIGGER USER")
+        .execute(&pool)
+        .await?;
+    let sql = "UPDATE sim_result SET extra_days = -1";
+    assert_eq!(refused(&pool, sql).await, Some("23514".to_owned()));
+    Ok(())
+}
+
+// The request decides the end of the run, so nobody can withdraw it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stored_request_to_cancel_stays(pool: PgPool) -> TestResult {
+    let _run = admit(&pool, &new_run()).await?;
+    sqlx::query("UPDATE sim_run SET cancel_requested_at = now()")
+        .execute(&pool)
+        .await?;
+    for (change, code) in [
+        ("cancel_requested_at = NULL", "SM002"),
+        ("cancel_requested_at = now() + interval '1 day'", "SM002"),
+        (
+            "status = 'completed', completed_at = now(), cancel_requested_at = NULL",
+            "SM002",
+        ),
+        (
+            "status = 'failed', error_message = 'x', completed_at = now()",
+            "23514",
+        ),
+    ] {
+        let sql = format!("UPDATE sim_run SET {change}");
+        assert_eq!(refused(&pool, &sql).await, Some(code.to_owned()), "{sql}");
+    }
+    sqlx::query("UPDATE sim_run SET status = 'canceled', completed_at = now()")
+        .execute(&pool)
+        .await?;
+    let sql = "UPDATE sim_run SET cancel_requested_at = NULL";
+    assert_eq!(refused(&pool, sql).await, Some("SM002".to_owned()));
+    Ok(())
+}
+
+// Each document of an insert is in memory two times, here and in PostgreSQL.
+#[sqlx::test(migrations = "../../migrations")]
+async fn many_rows_with_one_trial_need_several_inserts(pool: PgPool) -> TestResult {
+    let keys = keys(&pool).await?;
+    let mut result = result(keys);
+    for policy in &mut result.policies {
+        policy.trials.truncate(1);
+    }
+    let results = vec![LineResult::Shipped { days_late: 0 }];
+    result.charts.lines = (0..12_000)
+        .map(|_| line(keys, 1, results.clone()))
+        .collect();
+    sqlx::raw_sql(
+        "CREATE TABLE insert_size (rows bigint);
+         CREATE FUNCTION count_rows() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO insert_size SELECT count(*) FROM inserted;
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER count_rows AFTER INSERT ON sim_line_result REFERENCING NEW TABLE AS inserted
+         FOR EACH STATEMENT EXECUTE FUNCTION count_rows()",
+    )
+    .execute(&pool)
+    .await?;
+    let mut new = new_run();
+    new.trials_total = 2;
+    let mut run = admit(&pool, &new).await?;
+    run.finish(&result, DONE).await?;
+    let (rows, most): (i64, i64) =
+        sqlx::query_as("SELECT sum(rows)::bigint, max(rows) FROM insert_size")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(rows, 12_000);
+    // A row with one trial has about 500 bytes of JSON.
+    assert!(most <= 10_000, "{most} rows in one insert");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn arrays_with_other_lengths_and_repeated_rows_are_refused(pool: PgPool) -> TestResult {
+    let good = with_charts(keys(&pool).await?);
+    let mut run = admit(&pool, &new_run()).await?;
+    let changes: [fn(&mut Charts); 12] = [
+        |charts| charts.days[0].open_late_lines.push(1),
+        |charts| charts.days[1].day = charts.days[0].day.succ_opt().unwrap_or_default(),
+        |charts| charts.days[0].policy_number = 3,
+        |charts| charts.lines[0].results.truncate(1),
+        |charts| charts.lines[0].sales_order_line_id = ExtKey("first".into()),
+        |charts| charts.item_stock[0].quantity.clear(),
+        |charts| charts.item_stock[0].policy_number = 2,
+        |charts| charts.site_days[0].cause_scrap.push(Decimal::ONE),
+        |charts| charts.site_days[0].site_location_id = ExtKey("here".into()),
+        |charts| charts.site_days[0].policy_number = 2,
+        |charts| charts.item_stock[0].empty_seconds.push(1),
+        |charts| charts.item_stock[0].empty_seconds[0] = 500_001,
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        let mut result = good.clone();
+        change(&mut result.charts);
+        let answer = run.finish(&result, DONE).await;
+        // A policy can have another day. The second change breaks no rule of its own.
+        if index == 1 {
+            assert!(answer.is_ok(), "{answer:?}");
+            run = loop {
+                match admit(&pool, &new_run()).await {
+                    Err(error) if error.is_run_in_progress() => {}
+                    next => break next?,
+                }
+            };
+        } else {
+            assert!(
+                answer.is_err_and(|error| error.is_invalid_result()),
+                "{index}"
+            );
+        }
+    }
+    for (sql, code) in [
+        ("sim_daily SET wip_value = '{}'", "23514"),
+        ("sim_daily SET stock_value = NULL", "23502"),
+        ("sim_site_daily SET shipped_value = '{1}'", "23514"),
+        ("sim_site_daily SET stock_value = NULL", "23502"),
+        ("sim_line_result SET open_days = '{1}'", "23514"),
+        ("sim_item_stock SET week = '2026-01-06'", "23514"),
+        ("sim_item_stock SET quantity = '{}'", "23514"),
+        ("sim_item_stock SET empty_seconds = '{1}'", "23514"),
+    ] {
+        let table = sql.split(' ').next().unwrap_or_default();
+        let off = format!("ALTER TABLE {table} DISABLE TRIGGER {table}_write_guard");
+        sqlx::query(AssertSqlSafe(off)).execute(&pool).await?;
+        let code = Some(code.to_owned());
+        assert_eq!(
+            refused(&pool, &format!("UPDATE {sql}")).await,
+            code,
+            "{sql}"
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn many_trials_need_several_inserts(pool: PgPool) -> TestResult {
+    const TRIALS: u32 = 1_000;
+    let keys = keys(&pool).await?;
+    let mut result = result(keys);
+    for policy in &mut result.policies {
+        policy.trials = (0..TRIALS).map(|_| trial(keys, 3)).collect();
+    }
+    let days = (0..TRIALS).map(|days| LineResult::Shipped {
+        days_late: u16::try_from(days).unwrap_or_default(),
+    });
+    let days: Vec<_> = days.collect();
+    result.charts.lines = (0..250).map(|_| line(keys, 1, days.clone())).collect();
+    let mut new = new_run();
+    new.trials_total = 2 * TRIALS;
+    let mut run = admit(&pool, &new).await?;
+    run.finish(&result, DONE).await?;
+    let sum: Option<i64> = sqlx::query_scalar(
+        "SELECT sum(days) FROM sim_line_result CROSS JOIN unnest(days_late) days",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(sum, Some(250 * 499_500));
+    Ok(())
+}

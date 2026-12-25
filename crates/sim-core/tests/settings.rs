@@ -154,6 +154,23 @@ fn every_fault_is_in_one_error() {
 }
 
 #[test]
+fn the_items_of_the_stock_history_are_different_and_at_most_100() {
+    let numbers = |count: u32| (0..count).map(|n| n.to_string()).collect();
+    assert_eq!(
+        faults(|s| s.stock_items = numbers(100)),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        faults(|s| s.stock_items = numbers(101)),
+        ["stock_items: must have at most 100 entries"]
+    );
+    assert_eq!(
+        faults(|s| s.stock_items = ["A", "B", "A"].map(String::from).to_vec()),
+        ["stock_items[2]: must differ from every other item"]
+    );
+}
+
+#[test]
 fn a_fault_is_readable_as_text_and_as_json() {
     let mut run = settings(0, &["base"]);
     run.trials = 0;

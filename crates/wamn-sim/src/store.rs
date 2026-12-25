@@ -1,11 +1,12 @@
 //! Result rows of a simulation and the reads of stored runs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::{Map, Value};
+use sim_core::charts::Charts;
 use sim_core::result::{
     ItemCost, PolicyTrials, SimulationResult, TrialValues, WorkCenterHours, round_stored, validate,
     validate_trials,
@@ -14,14 +15,14 @@ use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
-use crate::{Error, error, settings};
+use crate::{Error, charts, error, settings};
 
 // These limit the size of one JSON parameter. A trial has an entry for each
 // work center. A run can have more than 100,000 item costs.
 const TRIALS_PER_INSERT: usize = 100;
 const ITEMS_PER_INSERT: usize = 5_000;
 
-const READ_ONLY: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+pub(crate) const READ_ONLY: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
 
 const RUN_COLUMNS: &str = "id, engine_version, settings::text AS settings, status, trials_total,
     trials_done, replans_total, replans_done, started_at, heartbeat_at, completed_at, error_message,
@@ -261,7 +262,7 @@ pub async fn read_record(pool: &PgPool, id: Uuid) -> Result<RunRecord, Error> {
     record(&mut *pool.acquire().await?, id).await
 }
 
-async fn record(db: &mut PgConnection, id: Uuid) -> Result<RunRecord, Error> {
+pub(crate) async fn record(db: &mut PgConnection, id: Uuid) -> Result<RunRecord, Error> {
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {RUN_COLUMNS} FROM sim_run WHERE id = $1"
     )))
@@ -286,19 +287,84 @@ pub async fn read_run(pool: &PgPool, id: Uuid) -> Result<StoredRun, Error> {
     let mut tx = pool.begin_with(READ_ONLY).await?;
     let record = record(&mut tx, id).await?;
     let policies = if record.status == RunStatus::Completed {
-        let rows = sqlx::query(
-            "SELECT *, work_centers::text AS work_center_text FROM sim_result
-             WHERE sim_run_id = $1 ORDER BY policy_number, trial",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
-        Some(policy_trials(&rows)?)
+        Some(read_policies(&mut tx, id).await?)
     } else {
         None
     };
     tx.commit().await?;
     Ok(StoredRun { record, policies })
+}
+
+/// A policy in one condition, both by their number from 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Case {
+    pub(crate) policy: u32,
+    pub(crate) condition: u32,
+}
+
+/// The policies of the report, which has only the first condition.
+async fn read_policies(db: &mut PgConnection, id: Uuid) -> Result<Vec<PolicyTrials>, Error> {
+    let rows = sqlx::query(
+        "SELECT *, work_centers::text AS work_center_text FROM sim_result
+         WHERE sim_run_id = $1 AND condition_number = $2 ORDER BY policy_number, trial",
+    )
+    .bind(id)
+    .bind(i64::from(FIRST_CONDITION))
+    .fetch_all(db)
+    .await?;
+    let mut policies = BTreeMap::new();
+    for row in &rows {
+        let values = trial_values(row)?;
+        let policy = match policies.entry(count(row, "policy_number")?) {
+            Entry::Occupied(policy) => policy.into_mut(),
+            Entry::Vacant(place) => place.insert(PolicyTrials {
+                name: row.try_get("policy_name")?,
+                trials: Vec::new(),
+            }),
+        };
+        policy.trials.push(values);
+    }
+    let policies: Vec<_> = policies.into_values().collect();
+    // The report depends on the rules that the stored result had.
+    validate_trials(&policies)?;
+    Ok(policies)
+}
+
+// Every value of a trial without its work centers, which can be much larger.
+const TRIAL_COLUMNS: &str = "trial, lines_due, lines_on_time, lines_late, lines_not_shipped,
+    average_days_late, max_days_late, average_age_not_shipped,
+    purchased_value_avg, purchased_value_max, assembly_value_avg, assembly_value_max,
+    finished_value_avg, finished_value_max, stock_value_avg, stock_value_max,
+    wip_value_avg, wip_value_max, transit_value_avg, transit_value_max,
+    processing_value_avg, processing_value_max, setup_hours, run_hours, stop_hours,
+    output_standard_cost, job_cost_at_standard, cause_lot_size, cause_run_time, cause_material,
+    cause_scrap, cause_source, cause_source_received, loss_value";
+
+/// Reads the values of some trials of a case by their number.
+///
+/// A trial without a row is absent. Without `work_centers`, their list is empty.
+pub(crate) async fn read_trials(
+    db: &mut PgConnection,
+    id: Uuid,
+    case: Case,
+    trials: &[u32],
+    work_centers: bool,
+) -> Result<BTreeMap<u32, TrialValues>, Error> {
+    let work_centers = if work_centers { "work_centers" } else { "'[]'" };
+    let trials: Vec<_> = trials.iter().copied().map(i64::from).collect();
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {TRIAL_COLUMNS}, {work_centers}::text AS work_center_text FROM sim_result
+         WHERE sim_run_id = $1 AND policy_number = $2 AND condition_number = $3 AND trial = ANY($4)"
+    )))
+    .bind(id)
+    .bind(i64::from(case.policy))
+    .bind(i64::from(case.condition))
+    .bind(trials)
+    .fetch_all(db)
+    .await?;
+    let rows = rows.iter();
+    let rows = rows.map(|row| Ok((count(row, "trial")?, trial_values(row)?)));
+    Ok(rows.collect::<sqlx::Result<_>>()?)
 }
 
 fn run_record(row: &PgRow) -> sqlx::Result<RunRecord> {
@@ -321,28 +387,6 @@ fn run_record(row: &PgRow) -> sqlx::Result<RunRecord> {
         error_message: row.try_get("error_message")?,
         warnings: warnings.map_err(decode)?,
     })
-}
-
-fn policy_trials(rows: &[PgRow]) -> Result<Vec<PolicyTrials>, Error> {
-    let mut policies: Vec<PolicyTrials> = Vec::new();
-    let mut last = None;
-    for row in rows {
-        let number: i32 = row.try_get("policy_number")?;
-        if last != Some(number) {
-            last = Some(number);
-            policies.push(PolicyTrials {
-                name: row.try_get("policy_name")?,
-                trials: Vec::new(),
-            });
-        }
-        let trial = trial_values(row)?;
-        if let Some(policy) = policies.last_mut() {
-            policy.trials.push(trial);
-        }
-    }
-    // The report depends on the rules that the stored result had.
-    validate_trials(&policies)?;
-    Ok(policies)
 }
 
 fn trial_values(row: &PgRow) -> sqlx::Result<TrialValues> {
@@ -399,16 +443,28 @@ fn decode(source: impl std::error::Error + Send + Sync + 'static) -> sqlx::Error
     sqlx::Error::Decode(Box::new(source))
 }
 
-/// Rows of a valid result as JSON documents, ready before the transaction starts.
-pub(crate) struct Rows {
+/// Rows of a valid result. The small tables are ready before the transaction starts.
+///
+/// The charts can have a hundred megabytes of JSON, so [charts::insert] makes
+/// one document at a time.
+pub(crate) struct Rows<'a> {
+    run_id: Uuid,
     trials: Vec<String>,
     item_costs: Vec<String>,
+    charts: &'a Charts,
 }
+
+/// Number of the only condition that a run has today.
+pub(crate) const FIRST_CONDITION: u32 = 1;
+/// Name of the condition of a run without a list of conditions.
+pub(crate) const STORED_DATA: &str = "stored data";
 
 // The keys of both rows are the column names of their tables.
 #[derive(Serialize)]
 struct TrialRow<'a> {
     sim_run_id: &'a str,
+    condition_number: u32,
+    condition_name: &'a str,
     policy_number: usize,
     policy_name: &'a str,
     trial: usize,
@@ -433,13 +489,16 @@ fn stored(values: &TrialValues) -> TrialValues {
 #[derive(Serialize)]
 struct ItemRow<'a> {
     sim_run_id: &'a str,
+    condition_number: u32,
+    condition_name: &'a str,
     policy_name: &'a str,
     #[serde(flatten)]
     cost: &'a ItemCost,
 }
 
-pub(crate) fn rows(run_id: Uuid, result: &SimulationResult) -> Result<Rows, Error> {
+pub(crate) fn rows(run_id: Uuid, result: &SimulationResult) -> Result<Rows<'_>, Error> {
     validate(result)?;
+    charts::check_ids(&result.charts)?;
     let sim_run_id = &run_id.to_string();
     let mut trials = Vec::new();
     for (index, policy) in result.policies.iter().enumerate() {
@@ -449,6 +508,8 @@ pub(crate) fn rows(run_id: Uuid, result: &SimulationResult) -> Result<Rows, Erro
             }
             trials.push(TrialRow {
                 sim_run_id,
+                condition_number: FIRST_CONDITION,
+                condition_name: STORED_DATA,
                 policy_number: index + 1,
                 policy_name: &policy.name,
                 trial: trial + 1,
@@ -465,18 +526,22 @@ pub(crate) fn rows(run_id: Uuid, result: &SimulationResult) -> Result<Rows, Erro
         check_id("site_location_id", &cost.site_location_id.0)?;
         item_costs.push(ItemRow {
             sim_run_id,
+            condition_number: FIRST_CONDITION,
+            condition_name: STORED_DATA,
             // validate refused a number without a policy.
             policy_name: names[&cost.policy_number],
             cost,
         });
     }
     Ok(Rows {
+        run_id,
+        charts: &result.charts,
         trials: documents(&trials, TRIALS_PER_INSERT)?,
         item_costs: documents(&item_costs, ITEMS_PER_INSERT)?,
     })
 }
 
-fn check_id(name: &'static str, id: &str) -> Result<(), Error> {
+pub(crate) fn check_id(name: &'static str, id: &str) -> Result<(), Error> {
     match Uuid::try_parse(id) {
         Ok(_) => Ok(()),
         Err(_) => Err(error::invalid_id(name, id)),
@@ -490,7 +555,7 @@ fn documents(rows: &[impl Serialize], limit: usize) -> Result<Vec<String>, Error
         .map_err(|source| sqlx::Error::Encode(Box::new(source)).into())
 }
 
-impl Rows {
+impl Rows<'_> {
     /// Inserts all rows. A numeric column rounds half-up to six places.
     pub(crate) async fn insert(&self, db: &mut PgConnection) -> sqlx::Result<()> {
         for (sql, documents) in [
@@ -502,10 +567,10 @@ impl Rows {
             (
                 // cost_difference is a generated column and takes no value.
                 "INSERT INTO sim_item_cost
-                     (sim_run_id, policy_number, policy_name, item_id, site_location_id, units,
+                     (sim_run_id, condition_number, condition_name, policy_number, policy_name, item_id, site_location_id, units,
                       standard_cost, run_cost, cause_lot_size, cause_run_time, cause_material,
                       cause_scrap, cause_source, cause_parts_cost)
-                 SELECT sim_run_id, policy_number, policy_name, item_id, site_location_id, units,
+                 SELECT sim_run_id, condition_number, condition_name, policy_number, policy_name, item_id, site_location_id, units,
                         standard_cost, run_cost, cause_lot_size, cause_run_time, cause_material,
                         cause_scrap, cause_source, cause_parts_cost
                  FROM jsonb_populate_recordset(NULL::sim_item_cost, $1::text::jsonb)",
@@ -516,6 +581,6 @@ impl Rows {
                 sqlx::query(sql).bind(document).execute(&mut *db).await?;
             }
         }
-        Ok(())
+        charts::insert(db, self.run_id, self.charts).await
     }
 }

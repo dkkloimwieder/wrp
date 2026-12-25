@@ -1,16 +1,20 @@
 //! Averages, hours and sales lines of small factories, calculated by hand.
 
+#![expect(clippy::expect_used, reason = "a failed step stops the test")]
+
 #[expect(dead_code, reason = "the tests of the ledger use the other helpers")]
 mod ledger_support;
 
-use ledger_support::{Catalog, Factory, HOUR, Work, d, key, span, station};
+use ledger_support::{Catalog, Factory, HOUR, Work, chart_plan, d, key, span, station};
 use mrp_core::{DemandRef, ExtKey, PoolNodeKey};
 use rust_decimal::Decimal;
-use sched_core::{SchedTime, TimeInterval};
+use sched_core::{LocalDay, SchedTime, TimeInterval};
 use sim_core::basis::{CostBasis, Period};
-use sim_core::calendar::SimClock;
+use sim_core::calendar::{ClockDay, SimClock};
+use sim_core::charts::{ChartInput, ChartPlan, Charts, DayValues, LineResult, StockValues};
 use sim_core::fixture::{DAY_S, clock, date, sale, settings};
 use sim_core::ids::SupplyKey;
+use sim_core::ledger::TrialResult;
 use sim_core::result::{PolicyTrials, SimulationResult, TrialValues, validate, work_center_hours};
 use sim_core::world::OpenSale;
 
@@ -23,6 +27,7 @@ fn assert_valid(values: &TrialValues) {
             trials: vec![values.clone()],
         }],
         item_costs: Vec::new(),
+        charts: Charts::default(),
     };
     assert_eq!(validate(&result).map_err(|e| e.to_string()), Ok(()));
 }
@@ -40,7 +45,10 @@ fn averages_cover_only_the_counted_days() {
     // Day 0 is the warm-up. Days 1 and 2 count.
     let (basis, clock) = c.basis(1, 2);
     let sales = [("1", 40), ("2", 20), ("3", 5), ("4", 100)].map(|(name, n)| sale(name, &p, n, 0));
-    let mut factory = Factory::new(&basis, &[(&p, "100")], Vec::new(), sales.into(), &[]);
+    let plan = chart_plan(&basis, &clock, &sales, &[&p]);
+    let stock = [(&p, "100")];
+    let mut factory =
+        Factory::with_charts(&basis, Some(&plan), &stock, Vec::new(), sales.into(), &[]);
     factory.at(12 * HOUR);
     // The highest value 1000 lies before the counted days.
     factory.ship(0);
@@ -66,9 +74,24 @@ fn averages_cover_only_the_counted_days() {
     // An event at the end of the run changes no average.
     factory.at(3 * DAY_S);
     factory.release(SupplyKey::Transfer(transfer));
-    let values = factory.finish(&clock).values;
+    let TrialResult { values, charts, .. } = factory.finish(&clock);
     let area = 600 * 6 + 400 * 6 + 350 * 12 + 650 * 12 + 410 * 12;
     assert_eq!(values.stock_value_avg, Decimal::from(area) / d("48"));
+    // (600 * 6 + 400 * 6 + 350 * 12) / 24 and (650 * 12 + 410 * 12) / 24.
+    let days = |read: fn(&DayValues) -> Decimal| charts.days.iter().map(read).collect::<Vec<_>>();
+    assert_eq!(days(|day| day.stock_value), [d("425"), d("530")]);
+    assert_eq!(days(|day| day.purchased_value), [d("425"), d("530")]);
+    assert_eq!(days(|day| day.processing_value), [d("150"), d("60")]);
+    assert_eq!(days(|day| day.transit_value), [d("0"), d("60")]);
+    // One unit costs 10, and the other site gets its goods only at the end.
+    let stock = |quantity, empty_seconds| StockValues {
+        quantity: d(quantity),
+        empty_seconds,
+    };
+    assert_eq!(
+        charts.item_stock,
+        [stock("47.75", 0), stock("0", 2 * 86_400)]
+    );
     assert_eq!(values.stock_value_max, d("650"));
     assert_eq!(values.purchased_value_avg, values.stock_value_avg);
     assert_eq!(values.purchased_value_max, d("650"));
@@ -366,12 +389,43 @@ fn a_line_is_on_time_when_every_counted_release_is() {
         shipments.extend(shipped_at.map(|at| (at, number)));
     }
     shipments.sort_unstable();
-    let mut factory = Factory::new(&basis, &[(&p, "99")], Vec::new(), sales, &[]);
+    let mut plan = chart_plan(&basis, &clock, &sales, &[]);
+    let stock = [(&p, "99")];
+    let mut factory = Factory::with_charts(&basis, Some(&plan), &stock, Vec::new(), sales, &[]);
     for (at, number) in shipments {
         factory.at(at);
         factory.ship(number);
     }
-    let values = factory.finish(&clock).values;
+    let TrialResult { values, charts, .. } = factory.finish(&clock);
+    // The last number is lines_not_shipped.
+    let open: Vec<_> = charts.days.iter().map(|day| day.open_late_lines).collect();
+    assert_eq!(open, [2, 5, 3, 3, 3]);
+    let shipped = |days_late| LineResult::Shipped { days_late };
+    let open = |open_days| LineResult::NotShipped { open_days };
+    // The lines 01 to 13 without 07 and 12, which are not due in the counted days.
+    let expected = [
+        shipped(0),
+        shipped(0),
+        shipped(1),
+        shipped(4),
+        open(3),
+        open(0),
+        shipped(2),
+        open(1),
+        shipped(0),
+        shipped(0),
+        shipped(0),
+    ];
+    assert_eq!(charts.lines, expected);
+    let rows = plan.take_rows(&basis).remove(0).lines;
+    let row = |line: &str| {
+        let row = rows.iter().find(|row| row.sales_order_line_id == key(line));
+        row.map(|row| (row.need_date, row.quantity))
+    };
+    // Only the counted releases of a line give its first need date and its units.
+    assert_eq!(row("08"), Some((date(2), d("2"))));
+    assert_eq!(row("10"), Some((date(4), d("1"))));
+    assert_eq!(row("12"), None);
     assert_eq!(values.lines_due, 11);
     assert_eq!(values.lines_on_time, 5);
     assert_eq!((values.lines_late, values.max_days_late), (3, Some(4)));
@@ -401,4 +455,179 @@ fn a_period_needs_a_counted_day_inside_the_clock() {
     run.days = 0;
     let error = Period::new(&clock(6, &[]), &run).err();
     assert!(error.is_some_and(|e| e.is_invalid_clock()));
+}
+
+/// Builds a clock from the first midnight and the length of each day in hours.
+fn uneven_clock(days: &[(i64, i64)]) -> SimClock {
+    let mut start = 0;
+    let days = days.iter().map(|(earlier, hours)| {
+        let start_at = SchedTime(start);
+        start += hours * HOUR;
+        ClockDay {
+            first_midnight_at: SchedTime(start_at.0 - earlier * HOUR),
+            local: LocalDay {
+                start_at,
+                end_at: SchedTime(start),
+                clock_change_at: None,
+            },
+        }
+    });
+    SimClock::new(date(0), days.collect(), Default::default()).expect("consecutive days")
+}
+
+#[test]
+fn days_and_weeks_have_their_real_length() {
+    let mut c = Catalog::new();
+    let p = c.bought("P", "10");
+    let calendar = c.plan.calendar(127);
+    let west = c.plan.site(&calendar);
+    let there = c.plan.item_at("P", &west);
+    c.plan.transfer(&there, &c.site.clone(), 1);
+    // Monday to Thursday are the warm-up. The clock moves on Saturday.
+    let mut days = [(0, 24); 9];
+    days[5] = (0, 23);
+    let clock = uneven_clock(&days);
+    let basis = c.basis_with(&clock, 4, 4);
+    let sales = vec![sale("1", &p, 40, 5)];
+    let mut plan = chart_plan(&basis, &clock, &sales, &[]);
+    let stock = [(&p, "100"), (&there, "2")];
+    let mut factory = Factory::with_charts(&basis, Some(&plan), &stock, Vec::new(), sales, &[]);
+    factory.at(5 * DAY_S + 11 * HOUR + HOUR / 2);
+    factory.ship(0);
+    let TrialResult { values, charts, .. } = factory.finish(&clock);
+    let rows = plan.take_rows(&basis).remove(0);
+    let hours: Vec<_> = rows.days.iter().map(|row| row.seconds / 3600).collect();
+    assert_eq!(hours, [24, 23, 24, 24]);
+    let stock: Vec<_> = charts.days.iter().map(|day| day.stock_value).collect();
+    // 100 units until the middle of Saturday, then 60, and always 2 at the other site.
+    assert_eq!(stock, [d("1020"), d("820"), d("620"), d("620")]);
+    assert_eq!(
+        values.stock_value_avg,
+        Decimal::from(1020 * 24 + 820 * 23 + 620 * 48) / d("95")
+    );
+    let weeks: Vec<_> = rows
+        .item_stock
+        .iter()
+        .zip(&charts.item_stock)
+        .map(|(row, quantity)| {
+            let site = row.site_location_id.0.as_str();
+            (
+                site == "site",
+                row.week,
+                row.seconds / 3600,
+                quantity.quantity,
+            )
+        })
+        .collect();
+    // (100 * 24 + 80 * 23 + 60 * 24) / 71 = 80 in the week of the warm-up.
+    for expected in [
+        (true, date(0), 71, d("80")),
+        (true, date(7), 24, d("60")),
+        (false, date(0), 71, d("2")),
+        (false, date(7), 24, d("2")),
+    ] {
+        assert!(weeks.contains(&expected), "{expected:?}: {weeks:?}");
+    }
+    assert_eq!(weeks.len(), 4);
+    assert!(
+        rows.item_stock
+            .iter()
+            .all(|row| row.standard_cost == d("10"))
+    );
+}
+
+#[test]
+fn a_run_starts_at_time_zero_when_its_first_date_has_two_midnights() {
+    let mut run = settings(2, &["base"]);
+    run.warm_up_days = 0;
+    let clock = uneven_clock(&[(1, 24), (0, 24), (0, 24)]);
+    let period = Period::new(&clock, &run);
+    assert_eq!(period.map(|p| p.counted_from().0).ok(), Some(0));
+}
+
+/// Hours without a unit in the first and in the second week.
+fn empty_hours(charts: &sim_core::charts::TrialCharts) -> Vec<u32> {
+    let weeks = charts.item_stock.iter();
+    weeks.map(|week| week.empty_seconds / 3_600).collect()
+}
+
+#[test]
+fn an_item_without_units_is_empty_until_its_next_receipt() {
+    let mut c = Catalog::new();
+    let p = c.plan.item("P");
+    let buy = c.plan.buy(&p, 1);
+    c.price(&p, "10");
+    // Monday to Thursday are the warm-up. Friday to Wednesday count.
+    let (basis, clock) = c.basis(4, 6);
+    let sales = vec![sale("1", &p, 4, 1), sale("2", &p, 6, 5)];
+    let plan = chart_plan(&basis, &clock, &sales, &[]);
+    let stock = [(&p, "4")];
+    let mut factory = Factory::with_charts(&basis, Some(&plan), &stock, Vec::new(), sales, &[]);
+    // The empty time of the warm-up does not count.
+    factory.at(DAY_S);
+    factory.ship(0);
+    factory.at(5 * DAY_S);
+    let received = factory.buy(&p, &buy, "6");
+    // Goods in processing are not usable yet.
+    factory.at(5 * DAY_S + 2 * HOUR);
+    factory.release(received);
+    factory.at(6 * DAY_S);
+    factory.ship(1);
+    // From Sunday to 05:00 on Tuesday.
+    factory.at(8 * DAY_S + 5 * HOUR);
+    let received = factory.buy(&p, &buy, "0.5");
+    factory.release(received);
+    let charts = factory.finish(&clock).charts;
+    assert_eq!(empty_hours(&charts), [24 + 2 + 24, 24 + 5]);
+}
+
+#[test]
+fn many_sites_have_no_values_but_the_days_stay() {
+    let mut c = Catalog::new();
+    c.bought("P", "10");
+    let calendar = c.plan.calendar(127);
+    let west = c.plan.site(&calendar);
+    let there = c.plan.item_at("P", &west);
+    c.plan.transfer(&there, &c.site.clone(), 1);
+    let (basis, clock) = c.basis(0, 7);
+    let rows = |policies: usize| {
+        let mut plan = ChartPlan::new(&ChartInput {
+            clock: &clock,
+            basis: &basis,
+            trials: 1_000,
+            sales: vec![&[]; policies],
+            owners: &Default::default(),
+            stock_items: Vec::new(),
+        })
+        .expect("a plan of the charts");
+        let warnings = plan.warnings().to_vec();
+        let first = plan.take_rows(&basis).remove(0);
+        (first.days.len(), first.site_days.len(), warnings)
+    };
+    assert_eq!(rows(50), (7, 14, Vec::new()));
+    let warning = "The charts have no values by site, because they need 714000 values for all \
+                   trials and the limit is 700000.";
+    assert_eq!(rows(51), (7, 0, vec![warning.to_owned()]));
+}
+
+#[test]
+fn a_line_has_the_cost_of_its_item_at_its_site() {
+    let mut c = Catalog::new();
+    let p = c.bought("P", "10");
+    let (basis, clock) = c.basis(0, 3);
+    let unknown = PoolNodeKey {
+        item_id: key("Q"),
+        ..p.clone()
+    };
+    let sales = [
+        sale("1", &p, 4, 0),
+        sale("2", &unknown, 4, 0),
+        // This line is not due in the counted days.
+        sale("3", &unknown, 4, 3),
+    ];
+    let mut plan = chart_plan(&basis, &clock, &sales, &[]);
+    assert_eq!(plan.lines_without_cost(), [&key("2")].into());
+    let lines = plan.take_rows(&basis).remove(0).lines;
+    let costs: Vec<_> = lines.iter().map(|line| line.standard_cost).collect();
+    assert_eq!(costs, [Some(d("10")), None]);
 }
