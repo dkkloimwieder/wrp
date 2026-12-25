@@ -28,9 +28,12 @@ Contents
 | --- | --- |
 | Policy | One set of planning rules, for example "plan each day and combine the needs of 7 days" |
 | Trial | One run of one policy with its own random events |
-| Replan | One new plan: MRP, then the schedule |
-| Job | A work order of the simulation. It exists from the start of its first operation. |
+| Replan | One new plan: MRP, the release and the schedule |
+| Release | Planned orders near their start become real |
+| Job | A real work order of the simulation. No later plan changes it. |
 | Lot | A planned order. The next replan can change it. |
+| Group | All lots of one item, site and pool that MRP planned together, because their first need is on the same day |
+| Late lot | A lot that does not fit before its need. It books no hours. |
 | Warm-up | The first days of the run. The factory runs, but the results do not count. |
 | Counted days | The days after the warm-up |
 | T | The end of the counted days, the midnight after the last one |
@@ -71,6 +74,9 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | --- | --- | --- |
 | `name` | text, at most 200 characters, different for each policy | required |
 | `replan_days` | from 1 | 1 |
+| `schedule_days` | from 1 to `replan_days` | 1 |
+| `release_days` | 0, or from `replan_days` | the larger of 7 and `replan_days` |
+| `released_work_dates` | `planned`, `schedule` | `planned` |
 | `display_horizon_days` | from `replan_days` | 180 |
 | `combine_days` | from 0, or `"item"` for the policy of each item | system setting |
 | `plan_capacity` | true, false | system setting |
@@ -83,6 +89,9 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 
 - `max_extra_days` is one value for all policies. It is not part of the 3650 days. The highest value is one complete year, so each yearly closure is in it. A line that is still open after a year waits for something that does not come.
 - A limit on a work center wins over `capacity_limit_pct` of the policy.
+- `release_days` 0 means no release ahead. A work order is then real at its start.
+- A run from before `schedule_days`, `release_days` and `released_work_dates` has none of them. It made a schedule only with each plan, had no release ahead and used the planned dates.
+- With a release ahead, `max_days_early` has no effect, because a job can always start early.
 - The first policy is the base of the comparison.
 - Each number in `stock_items` must be the number of an item.
 - `forecast_scenario` must name a scenario with at least one forecast row. Only `baseline` can have none.
@@ -179,18 +188,22 @@ All policies and trials use it. The run does not read `item_standard_cost`.
 
 For each policy and each trial, the simulation repeats these steps until T.
 
-1. On a replan day at local midnight, build the `PlanningSnapshot` and call `mrp-core`.
-2. Build the `SchedulingSnapshot` from the plan and call `sched-core`.
-3. Run the factory until the next replan day.
+1. On a replan day at local midnight, build the `PlanningSnapshot` and call `mrp-core`. The factory takes the plan.
+2. Release the orders of the window. They are now real.
+3. Build the `SchedulingSnapshot` from the state of the factory and call `sched-core`.
+4. Run the factory until the next schedule.
 
-Both horizons move forward with each replan. If a date has two midnights, the planner runs at the later one.
+A schedule comes every `schedule_days` and counts again from each plan. With 7 and 2 days, the schedules are on days 0, 2, 4 and 6, and the next plan is on day 7.
+A day with only a schedule begins with step 3. It has no new order and changes no quantity. Only the scheduled starts and ends change.
+
+Both horizons move forward. If a date has two midnights, the planner runs at the later one.
 
 ### Events of the same second
 
 1. Operations and repairs end. Then new stops begin.
 2. Goods arrive or leave processing.
 3. Late orders get their new promised date.
-4. The planner runs.
+4. The planner runs, with or without a new plan.
 5. Purchases are placed.
 6. Transfers leave.
 7. Sales ship.
@@ -201,14 +214,37 @@ Steps 3, 4 and 5 run once. At T only steps 1, 2 and 7 run.
 
 ### When an order becomes real
 
-| Order | Becomes real |
-| --- | --- |
-| Purchase | On its release date |
-| Work order | When its first operation is ready and tries to start |
-| Transfer | At its dispatch |
+| Order | Window | Becomes real |
+| --- | --- | --- |
+| Work order | Release date before the date of the plan + `release_days` | At the plan. It takes no parts yet. |
+| Work order with `release_days` 0 | none | When its first operation is ready and tries to start |
+| Transfer | Release date before the next plan | At the plan. It waits at its origin until its scheduled dispatch. |
+| Purchase | Release date before the next plan | On the first release date of its group |
+
+- **Whole groups.** If one lot of a group is in the window, all lots of the group become real with it. MRP gives each lot the number of its group. Without this rule, the rest of the group begins at another need, and the next plan moves it.
+- Each order keeps its own planned dates. A purchase that goes out early with its group is still promised for its own date.
+- A planning time fence makes the window longer by its days, except for work orders with `release_days` 0. The first possible release of a new order is the date of the plan plus the fence. Without this rule, the order moves one day with each plan and never starts.
+- The new jobs have the order of their due times. For equal due times, the number in the plan decides.
+- A transfer without a need at its origin stays planned, because nobody knows its goods.
 
 Before that, the next replan can change or drop the order.
 After that, nobody cancels it, moves it or changes its quantity.
+
+Example: two transfers of 10 units for days 10 and 13 take two days, and both belong to one group. Both are ordered on day 8. The first one leaves on day 8 and the second one on day 11.
+
+### The plan stays the same
+
+If all work runs on time and nothing new comes, each new plan has the same orders on the same days. MRP needs some values of its earlier plans for this. The factory remembers them for each real order and gives them back.
+
+| Value | Ends |
+| --- | --- |
+| Dates and group from the plan that made the order | When the order is closed and its planned dates are over |
+| Good units that were ready before their planned date | On this date. For a safety stock refill, after the days that it covers |
+| Parts that the order took before its planned release | On this date |
+| Hours of each day that MRP booked for a job | Each day until it is over, also for a finished job |
+
+The database does not store these values. A person who releases orders there can get another plan for the rest.
+A late lot books no hours before and after its release. Its due time comes from its first need and not from its late receipt.
 
 ## 5. Who can use which stock
 
@@ -236,7 +272,7 @@ An operation starts when all these conditions are true.
 - Its assigned parts are in stock. With `material_scope` `order`, the first operation waits for all parts of the job and takes them.
 
 If the previous job on the station ended before its scheduled end, the first job in the line can start early.
-It never starts before its earliest start.
+A planned lot never starts before its earliest start. A released job has none.
 If the first job is due and cannot start, the station takes the next job in the line that can start.
 An operation without work needs no station.
 
@@ -261,17 +297,22 @@ A line with releases has one sale for each release. If the item is a phantom, th
 | Running operation | Known end. MRP counts the remaining hours. The scheduler gets the station closed until then. |
 | Later operation of a started job | Starts no earlier than the end of the previous one plus move, wait and queue time |
 | Parts of a job | Parts already taken are no longer a need. The other parts need their real quantity. |
-| Open job after its planned date | It keeps its date. MRP itself expects it on the day of the plan, so the need gets no second lot. The due time of the scheduler does not change. Its remaining days come from the real rest of the work. The database knows only the rates of the open operations or the planned interval, so the projected dates can differ. |
-| Past due planned lot | Its due time leaves out the days by which MRP moved the release. A job keeps this due time, as in a conversion on the database. Its hours go into the free hours from today on, as for a converted order. |
+| Finish of an open job | With `released_work_dates` `planned`, its planned receipt. With `schedule`, the end of its last operation in the last schedule. A job without a place there uses its planned receipt. |
+| Hours of an open job | With `planned`, the days that MRP booked. Open hours of days that are over can only delay the finish of a late lot. With `schedule`, the days of the last schedule. |
+| Open job or ordered transfer after its planned date | It keeps its date. MRP itself expects it on the day of the plan, so the need gets no second order. The due time of the scheduler does not change. The remaining days of a job come from the real rest of the work. The database knows only the rates of the open operations or the planned interval, so the projected dates can differ. |
+| Late planned lot | Its due time is the last receipt date that is in time for its first need. A job keeps this due time, as in a conversion on the database. |
+| Ordered transfer | A transfer that awaits its dispatch, with a need at its origin |
+| Free units in stock | The schedule counts them for needs that lack units, in the order of the needs. A forecast gets none. |
 | Goods in processing | A supply with its usable date |
-| Late purchase or transfer | The promised date until this date. From then on the new date. |
+| Late purchase or transfer | The promised date until this date. From then on the new date. The order still covers its first need, so MRP orders nothing for it. |
 | Repair | Known end, from the moment of the stop |
 | Future stop | Unknown. The daily hours of MRP stay complete. |
 | Scrap | Known when the last operation ends |
 | Part use | Known when the operation is ready with its planned parts |
 
-MRP uses the same rule for an overdue work order of the database. See "Overdue work orders" in section 4.1 of the MRP document.
+MRP uses the same rule for an overdue order of the database. See section 4.1 of the MRP document.
 Without it, MRP orders the same goods again at each replan.
+With `schedule`, the lots that are not released can take other days in each plan, but their quantities stay the same.
 
 ## 8. Random events
 
@@ -331,7 +372,8 @@ With `long_tail`, the first days are the most common ones and the last day is ra
 Each value comes from a stable hash of the seed, the trial, the event, a business key and a count.
 The count is the number of the real order, for example the third real purchase of item X at site Y.
 Station stops depend only on the seed, the trial and the station.
-Therefore two policies see the same stops, and the third purchase of X is late in both or in neither. Two variants of an event use the same position in their range. So only the ranges make two conditions different.
+A job and a transfer get their count when they become real. With a release ahead, this is the plan and not the start of the work.
+Therefore two policies see the same stops, and the third purchase of X is late in both or in neither. Two release windows can give one count to different lots. Two variants of an event use the same position in their range. So only the ranges make two conditions different.
 A second attempt uses the same value.
 The generator uses whole numbers only, so each machine gives the same values.
 
@@ -548,7 +590,7 @@ A completed run without rows in `sim_case` is older than this table. It has one 
 - One simulation runs in a database at a time. Its database session holds the advisory lock `WAMN-SIM` from the start to the end.
   A second start gets an error with the ID of the running run. The API answers HTTP 409.
 - The same session writes the counters and the time about every two seconds. If this fails, the run stops and stores nothing.
-- The number of extra days is not known before the end of a trial. So `replans_total` has the replans of all extra days, and it never changes.
+- The number of extra days is not known before the end of a trial. So `replans_total` has the schedules of all extra days, and it never changes. A schedule counts with and without a new plan.
   If a trial ends earlier, `replans_done` also gets the replans that this trial did not need.
   The quotient of both never falls, and it reaches 1 only with the last trial. It jumps at the end of a trial. An estimate of the remaining time from this quotient is too high until the first trials end.
 - A cancel also works in the extra days.
@@ -589,7 +631,10 @@ Ctrl-C during `run` cancels the run. After a cancel, also from another process, 
 - The scheduler must be finite, forward and with material checks.
 - An open purchase from before the start also costs `item.unit_cost`.
 - MRP does not know future stops. It plans with complete daily hours.
-- A late purchase can lead to a second purchase. On the promised date MRP learns the new date. If a new purchase can arrive earlier, MRP buys again. This increases stock with long delays and short lead times.
+- MRP waits for each late order. It does not check whether a new purchase can arrive earlier.
+- The hours of a late lot are not visible for other lots. MRP can plan new work for days on which late work still waits.
+- With `schedule_days` below `replan_days`, the schedule of the simulation knows running work and the present dates of the supplies. The scheduler of the database does not.
+- With `release_days` 0, the lots of a group become real one after the other. The plan of the others can change then.
 - With `replan_days` above 1, a sale cannot take units that the plan assigned to a forecast before the next replan.
 - Unfinished work at T has no labor for its running operation yet.
 - The stock history covers items with sales and up to 100 chosen items, not all items.
@@ -603,7 +648,7 @@ The order of the owner did not settle these points.
 ### Time and planning
 
 1. Transfers arrive at the dispatch time plus the transit days, as in the scheduler. The text of the order named the receiving cutoff.
-2. An open job keeps a receipt date in the past. MRP counts it as a receipt on the day of the plan. See section 7.
+2. An open job and an ordered transfer keep a receipt date in the past. MRP counts it as a receipt on the day of the plan. See section 7.
 3. Goods in processing stay a supply. Otherwise MRP orders them again.
 4. The planner runs at the later of two midnights. Sales ship from the first one.
 5. Jobs, purchases and transfers share one sequence of numbers, so ties follow the order of creation.
@@ -648,7 +693,7 @@ The order of the owner did not settle these points.
 
 29. A part of an open job keeps the need date of the plan that made the job. A new schedule never moves it, as after a conversion.
 30. Work that fits no shift until the end of the calendars is an error of the planner. The message names the order and the operation.
-31. The calendars cover the last horizon. After the last possible extra day they also cover the longest transit time, seven days for each day of goods processing and 366 days, but at most 3660 days.
+31. The calendars cover the last horizon, also that of the last schedule. After the last possible extra day they also cover the longest transit time, seven days for each day of goods processing and 366 days, but at most 3660 days.
 32. The start data has one text for each problem. A source without a single BOM revision is also a fault of `cost-core`, but only the text with the known revisions appears.
 33. The warnings have their own column. They are not settings, and a new start must accept the stored settings.
 34. An item without a valid source for one plan of the counted days ends the run before the first trial, even without demand. MRP refuses such a plan, so the run cannot complete.
@@ -700,3 +745,9 @@ The order of the owner did not settle these points.
 64. `GET /api/simulation/setting` has the field `available`. It is false for a setting that a start still refuses.
 65. If MRP refuses the plan of an extra day only for the changed data of a case, the case does not fail. The extra days of its trials end there, as in decision 50.
 66. The chain of lead times leaves out a source that starts after the range of the counted plans. So the extra days do not change its length.
+
+### Release
+
+67. The window counts from `replan_days` and not from the date of the next plan. So the number of extra days changes no release in the counted days.
+68. A purchase from before the start keeps its first receipt date. If it comes late, it still covers the need of this date.
+69. If fewer good units come from a job than the needs expect, the schedule already leaves out the missing units while the goods are in processing.

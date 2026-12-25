@@ -427,16 +427,21 @@ async fn row_268_firm_past_due_lots_share_the_hours_of_the_machine(pool: PgPool)
         }
         for today in [0, 1] {
             let lots = shop.plan(today, Case::default()).await?;
-            // One order takes one day, so each day has eight hours.
-            let expected = [0, 1, 2].map(|days| (day(today + days), 8));
+            let lot = lots.iter().find(|lot| lot.item_id == other);
+            let release = lot.map(|lot| lot.release_date);
+            // On day 0 the orders still have their receipt on the next day, so all hours are
+            // on day 0. On day 1 they are overdue and go forward, eight hours on each day.
+            let expected = match today {
+                0 => vec![(day(0), 24)],
+                _ => [1, 2, 3].map(|date| (day(date), 8)).to_vec(),
+            };
             assert_eq!(
                 shop.existing_hours().await?,
                 expected,
                 "{converted} {today}"
             );
-            let lot = lots.iter().find(|lot| lot.item_id == other);
-            let release = lot.map(|lot| lot.release_date);
-            assert_eq!(release, Some(day(today + 3)), "{converted} {today}");
+            // The other lot is due on day 2. It fits on day 1 or is late with this release.
+            assert_eq!(release, Some(day(1)), "{converted} {today}");
         }
     }
     Ok(())
