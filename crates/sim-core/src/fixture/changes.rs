@@ -28,7 +28,8 @@
 //! It is split off or joined if its needs also belong to another order of the pair.
 //!
 //! Two orders of one item with the same values are the same for the plant. So if two or
-//! more orders only exchange their values, there is no difference.
+//! more orders only exchange their values, there is no difference. If all planned orders of an
+//! item keep their values, there is also no difference, whatever needs they serve.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

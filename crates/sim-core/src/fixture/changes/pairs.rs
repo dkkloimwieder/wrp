@@ -115,6 +115,16 @@ impl<'a> Group<'a> {
 
     fn pair(&mut self) {
         self.take(|old, new| old.needs == new.needs && values(old) == values(new));
+        // The same orders as before can serve other needs. Nothing changed for the plant.
+        let sorted = |orders: &[&'a OrderView]| {
+            let mut rows: Vec<_> = orders.iter().map(|order| values(order)).collect();
+            rows.sort();
+            rows
+        };
+        if sorted(&self.old) == sorted(&self.new) {
+            self.take(|old, new| values(old) == values(new));
+            return;
+        }
         self.take(|old, new| old.needs == new.needs);
         loop {
             let old = self.lone(&self.old, |(old, _)| old);

@@ -481,6 +481,26 @@ fn an_equal_order_that_ended_changes_no_place() {
 }
 
 #[test]
+fn equal_orders_for_other_needs_are_no_difference() {
+    // Stock or released orders can cover a sale in one plan and not in the other.
+    let plan = |day: u32, small: &str| {
+        let mut plan = Plan::new(day);
+        plan.lot("1", "pump", small, 6, 10);
+        plan.lot("2", "pump", "sale 1", 12, 10);
+        plan
+    };
+    let (mut before, after) = (plan(0, "sale 1"), plan(1, "sale 3"));
+    let need = before.need("pump", User::Sale("sale 2".to_owned()), 10);
+    before.pegs.push(PegView {
+        need,
+        order: "2".to_owned(),
+        quantity: 1.into(),
+    });
+    assert_eq!(check(&before, &after), []);
+    assert_eq!(check(&after, &before), []);
+}
+
+#[test]
 fn hours_name_the_order_that_took_them() {
     let sale = |name: &str| User::Sale(name.to_owned());
     // The pump comes first, then the gate. One of them gets the last day.
