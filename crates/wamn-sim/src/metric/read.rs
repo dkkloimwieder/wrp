@@ -509,13 +509,16 @@ pub(super) async fn answer(
         .collect();
 
     // A record of the base can be absent in all shown cases.
-    let mut known = plan.cases.clone();
-    known.extend(bases.into_iter().filter(|case| !plan.cases.contains(case)));
+    let bases: Vec<_> = bases
+        .into_iter()
+        .filter(|case| !plan.cases.contains(case))
+        .collect();
+    let known = [plan.cases.as_slice(), &bases].concat();
     for dimension in plan.query.by.clone() {
         if dimension.value_type() == DimensionType::Id {
             let filters = &plan.query.filters;
             let ids = present_ids(db, run.id, filters, &places, dimension, &known).await?;
-            let rows = read_records(db, run.id, &known, dimension, ids).await?;
+            let rows = read_records(db, run.id, [&plan.cases, &bases], dimension, ids).await?;
             plan.records.insert(dimension, Records::new(rows));
         }
     }
@@ -537,7 +540,7 @@ pub(super) async fn answer(
     }
     let sorted = blocking(move || Sorted::new(tables)).await?;
     check_rows(&plan.query, sorted.groups.len())?;
-    page(db, run, &plan, &known, &sorted).await
+    page(db, run, &plan, &bases, &sorted).await
 }
 
 /// Adds the rows of all cases with the differences to their bases.
@@ -712,8 +715,11 @@ fn add_trials(table: &mut Table, case: Case, trials: &Results) {
             return Found::Missing;
         };
         match read.and_then(|read| read(values)) {
-            None if values.lines_due > 0 && matches!(metric.source, Source::Lines(..)) => {
-                Found::NotLate
+            None if values.lines_due > 0
+                && values.lines_on_time == values.lines_due
+                && matches!(metric.source, Source::Lines(..)) =>
+            {
+                Found::AllOnTime
             }
             value => value.map(round_stored).into(),
         }
@@ -1006,7 +1012,7 @@ fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) {
             return Found::Missing;
         };
         match read(tally) {
-            None if tally.due > 0 => Found::NotLate,
+            None if tally.due > 0 && tally.on_time == tally.due => Found::AllOnTime,
             value => value.map(round_stored).into(),
         }
     };
@@ -1358,57 +1364,63 @@ fn facts<const N: usize>(rows: [(&str, Option<String>); N]) -> Map<String, Value
         .collect()
 }
 
-/// Reads the texts of records from the present catalog.
-///
-/// A deleted record has only its ID. The stored result still knows the item,
-/// the site, the need date and the quantity of a deleted sales line.
-async fn read_records(
+/// Reads the texts of sales lines with the facts of the first of these cases that has them.
+async fn read_lines(
     db: &mut PgConnection,
     run: Uuid,
     cases: &[Case],
+    ids: Vec<Uuid>,
+) -> sqlx::Result<Vec<LineText>> {
+    sqlx::query_as(
+        "SELECT k.id, l.number, coalesce(o.number, r.sales_order_id::text) AS order,
+                coalesce(i.number, r.item_id::text) AS item, i.name AS item_name,
+                coalesce(s.number, r.site_location_id::text) AS site,
+                coalesce(c.number, r.customer_id::text) AS customer, c.name AS customer_name,
+                r.need_date, r.quantity, u.code AS unit
+         FROM unnest($1::uuid[]) k(id)
+         -- The order of the primary key, so the search ends at the first case.
+         LEFT JOIN LATERAL (
+             SELECT * FROM sim_line_result
+             WHERE sim_run_id = $2 AND policy_number = ANY($3) AND condition_number = ANY($4)
+               AND sales_order_line_id = k.id
+             ORDER BY policy_number, condition_number LIMIT 1
+         ) r ON true
+         LEFT JOIN sales_order_line l ON l.id = k.id
+         LEFT JOIN sales_order o ON o.id = r.sales_order_id
+         LEFT JOIN customer c ON c.id = r.customer_id
+         LEFT JOIN location s ON s.id = r.site_location_id
+         LEFT JOIN item i ON i.id = r.item_id
+         LEFT JOIN unit_of_measure u ON u.uom_type_id = i.uom_type_id AND u.base",
+    )
+    .bind(ids)
+    .bind(run)
+    .bind(numbers(cases, |case| case.policy))
+    .bind(numbers(cases, |case| case.condition))
+    .fetch_all(db)
+    .await
+}
+
+/// Reads the texts of records from the present catalog.
+///
+/// A deleted record has only its ID. The stored result still knows the item,
+/// the site, the need date and the quantity of a deleted sales line. The facts
+/// of a line come from the first shown case that has it, and otherwise from a base.
+async fn read_records(
+    db: &mut PgConnection,
+    run: Uuid,
+    [shown, bases]: [&[Case]; 2],
     dimension: Dimension,
     ids: Vec<Uuid>,
 ) -> sqlx::Result<Vec<Record>> {
     if dimension == Dimension::Line {
-        let rows: Vec<LineText> = sqlx::query_as(
-            "SELECT k.id, l.number, coalesce(o.number, r.sales_order_id::text) AS order,
-                    coalesce(i.number, r.item_id::text) AS item, i.name AS item_name,
-                    coalesce(s.number, r.site_location_id::text) AS site,
-                    coalesce(c.number, r.customer_id::text) AS customer, c.name AS customer_name,
-                    r.need_date, r.quantity, u.code AS unit
-             FROM unnest($1::uuid[]) k(id)
-             -- The first case of the list that has the line.
-             LEFT JOIN LATERAL (
-                 SELECT line.*
-                 FROM unnest($3::bigint[], $4::bigint[]) WITH ORDINALITY
-                          AS place(policy_number, condition_number, number)
-                 JOIN sim_line_result line USING (policy_number, condition_number)
-                 WHERE line.sim_run_id = $2 AND line.sales_order_line_id = k.id
-                 ORDER BY place.number LIMIT 1
-             ) r ON true
-             LEFT JOIN sales_order_line l ON l.id = k.id
-             LEFT JOIN sales_order o ON o.id = r.sales_order_id
-             LEFT JOIN customer c ON c.id = r.customer_id
-             LEFT JOIN location s ON s.id = r.site_location_id
-             LEFT JOIN item i ON i.id = r.item_id
-             LEFT JOIN unit_of_measure u ON u.uom_type_id = i.uom_type_id AND u.base",
-        )
-        .bind(ids)
-        .bind(run)
-        .bind(
-            cases
-                .iter()
-                .map(|case| i64::from(case.policy))
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            cases
-                .iter()
-                .map(|case| i64::from(case.condition))
-                .collect::<Vec<_>>(),
-        )
-        .fetch_all(db)
-        .await?;
+        let mut rows = read_lines(db, run, shown, ids).await?;
+        // Most lines are in a shown case. Only a base can have the others.
+        let absent = rows.iter().filter(|row| row.need_date.is_none());
+        let absent: Vec<_> = absent.map(|row| row.id).collect();
+        if !absent.is_empty() && !bases.is_empty() {
+            rows.retain(|row| row.need_date.is_some());
+            rows.extend(read_lines(db, run, bases, absent).await?);
+        }
         let rows = rows.into_iter().map(|row| Record {
             id: row.id,
             label: row.number.unwrap_or_else(|| row.id.to_string()),
@@ -1574,7 +1586,7 @@ async fn page(
     db: &mut PgConnection,
     run: &RunRecord,
     plan: &Plan,
-    known: &[Case],
+    bases: &[Case],
     sorted: &Sorted,
 ) -> Result<MetricAnswer, Error> {
     let query = &plan.query;
@@ -1674,7 +1686,9 @@ async fn page(
             _ => {
                 let ids = query.filters.ids.get(&dimension).into_iter().flatten();
                 let ids = ids.copied().collect();
-                let records = Records::new(read_records(db, run.id, known, dimension, ids).await?);
+                let records =
+                    read_records(db, run.id, [&plan.cases, bases], dimension, ids).await?;
+                let records = Records::new(records);
                 Some(records.rows.into_iter().map(record_member).collect())
             }
         };

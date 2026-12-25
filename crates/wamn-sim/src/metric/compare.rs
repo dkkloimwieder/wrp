@@ -23,9 +23,10 @@ pub(super) const MAX_COMPARED_ROWS: usize = 500_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Found {
     Missing,
-    /// The group has lines and none is late. Such a trial has no average of the
+    /// All lines of the group shipped on time. Such a trial has no average of the
     /// days late. In a difference it counts as 0 days, or the best trials disappear.
-    NotLate,
+    /// A line that did not ship has unknown days late, so its trial is not compared.
+    AllOnTime,
     Value(Decimal),
 }
 
@@ -39,13 +40,13 @@ impl Found {
     fn value(self) -> Option<Decimal> {
         match self {
             Self::Value(value) => Some(value),
-            Self::Missing | Self::NotLate => None,
+            Self::Missing | Self::AllOnTime => None,
         }
     }
 
     fn compared(self) -> Option<Decimal> {
         match self {
-            Self::NotLate => Some(Decimal::ZERO),
+            Self::AllOnTime => Some(Decimal::ZERO),
             other => other.value(),
         }
     }

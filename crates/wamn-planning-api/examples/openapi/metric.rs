@@ -174,7 +174,7 @@ fn schemas(schemas: &mut Value) {
             "values":values.clone(),
             "base":part("The same values of the base."),
             "difference":part("The shown values minus those of the base. If better is lower, a value below zero is good. count is the number of trials with a difference, and only with by_trial."),
-            "percent":part("The difference in percent of the amount of the base. With by_trial, all statistics of a row have the mean of the base as their base. Null if the base is 0. It never has count.")
+            "percent":part("The difference in percent of the amount of the base. With by_trial, sum has the sum of the base as its base and all other statistics have the mean of the base, both only from the compared trials. With of_statistics, each statistic has the same statistic of the base. Null if the base is 0. It never has count.")
         }), &["by", "values"])),
         "total":{"type":"integer","minimum":0,"description":"Rows of all pages."}
     }));
@@ -290,7 +290,7 @@ fn read() -> Value {
          With base_policy or base_condition, each row also has the values of its base and the differences. \
          The filters policy and condition select only the shown rows, and all others apply to both sides. \
          A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. \
-         For a difference in each trial, a trial with lines and without a late line has 0 days late. \
+         In a difference in each trial, average_days_late and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, the trial has no difference. Then compare days_past_need. \
          An answer with a base has at most 500000 rows on all pages. \
          A record that does not exist gives total 0. \
          A run that is not completed gives 409."

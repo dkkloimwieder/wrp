@@ -493,9 +493,10 @@ A request can name a base: another policy, another condition or both. Each row t
 - Difference = shown value minus base value. In each trial, both sides have the same random events.
 - **In each trial:** first the difference of each trial, then the statistics of these differences. This is the default. It answers how much better a policy is in the same situation.
 - **Of the statistics:** first the statistics of both sides, then their difference. It answers how far apart two curves of a chart are.
-- Percent uses the amount of the base without its sign. For differences in each trial, all statistics of a row use the mean of the base in the same trials. Without this rule, a trial with a base close to zero decides the percent value.
+- Percent uses the amount of the base without its sign. For differences in each trial, the sum uses the sum of the base in the same trials, and all other statistics of a row use its mean. Without this rule, a trial with a base close to zero decides the percent value.
 - If only one side has a group, a count and the costs of completed jobs are zero on the other side. All other values have no difference.
-- A trial that has due lines and no late line has no average of the days late. In a difference it counts as 0 days, because otherwise the best trials disappear.
+- If all due lines of a trial shipped on time, the trial has no average of the days late. In a difference it counts as 0 days, because otherwise the best trials disappear.
+- If no line shipped late and a line did not ship, nobody knows the days late. The trial then has no difference, because 0 days make the worst trial look like the best one. The days past the need date also contain the open lines, so use them for this comparison.
 - If the base has no results, the rows keep their values and have no difference. The answer names the base.
 - An answer with a base has at most 500,000 rows on all pages, because the service keeps all of them in memory.
 - The costs of the supplied units have only a difference of the statistics.

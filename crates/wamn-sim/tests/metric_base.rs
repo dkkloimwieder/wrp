@@ -153,9 +153,9 @@ async fn both_types_of_difference_have_their_own_numbers(pool: PgPool) -> TestRe
     Ok(())
 }
 
-// A trial without a late line has no average, but in a difference it counts as 0 days.
+// If every line is on time, the trial has no average, but in a difference it counts as 0 days.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_trial_without_a_late_line_counts_as_zero_days(pool: PgPool) -> TestResult {
+async fn a_trial_with_all_lines_on_time_counts_as_zero_days(pool: PgPool) -> TestResult {
     let chart = store(&pool, true).await?;
     change(
         &pool,
@@ -218,7 +218,7 @@ async fn a_trial_without_a_late_line_counts_as_zero_days(pool: PgPool) -> TestRe
             ],
         ]
     );
-    // The totals of the run have the same rule. Both policies have no late line in it.
+    // The totals of the run have the same rule. Both policies have all lines on time in it.
     let answer = read(
         &pool,
         chart.run,
@@ -252,6 +252,91 @@ async fn a_trial_without_a_late_line_counts_as_zero_days(pool: PgPool) -> TestRe
         *difference,
         json!({"average_days_late": {"mean": null}, "lines_due": {"mean": "0"}})
     );
+    Ok(())
+}
+
+// The worst trial must not look like the best one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_line_that_never_ships_has_no_days_late_to_compare(pool: PgPool) -> TestResult {
+    let chart = store(&pool, true).await?;
+    // Trial 1: open. Trial 2: only the line 1 of the item is open. Trial 3: on time.
+    // Trial 4: one late and one open line. Trial 5: open in the base too.
+    let [first, second, _] = chart.lines;
+    let sql = format!(
+        "UPDATE sim_line_result SET days_late = '{{4,5,6,4,NULL}}',
+             open_days = '{{NULL,NULL,NULL,NULL,30}}' WHERE policy_number = 1;
+         UPDATE sim_line_result SET days_late = '{{NULL,NULL,0,3,NULL}}',
+             open_days = '{{30,30,NULL,NULL,30}}'
+             WHERE policy_number = 2 AND sales_order_line_id = '{first}';
+         UPDATE sim_line_result SET days_late = '{{NULL,0,0,NULL,NULL}}',
+             open_days = '{{30,NULL,NULL,30,30}}'
+             WHERE policy_number = 2 AND sales_order_line_id = '{second}'"
+    );
+    change(&pool, "sim_line_result", &sql).await?;
+    let metrics = "average_days_late,max_days_late,days_past_need";
+    let mut late = request(metrics, "item", "mean,count", 2, 1);
+    late.filters
+        .ids
+        .insert(Dimension::Item, [chart.items[0]].into());
+    let answer = read(&pool, chart.run, &late).await?;
+    for metric in ["average_days_late", "max_days_late"] {
+        assert_eq!(
+            parts(&answer["rows"][0], metric),
+            [
+                json!({"mean": "3", "count": 1}),
+                json!({"mean": "4.75", "count": 4}),
+                // Only trials 3 and 4: 0 - 6 and 3 - 4 days.
+                json!({"mean": "-3.5", "count": 2}),
+                json!({"mean": "-70"}),
+            ],
+            "{metric}"
+        );
+    }
+    // Every trial has this value. Shown 30, 15, 0, 16.5 and 30, the base 4, 5, 6, 4 and 30.
+    assert_eq!(
+        answer["rows"][0]["difference"]["days_past_need"],
+        json!({"mean": "8.5", "count": 5})
+    );
+    late.by = words("item,trial");
+    late.statistics = None;
+    let answer = read(&pool, chart.run, &late).await?;
+    let rows = answer["rows"].as_array().ok_or("rows")?.iter();
+    let values = rows.map(|row| row["difference"]["average_days_late"]["value"].clone());
+    assert_eq!(
+        values.collect::<Vec<_>>(),
+        [
+            json!(null),
+            json!(null),
+            json!("-6"),
+            json!("-1"),
+            json!(null)
+        ]
+    );
+
+    // The totals of the run have the same rule.
+    change(
+        &pool,
+        "sim_result",
+        "UPDATE sim_result SET lines_on_time = 0, lines_late = 3, average_days_late = 5,
+             max_days_late = 5 WHERE policy_number = 1;
+         UPDATE sim_result SET lines_on_time = 2, lines_not_shipped = 1,
+             average_age_not_shipped = 30 WHERE policy_number = 2 AND trial > 1",
+    )
+    .await?;
+    let metrics = "average_days_late,max_days_late";
+    let answer = read(
+        &pool,
+        chart.run,
+        &request(metrics, "policy", "mean,count", 2, 1),
+    )
+    .await?;
+    for metric in ["average_days_late", "max_days_late"] {
+        assert_eq!(
+            answer["rows"][0]["difference"][metric],
+            json!({"mean": "-5", "count": 1}),
+            "{metric}"
+        );
+    }
     Ok(())
 }
 
