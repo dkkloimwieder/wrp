@@ -5,6 +5,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chrono::NaiveDate;
 use common::{HOUR, Options, Plant, PlantBuilder, Run, hour, step, units};
@@ -14,7 +15,7 @@ use sched_core::material::MaterialScope;
 use sched_core::{BookingPhase, MaterialStatus, SchedTime};
 use sim_core::SimError;
 use sim_core::assign::{NeedRow, NewPlan, PegRow, PlannedLot};
-use sim_core::engine::{Planner, RandomEvents};
+use sim_core::engine::{PartUse, Planner, RandomEvents};
 use sim_core::fixture::{DAY_S, date, lot, need, node, part, peg, purchase, sale};
 use sim_core::ids::{
     JobId, NeedKey, PegSupply, PurchaseId, SaleId, SupplyKey, TransferId, WorkRef,
@@ -22,9 +23,16 @@ use sim_core::ids::{
 use sim_core::random::Trial;
 use sim_core::settings::{Events, LateVariant, Range, StopVariant};
 use sim_core::stations::{Schedule, ScheduledDispatch, ScheduledWork};
-use sim_core::world::{Job, JobLine, Opening, OperationStatus, World};
+use sim_core::world::{Opening, OperationStatus, World};
 
 const ALL_DAY: &[(i64, i64)] = &[(0, DAY_S)];
+
+/// One part for one unit, without an allowance.
+const ONE_PART: PartUse = PartUse {
+    numerator: Decimal::ONE,
+    denominator: Decimal::ONE,
+    allowance: Decimal::ZERO,
+};
 
 fn decimal(text: &str) -> Decimal {
     text.parse().unwrap()
@@ -576,8 +584,8 @@ impl<F: FnMut(SchedTime, &World) -> (NewPlan, Schedule)> Planner for Script<F> {
         Ok(self.schedule.clone())
     }
 
-    fn part_use(&self, _: &Job, _: &JobLine) -> Result<(Decimal, Decimal), SimError> {
-        Ok((Decimal::ONE, Decimal::ONE))
+    fn part_use(&self, _: &ExtKey, _: &[Arc<str>]) -> Result<PartUse, SimError> {
+        Ok(ONE_PART)
     }
 }
 
@@ -1107,8 +1115,8 @@ impl Planner for TwoOrders {
         })
     }
 
-    fn part_use(&self, _: &Job, _: &JobLine) -> Result<(Decimal, Decimal), SimError> {
-        Ok((Decimal::ONE, Decimal::ONE))
+    fn part_use(&self, _: &ExtKey, _: &[Arc<str>]) -> Result<PartUse, SimError> {
+        Ok(ONE_PART)
     }
 }
 

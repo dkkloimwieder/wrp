@@ -6,6 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chrono::NaiveDate;
 use mrp_core::{ExtKey, PlannedOrderId};
@@ -13,13 +14,13 @@ use rust_decimal::Decimal;
 use sched_core::{SchedTime, SchedulingResult, SchedulingSnapshot};
 use sim_core::SimError;
 use sim_core::assign::NewPlan;
-use sim_core::engine::{NoObserver, Observer, Planner, TrialPlan, simulate};
+use sim_core::engine::{NoObserver, Observer, PartUse, Planner, TrialPlan, simulate};
 use sim_core::fixture::plant::PlantInputs;
 use sim_core::ids::{JobId, PurchaseId, SaleId, WorkRef};
 use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
 use sim_core::release::ReleaseRule;
 use sim_core::stations::Schedule;
-use sim_core::world::{Job, JobLine, OperationRun, OperationStatus, Purchase, World};
+use sim_core::world::{OperationRun, OperationStatus, Purchase, World};
 
 /// Seconds of one finished operation by date, with its work center.
 pub type BookedDays = (ExtKey, BTreeMap<NaiveDate, i64>);
@@ -135,8 +136,8 @@ impl Planner for Office<'_> {
         self.planner.schedule(date, now, world)
     }
 
-    fn part_use(&self, job: &Job, line: &JobLine) -> Result<(Decimal, Decimal), SimError> {
-        self.planner.part_use(job, line)
+    fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
+        self.planner.part_use(source, path)
     }
 }
 
@@ -242,6 +243,7 @@ pub fn record(plant: &PlantInputs) -> Result<Vec<Event>, SimError> {
         end_date: settings.end_date().expect("a date of the calendar"),
         last_date: settings.last_date().expect("a date of the calendar"),
         events: None,
+        short_production: false,
     };
     simulate(
         &plant.factory.factory(),

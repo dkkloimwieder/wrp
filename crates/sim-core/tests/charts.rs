@@ -192,6 +192,7 @@ fn check_lines(lines: &[&LineRow], trial: usize, values: &TrialValues) {
 /// Every item has a stock history, so its value explains the stock of each week.
 fn check_items(items: &[&StockRow], days: &[&DayRow], trial: usize) {
     let mut weeks = BTreeMap::<_, (u32, Decimal, usize)>::new();
+    let mut small = 0;
     for row in items {
         let week = weeks
             .entry(row.week)
@@ -199,11 +200,16 @@ fn check_items(items: &[&StockRow], days: &[&DayRow], trial: usize) {
         assert_eq!(week.0, row.seconds);
         let empty = row.empty_seconds[trial];
         assert!(empty <= row.seconds);
-        // A week without an empty second has units, and a week without units is empty.
-        assert_eq!(empty == row.seconds, row.quantity[trial].is_zero());
+        // A week without units is empty. The average of a very small rest can round to zero:
+        // the parts of a smaller job and of its replacement round separately.
+        assert!(empty < row.seconds || row.quantity[trial].is_zero());
+        if row.quantity[trial].is_zero() && empty < row.seconds {
+            small += 1;
+        }
         week.1 += row.quantity[trial] * row.standard_cost;
         week.2 += 1;
     }
+    assert!(small * 10 <= items.len(), "{small} of {}", items.len());
     let mut count = 0;
     for (monday, (seconds, value, rows)) in weeks {
         let of_week = |day: &&&DayRow| (0..7).contains(&(day.day - monday).num_days());

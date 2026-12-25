@@ -150,7 +150,7 @@ pub struct Generator {
 }
 
 impl Generator {
-    const FRACTION_BITS: u32 = 53;
+    pub(crate) const FRACTION_BITS: u32 = 53;
 
     /// Starts the generator at a state.
     #[must_use]

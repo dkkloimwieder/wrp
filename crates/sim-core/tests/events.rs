@@ -11,8 +11,8 @@ use mrp_core::qty::component_requirement;
 use rust_decimal::Decimal;
 use sim_core::events::{
     ChangeRange, Factor, LateOrders, MeanHours, OrderKey, Percent, PercentRange, Range,
-    StationStops, TransferKey, part_use_factor, purchase_days_late, run_factor, scrapped_units,
-    setup_factor, station_stop, transfer_days_late, used_units,
+    StationStops, TransferKey, part_use_factor, purchase_days_late, run_factor, scrap_until,
+    scrapped_units, setup_factor, station_stop, transfer_days_late, used_units,
 };
 use sim_core::random::{Distribution, Trial};
 
@@ -289,6 +289,51 @@ fn whole_lots_scrap_the_whole_part_and_sometimes_one_more() {
         // Other lots have no rule for whole units. They round half up at six places.
         assert_eq!(scrapped(n, "10.5"), number("0.525"));
         assert_eq!(scrapped(n, "0.00001"), number("0.000001"));
+    }
+}
+
+#[test]
+fn row_10_the_operations_share_the_loss_of_their_lot() {
+    let percent = percents("0", "20");
+    let mut fractions = 0;
+    for n in 0..10_000 {
+        let operations = 1 + n % 5;
+        for start in ["100", "3", "10.5", "0.0000006"].map(number) {
+            let until = |operation| {
+                scrap_until(TRIAL, pump(n), start, percent, operation, operations).unwrap()
+            };
+            let ends: Vec<_> = (0..=operations).map(until).collect();
+            assert_eq!(ends[0], Decimal::ZERO);
+            // The lot loses the same units as with one operation.
+            let all = scrapped_units(TRIAL, pump(n), start, percent).unwrap();
+            assert_eq!(ends.last(), Some(&all));
+            assert!(ends.is_sorted(), "{ends:?}");
+            let whole = ends.iter().all(|units| units.is_integer());
+            assert!(whole || !start.is_integer(), "{ends:?}");
+            let on_grid = ends[..ends.len() - 1]
+                .iter()
+                .all(|units| units.scale() <= 6);
+            assert!(on_grid, "{ends:?}");
+            fractions += usize::from(!whole);
+        }
+    }
+    assert!(fractions > 1_000);
+}
+
+#[test]
+fn row_10_each_operation_loses_a_single_unit_equally_often() {
+    let one = percents("1", "1");
+    let mut lost = [0_u32; 3];
+    for n in 0..DRAWS {
+        let until = |k| scrap_until(TRIAL, pump(n), number("100"), one, k, 3).unwrap();
+        let of = (0..3).filter(|k| until(k + 1) > until(*k));
+        let [operation] = of.collect::<Vec<_>>()[..] else {
+            unreachable!("one unit of 100 is lost")
+        };
+        lost[usize::try_from(operation).unwrap()] += 1;
+    }
+    for count in lost {
+        assert!(count.abs_diff(DRAWS / 3) < DRAWS / 100, "{lost:?}");
     }
 }
 

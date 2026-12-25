@@ -27,7 +27,7 @@ use sim_core::calendar::{ClockDay, SimClock};
 use sim_core::charts::SalesLineOwner;
 use sim_core::demand::AverageDemand;
 use sim_core::engine::{
-    Factory, Names, NoObserver, Observer, Planner, RandomEvents, TrialPlan, simulate,
+    Factory, Names, NoObserver, Observer, PartUse, Planner, RandomEvents, TrialPlan, simulate,
 };
 use sim_core::fixture::{DAY_S, date};
 use sim_core::ids::{JobId, PurchaseId, SaleId, SupplyKey, TransferId};
@@ -38,7 +38,7 @@ use sim_core::release::ReleaseRule;
 use sim_core::settings::{Policy, ReleasedWorkDates, RunSettings};
 use sim_core::stations::Schedule;
 use sim_core::world::{
-    Job, JobLine, Opening, OperationRun, OperationStatus, ProcessingLot, Purchase, Transfer, World,
+    Job, Opening, OperationRun, OperationStatus, ProcessingLot, Purchase, Transfer, World,
 };
 
 pub mod changed;
@@ -299,6 +299,7 @@ pub struct Options<'a> {
     pub scope: MaterialScope,
     pub max_days_early: i32,
     pub events: Option<&'a RandomEvents>,
+    pub short_production: bool,
 }
 
 impl Default for Options<'_> {
@@ -312,6 +313,7 @@ impl Default for Options<'_> {
             scope: MaterialScope::Operation,
             max_days_early: 0,
             events: None,
+            short_production: false,
         }
     }
 }
@@ -378,6 +380,7 @@ impl Plant {
                 end_date: date(options.days),
                 last_date: date(options.days),
                 events: options.events,
+                short_production: options.short_production,
             },
             self.world(),
             planner,
@@ -676,8 +679,8 @@ impl Planner for Keeper<'_> {
         Ok(schedule)
     }
 
-    fn part_use(&self, job: &Job, line: &JobLine) -> Result<(Decimal, Decimal), SimError> {
-        self.planner.part_use(job, line)
+    fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
+        self.planner.part_use(source, path)
     }
 }
 
@@ -772,6 +775,10 @@ pub struct Log {
     pub created: Vec<(SchedTime, JobId)>,
     pub taken: Vec<(SchedTime, JobId, Parts)>,
     pub finished: Vec<(SchedTime, JobId, Job, Decimal)>,
+    /// Time, job and lost units.
+    pub scrapped: Vec<(SchedTime, JobId, Decimal)>,
+    /// Time and order of each first loss of good units.
+    pub reduced: Vec<(SchedTime, SupplyKey)>,
     pub stops: Vec<(sched_core::ExtKey, SchedTime, SchedTime)>,
     /// Items that must never have a part of a unit.
     pub whole_items: BTreeSet<ExtKey>,
@@ -801,6 +808,7 @@ fn check_whole(world: &World, items: &BTreeSet<ExtKey>) {
     for job in world.jobs().values() {
         rows.push(("started units of a job", &job.node, job.start_qty));
         rows.push(("job", &job.node, job.quantity));
+        rows.push(("units in work", &job.node, job.units()));
         for line in &job.lines {
             rows.push(("planned part of a job", &line.node, line.planned));
             rows.push(("part of a job", &line.node, line.needed));
@@ -970,6 +978,17 @@ impl Observer for Log {
         row.ended_at = Some(now);
         row.run = run.clone();
         NoObserver.end_operation(world, job, operation)
+    }
+
+    fn scrapped(&mut self, world: &World, job: JobId, quantity: Decimal) -> Result<(), SimError> {
+        let row = &world.jobs()[&job];
+        assert!(quantity > Decimal::ZERO && quantity <= row.scrapped());
+        self.scrapped.push((self.now(), job, quantity));
+        Ok(())
+    }
+
+    fn reduced(&mut self, order: SupplyKey) {
+        self.reduced.push((self.now(), order));
     }
 
     fn finish_job(

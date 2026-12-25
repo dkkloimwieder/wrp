@@ -592,6 +592,7 @@ fn run_trial(
         end_date: settings.end_date().ok_or_else(outside)?,
         last_date: settings.last_date().ok_or_else(outside)?,
         events: Some(&events),
+        short_production: false,
     };
     let ended = simulate(&factory.factory(), &plan, world, &mut planner, &mut ledger)?;
     if let Some(end) = &ended.ended_early {

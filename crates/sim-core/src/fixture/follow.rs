@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
 use mrp_core::{
@@ -14,12 +15,12 @@ use sched_core::{SchedTime, SchedulingSnapshot};
 use super::changes::{Day, Hours, NeedView, OrderView, PegView, Place, PlanView, Progress, User};
 use super::plant::PlantInputs;
 use crate::assign::NewPlan;
-use crate::engine::{NoObserver, Observer, Planner, RandomEvents, TrialPlan, simulate};
+use crate::engine::{NoObserver, Observer, PartUse, Planner, RandomEvents, TrialPlan, simulate};
 use crate::ids::{JobId, PegSupply, PurchaseId, SupplyKey, TransferId, WorkRef};
 use crate::planner::{PlanWatch, PolicyPlanner, Stage};
 use crate::release::ReleaseRule;
 use crate::stations::Schedule;
-use crate::world::{Job, JobLine, OperationStatus, Purchase, Transfer, World};
+use crate::world::{Job, OperationStatus, Purchase, Transfer, World};
 use crate::{SimError, error};
 
 /// One run of a plant.
@@ -89,6 +90,7 @@ pub fn follow_with(
         end_date: settings.end_date().ok_or_else(outside)?,
         last_date: settings.last_date().ok_or_else(outside)?,
         events,
+        short_production: false,
     };
     let ended = simulate(
         &plant.factory.factory(),
@@ -496,8 +498,8 @@ impl Planner for Follower<'_> {
         Ok(answer)
     }
 
-    fn part_use(&self, job: &Job, line: &JobLine) -> Result<(Decimal, Decimal), SimError> {
-        self.planner.part_use(job, line)
+    fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
+        self.planner.part_use(source, path)
     }
 }
 

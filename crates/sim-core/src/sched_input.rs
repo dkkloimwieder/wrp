@@ -188,7 +188,9 @@ impl SchedInput<'_, '_> {
         let mut orders = Vec::new();
         for (id, job) in self.world.jobs() {
             let waits = |row: &crate::world::JobOperation| row.status == OperationStatus::Waiting;
-            let Some(first) = job.operations.iter().position(waits) else {
+            // A job without units ends with its running operation.
+            let first = job.operations.iter().position(waits);
+            let Some(first) = first.filter(|_| !job.units().is_zero()) else {
                 continue;
             };
             let earliest = match self.times {
@@ -198,7 +200,7 @@ impl SchedInput<'_, '_> {
             };
             let durable_key = id.work_key();
             let route = self.shop.route(&job.bom_revision_id)?;
-            let operations = operations(&route[first..], job.start_qty);
+            let operations = operations(&route[first..], job.units());
             let (node, date) = (&job.node, job.receipt_date);
             let shop = self.shop;
             let order = shop.order_text(&durable_key, "work order", node, job.quantity, date);
@@ -496,10 +498,10 @@ fn has_progress(job: &Job) -> bool {
         .any(|row| row.status != OperationStatus::Waiting)
 }
 
-fn operations(route: &[SchedOperation], start_qty: Decimal) -> Vec<SchedOperation> {
+fn operations(route: &[SchedOperation], units: Decimal) -> Vec<SchedOperation> {
     let mut operations = route.to_vec();
     for step in &mut operations {
-        step.remaining_qty = start_qty;
+        step.remaining_qty = units;
     }
     operations
 }

@@ -177,6 +177,7 @@ pub fn plant(seed: u64) -> (Plant, Options<'static>) {
         release_days: [0, replan_days, 7][c.below(3) as usize],
         work_dates: [ReleasedWorkDates::Planned, ReleasedWorkDates::Schedule][c.below(2) as usize],
         events: None,
+        short_production: false,
     };
     (b.build(opening), options)
 }

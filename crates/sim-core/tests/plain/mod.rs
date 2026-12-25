@@ -7,20 +7,21 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use chrono::NaiveDate;
-use mrp_core::{OrderType, PlannedOrderId, PoolNodeKey};
+use mrp_core::{ExtKey, OrderType, PlannedOrderId, PoolNodeKey};
 use rust_decimal::Decimal;
 use sched_core::{SchedTime, SchedulingSnapshot};
 use sim_core::SimError;
 use sim_core::assign::{NewPlan, PlannedLot};
-use sim_core::engine::{NoObserver, Observer, Planner, TrialPlan, simulate};
+use sim_core::engine::{NoObserver, Observer, PartUse, Planner, TrialPlan, simulate};
 use sim_core::fixture::plant::PlantInputs;
 use sim_core::ids::{JobId, PurchaseId, SupplyKey, TransferId, WorkRef};
 use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
 use sim_core::release::ReleaseRule;
 use sim_core::stations::Schedule;
-use sim_core::world::{Job, JobLine, OperationStatus, World};
+use sim_core::world::{Job, OperationStatus, World};
 
 /// Values of an order that must not change: item, site and pool, source, units, dates, and
 /// for a work order the due time, the parts with their need dates and the booked hours.
@@ -193,8 +194,8 @@ impl Planner for Follower<'_> {
         Ok(schedule)
     }
 
-    fn part_use(&self, job: &Job, line: &JobLine) -> Result<(Decimal, Decimal), SimError> {
-        self.planner.part_use(job, line)
+    fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
+        self.planner.part_use(source, path)
     }
 }
 
@@ -269,6 +270,7 @@ pub fn compare(plant: &PlantInputs, whole_groups: bool) -> Result<Found, SimErro
             end_date: last,
             last_date: last,
             events: None,
+            short_production: false,
         },
         World::new(plant.inputs.opening.clone())?,
         &mut planner,

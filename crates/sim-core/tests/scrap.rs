@@ -1,0 +1,348 @@
+//! Scrap at each operation, and what a smaller order does to its parts and to its neighbors.
+//!
+//! The names of the tests have the numbers of the list in the design.
+
+#![expect(clippy::unwrap_used, reason = "a failed step stops the test")]
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::random_plant::{all_events, plant, whole_plant, with_capacity};
+use common::{HOUR, Options, Plant, PlantBuilder, Run, hour, units};
+use mrp_core::{PoolNodeKey, SupplyType};
+use rust_decimal::Decimal;
+use sched_core::material::MaterialScope;
+use sched_core::{RunDuration, SchedOperation, SchedTime};
+use sim_core::engine::{Loss, PartUse, Planner, RandomEvents};
+use sim_core::fixture::sale;
+use sim_core::planner::NoWatch;
+use sim_core::random::Trial;
+use sim_core::settings::{Events, Range};
+use sim_core::world::{Job, Opening, OperationStatus};
+
+fn decimal(text: &str) -> Decimal {
+    text.parse().unwrap()
+}
+
+/// Events that lose only these units: item, number of the job, operation from zero, units.
+fn losing(rows: &[(&PoolNodeKey, u32, usize, i64)], events: &Events) -> RandomEvents {
+    let losses = rows.iter().map(|(node, job, operation, lost)| Loss {
+        item: format!("number {}", node.item_id.0),
+        site: format!("number {}", node.site_location_id.0),
+        job: *job,
+        operation: *operation,
+        units: units(*lost),
+    });
+    let trial = Trial { seed: 1, number: 1 };
+    let events = RandomEvents::new(trial, events).unwrap();
+    events.with_losses(losses.collect())
+}
+
+/// The use of parts is random, but it has no change.
+fn part_use_of_zero() -> Events {
+    Events {
+        part_use_pct: Some(Range::normal(units(0), units(0))),
+        ..Events::default()
+    }
+}
+
+/// An operation that makes some units in an hour.
+fn rate(line_number: i32, station: &str, per_hour: i64) -> SchedOperation {
+    let mut step = common::step(line_number, station, 0, 0);
+    step.run_duration = RunDuration::RatePerHour(units(per_hour));
+    step
+}
+
+/// Finished jobs of an item with their good units.
+fn finished<'a>(run: &'a Run, node: &PoolNodeKey) -> Vec<(&'a Job, Decimal)> {
+    let rows = run.log.finished.iter();
+    let rows = rows.filter(|(_, _, job, _)| *job.node == *node);
+    rows.map(|(_, _, job, good)| (job, *good)).collect()
+}
+
+/// Units of a part that the jobs of the run took, with the time.
+fn taken(run: &Run, part: &PoolNodeKey) -> Vec<(SchedTime, Decimal)> {
+    let rows = run.log.taken.iter().flat_map(|(at, _, parts)| {
+        let parts = parts.iter().filter(|(node, _)| node == part);
+        parts.map(|(_, quantity)| (*at, *quantity))
+    });
+    rows.collect()
+}
+
+/// Ten hours a day, two operations of ten hours, and two parts for each unit at the second one.
+fn two_operations() -> (Plant, [PoolNodeKey; 2]) {
+    let mut b = PlantBuilder::new(60);
+    let [a, p] = ["A", "P"].map(|name| b.item(name));
+    b.station("M1", &a.site_location_id, &[(0, 10 * HOUR)], &[]);
+    let steps = vec![rate(10, "M1", 10), rate(20, "M1", 10)];
+    b.make(&a, 1, steps, &[(&p, units(2), 1)]);
+    b.catalog.buy(&p, 2);
+    let mut plant = b.build(Opening {
+        stock: vec![(p.clone(), units(200))],
+        sales: vec![sale("1", &a, 100, 1)],
+        ..Opening::default()
+    });
+    for item in [&a, &p] {
+        plant.make_whole(&item.item_id);
+    }
+    (plant, [a, p])
+}
+
+#[test]
+fn row_11_later_operations_work_on_fewer_units_and_take_fewer_parts() {
+    let (plant, [a, p]) = two_operations();
+    for events in [Events::default(), part_use_of_zero()] {
+        let events = losing(&[(&a, 1, 0, 8)], &events);
+        let run = plant.run(&Options {
+            days: 3,
+            events: Some(&events),
+            ..Options::default()
+        });
+        let id = run.log.started[0].job;
+        let first = run.log.started.iter().filter(|row| row.job == id);
+        let run_s: Vec<_> = first.map(|row| row.run.run_s).collect();
+        assert_eq!(run_s, [36_000, 33_120]);
+        // The plan and the schedule of the next day know the loss.
+        let next = run.plan_of(1);
+        let supplies = next.input.supplies.iter();
+        let jobs: Vec<_> = supplies
+            .filter(|row| row.supply_type == SupplyType::WorkOrder)
+            .map(|row| (row.remaining_qty, row.start_qty))
+            .collect();
+        assert_eq!(jobs, [(units(92), None)]);
+        let needs = next.input.demands.iter().filter(|row| row.node == p);
+        let needs: Vec<_> = needs.map(|row| row.quantity).collect();
+        assert_eq!(needs, [units(184)]);
+        let work = &next.sched_input().orders[0];
+        assert_eq!(work.quantity, units(92));
+        assert_eq!(work.operations[0].remaining_qty, units(92));
+        // MRP makes the missing units one time. The free parts are enough for them.
+        assert_eq!(next.ordered(&a), units(8));
+        assert_eq!(next.ordered(&p), units(0));
+
+        let mut used: Vec<_> = taken(&run, &p).iter().map(|row| row.1).collect();
+        used.sort();
+        assert_eq!(used, [units(16), units(184)]);
+        let done = run.log.finished.iter().find(|row| row.1 == id);
+        let (_, _, job, good) = done.unwrap();
+        assert_eq!(*good, units(92));
+        assert_eq!(
+            (job.start_qty, job.planned_start_qty),
+            (units(100), units(100))
+        );
+        assert_eq!(
+            (job.quantity, job.reduced, job.units()),
+            (units(92), true, units(92))
+        );
+        assert_eq!([0, 1, 2].map(|k| job.units_at(k)), [100, 92, 92].map(units));
+        assert_eq!(
+            (job.lines[0].needed, job.lines[0].units),
+            (units(184), units(92))
+        );
+        assert_eq!(run.log.scrapped, [(hour(0, 10), id, units(8))]);
+        assert_eq!(run.log.reduced.len(), 1);
+    }
+}
+
+#[test]
+fn row_11_the_planned_loss_is_used_first() {
+    // 106 units start for 100 good ones.
+    for (lost, quantity, reduced) in [(3, 100, false), (6, 100, false), (8, 98, true)] {
+        let (mut plant, [a, p]) = two_operations();
+        plant.opening.stock = vec![(p.clone(), units(400))];
+        let makes = plant.catalog.sources.iter_mut();
+        for source in makes.filter(|row| row.item_id == a.item_id) {
+            source.yield_pct = units(95);
+        }
+        let events = losing(&[(&a, 1, 0, lost)], &Events::default());
+        let run = plant.run(&Options {
+            days: 3,
+            events: Some(&events),
+            ..Options::default()
+        });
+        let (job, good) = finished(&run, &a)[0];
+        assert_eq!((job.start_qty, good), (units(106), units(106 - lost)));
+        assert_eq!((job.quantity, job.reduced), (units(quantity), reduced));
+        // The parts follow the units in work and not the good units.
+        assert_eq!(taken(&run, &p)[0].1, units(2 * (106 - lost)));
+        assert_eq!(run.log.reduced.len(), usize::from(reduced));
+    }
+}
+
+#[test]
+fn row_11_the_need_of_fewer_units_rounds_once() {
+    let part = |numerator: &str, denominator: i64, allowance: &str| PartUse {
+        numerator: decimal(numerator),
+        denominator: units(denominator),
+        allowance: decimal(allowance),
+    };
+    for (part, started, whole, need) in [
+        (part("0.5", 1, "0"), 3, true, "2"),
+        (part("0.5", 1, "0"), 2, true, "1"),
+        (part("0.1", 1, "0"), 95, true, "10"),
+        (part("0.1", 1, "0"), 91, true, "10"),
+        (part("0.1", 1, "0"), 90, true, "9"),
+        (part("0.01", 1, "0"), 101, true, "2"),
+        (part("0.01", 1, "0"), 100, true, "1"),
+        (part("2", 1, "0"), 99, true, "198"),
+        (part("2", 1, "0.02"), 92, true, "188"),
+        (part("2", 1, "0.02"), 92, false, "187.68"),
+        (part("1", 3, "0"), 1, false, "0.333333"),
+        (part("1", 1, "0"), 0, true, "0"),
+        // Six decimal places cannot show this need.
+        (part("0.0000001", 1, "0"), 1, false, "0"),
+        (part("0.0000001", 1, "0"), 1, true, "1"),
+    ] {
+        let found = part.need(units(started), whole).unwrap();
+        assert_eq!(found, decimal(need), "{part:?} for {started}");
+    }
+}
+
+#[test]
+fn row_11_the_need_of_all_units_is_the_planned_one() {
+    let (mut lines, mut below, mut whole) = (0, 0, 0);
+    for seed in 0..40 {
+        let (mut plant, options) = if seed % 2 == 0 {
+            whole_plant(seed)
+        } else {
+            plant(seed)
+        };
+        // Its parts then belong to the jobs that use it.
+        let policies = plant.catalog.policies.iter_mut();
+        for policy in policies.filter(|row| row.item_id.0 == "B") {
+            policy.phantom = true;
+        }
+        let sources = plant.catalog.sources.iter_mut();
+        for source in sources.filter(|row| row.item_id.0 == "B") {
+            source.yield_pct = units(100);
+        }
+        let run = plant.run(&options);
+        let prepared = plant.prepare(&options);
+        let planner = prepared.planner(NoWatch);
+        let whole_items = plant.whole_items();
+        for lot in run.plans.iter().flat_map(|plan| &plan.plan.lots) {
+            for line in &lot.lines {
+                let part = planner.part_use(&lot.item_source_id, &line.path).unwrap();
+                let is_whole = whole_items.contains(&line.node.item_id);
+                let need = part.need(lot.start_qty, is_whole).unwrap();
+                assert_eq!(need, line.quantity, "{line:?}");
+                lines += 1;
+                below += usize::from(line.path.len() > 1);
+                whole += usize::from(is_whole);
+            }
+        }
+    }
+    println!("{lines} parts, {below} below a phantom, {whole} whole");
+    assert!(lines > 1_000 && below > 100 && whole > 300);
+}
+
+#[test]
+fn row_14_with_order_scope_a_later_loss_frees_no_part() {
+    let (plant, [a, p]) = two_operations();
+    let events = losing(&[(&a, 1, 0, 8)], &Events::default());
+    let run = plant.run(&Options {
+        days: 3,
+        scope: MaterialScope::Order,
+        events: Some(&events),
+        ..Options::default()
+    });
+    assert_eq!(taken(&run, &p)[0], (hour(0, 0), units(200)));
+    let (job, good) = finished(&run, &a)[0];
+    assert_eq!(good, units(92));
+    assert_eq!(job.lines[0].units, units(100));
+    // The new units need new parts.
+    assert_eq!(run.plan_of(1).ordered(&p), units(16));
+}
+
+#[test]
+fn row_13_a_job_without_units_ends_at_once() {
+    // A gate needs one A, and its job is real before A is made.
+    for scope in [MaterialScope::Operation, MaterialScope::Order] {
+        let mut b = PlantBuilder::new(60);
+        let [gate, a, p] = ["G", "A", "P"].map(|name| b.item(name));
+        b.station("M1", &a.site_location_id, &[(0, 10 * HOUR)], &[]);
+        b.station("M2", &a.site_location_id, &[(0, 10 * HOUR)], &[]);
+        let steps = vec![rate(10, "M1", 10), rate(20, "M1", 10)];
+        b.make(&a, 1, steps, &[(&p, units(2), 1)]);
+        b.make(&gate, 1, vec![rate(10, "M2", 10)], &[(&a, units(1), 0)]);
+        b.catalog.buy(&p, 2);
+        let plant = b.build(Opening {
+            stock: vec![(p.clone(), units(200))],
+            sales: vec![sale("1", &gate, 100, 2)],
+            ..Opening::default()
+        });
+        let events = losing(&[(&a, 1, 0, 100)], &Events::default());
+        let run = plant.run(&Options {
+            days: 8,
+            release_days: 7,
+            scope,
+            events: Some(&events),
+            ..Options::default()
+        });
+        let (job, good) = finished(&run, &a)[0];
+        assert_eq!(
+            (good, job.quantity, job.units()),
+            (units(0), units(0), units(0))
+        );
+        assert_eq!(run.log.finished[0].0, hour(0, 10));
+        assert_eq!(job.operations[1].status, OperationStatus::Waiting);
+        // The second operation never ran and took nothing.
+        let next = run.plan_of(1);
+        let used = if scope == MaterialScope::Order {
+            200
+        } else {
+            0
+        };
+        assert_eq!(next.ordered(&p), units(used));
+        // The gate waits with all its units until the others are made again.
+        assert_eq!(next.ordered(&a), units(100));
+        assert_eq!(next.ordered(&gate), units(0));
+        let made = finished(&run, &gate);
+        assert_eq!(made.len(), 1);
+        assert_eq!((made[0].0.quantity, made[0].1), (units(100), units(100)));
+        assert!(!made[0].0.reduced);
+        assert!(run.shipped(0).is_some());
+    }
+}
+
+/// Test 30 of the design for scrap at each operation: no unit is lost or counted twice.
+#[test]
+fn row_30_started_units_are_good_or_scrapped() {
+    let (mut middle, mut empty) = (Decimal::ZERO, 0);
+    for seed in 0..60 {
+        let (mut plant, mut options) = if seed % 2 == 0 {
+            whole_plant(seed)
+        } else {
+            plant(seed)
+        };
+        if seed % 3 == 0 {
+            with_capacity(&mut plant);
+        }
+        let events = RandomEvents::new(Trial { seed, number: 1 }, &all_events()).unwrap();
+        options.events = Some(&events);
+        let run = plant.run(&options);
+        for (_, id, job, good) in &run.log.finished {
+            assert_eq!(job.start_qty, *good + job.scrapped(), "{id:?}");
+            assert!(job.quantity <= *good, "{id:?}: {job:?}");
+            let told = run.log.scrapped.iter().filter(|row| row.1 == *id);
+            assert_eq!(told.map(|row| row.2).sum::<Decimal>(), job.scrapped());
+            let last = job.operations.last().unwrap();
+            middle += job.scrapped() - last.scrapped;
+            empty += usize::from(last.status == OperationStatus::Waiting);
+        }
+        // Each order tells one time that it got smaller.
+        let told: BTreeSet<_> = run.log.reduced.iter().map(|row| row.1).collect();
+        assert_eq!(told.len(), run.log.reduced.len());
+        // The units of open jobs are the ones that MRP and the scheduler see.
+        for plan in &run.plans {
+            for row in &plan.input.supplies {
+                if let Some(start) = row.start_qty {
+                    assert!(start > row.remaining_qty, "{row:?}");
+                }
+            }
+        }
+    }
+    println!("{middle} units lost before the last operation, {empty} jobs without the last one");
+    assert!(middle > units(100) && empty > 0);
+}

@@ -307,7 +307,39 @@ impl Assignments {
         Ok(())
     }
 
+    /// Lowers the claims on an order to the units that it still brings. The last claims
+    /// lose their units first.
+    pub(crate) fn cut(&mut self, supply: SupplyKey, quantity: Decimal) -> Result<(), SimError> {
+        let Some(claims) = self.coming.get_mut(&supply) else {
+            return Ok(());
+        };
+        let mut claimed = claims.iter();
+        let claimed = claimed.try_fold(Decimal::ZERO, |sum, claim| add(sum, claim.quantity))?;
+        let mut over = subtract(claimed, quantity)?;
+        while over > Decimal::ZERO
+            && let Some(last) = claims.last_mut()
+        {
+            let lost = over.min(last.quantity);
+            over = subtract(over, lost)?;
+            last.quantity = subtract(last.quantity, lost)?;
+            if last.quantity.is_zero() {
+                let Some(need) = self.needs.get_mut(&last.need) else {
+                    missing(last.need);
+                };
+                need.suppliers.retain(|key| *key != supply);
+                claims.pop();
+            }
+        }
+        if claims.is_empty() {
+            self.coming.remove(&supply);
+        }
+        Ok(())
+    }
+
     /// Changes the units of a need. Reserved units above the new number become free.
+    ///
+    /// Units of coming orders above it have no owner any more. The claims on the last orders
+    /// end first.
     pub(crate) fn resize(
         &mut self,
         stock: &mut Stock,
@@ -324,7 +356,26 @@ impl Assignments {
         need.open = quantity;
         if quantity.is_zero() {
             self.close(key);
+            return Ok(());
         }
+        let mut most = subtract(quantity, need.reserved)?;
+        let mut kept = Vec::with_capacity(need.suppliers.len());
+        for supply in std::mem::take(&mut need.suppliers) {
+            let claims = self.coming.get_mut(&supply);
+            let claims = claims.unwrap_or_else(|| missing(key));
+            for claim in claims.iter_mut().filter(|claim| claim.need == key) {
+                claim.quantity = claim.quantity.min(most);
+                most = subtract(most, claim.quantity)?;
+            }
+            claims.retain(|claim| !claim.quantity.is_zero());
+            if claims.iter().any(|claim| claim.need == key) {
+                kept.push(supply);
+            }
+            if claims.is_empty() {
+                self.coming.remove(&supply);
+            }
+        }
+        need.suppliers = kept;
         Ok(())
     }
 

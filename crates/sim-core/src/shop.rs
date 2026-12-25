@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::sync::Arc;
 
 use chrono::NaiveDate;
 use mrp_core::{ExtKey, PoolNodeKey, SourceType};
@@ -12,9 +13,10 @@ use sched_core::{
     run_s,
 };
 
+use crate::engine::PartUse;
 use crate::input::{FactoryData, PlanningInputs};
-use crate::stock::multiply;
-use crate::world::{Job, JobLine, OperationStatus};
+use crate::stock::{add, multiply, subtract};
+use crate::world::{Job, OperationStatus};
 use crate::{SimError, error};
 
 // Seconds of a tenth of an hour.
@@ -60,6 +62,8 @@ struct Part<'a> {
     site: &'a str,
     /// Base units of the part for one stock unit of the parent.
     quantity: Decimal,
+    /// Scrap allowance of the line, as the planner of this policy uses it.
+    allowance: Decimal,
 }
 
 /// Routes, stations and BOM lines by their identifiers.
@@ -103,6 +107,7 @@ impl<'a> Shop<'a> {
                     item: line.component_item_id.0.as_str(),
                     site: bom.site_location_id.0.as_str(),
                     quantity: multiply(line.quantity_per_unit, line.comp_rate)?,
+                    allowance: line.scrap_allowance_rate,
                 };
                 if parts.insert(key, part).is_some() {
                     return Err(error::invalid_start(format!(
@@ -188,26 +193,27 @@ impl<'a> Shop<'a> {
         self.parts.get(key).map(|part| part.line)
     }
 
-    /// Returns the units of a part for one started unit as a numerator and a denominator.
-    pub(crate) fn part_use(
-        &self,
-        job: &Job,
-        line: &JobLine,
-    ) -> Result<(Decimal, Decimal), SimError> {
-        let unknown = || error::invalid_plan(format!("the BOM has no part {:?}", line.path));
-        let rate = self.source_rates.get(job.item_source_id.0.as_str());
+    /// Returns the units of a part for one started unit of a make source.
+    pub(crate) fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
+        let unknown = || error::invalid_plan(format!("the BOM has no part {path:?}"));
+        let rate = self.source_rates.get(source.0.as_str());
         let mut denominator = *rate.ok_or_else(unknown)?;
-        let mut numerator = Decimal::ONE;
-        for (index, key) in line.path.iter().enumerate() {
+        let (mut numerator, mut gross) = (Decimal::ONE, Decimal::ONE);
+        for (index, key) in path.iter().enumerate() {
             let part = self.parts.get(&**key).ok_or_else(unknown)?;
             numerator = multiply(numerator, part.quantity)?;
-            if index + 1 < line.path.len() {
+            gross = multiply(gross, add(Decimal::ONE, part.allowance)?)?;
+            if index + 1 < path.len() {
                 // The part is a phantom, and its own lines follow.
                 let rate = self.item_rates.get(&(part.item, part.site));
                 denominator = multiply(denominator, *rate.ok_or_else(unknown)?)?;
             }
         }
-        Ok((numerator, denominator))
+        Ok(PartUse {
+            numerator,
+            denominator,
+            allowance: subtract(gross, Decimal::ONE)?,
+        })
     }
 
     // Every station that the first requirement of an operation can use.
@@ -406,7 +412,7 @@ impl<'a> Shop<'a> {
                         self.after(job, index, end)?.max(now)
                     };
                     let mut step = self.step(&job.bom_revision_id, index)?.clone();
-                    step.remaining_qty = job.start_qty;
+                    step.remaining_qty = job.units();
                     self.first_end(&step, start)?
                 }
             };

@@ -24,6 +24,9 @@ use crate::stations::WorkHours;
 use crate::stock::{Issue, Receipt, Stock, add};
 use crate::{SimError, error};
 
+mod short;
+pub use short::{LossEffects, PartNeeds};
+
 /// State of the factory before the first plan. The order of the rows has no meaning.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Opening {
@@ -186,10 +189,18 @@ pub struct Job {
     pub item_source_id: ExtKey,
     /// BOM revision, which gives the route.
     pub bom_revision_id: ExtKey,
-    /// Units started.
+    /// Units to start. This number changes only before the first operation starts.
+    ///
+    /// It is not the number of units in work. Read that one with [Self::units].
     pub start_qty: Decimal,
-    /// Good units planned.
+    /// Units that the plan wanted to start, which never change.
+    pub planned_start_qty: Decimal,
+    /// Good units that the job is expected to make.
+    ///
+    /// Only a lost unit makes this number smaller. The planned loss is used first.
     pub quantity: Decimal,
+    /// Whether the good units fell at least once.
+    pub reduced: bool,
     /// Planned release date, which never changes.
     pub release_date: NaiveDate,
     /// Planned receipt date, which never changes.
@@ -205,6 +216,25 @@ pub struct Job {
     pub lines: Vec<JobLine>,
 }
 
+impl Job {
+    /// Returns the units that are scrapped until now.
+    pub fn scrapped(&self) -> Decimal {
+        self.operations.iter().map(|row| row.scrapped).sum()
+    }
+
+    /// Returns the units in work: the units to start without the scrapped ones.
+    pub fn units(&self) -> Decimal {
+        // Nobody can scrap more units than the job has.
+        self.start_qty - self.scrapped()
+    }
+
+    /// Returns the units that an operation works on, without the scrap of the operations before it.
+    pub fn units_at(&self, operation: usize) -> Decimal {
+        let before = self.operations.iter().take(operation);
+        self.start_qty - before.map(|row| row.scrapped).sum::<Decimal>()
+    }
+}
+
 /// One operation of a job.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobOperation {
@@ -216,6 +246,8 @@ pub struct JobOperation {
     pub scheduled: BTreeMap<NaiveDate, i64>,
     /// Progress in the factory.
     pub status: OperationStatus,
+    /// Units that this operation lost.
+    pub scrapped: Decimal,
 }
 
 /// Progress of an operation.
@@ -273,10 +305,12 @@ pub struct JobLine {
     pub path: Vec<Arc<str>>,
     /// Date on which MRP needed the part when it planned the job, which never changes.
     pub need_date: NaiveDate,
-    /// Planned units with allowance.
+    /// Units with allowance for all units that the plan wanted to start.
     pub planned: Decimal,
     /// Units that the job really needs.
     pub needed: Decimal,
+    /// Units of the job when it took the part. Zero before.
+    pub units: Decimal,
     /// Whether the job has its parts or needs none. It takes all units of a line at once.
     pub taken: bool,
     /// Value of the parts when the job took them.
@@ -1088,6 +1122,7 @@ impl World {
                 need_date: line.need_date,
                 planned: line.quantity,
                 needed: line.quantity,
+                units: Decimal::ZERO,
                 taken: false,
                 value: Decimal::ZERO,
             });
@@ -1113,7 +1148,9 @@ impl World {
                 item_source_id: row.item_source_id,
                 bom_revision_id: found(row.bom_revision_id, "BOM revision of", lot),
                 start_qty: row.start_qty,
+                planned_start_qty: row.start_qty,
                 quantity: row.quantity,
+                reduced: false,
                 release_date: row.release_date,
                 receipt_date: row.receipt_date,
                 booked: row.booked,
@@ -1180,6 +1217,7 @@ impl World {
             "the parts of {id:?} are not there"
         );
         let job = found(self.jobs.get_mut(&id), "job", id);
+        let units = job.units();
         let mut taken = Vec::with_capacity(parts.len());
         for (key, quantity) in parts {
             let NeedKey::JobLine(_, index) = key else {
@@ -1188,6 +1226,7 @@ impl World {
             let line = &mut job.lines[index];
             line.value = value(&line.node, quantity)?;
             line.taken = true;
+            line.units = units;
             self.assignments
                 .take(&mut self.stock, key, Issue::Use, quantity)?;
             let part = TakenPart {
@@ -1291,6 +1330,8 @@ impl World {
 
     /// Closes a job after its last operation. Its good units go into processing.
     ///
+    /// A job without units closes at once, and its other operations never run.
+    ///
     /// Without good units nothing arrives, and the needs of the job lose their
     /// claims. The caller books the cost of the returned job.
     ///
@@ -1300,7 +1341,8 @@ impl World {
     ///
     /// # Panics
     ///
-    /// Panics if an operation or a part is open, or if the good units are negative.
+    /// Panics if an operation of a job with units or a part is open, or if the good units
+    /// are negative.
     pub fn finish_job(
         &mut self,
         id: JobId,
@@ -1309,14 +1351,17 @@ impl World {
         value: Decimal,
     ) -> Result<Job, SimError> {
         let job = found(self.jobs.remove(&id), "job", id);
+        let empty = job.units().is_zero();
+        let closed = |row: &JobOperation| match row.status {
+            OperationStatus::Done(_) => true,
+            OperationStatus::Waiting => empty,
+            OperationStatus::Running(_) => false,
+        };
         assert!(
-            job.lines.iter().all(|line| line.taken)
-                && job
-                    .operations
-                    .iter()
-                    .all(|row| matches!(row.status, OperationStatus::Done(_))),
+            job.lines.iter().all(|line| line.taken) && job.operations.iter().all(closed),
             "{id:?} is not finished"
         );
+        self.leave_queues(id, &job);
         assert!(good >= Decimal::ZERO, "{id:?} cannot make {good} units");
         if let Some(booked) = &job.booked {
             self.history.keep_hours(id, booked.clone());

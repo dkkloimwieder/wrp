@@ -6,19 +6,20 @@ mod common;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chrono::NaiveDate;
 
 use common::random_plant::{CLOCK_DAYS, DAYS, all_events, plant, whole_plant, with_capacity};
 use common::{Options, Plant, Run, units};
-use mrp_core::{OrderType, PoolNodeKey, SourceType};
+use mrp_core::{ExtKey, OrderType, PoolNodeKey, SourceType};
 use proptest::test_runner::Config;
 use proptest::{prelude::any, proptest};
 use rust_decimal::Decimal;
 use sched_core::SchedTime;
 use sim_core::SimError;
 use sim_core::assign::NewPlan;
-use sim_core::engine::{Observer, Planner, RandomEvents};
+use sim_core::engine::{Observer, PartUse, Planner, RandomEvents};
 use sim_core::fixture::settings as run_settings;
 use sim_core::ids::{TransferId, WorkRef};
 use sim_core::ledger::{Ledger, Totals};
@@ -26,7 +27,7 @@ use sim_core::planner::NoWatch;
 use sim_core::random::Trial;
 use sim_core::settings::{Events, LateVariant, Range};
 use sim_core::stations::Schedule;
-use sim_core::world::{Job, JobLine, OperationStatus, WorkSegment, World};
+use sim_core::world::{Job, OperationStatus, WorkSegment, World};
 
 /// Compares each period with its schedule and returns the number of operations and transfers.
 fn check_schedule(run: &Run) -> (usize, usize) {
@@ -179,7 +180,11 @@ fn check_work(run: &Run) {
         }
     }
     for (_, id, job, _) in &run.log.finished {
-        assert_eq!(seen[id], job.operations.len());
+        // A job without units closes, and its other operations never run.
+        let ran = job.operations.iter();
+        let ran = ran.filter(|row| matches!(row.status, OperationStatus::Done(_)));
+        assert_eq!(seen[id], ran.count());
+        assert!(seen[id] == job.operations.len() || job.units().is_zero());
         let taken: usize = run
             .log
             .taken
@@ -277,8 +282,8 @@ impl<P: Planner> Planner for Watched<'_, P> {
         self.planner.schedule(date, now, world)
     }
 
-    fn part_use(&self, job: &Job, line: &JobLine) -> Result<(Decimal, Decimal), SimError> {
-        self.planner.part_use(job, line)
+    fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
+        self.planner.part_use(source, path)
     }
 }
 

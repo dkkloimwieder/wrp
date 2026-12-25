@@ -525,13 +525,68 @@ pub fn scrapped_units(
     started: Decimal,
     percent: PercentRange,
 ) -> Option<Decimal> {
+    draw_scrap(trial, job, started, percent).map(|(units, _)| units)
+}
+
+/// Returns the scrapped units of a lot from its start until the end of one operation.
+///
+/// `operation` counts from one to `operations`. The last operation has the units of
+/// [scrapped_units], so the loss of a lot does not depend on the number of its operations.
+/// Each operation has the same mean share. If the started units are whole, each share is
+/// whole too. The value never falls from one operation to the next.
+///
+/// Returns `None` in the same cases as [scrapped_units].
+#[must_use]
+pub fn scrap_until(
+    trial: Trial,
+    job: OrderKey<'_>,
+    started: Decimal,
+    percent: PercentRange,
+    operation: u32,
+    operations: u32,
+) -> Option<Decimal> {
+    let (total, mut generator) = draw_scrap(trial, job, started, percent)?;
+    if operation >= operations {
+        return Some(total);
+    }
+    if started.normalize().scale() > 0 {
+        let part = total.checked_mul(operation.into())?;
+        return Some(
+            part.checked_div(operations.into())?
+                .trunc_with_scale(PLACES),
+        );
+    }
+    let total = u128::try_from(total.mantissa()).ok()?;
+    let units = share(total, generator.fraction(), operation, operations)?;
+    Decimal::try_from_i128_with_scale(i128::try_from(units).ok()?, 0).ok()
+}
+
+/// Returns the whole units of a loss until the end of an operation.
+///
+/// The exact share is `total * operation / operations`. The fraction, in units of 2^-53, moves
+/// all shares by the same part of a unit, so each unit goes to each operation equally often.
+fn share(total: u128, fraction: u64, operation: u32, operations: u32) -> Option<u128> {
+    let operations = u128::from(operations);
+    // Rounding down first is exact here, because the other term is whole.
+    let part = (u128::from(fraction) * operations) >> Generator::FRACTION_BITS;
+    let units = total.checked_mul(operation.into())?.checked_add(part)?;
+    Some(units / operations)
+}
+
+/// Returns the scrapped units of a lot and the generator after their draws.
+fn draw_scrap(
+    trial: Trial,
+    job: OrderKey<'_>,
+    started: Decimal,
+    percent: PercentRange,
+) -> Option<(Decimal, Generator)> {
     let texts = [job.item, job.site];
     let mut generator = draw(trial, EventType::Scrap, &texts, job.number, 0);
     let percent = percent.0.draw(&mut generator);
     let started = started.normalize();
     if started.scale() > 0 {
         let scrapped = rounded_product(started, percent, Decimal::ONE_HUNDRED)?;
-        return Some(scrapped.min(started));
+        return Some((scrapped.min(started), generator));
     }
     let all = u128::from(ALL_MICROS);
     let product = u128::try_from(started.mantissa())
@@ -539,5 +594,32 @@ pub fn scrapped_units(
         .checked_mul(u128::from(percent))?;
     let fraction = u64::try_from(product % all).ok()?;
     let units = product / all + u128::from(generator.chance(fraction, ALL_MICROS));
-    Decimal::try_from_i128_with_scale(i128::try_from(units).ok()?, 0).ok()
+    let units = Decimal::try_from_i128_with_scale(i128::try_from(units).ok()?, 0).ok()?;
+    Some((units, generator))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_10_a_loss_spreads_over_the_operations() {
+        // Total loss, operations, random fraction in percent, loss of each operation.
+        let rows: [(u128, u32, u64, &[u128]); 8] = [
+            (8, 2, 25, &[4, 4]),
+            (1, 3, 10, &[0, 0, 1]),
+            (1, 3, 40, &[0, 1, 0]),
+            (1, 3, 70, &[1, 0, 0]),
+            (5, 2, 60, &[3, 2]),
+            (0, 3, 99, &[0, 0, 0]),
+            (7, 1, 50, &[7]),
+            (u128::from(u64::MAX), 1, 50, &[u64::MAX.into()]),
+        ];
+        for (total, operations, percent, losses) in rows {
+            let fraction = (1 << Generator::FRACTION_BITS) / 100 * percent;
+            let until = |operation| share(total, fraction, operation, operations).unwrap();
+            let found = (1..=operations).map(|k| until(k) - until(k - 1));
+            assert_eq!(found.collect::<Vec<_>>(), losses, "{total} at {percent}");
+        }
+    }
 }

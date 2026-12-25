@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::{Days, NaiveDate};
+use mrp_core::qty::component_basis;
 use mrp_core::{ExtKey, NodeKey, PlannedOrderId, PoolNodeKey};
 use rust_decimal::Decimal;
 use sched_core::{
@@ -46,10 +47,54 @@ use crate::release::ReleaseRule;
 use crate::settings::{self, EventKey, Events, LateVariant, SettingFault, StopVariant};
 use crate::stations::{Schedule, ScheduledDispatch, StationStopList, begin, begin_random, resume};
 use crate::world::{
-    Job, JobLine, OperationRun, OperationStatus, ProcessingLot, Purchase, QueuedOperation,
+    Job, OperationRun, OperationStatus, PartNeeds, ProcessingLot, Purchase, QueuedOperation,
     Transfer, World,
 };
 use crate::{SimError, error};
+
+/// Units of a part for one started unit of its product, not rounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartUse {
+    /// BOM quantities and part rates along the path of the part, multiplied.
+    pub numerator: Decimal,
+    /// Rates of the stock units along the path, multiplied.
+    pub denominator: Decimal,
+    /// Scrap allowances along the path as one rate. The planner adds it to each need.
+    pub allowance: Decimal,
+}
+
+impl PartUse {
+    /// Returns the need that MRP plans for some started units, rounded once as in MRP.
+    ///
+    /// A need never comes from the rounded need of more units, because it would round twice.
+    /// More units never need fewer parts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a value is out of range or if lost digits could change the result.
+    pub fn need(&self, units: Decimal, whole: bool) -> Result<Decimal, SimError> {
+        if units.is_zero() {
+            return Ok(Decimal::ZERO);
+        }
+        let Self {
+            numerator,
+            denominator,
+            allowance,
+        } = *self;
+        let basis = component_basis(
+            units.into(),
+            numerator,
+            Decimal::ONE,
+            denominator,
+            allowance,
+        )?;
+        match basis.required(whole) {
+            // MRP refuses such a lot, but a smaller job goes on without the part.
+            Err(error) if error.is_requirement_rounded_to_zero() => Ok(Decimal::ZERO),
+            required => Ok(required?),
+        }
+    }
+}
 
 /// Makes the plans of one policy.
 pub trait Planner {
@@ -84,16 +129,15 @@ pub trait Planner {
         world: &World,
     ) -> Result<Schedule, SimError>;
 
-    /// Returns the units of a part for one started unit, without the scrap allowance.
+    /// Returns the units of a part for one started unit of a make source.
     ///
-    /// The result is a numerator and a denominator, both not rounded. Multiply
-    /// the BOM quantities and unit rates along the path of the line. The
-    /// engine asks only if the use of parts is random.
+    /// The path has the BOM line keys from the product to the part. The engine asks only
+    /// if the use of parts is random or if an order has fewer units than planned.
     ///
     /// # Errors
     ///
     /// Any error ends the trial.
-    fn part_use(&self, job: &Job, line: &JobLine) -> Result<(Decimal, Decimal), SimError>;
+    fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError>;
 }
 
 /// Sees every event of the factory and gives the goods their values.
@@ -266,6 +310,22 @@ pub trait Observer {
         Ok(())
     }
 
+    /// Sees units that a job lost. The job already has fewer units, and it is still open.
+    ///
+    /// The operations and the parts of the job show what these units cost until now.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn scrapped(&mut self, world: &World, job: JobId, quantity: Decimal) -> Result<(), SimError> {
+        Ok(())
+    }
+
+    /// Sees a work order or a transfer whose order quantity fell for the first time.
+    ///
+    /// The order can be closed or canceled afterward.
+    fn reduced(&mut self, order: SupplyKey) {}
+
     /// Closes a job. Without good units its cost is a loss.
     ///
     /// # Errors
@@ -369,13 +429,17 @@ pub struct TrialPlan<'a> {
     pub last_date: NaiveDate,
     /// Random events. Absent means none.
     pub events: Option<&'a RandomEvents>,
+    /// Whether released orders run with fewer units if units below them are lost.
+    ///
+    /// Otherwise they keep their quantity and wait until the units are made again.
+    pub short_production: bool,
 }
 
 /// The random events of one trial with checked settings.
 ///
 /// An absent event never happens. It is not the same as a change of zero,
 /// because the planned number of parts contains the scrap allowance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RandomEvents {
     trial: Trial,
     stops: Option<StationStops>,
@@ -385,6 +449,25 @@ pub struct RandomEvents {
     transfers: Option<LateOrders>,
     parts: Option<ChangeRange>,
     scrap: Option<PercentRange>,
+    // Replaces the random scrap.
+    #[cfg(feature = "test-util")]
+    losses: Option<Vec<Loss>>,
+}
+
+/// Units that a test loses at the end of one operation of one job.
+#[cfg(feature = "test-util")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loss {
+    /// Durable key of the item.
+    pub item: String,
+    /// Durable key of the site.
+    pub site: String,
+    /// Place of the job among the real jobs of this item and site, from one.
+    pub job: u32,
+    /// Position of the operation in the route, from zero.
+    pub operation: usize,
+    /// Units that are lost.
+    pub units: Decimal,
 }
 
 impl RandomEvents {
@@ -442,7 +525,59 @@ impl RandomEvents {
             transfers: late(EventKey::LateTransfers, events.late_transfers)?,
             parts: change(EventKey::PartUsePct, events.part_use_pct)?,
             scrap: scrap.transpose()?,
+            #[cfg(feature = "test-util")]
+            losses: None,
         })
+    }
+
+    /// Turns the scrap on and loses exactly these units in place of the random ones.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn with_losses(mut self, losses: Vec<Loss>) -> Self {
+        self.losses = Some(losses);
+        self
+    }
+
+    fn has_scrap(&self) -> bool {
+        #[cfg(feature = "test-util")]
+        if self.losses.is_some() {
+            return true;
+        }
+        self.scrap.is_some()
+    }
+
+    // Units that a job loses at the end of one operation.
+    fn scrapped_at(
+        &self,
+        key: OrderKey<'_>,
+        job: &Job,
+        operation: usize,
+    ) -> Result<Decimal, SimError> {
+        #[cfg(feature = "test-util")]
+        if let Some(losses) = &self.losses {
+            let same = |row: &&Loss| {
+                (row.item.as_str(), row.site.as_str(), row.job, row.operation)
+                    == (key.item, key.site, key.number, operation)
+            };
+            return Ok(losses.iter().filter(same).map(|row| row.units).sum());
+        }
+        let Some(range) = self.scrap else {
+            return Ok(Decimal::ZERO);
+        };
+        let count = u32::try_from(job.operations.len()).ok();
+        let ends = u32::try_from(operation).ok().zip(count);
+        let units = ends.and_then(|(before, count)| {
+            let until = |operation| {
+                let started = job.start_qty;
+                events::scrap_until(self.trial, key, started, range, operation, count)
+            };
+            until(before + 1)?.checked_sub(if before == 0 {
+                Decimal::ZERO
+            } else {
+                until(before)?
+            })
+        });
+        units.ok_or_else(|| error::arithmetic_overflow("number of scrapped units"))
     }
 }
 
@@ -612,6 +747,8 @@ struct Engine<'a, P> {
     scope: MaterialScope,
     release: &'a ReleaseRule,
     random: Option<&'a RandomEvents>,
+    #[expect(dead_code, reason = "the next part of the work reads it")]
+    short_production: bool,
     routes: BTreeMap<&'a str, &'a [SchedOperation]>,
     site_days: BTreeMap<&'a str, &'a [SiteWorkingDay]>,
     stations: Vec<StationData<'a>>,
@@ -729,6 +866,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             scope: trial.scope,
             release: trial.release,
             random: trial.events,
+            short_production: trial.short_production,
             routes: schedule
                 .operations
                 .iter()
@@ -1293,6 +1431,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         self.observer
             .end_operation(&mut self.world, id, operation)?;
         let job = &self.world.jobs()[&id];
+        let is_last = operation + 1 == job.operations.len();
         // The present schedule does not contain this operation if it started before the plan.
         if let OperationStatus::Done(run) = &job.operations[operation].status
             && let Some(index) = run
@@ -1302,22 +1441,50 @@ impl<'a, P: Planner> Engine<'a, P> {
         {
             self.checks.add(Check::Start(Place::Station(*index)));
         }
+        if let Some(random) = self.random.filter(|random| random.has_scrap()) {
+            let key = self.order_key(&job.node, job.count)?;
+            let lost = random.scrapped_at(key, job, operation)?.min(job.units());
+            if lost > Decimal::ZERO {
+                self.scrap(id, operation, lost)?;
+            }
+        }
+        if is_last || self.world.jobs()[&id].units().is_zero() {
+            return self.close_job(now, id);
+        }
         if let Some(place) = self.places.get(&(WorkRef::Job(id), operation + 1)) {
             self.checks.add(Check::Start(*place));
         }
-        if operation + 1 < job.operations.len() {
-            return Ok(());
+        Ok(())
+    }
+
+    // Takes units out of a job. The other orders keep their quantities.
+    fn scrap(&mut self, id: JobId, operation: usize, lost: Decimal) -> Result<(), SimError> {
+        let needs = Needs {
+            planner: &*self.planner,
+            whole_items: self.whole_items,
+        };
+        let effects = self.world.scrap(id, operation, lost, &needs)?;
+        self.observer.scrapped(&self.world, id, lost)?;
+        for order in effects.reduced {
+            self.observer.reduced(order);
         }
-        let good = match self.random.and_then(|r| Some((r.trial, r.scrap?))) {
-            Some((trial, range)) => {
-                let key = self.order_key(&job.node, job.count)?;
-                events::scrapped_units(trial, key, job.start_qty, range)
-                    .and_then(|scrapped| job.start_qty.checked_sub(scrapped))
-                    .ok_or_else(|| error::arithmetic_overflow("number of scrapped units"))?
-            }
-            None => job.quantity,
+        for node in effects.freed {
+            self.more_units(&node);
+        }
+        Ok(())
+    }
+
+    // Closes a job after its last operation, or as soon as it has no units.
+    fn close_job(&mut self, now: SchedTime, id: JobId) -> Result<(), SimError> {
+        let job = &self.world.jobs()[&id];
+        let good = match self.random {
+            Some(random) if random.has_scrap() => job.units(),
+            _ => job.quantity,
         };
         let usable_at = self.ready_after(now, &job.node)?;
+        for operation in 0..job.operations.len() {
+            self.places.remove(&(WorkRef::Job(id), operation));
+        }
         self.observer
             .finish_job(&mut self.world, id, good, usable_at)?;
         if good > Decimal::ZERO {
@@ -1425,10 +1592,10 @@ impl<'a, P: Planner> Engine<'a, P> {
         if !self.has_parts(work, operation, check)? {
             return Ok(false);
         }
-        let (revision, start_qty) = match work {
+        let (revision, units) = match work {
             WorkRef::Job(id) => {
                 let job = &self.world.jobs()[&id];
-                (job.bom_revision_id.clone(), job.start_qty)
+                (job.bom_revision_id.clone(), job.units())
             }
             WorkRef::Planned(id) => {
                 let lot = &self.world.lots()[&id];
@@ -1440,7 +1607,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             }
         };
         let mut step = self.step(&revision, operation)?.clone();
-        step.remaining_qty = start_qty;
+        step.remaining_qty = units;
         let mut run = match place {
             Place::NoStation => None,
             Place::Station(index) => {
@@ -1598,9 +1765,13 @@ impl<'a, P: Planner> Engine<'a, P> {
             let line = &job.lines[index];
             let path: Vec<_> = line.path.iter().map(|key| &**key).collect();
             let order = self.order_key(&job.node, job.count)?;
-            let (numerator, denominator) = self.planner.part_use(job, line)?;
+            let PartUse {
+                numerator,
+                denominator,
+                ..
+            } = self.planner.part_use(&job.item_source_id, &line.path)?;
             let whole = self.whole_items.contains(&line.node.item_id);
-            let units = job.start_qty.checked_mul(numerator);
+            let units = job.units().checked_mul(numerator);
             let needed = units.and_then(|units| {
                 events::used_units(trial, order, &path, range, units, denominator, whole)
             });
@@ -1623,6 +1794,25 @@ impl<'a, P: Planner> Engine<'a, P> {
             site: name_of(&self.names.sites, &node.site_location_id)?,
             number,
         })
+    }
+}
+
+/// The needs of smaller orders with the numbers of the planner.
+struct Needs<'a, P> {
+    planner: &'a P,
+    whole_items: &'a BTreeSet<ExtKey>,
+}
+
+impl<P: Planner> PartNeeds for Needs<'_, P> {
+    fn need(
+        &self,
+        source: &ExtKey,
+        path: &[Arc<str>],
+        part: &PoolNodeKey,
+        units: Decimal,
+    ) -> Result<Decimal, SimError> {
+        let whole = self.whole_items.contains(&part.item_id);
+        self.planner.part_use(source, path)?.need(units, whole)
     }
 }
 

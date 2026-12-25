@@ -300,7 +300,7 @@ impl<'a> PlanInput<'a> {
             };
             let mut rows = Vec::with_capacity(route.len());
             for ((operation, step), booked) in job.operations.iter().zip(route).zip(booked) {
-                let open_s = open_s(operation, step, job.start_qty, now)?;
+                let open_s = open_s(operation, step, job.units(), now)?;
                 let (open_s, days) = match self.work_dates {
                     ReleasedWorkDates::Planned => (open_s, Cow::Borrowed(&booked.days)),
                     ReleasedWorkDates::Schedule => {
@@ -506,7 +506,12 @@ impl<'a> PlanInput<'a> {
             }
             rows.push(row);
         }
-        for (id, job) in world.jobs() {
+        // A job without units only waits for the end of its running operation.
+        for (id, job) in world
+            .jobs()
+            .iter()
+            .filter(|(_, job)| !job.units().is_zero())
+        {
             rows.push(self.job(shop, today, now, *id, job)?);
         }
         Ok(rows)
@@ -529,7 +534,7 @@ impl<'a> PlanInput<'a> {
             job.receipt_date,
             self.processing_days(&job.node),
         )?;
-        row.start_qty = Some(job.start_qty).filter(|start| *start != job.quantity);
+        row.start_qty = Some(job.units()).filter(|units| *units != job.quantity);
         row.started = job.lines.iter().any(has_units);
         row.start_date = Some(job.release_date);
         row.bom_id = self.source(&job.item_source_id)?.bom_id.clone();
@@ -615,11 +620,11 @@ fn has_units(line: &JobLine) -> bool {
     line.taken && !line.needed.is_zero()
 }
 
-// Seconds that one operation of a job still needs, at the rates of MRP.
+// Seconds that one operation of a job still needs for its units, at the rates of MRP.
 fn open_s(
     operation: &JobOperation,
     step: &CapacityOperation,
-    start_qty: Decimal,
+    units: Decimal,
     now: SchedTime,
 ) -> Result<i64, SimError> {
     Ok(match &operation.status {
@@ -630,7 +635,9 @@ fn open_s(
                 .map(|span| (span.end_at.0 - span.start_at.0.max(now.0)).max(0))
                 .sum()
         }
-        OperationStatus::Waiting => step.required_s(start_qty)?,
+        // The job closes without this work.
+        OperationStatus::Waiting if units.is_zero() => 0,
+        OperationStatus::Waiting => step.required_s(units)?,
     })
 }
 
@@ -669,7 +676,7 @@ fn existing_order(
 ) -> Result<ExistingOrder, SimError> {
     let mut operations = Vec::new();
     for (operation, step) in job.operations.iter().zip(route) {
-        let remaining_s = open_s(operation, step, job.start_qty, now)?;
+        let remaining_s = open_s(operation, step, job.units(), now)?;
         if remaining_s > 0 {
             operations.push(RemainingOperation {
                 work_center_id: step.work_center_id.clone(),

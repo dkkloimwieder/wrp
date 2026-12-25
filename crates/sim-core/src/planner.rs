@@ -1,22 +1,22 @@
 //! The planner of a policy, with the real MRP and the real scheduler.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chrono::NaiveDate;
-use mrp_core::{CompactPlanningResult, PlanningSnapshot, plan_compact};
-use rust_decimal::Decimal;
+use mrp_core::{CompactPlanningResult, ExtKey, PlanningSnapshot, plan_compact};
 use sched_core::{SchedTime, SchedulingResult, SchedulingSnapshot, schedule, verify_schedule};
 
 use crate::assign::{NewPlan, read_plan};
 use crate::calendar::Horizon;
-use crate::engine::Planner;
+use crate::engine::{PartUse, Planner};
 use crate::input::{FactoryData, PlanningInputs};
 use crate::plan_input::PlanInput;
 use crate::sched_input::{SchedInput, Times};
 use crate::settings::{Policy, ReleasedWorkDates};
 use crate::shop::Shop;
 use crate::stations::Schedule;
-use crate::world::{Job, JobLine, World};
+use crate::world::World;
 use crate::{SimError, error};
 
 const DAY_S: u64 = 86_400;
@@ -217,7 +217,7 @@ impl<W: PlanWatch> Planner for PolicyPlanner<'_, W> {
         self.schedule_with(date, now, world, Times::Exact)
     }
 
-    fn part_use(&self, job: &Job, line: &JobLine) -> Result<(Decimal, Decimal), SimError> {
-        self.shop.part_use(job, line)
+    fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
+        self.shop.part_use(source, path)
     }
 }
