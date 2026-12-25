@@ -466,6 +466,29 @@ pub fn due_date(
     }
 }
 
+/// Returns the due date of a stored order from its receipt, availability and first need.
+///
+/// The scheduler and the conversion call it, so a planned order, a firm order and its work
+/// order have one due date. The need counts only if the order is late in its plan. A later
+/// change of the calendar does not make another order late. The processing days are those
+/// between the two stored dates, so a later change of the policy does not count either.
+///
+/// # Errors
+///
+/// Returns a scheduling conflict if the calendar has too many closed days before the need.
+pub fn stored_due_date(
+    site: &Calendar<'_>,
+    receipt_date: NaiveDate,
+    available_date: NaiveDate,
+    first_need: Option<NaiveDate>,
+) -> Result<NaiveDate, PlanError> {
+    let Some(need) = first_need.filter(|need| *need < available_date) else {
+        return Ok(receipt_date);
+    };
+    let days = working_days(site, receipt_date, available_date)?;
+    due_date(site, receipt_date, Some(need), days)
+}
+
 /// Counts the working days of a run that ends on the given date.
 ///
 /// Propagation starts on the first working day and adds the run duration

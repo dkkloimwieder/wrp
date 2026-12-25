@@ -174,9 +174,6 @@ async fn the_release_gives_its_warnings_to_the_check_and_to_the_run(pool: PgPool
     let of_both = [
         no_effect("base"),
         no_effect("Days between MRP runs: 10"),
-        "2 items have a planning time fence. With Release window 0, their orders inside the fence \
-         move with each plan and never start."
-            .to_owned(),
         // 10 days between two plans and the fence of 9 days.
         "2 items have a planning time fence. Their orders are released up to 19 days ahead."
             .to_owned(),
@@ -201,6 +198,34 @@ async fn the_release_gives_its_warnings_to_the_check_and_to_the_run(pool: PgPool
     settings["policies"][0]["release_days"] = json!(10);
     let answer = check_settings(&pool, &settings).await?;
     assert_eq!(new(answer.warnings), Vec::<String>::new());
+
+    // Without a release ahead, a fence of 9 and one of 3 days move the orders for ever, but
+    // only if no plan and no early start comes before the end of the fence.
+    let never = |items: &str| {
+        let text = "orders inside the fence move with each plan and never start.";
+        vec![format!("{items} {text}")]
+    };
+    let both = "2 items have a planning time fence. With Release window 0, their";
+    let pump = "1 item has a planning time fence. With Release window 0, its";
+    settings["policies"][0]["release_days"] = json!(0);
+    for (replan_days, max_days_early, expected) in [
+        (1, 0, never(both)),
+        (3, 0, never(both)),
+        (1, 3, never(pump)),
+        (4, 5, never(pump)),
+        (4, 6, Vec::new()),
+        (10, 0, Vec::new()),
+        (1, -1, Vec::new()),
+    ] {
+        settings["policies"][0]["replan_days"] = json!(replan_days);
+        settings["policies"][0]["max_days_early"] = json!(max_days_early);
+        let answer = check_settings(&pool, &settings).await?;
+        assert_eq!(
+            new(answer.warnings),
+            expected,
+            "{replan_days} {max_days_early}"
+        );
+    }
     Ok(())
 }
 

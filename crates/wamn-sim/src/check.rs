@@ -297,11 +297,20 @@ pub(crate) fn release_warnings(data: &StartData) -> Vec<String> {
             "Their",
         ),
     };
-    if policies
-        .iter()
-        .any(|policy| policy.effective_release_days() == 0)
-    {
-        let (items, their) = items(fences.len());
+    // Each plan moves the orders to the end of the fence. A job then starts only if this day,
+    // less its early start, comes before the next plan.
+    let never = fences.values().filter(|fence| {
+        policies.iter().any(|policy| {
+            let early = u32::try_from(policy.max_days_early);
+            policy.effective_release_days() == 0
+                && early.is_ok_and(|early| {
+                    u64::from(policy.replan_days) + u64::from(early) <= u64::from(**fence)
+                })
+        })
+    });
+    let never = never.count();
+    if never > 0 {
+        let (items, their) = items(never);
         let their = their.to_lowercase();
         warnings.push(format!(
             "{items} With Release window 0, {their} orders inside the fence move with each plan and never start."

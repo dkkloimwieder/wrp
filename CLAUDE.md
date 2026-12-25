@@ -109,7 +109,7 @@ The repository separates planning, database access, and migrations.
   `capacity/by_date.rs` gives hours to the lots after netting, the latest need first. Netting must not read the hours of other work. `history.rs` has the values that the simulation keeps from one plan to the next.
 - `crates/wamn-mrp/` is the Postgres layer and the `wamn-mrp` command.
 - `crates/sched-core/` schedules operations and verifies results in memory.
-  The due date of a late planned order is the last receipt date in time for its first need. Only `schedule::due_date` in `mrp-core` has this rule. The simulation, `advisory.rs` and `convert.rs` call it.
+  The due date of a late planned order is the last receipt date in time for its first need. Only `schedule::due_date` in `mrp-core` has this rule. The simulation calls it, and `advisory.rs` and `convert.rs` call `schedule::stored_due_date`.
 - `crates/wamn-sched/` reads scheduling inputs, stores results and provides the `wamn-sched` command.
 - `crates/wamn-planning-api/` serves the planning data and actions as JSON over HTTP. It has no planning or scheduling logic.
   If a migration changes a table, rebuild `docs/openapi.json` with the `make_openapi` example.

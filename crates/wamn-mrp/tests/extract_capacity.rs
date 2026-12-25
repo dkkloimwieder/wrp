@@ -877,6 +877,35 @@ async fn a_late_lot_without_hours_is_stored(pool: PgPool) -> Result<()> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn firming_leaves_out_the_hours_of_an_old_past_due_lot(pool: PgPool) -> Result<()> {
+    let (f, ..) = cross_subsidiary_route(&pool).await?;
+    plan_sale(&f, 16, 16, 7).await?;
+    let options = RunOptions {
+        run_type: RunType::Authoritative,
+        ..simulation(options())
+    };
+    let mut handle = wamn_mrp::test_util::admit(&pool, &options).await?;
+    let data = wamn_mrp::test_util::extract_for_run(&pool, &handle).await?;
+    let mut result = plan(&data.snapshot)?;
+    // An older version stored hours for such a lot, which overlap the hours of other lots.
+    result.planned_orders[0].past_due = true;
+    wamn_mrp::test_util::persist(&pool, &handle, &result).await?;
+    wamn_mrp::test_util::publish(&pool, &mut handle).await?;
+    let id: Uuid = sqlx::query_scalar(
+        "SELECT p.id FROM mrp_planned_order p
+         JOIN mrp_planned_order_load l ON l.planned_order_id = p.id WHERE p.past_due LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await?;
+    wamn_mrp::firm_planned_order(&pool, id).await?;
+    let copied: i64 = sqlx::query_scalar("SELECT count(*) FROM mrp_firm_planned_order_load")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(copied, 0);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn rejects_wrong_operation_seconds_even_with_matching_daily_totals(
     pool: PgPool,
 ) -> Result<()> {

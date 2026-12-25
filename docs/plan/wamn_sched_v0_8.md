@@ -200,7 +200,7 @@ into UTC [start_at, end_at) intervals      SchedError>
 
       The MRP run can be older than a dispatch. The units that left since then cover the earliest needs of the line, in order of `need_date`. Such a need gets the `delivery_at` date with goods processing at the destination, as in a new MRP run. A need that is only partly on its way waits for the rest. The number of these units is the dispatch quantity of the MRP run minus the open balance, and at most the fulfilled quantity. If `delivery_at` is missing or lies before the MRP run, all needs wait for the rest.
 
-    * **Dates of a planned or firm planned transfer.** The planned dispatch is local midnight on `release_date`. The due time is local midnight on `receipt_date`, the same rule as for production orders. The days between both dates are the transit days. Production that finishes during the planned dispatch day can therefore make the transfer late.
+    * **Dates of a planned or firm planned transfer.** The planned dispatch is local midnight on `release_date`. The due time is local midnight on `receipt_date`, also for a transfer that comes too late for its need. The days between both dates are the transit days. Production that finishes during the planned dispatch day can therefore make the transfer late.
 
     * **Dates of a transfer order line.** The planned dispatch is `dispatch_at` and the due time is `delivery_at`. The transit days are the days between both local dates. If one of the two dates is missing, use `lead_time_days` of the active transfer source for the item and both sites, as MRP does. Exactly one source must be valid on the snapshot date of the MRP run. Without `dispatch_at`, the transfer can leave at the run start. Without `delivery_at`, the due time is the end of the horizon, as for a work order. The extractor never assumes zero transit days.
 
@@ -1217,6 +1217,7 @@ An order that fits keeps its receipt date. If the later days are full, MRP plans
 A refill of the safety stock keeps its receipt date too, even if its units go to a far sale.
 Only a late order gets the date of its need. Its receipt date is the late finish, and with this date newer work would go first.
 Conversion writes the same date to `required_completion_at` of the work order.
+If somebody changes the calendar after the MRP run, an order that was in time in its plan keeps its receipt date.
 The rule needs no stored column. `schedule::due_date` in `mrp-core` holds it for the extractor, the conversion and the simulation. Reports of late orders compare with this due time.
 The receipt date counts without a peg, if the origin run of a firm planned order no longer exists, and if the site has no usable calendar.
 The first need of a part is the release of its parent. If the parent is late, this date is not before the day of the plan.

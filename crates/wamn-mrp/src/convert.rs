@@ -230,13 +230,12 @@ async fn receipt_details(db: &mut PgConnection, id: Uuid) -> Result<ReceiptDetai
     let calendar = Calendar::new(&calendar);
     let operational_date = schedule::add_gr_days(&calendar, row.receipt_date, days)
         .map_err(error::receipt_schedule)?;
-    let due_by = |days| schedule::due_date(&calendar, row.receipt_date, row.first_need, days);
-    // The frozen dates have the processing days of the plan, as in the scheduler.
-    let due_date = schedule::working_days(&calendar, row.receipt_date, row.available_date)
-        .and_then(due_by)
-        .map_err(error::receipt_schedule)?;
-    let requested_date = due_by(days).map_err(error::receipt_schedule)?;
     let frozen_date = row.available_date;
+    let due_date =
+        schedule::stored_due_date(&calendar, row.receipt_date, frozen_date, row.first_need)
+            .map_err(error::receipt_schedule)?;
+    let requested_date = schedule::due_date(&calendar, row.receipt_date, row.first_need, days)
+        .map_err(error::receipt_schedule)?;
     let availability_change = (operational_date != frozen_date).then_some(AvailabilityChange {
         frozen_date,
         operational_date,

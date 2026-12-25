@@ -80,19 +80,20 @@ impl Late {
             workday_mask: u8::try_from(self.workday_mask).ok()?,
             exceptions: self.exceptions.into_iter().collect(),
         };
-        let calendar = Calendar::new(&calendar);
-        // The stored dates have the processing days of the plan, also after a change of the policy.
-        let days = schedule::working_days(&calendar, self.receipt_date, self.available_date);
-        days.and_then(|days| {
-            schedule::due_date(&calendar, self.receipt_date, Some(self.first_need), days)
-        })
+        schedule::stored_due_date(
+            &Calendar::new(&calendar),
+            self.receipt_date,
+            self.available_date,
+            Some(self.first_need),
+        )
         .ok()
     }
 }
 
 /// Returns the orders that come too late for their first need, and their
-/// [due dates](schedule::due_date).
+/// [due dates](schedule::stored_due_date).
 ///
+/// The query has the condition of that function, so it reads no order in time.
 /// The receipt date is the due date of every other order. It also stays the due date if the
 /// run of a firm order no longer exists, or if the site has no usable calendar.
 async fn late_orders(

@@ -155,6 +155,30 @@ async fn only_the_late_lot_is_due_at_its_need(pool: PgPool) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn a_lot_in_time_keeps_its_due_date_after_a_change_of_the_calendar(
+    pool: PgPool,
+) -> TestResult {
+    let shop = Shop::new(&pool).await?;
+    shop.item("pump", 1, 3).await?;
+    let run = shop.plan(true).await?;
+    assert_eq!(shop.dates(run).await?, dates([(3, 3)]));
+    // The site now closes on the day of the receipt and of the need.
+    sqlx::query(
+        "INSERT INTO calendar_exception (calendar_id, exception_date, working_day)
+         VALUES ($1, $2, false)",
+    )
+    .bind(shop.base.site.calendar)
+    .bind(day(3))
+    .execute(&pool)
+    .await?;
+    assert_eq!(shop.dates(run).await?, dates([(3, 3)]));
+    let firm = shop.firm_last(run).await?;
+    assert_eq!(shop.dates(run).await?, dates([(3, 3)]));
+    assert_eq!(shop.convert(firm).await?, day(3));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn a_firm_order_without_its_run_is_due_at_its_receipt(pool: PgPool) -> TestResult {
     let (shop, run) = full_machine(&pool).await?;
     let firm = shop.firm_last(run).await?;
