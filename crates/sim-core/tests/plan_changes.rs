@@ -8,10 +8,14 @@ use std::collections::BTreeMap;
 
 use mrp_core::horizon::calculation_horizon;
 use mrp_core::{PlanHistory, PlanningSnapshot, plan_compact};
+use rust_decimal::Decimal;
+use sim_core::engine::RandomEvents;
 use sim_core::fixture::changes::{Change, Field, PlanView, Progress, all_changes, changes, table};
-use sim_core::fixture::follow::{Followed, follow, view_alone};
+use sim_core::fixture::follow::{Followed, follow, follow_short, follow_with, view_alone};
 use sim_core::fixture::plant::{PlantInputs, PlantSpec, case_a, case_b, case_c, case_d};
 use sim_core::fixture::{DAY_S, date, midnight};
+use sim_core::random::Trial;
+use sim_core::settings::{Events, Range};
 
 mod plain;
 
@@ -258,6 +262,40 @@ fn row_01_case_c_without_groups_keeps_its_plan() -> TestResult {
 #[test]
 fn row_01_case_d_keeps_its_plan() -> TestResult {
     keeps_its_plan(&case_d())
+}
+
+/// Test 13 of the order. The events for scrap and the use of parts are on, but no unit is
+/// lost. So no plan changes, and both values of short production give the same run.
+#[test]
+fn row_13_nothing_changes_without_a_lost_unit() -> TestResult {
+    let zero = || Some(Range::normal(Decimal::ZERO, Decimal::ZERO));
+    let events = Events {
+        part_use_pct: zero(),
+        assembly_scrap_pct: zero(),
+        ..Events::default()
+    };
+    let events = RandomEvents::new(Trial { seed: 1, number: 1 }, &events)?;
+    let weekly = Days {
+        replan: 7,
+        ..daily(7)
+    };
+    for plant in [case_a(), case_b(), case_c(), case_d()] {
+        for days in [daily(7), weekly] {
+            let plain = run(&plant, days)?;
+            assert_eq!(differences(&plant, &plain), []);
+            let mut inputs = plant.inputs()?;
+            days.set(&mut inputs);
+            let names = plant.sale_names();
+            for other in [
+                follow_with(&inputs, &names, Some(&events))?,
+                follow_short(&inputs, &names, Some(&events))?,
+            ] {
+                assert_eq!(other.days, plain.days, "case {}, {days:?}", plant.name);
+                assert_eq!(other.world, plain.world, "case {}, {days:?}", plant.name);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Test 25 of the whole units. All quantities of the cases are whole and nothing is lost, so

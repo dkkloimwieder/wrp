@@ -562,6 +562,45 @@ fn the_ledger_books_every_event_of_the_engine_without_a_loss_of_money() {
     );
 }
 
+/// Test 14 of the order: units and money balance with scrap and extra use of parts, for both
+/// values of short production.
+#[test]
+fn row_14_units_and_costs_balance_with_scrap_and_extra_use() {
+    let losses = Events {
+        part_use_pct: Some(Range::normal(units(0), units(30))),
+        assembly_scrap_pct: Some(Range::normal(units(0), units(40))),
+        ..Events::default()
+    };
+    let (mut scrapped, mut extra, mut reduced) = (Decimal::ZERO, 0, [0; 2]);
+    for seed in 0..12 {
+        let events = RandomEvents::new(Trial { seed, number: 1 }, &losses).unwrap();
+        for (mut plant, mut options) in [plant(seed), whole_plant(seed)] {
+            options.events = Some(&events);
+            if seed % 3 == 0 {
+                with_capacity(&mut plant);
+            }
+            for short_production in [false, true] {
+                options.short_production = short_production;
+                let run = plant.run(&options);
+                check_balances(&plant, &run);
+                check_work(&run);
+                check_money(&plant, &options, &run);
+                for (_, id, job, good) in &run.log.finished {
+                    assert_eq!(job.start_qty, *good + job.scrapped(), "{seed} {id:?}");
+                    assert!(job.quantity <= *good, "{seed} {id:?}");
+                    scrapped += job.scrapped();
+                    let more = job.lines.iter().filter(|line| line.needed > line.planned);
+                    extra += more.count();
+                }
+                reduced[usize::from(short_production)] += run.log.reduced.len();
+            }
+        }
+    }
+    println!("{scrapped} units, {extra} times more parts, {reduced:?} smaller orders");
+    assert!(scrapped > units(100) && extra > 100);
+    assert!(reduced[0] > 50 && reduced[1] > reduced[0]);
+}
+
 /// Test 22 of the whole units, which is test 2 of the order. The log of each run checks that
 /// all orders, stocks and parts are whole after each plan and each event.
 #[test]

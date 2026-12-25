@@ -619,6 +619,54 @@ fn a_run_needs_the_matrix_of_its_events() {
     assert!(error.is_invalid_start(), "{error}");
 }
 
+/// A run with the setting for short production, without it and from before it. All three see
+/// the same loss of each job.
+#[test]
+fn short_production_changes_only_the_runs_with_lost_units() {
+    let policies = |variants: EventVariants| {
+        let mut settings = settings(DAYS - 2, &["short", "waits", "old"]);
+        settings.warm_up_days = 2;
+        settings.trials = 3;
+        settings.seed = 9;
+        settings.event_variants = variants;
+        make_matrix(&mut settings);
+        settings.policies[0].allow_short_production = Some(true);
+        settings.policies[1].allow_short_production = Some(false);
+        settings
+    };
+    let calm = || EventVariants {
+        assembly_scrap_pct: Vec::new(),
+        part_use_pct: Vec::new(),
+        ..all_variants()
+    };
+    let (mut short_orders, mut waiting_orders) = (0, 0);
+    for seed in 0..3 {
+        let (plant, _) = plant(seed);
+        for losses in [false, true] {
+            let settings = policies(if losses { all_variants() } else { calm() });
+            let basis = plant.costs(&settings);
+            let mut data = plant.start(settings, basis);
+            let result = with_threads(&mut data, 1);
+            assert_eq!(result, with_threads(&mut data, 3), "{seed}");
+            let trials = |policy: usize| result.cases[policy].trials();
+            let reduced = |policy| {
+                let rows = trials(policy).iter();
+                rows.map(|row| row.reduced_orders.unwrap()).sum::<u32>()
+            };
+            assert_eq!(trials(1), trials(2), "{seed}");
+            if losses {
+                short_orders += reduced(0);
+                waiting_orders += reduced(1);
+            } else {
+                assert_eq!(trials(0), trials(1), "{seed}");
+                assert_eq!(reduced(0), 0, "{seed}");
+            }
+        }
+    }
+    println!("{short_orders} smaller orders with short production, {waiting_orders} without it");
+    assert!(waiting_orders > 20 && short_orders > waiting_orders);
+}
+
 #[test]
 fn a_failure_names_its_condition_if_the_run_has_several() {
     let mut data = with_conditions(&plant(3).0, &["today", "later"], all_variants());
