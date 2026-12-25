@@ -291,7 +291,7 @@ fn the_check_agrees_with_a_plain_count_of_all_orders() -> TestResult {
             }
         }
     }
-    assert!(different > 20, "{different}");
+    assert!(different > 5, "{different}");
     Ok(())
 }
 

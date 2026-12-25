@@ -82,7 +82,7 @@ impl RunWatch for NoRunWatch {}
 /// only on the start data and not on the number of threads.
 ///
 /// If a trial fails, its case has the message of its first failed trial and no
-/// results. The message names the trial and the date of the plan. The other cases
+/// results. The message names the trial and the date of the plan or the schedule. The other cases
 /// go on.
 ///
 /// # Errors
@@ -97,7 +97,8 @@ impl RunWatch for NoRunWatch {}
 ///
 /// Panics if a trial finds a program error, also for a later policy. A program error
 /// after a failed trial of the same case does not count. The payload is a [String]
-/// with the case, the trial, the date of the plan and the text of the first panic.
+/// with the case, the trial, the date of the plan or the schedule and the text of the first
+/// panic.
 pub fn run(data: &StartData, watch: &impl RunWatch) -> Result<SimulationResult, SimError> {
     let settings = &data.settings;
     let conditions = 0..settings.conditions.len();
@@ -209,8 +210,8 @@ impl Results {
 enum Failure {
     /// The changed start data is not valid, so no trial starts.
     Fault(String),
-    /// A trial and the date of its plan.
-    Trial(usize, Option<NaiveDate>, Reason),
+    /// A trial and its last plan or schedule.
+    Trial(usize, Option<Work>, Reason),
 }
 
 #[derive(Debug)]
@@ -323,14 +324,14 @@ impl Run<'_> {
                 index,
                 trial,
                 id,
-                date: Cell::new(None),
+                last: Cell::new(None),
                 plans: Cell::new(0),
             };
             // The panic of a scoped thread loses its text, so catch it here. Nobody
             // reads what the trial left behind.
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let (result, end) = run_trial(self.data, self.charts, start, id, &own)?;
-                Ok::<_, SimError>(self.add(index, trial, (result, end), own.date.get()))
+                Ok::<_, SimError>(self.add(index, trial, (result, end), own.last.get()))
             }));
             let reason = match result {
                 Ok(Ok(true)) => {
@@ -352,7 +353,7 @@ impl Run<'_> {
             };
             if let Some(reason) = reason {
                 let mut state = lock(&self.cases[index].state);
-                self.fail(index, &mut state, (trial, own.date.get()), reason);
+                self.fail(index, &mut state, (trial, own.last.get()), reason);
             }
             watch.trial_skipped(id, plans.saturating_sub(own.plans.get()));
         }
@@ -361,13 +362,13 @@ impl Run<'_> {
     /// Adds the result of a trial. Returns whether the case can still have results.
     ///
     /// A sum can fail at another trial, because this one was waiting for it. All trials
-    /// of a case have the same plans, so the date fits each of them.
+    /// of a case have the same plans, so the last one fits each of them.
     fn add(
         &self,
         index: usize,
         trial: usize,
         (result, end): (TrialResult, Option<EarlyEnd>),
-        date: Option<NaiveDate>,
+        last: Option<Work>,
     ) -> bool {
         let case = &self.cases[index];
         let mut state = lock(&case.state);
@@ -375,7 +376,7 @@ impl Run<'_> {
             return false;
         }
         if let Err((failed, error)) = state.results.add(trial, result) {
-            self.fail(index, &mut state, (failed, date), Reason::Error(error));
+            self.fail(index, &mut state, (failed, last), Reason::Error(error));
             return false;
         }
         if let Some(end) = end {
@@ -390,7 +391,7 @@ impl Run<'_> {
         &self,
         index: usize,
         state: &mut CaseState,
-        (trial, date): (usize, Option<NaiveDate>),
+        (trial, last): (usize, Option<Work>),
         reason: Reason,
     ) {
         let case = &self.cases[index];
@@ -398,7 +399,7 @@ impl Run<'_> {
             return;
         }
         case.limit.store(trial, Ordering::Relaxed);
-        state.failure = Some(Failure::Trial(trial, date, reason));
+        state.failure = Some(Failure::Trial(trial, last, reason));
         // The items of a trial need much memory, and nobody adds these any more.
         drop(state.results.waiting.split_off(&trial));
         self.end_after_certain_failure(index, state);
@@ -461,8 +462,8 @@ impl Run<'_> {
                     Ok(state.results.values.into_values().collect())
                 }
                 Some(Failure::Fault(text)) => Err(text),
-                Some(Failure::Trial(trial, date, reason)) => {
-                    let trial = trial_place(settings, trial, date);
+                Some(Failure::Trial(trial, last, reason)) => {
+                    let trial = trial_place(settings, trial, last);
                     let run = format!("{}, {trial}", case_place(settings, case));
                     match reason {
                         Reason::Panic(text) => resume_unwind(Box::new(format!("{run}: {text}"))),
@@ -503,9 +504,22 @@ fn case_place(settings: &RunSettings, case: Case) -> String {
     }
 }
 
-fn trial_place(settings: &RunSettings, trial: usize, date: Option<NaiveDate>) -> String {
-    let date = date.unwrap_or(settings.start_date);
-    format!("trial {}, plan of {date}", number(trial))
+fn trial_place(settings: &RunSettings, trial: usize, last: Option<Work>) -> String {
+    let start = Work::Plan(settings.start_date);
+    let place = match last.unwrap_or(start) {
+        Work::Plan(date) => format!("plan of {date}"),
+        Work::Schedule(date) => format!("schedule of {date}"),
+    };
+    format!("trial {}, {place}", number(trial))
+}
+
+/// What the planner did last in a trial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Work {
+    /// A plan with its schedule.
+    Plan(NaiveDate),
+    /// A schedule on a day without a plan.
+    Schedule(NaiveDate),
 }
 
 /// The watch of one trial, which also ends it after the failure of an earlier one.
@@ -516,8 +530,8 @@ struct PairWatch<'a, W> {
     index: usize,
     trial: usize,
     id: TrialId,
-    date: Cell<Option<NaiveDate>>,
-    // Finished plans.
+    last: Cell<Option<Work>>,
+    // Finished schedules.
     plans: Cell<u64>,
 }
 
@@ -529,7 +543,13 @@ impl<W: RunWatch> PlanWatch for &PairWatch<'_, W> {
     }
 
     fn stage(&self, date: NaiveDate, stage: Stage<'_>) {
-        self.date.set(Some(date));
+        // The schedule of a plan has the same date.
+        if self.last.get() != Some(Work::Plan(date)) {
+            self.last.set(Some(match stage {
+                Stage::MrpInput => Work::Plan(date),
+                _ => Work::Schedule(date),
+            }));
+        }
         if matches!(stage, Stage::Factory(_)) {
             self.plans.set(self.plans.get() + 1);
         }

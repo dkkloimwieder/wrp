@@ -301,10 +301,14 @@ impl<'a> PlanInput<'a> {
             let mut rows = Vec::with_capacity(route.len());
             for ((operation, step), booked) in job.operations.iter().zip(route).zip(booked) {
                 let open_s = open_s(operation, step, job.start_qty, now)?;
-                let days = match self.work_dates {
-                    ReleasedWorkDates::Planned => Cow::Borrowed(&booked.days),
+                let (open_s, days) = match self.work_dates {
+                    ReleasedWorkDates::Planned => (open_s, Cow::Borrowed(&booked.days)),
                     ReleasedWorkDates::Schedule => {
-                        Cow::Owned(scheduled_days(&self.factory.clock, operation, booked, now)?)
+                        let clock = &self.factory.clock;
+                        let days = scheduled_days(clock, operation, booked, now)?;
+                        // The stations can need less time than MRP books. Only the hours of
+                        // the schedule can belong to days that are over.
+                        (open_s.min(days.values().sum()), Cow::Owned(days))
                     }
                 };
                 rows.push((&booked.work_center_id, open_s, days));

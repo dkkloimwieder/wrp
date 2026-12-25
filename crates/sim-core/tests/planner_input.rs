@@ -318,38 +318,54 @@ fn part_use_follows_the_units_and_phantoms_without_the_allowance() {
 }
 
 #[test]
-fn a_late_purchase_from_before_the_start_still_covers_its_need() {
-    let mut b = PlantBuilder::new(60);
-    let p = b.item("P");
-    b.catalog.buy(&p, 1);
-    b.processing(&p, 2);
-    let plant = b.build(Opening {
-        purchases: vec![purchase("1", &p, 4, 3)],
-        sales: vec![sale("1", &p, 4, 5)],
-        ..Opening::default()
-    });
-    let events = random(&Events {
-        late_purchases: Some(LateVariant {
-            percent: Decimal::ONE_HUNDRED,
-            days: Range::normal(units(5), units(5)),
-        }),
-        ..Events::default()
-    });
-    let run = plant.run(&Options {
-        days: 14,
-        events: Some(&events),
-        ..Options::default()
-    });
-    // It arrives on day 8 and not on day 3, and its goods are usable on day 10.
-    let first = |day: usize| supply_of(&run, day, &p).wanted_date;
-    assert_eq!(
-        (first(2), first(4), first(9)),
-        (None, Some(date(3)), Some(date(3)))
-    );
-    for day in 0..14 {
-        assert_eq!(run.plan_of(day).ordered(&p), units(0), "day {day}");
+fn row_04_a_late_purchase_from_before_the_start_causes_no_second_one() {
+    for (days_late, processing, wanted) in [
+        (1, 0, None),
+        (5, 2, None),
+        (10, 0, None),
+        (10, 2, None),
+        (0, 0, Some(2)),
+        (5, 2, Some(2)),
+    ] {
+        let mut b = PlantBuilder::new(60);
+        let p = b.item("P");
+        b.catalog.buy(&p, 1);
+        b.processing(&p, processing);
+        let mut open = purchase("1", &p, 4, 3);
+        // Somebody ordered the goods for an earlier day than the vendor promised.
+        open.wanted_date = wanted.map(date);
+        let first = open.wanted_date.unwrap_or(date(3));
+        let plant = b.build(Opening {
+            purchases: vec![open],
+            sales: vec![sale("1", &p, 4, wanted.unwrap_or(3) + processing)],
+            ..Opening::default()
+        });
+        let events = (days_late > 0).then(|| {
+            random(&Events {
+                late_purchases: Some(LateVariant {
+                    percent: Decimal::ONE_HUNDRED,
+                    days: Range::normal(units(days_late), units(days_late)),
+                }),
+                ..Events::default()
+            })
+        });
+        let run = plant.run(&Options {
+            days: 20,
+            events: events.as_ref(),
+            ..Options::default()
+        });
+        let name = format!("{days_late} {processing} {wanted:?}");
+        for plan in &run.plans {
+            assert_eq!(plan.ordered(&p), units(0), "{name} at {:?}", plan.at);
+            // The first date is in the row as soon as another date is expected.
+            for row in &plan.input.supplies {
+                let expected = Some(first).filter(|date| Some(*date) < row.fixed_receipt_date);
+                assert_eq!(row.wanted_date, expected, "{name}: {row:?}");
+            }
+        }
+        let arrival = 3 + u32::try_from(days_late).unwrap() + processing;
+        assert_eq!(run.shipped(0), Some(hour(arrival, 0)), "{name}");
     }
-    assert_eq!(run.shipped(0), Some(hour(10, 0)));
 }
 
 #[test]
@@ -546,6 +562,40 @@ fn a_job_keeps_the_days_that_mrp_booked_until_they_are_over() {
         assert!(capacity.past_open_s.is_empty());
     }
     assert!(booked(&run, 11).is_empty());
+}
+
+#[test]
+fn work_that_the_schedule_places_in_fewer_hours_leaves_no_open_hours() {
+    let (mut plant, a) = three_stations();
+    // The stations need less than half of the time that MRP books.
+    for station in &mut plant.schedule.resources {
+        station.efficiency_factor = units(2);
+    }
+    for route in plant.schedule.operations.values_mut() {
+        for (step, hours) in route.iter_mut().zip([5, 25, 4]) {
+            step.run_duration = RunDuration::RatePerHour(units(10) / units(hours));
+        }
+    }
+    // The other jobs wait behind the first one.
+    for (number, day) in [("2", 10), ("3", 11)] {
+        plant.opening.sales.push(sale(number, &a, 10, day));
+    }
+    let run = plant.run(&Options {
+        days: 8,
+        release_days: 14,
+        work_dates: ReleasedWorkDates::Schedule,
+        ..Options::default()
+    });
+    assert_eq!(run.log.created.len(), 3);
+    assert!(!booked(&run, 1).is_empty());
+    for plan in &run.plans {
+        let capacity = plan.input.capacity.as_ref().unwrap();
+        assert!(
+            capacity.past_open_s.is_empty(),
+            "{:?}",
+            capacity.past_open_s
+        );
+    }
 }
 
 #[test]

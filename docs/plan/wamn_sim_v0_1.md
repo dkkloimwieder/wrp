@@ -608,7 +608,7 @@ A completed run without rows in `sim_case` is older than this table. It has one 
 - The first line of `sim_run.error_message` is complete. A line break in a name becomes a space. If the program records backtraces, they follow in the next lines. The API shows only the first line.
 - The message has business numbers in place of the IDs of items, sites, calendars and other catalog records. A record that somebody deleted during the run keeps its ID. Warnings can contain IDs.
 - A program error while the run reads its start data or calculates also ends the run as failed with its text.
-- If a trial fails, its policy has no results in this condition. The later trials of the pair stop, and the other pairs go on. The message belongs to the first failed trial and names the trial and the date of the plan.
+- If a trial fails, its policy has no results in this condition. The later trials of the pair stop, and the other pairs go on. The message belongs to the first failed trial. It names the trial and the date of its last plan. On a day without a plan, it names the schedule.
 - The first policy is the base of the comparison. If it fails in any condition, the run fails. Its message also names the policy.
 - A program error after a failed trial of the same pair does not count. So the result is the same with every number of threads.
 - The replans that a failed pair does not make count as done. They do not count in the time for each replan.

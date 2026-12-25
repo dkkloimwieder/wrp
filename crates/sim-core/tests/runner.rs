@@ -485,6 +485,38 @@ fn a_program_error_keeps_its_text_and_names_its_trial() {
     }
 }
 
+/// Panics when the scheduler begins on this day.
+struct OnSchedule(u32);
+
+impl RunWatch for OnSchedule {
+    #[expect(clippy::panic, reason = "the test needs a program error")]
+    fn stage(&self, _: TrialId, date: NaiveDate, stage: Stage<'_>) {
+        if date == sim_core::fixture::date(self.0) && matches!(stage, Stage::ScheduleInput) {
+            panic!("no place");
+        }
+    }
+}
+
+#[test]
+fn an_error_on_a_day_without_a_plan_names_the_schedule() {
+    let mut data = start(&plant(1).0, 1);
+    data.settings.threads = Some(1);
+    data.settings.policies.truncate(1);
+    data.cases.truncate(1);
+    let policy = &mut data.settings.policies[0];
+    (policy.replan_days, policy.schedule_days) = (3, Some(1));
+    // The plan of day 3 has a schedule too, and day 4 has only a schedule.
+    for (day, name) in [(3, "plan of 2026-01-08"), (4, "schedule of 2026-01-09")] {
+        let run = std::panic::AssertUnwindSafe(|| run(&data, &OnSchedule(day)));
+        let text = std::panic::catch_unwind(run).unwrap_err();
+        let text = text.downcast::<String>().unwrap();
+        assert!(
+            text.contains(&format!("trial 1, {name}: no place")),
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn every_policy_needs_its_inputs() {
     let mut data = start(&plant(1).0, 1);
