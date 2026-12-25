@@ -132,6 +132,7 @@ pub(crate) async fn apply(
     }
     if errors.is_empty() {
         errors = fractions(&mut tx, &batches).await?;
+        errors.extend(scrap_totals(&mut tx, &batches).await?);
     }
     if !errors.is_empty() {
         return Ok(Err(errors));
@@ -208,6 +209,61 @@ async fn fractions(
         RowError::new(table, row, field, whole_units::describe(&fractions))
     }));
     Ok(errors)
+}
+
+/// Reports each work order of the document whose scrap is not the sum of its operations.
+///
+/// A plan reads the total for the output and the operations for the need of the parts. With
+/// a wrong sum, only one of them would get smaller.
+async fn scrap_totals(
+    db: &mut sqlx::PgConnection,
+    batches: &BTreeMap<String, Batch>,
+) -> Result<Vec<RowError>, Error> {
+    const TABLES: [(&str, &str); 2] = [
+        ("work_order", "each operation"),
+        ("work_order_operation", "the work order"),
+    ];
+    let rows = TABLES.map(|(table, _)| -> HashMap<String, usize> {
+        let rows = batches.get(table).map_or(&[][..], |batch| &batch.rows);
+        let ids = rows.iter().enumerate();
+        ids.filter_map(|(i, row)| Some((row_id(table, row)?, i)))
+            .collect()
+    });
+    if rows.iter().all(HashMap::is_empty) {
+        return Ok(Vec::new());
+    }
+    let ids = rows.each_ref().map(|rows| rows.keys().collect::<Vec<_>>());
+    let [orders, operations] = ids;
+    let found: Vec<(String, String, String, String, Vec<String>)> = sqlx::query_as(
+        "SELECT w.id::text, w.number, trim_scale(w.scrapped_quantity)::text,
+                trim_scale(coalesce(sum(o.scrapped_quantity), 0))::text,
+                coalesce(array_agg(o.id::text ORDER BY o.line_number)
+                             FILTER (WHERE o.id IS NOT NULL), '{}')
+         FROM work_order w LEFT JOIN work_order_operation o ON o.work_order_id = w.id
+         WHERE w.id = ANY($1::text[]::uuid[]) OR w.id IN (
+             SELECT work_order_id FROM work_order_operation WHERE id = ANY($2::text[]::uuid[]))
+         GROUP BY w.id HAVING w.scrapped_quantity <> coalesce(sum(o.scrapped_quantity), 0)
+         ORDER BY w.number",
+    )
+    .bind(orders)
+    .bind(operations)
+    .fetch_all(db)
+    .await?;
+    let errors = found.into_iter().filter_map(|row| {
+        let (order, number, total, sum, steps) = row;
+        // Without the order, report the first of its operations in the document.
+        let step = steps.iter().filter_map(|id| rows[1].get(id)).min();
+        let (row, (table, other)) = match rows[0].get(&order) {
+            Some(row) => (row, TABLES[0]),
+            None => (step?, TABLES[1]),
+        };
+        let message = format!(
+            "{number} has {total} scrapped units, but its operations have {sum}. \
+             Give the units of {other} too."
+        );
+        Some(RowError::new(table, *row, "scrapped_quantity", message))
+    });
+    Ok(errors.collect())
 }
 
 fn unpack(document: Row, errors: &mut Vec<RowError>) -> BTreeMap<String, Batch> {

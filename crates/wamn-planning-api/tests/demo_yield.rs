@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::collections::HashSet;
+
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -66,11 +68,24 @@ async fn each_parameter_changes_only_its_field(pool: PgPool) -> Result<()> {
             made += usize::from(make);
         }
         assert_eq!(made, 5000);
+        // The planned yield covers the loss of made parts, so only bought parts get an allowance.
+        let bought: HashSet<Value> = rows(&mut data, "item_source")?
+            .iter()
+            .filter(|source| source["source_type"] == "buy")
+            .map(|source| source["item"].clone())
+            .collect();
+        let mut with_rate = 0;
         for line in rows(&mut data, "bom_operation_line")? {
             let row = line.as_object_mut().context("line")?;
-            let expected = rate.map(|value| json!(value));
+            let expected = rate
+                .filter(|_| bought.contains(&row["item"]))
+                .map(|value| json!(value));
+            with_rate += usize::from(expected.is_some());
             assert_eq!(row.remove("scrap_allowance_rate"), expected, "{query}");
         }
+        let lines = rows(&mut data, "bom_operation_line")?.len();
+        assert_eq!(with_rate > 0, rate.is_some(), "{query}");
+        assert!(with_rate < lines, "{query}");
         assert!(data == plain, "{query} changes other fields");
     }
     Ok(())

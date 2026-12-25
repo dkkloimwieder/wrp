@@ -304,9 +304,13 @@ async fn row_14_max_plan_rows_stops_one_split(pool: PgPool) -> Result<()> {
     set_rows(&pool, true, json!(limit), 200).await?;
     let published = plan(&pool).await?;
     assert_eq!(published["status"], "published");
-    sqlx::query("UPDATE item_source SET max_order_qty=0.5 WHERE source_type='transfer'")
-        .execute(&pool)
-        .await?;
+    // The demo has whole units, and half a unit is no valid maximum for them.
+    sqlx::raw_sql(
+        "UPDATE unit_of_measure_type SET whole_units=false;
+         UPDATE item_source SET max_order_qty=0.5 WHERE source_type='transfer'",
+    )
+    .execute(&pool)
+    .await?;
     check_failed_run(&pool, &published, limit).await
 }
 

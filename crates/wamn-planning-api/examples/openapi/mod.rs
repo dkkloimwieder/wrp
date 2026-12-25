@@ -511,6 +511,14 @@ fn import_row(name: &str, tables: &BTreeMap<String, catalog::Table>, read: &Valu
             schema["description"] = json!(
                 "Units started, including planned scrap. Use a decimal string to preserve precision. A new row without this field starts quantity units. For an existing row, it follows a new quantity while the two are equal."
             );
+        } else if (name, field) == ("work_order", "scrapped_quantity") {
+            schema["description"] = json!(
+                "Units that the order lost until now, in the unit of the order. The number is the sum of the operations. Use a decimal string to preserve precision. A new row without this field gets 0. An existing row keeps its value."
+            );
+        } else if (name, field) == ("work_order_operation", "scrapped_quantity") {
+            schema["description"] = json!(
+                "Units that this operation lost, in the unit of the work order and not in the unit of the operation. Use a decimal string to preserve precision. A new row without this field gets 0. An existing row keeps its value."
+            );
         } else if (name, field) == ("item_source", "yield_pct") {
             schema["description"] = json!(format!(
                 "{YIELD} Use a decimal string to preserve precision. A new row without this field gets 100. An existing row keeps its value."

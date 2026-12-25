@@ -128,6 +128,12 @@ fn document(max_order_factor: u32, two_sites: bool, losses: &Losses) -> Result<V
         .filter(|line| moved.contains(&line.parent))
         .map(|line| line.component.clone())
         .collect();
+    // The planned yield covers the loss of made parts.
+    let bought: BTreeSet<String> = items
+        .iter()
+        .filter(|item| item.vendor.is_some())
+        .map(|item| item.number.clone())
+        .collect();
     let home = |number: &str| {
         if moved.contains(number) {
             SECOND_SITE
@@ -356,7 +362,9 @@ fn document(max_order_factor: u32, two_sites: bool, losses: &Losses) -> Result<V
             "type":"input","status":"active","requirement":"material",
             "item":r.component,"quantity_per_unit":r.quantity,"uom":UNIT
         });
-        if let Some(rate) = losses.scrap_allowance_rate {
+        if let Some(rate) = losses.scrap_allowance_rate
+            && bought.contains(&r.component)
+        {
             input["scrap_allowance_rate"] = json!(rate.to_string());
         }
         add("bom_operation_line", input);

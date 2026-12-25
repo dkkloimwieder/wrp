@@ -1192,7 +1192,7 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     }, {
         "in":"query","name":"scrap_allowance_pct",
         "schema":{"type":"string","default":"0"},
-        "description":"Extra share of every BOM line in percent, as a decimal number from 0 to 100 with up to four decimal places."
+        "description":"Extra share of each BOM line with a bought component in percent, as a decimal number from 0 to 100 with up to four decimal places."
     }]);
     costs(&mut paths, schemas);
     super::simulation::add(&mut paths, schemas, types);
