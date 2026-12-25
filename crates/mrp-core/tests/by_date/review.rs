@@ -81,3 +81,20 @@ fn an_overdue_firm_order_gets_no_second_order_after_less_processing() {
         assert_eq!(coverage(&result), on(&[3]));
     }
 }
+
+#[test]
+fn a_hold_reports_only_real_needs_after_early_parts() {
+    let (mut s, motor) = motors(&[(10, 9)], 0);
+    s.policies[0].requires_engineering_def = true;
+    s.snapshot_date = day(8);
+    super::rules::add_closed_job(&mut s, &motor, 10, (18, 12));
+    let result = plan(&s).unwrap();
+    assert_eq!(result.requirements.len(), 1);
+    assert_eq!(result.requirements[0].uncovered_qty, Decimal::TEN);
+    let holds: Vec<_> = result
+        .actions_by_type(ActionType::EngineeringHold)
+        .collect();
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].scheduled_qty, Some(Decimal::TEN));
+    assert_eq!(holds[0].scheduled_date, Some(day(9)));
+}

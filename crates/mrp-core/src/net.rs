@@ -326,7 +326,11 @@ fn net_pools<'a>(
             let common = (protect_floor && pool_node.demand_pool_id == snapshot.common_pool_id)
                 .then(|| (*pool_node).clone());
             if policy.requires_engineering_def {
-                hold::run(plan, &mut pool, requirements.clone(), policy.phantom)?;
+                // Phantoms never consume stock. Other held items can wait for any
+                // eligible receipt.
+                if !policy.phantom {
+                    soft::run(plan, &mut pool, requirements.clone(), None, None)?;
+                }
             } else if policy.phantom {
                 phantom::expand(plan, &pool, requirements.clone(), &catalog, |day| {
                     let (day, valid) = sources_for(sources, day, snapshot);
@@ -371,6 +375,9 @@ fn net_pools<'a>(
             }
             if plan.with_capacity {
                 places::prefer_receipts(plan, &mut pool)?;
+            }
+            if policy.requires_engineering_def {
+                hold::run(plan, &pool, requirements.clone());
             }
             if let Some(node) = common {
                 safety_floors.push(SafetyFloor {

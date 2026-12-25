@@ -2,20 +2,11 @@
 
 use std::ops::Range;
 
-use super::{PlanState, soft, state::PoolState};
-use crate::{ActionMessage, ActionTarget, ActionType, PlanError};
+use super::{PlanState, state::PoolState};
+use crate::{ActionMessage, ActionTarget, ActionType};
 
-/// Hold the open part of each requirement without planning or exploding new supply.
-pub(super) fn run(
-    plan: &mut PlanState<'_>,
-    pool: &mut PoolState<'_>,
-    requirements: Range<usize>,
-    phantom: bool,
-) -> Result<(), PlanError> {
-    // Phantoms never consume stock. Other held items can wait for any eligible receipt.
-    if !phantom {
-        soft::run(plan, pool, requirements.clone(), None, None)?;
-    }
+/// Hold the open part of each requirement after the matching of existing supply.
+pub(super) fn run(plan: &mut PlanState<'_>, pool: &PoolState<'_>, requirements: Range<usize>) {
     for row in &mut plan.result.requirements[requirements] {
         let open = pool.open_qty[&row.id];
         if open.is_zero() {
@@ -36,7 +27,6 @@ pub(super) fn run(
             ),
         });
     }
-    Ok(())
 }
 
 #[cfg(test)]
