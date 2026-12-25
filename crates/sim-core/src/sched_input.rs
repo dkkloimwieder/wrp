@@ -90,7 +90,9 @@ impl SchedInput<'_, '_> {
             transfers,
         };
         self.calendars(&mut snapshot)?;
-        self.lots(&mut snapshot.orders)?;
+        if self.policy.effective_release_days() == 0 {
+            self.lots(&mut snapshot.orders)?;
+        }
         self.material(&mut snapshot)?;
         Ok(snapshot)
     }
@@ -323,6 +325,11 @@ impl SchedInput<'_, '_> {
                 receipt_date: row.receipt_date,
             };
             rows.push(self.transfer(trip)?);
+        }
+        // With a release ahead, the schedule has only real orders. The goods of a planned
+        // one count with their date.
+        if self.policy.effective_release_days() > 0 {
+            return Ok(rows);
         }
         for (lot, durable_key) in self.planned(OrderType::Transfer)? {
             let source = self.input.source(&lot.item_source_id)?;

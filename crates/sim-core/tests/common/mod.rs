@@ -35,7 +35,7 @@ use sim_core::input::{Case, CaseStart, ConditionStart, FactoryData, PlanningInpu
 use sim_core::item_settings::ItemContext;
 use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
 use sim_core::release::ReleaseRule;
-use sim_core::settings::{Policy, RunSettings};
+use sim_core::settings::{Policy, ReleasedWorkDates, RunSettings};
 use sim_core::stations::Schedule;
 use sim_core::world::{
     Job, JobLine, Opening, OperationRun, OperationStatus, ProcessingLot, Purchase, Transfer, World,
@@ -293,6 +293,8 @@ pub struct Options<'a> {
     pub replan_days: u32,
     /// Absent means only a schedule with each plan.
     pub schedule_days: Option<u32>,
+    pub release_days: u32,
+    pub work_dates: ReleasedWorkDates,
     pub scope: MaterialScope,
     pub max_days_early: i32,
     pub events: Option<&'a RandomEvents>,
@@ -304,6 +306,8 @@ impl Default for Options<'_> {
             days: 10,
             replan_days: 1,
             schedule_days: None,
+            release_days: 0,
+            work_dates: ReleasedWorkDates::Planned,
             scope: MaterialScope::Operation,
             max_days_early: 0,
             events: None,
@@ -542,6 +546,8 @@ fn policy_of(options: &Options<'_>) -> Policy {
         display_horizon_days: DISPLAY_DAYS,
         replan_days: options.replan_days,
         schedule_days: options.schedule_days,
+        release_days: Some(options.release_days),
+        released_work_dates: Some(options.work_dates),
         material_scope: options.scope,
         max_days_early: options.max_days_early,
         ..Policy::new("base")

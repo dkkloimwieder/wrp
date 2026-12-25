@@ -16,14 +16,17 @@ use crate::settings::Policy;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseRule {
     replan_days: u32,
+    release_days: u32,
     // Only the items with a planning time fence.
     fences: BTreeMap<NodeKey, u32>,
 }
 
-/// Planned purchases and transfers that become real until the next plan.
+/// Planned orders that become real until the next plan.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Releases {
-    /// Transfers in the order of their numbers. They are real at the plan.
+    /// Work orders in the order of their due times. They are real at the plan.
+    pub(crate) jobs: Vec<PlannedOrderId>,
+    /// Transfers in the order of their planned departures. They are real at the plan.
     pub(crate) transfers: Vec<PlannedOrderId>,
     /// Purchases with the date on which they go out.
     pub(crate) purchases: Vec<(NaiveDate, PlannedOrderId)>,
@@ -49,6 +52,7 @@ impl ReleaseRule {
             });
         Self {
             replan_days: policy.replan_days,
+            release_days: policy.effective_release_days(),
             fences: fences.collect(),
         }
     }
@@ -67,8 +71,16 @@ impl ReleaseRule {
     // The first possible release of a new order is the date of the plan plus the fence.
     // So an order becomes real before the fence can move it.
     fn contains(&self, today: NaiveDate, lot: &PlannedLot) -> bool {
-        let days = self.replan_days.saturating_add(self.fence(&lot.node));
+        let mut days = self.replan_days.saturating_add(self.fence(&lot.node));
+        if lot.order_type == OrderType::Work {
+            days = days.max(self.release_days);
+        }
         lot.release_date < after(today, days)
+    }
+
+    // Without a release ahead, a work order becomes a job at its start.
+    fn applies(&self, lot: &PlannedLot) -> bool {
+        self.release_days > 0 || lot.order_type != OrderType::Work
     }
 
     /// Finds the orders that become real between the plan of today and the next one.
@@ -77,36 +89,38 @@ impl ReleaseRule {
         today: NaiveDate,
         lots: &BTreeMap<PlannedOrderId, PlannedLot>,
     ) -> Releases {
-        let bought = |lot: &&PlannedLot| lot.order_type != OrderType::Work;
-        let in_window = lots.values().filter(bought);
-        let in_window = in_window.filter(|lot| self.contains(today, lot));
+        let ready = || lots.values().filter(|lot| self.applies(lot));
         let mut groups = BTreeSet::new();
         let mut alone = BTreeSet::new();
-        for lot in in_window {
+        for lot in ready().filter(|lot| self.contains(today, lot)) {
             match lot.group {
                 Some(group) => groups.insert(group),
                 None => alone.insert(lot.id),
             };
         }
-        let chosen = |lot: &&PlannedLot| match lot.group {
+        let chosen = ready().filter(|lot| match lot.group {
             Some(group) => groups.contains(&group),
             None => alone.contains(&lot.id),
-        };
+        });
 
+        let mut jobs = Vec::new();
         let mut transfers = Vec::new();
         let mut purchases = Vec::new();
         let mut first = BTreeMap::new();
-        for lot in lots.values().filter(bought).filter(chosen) {
-            if lot.order_type == OrderType::Transfer {
-                transfers.push((lot.release_date, lot.id));
-                continue;
-            }
-            purchases.push(lot);
-            if let Some(group) = lot.group {
-                let date = first.entry(group).or_insert(lot.release_date);
-                *date = lot.release_date.min(*date);
+        for lot in chosen {
+            match lot.order_type {
+                OrderType::Work => jobs.push((lot.due_at, lot.id)),
+                OrderType::Transfer => transfers.push((lot.release_date, lot.id)),
+                OrderType::Purchase => {
+                    purchases.push(lot);
+                    if let Some(group) = lot.group {
+                        let date = first.entry(group).or_insert(lot.release_date);
+                        *date = lot.release_date.min(*date);
+                    }
+                }
             }
         }
+        jobs.sort_unstable();
         transfers.sort_unstable();
         let next_plan = after(today, self.replan_days);
         let purchases = purchases.into_iter().map(|lot| {
@@ -117,6 +131,7 @@ impl ReleaseRule {
             (date.max(today), lot.id)
         });
         Releases {
+            jobs: jobs.into_iter().map(|(_, id)| id).collect(),
             transfers: transfers.into_iter().map(|(_, id)| id).collect(),
             purchases: purchases.collect(),
         }

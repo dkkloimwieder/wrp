@@ -6,13 +6,14 @@
 
 use std::collections::BTreeMap;
 
+use chrono::NaiveDate;
 use mrp_core::PlannedOrderId;
 use sched_core::{
     BookingPhase, ExtKey, LoadTarget, OpKey, OperationWindow, SchedOperation, SchedTime,
     SchedulingResult, SchedulingSnapshot, TimeInterval, TransferRef, project,
 };
 
-use crate::calendar::Horizon;
+use crate::calendar::{Horizon, SimClock};
 use crate::events::{StationStops, station_stop};
 use crate::ids::{TransferId, WorkRef};
 use crate::random::Trial;
@@ -28,7 +29,12 @@ pub struct Schedule {
     pub transfers: Vec<ScheduledDispatch>,
     /// Earliest start of each planned lot that has one.
     pub earliest_starts: BTreeMap<PlannedOrderId, SchedTime>,
+    /// Seconds of each scheduled operation by date, if MRP uses the days of the schedule.
+    pub hours: WorkHours,
 }
+
+/// Seconds by date for operations, which have a position in their route.
+pub type WorkHours = BTreeMap<(WorkRef, usize), BTreeMap<NaiveDate, i64>>;
 
 /// One operation with its place in the schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +68,8 @@ impl Schedule {
     /// Reads the answer of the scheduler for this factory with its current plan.
     ///
     /// `routes` has the active operations of every BOM revision in line
-    /// number order. The schedule leaves out all work without a place.
+    /// number order. The schedule leaves out all work without a place. With `hours_by`,
+    /// the schedule also has the seconds of its work by date.
     ///
     /// # Errors
     ///
@@ -74,6 +81,7 @@ impl Schedule {
         horizon: Horizon,
         world: &World,
         routes: &BTreeMap<ExtKey, Vec<SchedOperation>>,
+        hours_by: Option<&SimClock>,
     ) -> Result<Self, SimError> {
         let unknown = |name: &dyn std::fmt::Debug| {
             error::invalid_plan(format!("the schedule has the unknown order {name:?}"))
@@ -84,6 +92,24 @@ impl Schedule {
                 stations.insert(&booking.op_key, id);
             }
         }
+        let mut spans = BTreeMap::<&OpKey, Vec<TimeInterval>>::new();
+        if hours_by.is_some() {
+            // One station does the work. Other requirements use the same time.
+            let of_station = result.bookings.iter().filter(|booking| {
+                let station = stations.get(&booking.op_key);
+                matches!(&booking.target, LoadTarget::Resource(id) if station == Some(&id))
+            });
+            for booking in of_station {
+                spans
+                    .entry(&booking.op_key)
+                    .or_default()
+                    .push(TimeInterval {
+                        start_at: horizon.absolute(booking.start_at)?,
+                        end_at: horizon.absolute(booking.end_at)?,
+                    });
+            }
+        }
+        let mut hours = WorkHours::new();
         let mut operations = Vec::with_capacity(result.operations.len());
         for row in &result.operations {
             let (Some(start), Some(end)) = (row.scheduled_start_at, row.scheduled_end_at) else {
@@ -103,6 +129,12 @@ impl Schedule {
                 .and_then(|id| routes.get(&ExtKey(id.0.clone())))
                 .and_then(|route| route.iter().position(|step| step.op_id == key.op_id))
                 .ok_or_else(|| unknown(key))?;
+            if let Some((clock, span)) = hours_by.zip(spans.remove(key)) {
+                let days = hours.entry((work, operation)).or_default();
+                for span in span {
+                    clock.add_seconds(span, days)?;
+                }
+            }
             operations.push(ScheduledWork {
                 work,
                 operation,
@@ -149,6 +181,7 @@ impl Schedule {
             operations,
             transfers,
             earliest_starts,
+            hours,
         })
     }
 }

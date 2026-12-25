@@ -242,17 +242,16 @@ fn known_fault_case_c_changes_its_plan_on_most_days() -> TestResult {
         ("2026-02-03", 26),
         ("2026-02-04", 37),
         ("2026-02-05", 39),
-        ("2026-02-06", 59),
-        ("2026-02-07", 106),
-        ("2026-02-10", 98),
+        ("2026-02-06", 58),
+        ("2026-02-07", 105),
+        ("2026-02-10", 97),
         ("2026-02-11", 18),
         ("2026-02-13", 29),
         ("2026-02-14", 62),
         ("2026-02-17", 66),
         ("2026-02-18", 44),
-        ("2026-02-19", 50),
-        ("2026-02-20", 35),
-        ("2026-02-21", 1),
+        ("2026-02-19", 49),
+        ("2026-02-20", 34),
         ("2026-02-24", 18),
         ("2026-02-25", 6),
         ("2026-02-27", 7),
@@ -292,7 +291,7 @@ fn known_fault_case_d_changes_its_plan_on_most_days() -> TestResult {
         ("2026-02-18", 6),
         ("2026-02-19", 18),
         ("2026-02-20", 28),
-        ("2026-02-21", 19),
+        ("2026-02-21", 18),
         ("2026-02-24", 10),
     ];
     assert_eq!(differences(&plant, &run), counts(&expected));
@@ -316,18 +315,14 @@ fn group() -> PlantSpec {
 /// Runs a plant with daily plans that release each lot this many days ahead.
 fn run_release(plant: &PlantSpec, release_days: u32) -> TestResult<Followed> {
     let mut inputs = plant.inputs()?;
-    // The setting does not exist yet, so its name is only known as text.
-    let policy = &mut inputs.settings.policies[0];
-    let mut text = serde_json::to_value(&*policy)?;
-    text["release_days"] = release_days.into();
-    *policy = serde_json::from_value(text)?;
+    inputs.settings.policies[0].release_days = Some(release_days);
     Ok(follow(&inputs, &plant.sale_names())?)
 }
 
 /// The first lot is in the window and the second one is not. Both belong to one group, so
 /// both become jobs together, and the next plan has nothing to change.
 #[test]
-#[ignore = "needs the release of whole groups and the final planner of wrp-66c"]
+#[ignore = "needs the final planner of wrp-66c"]
 fn a_group_keeps_its_plan_with_a_release_seven_days_ahead() -> TestResult {
     let plant = group();
     let run = run_release(&plant, 7)?;
@@ -374,7 +369,7 @@ fn known_fault_case_c_without_groups_still_has_the_item_order() -> TestResult {
         ("2026-02-13", 14),
         ("2026-02-17", 34),
         ("2026-02-20", 29),
-        ("2026-02-21", 5),
+        ("2026-02-21", 4),
         ("2026-02-24", 22),
     ];
     assert_eq!(differences(&plant, &run), counts(&expected));

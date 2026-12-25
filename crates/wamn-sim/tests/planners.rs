@@ -401,7 +401,11 @@ fn late_or_not(row: &str) -> String {
 /// Compares the first plan of every policy with the runs on the database.
 ///
 /// Set `winter_due` if a due time lies before a clock change before the start.
-async fn compare(pool: &PgPool, settings: RunSettings, winter_due: bool) -> TestResult<Rows> {
+async fn compare(pool: &PgPool, mut settings: RunSettings, winter_due: bool) -> TestResult<Rows> {
+    // The scheduler of the database places planned orders, so the simulation must do it too.
+    for policy in &mut settings.policies {
+        policy.release_days = Some(0);
+    }
     let settings = factory::prepare(pool, settings).await?;
     let data = start_data(pool, &settings).await?;
     let start = data.settings.start_date;
@@ -570,6 +574,8 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
     settings.policies[1].material_scope = MaterialScope::Order;
     for policy in &mut settings.policies {
         policy.plan_capacity = Some(true);
+        // As in the database, the schedule also has the planned orders.
+        policy.release_days = Some(0);
     }
     let settings = factory::prepare(&pool, settings).await?;
     let data = start_data(&pool, &settings).await?;

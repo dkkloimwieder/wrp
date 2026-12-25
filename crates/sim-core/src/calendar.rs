@@ -142,6 +142,31 @@ impl SimClock {
             .ok_or_else(outside)
     }
 
+    /// Adds the seconds of a span to the dates on which they lie, as in the capacity of MRP.
+    ///
+    /// Seconds after the last date have no date and do not count.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a span that starts before the clock.
+    pub(crate) fn add_seconds(
+        &self,
+        span: TimeInterval,
+        days: &mut BTreeMap<NaiveDate, i64>,
+    ) -> Result<(), SimError> {
+        let end_at = span.end_at.min(self.end_at());
+        let mut from = span.start_at;
+        while from < end_at {
+            let date = self.date_at(from)?;
+            let next = self.day_index(date)? + 1;
+            let next = self.days.get(next).map(|day| day.first_midnight_at);
+            let until = next.map_or(end_at, |midnight| midnight.min(end_at));
+            *days.entry(date).or_default() += until.0 - from.0;
+            from = until;
+        }
+        Ok(())
+    }
+
     /// Returns the receiving cutoff of a site on a date, open or closed.
     ///
     /// # Errors

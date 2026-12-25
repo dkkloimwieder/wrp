@@ -13,6 +13,7 @@ pub mod engine;
 mod error;
 #[cfg(feature = "test-util")]
 pub mod fixture;
+pub mod history;
 pub mod ids;
 pub mod input;
 pub mod item_settings;

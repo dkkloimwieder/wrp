@@ -6,12 +6,12 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::NaiveDate;
 use common::random_plant::{all_events, plant};
 use common::{HOUR, Options, Plant, PlantBuilder, Run, hour, step, units};
 use mrp_core::{
     CapacityDay, CapacityInput, CapacityOperation, DemandOccurrence, DemandRef, ExpiringStock,
-    ExtKey, OrderType, PoolNodeKey, RemainingOperation, SupplyOccurrence, SupplyType,
-    WorkCenterCapacity,
+    ExtKey, OrderType, PoolNodeKey, SupplyOccurrence, SupplyType, WorkCenterCapacity,
 };
 use rust_decimal::Decimal;
 use sched_core::material::MaterialScope;
@@ -19,11 +19,11 @@ use sched_core::{MaterialStatus, ResourceGroup, ResourceSelector, RunDuration};
 use sim_core::assign::NewPlan;
 use sim_core::engine::{NoObserver, Planner, RandomEvents};
 use sim_core::fixture::{DAY_S, date, lot, part, peg, purchase, sale};
-use sim_core::ids::{PegSupply, PurchaseId, SupplyKey};
+use sim_core::ids::{JobId, PegSupply, PurchaseId, SupplyKey};
 use sim_core::input::{PlanningInputs, SalesDetails};
 use sim_core::planner::NoWatch;
 use sim_core::random::Trial;
-use sim_core::settings::{Events, LateVariant, Range};
+use sim_core::settings::{Events, LateVariant, Range, ReleasedWorkDates};
 use sim_core::world::{Opening, OperationStatus};
 
 const ALL_DAY: &[(i64, i64)] = &[(0, DAY_S)];
@@ -148,6 +148,9 @@ fn a_daily_plan_does_not_make_the_same_goods_twice() {
         let run = plant.run(&Options {
             replan_days: 1,
             max_days_early: -1,
+            // The present MRP does not know that a job with a later expected date still
+            // covers its need. The final planner of wrp-66c does.
+            work_dates: ReleasedWorkDates::Planned,
             ..options
         });
         let finished = run.log.finished.iter().map(|(_, _, job, _)| job);
@@ -432,8 +435,8 @@ fn with_capacity(plant: &mut Plant, rates: &[(&str, i64, i64)]) {
     });
 }
 
-#[test]
-fn open_jobs_book_the_seconds_that_they_still_need() {
+/// Ten units of A with one operation on each of three stations, which MRP plans with hours.
+fn three_stations() -> (Plant, PoolNodeKey) {
     let mut b = PlantBuilder::new(60);
     let a = b.item("A");
     for name in ["M1", "M2", "M3"] {
@@ -444,36 +447,124 @@ fn open_jobs_book_the_seconds_that_they_still_need() {
     let steps = steps.map(|((name, hours), line)| step(line, name, 0, hours * 3_600));
     b.make(&a, 3, steps.collect(), &[]);
     let mut plant = b.build(Opening {
-        sales: vec![sale("1", &a, 10, 3)],
+        sales: vec![sale("1", &a, 10, 9)],
         ..Opening::default()
     });
-    with_capacity(&mut plant, &[("M1", 0, 2), ("M2", 600, 1), ("M3", 900, 20)]);
+    // One hour for ten units and the rest as setup, so MRP and the stations agree.
+    let rates = [("M1", 5), ("M2", 29), ("M3", 4)];
+    with_capacity(
+        &mut plant,
+        &rates.map(|(name, setup)| (name, setup * HOUR, 10)),
+    );
+    (plant, a)
+}
+
+/// Seconds of real work by work center and day in the input of MRP.
+fn booked(run: &Run, day: usize) -> BTreeMap<(String, NaiveDate), i64> {
+    let capacity = run.plan_of(day).input.capacity.as_ref().unwrap();
+    assert_eq!(capacity.existing_orders, []);
+    let mut booked = BTreeMap::new();
+    for row in &capacity.stored_operations {
+        for (date, seconds) in &row.days {
+            *booked
+                .entry((row.work_center_id.0.clone(), *date))
+                .or_default() += seconds;
+        }
+    }
+    booked
+}
+
+#[test]
+fn a_job_keeps_the_days_that_mrp_booked_until_they_are_over() {
+    let (plant, a) = three_stations();
     let run = plant.run(&Options {
-        days: 4,
-        max_days_early: -1,
+        days: 12,
+        release_days: 7,
         ..Options::default()
     });
-    let open = |day: usize| {
+    // The work begins at once, so the job ends long before the days of MRP.
+    let [(created, _)] = run.log.created[..] else {
+        unreachable!("one job, got {:?}", run.log.created)
+    };
+    let release = usize::try_from(created.0 / DAY_S).unwrap();
+    let finished = run.log.finished[0].0;
+    let lot = &run.plan_of(release).plan.lots[0];
+    assert_eq!(*lot.node, a);
+    let planned: BTreeMap<_, _> = lot
+        .booked
+        .iter()
+        .flatten()
+        .flat_map(|row| {
+            let center = row.work_center_id.0.clone();
+            let days = row.days.iter();
+            days.map(move |(date, seconds)| ((center.clone(), *date), *seconds))
+        })
+        .collect();
+    let last = planned.keys().map(|(_, date)| *date).max().unwrap();
+    assert!(plant.midnight(last) > finished, "{last} {finished:?}");
+    assert_eq!(planned.values().sum::<i64>(), (6 + 30 + 5) * HOUR);
+    for day in release + 1..12 {
+        let today = date(u32::try_from(day).unwrap());
+        let mut open = planned.clone();
+        open.retain(|(_, date), _| *date >= today);
+        assert_eq!(booked(&run, day), open, "day {day}");
+        // Nobody works on a day that is over, so nothing is late.
         let capacity = run.plan_of(day).input.capacity.as_ref().unwrap();
-        capacity.existing_orders.clone()
+        assert!(capacity.past_open_s.is_empty());
+    }
+    assert!(booked(&run, 11).is_empty());
+}
+
+#[test]
+fn hours_of_past_days_that_are_still_open_have_their_own_place() {
+    let (plant, _) = three_stations();
+    // The second operation takes ten times as long as planned.
+    let events = random(&Events {
+        run_time_pct: Some(times("10")),
+        ..Events::default()
+    });
+    let run = plant.run(&Options {
+        days: 14,
+        events: Some(&events),
+        release_days: 7,
+        ..Options::default()
+    });
+    let past = |day: usize| {
+        let capacity = run.plan_of(day).input.capacity.as_ref().unwrap();
+        capacity.past_open_s.clone()
     };
-    assert_eq!(open(0), []);
-    // On day 1, the second operation runs since 6:00 of day 0 for 30 hours.
-    let [job] = &open(1)[..] else {
-        unreachable!("one job")
-    };
-    assert_eq!(job.id, ExtKey("work:000000000001".into()));
-    assert_eq!(job.receipt_date, date(3));
-    let row = |name: &str, remaining_s| RemainingOperation {
-        work_center_id: ExtKey(name.to_owned()),
-        remaining_s,
-    };
-    // The waiting operation books its setup and ten units at the rate of MRP.
+    // All booked days are over on day 12, and the work of the last station is still open.
+    assert!(booked(&run, 12).is_empty());
+    assert_eq!(past(12)[&ExtKey("M3".into())], 5 * HOUR);
+    assert!(run.log.finished.is_empty());
+}
+
+#[test]
+fn mrp_can_use_the_dates_of_the_last_schedule() {
+    let (plant, a) = three_stations();
+    let run = plant.run(&Options {
+        days: 6,
+        release_days: 14,
+        work_dates: ReleasedWorkDates::Schedule,
+        ..Options::default()
+    });
+    // The schedule begins with 6 hours on day 0, then come 30 hours and 5 hours.
+    assert_eq!(run.log.created, [(hour(0, 0), JobId(1))]);
+    let row = |station: &str, day, hours| ((station.to_owned(), date(day)), hours * HOUR);
     assert_eq!(
-        job.operations,
-        [row("M2", 12 * HOUR), row("M3", 900 + 1_800)]
+        booked(&run, 1),
+        BTreeMap::from([row("M2", 1, 12), row("M3", 1, 5)])
     );
-    assert_eq!(open(2), []);
+    let supply = supply_of(&run, 1, &a);
+    assert_eq!(supply.revised_eta_date, Some(date(1)));
+    // The planned date stays in the row.
+    assert_eq!(
+        supply.fixed_receipt_date,
+        Some(run.plans[0].plan.lots[0].receipt_date)
+    );
+    assert_eq!(run.log.finished[0].0, hour(1, 17));
+    // Finished work uses no hours.
+    assert!(booked(&run, 2).is_empty());
 }
 
 #[test]

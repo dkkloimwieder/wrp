@@ -16,6 +16,7 @@ use mrp_core::{
 use rust_decimal::Decimal;
 use sched_core::SchedTime;
 
+use crate::history::{BookedOperation, LotMemory};
 use crate::ids::{NeedKey, PegSupply, SaleId, SupplyKey, TransferId, job_line};
 use crate::stock::{Issue, Stock, add, subtract};
 use crate::world::World;
@@ -475,8 +476,10 @@ pub struct PlannedLot {
     pub group: Option<LotGroupId>,
     /// Position in the lots of one split, from one. It gives equal lots their order in the scheduler.
     pub split_index: u32,
-    /// Required release date of a past due work order.
-    pub past_due_release: Option<NaiveDate>,
+    /// Values that MRP needs after the lot became real. Absent without a history.
+    pub memory: Option<LotMemory>,
+    /// Hours of each operation of a work order. Absent if MRP planned it without hours.
+    pub booked: Option<Vec<BookedOperation>>,
     /// Due time in the scheduler. Only work orders have one.
     pub due_at: Option<SchedTime>,
     /// Number of operations of a work order, otherwise zero.
@@ -562,6 +565,8 @@ fn slot(id: u64) -> Result<usize, SimError> {
 ///
 /// Returns an error if the plan names a sale, job, order or BOM line that the
 /// factory does not know, or if the caller cannot find a due time.
+///
+/// The lots have no hours and no values for the history. The planner adds them.
 pub fn read_plan(
     plan: &CompactPlanningResult<'_>,
     world: &World,
@@ -593,7 +598,8 @@ pub fn read_plan(
             projected_date: order.projected_available_date,
             group: plan.lot_group_id(order.id),
             split_index: order.split_index,
-            past_due_release: (work && order.past_due).then_some(order.required_release_date),
+            memory: None,
+            booked: None,
             due_at: if work { Some(due_at(&order)?) } else { None },
             operations,
             lines: Vec::new(),

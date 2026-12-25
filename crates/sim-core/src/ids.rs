@@ -39,7 +39,7 @@ macro_rules! numbers {
 }
 
 numbers! {
-    /// A work order that has started or has drawn its parts.
+    /// A work order that is released, or that tried to start without a release ahead.
     JobId;
     /// A purchase that is placed or was open at the start.
     PurchaseId;

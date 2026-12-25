@@ -13,7 +13,7 @@ use crate::engine::Planner;
 use crate::input::{FactoryData, PlanningInputs};
 use crate::plan_input::PlanInput;
 use crate::sched_input::{SchedInput, Times};
-use crate::settings::Policy;
+use crate::settings::{Policy, ReleasedWorkDates};
 use crate::shop::Shop;
 use crate::stations::Schedule;
 use crate::world::{Job, JobLine, World};
@@ -124,9 +124,13 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
         let result = plan_compact(self.input.snapshot())?;
         self.watch.stage(date, Stage::Plan(&result));
         let due = self.sched_input(now, world, times)?;
-        read_plan(&result, world, &self.factory.routes, |order| {
-            due.due_at(self.input.due_date(order)?)
-        })
+        let first_needs = result.first_needs();
+        let mut plan = read_plan(&result, world, &self.factory.routes, |order| {
+            let first_need = first_needs.get(&order.id).copied();
+            due.due_at(self.input.due_date(order, first_need)?)
+        })?;
+        self.input.complete(&result, &mut plan.lots)?;
+        Ok(plan)
     }
 
     fn sched_input<'b>(
@@ -165,7 +169,10 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
         }
         self.watch.stage(date, Stage::Factory(&answer));
         let routes = &self.factory.schedule.operations;
-        Schedule::read(&snapshot, &answer, input.horizon, world, routes)
+        let by_schedule =
+            self.policy.effective_released_work_dates() == ReleasedWorkDates::Schedule;
+        let hours_by = by_schedule.then_some(&self.factory.clock);
+        Schedule::read(&snapshot, &answer, input.horizon, world, routes, hours_by)
     }
 
     /// Plans with the dates of the database in place of the exact times.

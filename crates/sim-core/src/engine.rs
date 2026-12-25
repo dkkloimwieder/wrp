@@ -9,7 +9,8 @@
 //! 1. Operations and repairs end, then stations stop.
 //! 2. Goods arrive, then goods leave processing.
 //! 3. Late orders get a new promise.
-//! 4. The planner makes a new plan and a schedule, or only a schedule.
+//! 4. The planner makes a new plan. The work orders and transfers of the release window
+//!    become real. Then the planner makes a schedule. On some days there is only a schedule.
 //! 5. Purchases are placed.
 //! 6. Transfers leave.
 //! 7. Sales ship.
@@ -906,6 +907,7 @@ impl<'a, P: Planner> Engine<'a, P> {
 
     // Replaces all planned orders and their claims. Real orders stay.
     fn take_plan(&mut self, now: SchedTime, date: NaiveDate) -> Result<(), SimError> {
+        self.world.forget(date);
         let plan = self.planner.plan(date, now, &self.world)?;
         self.world.apply_plan(plan)?;
         self.observer.planned(&self.world);
@@ -917,6 +919,9 @@ impl<'a, P: Planner> Engine<'a, P> {
     // Makes the orders of the release window real. The schedule of this day sees them.
     fn release_orders(&mut self, now: SchedTime, date: NaiveDate) -> Result<(), SimError> {
         let releases = self.release.releases(date, self.world.lots());
+        for lot in releases.jobs {
+            self.create_job(lot)?;
+        }
         for lot in releases.transfers {
             if self.world.can_order(lot) {
                 self.observer.order_transfer(&mut self.world, lot)?;
@@ -970,6 +975,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             mut operations,
             transfers,
             earliest_starts,
+            hours,
         } = schedule;
         // The sort is stable, so the sort key of the operation decides equal starts.
         operations.sort_by_key(|row| row.start_at);
@@ -1012,6 +1018,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             }
         }
         self.world.set_queues(queues, without_station);
+        self.world.set_hours(hours);
         self.places = places;
         self.earliest_starts = earliest_starts;
         self.dispatches = transfers

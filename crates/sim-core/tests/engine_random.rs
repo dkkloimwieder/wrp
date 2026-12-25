@@ -301,6 +301,7 @@ impl Observer for Unchanged<'_> {
             let mut jobs = world.jobs().clone();
             for step in jobs.values_mut().flat_map(|job| &mut job.operations) {
                 (step.scheduled_start_at, step.scheduled_end_at) = (None, None);
+                step.scheduled.clear();
             }
             jobs
         };
@@ -524,7 +525,8 @@ fn row_34_events_that_are_off_change_nothing() {
 #[test]
 fn work_orders_exist_only_from_their_first_try() {
     for seed in 0..40 {
-        let (plant, options) = plant(seed);
+        let (plant, mut options) = plant(seed);
+        options.release_days = 0;
         let run = plant.run(&options);
         // Without events a job starts in the second in which it becomes real.
         for (at, id) in &run.log.created {

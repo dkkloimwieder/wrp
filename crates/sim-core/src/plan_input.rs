@@ -6,24 +6,31 @@
 //! needs. The database has only the rates of the open operations for this, or
 //! the planned interval of the job.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use chrono::{Days, NaiveDate};
 use mrp_core::horizon::calculation_horizon;
-use mrp_core::schedule::{CalendarIndex, add_gr_days, working_days};
+use mrp_core::schedule::{CalendarIndex, add_gr_days, due_date, working_days};
 use mrp_core::{
-    DemandOccurrence, DemandRef, EnabledSupply, ExistingOrder, ExtKey, ItemSource, OpeningStock,
-    PlanHistory, PlannedOrderView, PlanningSnapshot, PoolNodeKey, RemainingOperation,
-    SupplyOccurrence, SupplyRef, SupplyType, window,
+    CapacityOperation, CompactPlanningResult, DemandOccurrence, DemandRef, EarlyPart,
+    EnabledSupply, ExistingOrder, ExtKey, ItemPlanningPolicy, ItemSource, LotOrigin, LotSizingRule,
+    OpenPart, OpeningStock, PastGroup, PastOrder, PlanHistory, PlannedOrderView, PlanningSnapshot,
+    PoolNodeKey, ReleasedOperation, RemainingOperation, SupplyOccurrence, SupplyRef, SupplyType,
+    TriggerType, window,
 };
 use rust_decimal::Decimal;
-use sched_core::SchedTime;
+use sched_core::{SchedTime, TimeInterval};
 
+use crate::assign::PlannedLot;
+use crate::calendar::SimClock;
+use crate::history::{BookedOperation, LotMemory};
 use crate::ids::{JobId, SupplyKey, TransferId};
 use crate::input::{FactoryData, PlanningInputs};
-use crate::settings::Policy;
+use crate::settings::{Policy, ReleasedWorkDates};
 use crate::shop::Shop;
-use crate::world::{Job, JobLine, OperationStatus, OrderedTransfer, World};
+use crate::world::{Job, JobLine, JobOperation, OperationStatus, OrderedTransfer, World};
 use crate::{SimError, error};
 
 /// Input of MRP for one trial. Each planning day replaces only the moving rows.
@@ -38,6 +45,8 @@ pub(crate) struct PlanInput<'a> {
     calendars: CalendarIndex<'a>,
     sources: HashMap<&'a str, &'a ItemSource>,
     processing_days: HashMap<(&'a str, &'a str), u32>,
+    policies: HashMap<(&'a str, &'a str), &'a ItemPlanningPolicy>,
+    work_dates: ReleasedWorkDates,
     snapshot: PlanningSnapshot,
     // Quantities of today. The place of each sale of the world follows.
     sales: Vec<DemandOccurrence>,
@@ -73,6 +82,16 @@ impl<'a> PlanInput<'a> {
                     (key, *days)
                 })
                 .collect(),
+            policies: inputs
+                .snapshot
+                .policies
+                .iter()
+                .map(|row| {
+                    let key = (row.item_id.0.as_str(), row.site_location_id.0.as_str());
+                    (key, row)
+                })
+                .collect(),
+            work_dates: policy.effective_released_work_dates(),
             snapshot: PlanningSnapshot {
                 // MRP then returns the group of each lot.
                 history: Some(PlanHistory::default()),
@@ -105,9 +124,89 @@ impl<'a> PlanInput<'a> {
     }
 
     /// Returns the due date of a planned order, as the extraction of the scheduler does.
-    pub(crate) fn due_date(&self, order: &PlannedOrderView<'_>) -> Result<NaiveDate, SimError> {
+    pub(crate) fn due_date(
+        &self,
+        order: &PlannedOrderView<'_>,
+        first_need: Option<NaiveDate>,
+    ) -> Result<NaiveDate, SimError> {
         let site = self.calendars.site(&order.node.site_location_id)?;
-        Ok(order.schedule().due_date(&site)?)
+        let days = self.processing_days(order.node);
+        Ok(due_date(&site, order.receipt_date, first_need, days)?)
+    }
+
+    /// Adds the hours and the values for the next plans to the lots of a plan.
+    ///
+    /// The lots have the order of the planned orders of `result`.
+    pub(crate) fn complete(
+        &self,
+        result: &CompactPlanningResult<'_>,
+        lots: &mut [PlannedLot],
+    ) -> Result<(), SimError> {
+        for lot in &mut *lots {
+            if let Some(origin) = result.lot_origin(lot.id) {
+                lot.memory = Some(self.memory(&lot.node, origin)?);
+            }
+            // Only a completely rated revision has a route here.
+            let capacity = self.snapshot.capacity.as_ref();
+            let revision = lot.bom_revision_id.as_ref();
+            let route = capacity.zip(revision).and_then(|(c, id)| c.routes.get(id));
+            lot.booked = route.map(|route| {
+                let steps = route.iter().map(|step| BookedOperation {
+                    work_center_id: step.work_center_id.clone(),
+                    days: BTreeMap::new(),
+                });
+                steps.collect()
+            });
+        }
+        let Some(capacity) = &self.snapshot.capacity else {
+            return Ok(());
+        };
+        for row in result.planned_order_loads() {
+            let unknown = || error::invalid_plan(format!("hours of an unknown lot: {row:?}"));
+            let slot = usize::try_from(row.planned_order_id.0).ok();
+            let slot = slot.and_then(|id| id.checked_sub(1)).ok_or_else(unknown)?;
+            let lot = lots.get_mut(slot).ok_or_else(unknown)?;
+            let revision = lot.bom_revision_id.as_ref();
+            let route = revision.and_then(|id| capacity.routes.get(id));
+            let step = route.and_then(|route| {
+                let mut steps = route.iter();
+                steps.position(|step| step.bom_operation_id == row.bom_operation_id)
+            });
+            let booked = lot.booked.as_mut().zip(step);
+            let (booked, step) = booked.ok_or_else(unknown)?;
+            *booked[step].days.entry(row.load_date).or_default() += row.load_s;
+        }
+        Ok(())
+    }
+
+    // The dates on which the values of a lot end.
+    fn memory(&self, node: &PoolNodeKey, origin: &LotOrigin) -> Result<LotMemory, SimError> {
+        let key = (node.item_id.0.as_str(), node.site_location_id.0.as_str());
+        let policy = self.policies.get(&key).copied();
+        let policy = policy
+            .ok_or_else(|| error::invalid_plan(format!("{node:?} has no planning policy")))?;
+        let period = match policy.lot_sizing_rule {
+            LotSizingRule::Poq => policy.period_order_days.unwrap_or(0),
+            _ => 0,
+        };
+        let after = |date: NaiveDate, days: u32| {
+            date.checked_add_days(Days::new(days.into()))
+                .ok_or_else(|| error::outside_clock("the end of a group"))
+        };
+        let refill = origin.group.trigger_type == TriggerType::SafetyStockRefill;
+        let units_end = if refill {
+            after(origin.plan_date, policy.combine_days.max(period))?
+        } else {
+            origin.plan_date
+        };
+        Ok(LotMemory {
+            origin: origin.clone(),
+            units_end,
+            group_end: match origin.group.end {
+                Some(end) => end,
+                None => after(origin.group.first_day, period)?,
+            },
+        })
     }
 
     pub(crate) fn source(&self, id: &ExtKey) -> Result<&'a ItemSource, SimError> {
@@ -166,14 +265,69 @@ impl<'a> PlanInput<'a> {
             demands.push(transfer_goods(*id, transfer));
         }
         self.snapshot.demands = demands;
-        if let Some(capacity) = &mut self.snapshot.capacity {
-            capacity.existing_orders.clear();
-            for (id, job) in world.jobs() {
-                if let Some(route) = capacity.routes.get(&job.bom_revision_id) {
-                    capacity
-                        .existing_orders
-                        .push(existing_order(*id, job, route, now)?);
-                }
+        self.snapshot.history = Some(history(world, today));
+        self.book_hours(today, now, world)
+    }
+
+    // Replaces the hours of the real work by those of today.
+    fn book_hours(
+        &mut self,
+        today: NaiveDate,
+        now: SchedTime,
+        world: &World,
+    ) -> Result<(), SimError> {
+        let Some(capacity) = &mut self.snapshot.capacity else {
+            return Ok(());
+        };
+        capacity.existing_orders.clear();
+        capacity.stored_operations.clear();
+        capacity.past_open_s.clear();
+        for (id, job) in world.jobs() {
+            let Some(route) = capacity.routes.get(&job.bom_revision_id) else {
+                continue;
+            };
+            if route.len() != job.operations.len() {
+                return Err(error::invalid_plan(format!(
+                    "{id:?} has {} operations, but its capacity route has {}",
+                    job.operations.len(),
+                    route.len()
+                )));
+            }
+            let Some(booked) = &job.booked else {
+                let order = existing_order(*id, job, route, now)?;
+                capacity.existing_orders.push(order);
+                continue;
+            };
+            let mut rows = Vec::with_capacity(route.len());
+            for ((operation, step), booked) in job.operations.iter().zip(route).zip(booked) {
+                let open_s = open_s(operation, step, job.start_qty, now)?;
+                let days = match self.work_dates {
+                    ReleasedWorkDates::Planned => Cow::Borrowed(&booked.days),
+                    ReleasedWorkDates::Schedule => {
+                        Cow::Owned(scheduled_days(&self.factory.clock, operation, booked, now)?)
+                    }
+                };
+                rows.push((&booked.work_center_id, open_s, days));
+            }
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(work_center_id, open_s, days)| ReleasedOperation {
+                    work_center_id,
+                    open_s: *open_s,
+                    booked: days,
+                })
+                .collect();
+            capacity.add_released_order(rows, today)?;
+        }
+        // With the planned dates, work that ended early keeps its days, so no other lot moves.
+        if self.work_dates == ReleasedWorkDates::Planned {
+            for booked in world.history().hours().values() {
+                let rows = booked.iter().map(|row| ReleasedOperation {
+                    work_center_id: &row.work_center_id,
+                    open_s: 0,
+                    booked: &row.days,
+                });
+                capacity.add_released_order(rows, today)?;
             }
         }
         Ok(())
@@ -379,6 +533,14 @@ impl<'a> PlanInput<'a> {
             (job.release_date, job.receipt_date)
         };
         row.remaining_run_days = Some(working_days(&calendar, from, to)?);
+        if self.work_dates == ReleasedWorkDates::Schedule {
+            // Without a place in the schedule, the planned date counts.
+            let end = job.operations.last().and_then(|row| match &row.status {
+                OperationStatus::Running(run) => Some(run.end_at),
+                _ => row.scheduled_end_at,
+            });
+            row.revised_eta_date = end.map(|at| self.date_at(at)).transpose()?;
+        }
         Ok(row)
     }
 }
@@ -443,32 +605,61 @@ fn has_units(line: &JobLine) -> bool {
     line.taken && !line.needed.is_zero()
 }
 
-// Work that a job still needs from each work center.
+// Seconds that one operation of a job still needs, at the rates of MRP.
+fn open_s(
+    operation: &JobOperation,
+    step: &CapacityOperation,
+    start_qty: Decimal,
+    now: SchedTime,
+) -> Result<i64, SimError> {
+    Ok(match &operation.status {
+        OperationStatus::Done(_) => 0,
+        OperationStatus::Running(run) => {
+            let spans = run.segments.iter().map(|segment| segment.interval);
+            spans
+                .map(|span| (span.end_at.0 - span.start_at.0.max(now.0)).max(0))
+                .sum()
+        }
+        OperationStatus::Waiting => step.required_s(start_qty)?,
+    })
+}
+
+// Days of one operation in the last schedule. An operation without a place keeps its booked days.
+fn scheduled_days(
+    clock: &SimClock,
+    operation: &JobOperation,
+    booked: &BookedOperation,
+    now: SchedTime,
+) -> Result<BTreeMap<NaiveDate, i64>, SimError> {
+    Ok(match &operation.status {
+        OperationStatus::Done(_) => BTreeMap::new(),
+        OperationStatus::Running(run) => {
+            let mut days = BTreeMap::new();
+            for segment in &run.segments {
+                let start_at = segment.interval.start_at.max(now);
+                let span = TimeInterval {
+                    start_at,
+                    ..segment.interval
+                };
+                clock.add_seconds(span, &mut days)?;
+            }
+            days
+        }
+        OperationStatus::Waiting if operation.scheduled.is_empty() => booked.days.clone(),
+        OperationStatus::Waiting => operation.scheduled.clone(),
+    })
+}
+
+// Work of a job that MRP planned without hours, or that was open at the start. MRP places it.
 fn existing_order(
     id: JobId,
     job: &Job,
-    route: &[mrp_core::CapacityOperation],
+    route: &[CapacityOperation],
     now: SchedTime,
 ) -> Result<ExistingOrder, SimError> {
-    if route.len() != job.operations.len() {
-        return Err(error::invalid_plan(format!(
-            "{id:?} has {} operations, but its capacity route has {}",
-            job.operations.len(),
-            route.len()
-        )));
-    }
     let mut operations = Vec::new();
     for (operation, step) in job.operations.iter().zip(route) {
-        let remaining_s = match &operation.status {
-            OperationStatus::Done(_) => continue,
-            OperationStatus::Running(run) => {
-                let spans = run.segments.iter().map(|segment| segment.interval);
-                spans
-                    .map(|span| (span.end_at.0 - span.start_at.0.max(now.0)).max(0))
-                    .sum()
-            }
-            OperationStatus::Waiting => step.required_s(job.start_qty)?,
-        };
+        let remaining_s = open_s(operation, step, job.start_qty, now)?;
         if remaining_s > 0 {
             operations.push(RemainingOperation {
                 work_center_id: step.work_center_id.clone(),
@@ -478,8 +669,72 @@ fn existing_order(
     }
     Ok(ExistingOrder {
         id: ExtKey(format!("work:{id}")),
-        // As in the extraction, a job from a past due lot searches forward.
-        receipt_date: job.past_due_release.unwrap_or(job.receipt_date),
+        receipt_date: job.receipt_date,
         operations,
     })
+}
+
+fn path_text(path: &[Arc<str>]) -> Vec<String> {
+    path.iter().map(|key| (**key).to_owned()).collect()
+}
+
+// The values of earlier plans that still count today.
+fn history(world: &World, today: NaiveDate) -> PlanHistory {
+    let orders = world.history().orders().iter().map(|(key, lot)| {
+        let LotMemory {
+            origin, units_end, ..
+        } = &lot.memory;
+        let job = match key {
+            SupplyKey::Job(id) => world.jobs().get(id).map(|job| (id, job)),
+            _ => None,
+        };
+        let open = job.into_iter().flat_map(|(id, job)| {
+            let lines = job.lines.iter().enumerate();
+            lines
+                .filter(|(_, line)| !line.taken)
+                .map(|(index, line)| OpenPart {
+                    demand: DemandRef::WorkOrderOperationLine(id.line_key(index)),
+                    line_path: path_text(&line.path),
+                })
+        });
+        let taken = lot.parts.iter().filter(|_| today < origin.plan_release);
+        PastOrder {
+            supply: supply_ref(*key, world),
+            node: PoolNodeKey::clone(&lot.node),
+            origin: origin.clone(),
+            release_date: lot.release_date,
+            open_parts: open.collect(),
+            early_units: if today < *units_end {
+                lot.units
+            } else {
+                Decimal::ZERO
+            },
+            early_parts: taken
+                .map(|part| EarlyPart {
+                    node: PoolNodeKey::clone(&part.node),
+                    line_path: path_text(&part.path),
+                    quantity: part.quantity,
+                })
+                .collect(),
+        }
+    });
+    let groups = world.history().groups().map(|(node, group)| PastGroup {
+        node: node.clone(),
+        group,
+    });
+    PlanHistory {
+        orders: orders.collect(),
+        groups: groups.collect(),
+    }
+}
+
+// An ordered transfer has another type until it leaves.
+fn supply_ref(key: SupplyKey, world: &World) -> SupplyRef {
+    match key {
+        SupplyKey::Transfer(id) if world.ordered().contains_key(&id) => SupplyRef::External {
+            supply_type: SupplyType::TransferAwaitingDispatch,
+            id: id.key(),
+        },
+        _ => key.into(),
+    }
 }

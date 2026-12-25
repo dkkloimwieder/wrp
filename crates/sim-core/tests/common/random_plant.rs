@@ -6,7 +6,9 @@ use sched_core::material::MaterialScope;
 use sched_core::{ResourceSelector, RunDuration};
 use sim_core::fixture::{DAY_S, date, purchase, sale};
 use sim_core::random::Generator;
-use sim_core::settings::{EventVariants, Events, LateVariant, Range, StopVariant};
+use sim_core::settings::{
+    EventVariants, Events, LateVariant, Range, ReleasedWorkDates, StopVariant,
+};
 use sim_core::world::Opening;
 
 use super::{HOUR, Options, Plant, PlantBuilder, step, units};
@@ -168,8 +170,10 @@ pub fn plant(seed: u64) -> (Plant, Options<'static>) {
         replan_days,
         scope: [MaterialScope::Operation, MaterialScope::Order][c.below(2) as usize],
         max_days_early: [0, 2, -1][c.below(3) as usize],
-        // The last choice, so the plants stay the same.
+        // These are the last choices, so the plants stay the same.
         schedule_days: Some(1 + c.below(replan_days)),
+        release_days: [0, replan_days, 7][c.below(3) as usize],
+        work_dates: [ReleasedWorkDates::Planned, ReleasedWorkDates::Schedule][c.below(2) as usize],
         events: None,
     };
     (b.build(opening), options)

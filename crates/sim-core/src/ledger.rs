@@ -789,10 +789,13 @@ impl<'a> Ledger<'a> {
     pub fn close(&mut self, world: &World) -> Result<(), SimError> {
         self.advance(self.basis.period().end_at())?;
         for job in world.jobs().values() {
-            let (_, make) = self.basis.make(&job.item_source_id)?;
-            for (operation, rates) in job.operations.iter().zip(&make.operations) {
+            // A released job without a running operation has no hours, so nobody needs its costs.
+            for (index, operation) in job.operations.iter().enumerate() {
                 if let OperationStatus::Running(run) = &operation.status {
-                    self.stats.work(rates.work_center, &run.segments);
+                    let (_, make) = self.basis.make(&job.item_source_id)?;
+                    if let Some(rates) = make.operations.get(index) {
+                        self.stats.work(rates.work_center, &run.segments);
+                    }
                 }
             }
         }
