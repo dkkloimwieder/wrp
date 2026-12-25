@@ -101,6 +101,33 @@ async fn a_wrong_percentage_is_refused(pool: PgPool) -> Result<()> {
     Ok(())
 }
 
+/// The smallest maximum of a made item is 2, and one of 2 started units must be good.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_yield_that_no_plan_can_use_is_refused_with_its_limit(pool: PgPool) -> Result<()> {
+    for (factor, low, limit) in [
+        (1, "49.999999", "50"),
+        (5, "9.999999", "10"),
+        (3, "16.6", "16.666667"),
+    ] {
+        let path = |percent: &str| {
+            format!("/api/demo/catalog?max_order_factor={factor}&yield_pct={percent}")
+        };
+        let reply = common::request(&pool, "GET", &path(low), "", b"").await?;
+        assert_eq!(reply.status, 422, "{factor}");
+        let error: Value = serde_json::from_str(&reply.body)?;
+        assert_eq!(
+            error["message"],
+            format!(
+                "yield_pct must be at least {limit} with max_order_factor {factor}. \
+                 Below it, the largest order of an item has no whole good unit."
+            )
+        );
+        let reply = common::request(&pool, "GET", &path(limit), "", b"").await?;
+        assert_eq!(reply.status, 200, "{factor}");
+    }
+    Ok(())
+}
+
 /// The unit type has whole units, so MRP rounds each start up and its good units down.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_plan_of_the_catalog_starts_whole_units(pool: PgPool) -> Result<()> {

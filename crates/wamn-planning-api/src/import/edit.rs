@@ -286,7 +286,7 @@ fn validation_error(name: &str, deleting: bool, error: wamn_mrp::Error) -> Error
     {
         "fixed_order_qty, max_stock_qty, reorder_point_qty, min_order_qty, max_order_qty, order_multiple, yield_pct"
     } else if plan.is_some_and(mrp_core::PlanError::is_infeasible_lot) {
-        "min_order_qty, max_order_qty, order_multiple, yield_pct"
+        "fixed_order_qty, min_order_qty, max_order_qty, order_multiple, yield_pct"
     } else if name == POLICY {
         "planning_method, phantom, requires_engineering_def, gr_processing_days, planning_time_fence_days, lot_sizing_rule, combine_days, period_order_days"
     } else {

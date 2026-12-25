@@ -6,7 +6,7 @@ use std::fmt;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
-use crate::{ExtKey, NodeKey};
+use crate::{ExtKey, ItemSource, NodeKey};
 
 /// A planning failure with structured context and a capture-site backtrace.
 #[derive(Debug)]
@@ -23,6 +23,8 @@ enum ErrorType {
     Cycle(Vec<NodeKey>),
     #[error("no positive lot satisfies the constraints of source {0:?}")]
     InfeasibleLot(ExtKey),
+    #[error("{reason} for source {}", source_id.0)]
+    NoGoodUnit { source_id: ExtKey, reason: Box<str> },
     #[error(
         "plan exceeds max_plan_rows = {0} planned orders plus requirements. Use a shorter horizon, less demand or a larger maximum order quantity to make the run smaller."
     )]
@@ -98,6 +100,27 @@ pub(crate) fn cycle(path: Vec<NodeKey>) -> PlanError {
 /// Report a source whose constraints admit no positive order quantity.
 pub(crate) fn infeasible_lot(item_source_id: ExtKey) -> PlanError {
     capture(ErrorType::InfeasibleLot(item_source_id))
+}
+
+/// Report a source of a whole item with an order that gives no whole good unit.
+///
+/// The order can be a part of a fixed order quantity.
+pub(crate) fn no_good_unit(
+    source: &ItemSource,
+    start: Decimal,
+    fixed: Option<Decimal>,
+) -> PlanError {
+    let batch = fixed.map(|fixed| format!("fixed_order_qty {}: ", fixed.normalize()));
+    let reason = format!(
+        "{}an order that starts {} gives no whole good unit at a yield of {} percent",
+        batch.unwrap_or_default(),
+        start.normalize(),
+        source.yield_pct.normalize()
+    );
+    capture(ErrorType::NoGoodUnit {
+        source_id: source.id.clone(),
+        reason: reason.into(),
+    })
 }
 
 pub(crate) fn plan_row_limit_exceeded(limit: i64) -> PlanError {
@@ -270,7 +293,10 @@ impl PlanError {
 
     /// Whether a source has no feasible positive lot.
     pub fn is_infeasible_lot(&self) -> bool {
-        matches!(self.error_type, ErrorType::InfeasibleLot(_))
+        matches!(
+            self.error_type,
+            ErrorType::InfeasibleLot(_) | ErrorType::NoGoodUnit { .. }
+        )
     }
 
     /// Whether planned orders and requirements exceeded the configured run limit.
@@ -291,9 +317,9 @@ impl PlanError {
     /// Source whose lot constraints or yield failed, when applicable.
     pub fn item_source_id(&self) -> Option<&ExtKey> {
         match &self.error_type {
-            ErrorType::InfeasibleLot(id) | ErrorType::PhantomYield { source_id: id, .. } => {
-                Some(id)
-            }
+            ErrorType::InfeasibleLot(id)
+            | ErrorType::NoGoodUnit { source_id: id, .. }
+            | ErrorType::PhantomYield { source_id: id, .. } => Some(id),
             _ => None,
         }
     }

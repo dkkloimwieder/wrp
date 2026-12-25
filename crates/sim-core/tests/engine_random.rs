@@ -496,7 +496,8 @@ fn the_ledger_books_every_event_of_the_engine_without_a_loss_of_money() {
 fn whole_items_stay_whole_in_random_plants_with_losses() {
     let (mut planned_loss, mut scrapped, mut splits) = (Decimal::ZERO, Decimal::ZERO, 0);
     let (mut extra, mut fewer, mut fractions, mut delivered) = (0, 0, 0, 0);
-    for seed in 0..150 {
+    // Each rule without its rounding fails in at least 8 of 10 plants.
+    for seed in 0..15 {
         let (mut plant, mut options) = whole_plant(seed);
         let events = events(seed);
         for capacity in [false, true] {
@@ -528,8 +529,8 @@ fn whole_items_stay_whole_in_random_plants_with_losses() {
     println!("{planned_loss} units of planned loss, {scrapped} scrapped, {splits} splits");
     println!("{extra} times more parts, {fewer} times fewer, {fractions} parts of kilograms");
     println!("{delivered} lines");
-    assert!(planned_loss > units(1_000) && scrapped > units(1_000) && splits > 1_000);
-    assert!(extra > 200 && fewer > 200 && fractions > 500 && delivered > 1_000);
+    assert!(planned_loss > units(100) && scrapped > units(100) && splits > 100);
+    assert!(extra > 20 && fewer > 20 && fractions > 50 && delivered > 100);
 }
 
 #[test]

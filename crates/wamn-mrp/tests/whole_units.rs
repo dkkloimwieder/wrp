@@ -297,7 +297,7 @@ async fn each_quantity_with_a_fraction_is_found_with_its_record(pool: PgPool) ->
     let first: Vec<_> = found.iter().take(2).collect();
     assert_eq!(
         whole_units::describe(&first),
-        "2 stored quantities have fractions: test-gear at test-site (fixed_order_qty 1.5 \
+        "2 stored quantities of items with whole units have fractions: test-gear at test-site (fixed_order_qty 1.5 \
          test-units-each) and test-gear at test-site (safety_stock_qty 2.5 test-units-each). \
          Correct them first."
     );
@@ -362,13 +362,20 @@ async fn finished_records_do_not_count(pool: PgPool) -> TestResult {
     ];
     // Shipped units use up the forecast, so they and their release still count.
     let sale = [("sales_order_line", "ordered_quantity")];
+    let sale_release = [("sales_order_line_release", "quantity")];
     for (table, code, expected) in [
         ("purchase_order_line", "closed", &purchase[..]),
         ("purchase_order", "cancelled", &purchase),
         ("purchase_order_line_release", "closed", &[]),
+        ("purchase_order_line_release", "cancelled", &purchase[2..3]),
         ("receipt_line", "draft", &[]),
+        ("receipt_line", "cancelled", &purchase[3..]),
+        ("receipt", "draft", &[]),
+        ("receipt", "cancelled", &purchase[3..]),
         ("sales_order_line", "closed", &sale),
         ("sales_order", "cancelled", &sale),
+        ("sales_order_line_release", "closed", &[]),
+        ("sales_order_line_release", "cancelled", &sale_release),
         ("transfer_order_line", "closed", &transfer),
         ("transfer_order", "cancelled", &transfer),
         ("work_order", "closed", &job),

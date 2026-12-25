@@ -735,6 +735,10 @@ async fn a_change_that_breaks_whole_units_fails_its_policy_and_names_the_items(
         assert!(text.starts_with(refused), "{text}");
         assert!(text.contains("test-pump at test-site"), "{text}");
     }
+    assert!(
+        no_good.contains("an order that starts 1 gives no whole good unit"),
+        "{no_good}"
+    );
     assert!(half.contains("safety_stock_qty is 10.5"), "{half}");
     assert!(half.contains("has whole units"), "{half}");
     Ok(())

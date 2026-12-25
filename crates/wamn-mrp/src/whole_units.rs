@@ -98,10 +98,14 @@ pub fn describe(fractions: &[&Fraction]) -> String {
         format!("{} and {last}", names.join(", "))
     };
     if fractions.len() == 1 {
-        format!("1 stored quantity has a fraction: {names}. Correct it first.")
+        format!(
+            "1 stored quantity of an item with whole units has a fraction: {names}. \
+             Correct it first."
+        )
     } else {
         format!(
-            "{} stored quantities have fractions: {names}. Correct them first.",
+            "{} stored quantities of items with whole units have fractions: {names}. \
+             Correct them first.",
             fractions.len()
         )
     }
@@ -219,7 +223,8 @@ const QUANTITIES: &[Quantities] = &[
         joins: "JOIN purchase_order_line l ON l.id = q.purchase_order_line_id
                 JOIN purchase_order_line_status ls ON ls.id = l.status_id
                 JOIN purchase_order h ON h.id = l.purchase_order_id
-                JOIN purchase_order_status hs ON hs.id = h.status_id",
+                JOIN purchase_order_status hs ON hs.id = h.status_id
+                JOIN purchase_order_line_release_status s ON s.id = q.status_id",
         item: "l.item_id",
         unit: Some("l.uom_id"),
         record: "q.number",
@@ -229,7 +234,8 @@ const QUANTITIES: &[Quantities] = &[
             document("purchase_order", "h.id"),
         ],
         // A plan also reads closed releases of an open line.
-        counts: OPEN_LINE,
+        counts: "s.code <> 'cancelled'
+                 AND ls.code NOT IN ('closed', 'cancelled') AND hs.code NOT IN ('closed', 'cancelled')",
     },
     Quantities {
         table: "receipt_line",
@@ -238,7 +244,10 @@ const QUANTITIES: &[Quantities] = &[
                 LEFT JOIN purchase_order_line_status ls ON ls.id = l.status_id
                 LEFT JOIN purchase_order h ON h.id = l.purchase_order_id
                 LEFT JOIN purchase_order_status hs ON hs.id = h.status_id
-                LEFT JOIN transfer_order_line t ON t.id = q.transfer_order_line_id",
+                LEFT JOIN transfer_order_line t ON t.id = q.transfer_order_line_id
+                JOIN receipt_line_status s ON s.id = q.status_id
+                JOIN receipt r ON r.id = q.receipt_id
+                JOIN receipt_status rs ON rs.id = r.status_id",
         item: "coalesce(l.item_id, t.item_id)",
         unit: Some("q.uom_id"),
         record: "q.number",
@@ -246,10 +255,12 @@ const QUANTITIES: &[Quantities] = &[
         parents: &[
             line("purchase_order_line", "l.id", "item"),
             line("transfer_order_line", "t.id", "item"),
+            document("receipt", "r.id"),
             document("purchase_order", "h.id"),
         ],
-        // Nothing reads the receipts of a transfer.
-        counts: OPEN_LINE,
+        // Somebody can still post a draft. Nothing reads the receipts of a transfer.
+        counts: "s.code <> 'cancelled' AND rs.code <> 'cancelled'
+                 AND ls.code NOT IN ('closed', 'cancelled') AND hs.code NOT IN ('closed', 'cancelled')",
     },
     Quantities {
         table: "sales_order_line",
@@ -282,7 +293,8 @@ const QUANTITIES: &[Quantities] = &[
         joins: "JOIN sales_order_line l ON l.id = q.sales_order_line_id
                 JOIN sales_order_line_status ls ON ls.id = l.status_id
                 JOIN sales_order h ON h.id = l.sales_order_id
-                JOIN sales_order_status hs ON hs.id = h.status_id",
+                JOIN sales_order_status hs ON hs.id = h.status_id
+                JOIN sales_order_line_release_status s ON s.id = q.status_id",
         item: "l.item_id",
         unit: Some("l.uom_id"),
         record: "q.number",
@@ -291,8 +303,8 @@ const QUANTITIES: &[Quantities] = &[
             line("sales_order_line", "l.id", "uom"),
             document("sales_order", "h.id"),
         ],
-        counts: "l.fulfilled_quantity > 0
-                 OR (ls.code NOT IN ('closed', 'cancelled') AND hs.code NOT IN ('closed', 'cancelled'))",
+        counts: "s.code <> 'cancelled' AND (l.fulfilled_quantity > 0
+                 OR (ls.code NOT IN ('closed', 'cancelled') AND hs.code NOT IN ('closed', 'cancelled')))",
     },
     Quantities {
         table: "transfer_order_line",
@@ -505,19 +517,32 @@ pub async fn fractions(
     find(db, entries.collect(), None).await
 }
 
-/// Locks the unit types of these items until the transaction ends.
+/// Locks the unit types of these items and the items until the transaction ends.
 ///
-/// A change to whole units then waits, and it counts what this transaction wrote.
-/// The locks have the order of the IDs.
+/// A change to whole units and a new unit type of an item then wait, and they count what
+/// this transaction wrote. An import writes the types before the items, so the types come
+/// first here too. The locks of each table have the order of the IDs.
 pub(crate) async fn lock_types(db: &mut PgConnection, items: &[Uuid]) -> Result<(), Error> {
-    sqlx::query(
+    let locked: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM unit_of_measure_type
          WHERE id IN (SELECT uom_type_id FROM item WHERE id = ANY($1))
          ORDER BY id FOR SHARE",
     )
     .bind(items)
-    .execute(db)
+    .fetch_all(&mut *db)
     .await?;
+    let types: Vec<Uuid> =
+        sqlx::query_scalar("SELECT uom_type_id FROM item WHERE id = ANY($1) ORDER BY id FOR SHARE")
+            .bind(items)
+            .fetch_all(&mut *db)
+            .await?;
+    // Before the second lock, an import can give an item another type.
+    if types.iter().any(|id| !locked.contains(id)) {
+        sqlx::query("SELECT FROM unit_of_measure_type WHERE id = ANY($1) ORDER BY id FOR SHARE")
+            .bind(types)
+            .execute(db)
+            .await?;
+    }
     Ok(())
 }
 

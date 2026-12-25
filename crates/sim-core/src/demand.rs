@@ -76,6 +76,12 @@ impl AverageDemand {
         !self.fractional.contains(item)
     }
 
+    /// Whether somebody needs the item in the simulated days.
+    pub(crate) fn is_needed(&self, node: &NodeKey) -> bool {
+        let need = self.places.get(node);
+        need.is_some_and(|need| need.common > Decimal::ZERO || need.other > Decimal::ZERO)
+    }
+
     /// Whether only the common pool needs the item, and it needs some units.
     pub(crate) fn is_only_common(&self, node: &NodeKey) -> bool {
         let need = self.places.get(node);

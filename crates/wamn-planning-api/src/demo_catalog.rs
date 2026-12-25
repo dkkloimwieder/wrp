@@ -4,7 +4,7 @@ use axum::{
     extract::Query,
     http::{StatusCode, Uri},
 };
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,6 +79,26 @@ fn local_code(site: &str, code: &str) -> String {
     }
 }
 
+/// Refuses a yield that leaves the largest order of an item without a whole good unit.
+///
+/// No MRP run can plan such an item. `least` is the smallest maximum order of a made item.
+fn check_yield(percent: Decimal, least: u32, factor: u32) -> Result<(), Error> {
+    let started = Decimal::from(least) * Decimal::from(factor);
+    if percent * started >= Decimal::ONE_HUNDRED {
+        return Ok(());
+    }
+    let limit = (Decimal::ONE_HUNDRED / started)
+        .round_dp_with_strategy(6, RoundingStrategy::AwayFromZero)
+        .normalize();
+    Err(Error::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        format!(
+            "yield_pct must be at least {limit} with max_order_factor {factor}. \
+             Below it, the largest order of an item has no whole good unit."
+        ),
+    ))
+}
+
 /// Builds the import document from the embedded CSV files.
 ///
 /// With two sites, the second site makes every fifth shared assembly that has
@@ -86,6 +106,10 @@ fn local_code(site: &str, code: &str) -> String {
 fn document(max_order_factor: u32, two_sites: bool, losses: &Losses) -> Result<Value, Error> {
     let items: Vec<Item> = read(include_str!("../demo/item.csv"))?;
     let lines: Vec<Line> = read(include_str!("../demo/bom.csv"))?;
+    let made = items.iter().filter(|item| item.vendor.is_none());
+    if let (Some(percent), Some(least)) = (losses.yield_pct, made.map(|i| i.max_order_qty).min()) {
+        check_yield(percent, least, max_order_factor)?;
+    }
     let sites: &[&str] = if two_sites {
         &[SITE, SECOND_SITE]
     } else {

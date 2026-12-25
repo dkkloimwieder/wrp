@@ -4,7 +4,7 @@
 //! then any work order inputs referenced by the new reservations.
 //! Builds lock the work order, its operation lines and downstream input lines
 //! together, allocation lines, then source inventory.
-//! Both lock the unit types of their items right after the lines of the order, so a
+//! Both lock the unit types and then the items right after the lines of the order, so a
 //! change to whole units waits for the posting.
 //! Each set is locked in ID order. Rollover locks allocation headers in ID order
 //! before assigning new line numbers. Demand priority uses need dates in the

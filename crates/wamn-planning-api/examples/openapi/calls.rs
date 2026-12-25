@@ -1188,7 +1188,7 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     }, {
         "in":"query","name":"yield_pct",
         "schema":{"type":"string","default":"100"},
-        "description":"Planned yield of every make source, as a decimal number above 0 and at most 100 with up to six decimal places. The unit type of the demo has whole units, so MRP rounds the units started up and the good units down."
+        "description":"Planned yield of every make source, as a decimal number above 0 and at most 100 with up to six decimal places. The unit type of the demo has whole units, so MRP rounds the units started up and the good units down. The value must leave one good unit in the largest order of each item. It must be at least 50 with max_order_factor 1 and at least 10 with max_order_factor 5. A lower value returns 422."
     }, {
         "in":"query","name":"scrap_allowance_pct",
         "schema":{"type":"string","default":"0"},

@@ -196,6 +196,52 @@ fn a_fixed_batch_counts_its_whole_good_units() -> Result<(), PlanError> {
 }
 
 #[test]
+fn the_error_names_the_order_without_a_good_unit() {
+    let mut s = lossy(99, 60);
+    let source = s.sources[1].id.0.clone();
+    let text = |s: &PlanningSnapshot| {
+        let error = plan(s).unwrap_err();
+        assert!(error.is_infeasible_lot(), "{error}");
+        assert_eq!(error.item_source_id().map(|id| &id.0), Some(&source));
+        let text = error.to_string();
+        text.lines().next().unwrap_or_default().to_owned()
+    };
+    let reason = format!(
+        "an order that starts 1 gives no whole good unit at a yield of 99 percent for source {source}"
+    );
+    s.sources[1].max_order_qty = Some(Decimal::ONE);
+    assert_eq!(text(&s), reason);
+    s.sources[1].max_order_qty = Some(50.into());
+    s.policies[0].lot_sizing_rule = LotSizingRule::Foq;
+    s.policies[0].fixed_order_qty = Some(101.into());
+    assert_eq!(text(&s), format!("fixed_order_qty 101: {reason}"));
+}
+
+#[test]
+fn a_fixed_batch_must_fit_only_the_sources_of_a_plan() -> Result<(), PlanError> {
+    let mut s = lossy(99, 60);
+    s.policies[0].lot_sizing_rule = LotSizingRule::Foq;
+    s.policies[0].fixed_order_qty = Some(101.into());
+    s.sources[1].max_order_qty = Some(50.into());
+    assert!(plan(&s).unwrap_err().is_infeasible_lot());
+
+    let mut held = s.clone();
+    held.policies[0].requires_engineering_def = true;
+    assert_eq!(orders(&plan(&held)?, "pump"), []);
+    let mut unplanned = s.clone();
+    unplanned.policies[0].planning_method = PlanningMethod::None;
+    assert_eq!(orders(&plan(&unplanned)?, "pump"), []);
+
+    let mut expired = s.sources[1].clone();
+    expired.id = ExtKey("expired".into());
+    expired.expiration_date = Some(day(-1));
+    s.sources[1].max_order_qty = None;
+    s.sources.push(expired);
+    assert_eq!(orders(&plan(&s)?, "pump"), [(101.into(), 99.into())]);
+    Ok(())
+}
+
+#[test]
 fn a_reorder_fills_the_maximum_stock_with_whole_good_units() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let node = b.item("pump");

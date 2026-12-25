@@ -23,7 +23,8 @@ use crate::demand::{AverageDemand, in_range, round_quantity, round_up};
 use crate::input::{CaseStart, ConditionStart, PlanningInputs};
 use crate::registry::{self, Place};
 use crate::settings::{
-    ByGroup, Change, CombineDays, ItemChanges, ItemGroup, PlanningChoice, Policy, RunSettings,
+    ByGroup, Change, CombineDays, ItemChanges, ItemGroup, ItemSettings, PlanningChoice, Policy,
+    RunSettings,
 };
 use crate::{SimError, error};
 
@@ -763,6 +764,72 @@ fn reorder_values(
     Ok((point, fixed))
 }
 
+/// Returns the items whose orders need more units than the average demand says.
+///
+/// An order of an item with whole units rounds its starts and its part needs up, but the
+/// average demand is exact. The difference is below one unit for each order, so it only
+/// matters for small orders. The stored values count with the changes of the policy.
+fn rounded_needs(
+    snapshot: &PlanningSnapshot,
+    context: &ItemContext,
+    demand: &AverageDemand,
+    own: &ItemSettings,
+) -> BTreeSet<NodeKey> {
+    let mut found = BTreeSet::new();
+    let whole = snapshot.whole_items();
+    if whole.is_empty() || own.safety_stock_days.is_none() && own.planning_method.is_none() {
+        return found;
+    }
+    let phantoms = snapshot.policies.iter().filter(|row| row.phantom);
+    let phantoms: BTreeSet<_> = phantoms
+        .map(|row| place(&row.item_id, &row.site_location_id))
+        .collect();
+    let sources: BTreeMap<_, _> = snapshot.sources.iter().map(|s| (&s.id, s)).collect();
+    let boms: BTreeMap<_, _> = snapshot.boms.iter().map(|bom| (&bom.id, bom)).collect();
+    // The start already refused a value that is too large.
+    let changed = |changes: &ItemChanges<Decimal>, group: Option<ItemGroup>, stored: Decimal| {
+        let change = changes.as_ref().zip(group);
+        let change = change.and_then(|(changes, group)| changes.get(group));
+        change.map_or(stored, |change| rate(stored, *change).unwrap_or(stored))
+    };
+    // Every item comes before its parts.
+    for (node, supply) in context.supplies() {
+        if !demand.is_needed(node) {
+            continue;
+        }
+        let more_needs = found.contains(node);
+        if let Supply::Transfer { origin } = supply
+            && more_needs
+        {
+            found.insert(origin.clone());
+        }
+        let source = context.preferred.get(node).and_then(|id| sources.get(id));
+        let source = source.filter(|_| matches!(supply, Supply::Make { .. }));
+        let Some(source) = source else { continue };
+        let Some(bom) = source.bom_revision_id.as_ref().and_then(|id| boms.get(id)) else {
+            continue;
+        };
+        let group = context.group(node);
+        let yield_pct = if phantoms.contains(node) {
+            source.yield_pct
+        } else {
+            changed(&own.planned_yield_pct, group, source.yield_pct)
+        };
+        let loss = yield_pct < Decimal::ONE_HUNDRED;
+        let more_starts = more_needs || loss && whole.contains(&node.item_id);
+        for line in &bom.components {
+            let item = &line.component_item_id;
+            let stored = line.scrap_allowance_rate * Decimal::ONE_HUNDRED;
+            let allowance = changed(&own.scrap_allowance_pct, group, stored);
+            let exact = !loss && allowance.is_zero() && !context.fractional.contains(item);
+            if more_starts || whole.contains(item) && !exact {
+                found.insert(place(item, &node.site_location_id));
+            }
+        }
+    }
+    found
+}
+
 /// Why a change of these rows did nothing.
 fn no_effect(key: &str, rows: &[&ItemChange]) -> &'static str {
     let zero = |average: Option<Decimal>| average.is_none_or(|value| value.is_zero());
@@ -876,7 +943,12 @@ pub fn warnings(
     let safety_stocks: BTreeSet<_> = safety_stocks
         .map(|(policy, row)| (policy, row.group))
         .collect();
-    let [mut fenced, mut ignored, mut kept, mut parts] = [const { BTreeSet::new() }; 4];
+    let rounded: Vec<_> = settings
+        .policies
+        .iter()
+        .map(|policy| rounded_needs(&base.snapshot, context, demand, &policy.item_settings))
+        .collect();
+    let [mut fenced, mut ignored, mut kept, mut parts, mut low] = [const { BTreeSet::new() }; 5];
     let items = base.snapshot.policies.iter();
     for row in items.filter(|row| row.replenishes_stock()) {
         let node = place(&row.item_id, &row.site_location_id);
@@ -909,9 +981,21 @@ pub fn warnings(
             {
                 parts.insert(name.clone());
             }
+            let days = own.safety_stock_days.as_ref();
+            let days = days.and_then(|changes| changes.get(group));
+            let calculated = matches!(days, Some(Change::Set(1..)))
+                || reorders
+                    && row.planning_method != PlanningMethod::Rop
+                    && (row.reorder_point_qty.is_none() || row.fixed_order_qty.is_none());
+            if calculated && row.whole_units && rounded[index].contains(&node) {
+                low.insert(name.clone());
+            }
         }
     }
     let label = |key| registry::setting(Place::ItemSettings, key).map_or(key, |row| row.label);
+    let too_low = "can get a calculated safety stock, reorder point or order quantity that is too \
+                   low, because each small order rounds its part need up to whole units and the \
+                   average demand does not count this";
     let texts = [
         (
             fenced,
@@ -933,6 +1017,7 @@ pub fn warnings(
             "is used in whole units but has no order multiple, so a changed yield can start a part of a unit",
             "are used in whole units but have no order multiple, so a changed yield can start a part of a unit",
         ),
+        (low, too_low, too_low),
     ];
     for (names, one, several) in texts {
         if !names.is_empty() {

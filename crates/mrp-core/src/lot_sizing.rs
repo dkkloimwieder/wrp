@@ -166,8 +166,8 @@ pub fn validate(source: &ItemSource) -> Result<LotBounds, PlanError> {
 
     let whole_good = if source.whole_units && source.yield_pct != Decimal::ONE_HUNDRED {
         let most = upper.map(|units| source.good_units(units)).transpose()?;
-        if most.is_some_and(|units| units.is_zero()) {
-            return Err(infeasible());
+        if let Some(units) = upper.filter(|_| most.is_some_and(|good| good.is_zero())) {
+            return Err(error::no_good_unit(source, units, None));
         }
         let least = source.good_units(lower)?;
         Some(WholeGood { least, most })
@@ -194,9 +194,9 @@ pub(crate) fn validate_batch(source: &ItemSource, fixed: Decimal) -> Result<(), 
     };
     if bounds.whole_good.is_some()
         && let Ok(lots) = bounds.batch(StartQty(fixed))
-        && lots.iter().any(|lot| lot.good.is_zero())
+        && let Some(lot) = lots.iter().find(|lot| lot.good.is_zero())
     {
-        return Err(error::infeasible_lot(source.id.clone()));
+        return Err(error::no_good_unit(source, lot.start, Some(fixed)));
     }
     Ok(())
 }

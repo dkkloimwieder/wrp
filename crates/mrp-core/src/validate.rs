@@ -279,16 +279,6 @@ fn validate_master_data(
             continue;
         }
         let candidates = routes.get(key).map(Vec::as_slice).unwrap_or_default();
-        if policy.lot_sizing_rule == LotSizingRule::Foq
-            && policy.whole_units
-            && let Some(fixed) = policy.fixed_order_qty
-        {
-            for source in candidates {
-                if let Err(error) = lot_sizing::validate_batch(source, fixed) {
-                    report(key, Some(&source.id), error)?;
-                }
-            }
-        }
         if policy.phantom {
             for source in candidates
                 .iter()
@@ -304,9 +294,20 @@ fn validate_master_data(
         if let Err(error) = validate_coverage(snapshot, key, policy.phantom, candidates) {
             report(key, None, error)?;
         }
+        // Only a source that a plan can use must fit the fixed batch.
+        let fixed = policy.fixed_order_qty.filter(|_| {
+            policy.whole_units
+                && policy.replenishes_stock()
+                && policy.lot_sizing_rule == LotSizingRule::Foq
+        });
         for &source in candidates {
             if !graph::intersects_horizon(source, snapshot) {
                 continue;
+            }
+            if let Some(fixed) = fixed
+                && let Err(error) = lot_sizing::validate_batch(source, fixed)
+            {
+                report(key, Some(&source.id), error)?;
             }
             if let Some(origin) = &source.src_site_location_id {
                 required.insert(node(&key.item_id, origin));

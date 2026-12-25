@@ -814,6 +814,81 @@ fn settings_that_act_less_than_expected_give_a_warning() {
     assert_eq!(warnings(&shop, json!({})), Vec::<String>::new());
 }
 
+#[test]
+fn calculated_quantities_warn_about_small_part_needs_of_whole_items() {
+    /// A shop with whole items, this yield of the pump and this allowance of its bolts.
+    fn whole_shop(items: &[&str], yield_pct: i32, allowance: &str) -> Shop {
+        shop(|plant| {
+            for row in &mut plant.catalog.policies {
+                row.durable_key = format!("{}\0{}", row.item_id.0, row.site_location_id.0);
+            }
+            for item in items {
+                plant.make_whole(&ExtKey((*item).into()));
+            }
+            plant.catalog.boms[0].components[1].scrap_allowance_rate = dec(allowance);
+            for source in &mut plant.catalog.sources {
+                if source.item_id.0 == "pump" {
+                    source.yield_pct = yield_pct.into();
+                }
+            }
+        })
+    }
+    let warning = |shop: &Shop, items: Value| {
+        let warnings = shop
+            .plant
+            .changed(run_settings(&[("changed", items)]))
+            .warnings;
+        let mut found = warnings
+            .into_iter()
+            .filter(|text| text.contains("average demand"));
+        let text = found.next();
+        assert_eq!(found.next(), None);
+        text
+    };
+    let text = |items: &str| {
+        Some(format!(
+            "{items} can get a calculated safety stock, reorder point or order quantity that is \
+             too low, because each small order rounds its part need up to whole units and the \
+             average demand does not count this: "
+        ))
+    };
+    let with = |items: &str, names: &str| text(items).map(|text| format!("{text}{names}."));
+    let days = json!({"safety_stock_days": {"set": 3}});
+    let bolt = with("1 item", "bolt at site");
+
+    let exact = whole_shop(&["bolt"], 100, "0");
+    assert_eq!(warning(&exact, days.clone()), None);
+    let stored = whole_shop(&["bolt"], 100, "0.02");
+    assert_eq!(warning(&stored, days.clone()), bolt);
+    assert_eq!(
+        warning(&stored, json!({"planning_method": {"set": "rop"}})),
+        bolt
+    );
+    assert_eq!(warning(&whole_shop(&["bolt"], 99, "0"), days.clone()), bolt);
+    // Without whole units, no need rounds up.
+    assert_eq!(warning(&whole_shop(&[], 99, "0.02"), days.clone()), None);
+    // A stored quantity does not use the average demand.
+    assert_eq!(
+        warning(&stored, json!({"safety_stock_qty": {"set": "3"}})),
+        None
+    );
+
+    // The values of the policy count, and they can also remove a loss.
+    let more = json!({"safety_stock_days": {"set": 3}, "scrap_allowance_pct": {"set": "2"}});
+    assert_eq!(warning(&exact, more), bolt);
+    let lower = json!({"safety_stock_days": {"set": 3}, "planned_yield_pct": {"set": "99"}});
+    assert_eq!(warning(&exact, lower), bolt);
+    let none = json!({"safety_stock_days": {"set": 3}, "scrap_allowance_pct": {"set": "0"}});
+    assert_eq!(warning(&stored, none), None);
+
+    // Each order for frames rounds up, so the frame needs more steel than the average.
+    let chain = whole_shop(&["pump", "frame", "steel"], 90, "0");
+    assert_eq!(
+        warning(&chain, days),
+        with("3 items", "frame at site, steel at site, steel at site-2")
+    );
+}
+
 fn simulate(data: &StartData) -> sim_core::result::SimulationResult {
     let result = run(data, &NoRunWatch).unwrap();
     sim_core::result::validate(&result).unwrap();
