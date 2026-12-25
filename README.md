@@ -718,8 +718,11 @@ curl -fsS "$api/scheduling/path?sale=$sale" | jq
 
 - Each operation has one holder or none: the part, the transfer or the other operation that decided its start. The path of a sale goes from its last supply along the holders to the first one.
 - The reason `station` means that the work was ready, but its station had other work. A closed night or a setup that does not fit before closing is no wait.
+- `holder_due_later` is true if the station did the work of an order with a later due time first. With the rule `critical_ratio` this is normal, because a job with more work left can go first. The rule is in `sched_run.priority_policy`.
 - `gain_s` gives the open seconds by which the work can start earlier without its last condition. The order of the work on the station stays the same. If two conditions have the same time, it is zero.
 - A part that is there at the start of the schedule holds nothing.
+- For a transfer, the last condition counts also if a closed day alone decides the dispatch. So its reason can differ from `status_reason`.
+- Work with invalid data has no row in `sched_start_reason`. Its `status_reason` in `sched_operation_schedule` or `sched_transfer` is `invalid_data`.
 - The columns with `_own` count the sales with the holder before the first wait for a station on their path. The columns with `_other` count all other sales behind the holder.
 - The columns with `saved_` give the delay that disappears if a part is there at the start, or if an order uses no station. The station and the order of all other work stay. Only the first 100 parts and 100 orders have these values. Null means not calculated, and zero means that nothing is saved.
 - A work center holds the late sales whose path waits at one of its stations. Its gaps are those at other stations.

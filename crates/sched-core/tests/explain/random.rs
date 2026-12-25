@@ -239,6 +239,12 @@ impl<'a> Plain<'a> {
         }
     }
 
+    fn due_at(&self, index: usize) -> SchedTime {
+        let id = &self.r.operations[index].op_key.order_ref;
+        let order = self.s.orders.iter().find(|o| o.order_ref == *id);
+        order.unwrap().due_at
+    }
+
     fn days(&self, site: &ExtKey) -> &[SiteWorkingDay] {
         let table = self.s.site_day_tables.iter().find(|t| t.id == *site);
         &table.unwrap().working_days
@@ -376,9 +382,18 @@ fn check_waits(p: &Plain<'_>, hits: &mut BTreeMap<&'static str, u32>) {
         assert_eq!(row.gain_s, Some(p.open(station, improved, start)));
         assert!(improved <= start);
         if row.reason != Reason::Station {
+            assert_eq!(row.holder_due_later, Some(false));
             continue;
         }
         *hits.entry("station waits").or_default() += 1;
+        let Some(Holder::Operation(before)) = row.holder else {
+            unreachable!("each wait has an operation as its holder");
+        };
+        let later = p.due_at(before) > p.due_at(index);
+        assert_eq!(row.holder_due_later, Some(later));
+        if later {
+            *hits.entry("less urgent work first").or_default() += 1;
+        }
         let mut queue: Vec<_> = (0..p.stations.len())
             .filter(|&other| p.stations[other] == Some(station))
             .map(|other| (p.windows[other].unwrap(), other))
@@ -926,6 +941,7 @@ fn random_plants_agree_with_plain_searches() -> Result<(), SchedError> {
     eprintln!("{CASES} plants: {hits:?}");
     for event in [
         "station waits",
+        "less urgent work first",
         "parts",
         "orders",
         "operations",

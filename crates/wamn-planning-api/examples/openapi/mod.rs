@@ -145,7 +145,7 @@ fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
             ("id", "ID of the operation schedule or of the transfer."),
             (
                 "reason",
-                "The last condition of the start. For equal times the first of part, transfer, supplying_order, previous_operation, release_date and schedule_start wins. station: the work was ready, but its station had other work. Work without a place has the status_reason of the schedule.",
+                "The last condition of the start. For equal times the first of part, transfer, supplying_order, previous_operation, release_date and schedule_start wins. station: the work was ready, but its station had other work. Work without a place has the status_reason of the schedule. Work with invalid data has no row here. Its status_reason in sched_operation_schedule or sched_transfer is invalid_data. A closed day never changes the reason, so the reason of a transfer can differ from its status_reason.",
             ),
             (
                 "holder_item_id",
@@ -177,7 +177,7 @@ fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
             ),
             (
                 "holder_due_later",
-                "Whether the station did the work of an order with a later due time first. Null for a transfer or without a place.",
+                "Whether the station did the work of an order with a later due time first. With the rule critical_ratio this is normal, because a job with more work left can go first. The rule is in sched_run.priority_policy. Null for a transfer or without a place.",
             ),
             (
                 "late_sale",

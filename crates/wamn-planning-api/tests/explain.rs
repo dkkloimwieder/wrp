@@ -515,6 +515,13 @@ async fn sales_agree_with_the_summary_through_firming_and_conversion(pool: PgPoo
             "{step}"
         );
         assert!(trip["start_at"].is_string() && trip["end_at"].is_string());
+        // A transfer has no order and no item in this table, but its own key.
+        let transfers = format!(
+            "{TABLE}/sched_start_reason?run={id}&search=transfer:&search_in=transfer.durable_key&sort=-transfer.durable_key"
+        );
+        let found = get(&pool, &transfers).await?;
+        assert_eq!(found["total"], 1, "{step}");
+        assert_eq!(found["rows"][0]["sched_transfer_id"], trip["id"]);
         if step == "planned" {
             assert_eq!(trip["reason"], "supplying_order");
             assert_eq!(answer["steps"][1]["type"], "operation");

@@ -15924,7 +15924,7 @@
             ]
           },
           "holder_due_later": {
-            "description": "Whether the station did the work of an order with a later due time first. Null for a transfer or without a place.",
+            "description": "Whether the station did the work of an order with a later due time first. With the rule critical_ratio this is normal, because a job with more work left can go first. The rule is in sched_run.priority_policy. Null for a transfer or without a place.",
             "type": [
               "boolean",
               "null"
@@ -15993,7 +15993,7 @@
             ]
           },
           "reason": {
-            "description": "The last condition of the start. For equal times the first of part, transfer, supplying_order, previous_operation, release_date and schedule_start wins. station: the work was ready, but its station had other work. Work without a place has the status_reason of the schedule.",
+            "description": "The last condition of the start. For equal times the first of part, transfer, supplying_order, previous_operation, release_date and schedule_start wins. station: the work was ready, but its station had other work. Work without a place has the status_reason of the schedule. Work with invalid data has no row here. Its status_reason in sched_operation_schedule or sched_transfer is invalid_data. A closed day never changes the reason, so the reason of a transfer can differ from its status_reason.",
             "enum": [
               "part",
               "transfer",
@@ -28183,6 +28183,7 @@
           "order.number_or_type",
           "item.number",
           "operation_schedule.line_number",
+          "transfer.durable_key",
           "holder_item.number"
         ],
         "sched_transfer": [
@@ -28381,6 +28382,7 @@
           "work_order.number",
           "item.number",
           "item.name",
+          "transfer.durable_key",
           "holder_item.number"
         ],
         "sched_transfer": [
@@ -28562,6 +28564,7 @@
           "item.number",
           "item.name",
           "operation_schedule.line_number",
+          "transfer.durable_key",
           "holder_item.number"
         ],
         "sched_transfer": [
@@ -28669,7 +28672,7 @@
                             ]
                           },
                           "holder_due_later": {
-                            "description": "Whether the next step belongs to an order with a later due time and the station did it first. Null for a transfer, a part and work without a place.",
+                            "description": "Whether the next step belongs to an order with a later due time and the station did it first. With the rule critical_ratio this is normal, because a job with more work left can go first. The rule is in sched_run.priority_policy. Null for a transfer, a part and work without a place.",
                             "type": [
                               "boolean",
                               "null"
@@ -29778,6 +29781,7 @@
           "item.number",
           "item.name",
           "operation_schedule.line_number",
+          "transfer.durable_key",
           "holder_item.number"
         ],
         "sched_transfer": [
@@ -30007,6 +30011,7 @@
           "work_order.number",
           "item.number",
           "item.name",
+          "transfer.durable_key",
           "holder_item.number"
         ],
         "sched_transfer": [

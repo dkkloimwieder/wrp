@@ -78,6 +78,13 @@ const RESOURCE: Field = (
     "res.code",
     &["LEFT JOIN sched_resource res ON res.id=t.resource_id"],
 );
+const TRANSFER_KEY: Field = (
+    "transfer.durable_key",
+    "tr.durable_key",
+    &[
+        "LEFT JOIN sched_transfer tr ON (tr.sched_run_id,tr.id)=(t.sched_run_id,t.sched_transfer_id)",
+    ],
+);
 const GROUP_CODE: Field = ("group.code", "g.code", &[GROUP]);
 const SITE: Field = (
     "site_location.number",
@@ -959,6 +966,7 @@ fn fields_for(table: &str, has: impl Fn(&str) -> bool) -> Vec<Field> {
                     ("operation_schedule.line_number", "op.line_number", &[OP]),
                 ],
             );
+            add(&["sched_run_id", "sched_transfer_id"], &[TRANSFER_KEY]);
             add_number!("holder_item", "item");
         }
         "sched_gap" => {
@@ -985,16 +993,7 @@ fn fields_for(table: &str, has: impl Fn(&str) -> bool) -> Vec<Field> {
                 &["sched_run_id", "operation_schedule_id"],
                 &[("operation_schedule.line_number", "op.line_number", &[OP])],
             );
-            add(
-                &["sched_run_id", "sched_transfer_id"],
-                &[(
-                    "transfer.durable_key",
-                    "tr.durable_key",
-                    &[
-                        "LEFT JOIN sched_transfer tr ON (tr.sched_run_id,tr.id)=(t.sched_run_id,t.sched_transfer_id)",
-                    ],
-                )],
-            );
+            add(&["sched_run_id", "sched_transfer_id"], &[TRANSFER_KEY]);
             add(&["group_id"], &[GROUP_CODE]);
             add(&["resource_id"], &[RESOURCE]);
         }

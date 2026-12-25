@@ -548,7 +548,8 @@ A converted transfer uses line 1 of its transfer order, because conversion creat
 A finite run also stores its explanation in `sched_start_reason`, `sched_gap`, `sched_center_day`, `sched_sale`, `sched_holder` and `sched_holder_sale`.
 Read `sched_run.explained` first. If it is false, these tables have no rows for the run.
 `sched_sale` refers to `sales_order_line`, `sales_order` and `customer`. PostgreSQL refuses their delete while a schedule refers to them, as it does for `mrp_requirement`.
-All these tables start their primary key with `sched_run_id`. A schedule with 100,000 operations adds about 160,000 rows.
+All these tables start their primary key with `sched_run_id`. Without late sales, a schedule with 100,000 operations adds about 160,000 rows (35 MB).
+`sched_holder_sale` adds up to 200 rows for each late sale or sale without a date. In a measurement with 4,895 late sales, it had 345,000 rows (67 MB).
 
 By default, the extractor ejects an advisory order if its BOM revision has no active operation.
 It keeps the order and one `invalid_data` message per fault, with no operation row.

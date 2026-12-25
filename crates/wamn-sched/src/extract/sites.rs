@@ -112,6 +112,9 @@ pub(super) async fn local_days(
 }
 
 /// Clip local calendar days to the horizon and label them by date (S1–S4).
+///
+/// The first day starts at time zero. If midnight occurs twice, `AT TIME ZONE` gives the
+/// second one, and the run can start before it.
 pub(super) async fn load_buckets(
     db: &mut PgConnection,
     clock: Clock,
@@ -119,7 +122,9 @@ pub(super) async fn load_buckets(
     end: DateTime<Utc>,
 ) -> Result<Vec<LoadBucketDef>, Error> {
     let rows = sqlx::query_as::<_, (NaiveDate, DateTime<Utc>, DateTime<Utc>)>(
-        "SELECT d::date, greatest($1, d AT TIME ZONE $3),
+        "SELECT d::date,
+                CASE WHEN d = date_trunc('day', $1::timestamptz AT TIME ZONE $3::text) THEN $1
+                     ELSE d AT TIME ZONE $3 END,
                 least($2, (d + interval '1 day') AT TIME ZONE $3)
          FROM generate_series(
              date_trunc('day', $1::timestamptz AT TIME ZONE $3::text),

@@ -7,7 +7,7 @@ use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use common::explained::{Example, hour};
 use common::{Fixture, SchedFixture, at};
 use sched_core::explain::ExplainLimits;
-use sched_core::{CapacityMode, MaterialConstraintMode, SchedTime, schedule};
+use sched_core::{CapacityMode, MaterialConstraintMode, PriorityPolicy, SchedTime, schedule};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 use wamn_sched::test_util::run_with_limits;
@@ -571,5 +571,102 @@ async fn a_late_lot_is_due_for_its_first_need_and_not_at_its_receipt(pool: PgPoo
     assert!(wait.holder_receipt_date > wait.receipt_date, "{wait:?}");
     assert!(wait.holder_due_at < wait.due_at, "{wait:?}");
     assert!(!wait.holder_due_later);
+    Ok(())
+}
+
+/// Adds a work order of the site that takes the given hours and is due on a day.
+async fn work(f: &Fixture, label: &str, hours: i32, due: i32) -> Result<()> {
+    let item = f.item(label).await?;
+    f.work_order(label, item, hours, 0, 0, due).await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate = 1")
+        .execute(&f.pool)
+        .await?;
+    Ok(())
+}
+
+/// Creates a site with one station that is always open.
+async fn open_station(pool: &PgPool) -> Result<Fixture> {
+    let f = Fixture::new(pool.clone()).await?;
+    let s = SchedFixture { base: &f };
+    let shift = s.calendar("shift").await?;
+    s.exception(shift, at(0), at(400), true).await?;
+    s.resource("A", shift, "work_center", Some(f.site.work_center))
+        .await?;
+    Ok(f)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_job_with_more_work_left_can_go_before_a_more_urgent_one(pool: PgPool) -> Result<()> {
+    let f = open_station(&pool).await?;
+    work(&f, "long", 40, 4).await?;
+    work(&f, "urgent", 8, 3).await?;
+    for (policy, reason, later) in [
+        (PriorityPolicy::CriticalRatio, "station", true),
+        (PriorityPolicy::DueDate, "schedule_start", false),
+    ] {
+        let mut options = RunOptions {
+            run_type: RunType::Simulation,
+            extract: SchedFixture { base: &f }.options(),
+        };
+        options.extract.priority_policy = policy;
+        let id = run(&pool, &options).await?.run_id;
+        let row: (String, bool) = sqlx::query_as(
+            "SELECT r.reason, r.holder_due_later FROM sched_start_reason r
+             JOIN sched_operation_schedule s ON s.id = r.operation_schedule_id
+             JOIN sched_order o ON o.id = s.sched_order_id
+             WHERE r.sched_run_id = $1 AND o.durable_key = 'work:test-urgent'",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(row, (reason.into(), later), "{policy:?}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_can_start_in_each_pass_of_a_repeated_midnight_hour(pool: PgPool) -> Result<()> {
+    let f = open_station(&pool).await?;
+    // The clock goes back from 01:00 to 00:00 on October 25, at 01:00 UTC.
+    wamn_mrp::set_planning_timezone(&pool, "Atlantic/Azores").await?;
+    work(&f, "job", 2, 300).await?;
+    for (start, first_day, load) in [
+        ("2026-10-24T23:30:00Z", "2026-10-24", 5400),
+        ("2026-10-25T00:30:00Z", "2026-10-25", 7200),
+        ("2026-10-25T01:30:00Z", "2026-10-25", 7200),
+    ] {
+        let start: Time = start.parse()?;
+        for capacity_mode in [CapacityMode::Finite, CapacityMode::Infinite] {
+            let options = RunOptions {
+                run_type: RunType::Simulation,
+                extract: ExtractOptions {
+                    snapshot_at: start,
+                    horizon_end_at: start + TimeDelta::days(3),
+                    capacity_mode,
+                    ..SchedFixture { base: &f }.options()
+                },
+            };
+            let id = run(&pool, &options).await?.run_id;
+            let (bucket_start, load_s): (Time, i64) = sqlx::query_as(
+                "SELECT bucket_start_at, load_s FROM sched_capacity_load
+                 WHERE sched_run_id = $1 ORDER BY bucket_start_at LIMIT 1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+            // The job starts at once. October 24 ends at the second midnight, so 90 minutes
+            // are left.
+            assert_eq!((bucket_start, load_s), (start, load), "{start}");
+            if capacity_mode == CapacityMode::Finite {
+                let (day, run_s): (NaiveDate, i64) = sqlx::query_as(
+                    "SELECT day, run_s FROM sched_center_day WHERE sched_run_id = $1 ORDER BY day LIMIT 1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await?;
+                assert_eq!((day, run_s), (first_day.parse()?, load_s), "{start}");
+            }
+        }
+    }
     Ok(())
 }

@@ -217,7 +217,7 @@ fn scheduling_path() -> Value {
         "start_at":note(time.clone(), "Start of the operation or dispatch of the transfer. Null for a part and for work without a place."),
         "end_at":note(time, "End of the operation, arrival of the transfer or latest date of the part. Null without a date."),
         "wait_s":{"type":["integer","null"],"description":"Open seconds of waiting for the station. Null for a transfer, a part and work without a place."},
-        "holder_due_later":{"type":["boolean","null"],"description":"Whether the next step belongs to an order with a later due time and the station did it first. Null for a transfer, a part and work without a place."}
+        "holder_due_later":{"type":["boolean","null"],"description":"Whether the next step belongs to an order with a later due time and the station did it first. With the rule critical_ratio this is normal, because a job with more work left can go first. The rule is in sched_run.priority_policy. Null for a transfer, a part and work without a place."}
     }));
     let mut get = operation(
         "Follow a sale back to what decided its end.",
