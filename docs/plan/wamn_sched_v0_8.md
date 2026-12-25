@@ -115,7 +115,7 @@ into UTC [start_at, end_at) intervals      SchedError>
 
    * **Work order inputs.** MRP and scheduling use the same calculation for the remaining quantity on an open input line with an item. Lines without an item, such as labor, require no material. MRP checks the ratio on every open input line. Scheduling checks it only on operations the extractor keeps (§2, point 10).
 
-     Compute `gross = expected_quantity × (1 + scrap_allowance_rate)` in the line unit. If `consumed_quantity` reaches or exceeds `gross`, the input is used up. Otherwise convert the balance to the base unit and round half-up once to six decimal places.
+     Compute `gross = expected_quantity × (1 + scrap_allowance_rate)` in the line unit. If `consumed_quantity` reaches or exceeds `gross`, the input is used up. Otherwise convert the balance to the base unit and round half-up once to six decimal places. For an item with whole units, round up to a whole number instead, as MRP does.
 
      `remaining = round((gross - consumed_quantity) × conversion_rate, 6)`
 

@@ -1147,7 +1147,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   `quantity` counts good units and `start_qty` counts units started. Purchases and transfers have equal quantities.
   The minimum, maximum, multiple and fixed order quantity limit the units started.
   For example, a need of 100 at a yield of 95 with a multiple of 1 starts 106 units and supplies 100.7. An item with whole units supplies 100.
-  Good units round up at six decimal places, so the lots always cover the need.
+  Good units round up at six decimal places, so the lots always cover the need. For an item with whole units, the good units of each lot round down, and MRP starts enough lots.
   If a maximum splits the need, the last lots start a few millionths less. Together the lots then exceed the need by at most one millionth.
   A minimum or a multiple can add more. Fixed batches keep their size.
   An order keeps both quantities after an edit of its source. A phantom item needs a yield of 100.
