@@ -196,6 +196,8 @@ pub struct PlantInputs {
     pub factory: FactoryData,
     /// Inputs of the planner.
     pub inputs: PlanningInputs,
+    /// Calculation horizon of each planning day.
+    pub horizons: BTreeMap<NaiveDate, NaiveDate>,
     /// Settings with a value in every field.
     pub settings: RunSettings,
 }
@@ -391,10 +393,11 @@ impl PlantSpec {
         let factory = self.factory(schedule)?;
         let stations = 0..self.stations.len();
         let stations = stations.map(|n| sched_key(Row::Resource, n)).collect();
-        let inputs = PlanningInputs::new(snapshot, &SalesDetails::default(), horizons, stations)?;
+        let inputs = PlanningInputs::new(snapshot, &SalesDetails::default(), stations)?;
         Ok(PlantInputs {
             factory,
             inputs,
+            horizons,
             settings,
         })
     }

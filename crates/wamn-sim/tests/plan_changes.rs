@@ -15,7 +15,7 @@ use sim_core::fixture::date;
 use sim_core::fixture::follow::follow;
 use sim_core::fixture::plant::{PlantSpec, case_a, case_b, case_c, case_d};
 use sqlx::PgPool;
-use wamn_sim::{SimulationSettings, complete_settings, start_data};
+use wamn_sim::{complete_settings, start_data};
 
 /// Compares two values line by line, because a whole clock is too long for a message.
 fn same(name: &str, own: &impl std::fmt::Debug, stored: &impl std::fmt::Debug) {
@@ -38,13 +38,9 @@ fn same(name: &str, own: &impl std::fmt::Debug, stored: &impl std::fmt::Debug) {
 async fn compare_start(pool: &PgPool, plant: &PlantSpec) -> TestResult {
     Shop::new(pool, plant).await?;
     let own = plant.inputs()?;
-    let settings = SimulationSettings {
-        note: None,
-        run: own.settings.clone(),
-    };
-    let settings = complete_settings(pool, settings).await?;
+    let settings = complete_settings(pool, own.settings.clone().into()).await?;
     let stored = start_data(pool, &settings).await?;
-    let (a, b) = (&own.factory, &stored.factory);
+    let (a, b) = (&own.factory, &*stored.conditions[0].factory);
     same("names", &a.names, &b.names);
     same("pools", &a.pools, &b.pools);
     same("goods processing", &a.processing_days, &b.processing_days);
@@ -53,8 +49,8 @@ async fn compare_start(pool: &PgPool, plant: &PlantSpec) -> TestResult {
     same("schedule", &a.schedule, &b.schedule);
     same("clock", &a.clock, &b.clock);
     assert_eq!(a.routes, b.routes);
-    let (a, b) = (&own.inputs, &stored.policies[0]);
-    same("horizons", &a.horizons, &b.horizons);
+    same("horizons", &own.horizons, &*stored.cases[0].horizons);
+    let (a, b) = (&own.inputs, &*stored.bases[0]);
     same("sales", &a.sales, &b.sales);
     same("forecasts", &a.forecasts, &b.forecasts);
     same("opening", &a.opening, &b.opening);

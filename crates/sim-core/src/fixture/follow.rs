@@ -49,6 +49,8 @@ pub fn follow(plant: &PlantInputs, sales: &BTreeMap<String, String>) -> Result<F
         planner: PolicyPlanner::new(
             &plant.factory,
             &plant.inputs,
+            &plant.horizons,
+            settings.conditions[0].known_days(),
             policy,
             Watch { names, seen: &seen },
         )?,
