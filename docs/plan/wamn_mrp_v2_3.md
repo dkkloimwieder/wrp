@@ -739,7 +739,7 @@ For make lots with bookings, use the daily placement rules below.
   | Work order | `required_completion_at` |
   | Firm planned order and its converted order | Also the first need of the lot in the pegs of the run that planned it. The earlier date counts. Without that run, use only the dates of the order. |
 
-* **Overdue orders:** Count each open order with a receipt date before Day 0 and no revised ETA as a receipt on Day 0.
+* **Overdue orders:** The receipt date is the revised ETA, or the fixed date without one. If it is before Day 0, count the open order as a receipt on Day 0.
   This holds for work orders, purchases, transfers and firm planned orders. Add goods processing to get the usable date.
   Netting counts the order from its old date, so it stays with its need, and MRP plans no second order.
   * MRP waits for an order that never comes. Somebody must cancel it.
@@ -747,7 +747,7 @@ For make lots with bookings, use the daily placement rules below.
   * Keep the stored date. Do not use the end from a schedule.
   * Always emit `late_component`. The reason states that the receipt is overdue and gives the expected date. If an input has no reliable date, the reason leaves out the date and names this input problem.
   * Units that cover safety stock or a reorder level are no excess. This also applies if an input has no reliable date, because MRP counts on the order and plans no refill. Receipts with a date cover the level first. For units above that level that no need uses, emit `excess_within_horizon` with the old date. Do not recommend `cancel` or `decrease_qty`.
-  * A receipt with a revised ETA before Day 0 or without any date is marked `supply_uncertain = true` (`effective_avail_date = NULL` / `Unknown`). It never enters the dated queue.
+  * A receipt without any date is marked `supply_uncertain = true` (`effective_avail_date = NULL` / `Unknown`). It never enters the dated queue.
   * Limit: a rework order can use its own item as input. MRP then pegs this input to the output of the same order and reports `dependency_cycle`. The input gets no other supply.
 * **Positive-Feasibility Lot Sizing & Precision:**
   * Validate every active `item_source` before netting. When `order_multiple` ($\mu$) is set, compute positive lower bound $L_+ = \max(\mu, \lceil \text{min}/\mu \rceil \mu)$ and upper bound $U = \lfloor \text{max}/\mu \rfloor \mu$ (when `max` is set); reject $U = 0$ or $L_+ > U$.
@@ -1443,7 +1443,7 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
 3. **Final Reconciliation Pass (Post-Propagation):** Classify every peg into three mutually exclusive buckets:
    * `known_on_time`: `!supply_uncertain` and (on-hand `effective_avail_date IS NULL` OR `effective_avail_date <= need_date`).
    * `known_late`: `!supply_uncertain` and `effective_avail_date > need_date`.
-   * `uncertain`: `supply_uncertain = true` (downstream unknown/cycle, hard-allocated inspection stock, or hard-allocated overdue PO without revised ETA).
+   * `uncertain`: `supply_uncertain = true` (downstream unknown/cycle, hard-allocated inspection stock, or a hard-allocated receipt without any date).
    Enforce:
    * `covered_on_time_qty == sum(known_on_time pegs)`
    * `covered_late_qty == sum(known_late pegs)`
@@ -1619,6 +1619,7 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
      Use `SELECT ... FOR UPDATE` for both locks.
   2. If `status = 'converted'`, return the stored order header ID. If `status = 'cancelled'`, reject conversion.
   3. Create the purchase, work or transfer order. For a work order, create the operation lines from the frozen lines.
+     The purchase line gets the due date in `requested_at` and the receipt date in `promised_at`. The due date is the last receipt date in time for the first need, but not after the receipt date.
      Set `status = 'converted'` and store the header ID in `converted_purchase_order_id`, `converted_work_order_id`
      or `converted_transfer_order_id` to match the order type. Increment `last_firming_seq`.
      In `wamn_mrp`, `FirmPlannedOrder` exposes these three fields as `Option<Uuid>`. Only the matching field has a value after conversion.

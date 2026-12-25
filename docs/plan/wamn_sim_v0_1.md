@@ -223,7 +223,7 @@ Steps 3, 4 and 5 run once. At T only steps 1, 2 and 7 run.
 
 - **Whole groups.** If one lot of a group is in the window, all lots of the group become real with it. MRP gives each lot the number of its group. Without this rule, the rest of the group begins at another need, and the next plan moves it.
 - Each order keeps its own planned dates. A purchase that goes out early with its group is still promised for its own date.
-- A planning time fence makes the window longer by its days, except for work orders with `release_days` 0. The first possible release of a new order is the date of the plan plus the fence. Without this rule, the order moves one day with each plan and never starts.
+- If an item has a planning time fence, its window covers at least `replan_days` plus the days of the fence. This does not hold for work orders with `release_days` 0. The first possible release of a new order is the date of the plan plus the fence. Without this rule, the order moves one day with each plan and never starts.
 - The new jobs have the order of their due times. For equal due times, the number in the plan decides.
 - A transfer without a need at its origin stays planned, because nobody knows its goods.
 
