@@ -321,7 +321,12 @@ const QUANTITIES: &[Quantities] = &[
     },
     Quantities {
         table: "work_order",
-        columns: &["quantity", "start_qty", "built_quantity"],
+        columns: &[
+            "quantity",
+            "start_qty",
+            "built_quantity",
+            "scrapped_quantity",
+        ],
         joins: "JOIN work_order_status ws ON ws.id = q.status_id",
         item: "q.item_id",
         unit: Some("q.uom_id"),
@@ -337,6 +342,19 @@ const QUANTITIES: &[Quantities] = &[
                 JOIN work_order_status ws ON ws.id = w.status_id",
         item: "w.item_id",
         unit: Some("coalesce(q.uom_id, w.uom_id)"),
+        record: "q.number",
+        id: "q.id",
+        parents: &[document("work_order", "w.id")],
+        counts: WORK_ORDER,
+    },
+    Quantities {
+        table: "work_order_operation",
+        columns: &["scrapped_quantity"],
+        joins: "JOIN work_order w ON w.id = q.work_order_id
+                JOIN work_order_status ws ON ws.id = w.status_id",
+        item: "w.item_id",
+        // The scrap has the unit of the order, also if the operation has its own unit.
+        unit: Some("w.uom_id"),
         record: "q.number",
         id: "q.id",
         parents: &[document("work_order", "w.id")],

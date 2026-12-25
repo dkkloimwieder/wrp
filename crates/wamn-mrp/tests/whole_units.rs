@@ -137,6 +137,12 @@ async fn records(pool: &PgPool) -> TestResult {
     let mut cases = f.clone();
     cases.uom = f.case;
     cases.forecast(gear, "baseline", dec("0.3"), 9).await?;
+    sqlx::query("UPDATE work_order SET start_qty = 6.5, scrapped_quantity = 1.5")
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE work_order_operation SET scrapped_quantity = 1.5")
+        .execute(pool)
+        .await?;
     sqlx::query("UPDATE allocation_line SET consumed_quantity = 0.5 WHERE id = $1")
         .bind(lock)
         .execute(pool)
@@ -347,7 +353,9 @@ async fn finished_records_do_not_count(pool: PgPool) -> TestResult {
         ("work_order", "quantity"),
         ("work_order", "start_qty"),
         ("work_order", "built_quantity"),
+        ("work_order", "scrapped_quantity"),
         ("work_order_operation", "quantity"),
+        ("work_order_operation", "scrapped_quantity"),
         ("work_order_operation_line", "consumed_quantity"),
         ("production_execution_operation", "completed_quantity"),
     ];
