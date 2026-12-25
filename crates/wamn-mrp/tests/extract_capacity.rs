@@ -2114,9 +2114,9 @@ async fn separate_horizon_needs_share_only_the_unreserved_balance(pool: PgPool) 
     assert_eq!(
         shared,
         [
-            // The new lot belongs to the first need, so it comes before this receipt.
-            (result.requirements[0].id, Decimal::from(2)),
-            (result.requirements[1].id, Decimal::from(10))
+            // The late receipts stay at the first need, before the new lot.
+            (result.requirements[0].id, Decimal::from(6)),
+            (result.requirements[1].id, Decimal::from(6))
         ]
     );
     assert_eq!(result.planned_orders.len(), 1);

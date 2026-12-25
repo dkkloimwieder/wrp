@@ -162,7 +162,7 @@ fn assign_again(plan: &mut PlanState<'_>, pool: &mut PoolState<'_>) -> Result<()
                 balance.last_usable_date.unwrap_or(NaiveDate::MAX),
                 place.map(|p| (p.trigger_type, p.number)),
                 // Of two late orders, the first one to arrive comes first.
-                balance.netting_date.filter(|_| place.is_none()),
+                balance.expected_date().filter(|_| place.is_none()),
                 matches!(key, SupplyRef::Planned(_)),
                 balance.durable_key,
                 key,
@@ -369,11 +369,17 @@ pub(super) fn prefer_receipts(
                 break;
             }
             let quantity = match other {
-                // A need gives its receipt away only for a refill that is still on time.
-                Some(j) if refill && Some(need(pegs[*j].requirement_id)) >= ready => {
+                Some(j) => {
+                    // A need gives its receipt away for a refill that is still on time. A
+                    // later need that waits anyway lets an earlier one go first.
+                    let other = pegs[*j].requirement_id;
+                    let on_time = refill && Some(need(other)) >= ready;
+                    let waits = !refill && id < other && need(other) < *date;
+                    if !on_time && !waits {
+                        continue;
+                    }
                     open.min(pegs[*j].pegged_qty)
                 }
-                Some(_) => continue,
                 None => open.min(pool.supplies[key].remaining_qty),
             };
             if quantity.is_zero() {

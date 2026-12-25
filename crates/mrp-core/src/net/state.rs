@@ -263,13 +263,21 @@ impl SupplyBalance<'_> {
     fn queue_key<'a>(
         &'a self,
         key: &'a SupplyRef,
-    ) -> (Option<NaiveDate>, QueueOrder, &'a str, &'a SupplyRef) {
+    ) -> (
+        Option<NaiveDate>,
+        QueueOrder,
+        Option<NaiveDate>,
+        &'a str,
+        &'a SupplyRef,
+    ) {
         let order = match self.last_usable_date {
             Some(date) => QueueOrder::Expiring(date),
             None if matches!(key, SupplyRef::Planned(_)) => QueueOrder::Planned,
             None => QueueOrder::Existing,
         };
-        (self.netting_date, order, self.durable_key, key)
+        // Of two late orders with one first date, the first one to arrive comes first.
+        let late = self.later_date.filter(|_| self.place.is_none());
+        (self.netting_date, order, late, self.durable_key, key)
     }
 }
 
@@ -395,7 +403,7 @@ impl<'a> PoolState<'a> {
             }
         }
         eligible.sort_unstable();
-        for (date, _, _, key) in eligible {
+        for (date, .., key) in eligible {
             if date <= Some(snapshot.calc_horizon_date) {
                 self.queue.push_back(key.clone());
             } else if self.supplies[key].receipt.is_some_and(|r| {

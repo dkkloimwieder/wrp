@@ -1076,6 +1076,7 @@ This order never depends on hours.
 * If the lots of a POQ period also restore the safety stock, they all keep the first day of the period.
 * Needs with equal date, priority and rank sort by their parent: item, site, pool, trigger, plan date and number in the group. The BOM line comes last.
 * A lot covers its needs from its plan date on, also if it arrives later. If a refill, a reorder lot or a late order takes a need from a receipt that comes sooner, give the need the receipt that comes sooner. This changes only pegs.
+* If an earlier and a later need both wait, the earlier need gets the receipt that comes first. This also holds with capacity off and for orders with a first date.
 
 **Hours by date.** After all nodes are netted, step 2 gives hours to the lots. `capacity/by_date.rs` does this.
 
@@ -1990,6 +1991,7 @@ A late lot without a need loses its first date in the database, so MRP can order
 | 285. Lot 2 of a group is released before lot 1. | Lot 1 keeps its number and does not change. |
 | 286. A purchase covers a five-day period, and its lead time grows beyond the period. Release the purchase and plan again. | Count the real units of the period first. Order nothing for them again. |
 | 287. An item waits for engineering. Its job took parts early. | Report one `engineering_hold` for the real need and none for the early parts. |
+| 288. Capacity off. Needs of 16, 16 and 8 are due on D0. A purchase of 20 comes on D3. A converted purchase of 20 comes on D7, and its first need is D0. | The first need gets the units of D3, as before the conversion. Order nothing. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the

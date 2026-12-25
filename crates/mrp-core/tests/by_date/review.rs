@@ -135,6 +135,41 @@ fn a_purchase_with_a_late_promise_does_not_take_the_need_of_another_one() {
 }
 
 #[test]
+fn of_two_late_orders_for_one_day_the_first_need_gets_the_first_receipt() {
+    for capacity in [false, true] {
+        let (mut s, motor) = motors(&[(10, 5), (10, 6)], 1);
+        if !capacity {
+            s.capacity = None;
+        }
+        purchases(&mut s, &motor, &[(10, 12), (10, 8)]);
+        for row in &mut s.supplies {
+            row.wanted_date = Some(day(5));
+        }
+        let result = plan(&s).unwrap();
+        assert!(result.planned_orders.is_empty());
+        assert_eq!(coverage(&result), on(&[8, 12]), "{capacity}");
+    }
+}
+
+#[test]
+fn an_earlier_need_gets_the_next_receipt_if_all_needs_wait() {
+    for capacity in [false, true] {
+        let (mut s, motor) = motors(&[(10, 5), (10, 6)], 1);
+        if !capacity {
+            s.capacity = None;
+        }
+        let keys = purchases(&mut s, &motor, &[(10, 12), (10, 8)]);
+        s.sources[0].lead_time_days = 20;
+        // Only the later purchase has a first date.
+        s.supplies[0].wanted_date = Some(day(5));
+        let result = plan(&s).unwrap();
+        assert!(result.planned_orders.is_empty());
+        assert_eq!(supply_of(&result, 0), [&keys[1]]);
+        assert_eq!(coverage(&result), on(&[8, 12]), "{capacity}");
+    }
+}
+
+#[test]
 fn a_refill_or_reorder_leaves_a_late_order_to_its_need() {
     // A new lot takes 20 days. The order comes three days late, or it is overdue.
     for (need, receipt, processing, covered) in [(5, 8, 0, 8), (0, -1, 2, 2), (1, -1, 2, 2)] {
