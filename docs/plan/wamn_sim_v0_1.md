@@ -667,14 +667,14 @@ The order of the owner did not settle these points.
 
 53. The checksums do not contain the system settings, because the settings of the run already have those that it uses. They also leave out tables that must be empty for a start and tables with results.
 54. The checksum of the catalog also contains statuses, types and names. A new name then looks like other data, but no change stays hidden.
-55. The API estimates the rest of the calculation from its speed until now. It gives no number after a request to cancel or before each thread made one plan. The last sign of life must also be at most one minute old.
+55. The API estimates the rest of the calculation from its speed until now. It gives no number after a request to cancel and without a sign of life in the last minute. It also gives none until as many trials ended as the run has threads. Only the end of a trial shows how many of its possible plans it needs.
 56. A problem that only the changed data of a case has fails this case and not the run.
 
 ### Failure, warm-up and estimate
 
 57. A fault of the changed data of the first policy ends the run before any trial. It comes before all other failures.
 58. The trials of a failed pair also count as done, so that a completed run shows its total.
-59. The remaining time also counts the replans that nobody made, because the run stores only one counter. So it is not exact after a failure, and too long until the first trial ends without its extra days.
+59. The remaining time also counts the replans that nobody made, because the run stores only one counter. So it is not exact after a failure.
 60. All items with an open sale count for the chain, on any date. Otherwise the length of the run decides about the warm-up, and the warm-up about the length.
 61. If MRP refuses the item data, an omitted warm-up is 120 days. The run or the check then gives the complete list of problems.
 62. The check gives every other error of the data as one entry with the code `start_data`.

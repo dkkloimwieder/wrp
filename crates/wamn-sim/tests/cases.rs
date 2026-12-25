@@ -326,8 +326,9 @@ async fn the_rest_time_needs_a_run_that_makes_progress(pool: PgPool) -> TestResu
     let now = started + TimeDelta::seconds(10);
     record.settings["threads"] = json!(4);
     record.heartbeat_at = now;
-    // 20 of 80 replans took 10 seconds.
+    // 20 of 80 replans took 10 seconds. Each of the four threads ended one trial.
     record.replans_done = 20;
+    record.trials_done = 4;
     assert_eq!(record.remaining_seconds(now), Some(30));
     // A part of a second counts as a whole one.
     record.replans_done = 30;
@@ -337,15 +338,19 @@ async fn the_rest_time_needs_a_run_that_makes_progress(pool: PgPool) -> TestResu
 
     record.replans_done = 4;
     assert_eq!(record.remaining_seconds(now), Some(190));
+    // A trial can end without all of its possible plans. Before the threads ended one
+    // each, nobody knows how many the others leave out.
     let mut early = record.clone();
-    early.replans_done = 3;
+    early.trials_done = 3;
+    let mut skipped = record.clone();
+    skipped.replans_done = 0;
     let mut canceled = record.clone();
     canceled.cancel_requested_at = Some(now);
     let mut ended = record.clone();
     ended.status = RunStatus::Completed;
     let mut reading = record.clone();
     reading.calculation_started_at = None;
-    for other in [early, canceled, ended, reading] {
+    for other in [early, skipped, canceled, ended, reading] {
         assert_eq!(other.remaining_seconds(now), None, "{other:?}");
     }
     let quiet = |seconds| record.remaining_seconds(now + TimeDelta::seconds(seconds));

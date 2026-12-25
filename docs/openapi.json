@@ -28817,7 +28817,7 @@
                             "type": "array"
                           },
                           "remaining_seconds": {
-                            "description": "Estimated rest of the calculation. Null if the run is not running or was canceled, before each thread has made one plan, and without a sign of life in the last minute.",
+                            "description": "Estimated rest of the calculation. Null if the run is not running or was canceled, until as many trials ended as the run has threads, and without a sign of life in the last minute. A run with fewer trials than threads never has it.",
                             "minimum": 0,
                             "type": [
                               "integer",
@@ -33301,7 +33301,7 @@
                       "type": "array"
                     },
                     "remaining_seconds": {
-                      "description": "Estimated rest of the calculation. Null if the run is not running or was canceled, before each thread has made one plan, and without a sign of life in the last minute.",
+                      "description": "Estimated rest of the calculation. Null if the run is not running or was canceled, until as many trials ended as the run has threads, and without a sign of life in the last minute. A run with fewer trials than threads never has it.",
                       "minimum": 0,
                       "type": [
                         "integer",

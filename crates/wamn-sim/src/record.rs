@@ -78,15 +78,18 @@ impl RunRecord {
 
     /// Estimates the rest of the calculation in seconds from its speed until now.
     ///
-    /// Absent if the run does not calculate, if somebody canceled it, before each
-    /// thread has made one plan, and without a sign of life in the last minute.
+    /// Absent if the run does not calculate, if somebody canceled it, and without a sign
+    /// of life in the last minute. It is also absent until as many trials ended as the run
+    /// has threads. The total has every possible plan, and only the end of a trial shows
+    /// how many of them it needs.
     #[must_use]
     pub fn remaining_seconds(&self, now: DateTime<Utc>) -> Option<u64> {
         let started = self.calculation_started_at?;
         let threads = self.settings["threads"].as_u64().unwrap_or(1);
         let done = u64::from(self.replans_done);
         let working = self.status == RunStatus::Running && self.cancel_requested_at.is_none();
-        if !working || done < threads.max(1) || now - self.heartbeat_at > ALIVE {
+        let early = u64::from(self.trials_done) < threads.max(1) || done == 0;
+        if !working || early || now - self.heartbeat_at > ALIVE {
             return None;
         }
         let worked = (self.heartbeat_at - started).num_milliseconds();
