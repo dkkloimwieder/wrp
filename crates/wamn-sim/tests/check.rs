@@ -9,7 +9,7 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
-use wamn_sim::metric::{MetricFilters, MetricRequest, read_metrics};
+use wamn_sim::metric::{DifferenceType, MetricFilters, MetricRequest, read_metrics};
 use wamn_sim::{
     CheckAnswer, Error, RunStatus, StartedRun, check_settings, format_check, format_run,
     last_speed, parse_settings, read_record, read_run, start_run,
@@ -388,11 +388,8 @@ async fn the_estimate_needs_a_completed_run_of_this_version(pool: PgPool) -> Tes
     Ok(())
 }
 
-// Test 8 of the order on data of the database.
-#[sqlx::test(migrations = "../../migrations")]
-async fn a_policy_that_fails_later_keeps_the_results_of_the_first_one(pool: PgPool) -> TestResult {
-    let f = Factory::new(&pool, "UTC").await?;
-    f.demand().await?;
+/// Adds the forecast scenario `much`, which no plan can cover.
+async fn add_large_forecast(pool: &PgPool, f: &Factory) -> TestResult {
     // One lot has at most six pumps, and MRP refuses more than 10,000 lots for one need.
     sqlx::query(
         "INSERT INTO demand_forecast (id, item_id, site_location_id, demand_pool_id, bucket_date,
@@ -402,8 +399,125 @@ async fn a_policy_that_fails_later_keeps_the_results_of_the_first_one(pool: PgPo
     )
     .bind(f.pump)
     .bind(day(20))
-    .execute(&pool)
+    .execute(pool)
     .await?;
+    Ok(())
+}
+
+// Two policies of `vary` in two conditions. One of them always fails.
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_policy_of_vary_has_a_difference_to_the_first_one(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    add_large_forecast(&pool, &f).await?;
+    let mut settings = document(12);
+    settings["trials"] = json!(2);
+    settings["event_variants"] = json!({
+        "run_time_pct": [{"low": "0", "high": "0"}, {"low": "900", "high": "900"}]
+    });
+    settings["vary"] = json!([
+        vary("combine_days", json!([30])),
+        vary("forecast_scenario", json!(["much"]))
+    ]);
+    let id = complete(&pool, &settings).await?;
+    let stored = read_run(&pool, id).await?;
+    assert_eq!(stored.record.failed_cases, 2);
+    let results = stored.results.ok_or("results")?;
+
+    let metrics = [
+        "stock_value",
+        "item_supply_cost_difference",
+        "job_cost_difference",
+        "cause_source_received",
+    ];
+    let mut request = MetricRequest {
+        metrics: metrics.map(str::to_owned).into(),
+        by: vec!["policy".into(), "condition".into()],
+        base_policy: Some(1),
+        difference: Some(DifferenceType::OfStatistics),
+        limit: 10,
+        ..MetricRequest::default()
+    };
+    let answer = json!(read_metrics(&pool, id, &request).await?);
+    assert_eq!(
+        answer["base"]["policy"],
+        json!({"value": 1, "label": "base"})
+    );
+    assert_eq!(
+        answer["dimensions"][0]["members"][1]["label"],
+        results[2].policy
+    );
+    assert_eq!(answer["total"], 4);
+    let mean = |values: &Value, metric: &str| -> TestResult<Decimal> {
+        let text = values[metric]["mean"].as_str().ok_or("a mean")?;
+        Ok(text.parse()?)
+    };
+    let mut changed = 0;
+    for row in answer["rows"].as_array().ok_or("rows")? {
+        let number = |name: &str| row["by"][name].as_u64().ok_or("a number");
+        let (policy, condition) = (number("policy")?, number("condition")?);
+        let stock = |policy: u64| {
+            let case = results.iter().find(|case| {
+                let (one, other) = case.case.numbers();
+                (u64::from(one), u64::from(other)) == (policy, condition)
+            });
+            let trials = case.map(|case| case.trials()).unwrap_or_default();
+            let sum: Decimal = trials.iter().map(|trial| trial.stock_value_avg).sum();
+            sum / Decimal::from(2)
+        };
+        let expected = stock(policy) - stock(1);
+        let found = mean(&row["difference"], "stock_value")?;
+        // Both means are rounded to six places.
+        assert!((found - expected).abs() < Decimal::new(1, 5), "{row}");
+        changed += usize::from(!expected.is_zero());
+        // The sums of the items belong to the trials of one case.
+        let values = &row["values"];
+        let jobs = mean(values, "job_cost_difference")? + mean(values, "cause_source_received")?;
+        let items = mean(values, "item_supply_cost_difference")?;
+        assert!((items - jobs).abs() < Decimal::new(1, 4), "{items} {jobs}");
+    }
+    assert!(changed > 0);
+    let sides = |answer: &Value| -> Vec<Value> {
+        let failed = answer["failed"].as_array().into_iter().flatten();
+        failed
+            .map(|row| json!([row["policy"], row["condition"], row["side"]]))
+            .collect()
+    };
+    assert_eq!(
+        sides(&answer),
+        [json!([3, 1, "shown"]), json!([3, 2, "shown"])]
+    );
+    let message = answer["failed"][0]["error_message"].as_str();
+    assert!(
+        message.is_some_and(|text| text.contains("test-pump")),
+        "{message:?}"
+    );
+
+    // Without any result of the base, the rows keep their values.
+    request.base_policy = Some(3);
+    request.filters.policy = Some([1, 2].into());
+    let answer = json!(read_metrics(&pool, id, &request).await?);
+    assert_eq!(
+        sides(&answer),
+        [json!([3, 1, "base"]), json!([3, 2, "base"])]
+    );
+    assert_eq!(answer["total"], 4);
+    for row in answer["rows"].as_array().ok_or("rows")? {
+        assert!(mean(&row["values"], "stock_value").is_ok());
+        assert_eq!(
+            (&row["base"], &row["difference"]),
+            (&Value::Null, &Value::Null)
+        );
+    }
+    Ok(())
+}
+
+// Test 8 of the order on data of the database.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_policy_that_fails_later_keeps_the_results_of_the_first_one(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    add_large_forecast(&pool, &f).await?;
     let mut settings = document(6);
     settings["trials"] = json!(3);
     settings["vary"] = json!([vary("forecast_scenario", json!(["much"]))]);

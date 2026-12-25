@@ -508,47 +508,75 @@ async fn a_load_has_a_difference_in_points(pool: PgPool) -> TestResult {
     Ok(())
 }
 
-/// Gives the run a second condition with the results of the first policy, 100 higher in the days.
-async fn add_condition(pool: &PgPool, run: Uuid) -> TestResult {
+/// Copies the results of the first policy to another case and adds a number to its stock.
+async fn copy(pool: &PgPool, (policy, condition): (u32, u32), more: u32) -> TestResult {
     for table in ["sim_result", "sim_daily", "sim_line_result"] {
         let columns: String = sqlx::query_scalar(
             "SELECT string_agg(attname, ', ') FROM pg_attribute
-             WHERE attrelid = $1::regclass AND attnum > 0 AND attname <> 'condition_number'",
+             WHERE attrelid = $1::regclass AND attnum > 0
+               AND attname NOT IN ('policy_number', 'condition_number')",
         )
         .bind(table)
         .fetch_one(pool)
         .await?;
         let sql = format!(
-            "INSERT INTO {table} (condition_number, {columns})
-             SELECT 2, {columns} FROM {table} WHERE policy_number = 1"
+            "INSERT INTO {table} (policy_number, condition_number, {columns})
+             SELECT {policy}, {condition}, {columns} FROM {table}
+             WHERE policy_number = 1 AND condition_number = 1"
         );
         change(pool, table, &sql).await?;
     }
-    change(
-        pool,
-        "sim_daily",
-        "UPDATE sim_daily SET stock_value = '{100,100,100,100,100}' WHERE condition_number = 2",
-    )
-    .await?;
-    let conditions = json!({"conditions": [{"name": "today"}, {"name": "slow supplier"}]});
     let sql = format!(
-        "UPDATE sim_run SET trials_total = 20, settings = settings || '{conditions}' WHERE id = '{run}'"
+        "UPDATE sim_daily SET stock_value = ARRAY(SELECT value + {more} FROM unnest(stock_value) value)
+         WHERE policy_number = {policy} AND condition_number = {condition}"
     );
-    change(pool, "sim_run", &sql).await
+    change(pool, "sim_daily", &sql).await
+}
+
+/// Stores three policies in two conditions. The second policy fails in the second one.
+async fn store_matrix(pool: &PgPool) -> TestResult<Uuid> {
+    let run = store(pool, true).await?.run;
+    copy(pool, (1, 2), 70).await?;
+    copy(pool, (3, 1), 5).await?;
+    copy(pool, (3, 2), 90).await?;
+    let failed = "E'trial 3, plan of 2026-01-06: no lot\\n   0: frame'";
+    let sql = format!(
+        "DELETE FROM sim_case;
+         INSERT INTO sim_case
+             SELECT '{run}', policy, condition,
+                    CASE WHEN (policy, condition) = (2, 2) THEN 'failed' ELSE 'completed' END,
+                    CASE WHEN (policy, condition) = (2, 2) THEN {failed} END, '[]'
+             FROM generate_series(1, 3) policy, generate_series(1, 2) condition"
+    );
+    change(pool, "sim_case", &sql).await?;
+    let settings = json!({
+        "policies": [{"name": "base"}, {"name": "combine 30"}, {"name": "Early start: 14"}],
+        "conditions": [{"name": "today"}, {"name": "slow supplier"}],
+        "condition_matrix": [
+            {"name": "today", "condition": 1, "event_variants": {}},
+            {"name": "slow supplier", "condition": 2, "event_variants": {}}
+        ]
+    });
+    let sql = format!(
+        "UPDATE sim_run SET trials_total = 30, settings = settings || '{settings}' WHERE id = '{run}'"
+    );
+    change(pool, "sim_run", &sql).await?;
+    Ok(run)
+}
+
+/// Returns the keys and the mean stock value of each row, of its base and of the difference.
+fn means(answer: &Value) -> Vec<Value> {
+    let rows = answer["rows"].as_array().cloned().unwrap_or_default();
+    let row = |row: &Value| {
+        let mean = |part: &str| row[part]["stock_value"]["mean"].clone();
+        json!([row["by"], mean("values"), mean("base"), mean("difference")])
+    };
+    rows.iter().map(row).collect()
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_base_can_be_another_condition(pool: PgPool) -> TestResult {
-    let run = store(&pool, true).await?.run;
-    add_condition(&pool, run).await?;
-    let means = |answer: &Value| -> Vec<Value> {
-        let rows = answer["rows"].as_array().cloned().unwrap_or_default();
-        let row = |row: &Value| {
-            let mean = |part: &str| row[part]["stock_value"]["mean"].clone();
-            json!([row["by"], mean("values"), mean("base"), mean("difference")])
-        };
-        rows.iter().map(row).collect()
-    };
+    let run = store_matrix(&pool).await?;
     // Policy 1 in the second condition against the same policy in the first one.
     let mut stock = request("stock_value", "day", "mean", 1, 1);
     stock.base_policy = None;
@@ -564,61 +592,104 @@ async fn a_base_can_be_another_condition(pool: PgPool) -> TestResult {
         json!([{"day": day(0)}, "100", "30", "70"])
     );
 
+    // The effect of the condition on each policy, and one case as the base of all rows.
+    let mut cases = request("stock_value", "policy,condition", "mean", 1, 1);
+    cases.filters.policy = None;
+    cases.filters.day.to = Some(day(0));
+    cases.base_policy = None;
+    cases.base_condition = Some(1);
+    let by = |policy: u32, condition: u32| json!({"policy": policy, "condition": condition});
+    assert_eq!(
+        means(&read(&pool, run, &cases).await?),
+        [
+            json!([by(1, 1), "30", "30", "0"]),
+            json!([by(1, 2), "100", "30", "70"]),
+            json!([by(2, 1), "100", "100", "0"]),
+            json!([by(3, 1), "35", "35", "0"]),
+            json!([by(3, 2), "120", "35", "85"]),
+        ]
+    );
+    cases.base_policy = Some(1);
+    cases.base_condition = Some(2);
+    let answer = read(&pool, run, &cases).await?;
+    let differences = means(&answer).into_iter().map(|row| row[3].clone());
+    assert_eq!(
+        differences.collect::<Vec<_>>(),
+        ["-70", "0", "0", "-65", "20"]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_case_takes_no_other_case_away(pool: PgPool) -> TestResult {
+    let run = store_matrix(&pool).await?;
+    let by = |policy: u32, condition: u32| json!({"policy": policy, "condition": condition});
+    let failed = |side: &str| {
+        // The stack after the first line is not for a user.
+        json!({"policy": 2, "condition": 2, "side": side,
+               "error_message": "trial 3, plan of 2026-01-06: no lot"})
+    };
     // With only a policy, each row has its base in its own condition.
     let mut cases = request("stock_value", "policy,condition", "mean", 1, 1);
     cases.filters.policy = None;
     cases.filters.day.to = Some(day(0));
     let answer = read(&pool, run, &cases).await?;
-    let by = |policy: u32, condition: u32| json!({"policy": policy, "condition": condition});
     assert_eq!(
         means(&answer),
         [
             json!([by(1, 1), "30", "30", "0"]),
             json!([by(1, 2), "100", "100", "0"]),
             json!([by(2, 1), "100", "30", "70"]),
+            json!([by(3, 1), "35", "30", "5"]),
+            json!([by(3, 2), "120", "100", "20"]),
         ]
     );
-    // The second policy has no results in the second condition.
-    let failed = |side: &str| {
-        json!([{"policy": 2, "condition": 2, "side": side,
-                "error_message": "This policy has no results in this condition."}])
-    };
-    assert_eq!(answer["failed"], failed("shown"));
+    assert_eq!(answer["failed"], json!([failed("shown")]));
 
-    // As the base, the same case takes no row away and gives no 0.
+    // The base is missing only in the second condition. The rows of both policies stay.
     cases.metrics = words("stock_value,missed_lines");
     cases.base_policy = Some(2);
-    cases.filters.policy = Some([1].into());
+    cases.filters.policy = Some([1, 3].into());
     for descending in ["", "-"] {
         cases.sort = vec![format!("{descending}difference.missed_lines.mean")];
         let answer = read(&pool, run, &cases).await?;
-        assert_eq!(answer["failed"], failed("base"));
+        assert_eq!(answer["failed"], json!([failed("base")]));
+        // A row without a difference is the last one in both directions.
         assert_eq!(
             means(&answer),
             [
                 json!([by(1, 1), "30", "100", "-70"]),
+                json!([by(3, 1), "35", "100", "-65"]),
                 json!([by(1, 2), "100", null, null]),
+                json!([by(3, 2), "120", null, null]),
             ]
         );
-        for part in ["base", "difference", "percent"] {
-            assert_eq!(answer["rows"][1][part], Value::Null, "{part}");
+        for row in [2, 3] {
+            for part in ["base", "difference", "percent"] {
+                assert_eq!(answer["rows"][row][part], Value::Null, "{part}");
+            }
+            assert_eq!(answer["rows"][row]["values"]["missed_lines"]["mean"], "0.8");
         }
-        assert_ne!(answer["rows"][1]["values"]["missed_lines"]["mean"], "0");
     }
-    // One policy and one condition can be the base of all rows.
+    // The same case can miss on both sides.
     cases.filters.policy = None;
-    cases.base_policy = Some(1);
-    cases.base_condition = Some(2);
     let answer = read(&pool, run, &cases).await?;
-    let differences: Vec<_> = means(&answer)
-        .into_iter()
-        .map(|row| row[3].clone())
-        .collect();
-    assert_eq!(answer["total"], 3);
+    assert_eq!(answer["total"], 5);
+    assert_eq!(answer["failed"], json!([failed("shown"), failed("base")]));
+    // Without this condition, nothing is missing.
+    cases.filters.condition = Some([1].into());
+    let answer = read(&pool, run, &cases).await?;
     assert_eq!(
-        differences.iter().filter(|value| **value == "0").count(),
-        2,
-        "{differences:?}"
+        (&answer["total"], &answer["failed"]),
+        (&json!(3), &json!([]))
+    );
+    // A request for only the failed case has no rows and says why.
+    cases.filters.policy = Some([2].into());
+    cases.filters.condition = Some([2].into());
+    let answer = read(&pool, run, &cases).await?;
+    assert_eq!(
+        (&answer["total"], &answer["failed"]),
+        (&json!(0), &json!([failed("shown")]))
     );
     Ok(())
 }
@@ -724,9 +795,10 @@ async fn the_differences_agree_with_the_report(pool: PgPool) -> TestResult {
              WHERE policy_number = 1 AND trial = 4",
     )
     .await?;
-    let policies = wamn_sim::read_run(&pool, run).await?.policies;
-    let reports = report(&policies.ok_or("policies")?);
-    let compared = reports[1].compared_with_first.ok_or("comparison")?;
+    let results = wamn_sim::read_run(&pool, run).await?.results;
+    let reports = report(&results.ok_or("results")?);
+    let outcome = reports[1].outcome.as_ref().ok().ok_or("statistics")?;
+    let compared = outcome.compared_with_first.ok_or("comparison")?;
     for (metric, outcomes) in [
         ("missed_lines", compared.missed_lines),
         ("stock_value", compared.stock_value),

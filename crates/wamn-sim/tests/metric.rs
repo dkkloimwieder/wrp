@@ -1023,7 +1023,8 @@ async fn an_answer_never_mixes_two_conditions(pool: PgPool) -> TestResult {
         // The answer says that this is no zero.
         assert_eq!(
             answer["failed"],
-            json!([{"policy": 2, "condition": 2, "error_message": "trial 1: no lot"}])
+            json!([{"policy": 2, "condition": 2, "side": "shown",
+                    "error_message": "trial 1: no lot"}])
         );
     }
     let mut second = request("lines_due,stock_value", "policy,week", "");
