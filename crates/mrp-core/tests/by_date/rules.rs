@@ -471,3 +471,30 @@ fn a_period_that_is_too_long_stays_too_long_after_a_release() {
     );
     assert_eq!(quantities(&s), [8.into(), 8.into()]);
 }
+
+#[test]
+fn a_waiting_lot_keeps_its_number_after_its_neighbor_became_real() {
+    // Two pumps for one sale. Pump 2 took its motor and is done, pump 1 still waits.
+    let (mut s, pump) = pumps(&[(2, 16)]);
+    s.policies[0].combine_days = 0;
+    s.sources[0].max_order_qty = Some(Decimal::ONE);
+    let numbers = |s: &PlanningSnapshot| -> Vec<_> {
+        let result = plan_compact(s).unwrap();
+        let ids: Vec<_> = result.planned_orders().map(|o| o.id).collect();
+        ids.iter()
+            .map(|id| result.lot_origin(*id).unwrap().number)
+            .collect()
+    };
+    assert_eq!(numbers(&s), [1, 2]);
+    add(
+        &mut s,
+        &pump,
+        &Purchase {
+            ordered: 0,
+            early: 1,
+            dates: (16, 16, 17),
+        },
+    );
+    s.history.as_mut().unwrap().orders[0].origin.number = 2;
+    assert_eq!(numbers(&s), [1]);
+}

@@ -153,8 +153,8 @@ impl<'a> History<'a> {
             let group = order.origin.group;
             if let Some(pool) = pool_mut(pending, &order.node) {
                 let key = (group.first_day, group.trigger_type);
-                let last = pool.numbers.entry(key).or_default();
-                *last = order.origin.number.max(*last);
+                let numbers = pool.numbers.entry(key).or_default();
+                numbers.insert(order.origin.number);
                 if group.trigger_type == TriggerType::MrpShortage {
                     let open = pool
                         .supplies

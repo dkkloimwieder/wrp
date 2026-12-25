@@ -189,8 +189,8 @@ pub(super) struct PoolState<'a> {
     pub(super) returned: Vec<SupplyRef>,
     /// Groups for shortages with a real order, by first day.
     pub(super) groups: Vec<RealGroup>,
-    /// Highest number of a lot in each group.
-    pub(super) numbers: BTreeMap<(NaiveDate, TriggerType), u32>,
+    /// Numbers of the lots in each group.
+    pub(super) numbers: BTreeMap<(NaiveDate, TriggerType), BTreeSet<u32>>,
     /// Needs of real orders with their real dates.
     pub(super) real_rows: BTreeMap<ReqId, RealRow>,
     /// Plan dates and units of real orders for shortages.
@@ -362,10 +362,20 @@ impl<'a> PoolState<'a> {
             .find(|group| group.first_day <= day && day < group.served_until)
     }
 
+    /// Returns the lowest free number of a group.
+    ///
+    /// Lots of one group can become real one by one. The others then keep their places.
     pub(super) fn next_number(&mut self, first_day: NaiveDate, trigger: TriggerType) -> u32 {
-        let number = self.numbers.entry((first_day, trigger)).or_default();
-        *number += 1;
-        *number
+        let taken = self.numbers.entry((first_day, trigger)).or_default();
+        let gap = (1..)
+            .zip(taken.iter())
+            .find(|(number, used)| number != *used);
+        let number = gap.map_or_else(
+            || taken.last().map_or(1, |last| last + 1),
+            |(number, _)| number,
+        );
+        taken.insert(number);
+        number
     }
 
     fn index_supplies(&mut self, snapshot: &PlanningSnapshot) {
