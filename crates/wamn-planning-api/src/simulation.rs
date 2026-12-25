@@ -434,11 +434,13 @@ fn answer(
     }
     let changes = record.policy_changes();
     let names = record.policy_names();
+    let from_default = record.from_default();
     let policies: Vec<_> = names
         .iter()
         .zip(&changes)
+        .zip(from_default)
         .enumerate()
-        .map(|(index, (name, changes))| {
+        .map(|(index, ((name, changes), from_default))| {
             let mut own = settings["policies"][index].clone();
             if let Some(fields) = own.as_object_mut() {
                 fields.remove("name");
@@ -448,7 +450,7 @@ fn answer(
             let results: Vec<_> = results.map(|report| result(report, centers)).collect();
             json!({
                 "number":index + 1, "name":name, "settings":own, "changes":changes,
-                "results":results
+                "from_default":from_default, "results":results
             })
         })
         .collect();

@@ -36,7 +36,7 @@ pub struct CheckAnswer {
     pub warm_up_days: Option<u32>,
     /// The longest chain of lead times in calendar days.
     pub longest_chain_days: Option<u32>,
-    /// Number, name and changes of each policy.
+    /// Number, name, changes and followed defaults of each policy.
     pub policies: Vec<Value>,
     /// Number, name, changes and event variants of each condition.
     pub conditions: Vec<Value>,
@@ -118,9 +118,15 @@ impl CheckAnswer {
         let run = &settings.run;
         let stored = complete_document(settings)?;
         let names = store::policy_names(&stored).into_iter();
-        let policies = names.zip(store::policy_changes(&stored)).zip(1..);
+        let policies = names.zip(store::policy_changes(&stored));
+        let policies = policies.zip(record::from_default(&stored)).zip(1..);
         self.policies = policies
-            .map(|((name, changes), number)| json!({"number": number, "name": name, "changes": changes}))
+            .map(|(((name, changes), from_default), number)| {
+                json!({
+                    "number": number, "name": name, "changes": changes,
+                    "from_default": from_default
+                })
+            })
             .collect();
         let conditions = record::conditions(&stored);
         let changes = record::condition_changes(&conditions);
@@ -298,7 +304,7 @@ pub(crate) fn release_warnings(data: &StartData) -> Vec<String> {
         let (items, their) = items(fences.len());
         let their = their.to_lowercase();
         warnings.push(format!(
-            "{items} With Release ahead 0, {their} orders inside the fence move with each plan and never start."
+            "{items} With Release window 0, {their} orders inside the fence move with each plan and never start."
         ));
     }
     let mut longer = BTreeSet::new();

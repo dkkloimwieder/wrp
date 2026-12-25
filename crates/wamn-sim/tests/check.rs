@@ -174,14 +174,17 @@ async fn the_release_gives_its_warnings_to_the_check_and_to_the_run(pool: PgPool
     let of_both = [
         no_effect("base"),
         no_effect("Days between MRP runs: 10"),
-        "2 items have a planning time fence. With Release ahead 0, their orders inside the fence \
+        "2 items have a planning time fence. With Release window 0, their orders inside the fence \
          move with each plan and never start."
             .to_owned(),
         // 10 days between two plans and the fence of 9 days.
         "2 items have a planning time fence. Their orders are released up to 19 days ahead."
             .to_owned(),
     ];
-    let also = "Policy Days between MRP runs: 10 also has another Release ahead: 10 and not 7.";
+    let followed = answer.policies.iter().map(|row| &row["from_default"]);
+    let window = json!(["release_days"]);
+    assert_eq!(followed.collect::<Vec<_>>(), [&window, &window, &json!([])]);
+    let also = "Policy Days between MRP runs: 10 also has another Release window: 10 and not 7.";
     let warnings = new(answer.warnings);
     assert_eq!(warnings[0], also);
     assert_eq!(warnings[1..], of_both);

@@ -4952,7 +4952,7 @@
                   ]
                 },
                 "release_days": {
-                  "description": "Calendar days before its release date that a planned work order becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                  "description": "Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
                   "maximum": 2147483647,
                   "minimum": 0,
                   "type": [
@@ -6586,7 +6586,7 @@
                   ]
                 },
                 "release_days": {
-                  "description": "Calendar days before its release date that a planned work order becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                  "description": "Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
                   "maximum": 2147483647,
                   "minimum": 0,
                   "type": [
@@ -30659,7 +30659,7 @@
                                 ]
                               },
                               "release_days": {
-                                "description": "Calendar days before its release date that a planned work order becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                                "description": "Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
                                 "maximum": 2147483647,
                                 "minimum": 0,
                                 "type": [
@@ -30701,6 +30701,13 @@
                             "required": [],
                             "type": "object"
                           },
+                          "from_default": {
+                            "description": "Keys of the settings that the user left out and whose default depends on another setting, for example release_days. If a copy leaves them out too, they follow the other setting again. Empty for a run from before this information.",
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
                           "name": {
                             "type": "string"
                           },
@@ -30711,6 +30718,7 @@
                         },
                         "required": [
                           "changes",
+                          "from_default",
                           "name",
                           "number"
                         ],
@@ -32802,7 +32810,7 @@
                                 ]
                               },
                               "release_days": {
-                                "description": "Calendar days before its release date that a planned work order becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                                "description": "Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
                                 "maximum": 2147483647,
                                 "minimum": 0,
                                 "type": [
@@ -32843,6 +32851,13 @@
                             },
                             "required": [],
                             "type": "object"
+                          },
+                          "from_default": {
+                            "description": "Keys of the settings that the user left out and whose default depends on another setting, for example release_days. If a copy leaves them out too, they follow the other setting again. Empty for a run from before this information.",
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
                           },
                           "name": {
                             "type": "string"
@@ -33977,7 +33992,7 @@
                                 ]
                               },
                               "release_days": {
-                                "description": "Calendar days before its release date that a planned work order becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                                "description": "Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
                                 "maximum": 2147483647,
                                 "minimum": 0,
                                 "type": [
@@ -34022,6 +34037,7 @@
                         },
                         "required": [
                           "changes",
+                          "from_default",
                           "name",
                           "number",
                           "results",

@@ -160,7 +160,7 @@ fn policy() -> Value {
     json!({
         "replan_days":whole(1, i32::MAX.into(), "Calendar days from one MRP run to the next. Default 1."),
         "schedule_days":whole(1, i32::MAX.into(), "Calendar days from one schedule to the next, at most replan_days. Each MRP run also makes a new schedule. Default 1."),
-        "release_days":whole(0, i32::MAX.into(), "Calendar days before its release date that a planned work order becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more."),
+        "release_days":whole(0, i32::MAX.into(), "Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more."),
         "released_work_dates":nullable(json!({"type":"string","enum":["planned","schedule"],"description":"Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default planned."})),
         "display_horizon_days":whole(1, i32::MAX.into(), "Calendar days that each plan covers. At least replan_days. Default 180."),
         "combine_days":{"type":["integer","string","null"],"minimum":0,"maximum":i32::MAX,"pattern":"^item$","description":format!("Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. {system}")},
@@ -432,6 +432,14 @@ fn item_change() -> Value {
     }))
 }
 
+/// The settings of a policy that nobody wrote and that follow another setting.
+fn from_default() -> Value {
+    with_note(
+        array(json!({"type":"string"})),
+        "Keys of the settings that the user left out and whose default depends on another setting, for example release_days. If a copy leaves them out too, they follow the other setting again. Empty for a run from before this information.",
+    )
+}
+
 fn detail() -> Value {
     let outcomes = reference("SimulationOutcomes");
     let mut centers = json!({
@@ -468,6 +476,7 @@ fn detail() -> Value {
         "name":{"type":"string"},
         "settings":with_note(object(policy(), &[]), "The values that the run used."),
         "changes":with_note(object(policy_paths(), &[]), "Only the settings that differ from the first policy. A key is the path of the setting."),
+        "from_default":from_default(),
         "results":with_note(array(result), "One entry for each condition of a completed run. Otherwise empty.")
     }));
     let condition = complete(json!({
@@ -562,10 +571,12 @@ fn check() -> Value {
         &["code", "message"],
     );
     let entry = |changes: Value| json!({"number":{"type":"integer","minimum":1},"name":{"type":"string"},"changes":changes});
-    let policy = complete(entry(with_note(
+    let mut policy = entry(with_note(
         object(policy_paths(), &[]),
         "Only the settings that differ from the first policy.",
-    )));
+    ));
+    policy["from_default"] = from_default();
+    let policy = complete(policy);
     let mut condition = entry(object(changes(Place::Conditions), &[]));
     condition["event_variants"] = event_numbers();
     let case = complete(json!({

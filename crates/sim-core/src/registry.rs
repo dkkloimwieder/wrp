@@ -438,8 +438,8 @@ pub const SETTINGS: &[Setting] = &[
         ..days(
             policy(
                 "release_days",
-                "Release ahead",
-                "Calendar days before its release date that a planned work order becomes a real job. 0 means at its start. Otherwise it is at least the days between MRP runs.",
+                "Release window",
+                "Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Otherwise the window is at least the days between MRP runs.",
             ),
             whole(0),
             MAX_STORED,

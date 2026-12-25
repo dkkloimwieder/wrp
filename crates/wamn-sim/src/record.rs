@@ -71,6 +71,15 @@ impl RunRecord {
         &self.settings["generated_from"]
     }
 
+    /// Returns for each policy the settings that its user left out and whose default depends
+    /// on another setting, for example `release_days`.
+    ///
+    /// The list is empty for a run from before this information.
+    #[must_use]
+    pub fn from_default(&self) -> Vec<&Value> {
+        from_default(&self.settings)
+    }
+
     /// Returns whether the settings name the release of work orders.
     ///
     /// A run from before these settings has none. It made a job real at its start, made a
@@ -123,6 +132,14 @@ pub(crate) fn condition_changes(conditions: &[StoredCondition]) -> Vec<BTreeMap<
         .into_iter()
         .map(|row| row.into_iter().map(|(k, v)| (k, v.clone())).collect())
         .collect()
+}
+
+/// Does the work of [RunRecord::from_default] for settings without a run.
+pub(crate) fn from_default(settings: &Value) -> Vec<&Value> {
+    static NONE: Value = Value::Array(Vec::new());
+    let policies = settings["policies"].as_array().map_or(0, Vec::len);
+    let stored = |index| settings["from_default"].get(index).unwrap_or(&NONE);
+    (0..policies).map(stored).collect()
 }
 
 pub(crate) fn conditions(settings: &Value) -> Vec<StoredCondition> {

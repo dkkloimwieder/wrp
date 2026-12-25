@@ -270,6 +270,8 @@ pub(crate) struct Expanded {
     pub(crate) origins: Origins,
     /// What a value of `vary` changes beside its own setting.
     pub(crate) warnings: Vec<String>,
+    /// For each policy, the omitted settings whose default depends on another setting.
+    pub(crate) from_default: Vec<Vec<&'static str>>,
 }
 
 /// The values of `vary` behind each policy and condition that no user wrote.
@@ -421,6 +423,14 @@ fn fill_release_days(policy: &mut Map<String, Value>) {
     let replan_days = replan_days.and_then(|days| u32::try_from(days).ok());
     let days = default_release_days(replan_days.unwrap_or(0));
     policy.entry(RELEASE_DAYS).or_insert_with(|| json!(days));
+}
+
+/// Returns the omitted settings of a policy whose default depends on another setting.
+fn followed(release_omitted: bool) -> Vec<&'static str> {
+    release_omitted
+        .then_some(RELEASE_DAYS)
+        .into_iter()
+        .collect()
 }
 
 /// Names each made policy whose filled release window differs from the first policy.
@@ -578,7 +588,9 @@ pub(crate) fn expand(
         .policies
         .first()
         .is_some_and(|p| p.release_days.is_none());
+    let mut from_default = Vec::new();
     for policy in &mut settings.policies {
+        from_default.push(followed(policy.release_days.is_none()));
         let days = default_release_days(policy.replan_days);
         policy.release_days.get_or_insert(days);
     }
@@ -588,6 +600,7 @@ pub(crate) fn expand(
             generated_from: None,
             origins: Origins::default(),
             warnings: Vec::new(),
+            from_default,
         });
     }
     let written = (settings.policies.len(), settings.conditions.len());
@@ -625,6 +638,11 @@ pub(crate) fn expand(
         return Err(error::invalid_settings(vec![fault]));
     }
     let warnings = release_warnings(&policies);
+    // The made policies come after the written ones, in the order of their positions.
+    from_default.extend(policies.origins.values().map(|origin| {
+        let chosen = origin.values.iter().any(|(key, _)| key == RELEASE_DAYS);
+        followed(release_omitted && !chosen)
+    }));
     settings.policies = policies.entries;
     settings.conditions = conditions.entries;
     let origins = Origins {
@@ -647,6 +665,7 @@ pub(crate) fn expand(
         generated_from: Some(generated_from),
         origins,
         warnings,
+        from_default,
     })
 }
 
@@ -805,13 +824,22 @@ mod tests {
                 ("base", Some(7)),
                 ("Days between MRP runs: 7", Some(7)),
                 ("Days between MRP runs: 30", Some(30)),
-                ("Release ahead: 40", Some(40)),
+                ("Release window: 40", Some(40)),
             ]
         );
         // The value 7 is the filled value of the first policy.
         assert_eq!(expanded.generated_from.unwrap()["left_out"], 2);
-        let also = "Policy Days between MRP runs: 30 also has another Release ahead: 30 and not 7.";
+        let also =
+            "Policy Days between MRP runs: 30 also has another Release window: 30 and not 7.";
         assert_eq!(expanded.warnings, [also]);
+        // The user or vary wrote the window of the last one.
+        let followed = [
+            vec![RELEASE_DAYS],
+            vec![RELEASE_DAYS],
+            vec![RELEASE_DAYS],
+            vec![],
+        ];
+        assert_eq!(expanded.from_default, followed);
         assert!(expanded.settings.validate(1).is_ok());
 
         // Both values of a pair decide, and nobody fills a value that the user wrote.
@@ -825,14 +853,17 @@ mod tests {
 
         let mut written = run(&json!({}));
         written.policies[0].release_days = Some(7);
+        written.policies.push(Policy::new("own"));
         let expanded = expand(written, &[replan], false).unwrap();
+        let followed: [Vec<&str>; 4] = [vec![], vec![RELEASE_DAYS], vec![], vec![]];
+        assert_eq!(expanded.from_default, followed);
         assert_eq!(expanded.warnings, Vec::<String>::new());
         let faults = expanded.settings.validate(1).unwrap_err();
         assert_eq!(
             expanded.origins.rename_all(faults.setting_faults())[0].to_string(),
             format!(
                 "vary[0].values[2] gives the policy \"Days between MRP runs: 30\", \
-                 in which Release ahead {short}"
+                 in which Release window {short}"
             )
         );
     }

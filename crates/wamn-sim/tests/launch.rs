@@ -90,6 +90,8 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
     stored["counted_from"] = json!(day(5));
     stored["end_date"] = json!(day(15));
     stored["generated_from"] = json!(null);
+    // Only the first policy left its release window out.
+    stored["from_default"] = json!([["release_days"], []]);
     stored["condition_matrix"] = json!([
         {"name": "stored data", "condition": 1, "event_variants": {"part_use_pct": 1}}
     ]);

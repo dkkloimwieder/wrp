@@ -399,7 +399,7 @@ They exist only in the simulation. The MRP and scheduler commands and the system
 |---|---|---|---|
 | `replan_days` | Days between MRP runs | 1 | Calendar days from one MRP run to the next. |
 | `schedule_days` | Days between schedules | 1 | Calendar days from one schedule to the next, at most `replan_days`. Each MRP run also makes a new schedule. |
-| `release_days` | Release ahead | 7, or `replan_days` if it is more | A planned work order becomes a real job this many days before its release date. 0 means at its start. Any other value is at least `replan_days`. The released work then lasts until the next MRP run. |
+| `release_days` | Release window | 7, or `replan_days` if it is more | Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Any other value is at least `replan_days`. The released work then lasts until the next MRP run. |
 | `released_work_dates` | Dates of released work | `planned` | Finish dates and hours that MRP uses for released jobs: `planned` for those of the release, `schedule` for those of the last schedule. |
 
 With `release_days` above 0, released jobs start as early as possible, so `max_days_early` has no effect. The check gives a warning.
@@ -851,6 +851,7 @@ curl -fsS "$api/simulation?status=completed&limit=10" | jq '.simulations'
 - If another simulation runs in the database, the answer is HTTP 409 with its `run_id`.
 - `replans_total` has the schedules of all extra days, with and without an MRP run. If a trial ends earlier, `replans_done` also counts the schedules that it did not need. So the quotient never falls, and it reaches 1 only with the last trial.
 - If an event of `event_variants` has several variants, each policy runs with each of them. The detail has one condition for each combination.
+- `policies[].from_default` in the detail and in the check has the settings that the user left out and whose default depends on another setting, for example `release_days`. Leave them out of a copy too, so that they follow the other setting again.
 - `release` in the detail is false for a run from before the settings `schedule_days`, `release_days` and `released_work_dates`. Such a run made a schedule only with each MRP run, and a job was real at its start. To start the same run again, set `schedule_days` to the value of `replan_days` and `release_days` to 0.
 - `remaining_seconds` estimates the rest of the calculation. It is null until as many trials ended as the run has threads. If the run has fewer trials than threads, all of them must end.
 - `heartbeat_at` changes about every two seconds. If it is much older, the service of the run stopped. The next start of the service or of a simulation marks such a run as `failed`. A cancel ends it at once.

@@ -72,6 +72,9 @@ pub struct CompleteSettings {
     pub entries: Vec<Condition>,
     /// What the user wrote before `vary` made more entries. Absent without `vary`.
     pub generated_from: Option<Value>,
+    /// For each policy, the settings that its user left out and whose default depends on
+    /// another setting.
+    pub from_default: Vec<Vec<&'static str>>,
     /// The planning time zone. The start data must have the same one.
     pub timezone: String,
 }
@@ -646,6 +649,7 @@ pub(crate) async fn complete(
             note,
             entries,
             generated_from: expanded.generated_from,
+            from_default: expanded.from_default,
             run,
             timezone,
         },
@@ -656,12 +660,13 @@ pub(crate) async fn complete(
 }
 
 // These fields are results of the start. A new start does not accept them.
-const ADDED: [&str; 5] = [
+const ADDED: [&str; 6] = [
     "timezone",
     "counted_from",
     "end_date",
     "condition_matrix",
     "generated_from",
+    "from_default",
 ];
 
 /// Builds the stored settings. Every field is present, and an event that is off has an empty list.
@@ -688,6 +693,7 @@ pub(crate) fn document(settings: &CompleteSettings) -> Result<Value, Error> {
     document["condition_matrix"] = matrix.collect();
     document["conditions"] = serde_json::to_value(&settings.entries).map_err(encode)?;
     document["generated_from"] = json!(settings.generated_from);
+    document["from_default"] = json!(settings.from_default);
     document["note"] = json!(settings.note);
     document["timezone"] = json!(settings.timezone);
     document["counted_from"] = json!(run.counted_from());
@@ -726,6 +732,7 @@ mod tests {
             run,
             entries,
             generated_from: None,
+            from_default: vec![Vec::new()],
             timezone: "UTC".into(),
         };
         let stored = document(&settings).unwrap();

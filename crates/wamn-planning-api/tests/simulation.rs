@@ -101,6 +101,26 @@ async fn row_45_one_of_two_starts_runs_and_the_other_gets_409(pool: PgPool) -> T
     assert_eq!(run["status"], "running");
     assert_eq!(run["policies"][0]["settings"]["combine_days"], 7);
     assert_eq!(run["policies"][1]["settings"]["combine_days"], "item");
+    // Nobody wrote the release windows, so they follow the days between the MRP runs.
+    assert_eq!(run["release"], true);
+    for policy in run["policies"].as_array().context("policies")? {
+        assert_eq!(policy["from_default"], json!(["release_days"]));
+        assert_eq!(policy["settings"]["release_days"], 7);
+    }
+    // A new start accepts the settings of the answer. They do not have this list.
+    let copy = call(
+        &pool,
+        "POST",
+        "/api/simulation/check",
+        &run["settings"],
+        200,
+    )
+    .await?;
+    assert_eq!(copy["errors"], json!([]));
+    assert_eq!(copy["policies"][0]["from_default"], json!([]));
+    let list = get(&pool, "/api/simulation").await?;
+    let row = list["simulations"][0].as_object().context("a run")?;
+    assert!(!row.contains_key("release"));
     // Three days and 180 possible extra days. Both policies make a schedule on each day.
     assert_eq!(run["replans_total"], 366);
 
@@ -335,11 +355,11 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
     assert_eq!(
         during["policies"],
         json!([
-            {"number": 1, "name": "base", "changes": {},
+            {"number": 1, "name": "base", "changes": {}, "from_default": [],
              "settings": {"combine_days": 7, "capacity_limit_pct": "90", "item_settings": {}},
              "results": []},
             {"number": 2, "name": "combine 30", "changes": {"combine_days": 30},
-             "settings": {"combine_days": 30, "capacity_limit_pct": "90", "item_settings": {}},
+             "from_default": [], "settings": {"combine_days": 30, "capacity_limit_pct": "90", "item_settings": {}},
              "results": []}
         ])
     );
@@ -698,6 +718,10 @@ async fn the_check_answers_200_also_with_faults(pool: PgPool) -> TestResult {
     let answer = check(&body, 200).await?;
     assert_eq!(answer["can_start"], false);
     assert_eq!(
+        (&answer["replans"], &answer["mrp_runs"]),
+        (&Value::Null, &Value::Null)
+    );
+    assert_eq!(
         answer["errors"],
         json!([{"code": "invalid_setting", "field": "days", "message": "must be a whole number"}])
     );
@@ -796,6 +820,24 @@ async fn the_settings_list_has_every_setting_and_the_present_defaults(pool: PgPo
     ] {
         assert_eq!(find(key)?["default"], default, "{key}");
     }
+    // These four decide when the factory plans and when a work order is real.
+    for key in [
+        "replan_days",
+        "schedule_days",
+        "release_days",
+        "released_work_dates",
+    ] {
+        let row = find(key)?;
+        let choice = key == "released_work_dates";
+        let unit = if choice { Value::Null } else { json!("days") };
+        assert_eq!(row["unit"], unit, "{key}");
+        assert_eq!(
+            (&row["vary"], &row["available"]),
+            (&json!(true), &json!(true)),
+            "{key}"
+        );
+    }
+    assert_eq!(find("release_days")?["label"], "Release window");
     let scenario = json!([{"value": "baseline", "label": "baseline"}]);
     assert_eq!(find("forecast_scenario")?["choices"], scenario);
     assert_eq!(find("max_days_early")?["available"], true);
