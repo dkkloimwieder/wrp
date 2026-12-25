@@ -322,6 +322,12 @@ pub struct SchedOrder {
     pub earliest_start_at: Option<SchedTime>,
     /// Requested completion time.
     pub due_at: SchedTime,
+    /// The order has no due time, and `due_at` is only the end of the horizon.
+    ///
+    /// [PriorityPolicy::LatestStart] picks such an order after all orders with a due
+    /// time, because the end of the horizon moves with each day. No other rule reads it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub without_due_time: bool,
     /// Routing steps sequenced by line number.
     pub operations: Vec<SchedOperation>,
 }

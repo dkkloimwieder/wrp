@@ -178,6 +178,7 @@ pub(super) async fn load(
                     priority: 0,
                     earliest_start_at: None,
                     due_at: due_at.unwrap_or(data.snapshot.config.horizon_end_at),
+                    without_due_time: due_at.is_none(),
                     operations: Vec::new(),
                 })
             }

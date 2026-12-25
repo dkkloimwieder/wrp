@@ -74,3 +74,29 @@ async fn row_11_the_first_job_stays_first_29_days_later(pool: PgPool) -> Result<
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_job_without_a_due_time_goes_after_a_dated_one(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool).await?;
+    station(&f).await?;
+    // With the end of the horizon as a due time, the latest start of U is day 40.
+    job(&f, "U", 1600, 1).await?;
+    job(&f, "B", 20, 45).await?;
+    sqlx::query("UPDATE work_order SET required_completion_at = NULL WHERE number = 'test-U'")
+        .execute(&f.pool)
+        .await?;
+    let mut options = SchedFixture { base: &f }.options();
+    options.horizon_end_at = at(180);
+    let snapshot = wamn_sched::extract(&f.pool, &options).await?.snapshot;
+    let orders = snapshot.orders.iter();
+    let mut flags: Vec<_> = orders
+        .map(|o| (o.durable_key.as_str(), o.without_due_time))
+        .collect();
+    flags.sort_unstable();
+    assert_eq!(flags, [("work:test-B", false), ("work:test-U", true)]);
+    for day in [0, 4] {
+        let picks = sequence(&f, day, PriorityPolicy::LatestStart).await?;
+        assert_eq!(picks, ["work:test-B", "work:test-U"], "day {day}");
+    }
+    Ok(())
+}

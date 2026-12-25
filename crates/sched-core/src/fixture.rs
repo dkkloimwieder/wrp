@@ -244,6 +244,7 @@ impl SnapshotBuilder {
             priority: 0,
             earliest_start_at: None,
             due_at: SchedTime(due_at),
+            without_due_time: false,
             operations: operations.into_iter().collect(),
         });
         order_ref

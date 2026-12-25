@@ -277,6 +277,57 @@ fn only_the_normal_week_counts() -> Result<(), SchedError> {
 }
 
 #[test]
+fn an_order_without_a_due_time_goes_last_on_every_day() -> Result<(), SchedError> {
+    use PriorityPolicy::{CriticalRatio, DueDate, LatestStart, PriorityDueDate};
+    for today in 0..30 {
+        let (mut b, station) = shop(today);
+        // The due time is the end of the horizon, so it moves with each day.
+        let end = HORIZON_DAYS * DAY;
+        job(&mut b, "U", end, &[(&station, 1600)]);
+        job(&mut b, "V", end, &[(&station, 20)]);
+        job(&mut b, "W", end, &[(&station, 100)]);
+        // Latest start 45 - 1.75 = 43.25.
+        job(&mut b, "B", (45 - today) * DAY, &[(&station, 20)]);
+        let mut s = b.build();
+        // As a due time, day 180 gives U the latest start 40 on day 0 and 44 on day 4.
+        let first = if today < 4 { "U1" } else { "B1" };
+        assert_eq!(ranks(&s, LatestStart)?[0], first, "day {today}");
+
+        let others = [DueDate, PriorityDueDate, CriticalRatio];
+        let before: Result<Vec<_>, _> = others.iter().map(|rule| ranks(&s, *rule)).collect();
+        for order in &mut s.orders[..3] {
+            order.without_due_time = true;
+        }
+        let picks = ranks(&s, LatestStart)?;
+        assert_eq!(picks, ["B1", "U1", "W1", "V1"], "day {today}");
+        let after: Result<Vec<_>, _> = others.iter().map(|rule| ranks(&s, *rule)).collect();
+        assert_eq!(
+            after?, before?,
+            "another rule reads the flag on day {today}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_old_snapshot_has_neither_field() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut b, station) = shop(0);
+    job(&mut b, "A", DAY, &[(&station, 1)]);
+    let mut s = b.build();
+    let mut text = serde_json::to_value(&s)?;
+    let order = text["orders"][0].as_object().ok_or("no order")?;
+    assert!(!order.contains_key("without_due_time"));
+    let calendar = text["calendars"][0].as_object_mut().ok_or("no calendar")?;
+    assert!(calendar.remove("weekly_open_s").is_some());
+    s.calendars[0].weekly_open_s = 0;
+    assert_eq!(serde_json::from_value::<SchedulingSnapshot>(text)?, s);
+    s.orders[0].without_due_time = true;
+    let text = serde_json::to_string(&s)?;
+    assert_eq!(serde_json::from_str::<SchedulingSnapshot>(&text)?, s);
+    Ok(())
+}
+
+#[test]
 fn work_without_time_goes_first() -> Result<(), SchedError> {
     let (mut b, station) = shop(0);
     job(&mut b, "A", -DAY, &[(&station, 200)]);
@@ -363,6 +414,12 @@ fn random_day(case: u32, today: i64) -> SchedulingSnapshot {
     let mut s = b.build();
     for resource in &mut s.resources {
         resource.efficiency_factor = Decimal::new(rng.random_range(5..=20), 1);
+    }
+    for order in &mut s.orders {
+        if rng.random_range(0..4) == 0 {
+            order.due_at = s.config.horizon_end_at;
+            order.without_due_time = true;
+        }
     }
     s
 }

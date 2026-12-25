@@ -90,6 +90,8 @@ pub(crate) fn schedule<'v>(
 struct Candidate<'v> {
     node: &'v NodeKey,
     has_work: bool,
+    // Only for latest_start, an order whose due time is just the end of the horizon.
+    undated: bool,
     // The priority, the latest start, or the work of this and all later operations.
     value: i128,
     due_at: SchedTime,
@@ -141,6 +143,7 @@ fn pick_order<'v>(
         ranked.push(Candidate {
             node,
             has_work,
+            undated: policy == PriorityPolicy::LatestStart && order.without_due_time,
             value,
             due_at: order.due_at,
             sort_key: op_sort_key(view, key),
@@ -149,6 +152,7 @@ fn pick_order<'v>(
     ranked.sort_unstable_by(|a, b| {
         a.has_work
             .cmp(&b.has_work)
+            .then_with(|| a.undated.cmp(&b.undated))
             .then_with(|| match policy {
                 PriorityPolicy::CriticalRatio if !a.has_work => Ordering::Equal,
                 PriorityPolicy::CriticalRatio => {

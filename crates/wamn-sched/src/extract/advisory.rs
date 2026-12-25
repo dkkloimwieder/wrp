@@ -272,6 +272,8 @@ pub(super) async fn load(
                 .map(|at| clock.to_sched(at))
                 .transpose()?
                 .unwrap_or(data.snapshot.config.horizon_end_at),
+            // An order without a date never reaches the engine.
+            without_due_time: false,
             operations,
         };
         data.push(order, faults)?;

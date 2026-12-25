@@ -219,6 +219,7 @@ impl SchedInput<'_, '_> {
                     .map(|at| self.relative(at))
                     .transpose()?,
                 due_at: self.relative(job.due_at)?,
+                without_due_time: false,
                 operations,
             });
         }
@@ -307,6 +308,7 @@ impl SchedInput<'_, '_> {
                 priority: 0,
                 earliest_start_at: earliest,
                 due_at: self.relative(due_at)?,
+                without_due_time: false,
                 operations,
             });
         }
