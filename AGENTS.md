@@ -233,8 +233,10 @@ The repository separates planning, database access, and migrations.
 - `migrations/0018_simulation_cases.sql` creates `sim_case` for the end of each policy in each condition. It adds the speed and `start_data` to `sim_run`.
   If a migration adds a table with start data, add it to `wamn-sim/src/fingerprint.rs`.
 - `migrations/0019_sched_explanation.sql` adds six tables with the explanation of a finite schedule and `explained` with the numbers of holders to `sched_run`. Keep these tables out of `SCHEDULING_RESULTS`, because the read of a whole run has a limit of rows.
-- `migrations/0020_whole_units.sql` adds `whole_units` to `unit_of_measure_type` and the SQL function `open_need`. Use `open_need` for each open need of a job line.
-- `migrations/0021_scrap.sql` adds `scrapped_quantity` to work orders and their operations and two results to `sim_result`.
+- `migrations/0020_whole_units.sql` adds `whole_units` to `unit_of_measure_type` and the SQL function `open_need`.
+- `migrations/0021_scrap.sql` adds `scrapped_quantity` to work orders and their operations, two results to `sim_result` and the SQL function `open_part_need`.
+  Use `open_part_need` for each open need of a job line, not `open_need`. Give its argument `scrapped_before` as a plain column from a `LATERAL` part with `OFFSET 0`. Otherwise PostgreSQL calls it for each line.
+  `start_qty` never changes. The units in work are `start_qty - scrapped_quantity`.
 
 ### Scheduling milestone 3
 
@@ -298,6 +300,7 @@ The rule ids refer to the Pragmatic Rust Guidelines.
 - Take row locks in one fixed order. An MRP coordination transaction (admission, publication, firming, conversion) locks `mrp_planning_control` first. The operational stand-in transactions in `ops.rs` do not take that lock.
 - Lock `sched_planning_control` first for authoritative scheduling admission and publication.
 - Lock rows within each table in ascending UUID order.
+- A build and a loss lock their rows `FOR NO KEY UPDATE` in this order: work order, operations, input lines, unit types, items, reservations, inventory.
 - Convert each quantity to the family base unit during extraction, before aggregation.
 - Keep the foreign keys to demand sources, supply sources and converted order headers. If a source disappears after extraction, let persistence fail.
 - In `validate_result`, reject hard pegs on free stock and planned demand that disagrees with the order type.

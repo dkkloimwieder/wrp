@@ -1124,7 +1124,8 @@ Production order with primary product, quantity, and selected BOM.
 | `bom_id?` | uuid FK → bom.id | Selected reusable BOM, if planned from one |
 | `bom_revision_id?` | uuid FK → bom_revision.id | Selected site-specific BOM revision, if used |
 | `quantity` | numeric | Planned good units |
-| `start_qty` | numeric NOT NULL | Units started, at least `quantity`. The difference is the planned scrap. All operations process this quantity |
+| `start_qty` | numeric NOT NULL | Units started, at least `quantity`. The difference is the planned scrap. This quantity never changes. All operations process it, except for units that an earlier operation lost |
+| `scrapped_quantity` | numeric(18, 6) NOT NULL DEFAULT 0 | Units lost until now, in the unit of the order. The sum of the operations. `quantity <= start_qty - scrapped_quantity` |
 | `built_quantity` | numeric NOT NULL DEFAULT 0 | Cumulative posted `build.completed_quantity`, converted to the work-order UOM; excludes inactive output |
 | `uom_id` | uuid FK → unit_of_measure.id | Production quantity UOM; defaults from item stock UOM |
 | `reference_number?` | text | Business reference |
@@ -1156,6 +1157,7 @@ Planned operation directly owned by a work order.
 | `run_rate?` | numeric | Planned output units per hour |
 | `planned_start_at?` | timestamptz | Planned start of this operation |
 | `planned_end_at?` | timestamptz | Planned end of this operation |
+| `scrapped_quantity` | numeric(18, 6) NOT NULL DEFAULT 0 | Units lost at this operation, in the unit of the work order |
 | `bom_operation_id?` | uuid FK → bom_operation.id | Optional originating BOM operation; NULL for a manually added operation |
 
 **Note:** UQ `(work_order_id, line_number)`. Operations follow one predecessor chain in ascending `line_number`, which need not be consecutive. Resources belong to the work-order site; rerouting may change the planned work center there without changing actual execution. Optionality comes from the BOM when generated but can change on the work order. An optional operation may be omitted during generation or marked `bypassed` later; bypassing satisfies sequencing but is not completion and does not erase past execution/effects. Manually inserted operations use `bom_operation_id = NULL`; populated BOM lineage must belong to the selected revision but does not require identical plan values. `run_rate` (units/hour) is the only stored speed; cycle time is `3600 / run_rate` for positive rates, and may be accepted as input and converted. Setup time is seconds.
@@ -1178,7 +1180,7 @@ Planned input, output, or resource requirement of a WO operation.
 | `demand_pool_id` | uuid FK → demand_pool.id | Ownership pool (defaults to `'common'`) |
 | `expected_quantity?` | numeric | Expected absolute quantity |
 | `consumed_quantity` | numeric NOT NULL DEFAULT 0 | Command-maintained cumulative issued/consumed quantity in line UOM |
-| `quantity_per_unit?` | numeric | Expected ratio |
+| `quantity_per_unit?` | numeric | Need of one started unit with the allowance, in the unit of the line. Conversion fills it if six decimal places are exact |
 | `scrap_allowance_rate` | numeric(7, 6) NOT NULL DEFAULT 0 | Expected scrap allowance markup (`>= 0`; $\text{gross} = \text{net} \times (1 + r)$) |
 | `uom_id?` | uuid FK → unit_of_measure.id | Unit |
 | `inventory_type_id?` | integer FK → inventory_type.id | Output/input stock/WIP class where applicable |

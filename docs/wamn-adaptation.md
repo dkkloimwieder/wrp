@@ -16,6 +16,7 @@ Keep `sched_transfer`, its triggers and `sched_exception_message.sched_transfer_
 Keep the six tables of the explanation, their triggers and the new columns of `sched_run` from [migration 0019](../migrations/0019_sched_explanation.sql).
 Keep the columns and checks from [migration 0011](../migrations/0011_planned_yield.sql). See [planned yield](#planned-yield).
 Keep the column and the function from [migration 0020](../migrations/0020_whole_units.sql). See [whole units](#whole-units).
+Keep the columns, the checks and the function from [migration 0021](../migrations/0021_scrap.sql). See [scrap](#scrap).
 
 The Planning API in `wamn-planning-api` is a stand-in.
 In WAMN, generated operations replace the read calls and the import.
@@ -87,7 +88,7 @@ The migration rewrites `mrp_planned_order` once. It turns off the write guard of
 Give `start_qty` no default in the database. A default hides the missing scrap of a new work order.
 
 Post accepted units to `work_order.built_quantity` and processed units, including scrap, to `production_execution_operation.completed_quantity`.
-An operation with an empty `quantity` processes the `start_qty` of its order.
+An operation with an empty `quantity` processes the `start_qty` of its order, without the units that earlier operations lost.
 MRP and the scheduler convert built units to processed units before they compare the two.
 
 The import accepts older documents without `start_qty`. A new work order then starts `quantity` units.
@@ -102,6 +103,30 @@ With `true`, each stored quantity of an item of this type is a whole number in t
 - `crates/wamn-mrp/src/whole_units.rs` lists all checked columns and the rows that a plan or an action still reads. Add each new column with a quantity of an item.
 - Postings and firming lock the rows of `unit_of_measure_type` and then the rows of `item`, in share mode and in the order of their IDs. A change of the type waits for them.
 - A change of `unit_of_measure.conversion_rate` does not wait for a posting. If it makes a fraction, the next MRP run refuses it.
+
+### Scrap
+
+`work_order.scrapped_quantity` and `work_order_operation.scrapped_quantity` are new. The base catalog has no such columns. Both have the unit of the work order, and the order has the sum of its operations.
+
+`post_scrap` in `wamn_mrp::ops` posts lost units. No HTTP action calls it. One transaction does these steps.
+
+1. Refuse more units than are in process.
+2. Add the units to the operation and to the order. If the order quantity is above the units that are left, reduce it to them.
+3. Post the used parts that the caller names.
+4. Free the reservations above the new needs. Reservations on coming orders become free before those on stock, and the newest first. For the output, the last need loses its units first.
+5. Close an order without units in process.
+
+- A closed order takes no build. If no unit is left, `post_scrap` is the last chance to post used parts. Parts that nobody posts stay in stock.
+- The operation of each used part must be open. Post the parts of an operation before it closes.
+- A loss must be exact with six decimal places in the unit of the work order. Used parts must be exact in the units of the input line, the stock and each partly used reservation. One piece of a carton of 12 is refused, and three pieces are accepted.
+- If the rest of a reservation in pallets or cartons is not exact, the reservation keeps only whole ones. The next reservations keep the rest.
+  After the loss of one unit, a single pallet of 96 pieces is free, because nothing changes the unit of a reservation.
+- The SQL function `open_part_need` gives the open need of a job line. MRP, the postings and the scheduler use it.
+  Its last argument has the units that earlier operations lost. Give this sum as a plain column from a `LATERAL` part with `OFFSET 0`. Otherwise PostgreSQL calls the function for each line, which takes many times as long.
+- Conversion stores the need of one started unit in `work_order_operation_line.quantity_per_unit`. Without this ratio, the need after a loss comes from the rounded need of the conversion.
+  It can then be one part too high for each line, but never too low. This concerns orders converted before migration 0021, ratios such as 1 / 3 and parts below a phantom.
+- The import refuses a work order whose `scrapped_quantity` is not the sum of its operations.
+- A build or a loss locks its rows `FOR NO KEY UPDATE`. So it does not wait for a run that stores its plan. A receipt still locks its purchase line and the releases `FOR UPDATE`.
 
 ## Adapt work center capacity
 

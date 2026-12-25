@@ -139,6 +139,7 @@ Migration 0012 adds `combine_days` to `system_setting` and `mrp_run`. The number
 `ExtractOptions.combine_days` overrides this setting for one run with `Days(n)` or `Item`. With `None`, read the system setting.
 Migration 0013 adds the inputs and the result of the standard cost (section 4.6). MRP does not read them.
 Migration 0020 adds `whole_units` to `unit_of_measure_type` for items that nobody can split (section 4.1).
+Migration 0021 adds `scrapped_quantity` to `work_order` and `work_order_operation` (section 4.2).
 
 ```sql
 ALTER TABLE system_setting
@@ -958,6 +959,13 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
      Sum all operations, round the total days half-up to nine decimal places, then round up once to whole days.
      `remaining_run_days = ceil(round_half_up(sum((setup_time + q * 3600 / run_rate) / day_s), 9))`.
    * In the line unit, compute `remaining = max(0, expected * (1 + scrap) - consumed)`. Apply `scrap_allowance_rate` once to `expected_quantity` before subtracting actual `consumed_quantity`. Convert the balance to base units, then round half-up once to 6 decimal places. For an item with whole units, round up to a whole number instead. With 4 expected, an allowance of 2 percent and 2 consumed, 3 are open.
+   * Lost units reduce the supply and the needs of a work order. `start_qty` never changes. The supply is `quantity - built_quantity`.
+     After each loss, `quantity` is the smaller of `quantity` and `start_qty - scrapped_quantity`. So the planned loss is used first. With 100 units started and 95 good ones planned, 3 lost units keep 95 and 8 lost units give 92.
+     The next run plans only the missing units.
+   * Units that an earlier operation lost need no parts at this operation. The units of an input line are `start_qty` minus the units lost at operations with a lower line number.
+     If `quantity_per_unit` still gives the expected quantity of all started units, the need is `quantity_per_unit * units - consumed`. Otherwise it is `expected * (1 + scrap) * units / start_qty - consumed`.
+     Round it once as above. It is never below zero.
+     Example: 100 units start, and 8 are lost at operation 10. Operation 20 needs 2 motors for each unit with an allowance of 2 percent. The need is 187.68, so 188 motors.
    * Material can be issued in advance. Once all gross input is issued, remaining input is zero even with unfinished output. If the original gross requirement rounds to a positive base quantity and the remaining balance rounds to zero, treat the input as exhausted. Never infer consumption from remaining output. Record additional requirements explicitly.
    * Reject incompatible units on every retained outstanding input, including required future dependency chains. Identify the work order, operation and input line.
 4. **Orders, Releases, Transfers & Firm Planned Orders:**
@@ -1062,6 +1070,9 @@ The extra centers do not bring in unrelated orders.
 2. For each open operation, convert progress to base units. Use the order's `start_qty` if the operation has no target.
    A completed quantity counts processed units, including scrap. Built output counts good units.
    Convert built output with `built_quantity * start_qty / quantity`, truncated at six decimal places. If `quantity` is 0, keep built output unchanged.
+   For an order with lost units, use `start_qty - scrapped_quantity` in place of `start_qty` and add the units lost at this operation or later.
+   Also take the units lost at earlier operations from the target. Example: 100 units start, 8 are lost at operation 10 and 46 of 92 are built. Both operations have 46 units left.
+   The stored days of a converted order stay valid after a loss. A loss at any operation means that the order has started.
    Subtract the larger of converted built output and total completed quantity from the target. Treat a negative remainder as zero.
    Count a running operation once. Include setup only when the operation has no progress and does not run.
    For a started order, fill each operation's stored days from last to first with its remaining seconds.
@@ -1668,6 +1679,8 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
      * Assign unmatched frozen inputs, including phantom leaves, to the first active operation.
        Retain traceability to the frozen firm planned order line and disclose the fallback
        assignment. At adoption, WAMN must enforce work-center site membership.
+     * Store the need of one started unit with its allowance in `quantity_per_unit` of the input line, because the frozen quantity is rounded already.
+       Leave the field empty for a part below a phantom and for a ratio that needs more than six decimal places. Also leave it empty after a change of the BOM line that no longer gives the frozen quantity.
      * Preserve frozen receiving time where available. If operational processing changes availability at conversion, report the frozen and new availability dates to the planner.
 
 ### 4.6 Standard Cost (`cost-core`)

@@ -595,7 +595,7 @@ curl -fsS "$api/mrp/table/mrp_planned_order?order_type=transfer&limit=5" | jq '.
 `GET /api/demo/catalog` accepts two percentages for the [simulation](#simulate-the-factory). Supply each one at most once.
 
 - `yield_pct` sets the planned yield of every make source. Use a number above 0 and at most 100 with up to six decimal places. The default is 100.
-- `scrap_allowance_pct` sets the scrap allowance of every BOM line. Use a number from 0 to 100 with up to four decimal places. The default is 0.
+- `scrap_allowance_pct` sets the scrap allowance of each BOM line with a bought component. The planned yield covers the loss of made parts. Use a number from 0 to 100 with up to four decimal places. The default is 0.
 
 The unit type of the demo has [whole units](#use-whole-units). MRP rounds the units started of each order up and its good units down. It rounds the part need of each order line up.
 The yield must be at least 50 with `max_order_factor` 1 and at least 10 with `max_order_factor` 5. A lower value returns HTTP 422.
@@ -865,6 +865,17 @@ If stored quantities of the type have fractions, the service refuses `true` with
 Closed and cancelled orders do not count, because no plan reads them. Shipped units of closed sales lines count, because they use up the forecast. `false` is always possible.
 If a published plan is older than the change, firming a planned order with a fraction returns HTTP 409. Run MRP again and firm the new order.
 
+### Post scrap
+
+The library function `wamn_mrp::ops::post_scrap` posts units that an operation of a work order lost. No HTTP call posts scrap, as for builds and receipts.
+
+- The planned loss is used first. An order starts 100 units for 95 good ones. With 3 lost units it keeps 95. With 8 it has 92.
+- Later operations then need parts and hours for fewer units. Reservations above the new need become free.
+- If no unit is left, the order closes. The next MRP run plans only the missing units.
+
+An import can also set `scrapped_quantity`. The value of the work order must be the sum of its operations. Otherwise the service returns HTTP 422 and names the order.
+See the [adaptation notes](docs/wamn-adaptation.md#scrap) for the rules.
+
 ### Calculate the standard cost
 
 The standard cost is the expected cost of one base unit of an item at a site.
@@ -1085,7 +1096,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0018](migrations/0018_simulation_cases.sql) creates `sim_case` and adds the start of the calculation, its speed and the checksums of the start data to `sim_run`.
 - [0019](migrations/0019_sched_explanation.sql) creates `sched_start_reason`, `sched_gap`, `sched_center_day`, `sched_sale`, `sched_holder` and `sched_holder_sale` with the explanation of a finite schedule. It adds `explained` and five numbers of holders to `sched_run`.
 - [0020](migrations/0020_whole_units.sql) adds `whole_units` to `unit_of_measure_type` and the function `open_need`, which rounds the open need of a job.
-- [0021](migrations/0021_scrap.sql) adds `scrapped_quantity` to work orders and their operations and `scrapped_value` and `reduced_orders` to `sim_result`.
+- [0021](migrations/0021_scrap.sql) adds `scrapped_quantity` to work orders and their operations and `scrapped_value` and `reduced_orders` to `sim_result`. The function `open_part_need` gives the open need of a job after a loss.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.
@@ -1150,7 +1161,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   Good units round up at six decimal places, so the lots always cover the need. For an item with whole units, the good units of each lot round down, and MRP starts enough lots.
   If a maximum splits the need, the last lots start a few millionths less. Together the lots then exceed the need by at most one millionth.
   A minimum or a multiple can add more. Fixed batches keep their size.
-  An order keeps both quantities after an edit of its source. A phantom item needs a yield of 100.
+  An order keeps both quantities after an edit of its source. Only [lost units](#post-scrap) reduce `quantity`, and `start_qty` never changes. A phantom item needs a yield of 100.
 - Source priority. With capacity on, a make source qualifies as on time if all lots finish goods processing by the need or refill day.
   For other sources and runs, every required release must fall on or after the first day the time fence allows.
   For safety stock refills, every lot must also finish processing by the original refill day.
@@ -1617,7 +1628,7 @@ The MRP document or an explicit user decision sets these rules.
 | 32a | Stable ties | For tied requirements and receipts, the planner sorts existing work, transfer, purchase and firm planned orders by UUIDv7 in creation order. New lots follow in planning sequence. Sales and forecasts keep their business keys. | allocation |
 | 32b | Firm planned order ties | Firming and conversion each assign new IDs, so ties follow the creation time of the new orders. If lots are firmed or converted out of planning sequence, ties can change once at firming and again at conversion. Within a firm planned order, the planner sorts frozen lines by line number. | allocation, firm planned orders |
 | 33 | Boundary dates | Extraction schedules from the display boundary and the next day, carrying both bounds and each POQ extension through parent routes. The cutoff includes the first bound and all dates before the second bound. | dates, quantities |
-| 34 | Partial consumption | In the line unit, remaining input equals `max(0, expected_quantity × (1 + scrap_allowance_rate) - consumed_quantity)`. Extraction converts this balance to base units and rounds half-up once to six places, or up to a whole number for an item with whole units. Exhaustion of a previously representable gross input leaves zero demand even with unfinished output. | quantities |
+| 34 | Partial consumption | In the line unit, remaining input equals `max(0, expected_quantity × (1 + scrap_allowance_rate) - consumed_quantity)`. Extraction converts this balance to base units and rounds half-up once to six places, or up to a whole number for an item with whole units. Exhaustion of a previously representable gross input leaves zero demand even with unfinished output. Units that an earlier operation lost need no input. | quantities |
 | 35 | Incompatible units | Extraction rejects incompatible units on retained outstanding inputs and identifies the work order, operation and input line. This includes future inputs with allocation references and every required level of a future dependency chain. | quantities, coverage, allocation |
 | 36a | Run control | Successful simulations use `completed`, and all sites share one database timezone. Release statuses cannot mean both open and closed. | dates, coverage |
 | 37 | Snapshot firming | Under v2.3, firming uses the published snapshot without revalidating live demand. Cancellation after publication does not prevent a planner from firming the order, and the next run reflects the change. | firm planned orders |

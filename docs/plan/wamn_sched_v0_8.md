@@ -100,6 +100,7 @@ into UTC [start_at, end_at) intervals      SchedError>
      The operation status codes `started`, `in_progress` and `closed` show progress. The `open` flag only controls whether the scheduler can plan a step.
      Count any positive built or completed quantity and any operation execution that started or ended by `snapshot_at`.
      Also count a positive `consumed_quantity` on any input line, even if the line has no remaining demand.
+     Lost units at any operation also show progress.
      A planned date, a cancellation or a bypass alone does not show progress.
 
    * **Command line and API.** Use `wamn-sched run --mrp-run ID --material on --max-days-early 2` to allow up to two days.
@@ -116,6 +117,7 @@ into UTC [start_at, end_at) intervals      SchedError>
    * **Work order inputs.** MRP and scheduling use the same calculation for the remaining quantity on an open input line with an item. Lines without an item, such as labor, require no material. MRP checks the ratio on every open input line. Scheduling checks it only on operations the extractor keeps (§2, point 10).
 
      Compute `gross = expected_quantity × (1 + scrap_allowance_rate)` in the line unit. If `consumed_quantity` reaches or exceeds `gross`, the input is used up. Otherwise convert the balance to the base unit and round half-up once to six decimal places. For an item with whole units, round up to a whole number instead, as MRP does.
+     Units that an earlier operation lost need no parts at this operation. The SQL function `open_part_need` has the rule of section 4.2 of the MRP document for both.
 
      `remaining = round((gross - consumed_quantity) × conversion_rate, 6)`
 
@@ -131,7 +133,7 @@ into UTC [start_at, end_at) intervals      SchedError>
 
    * **Ejected supply.** The extractor checks for an ejected supply order before it checks the peg for uncertainty. For an ejected supply, it sets `MaterialStatus::UnknownBlocked` on the waiting operation. It adds no precedence edge or `ReadyAt` date for that peg. With material constraints on, this blocks the operation. When the engine reports `material_unavailable`, `wamn-sched` appends one sentence to the stored reason. It names each ejected supply order or transfer once, in durable key order.
 
-   * **External supply.** An uncertain peg to a purchase receipt, goods in transit or any other supply outside the snapshot sets `UnknownBlocked`. A cancelled firm planned order also sets `UnknownBlocked`. For each certain external peg with an `effective_avail_date`, use `sched_site_policy.receiving_cutoff_time` on that date in the planning time zone. The cutoff defaults to midnight. The latest of these times gives `external_material_ready_at`. Only certain, usable stock on hand can supply an operation without an `effective_avail_date`.
+   * **External supply.** An uncertain peg to a purchase receipt, goods in transit or any other supply outside the snapshot sets `UnknownBlocked`. A cancelled firm planned order also sets `UnknownBlocked`. So does a peg to a work order that is not open any more, if the order built fewer units than the MRP run pegged to it. With material checks on, the operation then waits with the message `material_unavailable` until MRP runs again. The built units also contain units from before the MRP run, so a partly built order can still give the date of the peg. For each certain external peg with an `effective_avail_date`, use `sched_site_policy.receiving_cutoff_time` on that date in the planning time zone. The cutoff defaults to midnight. The latest of these times gives `external_material_ready_at`. Only certain, usable stock on hand can supply an operation without an `effective_avail_date`.
      Dated stock must wait for the receiving cutoff on that date.
      For any other external supply without a date, the extractor sets `UnknownBlocked` even if `supply_uncertain` is false.
      With material checks on, the operation stays unscheduled. This rule also applies when `max_days_early` is zero.
