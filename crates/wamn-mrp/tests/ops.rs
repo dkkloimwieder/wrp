@@ -1890,3 +1890,125 @@ async fn build_preserves_stock_reserved_for_another_demand(pool: PgPool) -> Test
     );
     Ok(())
 }
+
+async fn set_whole_units(pool: &PgPool) -> sqlx::Result<()> {
+    sqlx::query("UPDATE unit_of_measure_type SET whole_units = true")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Checks a refusal by its text and that it changes no row.
+async fn refused_fraction<T: std::fmt::Debug>(
+    pool: &PgPool,
+    before: &str,
+    result: Result<T, Error>,
+    text: &str,
+) -> TestResult {
+    assert!(
+        result.as_ref().is_err_and(Error::is_fraction),
+        "unexpected result {result:?}"
+    );
+    let message = result.err().map(|e| e.to_string()).unwrap_or_default();
+    assert_eq!(message.lines().next(), Some(text));
+    assert_eq!(posting_rows(pool).await?, before);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_receipt_of_a_whole_item_can_use_half_a_dozen_but_no_fraction(
+    pool: PgPool,
+) -> TestResult {
+    let p = purchase(&pool).await?;
+    set_whole_units(&pool).await?;
+    let before = posting_rows(&pool).await?;
+    let mut request = p.receipt(1);
+    request.quantity = Decimal::new(25, 1);
+    let result = receive_po_line(&pool, request.clone()).await;
+    let text = "quantity: test-PO-10 has 2.5 test-units-each, but item test-motor has whole units.";
+    refused_fraction(&pool, &before, result, text).await?;
+    request.uom_id = p.f.case;
+    request.quantity = Decimal::new(3, 1);
+    let result = receive_po_line(&pool, request.clone()).await;
+    let text = "quantity: test-PO-10 has 0.3 test-units-case, which is 3.6 test-units-each, \
+                but item test-motor has whole units.";
+    refused_fraction(&pool, &before, result, text).await?;
+    let line: Decimal = sqlx::query_scalar("SELECT received_quantity FROM purchase_order_line")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(line, Decimal::ZERO);
+
+    request.quantity = Decimal::new(5, 1);
+    let posted = receive_po_line(&pool, request).await?;
+    assert_eq!(
+        balances(&pool, &posted.inventory_id).await?,
+        (6.into(), 6.into())
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_build_of_whole_items_refuses_each_fraction(pool: PgPool) -> TestResult {
+    let a = assembly(&pool).await?;
+    set_whole_units(&pool).await?;
+    let before = posting_rows(&pool).await?;
+    let mut request = a.request.clone();
+    request.completed_quantity = Decimal::new(15, 1);
+    let text = "completed_quantity: test-WO has 1.5 test-units-each, \
+                but item test-assembly has whole units.";
+    let result = post_build(&pool, request).await;
+    refused_fraction(&pool, &before, result, text).await?;
+    let mut request = a.request.clone();
+    request.consumptions[0].quantity = Decimal::new(7, 2);
+    let text = "consumed_quantity: test-WO-10-10 has 0.07 test-units-each, \
+                but item test-motor has whole units.";
+    let result = post_build(&pool, request).await;
+    refused_fraction(&pool, &before, result, text).await?;
+    post_build(&pool, a.request).await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_change_of_the_unit_type_waits_for_a_running_receipt(pool: PgPool) -> TestResult {
+    let p = purchase(&pool).await?;
+    let mut request = p.receipt(1);
+    request.quantity = Decimal::new(25, 1);
+    // The receipt writes its header after it read the unit type.
+    let mut blocker = pool.begin().await?;
+    sqlx::query("LOCK TABLE receipt IN SHARE MODE")
+        .execute(&mut *blocker)
+        .await?;
+    let posting = tokio::spawn({
+        let pool = pool.clone();
+        async move { receive_po_line(&pool, request).await }
+    });
+    wait_for_locks(&pool, 1).await?;
+    let change = tokio::spawn({
+        let pool = pool.clone();
+        async move { set_whole_units(&pool).await }
+    });
+    wait_for_locks(&pool, 2).await?;
+    blocker.rollback().await?;
+    posting.await??;
+    change.await??;
+    Ok(())
+}
+
+async fn wait_for_locks(pool: &PgPool, expected: i64) -> TestResult {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(pool)
+            .await?;
+            if waiting == expected {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}

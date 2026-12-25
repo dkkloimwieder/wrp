@@ -761,6 +761,9 @@ const STANDARD_LOT: &str = "Units started in a normal lot, as a positive decimal
 fn record_rule(table: &str, field: &str) -> Value {
     match (table, field) {
         ("item", "unit_cost") => json!({"description":UNIT_COST}),
+        ("unit_of_measure_type", "whole_units") => {
+            json!({"description":"With true, each quantity of an item of this type is a whole number in the base unit. Half a dozen is 6 each and valid. The import, the edits and the postings then refuse fractions."})
+        }
         ("work_center", "labor_rate" | "overhead_rate") => json!({"description":HOURLY_RATE}),
         ("work_center", "capacity_limit_pct") => {
             json!({"description":"Decimal string from 1 to 100. Null uses the system setting."})
@@ -839,6 +842,11 @@ fn record_edits(paths: &mut Value, schemas: &mut Value) {
             } else {
                 CHECK.to_owned()
             };
+        if table == "unit_of_measure_type" {
+            checks = format!(
+                "The value true returns 422 while stored quantities of this type have fractions. The message names the first ten and gives their number. Only records that a plan or an action still reads count, so closed and canceled orders do not. Shipped units of closed sales lines do. The value false is always possible. {checks}"
+            );
+        }
         if table == "work_center" {
             checks += " An edit of the two rates alone runs no planning check.";
         }
@@ -1180,7 +1188,7 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     }, {
         "in":"query","name":"yield_pct",
         "schema":{"type":"string","default":"100"},
-        "description":"Planned yield of every make source, as a decimal number above 0 and at most 100 with up to six decimal places. If this parameter or scrap_allowance_pct has another value than its default, every source gets order_multiple 1. Lots then start whole units."
+        "description":"Planned yield of every make source, as a decimal number above 0 and at most 100 with up to six decimal places. The unit type of the demo has whole units, so MRP rounds the units started up and the good units down."
     }, {
         "in":"query","name":"scrap_allowance_pct",
         "schema":{"type":"string","default":"0"},

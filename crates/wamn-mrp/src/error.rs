@@ -59,6 +59,12 @@ enum ErrorType {
     Pool,
     #[error("quantity must be positive and representable in the posting units{0}")]
     Quantity(String),
+    #[error("{0}")]
+    Fraction(String),
+    #[error(
+        "Planned order {0} has the {1}, which now has whole units. Run MRP again and firm the new order."
+    )]
+    FractionalPlan(uuid::Uuid, String),
     #[error("invalid planning timezone {0:?}")]
     Timezone(String),
     #[error("site {0} has no working calendar")]
@@ -218,6 +224,18 @@ pub(crate) fn posting_quantity(context: impl fmt::Display) -> Error {
     capture(ErrorType::Quantity(format!(" ({context})")))
 }
 
+pub(crate) fn fraction(field: &str, refusal: impl fmt::Display) -> Error {
+    capture(ErrorType::Fraction(format!("{field}: {refusal}")))
+}
+
+pub(crate) fn fractional_plan(order: uuid::Uuid, found: &crate::whole_units::Fraction) -> Error {
+    let quantity = format!(
+        "{} {} for item {}",
+        found.column, found.quantity, found.item
+    );
+    capture(ErrorType::FractionalPlan(order, quantity))
+}
+
 pub(crate) fn timezone(name: &str) -> Error {
     capture(ErrorType::Timezone(name.into()))
 }
@@ -375,6 +393,14 @@ impl Error {
     /// Returns whether a quantity was invalid or outside the supported precision.
     pub fn is_invalid_quantity(&self) -> bool {
         matches!(self.error_type, ErrorType::Quantity(_))
+    }
+    /// Returns whether a posting had a fraction of a unit for an item with whole units.
+    pub fn is_fraction(&self) -> bool {
+        matches!(self.error_type, ErrorType::Fraction(_))
+    }
+    /// Returns whether a planned order has fractions for an item that has whole units now.
+    pub fn is_fractional_plan(&self) -> bool {
+        matches!(self.error_type, ErrorType::FractionalPlan(..))
     }
     /// Returns whether PostgreSQL rejected the planning timezone.
     pub fn is_invalid_timezone(&self) -> bool {

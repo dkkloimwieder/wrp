@@ -9,7 +9,7 @@ use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::{Error, error};
+use crate::{Error, error, whole_units};
 
 /// A firm planned order and the outcome of the call that returned it.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -77,7 +77,9 @@ pub struct FirmPlannedOrder {
 /// # Errors
 ///
 /// A first claim can fail with [an unknown ID](Error::is_unknown_id) or
-/// [a stale planned order](Error::is_stale_planned_order). Database failures also propagate.
+/// [a stale planned order](Error::is_stale_planned_order). It also fails with
+/// [a fractional plan](Error::is_fractional_plan) if the item or one of its parts got whole
+/// units after the run. Database failures also propagate.
 pub async fn firm_planned_order(
     pool: &PgPool,
     planned_order_id: Uuid,
@@ -132,6 +134,7 @@ pub async fn firm_planned_order(
     if firm_planned_order.order_type != "purchase" {
         freeze_lines(&mut tx, &firm_planned_order).await?;
     }
+    whole_units::check_firm_order(&mut tx, firm_planned_order.id).await?;
     // A late lot has no hours, so the next run looks for free hours for the firm order.
     // A plan of an older version can have hours for a past due lot. They overlap the hours
     // of other lots, so leave them out.

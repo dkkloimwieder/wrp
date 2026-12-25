@@ -54,6 +54,7 @@ impl From<wamn_mrp::Error> for Error {
         } else if error.is_run_in_progress()
             || error.is_stale_planned_order()
             || error.is_cancelled_firm_planned_order()
+            || error.is_fractional_plan()
         {
             Error::new(StatusCode::CONFLICT, message(&error))
         } else if error.is_internal_invariant() {
@@ -63,6 +64,7 @@ impl From<wamn_mrp::Error> for Error {
             || error.is_invalid_timezone()
             || error.is_unknown_id()
             || error.is_invalid_quantity()
+            || error.is_fraction()
             || error.is_wrong_uom()
             || error.is_missing_calendar()
             || error.is_zero_capacity()

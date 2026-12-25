@@ -4,6 +4,8 @@
 //! then any work order inputs referenced by the new reservations.
 //! Builds lock the work order, its operation lines and downstream input lines
 //! together, allocation lines, then source inventory.
+//! Both lock the unit types of their items right after the lines of the order, so a
+//! change to whole units waits for the posting.
 //! Each set is locked in ID order. Rollover locks allocation headers in ID order
 //! before assigning new line numbers. Demand priority uses need dates in the
 //! planning timezone, then creation timestamp and ID. Work inputs use the
@@ -28,7 +30,7 @@ use rust_decimal::Decimal;
 use sqlx::{FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::{Error, Reservation, error};
+use crate::{Error, Reservation, error, whole_units};
 
 /// One physical receipt against a purchase line.
 #[derive(Debug, Clone)]
@@ -117,6 +119,7 @@ pub struct BuildOutcome {
 #[derive(FromRow)]
 struct Order {
     id: Uuid,
+    number: String,
     site_location_id: Uuid,
     item_id: Uuid,
     demand_pool_id: Uuid,
@@ -124,20 +127,37 @@ struct Order {
     open: bool,
 }
 
-async fn rate(db: &mut PgConnection, item: Uuid, unit: Uuid) -> Result<Decimal, Error> {
-    let (compatible, rate): (bool, Decimal) = sqlx::query_as(
-        "SELECT i.uom_type_id = u.uom_type_id, u.conversion_rate
-         FROM item i CROSS JOIN unit_of_measure u WHERE i.id = $1 AND u.id = $2",
+#[derive(FromRow)]
+struct Unit {
+    compatible: bool,
+    conversion_rate: Decimal,
+    code: String,
+    base_code: String,
+    item_number: String,
+    whole_units: bool,
+}
+
+async fn load_unit(db: &mut PgConnection, item: Uuid, unit: Uuid) -> Result<Unit, Error> {
+    let found: Unit = sqlx::query_as(
+        "SELECT i.uom_type_id = u.uom_type_id AS compatible, u.conversion_rate, u.code,
+                coalesce(b.code, 'base units') AS base_code, i.number AS item_number, y.whole_units
+         FROM item i JOIN unit_of_measure_type y ON y.id = i.uom_type_id
+         LEFT JOIN unit_of_measure b ON b.uom_type_id = y.id AND b.base
+         CROSS JOIN unit_of_measure u WHERE i.id = $1 AND u.id = $2",
     )
     .bind(item)
     .bind(unit)
     .fetch_optional(db)
     .await?
     .ok_or_else(|| error::unknown("unit", unit))?;
-    if !compatible {
+    if !found.compatible {
         return Err(error::wrong_uom());
     }
-    Ok(rate)
+    Ok(found)
+}
+
+async fn rate(db: &mut PgConnection, item: Uuid, unit: Uuid) -> Result<Decimal, Error> {
+    Ok(load_unit(db, item, unit).await?.conversion_rate)
 }
 
 fn exact_quantity(qty: Decimal, rate: Decimal) -> Option<Decimal> {
@@ -163,20 +183,41 @@ fn in_unit(
     })
 }
 
+// The record and the field that a refusal of a posted quantity names.
+struct Posted<'a> {
+    id: Uuid,
+    number: &'a str,
+    field: &'static str,
+}
+
+// Each posted quantity comes through here, so no fraction of a whole item gets in.
+// The caller has locked the unit type of the item.
 async fn posting_quantity(
     db: &mut PgConnection,
-    record: Uuid,
+    record: Posted<'_>,
     item: Uuid,
     qty: Decimal,
     unit: Uuid,
 ) -> Result<Decimal, Error> {
     let invalid = || {
         error::posting_quantity(format_args!(
-            "record {record}, quantity {qty} in unit {unit}"
+            "record {}, quantity {qty} in unit {unit}",
+            record.id
         ))
     };
     exact_quantity(qty, Decimal::ONE).ok_or_else(invalid)?;
-    crate::exact_base_quantity(qty, rate(db, item, unit).await?).map_err(|_| invalid())
+    let found = load_unit(db, item, unit).await?;
+    let base = crate::exact_base_quantity(qty, found.conversion_rate).map_err(|_| invalid())?;
+    if found.whole_units && !base.fract().is_zero() {
+        let reason = whole_units::refusal(
+            record.number,
+            &found.item_number,
+            (&qty.normalize().to_string(), &found.code),
+            (&base.normalize().to_string(), &found.base_code),
+        );
+        return Err(error::fraction(record.field, reason));
+    }
+    Ok(base)
 }
 
 async fn new_stock(
@@ -238,7 +279,7 @@ pub async fn receive_po_line(
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
     let order: Order = sqlx::query_as(
-        "SELECT p.id, p.site_location_id, l.item_id, l.demand_pool_id, l.uom_id,
+        "SELECT p.id, l.number, p.site_location_id, l.item_id, l.demand_pool_id, l.uom_id,
                 ps.open AND ls.open AS open
          FROM purchase_order_line l JOIN purchase_order p ON p.id = l.purchase_order_id
          JOIN purchase_order_status ps ON ps.id = p.status_id
@@ -252,9 +293,14 @@ pub async fn receive_po_line(
     if !order.open {
         return Err(error::closed("purchase order or line"));
     }
+    whole_units::lock_types(&mut tx, &[order.item_id]).await?;
     let qty = posting_quantity(
         &mut tx,
-        request.line_id,
+        Posted {
+            id: request.line_id,
+            number: &order.number,
+            field: "quantity",
+        },
         order.item_id,
         request.quantity,
         request.uom_id,
@@ -713,7 +759,7 @@ pub async fn post_build(pool: &PgPool, request: PostBuild) -> Result<BuildOutcom
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
     let order: Order = sqlx::query_as(
-        "SELECT w.id, w.site_location_id, w.item_id, w.demand_pool_id, w.uom_id, s.open
+        "SELECT w.id, w.number, w.site_location_id, w.item_id, w.demand_pool_id, w.uom_id, s.open
          FROM work_order w JOIN work_order_status s ON s.id = w.status_id
          WHERE w.id = $1 FOR UPDATE OF w",
     )
@@ -738,6 +784,19 @@ pub async fn post_build(pool: &PgPool, request: PostBuild) -> Result<BuildOutcom
     .bind(order.id)
     .execute(&mut *tx)
     .await?;
+    let inputs: Vec<_> = request
+        .consumptions
+        .iter()
+        .map(|c| c.input_line_id)
+        .collect();
+    let mut items: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT item_id FROM work_order_operation_line WHERE id = ANY($1) AND item_id IS NOT NULL",
+    )
+    .bind(inputs)
+    .fetch_all(&mut *tx)
+    .await?;
+    items.push(order.item_id);
+    whole_units::lock_types(&mut tx, &items).await?;
     let groups = group_consumptions(&mut tx, order.id, request.consumptions).await?;
     let stock: Vec<_> = groups.iter().map(|c| c.inventory_id.clone()).collect();
     let at = request.completed_at;
@@ -756,7 +815,11 @@ pub async fn post_build(pool: &PgPool, request: PostBuild) -> Result<BuildOutcom
 
     let qty = posting_quantity(
         &mut tx,
-        order.id,
+        Posted {
+            id: order.id,
+            number: &order.number,
+            field: "completed_quantity",
+        },
         order.item_id,
         request.completed_quantity,
         request.uom_id,
@@ -798,6 +861,7 @@ pub async fn post_build(pool: &PgPool, request: PostBuild) -> Result<BuildOutcom
 
 #[derive(FromRow)]
 struct Input {
+    number: String,
     item_id: Uuid,
     demand_pool_id: Uuid,
     uom_id: Uuid,
@@ -839,7 +903,12 @@ async fn group_consumptions(
         let input = load_input(db, order_id, input_line_id).await?;
         let mut base_qty = Decimal::ZERO;
         for (unit, quantity) in amounts {
-            let qty = posting_quantity(db, input_line_id, input.item_id, quantity, unit).await?;
+            let record = Posted {
+                id: input_line_id,
+                number: &input.number,
+                field: "consumed_quantity",
+            };
+            let qty = posting_quantity(db, record, input.item_id, quantity, unit).await?;
             base_qty = qty::checked_add(base_qty, qty).map_err(|_| {
                 error::posting_quantity(format_args!(
                     "work order input {input_line_id}, inventory {inventory_id}, {base_qty} + {qty} base units"
@@ -862,7 +931,7 @@ async fn load_input(
     input_line_id: Uuid,
 ) -> Result<Input, Error> {
     let input: Input = sqlx::query_as(
-        "SELECT l.item_id, l.demand_pool_id, l.uom_id,
+        "SELECT l.number, l.item_id, l.demand_pool_id, l.uom_id,
                 s.open AND os.open AS open
          FROM work_order_operation_line l
          JOIN work_order_operation o ON o.id = l.work_order_operation_id

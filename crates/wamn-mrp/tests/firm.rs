@@ -821,3 +821,56 @@ async fn fenced_receipt_stays_in_the_calculation_horizon_after_firming(pool: PgP
     assert_eq!(peg.effective_avail_date, Some(day(10)));
     Ok(())
 }
+
+async fn set_whole_units(pool: &PgPool, whole: bool) -> sqlx::Result<()> {
+    sqlx::query("UPDATE unit_of_measure_type SET whole_units = $1")
+        .bind(whole)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Plans 4 pumps with 4.07 motors before the item gets whole units.
+async fn fractional_plan(pool: &PgPool) -> TestResult<(Uuid, Uuid)> {
+    let f = Fixture::new(pool.clone()).await?;
+    let pump = f.item("pump").await?;
+    let motor = f.item("motor").await?;
+    f.buy(motor, 1).await?;
+    let bom = f.bom("pump-bom", pump).await?;
+    f.component(bom, 1, motor, 1, Decimal::new(175, 4)).await?;
+    f.make(pump, bom, 3).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, pump, 4, 0, 10)
+        .await?;
+    let run_id = published(pool).await?;
+    Ok((
+        planned_order(pool, run_id, pump).await?,
+        planned_order(pool, run_id, motor).await?,
+    ))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_old_plan_with_fractions_cannot_be_firmed_for_whole_items(pool: PgPool) -> TestResult {
+    let (job, purchase) = fractional_plan(&pool).await?;
+    set_whole_units(&pool, true).await?;
+    let before = totals(&pool).await?;
+    // The job has 4 units, but one of its parts has a fraction.
+    for id in [purchase, job] {
+        let result = firm_planned_order(&pool, id).await;
+        assert!(
+            result.as_ref().is_err_and(|e| e.is_fractional_plan()),
+            "{result:?}"
+        );
+        let message = result.err().map(|e| e.to_string()).unwrap_or_default();
+        let text = format!(
+            "Planned order {id} has the quantity 4.07 for item test-motor, which now has whole \
+             units. Run MRP again and firm the new order."
+        );
+        assert_eq!(message.lines().next(), Some(text.as_str()));
+        assert_eq!(totals(&pool).await?, before);
+    }
+    set_whole_units(&pool, false).await?;
+    for id in [purchase, job] {
+        assert!(firm_planned_order(&pool, id).await?.created);
+    }
+    Ok(())
+}

@@ -17,13 +17,14 @@ use rust_decimal::Decimal;
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use uuid::Uuid;
+use wamn_mrp::whole_units;
 
 use super::{
     Batch, Row, RowError, catalog,
     catalog::Table,
     edit::{KeyPath, import_key_taken, path_key, unknown},
     lock,
-    records::{COST_FIELDS, Insert, RECORDS, Record},
+    records::{COST_FIELDS, Insert, RECORDS, Record, UNIT_TYPE},
     resolve, write,
 };
 use crate::{
@@ -104,6 +105,9 @@ async fn change(pool: &PgPool, record: &Record, key: Option<Row>, input: Option<
     let now = Utc::now();
     let mut attempt = tx.begin().await?;
     apply(&mut attempt, record, table, &key, row.as_ref()).await?;
+    if record.table == UNIT_TYPE {
+        check_fractions(&mut attempt, &key).await?;
+    }
     let after = if only_costs {
         Vec::new()
     } else {
@@ -137,6 +141,30 @@ async fn change(pool: &PgPool, record: &Record, key: Option<Row>, input: Option<
     let saved = result.ok_or_else(|| unknown(record.table))?;
     tx.commit().await?;
     Ok(Json(saved.into()))
+}
+
+// The row lock of the type makes this check wait for running postings and firming.
+// They share the lock until they commit, so the check reads what they wrote.
+async fn check_fractions(db: &mut PgConnection, key: &Row) -> Result<(), Error> {
+    let id = key.get("id").and_then(Value::as_str);
+    let found = whole_units::fractions(db, None).await?;
+    let own: Vec<_> = found
+        .iter()
+        .filter(|f| f.counts)
+        .filter(|f| {
+            f.links
+                .iter()
+                .any(|l| l.table == UNIT_TYPE && Some(l.id.as_str()) == id)
+        })
+        .collect();
+    if own.is_empty() {
+        return Ok(());
+    }
+    Err(refuse(
+        UNIT_TYPE,
+        "whole_units",
+        whole_units::describe(&own),
+    ))
 }
 
 fn filter(record: &Record) -> String {

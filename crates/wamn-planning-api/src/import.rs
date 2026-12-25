@@ -11,6 +11,7 @@ use axum::{Json, extract::State};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sqlx::{AssertSqlSafe, PgPool};
+use wamn_mrp::whole_units::{self, Fraction};
 
 use crate::{
     error::{Error, JsonBody, RowError},
@@ -129,6 +130,9 @@ pub(crate) async fn apply(
         let count = write::merge(&mut tx, &name, &tables[&name], batch, &mut errors).await?;
         counts.insert(name, count);
     }
+    if errors.is_empty() {
+        errors = fractions(&mut tx, &batches).await?;
+    }
     if !errors.is_empty() {
         return Ok(Err(errors));
     }
@@ -143,6 +147,67 @@ pub(crate) async fn apply(
         }
     }
     Ok(Ok(counts))
+}
+
+/// Returns the ID of a resolved row in the form of [`whole_units::Link`].
+fn row_id(name: &str, row: &Row) -> Option<String> {
+    let id = |field| row.get(field).and_then(Value::as_str);
+    if name == "item_planning_policy" {
+        Some(format!("{}/{}", id("item_id")?, id("site_location_id")?))
+    } else {
+        id("id").map(str::to_owned)
+    }
+}
+
+/// Reports each fraction of a whole item on the row of the document that made it.
+///
+/// A unit, an item, a unit type or an order header can affect many other rows. Such a
+/// row gets one error, and only for quantities that a plan or an action still reads.
+async fn fractions(
+    db: &mut sqlx::PgConnection,
+    batches: &BTreeMap<String, Batch>,
+) -> Result<Vec<RowError>, Error> {
+    let tables: Vec<_> = batches.keys().map(String::as_str).collect();
+    let found = whole_units::fractions(db, Some(&tables)).await?;
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rows = HashMap::new();
+    for (name, batch) in batches {
+        for (i, row) in batch.rows.iter().enumerate() {
+            if let Some(id) = row_id(name, row) {
+                rows.insert((name.as_str(), id), i);
+            }
+        }
+    }
+    let mut errors = Vec::new();
+    let mut others = BTreeMap::<_, Vec<&Fraction>>::new();
+    for fraction in &found {
+        let mut links = fraction
+            .links
+            .iter()
+            .filter(|l| l.always || fraction.counts);
+        let Some((link, row)) =
+            links.find_map(|l| rows.get(&(l.table, l.id.clone())).map(|&row| (l, row)))
+        else {
+            continue;
+        };
+        if link.always {
+            errors.push(RowError::new(
+                link.table,
+                row,
+                link.field,
+                fraction.to_string(),
+            ));
+        } else {
+            let key = (link.table, row, link.field);
+            others.entry(key).or_default().push(fraction);
+        }
+    }
+    errors.extend(others.into_iter().map(|((table, row, field), fractions)| {
+        RowError::new(table, row, field, whole_units::describe(&fractions))
+    }));
+    Ok(errors)
 }
 
 fn unpack(document: Row, errors: &mut Vec<RowError>) -> BTreeMap<String, Batch> {

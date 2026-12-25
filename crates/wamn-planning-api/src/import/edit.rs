@@ -10,9 +10,9 @@ use chrono::{Datelike, NaiveDate};
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use uuid::Uuid;
-use wamn_mrp::extract::Catalog;
+use wamn_mrp::{extract::Catalog, whole_units};
 
-use super::{Batch, Row, catalog, catalog::Table, lock, resolve, write};
+use super::{Batch, Row, catalog, catalog::Table, lock, resolve, row_id, write};
 use crate::{
     error::{Error, JsonBody},
     read,
@@ -115,6 +115,7 @@ async fn edit(pool: &PgPool, name: &str, mut key: Row, input: Option<Row>) -> Re
             row.entry(field).or_insert_with(|| value.clone());
         }
         save(&mut tx, name, &key, row).await?;
+        check_fractions(&mut tx, name, &key).await?;
     }
 
     let fields = read::returning(&mut tx, name).await?;
@@ -168,6 +169,21 @@ async fn edit(pool: &PgPool, name: &str, mut key: Row, input: Option<Row>) -> Re
         .map_err(|error| validation_error(name, deleting, error))?;
     tx.commit().await?;
     Ok(Json(saved))
+}
+
+async fn check_fractions(db: &mut PgConnection, name: &str, key: &Row) -> Result<(), Error> {
+    let id = row_id(name, key);
+    let found = whole_units::fractions(db, Some(&[name])).await?;
+    let own = |f: &whole_units::Fraction| {
+        f.table == name && f.links.first().map(|l| &l.id) == id.as_ref()
+    };
+    match found.into_iter().find(own) {
+        Some(f) => Err(invalid(format!(
+            "{}: {} is not whole, but item {} has whole units.",
+            f.column, f.quantity, f.item
+        ))),
+        None => Ok(()),
+    }
 }
 
 async fn save(db: &mut PgConnection, name: &str, key: &Row, row: Row) -> Result<(), Error> {
@@ -270,7 +286,7 @@ fn validation_error(name: &str, deleting: bool, error: wamn_mrp::Error) -> Error
     {
         "fixed_order_qty, max_stock_qty, reorder_point_qty, min_order_qty, max_order_qty, order_multiple, yield_pct"
     } else if plan.is_some_and(mrp_core::PlanError::is_infeasible_lot) {
-        "min_order_qty, max_order_qty, order_multiple"
+        "min_order_qty, max_order_qty, order_multiple, yield_pct"
     } else if name == POLICY {
         "planning_method, phantom, requires_engineering_def, gr_processing_days, planning_time_fence_days, lot_sizing_rule, combine_days, period_order_days"
     } else {

@@ -40,7 +40,17 @@ impl Record {
 /// Fields that change only costs. Such an edit needs no planning check.
 pub(crate) const COST_FIELDS: &[&str] = &["unit_cost", "labor_rate", "overhead_rate"];
 
+/// Table with the field `whole_units`. A change of it checks the stored quantities.
+pub(crate) const UNIT_TYPE: &str = "unit_of_measure_type";
+
 pub(crate) const RECORDS: &[Record] = &[
+    Record {
+        table: UNIT_TYPE,
+        key: &["id"],
+        fixed: &[],
+        fields: &["whole_units"],
+        insert: Insert::Never,
+    },
     Record {
         table: "item",
         key: &["id"],

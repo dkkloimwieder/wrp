@@ -10,6 +10,7 @@ pub mod persist;
 mod run;
 pub mod snapshot_file;
 mod standard_cost;
+pub mod whole_units;
 
 pub use control::{RunOptions, RunType, set_planning_timezone};
 pub use convert::{
