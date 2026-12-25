@@ -90,7 +90,8 @@ impl RunRecord {
 
     /// Estimates the rest of the calculation in seconds.
     ///
-    /// This is the number of open replans at the speed of those that the run really made.
+    /// This is the number of open units at the speed of those that the run really made. An MRP
+    /// run with its schedule is one unit, and a schedule alone is 0.4 units.
     /// It is never 0 while a trial is open.
     ///
     /// Absent if the run does not calculate, if somebody canceled it, and without a sign

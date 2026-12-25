@@ -96,7 +96,7 @@ pub fn format_run(run: &StoredRun) -> String {
     let record = &run.record;
     let status = record.status.name();
     let mut text = format!(
-        "Simulation run {}  status {status}  trials {} of {}  replans {} of {}\n",
+        "Simulation run {}  status {status}  trials {} of {}  schedules {} of {}\n",
         record.id,
         record.trials_done,
         record.trials_total,
@@ -288,14 +288,19 @@ pub fn format_check(answer: &CheckAnswer) -> String {
             (label, &*case.item_changes)
         }),
     );
-    if let (Some(trials), Some(replans)) = (answer.trials, answer.replans) {
-        let _ = writeln!(text, "Trials: {trials}. Replans: {replans}.");
+    if let (Some(trials), Some(mrp_runs), Some(schedules)) =
+        (answer.trials, answer.mrp_runs, answer.replans)
+    {
+        let _ = writeln!(
+            text,
+            "Trials: {trials}. MRP runs: {mrp_runs}. Schedules: {schedules}."
+        );
     }
     if let Some(estimate) = &answer.estimate {
         let (hours, rest) = (estimate.seconds / 3_600, estimate.seconds % 3_600);
         let _ = writeln!(
             text,
-            "Expected time: {hours} h {} min {} s, without the read of the data. Extra days can add time. Run {} needed {} s for each replan.",
+            "Expected time: {hours} h {} min {} s, without the read of the data. Extra days can add time. Run {} needed {} s for each MRP run with its schedule.",
             rest / 60,
             rest % 60,
             estimate.from_run,

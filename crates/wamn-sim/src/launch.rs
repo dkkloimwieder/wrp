@@ -129,7 +129,7 @@ pub(crate) async fn prepare(
     }
 }
 
-// Valid settings have at most 200,800,000 replans. Admission refuses a larger number.
+// Valid settings have at most 200,800,000 schedules. Admission refuses a larger number.
 fn new_run(settings: &CompleteSettings, document: Value) -> NewRun {
     let run = &settings.run;
     let cases = u32::try_from(run.cases()).unwrap_or(u32::MAX);

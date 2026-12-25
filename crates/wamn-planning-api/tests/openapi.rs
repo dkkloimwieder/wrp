@@ -996,6 +996,7 @@ async fn the_check_and_the_settings_list_match_the_document(pool: PgPool) -> fak
         trials: 4,
         replans: 40,
         skipped_replans: 0,
+        only_schedules: 0,
         open_replans: None,
     };
     run.finish(&fake::result(fake::keys(&api.pool).await?), done)

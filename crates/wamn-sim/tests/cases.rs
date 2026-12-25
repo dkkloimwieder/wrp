@@ -21,6 +21,7 @@ const DONE: Counters = Counters {
     trials: 8,
     replans: 80,
     skipped_replans: 0,
+    only_schedules: 0,
     open_replans: None,
 };
 
@@ -273,6 +274,7 @@ async fn the_speed_counts_from_the_end_of_the_start_data(pool: PgPool) -> TestRe
         trials: 1,
         replans: 10,
         skipped_replans: 8,
+        only_schedules: 0,
         open_replans: Some(6),
     };
     run.save_progress(early).await?;
@@ -284,6 +286,7 @@ async fn the_speed_counts_from_the_end_of_the_start_data(pool: PgPool) -> TestRe
         trials: 4,
         replans: 40,
         skipped_replans: 0,
+        only_schedules: 0,
         open_replans: None,
     };
     run.finish(&result(keys), done).await?;
@@ -314,6 +317,20 @@ async fn the_speed_counts_from_the_end_of_the_start_data(pool: PgPool) -> TestRe
             assert!(each >= Decimal::new(25, 3), "{each}");
         }
     }
+
+    // Nine of the ten schedules had no MRP run, so they are 1 + 9 * 0.4 = 4.6 units.
+    let mut run = admit(&pool, &new_run()).await?;
+    run.start_calculation(&StartFacts::from(Vec::new())).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(460)).await;
+    let mixed = Counters {
+        replans: 10,
+        only_schedules: 9,
+        ..done
+    };
+    run.finish(&result(keys), mixed).await?;
+    let each = read_record(&pool, run.run_id()).await?.seconds_per_replan;
+    let each = each.ok_or("speed")?;
+    assert!(each >= Decimal::new(100, 3), "{each}");
 
     // Without a replan or without results, nobody knows a speed.
     let mut run = admit(&pool, &new_run()).await?;

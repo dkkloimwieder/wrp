@@ -397,9 +397,9 @@ fn summary() -> Value {
         "engine_version":{"type":"string"},
         "trials_total":count("Policies multiplied by conditions and trials."),
         "trials_done":count("Finished trials of all policies and conditions, and those that a failed result does not need."),
-        "replans_total":count("Replans of all pairs if each trial uses all extra days. It never changes. Use replans_done / replans_total for a progress bar."),
-        "replans_done":count("Finished replans, those of extra days that a finished trial did not need or could not make, and those that a failed result does not make. It never falls. It jumps at the end of a trial and reaches the total with the last trial."),
-        "remaining_seconds":{"type":["integer","null"],"minimum":0,"description":"Estimated rest of the calculation. Null if the run is not running or was canceled, until as many trials ended as the run has threads (or all trials, if it has fewer), and without a sign of life in the last minute. Each open trial counts with the plans of its own policy until the last counted day, and with the average extra days of the ended trials of the same policy and condition. The value is never 0 while a trial is open."},
+        "replans_total":count("Schedules of all pairs, with and without an MRP run, if each trial uses all extra days. It never changes. Use replans_done / replans_total for a progress bar."),
+        "replans_done":count("Finished schedules, those of extra days that a finished trial did not need or could not make, and those that a failed result does not make. It never falls. It jumps at the end of a trial and reaches the total with the last trial."),
+        "remaining_seconds":{"type":["integer","null"],"minimum":0,"description":"Estimated rest of the calculation. Null if the run is not running or was canceled, until as many trials ended as the run has threads (or all trials, if it has fewer), and without a sign of life in the last minute. Each open trial counts with the MRP runs and schedules of its own policy until the last counted day, and with the average extra days of the ended trials of the same policy and condition. The value is never 0 while a trial is open."},
         "failed_cases":count("Results of a completed run that failed. A result is one policy in one condition."),
         "start_date":date("First simulated date."),
         "counted_from":date("First date whose results count."),
@@ -576,7 +576,7 @@ fn check() -> Value {
     }));
     let estimate = complete(json!({
         "seconds":count("Seconds of the calculation until the last counted day, without the read of the data. Extra days can add time."),
-        "seconds_per_replan":text("Decimal string. Seconds of the measured run divided by the replans that it really calculated."),
+        "seconds_per_replan":text("Decimal string. Seconds of the measured run divided by the units that it really calculated. An MRP run with its schedule is one unit, and a schedule alone is 0.4 units."),
         "from_run":{"type":"string","format":"uuid","description":"The measured run, the last completed one of this program version. Another catalog makes the time wrong."},
         "from_run_threads":count("Threads of the measured run."),
         "threads":count("Threads of the new run.")
@@ -595,7 +595,8 @@ fn check() -> Value {
             "left_out":count("Entries of vary that are equal to an earlier one."),
             "cases":with_note(nullable(array(case)), "Each policy in each condition. Null if the data was not read."),
             "trials":maybe("Trials of all policies and conditions. Null with a wrong setting."),
-            "replans":maybe("Replans of all trials until the last counted day. Null with a wrong setting."),
+            "replans":maybe("Schedules of all trials until the last counted day, with and without an MRP run. Null with a wrong setting."),
+            "mrp_runs":maybe("MRP runs of all trials until the last counted day. Null with a wrong setting."),
             "estimate":or_null(estimate)
         })),
         &[400, 413, 415, 500],

@@ -94,8 +94,9 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
         {"name": "stored data", "condition": 1, "event_variants": {"part_use_pct": 1}}
     ]);
     assert_eq!(record.settings, stored);
-    // Two policies with two trials. 15 days and 180 extra days give 195 and 28 replans.
-    assert_eq!((record.trials_total, record.replans_total), (4, 446));
+    // Two policies with two trials. 15 days and 180 extra days give 195 schedules. The
+    // second policy has 27 complete weeks with 3 schedules and 6 days with 2 of them.
+    assert_eq!((record.trials_total, record.replans_total), (4, 556));
 
     // The settings of a run start the same run again.
     let again = parse_settings(&record.start_settings())?;
@@ -304,8 +305,8 @@ async fn a_run_of_an_empty_factory_completes(pool: PgPool) -> TestResult {
         .await?;
     let record = read_record(&pool, id).await?;
     assert_eq!(record.status, RunStatus::Completed);
-    // The counter has also the replans of the extra days that nobody needs.
-    assert_eq!((record.trials_done, record.replans_done), (4, 446));
+    // The counter has also the schedules of the extra days that nobody needs.
+    assert_eq!((record.trials_done, record.replans_done), (4, 556));
     assert_eq!(record.warnings, Some(vec![expected.to_owned()]));
     Ok(())
 }

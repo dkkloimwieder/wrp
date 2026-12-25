@@ -77,9 +77,9 @@ pub struct RunRecord {
     pub trials_total: u32,
     /// Number of finished pairs.
     pub trials_done: u32,
-    /// Number of replans of all pairs, if each trial uses all extra days.
+    /// Number of schedules of all pairs, with and without an MRP run, if each trial uses all extra days.
     pub replans_total: u32,
-    /// Number of finished replans, and of those that a finished trial did not need.
+    /// Number of finished schedules, and of those that a finished trial did not need.
     ///
     /// It never falls. It reaches the total at the end of the last trial.
     pub replans_done: u32,
@@ -103,11 +103,12 @@ pub struct RunRecord {
     pub warnings: Option<Vec<String>>,
     /// The end of the read of the start data. Absent before it, and for an old run.
     pub calculation_started_at: Option<DateTime<Utc>>,
-    /// Wall time of the calculation divided by the replans that it really made.
+    /// Wall time of the calculation divided by the units that it really made.
     ///
+    /// An MRP run with its schedule is one unit, and a schedule alone is 0.4 units.
     /// A run in progress has its speed until now. A failed or canceled run has none.
     pub seconds_per_replan: Option<Decimal>,
-    /// Replans that the open trials of a run in progress probably still make.
+    /// Units that the open trials of a run in progress probably still make.
     pub open_replans: Option<u32>,
     /// Checksums of the start data by part. Absent for an old run.
     pub start_data: Option<Value>,

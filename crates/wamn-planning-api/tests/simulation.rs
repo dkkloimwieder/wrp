@@ -101,8 +101,8 @@ async fn row_45_one_of_two_starts_runs_and_the_other_gets_409(pool: PgPool) -> T
     assert_eq!(run["status"], "running");
     assert_eq!(run["policies"][0]["settings"]["combine_days"], 7);
     assert_eq!(run["policies"][1]["settings"]["combine_days"], "item");
-    // Three days and 180 possible extra days: 183 daily plans and 27 weekly ones.
-    assert_eq!(run["replans_total"], 210);
+    // Three days and 180 possible extra days. Both policies make a schedule on each day.
+    assert_eq!(run["replans_total"], 366);
 
     barrier.close().await?;
     wait_for_end(&pool, id.parse()?).await?;
@@ -303,6 +303,7 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
         trials: 1,
         replans: 11,
         skipped_replans: 0,
+        only_schedules: 0,
         open_replans: None,
     };
     run.save_progress(done).await?;
@@ -689,8 +690,8 @@ async fn the_check_answers_200_also_with_faults(pool: PgPool) -> TestResult {
     );
     assert_eq!(answer["cases"].as_array().map(Vec::len), Some(3));
     assert_eq!(
-        (&answer["trials"], &answer["replans"]),
-        (&json!(3), &json!(7))
+        (&answer["trials"], &answer["replans"], &answer["mrp_runs"]),
+        (&json!(3), &json!(9), &json!(7))
     );
     assert_eq!(answer["estimate"], Value::Null);
     body["days"] = json!("many");
@@ -823,6 +824,7 @@ async fn the_detail_and_the_list_show_the_rest_time(pool: PgPool) -> TestResult 
         trials: 2,
         replans: 20,
         skipped_replans: 10,
+        only_schedules: 0,
         open_replans: Some(30),
     };
     run.save_progress(done).await?;

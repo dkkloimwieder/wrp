@@ -26,6 +26,7 @@ const DONE: Counters = Counters {
     trials: 1,
     replans: 11,
     skipped_replans: 0,
+    only_schedules: 0,
     open_replans: None,
 };
 
@@ -99,7 +100,7 @@ async fn a_cancel_stops_the_calculation_of_another_session(pool: PgPool) -> Test
     assert_eq!(stored.results, None);
     assert_eq!(result_rows(&pool).await?, (0, 0));
     let text = format_run(&stored);
-    assert!(text.contains("status canceled  trials 0 of 4  replans 2 of 40"));
+    assert!(text.contains("status canceled  trials 0 of 4  schedules 2 of 40"));
     // The lock is free.
     let _next = admit_when_free(&pool).await?;
     Ok(())

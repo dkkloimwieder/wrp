@@ -624,44 +624,82 @@ impl RunSettings {
             .map_while(move |day| start.checked_add_days(Days::new(day)))
     }
 
-    /// Returns the number of plans that a policy can make in one trial with all extra days.
+    /// Iterates over the dates on which a policy can make a schedule, extra days included.
     ///
-    /// The totals and the progress count with it.
+    /// Each plan makes one, and the days until the next schedule count again from it. So
+    /// every date of [Self::replan_dates] is also here.
+    pub fn schedule_dates(&self, policy: &Policy) -> impl Iterator<Item = NaiveDate> + use<> {
+        let (start, days) = (self.start_date, self.most_days());
+        let replan = u64::from(policy.replan_days.max(1));
+        let schedule = schedule_step(policy);
+        (0..days)
+            .filter(move |day| (day % replan).is_multiple_of(schedule))
+            .map_while(move |day| start.checked_add_days(Days::new(day)))
+    }
+
+    /// Returns the number of schedules that a policy can make in one trial with all extra days.
+    ///
+    /// A plan always comes with a schedule, so this is also the number of days with a plan
+    /// or a schedule. The totals and the progress count with it.
     pub fn plans(&self, policy: &Policy) -> u64 {
-        plans_in(self.most_days(), policy)
+        schedules_in(self.most_days(), policy)
     }
 
-    /// Returns the number of plans that a policy makes in one trial until the last counted day.
-    pub fn counted_plans(&self, policy: &Policy) -> u64 {
-        plans_in(self.simulated_days(), policy)
+    /// Returns the number of MRP runs that a policy can make in one trial with all extra days.
+    pub fn mrp_runs(&self, policy: &Policy) -> u64 {
+        mrp_runs_in(self.most_days(), policy)
     }
 
-    /// Returns the replans of all cases and trials until the last counted day.
+    /// Returns the number of schedules that a policy makes in one trial until the last
+    /// counted day.
+    pub fn counted_schedules(&self, policy: &Policy) -> u64 {
+        schedules_in(self.simulated_days(), policy)
+    }
+
+    /// Returns the MRP runs of all cases and trials until the last counted day.
+    ///
+    /// Returns `None` if the number is too large. Valid settings always have a number.
+    pub fn counted_mrp_runs(&self) -> Option<u64> {
+        self.sum_of(|policy| mrp_runs_in(self.simulated_days(), policy))
+    }
+
+    /// Returns the schedules of all cases and trials until the last counted day.
     ///
     /// Every completed run makes them, so an estimate of its time counts them. The extra
     /// days are not in it, because nobody knows how many a trial needs.
     pub fn counted_replans(&self) -> Option<u64> {
-        self.sum_of(|policy| self.counted_plans(policy))
+        self.sum_of(|policy| self.counted_schedules(policy))
     }
 
-    /// Returns the replans of all cases and trials if each trial uses all extra days.
+    /// Returns the schedules of all cases and trials if each trial uses all extra days.
     ///
     /// Returns `None` if the number is too large. Valid settings always have a number.
     pub fn replans(&self) -> Option<u64> {
         self.sum_of(|policy| self.plans(policy))
     }
 
-    fn sum_of(&self, plans: impl Fn(&Policy) -> u64) -> Option<u64> {
+    fn sum_of(&self, count: impl Fn(&Policy) -> u64) -> Option<u64> {
         self.policies
             .iter()
-            .try_fold(0_u64, |sum, policy| sum.checked_add(plans(policy)))?
+            .try_fold(0_u64, |sum, policy| sum.checked_add(count(policy)))?
             .checked_mul(u64::try_from(self.conditions.len()).ok()?)?
             .checked_mul(self.trials.into())
     }
 }
 
-fn plans_in(days: u64, policy: &Policy) -> u64 {
+fn mrp_runs_in(days: u64, policy: &Policy) -> u64 {
     days.div_ceil(policy.replan_days.max(1).into())
+}
+
+// The last interval between two plans can end early with the run.
+fn schedules_in(days: u64, policy: &Policy) -> u64 {
+    let replan = u64::from(policy.replan_days.max(1));
+    let (complete, rest) = (days / replan, days % replan);
+    complete * policy.schedules_per_mrp_run() + rest.div_ceil(schedule_step(policy))
+}
+
+fn schedule_step(policy: &Policy) -> u64 {
+    policy.effective_schedule_days().max(1).into()
 }
 
 impl Policy {
@@ -695,6 +733,13 @@ impl Policy {
     #[must_use]
     pub fn effective_schedule_days(&self) -> u32 {
         self.schedule_days.unwrap_or(self.replan_days)
+    }
+
+    /// Returns the number of schedules from one plan to the next. The first one comes with
+    /// the plan.
+    #[must_use]
+    pub fn schedules_per_mrp_run(&self) -> u64 {
+        u64::from(self.replan_days.max(1)).div_ceil(schedule_step(self))
     }
 
     /// Returns the days before the release date at which a work order becomes a real job.

@@ -16,6 +16,7 @@ use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 use tokio::time::sleep;
 use uuid::Uuid;
 
+use crate::estimate::units;
 use crate::{Error, RunStatus, error, message, record, store};
 
 // Database-wide advisory lock key, ASCII "WAMN-SIM".
@@ -41,7 +42,7 @@ pub struct NewRun {
     pub settings: Value,
     /// Number of policies multiplied by the conditions and the trials.
     pub trials_total: u32,
-    /// Number of replans of all cases and trials, if each trial uses all extra days.
+    /// Number of schedules of all cases and trials, if each trial uses all extra days.
     pub replans_total: u32,
 }
 
@@ -85,7 +86,7 @@ enum End<'a> {
     Canceled,
 }
 
-/// Numbers of finished trials and replans.
+/// Numbers of finished trials and replans. A replan is a schedule, with or without an MRP run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Counters {
     /// Finished pairs of case and trial, and those that a failed case does not need.
@@ -94,7 +95,11 @@ pub struct Counters {
     pub replans: u32,
     /// The part of `replans` that nobody calculated. The speed of the run leaves it out.
     pub skipped_replans: u32,
-    /// Replans that the open trials probably still make. Absent if nobody knows it.
+    /// The calculated part of `replans` that was only a schedule, without an MRP run. The
+    /// speed of the run counts each of them as 0.4 units.
+    pub only_schedules: u32,
+    /// Units that the open trials probably still make. A unit is an MRP run with its
+    /// schedule, and a schedule alone is 0.4 units. Absent if nobody knows it.
     pub open_replans: Option<u32>,
 }
 
@@ -192,12 +197,13 @@ impl RunHandle {
         self.end(End::Completed(&rows, seconds), done).await
     }
 
-    // The threads work at the same time, so this is not the time of one replan.
+    // The threads work at the same time, so this is not the time of one unit.
     fn seconds_per_replan(&self, done: Counters) -> Option<Decimal> {
         let micros = self.calculation_started?.elapsed().as_micros();
         let seconds = Decimal::from_i128_with_scale(i128::try_from(micros).ok()?, 6);
         let made = done.replans.saturating_sub(done.skipped_replans);
-        let each = seconds.checked_div(made.into())?;
+        let mrp_runs = made.saturating_sub(done.only_schedules);
+        let each = seconds.checked_div(units(made.into(), mrp_runs.into()))?;
         // The column needs a number above zero.
         Some(each.round_dp(9).max(Decimal::new(1, 9)))
     }

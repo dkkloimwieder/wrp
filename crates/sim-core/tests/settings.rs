@@ -11,8 +11,8 @@ use sched_core::PriorityPolicy;
 use sched_core::material::MaterialScope;
 use sim_core::fixture::{date, settings};
 use sim_core::settings::{
-    CombineDays, Distribution, EventVariants, LateVariant, Policy, Range, ReleasedWorkDates,
-    RunSettings, StopVariant,
+    CombineDays, Condition, Distribution, EventVariants, LateVariant, Policy, Range,
+    ReleasedWorkDates, RunSettings, StopVariant,
 };
 
 const MAX_THREADS: u32 = 8;
@@ -379,6 +379,46 @@ fn replans_match_the_numbers_of_the_measurement() {
     assert_eq!(run.replan_dates(&run.policies[0]).count(), 300);
     assert_eq!(run.counted_from(), Some(date(180)));
     assert_eq!(run.end_date(), Some(date(300)));
+}
+
+#[test]
+fn schedules_count_again_from_each_mrp_run() {
+    let mut run = settings(300, &["base"]);
+    for (extra, expected) in [
+        (0, [(300, 300), (43, 300), (43, 43), (43, 171)]),
+        (14, [(314, 314), (45, 314), (45, 45), (45, 179)]),
+    ] {
+        run.max_extra_days = extra;
+        let intervals = [(1, 1), (7, 1), (7, 7), (7, 2)];
+        for ((replan, schedule), (plans, schedules)) in intervals.into_iter().zip(expected) {
+            run.policies[0].replan_days = replan;
+            run.policies[0].schedule_days = Some(schedule);
+            let policy = &run.policies[0];
+            let place = format!("{replan} and {schedule} days, {extra} extra days");
+            assert_eq!(run.mrp_runs(policy), plans, "{place}");
+            assert_eq!(run.plans(policy), schedules, "{place}");
+            assert_eq!(run.replans(), Some(schedules), "{place}");
+            let dates: Vec<_> = run.schedule_dates(policy).collect();
+            assert_eq!(dates.len(), usize::try_from(schedules).unwrap(), "{place}");
+            assert!(dates.is_sorted_by(|a, b| a < b), "{place}");
+            assert!(run.replan_dates(policy).all(|date| dates.contains(&date)));
+            // The extra days never change the counted numbers.
+            assert_eq!(
+                run.counted_mrp_runs(),
+                Some(300_u64.div_ceil(replan.into()))
+            );
+        }
+    }
+    // 7 and 2 days: the plan of day 7 comes one day after the schedule of day 6.
+    let first: Vec<_> = run.schedule_dates(&run.policies[0]).take(6).collect();
+    assert_eq!(first, [0, 2, 4, 6, 7, 9].map(date));
+
+    // Two conditions and three trials. An old policy makes a schedule only with a plan.
+    run.policies[0].schedule_days = None;
+    run.conditions.push(Condition::new("later"));
+    run.trials = 3;
+    assert_eq!(run.counted_mrp_runs(), Some(43 * 6));
+    assert_eq!(run.counted_replans(), Some(43 * 6));
 }
 
 #[test]

@@ -29449,7 +29449,7 @@
                             "type": "array"
                           },
                           "remaining_seconds": {
-                            "description": "Estimated rest of the calculation. Null if the run is not running or was canceled, until as many trials ended as the run has threads (or all trials, if it has fewer), and without a sign of life in the last minute. Each open trial counts with the plans of its own policy until the last counted day, and with the average extra days of the ended trials of the same policy and condition. The value is never 0 while a trial is open.",
+                            "description": "Estimated rest of the calculation. Null if the run is not running or was canceled, until as many trials ended as the run has threads (or all trials, if it has fewer), and without a sign of life in the last minute. Each open trial counts with the MRP runs and schedules of its own policy until the last counted day, and with the average extra days of the ended trials of the same policy and condition. The value is never 0 while a trial is open.",
                             "minimum": 0,
                             "type": [
                               "integer",
@@ -29457,12 +29457,12 @@
                             ]
                           },
                           "replans_done": {
-                            "description": "Finished replans, those of extra days that a finished trial did not need or could not make, and those that a failed result does not make. It never falls. It jumps at the end of a trial and reaches the total with the last trial.",
+                            "description": "Finished schedules, those of extra days that a finished trial did not need or could not make, and those that a failed result does not make. It never falls. It jumps at the end of a trial and reaches the total with the last trial.",
                             "minimum": 0,
                             "type": "integer"
                           },
                           "replans_total": {
-                            "description": "Replans of all pairs if each trial uses all extra days. It never changes. Use replans_done / replans_total for a progress bar.",
+                            "description": "Schedules of all pairs, with and without an MRP run, if each trial uses all extra days. It never changes. Use replans_done / replans_total for a progress bar.",
                             "minimum": 0,
                             "type": "integer"
                           },
@@ -29921,7 +29921,7 @@
                               "type": "integer"
                             },
                             "seconds_per_replan": {
-                              "description": "Decimal string. Seconds of the measured run divided by the replans that it really calculated.",
+                              "description": "Decimal string. Seconds of the measured run divided by the units that it really calculated. An MRP run with its schedule is one unit, and a schedule alone is 0.4 units.",
                               "type": "string"
                             },
                             "threads": {
@@ -29951,6 +29951,14 @@
                     },
                     "longest_chain_days": {
                       "description": "Longest chain of lead times in calendar days. Null if the data was not read.",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "mrp_runs": {
+                      "description": "MRP runs of all trials until the last counted day. Null with a wrong setting.",
                       "minimum": 0,
                       "type": [
                         "integer",
@@ -30711,7 +30719,7 @@
                       "type": "array"
                     },
                     "replans": {
-                      "description": "Replans of all trials until the last counted day. Null with a wrong setting.",
+                      "description": "Schedules of all trials until the last counted day, with and without an MRP run. Null with a wrong setting.",
                       "minimum": 0,
                       "type": [
                         "integer",
@@ -30751,6 +30759,7 @@
                     "estimate",
                     "left_out",
                     "longest_chain_days",
+                    "mrp_runs",
                     "policies",
                     "replans",
                     "trials",
@@ -34027,7 +34036,7 @@
                       "type": "boolean"
                     },
                     "remaining_seconds": {
-                      "description": "Estimated rest of the calculation. Null if the run is not running or was canceled, until as many trials ended as the run has threads (or all trials, if it has fewer), and without a sign of life in the last minute. Each open trial counts with the plans of its own policy until the last counted day, and with the average extra days of the ended trials of the same policy and condition. The value is never 0 while a trial is open.",
+                      "description": "Estimated rest of the calculation. Null if the run is not running or was canceled, until as many trials ended as the run has threads (or all trials, if it has fewer), and without a sign of life in the last minute. Each open trial counts with the MRP runs and schedules of its own policy until the last counted day, and with the average extra days of the ended trials of the same policy and condition. The value is never 0 while a trial is open.",
                       "minimum": 0,
                       "type": [
                         "integer",
@@ -34035,12 +34044,12 @@
                       ]
                     },
                     "replans_done": {
-                      "description": "Finished replans, those of extra days that a finished trial did not need or could not make, and those that a failed result does not make. It never falls. It jumps at the end of a trial and reaches the total with the last trial.",
+                      "description": "Finished schedules, those of extra days that a finished trial did not need or could not make, and those that a failed result does not make. It never falls. It jumps at the end of a trial and reaches the total with the last trial.",
                       "minimum": 0,
                       "type": "integer"
                     },
                     "replans_total": {
-                      "description": "Replans of all pairs if each trial uses all extra days. It never changes. Use replans_done / replans_total for a progress bar.",
+                      "description": "Schedules of all pairs, with and without an MRP run, if each trial uses all extra days. It never changes. Use replans_done / replans_total for a progress bar.",
                       "minimum": 0,
                       "type": "integer"
                     },

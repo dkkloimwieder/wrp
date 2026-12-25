@@ -69,7 +69,7 @@ async fn run_calculates_a_small_factory_and_prints_its_table(pool: PgPool) -> Te
     let text = String::from_utf8(out.stdout)?;
     assert_eq!(text, format_run(&stored));
     assert!(text.contains(&format!(
-        "{id}  status completed  trials 2 of 2  replans 60 of 60"
+        "{id}  status completed  trials 2 of 2  schedules 60 of 60"
     )));
     assert!(text.contains(&warning), "{text}");
     // Ten lines are due. The part of the valve takes 60 days, and nobody orders the

@@ -46,9 +46,12 @@ pub struct CheckAnswer {
     pub cases: Option<Vec<CheckedCase>>,
     /// Trials of all cases. Absent if the settings have a fault.
     pub trials: Option<u32>,
-    /// Replans of all cases and trials until the last counted day. Absent if the settings
-    /// have a fault.
+    /// Schedules of all cases and trials until the last counted day, with and without an MRP
+    /// run. Absent if the settings have a fault.
     pub replans: Option<u32>,
+    /// MRP runs of all cases and trials until the last counted day. Absent if the settings
+    /// have a fault.
+    pub mrp_runs: Option<u32>,
     /// The expected time. Absent without an earlier run.
     pub estimate: Option<Estimate>,
 }
@@ -71,7 +74,8 @@ pub struct CheckedCase {
 pub struct Estimate {
     /// The seconds of the calculation until the last counted day. Extra days can add time.
     pub seconds: u64,
-    /// The seconds for each replan in the measured run.
+    /// The seconds for each MRP run with its schedule in the measured run. A schedule alone
+    /// counts as 0.4 of it.
     #[serde(with = "rust_decimal::serde::str")]
     pub seconds_per_replan: Decimal,
     /// The ID of the run that was measured.
@@ -104,6 +108,7 @@ impl CheckAnswer {
             cases: None,
             trials: None,
             replans: None,
+            mrp_runs: None,
             estimate: None,
         }
     }
@@ -188,9 +193,11 @@ pub async fn check_settings(pool: &PgPool, document: &Value) -> Result<CheckAnsw
     let settings = prepared.settings;
     // Not before the warm-up, because an answer with a wrong setting has no entries.
     answer.describe(&settings)?;
-    let replans = settings.run.counted_replans();
+    let schedules = settings.run.counted_replans();
+    let mrp_runs = settings.run.counted_mrp_runs();
     answer.warm_up_days = Some(settings.run.warm_up_days);
-    answer.replans = replans.and_then(|count| u32::try_from(count).ok());
+    answer.replans = schedules.and_then(|count| u32::try_from(count).ok());
+    answer.mrp_runs = mrp_runs.and_then(|count| u32::try_from(count).ok());
     answer.warnings = prepared.warnings;
 
     let progress = Arc::new(Progress::default());
@@ -211,9 +218,11 @@ pub async fn check_settings(pool: &PgPool, document: &Value) -> Result<CheckAnsw
             }
         }
     }
-    if let (Some(speed), Some(replans)) = (estimate::last_speed(pool).await?, replans) {
+    let units = schedules.zip(mrp_runs);
+    let units = units.map(|(schedules, mrp_runs)| estimate::units(schedules, mrp_runs));
+    if let (Some(speed), Some(units)) = (estimate::last_speed(pool).await?, units) {
         let threads = settings.run.threads.unwrap_or(1);
-        answer.estimate = speed.seconds(replans).map(|seconds| Estimate {
+        answer.estimate = speed.seconds(units).map(|seconds| Estimate {
             seconds,
             seconds_per_replan: speed.seconds_per_replan.normalize(),
             from_run: speed.run_id.to_string(),

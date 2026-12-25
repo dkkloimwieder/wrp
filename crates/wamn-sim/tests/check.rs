@@ -101,8 +101,10 @@ async fn the_check_and_the_start_make_the_same_entries(pool: PgPool) -> TestResu
     assert_eq!(answer.left_out, 2);
     assert_eq!(answer.policies[4]["changes"], json!({"max_days_early": -1}));
     assert_eq!((answer.days, answer.warm_up_days), (Some(4), Some(0)));
-    // Six policies plan on each of the four days, and one on two of them.
-    assert_eq!((answer.trials, answer.replans), (Some(14), Some(52)));
+    // Six policies plan on each of the four days, and one on two of them. All of them make
+    // a schedule on each day.
+    assert_eq!((answer.trials, answer.replans), (Some(14), Some(56)));
+    assert_eq!(answer.mrp_runs, Some(52));
     let cases = answer.cases.as_ref().ok_or("cases")?;
     assert_eq!(cases.len(), 7);
     assert!(cases.iter().all(|case| case.error_message.is_none()));
@@ -110,8 +112,8 @@ async fn the_check_and_the_start_make_the_same_entries(pool: PgPool) -> TestResu
     let id = complete(&pool, &settings).await?;
     let record = read_record(&pool, id).await?;
     assert_eq!(record.policy_names(), expected);
-    assert_eq!((record.trials_done, record.replans_done), (14, 52));
-    assert_eq!((record.trials_total, record.replans_total), (14, 52));
+    assert_eq!((record.trials_done, record.replans_done), (14, 56));
+    assert_eq!((record.trials_total, record.replans_total), (14, 56));
     assert_eq!(record.left_out(), 2);
     let from = record.generated_from();
     assert_eq!(
@@ -437,9 +439,16 @@ async fn the_estimate_needs_a_completed_run_of_this_version(pool: PgPool) -> Tes
     let text = format_check(&answer);
     assert!(text.starts_with("The simulation can start.\n"), "{text}");
     assert!(
-        text.contains("\nTrials: 1. Replans: 40.\nExpected time: 0 h "),
+        text.contains("\nTrials: 1. MRP runs: 40. Schedules: 40.\nExpected time: 0 h "),
         "{text}"
     );
+    // Six MRP runs with their schedules, and 34 schedules alone with 0.4 units each.
+    settings["policies"][0]["replan_days"] = json!(7);
+    let answer = check_settings(&pool, &settings).await?;
+    assert_eq!((answer.mrp_runs, answer.replans), (Some(6), Some(40)));
+    let seconds = (speed.seconds_per_replan * Decimal::new(196, 1)).ceil();
+    let estimate = answer.estimate.as_ref().ok_or("estimate")?;
+    assert_eq!(Decimal::from(estimate.seconds), seconds);
     drop(running);
 
     sqlx::query("ALTER TABLE sim_run DISABLE TRIGGER USER")

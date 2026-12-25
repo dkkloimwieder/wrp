@@ -133,8 +133,12 @@ impl Progress {
     pub fn counters(&self) -> Counters {
         // This comes first and a thread counts its trial first. So 0 open replans mean
         // that all trials are in the other counter.
-        let open = self.remaining().as_ref().map(Remaining::replans);
+        let remaining = self.remaining();
+        let open = remaining.as_ref().map(Remaining::replans);
+        let only_schedules = remaining.as_ref().map_or(0, Remaining::only_schedules);
+        drop(remaining);
         Counters {
+            only_schedules,
             open_replans: open.map(|open| u32::try_from(open).unwrap_or(u32::MAX)),
             trials: self.trials.load(Ordering::Relaxed),
             replans: self.replans.load(Ordering::Relaxed),
