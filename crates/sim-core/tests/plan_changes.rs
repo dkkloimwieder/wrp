@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use mrp_core::horizon::calculation_horizon;
 use mrp_core::{PlanHistory, PlanningSnapshot, plan_compact};
 use sim_core::fixture::changes::{Change, Field, PlanView, Progress, all_changes, changes, table};
 use sim_core::fixture::follow::{Followed, follow, view_alone};
@@ -295,6 +296,60 @@ fn row_02_the_motor_of_case_b_keeps_its_later_lots_on_the_same_days() -> TestRes
     assert_eq!(before.len(), 4);
     for day in 10..=16 {
         assert_eq!(motors(day), before, "day {day}");
+    }
+    Ok(())
+}
+
+/// Each purchase is ordered some working days before the latest day. The goods lie in stock,
+/// and the later plans still count them for the same need.
+#[test]
+fn early_purchases_keep_the_plan_and_the_shipping_days() -> TestResult {
+    for plant in [case_a(), case_b(), case_c(), case_d(), long_group()] {
+        let once = shipping_days(&run_once(&plant)?);
+        let mut moved = 0;
+        for days in [
+            daily(7),
+            Days {
+                replan: 7,
+                ..daily(7)
+            },
+        ] {
+            let purchases = |early: u32| -> TestResult<_> {
+                let mut inputs = plant.inputs()?;
+                days.set(&mut inputs);
+                let snapshot = &mut inputs.inputs.snapshot;
+                for row in &mut snapshot.policies {
+                    row.order_early_days = early;
+                }
+                let display = chrono::Days::new(plant.days.into());
+                for (day, horizon) in &mut inputs.horizons {
+                    *horizon = calculation_horizon(snapshot, *day, *day + display)?;
+                }
+                let last = inputs.horizons.values().copied().max();
+                snapshot.calc_horizon_date = last.ok_or("a plan")?;
+                let run = follow(&inputs, &plant.sale_names())?;
+                assert_eq!(
+                    differences(&plant, &run),
+                    [],
+                    "{} {early} {days:?}",
+                    plant.name
+                );
+                assert_eq!(shipping_days(&run), once, "{} {early}", plant.name);
+                let first = run.days[0].view.planned.iter();
+                let bought = first.filter(|order| order.hours.is_empty());
+                let dates = bought.map(|order| (order.place.clone(), order.receipt_date));
+                let mut dates: Vec<_> = dates.collect();
+                dates.sort();
+                Ok(dates)
+            };
+            let (late, early) = (purchases(0)?, purchases(3)?);
+            assert_eq!(late.len(), early.len());
+            for (late, early) in late.iter().zip(&early) {
+                assert!(early.0 == late.0 && early.1 <= late.1, "{early:?} {late:?}");
+                moved += usize::from(early.1 < late.1);
+            }
+        }
+        assert!(moved > 0, "case {}", plant.name);
     }
     Ok(())
 }

@@ -1285,13 +1285,26 @@ impl Routes<'_> {
         // The selected trial already sized the split. Reserve its exact count
         // once, before creating orders and supplies.
         rows.reserve(lots.len())?;
-        let intercompany = self.by_id[&source.id].intercompany;
+        let route = &self.by_id[&source.id];
+        let intercompany = route.intercompany;
+        let (day, _) = self.for_schedule(trigger.day);
         let order_type = match source.source_type {
             SourceType::Buy => OrderType::Purchase,
             SourceType::Make => OrderType::Work,
             SourceType::Transfer => OrderType::Transfer,
         };
-        for (split_index, (size, schedule)) in (1..).zip(lots) {
+        for (split_index, (size, mut schedule)) in (1..).zip(lots) {
+            // With capacity, the hours by date move the purchase after all items are netted.
+            if self.snapshot.capacity.is_none() {
+                schedule = route.calendars.order_early(
+                    source,
+                    self.policy,
+                    trigger.trigger_type,
+                    day.schedule,
+                    size.start,
+                    schedule,
+                )?;
+            }
             let id = rows.next_order;
             rows.next_order.0 += 1;
             let order = PlannedOrder {

@@ -89,6 +89,7 @@ An earlier release moves component needs earlier. It never changes a quantity or
    * Apply each route's lead time, calendars, processing and release fence. Take the latest
      result for each bound across the node's sources. For L4L and POQ under MRP, extend both bounds
      by `W - 1` calendar days. Use the longest of one day, `combine_days` and the applicable POQ period.
+     Add `order_early_days` of the item to the goods processing of its purchase sources.
    * At each node that needs a route, merge overlapping or consecutive active source periods.
      Include future sources beyond the current horizon when you find gaps between periods.
      For a gap, schedule each source in the current interval forward from `display_horizon_date`.
@@ -726,6 +727,11 @@ For make lots with bookings, use the daily placement rules below.
     Keep the required date. Schedule forward from the later of that date and
     `snapshot_date + planning_time_fence_days`. Apply the release calendar.
     Use the lot's own lead time to compute `receipt_date` and `available_date`.
+  * **Early purchases:** `ItemPlanningPolicy.order_early_days` moves the final release of a purchase. Work backward from the same date through
+    `gr_processing_days + order_early_days` site working days, but not before Day 0 and the fence. Then schedule forward as usual.
+    * `required_release_date`, `past_due`, the lots, the pegs and the choice of the source stay those without these days. So a purchase never arrives later than without them.
+    * A refill of the safety stock comes early too. Reorder point lots, transfers and work orders ignore the field.
+    * The default is 0, and extraction always sets 0. Only the factory simulation uses other values. No table has a column for it.
   * **Child requirement need dates:** Always **`release_date`** (the attainable production start or transfer dispatch day)—*never* the finished-item `available_date`. Existing work-order inputs use their scheduled operation need date for both netting and delay propagation; downstream consumers use post-processing availability.
 * **First date of an order:** `SupplyOccurrence.wanted_date` is the receipt date that the order needs for its first need. It is empty if the order is not late against it.
   * Netting counts the order from the earlier of `wanted_date` plus goods processing and the expected date. So a late order still covers its first need, and MRP plans no second order for that need.
@@ -2003,6 +2009,7 @@ The rest has one known reason: the hours move a need to a day before every open 
 | 289. No history. Three pump lots of one sale fill one day each, so their motors are due on D7, D8 and D9. A person orders the motors for D7. | The order serves the need of D7. The two other motor lots keep D8 and D9. |
 | 290. The sales of another item take the station for three days, so a refill of today comes on D4. Firm it, plan again, convert it and plan again. | Order no second refill. Each sale keeps its own lot. |
 | 291. Follow random plants without a history. All work is as planned. | The units ordered differ by less than 0.2 percent from the plants with a history. |
+| 292. A bolt has a lead time of 4 days, one day of processing and 5 early days. A sale is due on D30, a Wednesday. Repeat with needs that leave less time. `row_292_a_purchase_arrives_five_working_days_before_its_need` | The bolt is usable on D23, the Wednesday before. With less time the days shrink, and no need is later than with 0 early days. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the

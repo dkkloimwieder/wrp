@@ -107,6 +107,7 @@ The repository separates planning, database access, and migrations.
 - `crates/mrp-core/` is the pure planning library. It has no database, no network, no clock, and no async code.
 - `crates/mrp-core/src/capacity.rs` and its submodules reserve existing hours and place make lots by work center and day when capacity planning is on.
   `capacity/by_date.rs` gives hours to the lots after netting, the latest need first. Netting must not read the hours of other work. `history.rs` has the values that the simulation keeps from one plan to the next.
+- `crates/mrp-core/src/pooling.rs` decides which items get the grouping window of a run. The extraction and the item settings of the simulation use this one rule.
 - `crates/wamn-mrp/` is the Postgres layer and the `wamn-mrp` command.
 - `crates/sched-core/` schedules operations and verifies results in memory.
   The due date of a late planned order is the last receipt date in time for its first need. Only `schedule::due_date` in `mrp-core` has this rule. The simulation calls it, and `advisory.rs` and `convert.rs` call `schedule::stored_due_date`.
@@ -121,6 +122,7 @@ The repository separates planning, database access, and migrations.
   A new result table needs a foreign key to `sim_run` with ON DELETE CASCADE and an index that starts with `sim_run_id`.
   Add a new simulation setting to `sim-core/src/settings.rs`, to the field list in `wamn-sim/src/settings.rs` and to the OpenAPI example.
   Also add it to the list in `sim-core/src/registry.rs`. That list has the label, the limits and the modes of each setting.
+  A new item setting also needs its rule in `sim-core/src/item_settings.rs`. Such a rule changes only the inputs of the planner, never the costs or the factory.
   If a part of the input has no effect yet, add it to `wamn-sim/src/unbuilt.rs`, so that a run refuses it.
   Count the schedules of a policy only with `RunSettings::plans`, and its MRP runs with `RunSettings::mrp_runs`. The totals and the progress count schedules. A replan that nobody calculates goes to `Progress::skip_replans`, so that the speed leaves it out.
 - `crates/sim-core/src/charts.rs` records the values of days, sites, sales lines and items for charts, one value for each trial. Never store a statistic over trials there. Only the counted days change these values, also if the factory works on after them.

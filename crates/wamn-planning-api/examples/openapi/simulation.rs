@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use sim_core::registry::{
-    DISTRIBUTIONS, EVENTS, Mode, Place, SETTINGS, Setting, ValueType as SettingType,
+    self, DISTRIBUTIONS, EVENTS, Mode, Place, SETTINGS, Setting, ValueType as SettingType,
 };
 use sim_core::result::{TRIAL_VALUES, Unit, ValueInfo, ValueType, WORK_CENTER_VALUES};
 use sim_core::settings::FaultCode;
@@ -127,9 +127,19 @@ fn changes(place: Place) -> Value {
                 " A change has exactly one of set and percent. percent is a change of the stored value."
             }
         };
+        let missing = match place {
+            Place::Conditions => " Not possible yet.",
+            _ => "",
+        };
+        let event = setting.needs_event.map(|event| {
+            let label = registry::event(event).label;
+            format!(" It needs at least one variant of the event {label}.")
+        });
         schema["description"] = json!(format!(
-            "{}. {}{modes}{groups} Not possible yet.",
-            setting.label, setting.help
+            "{}. {}{modes}{groups}{}{missing}",
+            setting.label,
+            setting.help,
+            event.unwrap_or_default()
         ));
         properties[setting.key] = schema;
     }
@@ -197,7 +207,7 @@ fn settings() -> Value {
         &["place", "setting", "values"],
     )));
     vary["description"] = json!(
-        "Settings to compare with several values, at most 20 entries. Each value gives one more policy or condition, a copy of the first one with this value and a name such as Early start: 14. An entry that is equal to an earlier one is left out. Only the place policy is possible yet."
+        "Settings to compare with several values, at most 20 entries. Each value gives one more policy or condition, a copy of the first one with this value and a name such as Early start: 14. An entry that is equal to an earlier one is left out. The place conditions is not possible yet."
     );
     let mut settings = object(
         json!({
@@ -420,7 +430,7 @@ fn event_numbers() -> Value {
 }
 
 fn item_change() -> Value {
-    let average = json!({"type":["string","null"],"description":"Average over the items with a value, rounded to six decimal places. Null without such an item."});
+    let average = json!({"type":["string","null"],"description":"Average over the items with a value, rounded to six decimal places. An item with several values, for example several BOM lines, counts with their mean. Null without such an item."});
     let count = json!({"type":"integer","minimum":0});
     complete(json!({
         "setting":{"type":"string"},

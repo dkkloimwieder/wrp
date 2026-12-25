@@ -162,6 +162,8 @@ fn policy(row: &PgRow) -> Result<ItemPlanningPolicy, Error> {
         },
         fixed_order_qty: row.try_get("fixed_order_qty")?,
         combine_days: count("combine_days")?,
+        // Only the simulation sets it. The item tables have no column.
+        order_early_days: 0,
         period_order_days: row
             .try_get::<Option<i32>, _>("period_order_days")?
             .map(|n| days("period_order_days", n))
@@ -309,32 +311,6 @@ fn select(rows: &[Candidate], start: NaiveDate, end: NaiveDate) -> Option<&Candi
     Some(revision)
 }
 
-// Plan each item that can only be made as L4L with one grouping window.
-// Source dates do not matter, so the result is the same on every planning day.
-fn pool_made_items(policies: &mut [ItemPlanningPolicy], sources: &[ItemSource], days: u32) {
-    let mut only_made = BTreeMap::new();
-    // Inactive sources are present for their firm planned orders.
-    for source in sources.iter().filter(|s| s.active) {
-        *only_made
-            .entry((&source.item_id, &source.site_location_id))
-            .or_insert(true) &= source.source_type == SourceType::Make;
-    }
-    for policy in policies {
-        if policy.mrp_enabled()
-            && !policy.phantom
-            && matches!(
-                policy.lot_sizing_rule,
-                LotSizingRule::L4l | LotSizingRule::Poq
-            )
-            && only_made.get(&(&policy.item_id, &policy.site_location_id)) == Some(&true)
-        {
-            policy.lot_sizing_rule = LotSizingRule::L4l;
-            policy.period_order_days = None;
-            policy.combine_days = days;
-        }
-    }
-}
-
 pub(super) async fn load_routes(
     db: &mut PgConnection,
     timezone: &str,
@@ -347,7 +323,7 @@ pub(super) async fn load_routes(
     let read_through = snapshot.calc_horizon_date;
     let mut pending = sources(db, timezone).await?;
     if let Some(days) = combine_days {
-        pool_made_items(&mut snapshot.policies, &pending, days);
+        mrp_core::pooling::pool_made_items(&mut snapshot.policies, &pending, days);
     }
     let gaps = mrp_core::horizon::gaps(snapshot, &pending);
     let mut unresolved = Vec::new();

@@ -302,16 +302,79 @@ fn text(item: &ExtKey, site: &ExtKey) -> String {
     format!("item {} at site {}", item.0, site.0)
 }
 
+/// Sources of a snapshot by their keys.
+struct Sources<'a>(BTreeMap<&'a ExtKey, &'a ItemSource>);
+
+impl<'a> Sources<'a> {
+    fn new(snapshot: &'a PlanningSnapshot) -> Self {
+        Self(snapshot.sources.iter().map(|s| (&s.id, s)).collect())
+    }
+
+    fn source(&self, id: &ExtKey) -> Result<&'a ItemSource, SimError> {
+        let source = self.0.get(id).copied();
+        source.ok_or_else(|| error::invalid_start(format!("no source {} for its cost", id.0)))
+    }
+}
+
+/// Returns the group of each item at a site that has a standard cost.
+///
+/// The group follows the preferred source through transfers to its origin. A made
+/// item is an assembly if any make source of any site uses it, otherwise it is a
+/// finished item. The stock values and the item settings use this one rule.
+///
+/// # Errors
+///
+/// Returns invalid start data if the costs name a source that the snapshot does not have.
+pub(crate) fn groups(
+    snapshot: &PlanningSnapshot,
+    costs: &StandardCosts,
+) -> Result<BTreeMap<NodeKey, ItemGroup>, SimError> {
+    let known = Sources::new(snapshot);
+    let revisions: BTreeSet<_> = known
+        .0
+        .iter()
+        .filter(|(id, s)| s.source_type == SourceType::Make && costs.by_source.contains_key(**id))
+        .filter_map(|(_, s)| s.bom_revision_id.as_ref())
+        .collect();
+    let used: BTreeSet<_> = snapshot
+        .boms
+        .iter()
+        .filter(|bom| revisions.contains(&bom.id))
+        .flat_map(|bom| &bom.components)
+        .map(|line| &line.component_item_id)
+        .collect();
+    let mut groups = BTreeMap::new();
+    for (node, id) in &costs.preferred {
+        let mut origin = known.source(id)?;
+        // The costs exist, so the transfers have no cycle.
+        while origin.source_type == SourceType::Transfer {
+            let next = origin.src_site_location_id.as_ref().and_then(|site| {
+                costs.preferred.get(&NodeKey {
+                    item_id: node.item_id.clone(),
+                    site_location_id: site.clone(),
+                })
+            });
+            origin = known.source(next.ok_or_else(|| {
+                let item = text(&node.item_id, &node.site_location_id);
+                error::invalid_start(format!("the transfer of {item} has no origin"))
+            })?)?;
+        }
+        let group = match origin.source_type {
+            SourceType::Make if used.contains(&node.item_id) => ItemGroup::Assembly,
+            SourceType::Make => ItemGroup::Finished,
+            SourceType::Buy | SourceType::Transfer => ItemGroup::Purchased,
+        };
+        groups.insert(node.clone(), group);
+    }
+    Ok(groups)
+}
+
 impl CostBasis {
     /// Prepares the costs of a run.
     ///
     /// Give the snapshot and the answer of [cost_core::standard_costs], and
     /// the purchase cost of one unit by item. If no source is valid on the first
     /// day, the first later source sets the standard cost.
-    ///
-    /// The stock groups follow the preferred source through transfers to its
-    /// origin. A made item is an assembly if any make source of any site uses
-    /// it, otherwise it is a finished item.
     ///
     /// # Errors
     ///
@@ -324,57 +387,18 @@ impl CostBasis {
         stations: &[StationCalendar],
         period: Period,
     ) -> Result<Self, SimError> {
-        let known: BTreeMap<_, _> = snapshot.sources.iter().map(|s| (&s.id, s)).collect();
-        let source = |id: &ExtKey| {
-            known
-                .get(id)
-                .copied()
-                .ok_or_else(|| error::invalid_start(format!("no source {} for its cost", id.0)))
-        };
-        let revisions: BTreeSet<_> = known
-            .iter()
-            .filter(|(id, s)| {
-                s.source_type == SourceType::Make && costs.by_source.contains_key(**id)
-            })
-            .filter_map(|(_, s)| s.bom_revision_id.as_ref())
-            .collect();
-        let used: BTreeSet<_> = snapshot
-            .boms
-            .iter()
-            .filter(|bom| revisions.contains(&bom.id))
-            .flat_map(|bom| &bom.components)
-            .map(|line| &line.component_item_id)
-            .collect();
-
-        let mut places = Vec::with_capacity(costs.preferred.len());
+        let known = Sources::new(snapshot);
+        let groups = groups(snapshot, costs)?;
+        let mut places = Vec::with_capacity(groups.len());
         let mut positions = BTreeMap::<_, BTreeMap<_, _>>::new();
-        for (node, id) in &costs.preferred {
-            let mut origin = source(id)?;
-            // The costs exist, so the transfers have no cycle.
-            while origin.source_type == SourceType::Transfer {
-                let next = origin.src_site_location_id.as_ref().and_then(|site| {
-                    costs.preferred.get(&NodeKey {
-                        item_id: node.item_id.clone(),
-                        site_location_id: site.clone(),
-                    })
-                });
-                origin = source(next.ok_or_else(|| {
-                    let item = text(&node.item_id, &node.site_location_id);
-                    error::invalid_start(format!("the transfer of {item} has no origin"))
-                })?)?;
-            }
-            let group = match origin.source_type {
-                SourceType::Make if used.contains(&node.item_id) => ItemGroup::Assembly,
-                SourceType::Make => ItemGroup::Finished,
-                SourceType::Buy | SourceType::Transfer => ItemGroup::Purchased,
-            };
+        for (node, group) in groups {
             positions
                 .entry(node.item_id.clone())
                 .or_default()
                 .insert(node.site_location_id.clone(), places.len());
             places.push(Place {
-                node: node.clone(),
-                standard: in_range(costs.standard(node).and_then(Cost::total))?,
+                standard: in_range(costs.standard(&node).and_then(Cost::total))?,
+                node,
                 group,
             });
         }
@@ -387,7 +411,7 @@ impl CostBasis {
         );
         let mut sources = BTreeMap::new();
         for (id, costed) in &costs.by_source {
-            let source = source(id)?;
+            let source = known.source(id)?;
             let make = (source.source_type == SourceType::Make)
                 .then(|| MakeBasis::new(source, costed, &centers))
                 .transpose()?;

@@ -1,0 +1,784 @@
+//! Item settings of a policy: what each mode changes, and what stays.
+
+#![expect(clippy::unwrap_used, reason = "a failed step stops the test")]
+
+mod common;
+
+use std::sync::Arc;
+
+use common::random_plant::{DAYS, all_variants, plant as random_plant};
+use common::{Plant, PlantBuilder, step, units};
+use mrp_core::fixture::SnapshotBuilder;
+use mrp_core::{
+    ItemPlanningPolicy, LotSizingRule, NodeKey, PlanningMethod, PoolNodeKey, SourceType,
+};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use sim_core::SimError;
+use sim_core::demand::AverageDemand;
+use sim_core::fixture::{DAY_S, date, sale, settings};
+use sim_core::input::{PlanningInputs, StartData};
+use sim_core::item_settings::{ItemChange, apply};
+use sim_core::matrix::matrix;
+use sim_core::runner::{NoRunWatch, run};
+use sim_core::settings::{
+    CombineDays, EventVariants, ItemGroup, ItemSettings, Policy, Range, RunSettings,
+};
+use sim_core::world::Opening;
+
+fn dec(text: &str) -> Decimal {
+    text.parse().unwrap()
+}
+
+fn read(value: Value) -> ItemSettings {
+    serde_json::from_value(value).unwrap()
+}
+
+/// A pump of a frame, four bolts and some grease. The frame needs two pieces of steel, which
+/// the other site buys and sends. The other items have no sale.
+struct Shop {
+    plant: Plant,
+    pump: PoolNodeKey,
+    frame: PoolNodeKey,
+    steel: PoolNodeKey,
+    far_steel: PoolNodeKey,
+    bolt: PoolNodeKey,
+    grease: PoolNodeKey,
+}
+
+const SIMULATED: u32 = 20;
+
+fn shop(change: impl FnOnce(&mut Plant)) -> Shop {
+    let mut b = PlantBuilder::new(200);
+    let [pump, frame, steel, bolt, grease] =
+        ["pump", "frame", "steel", "bolt", "grease"].map(|name| b.item(name));
+    let site = pump.site_location_id.clone();
+    b.station("M1", &site, &[(0, DAY_S)], &[]);
+    let east = b.site(&[], 0);
+    let far_steel = b.catalog.item_at("steel", &east);
+    b.make(
+        &pump,
+        2,
+        vec![step(10, "M1", 0, 600)],
+        &[
+            (&frame, units(1), 0),
+            (&bolt, units(4), 0),
+            (&grease, dec("0.25"), 0),
+        ],
+    );
+    b.make(
+        &frame,
+        1,
+        vec![step(10, "M1", 0, 600)],
+        &[(&steel, units(2), 0)],
+    );
+    b.catalog.transfer(&steel, &east, 2);
+    b.catalog.buy(&far_steel, 5);
+    b.catalog.buy(&bolt, 3);
+    b.catalog.buy(&grease, 4);
+    for name in ["fixed", "point", "level", "none"] {
+        let node = b.item(name);
+        b.catalog.buy(&node, 1);
+    }
+    let sales = (0..SIMULATED).step_by(5);
+    let mut plant = b.build(Opening {
+        stock: vec![(bolt.clone(), units(100)), (steel.clone(), units(10))],
+        sales: sales
+            .map(|day| sale(&day.to_string(), &pump, 9, day))
+            .collect(),
+        ..Opening::default()
+    });
+    for row in &mut plant.catalog.policies {
+        match row.item_id.0.as_str() {
+            "pump" => row.safety_stock_qty = units(6),
+            "bolt" => {
+                row.safety_stock_qty = dec("2.5");
+                row.lot_sizing_rule = LotSizingRule::Poq;
+                row.period_order_days = Some(10);
+            }
+            "grease" => row.combine_days = 0,
+            "fixed" => {
+                row.lot_sizing_rule = LotSizingRule::Foq;
+                row.fixed_order_qty = Some(units(20));
+            }
+            "point" => {
+                row.planning_method = PlanningMethod::Rop;
+                row.lot_sizing_rule = LotSizingRule::Foq;
+                row.fixed_order_qty = Some(dec("12.5"));
+                row.reorder_point_qty = Some(units(7));
+            }
+            "level" => {
+                row.planning_method = PlanningMethod::Rop;
+                row.lot_sizing_rule = LotSizingRule::MinMax;
+                row.reorder_point_qty = Some(units(5));
+                row.max_stock_qty = Some(units(30));
+            }
+            "none" => row.planning_method = PlanningMethod::None,
+            _ => {}
+        }
+    }
+    let boms = &mut plant.catalog.boms;
+    boms[0].components[1].scrap_allowance_rate = dec("0.03");
+    let sources = plant.catalog.sources.iter_mut();
+    for source in sources.filter(|source| source.source_type == SourceType::Make) {
+        source.yield_pct = units(if source.item_id.0 == "pump" { 90 } else { 100 });
+    }
+    change(&mut plant);
+    Shop {
+        plant,
+        pump,
+        frame,
+        steel,
+        far_steel,
+        bolt,
+        grease,
+    }
+}
+
+fn key(node: &PoolNodeKey) -> NodeKey {
+    NodeKey {
+        item_id: node.item_id.clone(),
+        site_location_id: node.site_location_id.clone(),
+    }
+}
+
+/// What one policy changes in the shop.
+struct Changed {
+    inputs: PlanningInputs,
+    rows: Vec<ItemChange>,
+}
+
+impl Changed {
+    /// The planning policy of an item at the first site.
+    fn item(&self, name: &str) -> &ItemPlanningPolicy {
+        let mut rows = self.inputs.snapshot.policies.iter();
+        let found = rows.find(|row| row.item_id.0 == name && row.site_location_id.0 == "site");
+        found.unwrap()
+    }
+
+    fn row(&self, group: ItemGroup) -> &ItemChange {
+        let mut rows = self.rows.iter();
+        rows.find(|row| row.group == group).unwrap()
+    }
+}
+
+fn policy(item_settings: Value) -> Policy {
+    Policy {
+        item_settings: read(item_settings),
+        combine_days: Some(CombineDays::Item),
+        ..Policy::new("changed")
+    }
+}
+
+fn try_change(plant: &Plant, policy: &Policy) -> Result<Changed, SimError> {
+    let mut inputs = plant.inputs();
+    let demand = plant.demand(&settings(SIMULATED, &["base"]));
+    let rows = apply(&mut inputs, policy, &plant.context(), &demand)?;
+    Ok(Changed { inputs, rows })
+}
+
+fn change(plant: &Plant, item_settings: Value) -> Changed {
+    try_change(plant, &policy(item_settings)).unwrap()
+}
+
+fn numbers(row: &ItemChange) -> (u32, u32, Option<Decimal>, Option<Decimal>) {
+    (
+        row.items,
+        row.changed,
+        row.average_before,
+        row.average_after,
+    )
+}
+
+// Test 1 of the order.
+#[test]
+fn each_mode_changes_the_safety_stock_of_its_items() {
+    let shop = shop(|_| ());
+    let stored = |value| {
+        let changed = change(&shop.plant, value);
+        ["pump", "frame", "bolt"].map(|name| changed.item(name).safety_stock_qty)
+    };
+    let (six, bolts) = (units(6), dec("2.5"));
+    let zero = Decimal::ZERO;
+    assert_eq!(stored(json!({})), [six, zero, bolts]);
+    let set = json!({"safety_stock_qty": {"set": "4.5"}});
+    assert_eq!(stored(set), [dec("4.5"); 3]);
+    // Whole units stay whole and go up. Other quantities keep their decimal places.
+    let up = json!({"safety_stock_qty": {"percent": "20"}});
+    assert_eq!(stored(up), [units(8), zero, units(3)]);
+    let down = json!({"safety_stock_qty": {"percent": "-20"}});
+    assert_eq!(stored(down), [units(5), zero, units(2)]);
+    let none = json!({"safety_stock_qty": {"percent": "-100"}});
+    assert_eq!(stored(none), [zero; 3]);
+    let groups = json!({"safety_stock_qty": {"purchased": {"percent": "50"},
+                                              "finished": {"set": "10"}}});
+    assert_eq!(stored(groups.clone()), [units(10), zero, dec("3.75")]);
+
+    let rows = change(&shop.plant, groups).rows;
+    let groups: Vec<_> = rows.iter().map(|row| (row.setting, row.group)).collect();
+    let key = "safety_stock_qty";
+    assert_eq!(
+        groups,
+        [(key, ItemGroup::Purchased), (key, ItemGroup::Finished)]
+    );
+    // Two places of the steel, bolts, grease and three others. MRP does not plan "none".
+    let average = |sum: Decimal| Some((sum / units(7)).round_dp(6).normalize());
+    let bolts = (7, 1, average(bolts), average(dec("3.75")));
+    assert_eq!(numbers(&rows[0]), bolts);
+    assert_eq!(numbers(&rows[1]), (1, 1, Some(six), Some(units(10))));
+}
+
+#[test]
+fn days_of_safety_stock_use_the_average_demand() {
+    let shop = shop(|_| ());
+    let demand = shop.plant.demand(&settings(SIMULATED, &["base"]));
+    let daily = |node| demand.daily(&key(node));
+    // 36 pumps in 20 days. The yield of 90 percent needs 40 frames.
+    assert_eq!(daily(&shop.pump), dec("1.8"));
+    assert_eq!(daily(&shop.frame), units(2));
+    // 3 percent more bolts.
+    assert_eq!(daily(&shop.bolt), dec("8.24"));
+    assert_eq!(daily(&shop.grease), dec("0.5"));
+    assert_eq!(
+        (daily(&shop.steel), daily(&shop.far_steel)),
+        (units(4), units(4))
+    );
+    let whole = |node: &PoolNodeKey| demand.is_whole(&node.item_id);
+    assert!(whole(&shop.pump) && whole(&shop.bolt) && !whole(&shop.grease));
+
+    let changed = change(&shop.plant, json!({"safety_stock_days": {"set": 3}}));
+    let stock = |name| changed.item(name).safety_stock_qty;
+    assert_eq!(
+        [stock("pump"), stock("frame"), stock("steel")],
+        [6, 6, 12].map(units)
+    );
+    // The allowance gives 24.72 bolts, but nobody buys a part of a bolt.
+    assert_eq!((stock("bolt"), stock("grease")), (units(25), dec("1.5")));
+    assert_eq!(stock("fixed"), Decimal::ZERO);
+}
+
+#[test]
+fn only_dated_sales_of_the_simulated_days_are_demand() {
+    let shop = shop(|plant| {
+        let pump = plant.opening.sales[0].node.clone();
+        plant
+            .opening
+            .sales
+            .push(sale("later", &pump, 500, SIMULATED));
+        let bolt = sim_core::fixture::node("bolt", "site");
+        let mut project = bolt.clone();
+        project.demand_pool_id.0 = "project".into();
+        plant.opening.sales.push(sale("project", &project, 40, 3));
+        plant.opening.sales.push(sale("bolts", &bolt, 20, 3));
+        // The project pump needs common frames.
+        let mut project = pump;
+        project.demand_pool_id.0 = "project".into();
+        plant.opening.sales.push(sale("special", &project, 9, 3));
+    });
+    let mut run = settings(SIMULATED - 5, &["base"]);
+    run.warm_up_days = 5;
+    let daily = |demand: &AverageDemand, node| demand.daily(&key(node));
+    let demand = shop.plant.demand(&run);
+    assert_eq!(daily(&demand, &shop.pump), dec("1.8"));
+    assert_eq!(daily(&demand, &shop.frame), dec("2.5"));
+    assert_eq!(
+        daily(&demand, &shop.bolt),
+        dec("8.24") * dec("1.25") + units(1)
+    );
+
+    // An isolated frame stays in the pool of its pump, but its steel is common.
+    let mut plant = shop.plant.clone();
+    plant.catalog.policies[1].pool_isolated = true;
+    let demand = plant.demand(&run);
+    assert_eq!(daily(&demand, &shop.frame), units(2));
+    assert_eq!(daily(&demand, &shop.steel), units(5));
+}
+
+#[test]
+fn a_period_changes_only_where_the_policy_does_not_replace_it() {
+    let mut shop = shop(|plant| plant.catalog.policies[0].combine_days = 4);
+    let days = |changed: &Changed| {
+        let frame = changed.item("frame").combine_days;
+        let pump = changed.item("pump").combine_days;
+        let bolt = changed.item("bolt").period_order_days;
+        (pump, frame, bolt, changed.item("grease").combine_days)
+    };
+    let up = json!({"order_period_days": {"percent": "25"}});
+    let changed = change(&shop.plant, up.clone());
+    assert_eq!(days(&changed), (5, 1, Some(13), 0));
+    let set = json!({"order_period_days": {"set": 7}});
+    assert_eq!(days(&change(&shop.plant, set.clone())), (7, 7, Some(7), 7));
+    // A period of a poq item is at least one day.
+    let none = json!({"order_period_days": {"percent": "-100"}});
+    assert_eq!(days(&change(&shop.plant, none)), (0, 0, Some(1), 0));
+
+    // With its own number, the policy replaces the periods of the items that are only made.
+    for row in &mut shop.plant.catalog.policies[..2] {
+        row.combine_days = 9;
+    }
+    let mut fixed = policy(set);
+    fixed.combine_days = Some(CombineDays::Days(9));
+    let changed = try_change(&shop.plant, &fixed).unwrap();
+    assert_eq!(days(&changed), (9, 9, Some(7), 7));
+    for group in [ItemGroup::Assembly, ItemGroup::Finished] {
+        assert_eq!(numbers(changed.row(group)), (0, 0, None, None));
+    }
+    // Two places of the steel, the bolts and the grease.
+    assert_eq!(changed.row(ItemGroup::Purchased).items, 4);
+}
+
+#[test]
+fn quantities_change_only_the_items_that_use_them() {
+    let shop = shop(|plant| {
+        // Nobody uses this value, because MRP orders each need of the frame.
+        plant.catalog.policies[1].fixed_order_qty = Some(units(8));
+    });
+    let all = json!({
+        "fixed_order_qty": {"percent": "10"}, "reorder_point_qty": {"set": "9"},
+        "max_stock_qty": {"percent": "-10"}, "order_early_days": {"set": 3}
+    });
+    let changed = change(&shop.plant, all);
+    let fixed = |name| changed.item(name).fixed_order_qty;
+    assert_eq!(fixed("fixed"), Some(units(22)));
+    assert_eq!(fixed("point"), Some(dec("13.75")));
+    assert_eq!(fixed("frame"), Some(units(8)));
+    let point = |name| changed.item(name).reorder_point_qty;
+    assert_eq!(
+        (point("point"), point("level")),
+        (Some(units(9)), Some(units(9)))
+    );
+    assert_eq!(point("fixed"), None);
+    assert_eq!(changed.item("level").max_stock_qty, Some(units(27)));
+    // The steel of the first site arrives by transfer, and MRP orders "point" by its stock.
+    let early = [
+        "bolt", "grease", "fixed", "steel", "point", "level", "none", "pump",
+    ];
+    let early = early.map(|name| changed.item(name).order_early_days);
+    assert_eq!(early, [3, 3, 3, 0, 0, 0, 0, 0]);
+    let rows: Vec<_> = changed.rows.iter().filter(|row| row.items > 0).collect();
+    let rows: Vec<_> = rows.iter().map(|row| (row.setting, row.items)).collect();
+    // The answer has the order of the settings list. The far steel counts too.
+    let expected = [
+        ("fixed_order_qty", 2),
+        ("reorder_point_qty", 2),
+        ("max_stock_qty", 1),
+        ("order_early_days", 4),
+    ];
+    assert_eq!(rows, expected);
+}
+
+#[test]
+fn the_planner_assumes_another_yield_allowance_and_forecast() {
+    let shop = shop(|plant| {
+        let mut forecast = SnapshotBuilder::default();
+        let pump = forecast.item("pump");
+        forecast.forecast(&pump, 10, 4);
+        forecast.forecast(&pump, dec("0.5"), 8);
+        plant.catalog.demands = forecast.build().demands;
+    });
+    let yields = |changed: &Changed| {
+        let sources = changed.inputs.snapshot.sources.iter();
+        let makes = sources.filter(|source| source.source_type == SourceType::Make);
+        makes.map(|source| source.yield_pct).collect::<Vec<_>>()
+    };
+    let down = change(
+        &shop.plant,
+        json!({"planned_yield_pct": {"percent": "-10"}}),
+    );
+    assert_eq!(yields(&down), [units(81), units(90)]);
+    // A percent ends at 100.
+    let up = change(&shop.plant, json!({"planned_yield_pct": {"percent": "20"}}));
+    assert_eq!(yields(&up), [units(100); 2]);
+    let row = up.row(ItemGroup::Assembly);
+    assert_eq!(numbers(row), (1, 0, Some(units(100)), Some(units(100))));
+    let group = change(
+        &shop.plant,
+        json!({"planned_yield_pct": {"assembly": {"set": "75.5"}}}),
+    );
+    assert_eq!(yields(&group), [units(90), dec("75.5")]);
+    // Every other source keeps its yield of 100.
+    let mut others = down.inputs.snapshot.sources.iter();
+    assert!(others.all(|s| s.source_type == SourceType::Make || s.yield_pct == units(100)));
+
+    let rates = |changed: &Changed| {
+        let lines = changed
+            .inputs
+            .snapshot
+            .boms
+            .iter()
+            .flat_map(|bom| &bom.components);
+        lines
+            .map(|line| line.scrap_allowance_rate)
+            .collect::<Vec<_>>()
+    };
+    let zero = Decimal::ZERO;
+    let more = change(
+        &shop.plant,
+        json!({"scrap_allowance_pct": {"percent": "50"}}),
+    );
+    assert_eq!(rates(&more), [zero, dec("0.045"), zero, zero]);
+    // The group is the one of the parent. The averages are in percent.
+    assert_eq!(
+        numbers(more.row(ItemGroup::Finished)),
+        (1, 1, Some(units(1)), Some(dec("1.5")))
+    );
+    let set = change(
+        &shop.plant,
+        json!({"scrap_allowance_pct": {"assembly": {"set": "3"}}}),
+    );
+    assert_eq!(rates(&set), [zero, dec("0.03"), zero, dec("0.03")]);
+
+    let forecasts = |percent: &str| {
+        let changed = change(&shop.plant, json!({"forecast_qty": {"percent": percent}}));
+        let rows = changed.inputs.forecasts.iter();
+        rows.map(|row| row.quantity).collect::<Vec<_>>()
+    };
+    assert_eq!(forecasts("15"), [units(12), dec("0.575")]);
+    assert_eq!(forecasts("-100"), [zero, zero]);
+}
+
+#[test]
+fn a_shared_revision_cannot_have_two_allowances() {
+    let shop = shop(|plant| {
+        // Another item is made with the same parts as the frame, and nothing uses it.
+        let row = plant.catalog.policies[1].clone();
+        let mut twin = plant.catalog.sources[1].clone();
+        twin.id.0 = "twin source".into();
+        twin.item_id.0 = "twin".into();
+        plant.catalog.policies.push(ItemPlanningPolicy {
+            item_id: twin.item_id.clone(),
+            ..row
+        });
+        plant.catalog.sources.push(twin);
+    });
+    let own = json!({"scrap_allowance_pct": {"finished": {"set": "3"}}});
+    let error = try_change(&shop.plant, &policy(own)).err().unwrap();
+    assert!(
+        error.is_invalid_start() && error.to_string().contains("several groups"),
+        "{error}"
+    );
+    let same = json!({"scrap_allowance_pct": {"finished": {"set": "3"}, "assembly": {"set": "3"}}});
+    let changed = change(&shop.plant, same);
+    assert_eq!(changed.row(ItemGroup::Finished).items, 2);
+}
+
+#[test]
+fn a_reorder_point_covers_the_lead_time_and_the_next_plan() {
+    let rop = json!({"planning_method": {"set": "rop"}});
+    let shop = shop(|plant| {
+        plant.catalog.policies[0].safety_stock_qty = Decimal::ZERO;
+        plant.catalog.policies[3].gr_processing_days = 1;
+        // Bolts come in boxes of 25.
+        plant.catalog.sources[4].order_multiple = Some(units(25));
+        // The first site and its vendors are closed on day 2 and day 3.
+        for day in [2, 3] {
+            plant.catalog.calendars[0]
+                .exceptions
+                .insert(date(day), false);
+        }
+    });
+    let changed = change(&shop.plant, rop.clone());
+    let values = |changed: &Changed, name| {
+        let row = changed.item(name);
+        assert_eq!(row.planning_method, PlanningMethod::Rop, "{name}");
+        assert_eq!(row.lot_sizing_rule, LotSizingRule::Foq, "{name}");
+        (row.reorder_point_qty.unwrap(), row.fixed_order_qty.unwrap())
+    };
+    // An order of day 1 waits two closed days. So three working days and one day of
+    // processing take 6 days, and one more day passes until the next plan. 7 * 8.24 bolts
+    // are 57.68, and the safety stock of 2.5 follows. The period has 10 days.
+    assert_eq!(values(&changed, "bolt"), (units(61), units(100)));
+    // Without a period, an order covers 7 days.
+    assert_eq!(values(&changed, "grease"), (dec("3.5"), dec("3.5")));
+    let row = changed.row(ItemGroup::Purchased);
+    assert_eq!((row.items, row.changed, row.not_possible), (6, 3, 1));
+    assert_eq!((row.average_before, row.average_after), (None, None));
+    // No demand, already a reorder point, a transfer, and no planning.
+    let method = |name| changed.item(name).planning_method;
+    assert_eq!(method("fixed"), PlanningMethod::Mrp);
+    assert_eq!(
+        changed.item("point"),
+        change(&shop.plant, json!({})).item("point")
+    );
+    assert_eq!(method("steel"), PlanningMethod::Mrp);
+    assert_eq!(
+        (method("none"), method("pump")),
+        (PlanningMethod::None, PlanningMethod::Mrp)
+    );
+
+    // The stock must last until the next plan in two weeks, and an order covers them too.
+    let mut slow = policy(rop.clone());
+    slow.replan_days = 14;
+    let changed = try_change(&shop.plant, &slow).unwrap();
+    assert_eq!(values(&changed, "grease"), (units(10), units(7)));
+
+    // The other settings of the policy act first or last.
+    let more = json!({
+        "planning_method": {"set": "rop"}, "safety_stock_days": {"set": 2},
+        "order_period_days": {"set": 14}, "fixed_order_qty": {"percent": "100"},
+        "reorder_point_qty": {"percent": "10"}, "order_early_days": {"set": 5}
+    });
+    let changed = change(&shop.plant, more);
+    // 16.48 and 57.68 bolts round to 17 and 58. 75 bolts and 10 percent are 82.5.
+    assert_eq!(values(&changed, "bolt"), (units(83), units(250)));
+    assert_eq!(changed.item("bolt").order_early_days, 0);
+}
+
+#[test]
+fn stored_values_win_against_calculated_ones() {
+    let shop = shop(|plant| {
+        plant.catalog.policies[3].reorder_point_qty = Some(units(11));
+        plant.catalog.policies[4].fixed_order_qty = Some(units(8));
+    });
+    let changed = change(
+        &shop.plant,
+        json!({"planning_method": {"purchased": {"set": "rop"}}}),
+    );
+    let bolt = changed.item("bolt");
+    assert_eq!(bolt.reorder_point_qty, Some(units(11)));
+    assert_eq!(bolt.fixed_order_qty, Some(units(83)));
+    let grease = changed.item("grease");
+    assert_eq!(grease.fixed_order_qty, Some(units(8)));
+    assert_eq!(grease.reorder_point_qty, Some(dec("2.5")));
+}
+
+#[test]
+fn an_item_with_another_pool_stays_with_planning_by_need() {
+    let rop = || json!({"planning_method": {"set": "rop"}});
+    let isolated = shop(|plant| plant.catalog.policies[3].pool_isolated = true);
+    // A project sale after the simulated days counts too, because no plan would order for it.
+    let project = shop(|plant| {
+        let mut bolt = sim_core::fixture::node("bolt", "site");
+        bolt.demand_pool_id.0 = "project".into();
+        plant.opening.sales.push(sale("project", &bolt, 4, 60));
+    });
+    for shop in [isolated, project] {
+        let changed = change(&shop.plant, rop());
+        assert_eq!(changed.item("bolt").planning_method, PlanningMethod::Mrp);
+        assert_eq!(changed.item("grease").planning_method, PlanningMethod::Rop);
+        // "fixed" has no demand.
+        assert_eq!(changed.row(ItemGroup::Purchased).not_possible, 2);
+    }
+}
+
+fn run_settings(policies: &[(&str, Value)]) -> RunSettings {
+    let names: Vec<_> = policies.iter().map(|(name, _)| *name).collect();
+    let mut settings = settings(SIMULATED, &names);
+    for (policy, (_, items)) in settings.policies.iter_mut().zip(policies) {
+        policy.item_settings = read(items.clone());
+        policy.combine_days = Some(CombineDays::Item);
+    }
+    settings
+}
+
+// Test 2 of the order.
+#[test]
+fn a_change_without_an_effect_gives_a_warning() {
+    let shop = shop(|plant| {
+        for row in &mut plant.catalog.policies {
+            row.safety_stock_qty = Decimal::ZERO;
+            row.durable_key = format!("{}\0{}", row.item_id.0, row.site_location_id.0);
+        }
+    });
+    let warnings = |policies: &[(&str, Value)]| shop.plant.changed(run_settings(policies)).warnings;
+    let percent = json!({"safety_stock_qty": {"percent": "20"}});
+    let expected = "Safety stock changes no item, because all values are 0.";
+    let base = ("base", json!({}));
+    assert_eq!(
+        warnings(&[base.clone(), ("more", percent.clone())]),
+        [expected]
+    );
+    let data = shop
+        .plant
+        .changed(run_settings(&[("more", percent.clone())]));
+    assert!(
+        data.cases[0]
+            .item_changes
+            .iter()
+            .all(|row| row.changed == 0 && row.items > 0)
+    );
+
+    // Only one of two policies has no effect.
+    let set = json!({"safety_stock_qty": {"set": "5"}});
+    assert_eq!(
+        warnings(&[base.clone(), ("more", percent), ("five", set)]),
+        [
+            "Policy more: Safety stock changes no item, because all values are 0.",
+            "2 items keep their stored reorder points, which do not follow the changed safety \
+             stock: level at site, point at site.",
+        ]
+    );
+    let none = json!({
+        "fixed_order_qty": {"assembly": {"set": "5"}},
+        "order_period_days": {"finished": {"set": 1}}
+    });
+    assert_eq!(
+        warnings(&[base, ("none", none)]),
+        [
+            "Fixed order quantity for assemblies changes no item, because no item has one.",
+            "Order period for finished items changes no item, because the new values are equal to \
+             the stored ones.",
+        ]
+    );
+}
+
+#[test]
+fn settings_that_act_less_than_expected_give_a_warning() {
+    let shop = shop(|plant| {
+        for row in &mut plant.catalog.policies {
+            row.durable_key = format!("{}\0{}", row.item_id.0, row.site_location_id.0);
+        }
+        plant.catalog.policies[3].planning_time_fence_days = 5;
+    });
+    let warnings = |items: Value| {
+        let base = ("base", json!({}));
+        let mut run = run_settings(&[base, ("changed", items)]);
+        let range = || vec![Range::normal(units(0), units(5))];
+        run.event_variants = EventVariants {
+            assembly_scrap_pct: range(),
+            ..EventVariants::default()
+        };
+        shop.plant.changed(run).warnings
+    };
+    let fence = "1 item has a planning time fence, so MRP orders nothing new before its end: \
+                 bolt at site.";
+    let early = json!({"order_early_days": {"set": 2}, "safety_stock_qty": {"percent": "10"}});
+    assert_eq!(
+        warnings(early),
+        [
+            fence,
+            "2 items have a reorder point, so Order early has no effect on them. Use a safety \
+             stock: level at site, point at site.",
+            "2 items keep their stored reorder points, which do not follow the changed safety \
+             stock: level at site, point at site.",
+        ]
+    );
+    assert_eq!(
+        warnings(json!({"planned_yield_pct": {"set": "85"}})),
+        [
+            fence,
+            "2 items are used in whole units but have no order multiple, so a changed yield can \
+             start a part of a unit: frame at site, pump at site.",
+        ]
+    );
+    assert_eq!(
+        warnings(json!({"planning_method": {"set": "rop"}})),
+        [
+            fence,
+            "A plan knows all sales from the start. This helps the policies that plan by need, so \
+             do not compare them with a reorder point. Set Notice of sales in every condition.",
+        ]
+    );
+    // Without item settings there is nothing to say.
+    assert_eq!(warnings(json!({})), Vec::<String>::new());
+}
+
+fn simulate(data: &StartData) -> sim_core::result::SimulationResult {
+    let result = run(data, &NoRunWatch).unwrap();
+    sim_core::result::validate(&result).unwrap();
+    result
+}
+
+// Tests 3 and 9 of the order.
+#[test]
+fn a_setting_without_an_effect_gives_the_same_trials_on_random_plants() {
+    let none = json!({
+        "safety_stock_qty": {"percent": "0"}, "order_period_days": {"percent": "0"},
+        "fixed_order_qty": {"percent": "0"}, "reorder_point_qty": {"percent": "0"},
+        "max_stock_qty": {"percent": "0"}, "order_early_days": {"set": 0},
+        "planned_yield_pct": {"percent": "0"}, "scrap_allowance_pct": {"percent": "0"},
+        "forecast_qty": {"percent": "0"}
+    });
+    let more = json!({
+        "safety_stock_days": {"set": 4}, "order_early_days": {"set": 2},
+        "planned_yield_pct": {"set": "80"}, "scrap_allowance_pct": {"set": "25"}
+    });
+    let mut other = 0;
+    for seed in 0..12 {
+        let (plant, _) = random_plant(seed);
+        let names = ["base", "empty", "nothing", "more"];
+        let mut run = settings(DAYS, &names);
+        run.seed = seed;
+        run.trials = 2;
+        run.event_variants = all_variants();
+        run.conditions = matrix(&run.conditions, &run.event_variants);
+        run.policies[1].item_settings = read(json!({}));
+        run.policies[2].item_settings = read(none.clone());
+        run.policies[3].item_settings = read(more.clone());
+        run.validate(8).unwrap();
+        // The run without any item setting, as it was before.
+        let plain = {
+            let mut run = run.clone();
+            run.policies.truncate(1);
+            let basis = plant.costs(&run);
+            simulate(&plant.start(run, basis))
+        };
+        let data = plant.changed(run);
+        let stored = data.bases[0].snapshot.clone();
+        // Nothing set means the same inputs and not only equal ones.
+        let shared = data.inputs(&data.cases[1]).unwrap();
+        assert!(Arc::ptr_eq(&shared, &data.bases[0]));
+        let result = simulate(&data);
+        assert_eq!(data.bases[0].snapshot, stored);
+        let [base, empty, nothing, more] = &result.cases[..] else {
+            unreachable!("four cases")
+        };
+        assert_eq!(base.trials(), plain.cases[0].trials(), "plant {seed}");
+        assert_eq!(empty.trials(), base.trials(), "plant {seed}");
+        assert_eq!(nothing.trials(), base.trials(), "plant {seed}");
+        other += usize::from(more.trials() != base.trials());
+
+        // The costs and the first stock value of the changed policy are the stored ones.
+        let costs = |policy: u32| {
+            let rows = result
+                .item_costs
+                .iter()
+                .filter(move |row| row.policy_number == policy);
+            let rows = rows.map(|row| ((&row.item_id, &row.site_location_id), row.standard_cost));
+            rows.collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let known = costs(1);
+        for (place, cost) in costs(4) {
+            assert!(
+                known.get(&place).is_none_or(|stored| *stored == cost),
+                "{place:?}"
+            );
+        }
+        let first = |start: usize| {
+            let inputs = data.inputs(&data.cases[start]).unwrap();
+            inputs.opening.stock.clone()
+        };
+        assert_eq!(first(3), first(0));
+    }
+    assert!(other > 8, "{other} plants with an effect");
+}
+
+#[test]
+fn an_early_purchase_lies_in_stock_before_its_need() {
+    // One screw for a sale on day 15. The vendor needs 4 days.
+    let mut b = PlantBuilder::new(60);
+    let screw = b.item("screw");
+    b.catalog.buy(&screw, 4);
+    b.first_site(&[5, 6, 12, 13], 0);
+    let plant = b.build(Opening {
+        sales: vec![sale("screw", &screw, 1, 15), sale("soon", &screw, 1, 5)],
+        ..Opening::default()
+    });
+    let options = common::Options {
+        days: 20,
+        ..common::Options::default()
+    };
+    let arrivals = |days: u32| {
+        let mut prepared = plant.prepare(&options);
+        for row in &mut prepared.inputs.snapshot.policies {
+            row.order_early_days = days;
+        }
+        let run = plant.run_prepared(&prepared, &options);
+        assert!((0..2).all(|sale| run.shipped(sale).unwrap().0 / DAY_S <= [15, 5][sale]));
+        let rows = run.log.arrived.iter().map(|row| row.0.0 / DAY_S);
+        rows.collect::<Vec<_>>()
+    };
+    // Day 5 is closed, so the first screw comes on day 4 without any time for early days.
+    assert_eq!(arrivals(0), [4, 15]);
+    assert_eq!(arrivals(5), [4, 8]);
+}

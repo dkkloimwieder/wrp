@@ -4,10 +4,12 @@
 mod factory;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use factory::{Factory, TestResult, prepare, settings};
 use serde_json::Value;
-use sim_core::settings::{Change, Condition};
+use sim_core::input::StartData;
+use sim_core::settings::{ByGroup, Change, Condition};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, PgPool};
 use wamn_sim::test_util::{fingerprint_tables, start_data_unrestricted};
@@ -114,6 +116,46 @@ async fn a_change_of_the_data_changes_only_the_checksum_of_its_part(pool: PgPool
             assert_eq!(next[name] != last[name], name == part, "{sql}: {name}");
         }
         last = next;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn changed_items_need_no_own_extraction_and_leave_the_stored_case_alone(
+    pool: PgPool,
+) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let plain = prepare(&pool, settings(5, &["a"])).await?;
+    let expected = start_data(&pool, &plain).await?;
+    let mut run = settings(5, &["a", "early", "stock"]);
+    // The slow part needs 60 days, and now 40 more. The first range does not cover them.
+    run.policies[1].item_settings.order_early_days = Some(ByGroup::All(Change::Set(40)));
+    run.policies[2].item_settings.safety_stock_days = Some(ByGroup::All(Change::Set(9)));
+    let data = start_data(&pool, &prepare(&pool, run).await?).await?;
+    assert_eq!((data.cases.len(), data.bases.len()), (3, 1));
+    assert!(data.cases.iter().all(|case| case.fault.is_none()));
+    let last = |start: &StartData, case: usize| start.cases[case].horizons.values().max().copied();
+    assert_eq!(data.cases[0].horizons, expected.cases[0].horizons);
+    assert_eq!(data.cases[2].horizons, expected.cases[0].horizons);
+    let [stored, early] = [last(&expected, 0), last(&data, 1)].map(|date| date.expect("a plan"));
+    // The site works on six days of each week.
+    assert!(early >= stored + chrono::Days::new(40), "{stored} {early}");
+    let covered = data.bases[0].snapshot.calc_horizon_date;
+    assert!(covered >= early && expected.bases[0].snapshot.calc_horizon_date < early);
+
+    // The stored data has the same items, and both changed policies start with the same stock.
+    let inputs = |case: usize| data.inputs(&data.cases[case]);
+    assert_eq!(
+        data.bases[0].snapshot.policies,
+        expected.bases[0].snapshot.policies
+    );
+    assert!(Arc::ptr_eq(&inputs(0)?, &data.bases[0]));
+    for case in [1, 2] {
+        let changed = inputs(case)?;
+        assert_ne!(changed.snapshot.policies, data.bases[0].snapshot.policies);
+        assert_eq!(changed.opening.stock, data.bases[0].opening.stock);
+        assert_eq!(changed.snapshot.sources, data.bases[0].snapshot.sources);
     }
     Ok(())
 }

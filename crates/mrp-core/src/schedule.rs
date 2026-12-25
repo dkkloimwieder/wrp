@@ -182,6 +182,37 @@ impl<'a> CalendarIndex<'a> {
         route.schedule_release(route.backward(day, gr)?, gr, fence)
     }
 
+    /// Moves a purchase to the early days of its policy before the day of its need.
+    ///
+    /// Give the schedule of [Self::lot] for the same lot. The choice of the source, the
+    /// sizes of the lots and the required release stay those without the early days. So a
+    /// lot is late only if it is late without them, and it never arrives later.
+    pub(crate) fn order_early(
+        &self,
+        source: &ItemSource,
+        policy: &ItemPlanningPolicy,
+        trigger: TriggerType,
+        day: NaiveDate,
+        start_qty: Decimal,
+        schedule: Schedule,
+    ) -> Result<Schedule, PlanError> {
+        let bought = source.source_type == SourceType::Buy;
+        if policy.order_early_days == 0 || !bought || trigger == TriggerType::RopTrigger {
+            return Ok(schedule);
+        }
+        let gr = policy.gr_processing_days;
+        let route = self.for_quantity(source, start_qty)?;
+        let release = route.backward(day, gr.saturating_add(policy.order_early_days))?;
+        if release >= schedule.release_date {
+            return Ok(schedule);
+        }
+        Ok(Schedule {
+            required_release_date: schedule.required_release_date,
+            past_due: schedule.past_due,
+            ..route.schedule_release(release, gr, policy.planning_time_fence_days)?
+        })
+    }
+
     /// Use the vendor and receiving calendars for a new or existing purchase.
     pub(crate) fn purchase(
         &self,

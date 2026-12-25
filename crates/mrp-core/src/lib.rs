@@ -25,6 +25,7 @@ mod ids;
 pub mod lot_sizing;
 mod net;
 mod pages;
+pub mod pooling;
 mod propagate;
 pub mod qty;
 mod result;

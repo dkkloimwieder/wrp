@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use chrono::NaiveDate;
 use common::random_plant::{DAYS, all_variants, plant};
 use common::{HOUR, Plant, PlantBuilder, step, units};
-use mrp_core::SourceType;
+use mrp_core::horizon::calculation_horizon;
+use mrp_core::{LotSizingRule, SourceType};
 use rust_decimal::Decimal;
 use sim_core::calendar::SimClock;
 use sim_core::fixture::{DAY_S, date, sale, settings};
@@ -21,13 +22,17 @@ use sim_core::planner::Stage;
 use sim_core::report::{open_line_warnings, report};
 use sim_core::result::{SimulationResult, TrialValues, validate};
 use sim_core::runner::{NoRunWatch, RunWatch, TrialId, run};
-use sim_core::settings::RunSettings;
+use sim_core::settings::{ByGroup, Change, ItemSettings, PlanningChoice, RunSettings};
 use sim_core::world::Opening;
 
 fn start(plant: &Plant, settings: &RunSettings, extra: u32) -> StartData {
     let mut settings = settings.clone();
     settings.max_extra_days = extra;
     settings.conditions = matrix(&settings.conditions, &settings.event_variants);
+    let mut policies = settings.policies.iter();
+    if policies.any(|policy| !policy.item_settings.is_empty()) {
+        return plant.changed(settings);
+    }
     let basis = plant.costs(&settings);
     plant.start(settings, basis)
 }
@@ -88,7 +93,7 @@ fn extra_days_change_only_the_shipments_of_the_due_lines() {
     let (mut used, mut shipped) = (0, 0);
     for seed in 0..16 {
         let (plant, _) = plant(seed);
-        let mut settings = settings(DAYS - 2, &["daily", "every fifth day"]);
+        let mut settings = settings(DAYS - 2, &["daily", "every fifth day", "changed"]);
         settings.warm_up_days = 2;
         settings.trials = 3;
         settings.seed = seed;
@@ -96,6 +101,13 @@ fn extra_days_change_only_the_shipments_of_the_due_lines() {
             settings.event_variants = all_variants();
         }
         settings.policies[1].replan_days = 5;
+        settings.policies[2].item_settings = ItemSettings {
+            safety_stock_days: Some(ByGroup::All(Change::Set(3))),
+            order_early_days: Some(ByGroup::All(Change::Set(2))),
+            planning_method: (seed % 3 == 0)
+                .then_some(ByGroup::All(Change::Set(PlanningChoice::Rop))),
+            ..ItemSettings::default()
+        };
         let without = simulate(&plant, &settings, 0);
         settings.threads = Some(1);
         let with = simulate(&plant, &settings, 20);
@@ -248,6 +260,44 @@ fn a_plan_that_does_not_fit_ends_only_the_extra_days() {
         let [plans, rest] = [&watch.plans, &watch.left_out].map(|n| n.load(Ordering::Relaxed));
         assert_eq!(plans + rest, data.settings.replans().unwrap());
     }
+}
+
+#[test]
+fn a_changed_case_that_mrp_refuses_in_an_extra_day_keeps_its_counted_days() {
+    let mut plant = one_line(60, &[]);
+    let nut = sim_core::fixture::node("nut", "site");
+    let mut b = PlantBuilder::new(1);
+    let node = b.item("nut");
+    b.catalog.buy(&node, 1);
+    let nuts = b.build(Opening::default()).catalog;
+    plant.catalog.policies.extend(nuts.policies);
+    let mut source = nuts.sources;
+    source[0].id.0 = "nut source".into();
+    plant.catalog.sources.extend(source);
+    let row = plant.catalog.policies.last_mut().unwrap();
+    row.lot_sizing_rule = LotSizingRule::Foq;
+    row.fixed_order_qty = Some(units(100));
+    // The plan of day 10 is the first one that sees this sale. 20,000 lots are too many.
+    let horizon = calculation_horizon(&plant.catalog, date(0), date(30)).unwrap();
+    let seen = u32::try_from((horizon - date(0)).num_days()).unwrap();
+    plant
+        .opening
+        .sales
+        .push(sale("nuts", &nut, 20_000, seen + 10));
+    let mut settings = settings(6, &["base", "small lots"]);
+    settings.policies[1].item_settings.fixed_order_qty =
+        Some(ByGroup::All(Change::Set(Decimal::ONE)));
+    let without = simulate(&plant, &settings, 0);
+    let with = simulate(&plant, &settings, 20);
+    assert_eq!(counted(&with), counted(&without));
+    let outcomes = with.cases.iter().map(|case| case.outcome.as_ref().unwrap());
+    let extra = outcomes.map(|trials| trials[0].extra_days);
+    assert_eq!(extra.collect::<Vec<_>>(), [Some(20), Some(4)]);
+    let [warning] = &with.warnings[..] else {
+        unreachable!("one warning, got {:?}", with.warnings)
+    };
+    let start = "Policy small lots: the extra days end before 2026-01-15, because MRP failed: ";
+    assert!(warning.starts_with(start), "{warning}");
 }
 
 /// Repeats the last hour before a date, so this date has two midnights.

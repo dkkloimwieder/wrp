@@ -407,6 +407,19 @@ They exist only in the simulation. The MRP and scheduler commands and the system
 With `release_days` above 0, released jobs start as early as possible, so `max_days_early` has no effect. The check gives a warning.
 If an item has a planning time fence, its window covers at least the fence and `replan_days`. So an order becomes real before the fence can move it.
 
+A policy can also change the item settings that its planner assumes, for example the safety stock, the order period or the planning method of purchased items.
+The stored item data, the standard costs and the stock values do not change. Each change sets one value or adds a percent, for all items or for one group.
+
+```json
+{"name": "more stock", "item_settings": {
+  "safety_stock_days": {"purchased": {"set": 10}, "finished": {"set": 5}},
+  "order_early_days": {"set": 3},
+  "fixed_order_qty": {"percent": "-20"}
+}}
+```
+
+`check` shows the number of changed items and the average before and after. The [simulation document](docs/plan/wamn_sim_v0_1.md#item-settings) lists all settings and rules.
+
 If a line of the counted days is still open after the last one, the factory works on in extra days.
 A trial ends as soon as each due line is shipped, or after `max_extra_days`. The default is 180 and the highest value is 366. With 0 each trial stops after the last counted day.
 Only the shipment dates of the due lines use the extra days. Stock, hours and cost come from the counted days.
@@ -847,6 +860,7 @@ curl -fsS "$api/simulation?status=completed&limit=10" | jq '.simulations'
 
 - `POST /api/simulation/check` takes the same body and starts nothing. It answers with all faults, the problems of the data, the policies, the number of MRP runs (`mrp_runs`), the number of schedules (`replans`) and the expected time.
 - `GET /api/simulation/setting` lists every setting with its label, limits and default.
+- `item_changes` in the check (`cases[]`) and in the detail (`policies[].results[]`) has what the item settings of a policy changed.
 - Wrong settings give HTTP 422. The answer lists all of them, each with its field, for example `policies[1].capacity_limit_pct`.
 - Data that a simulation cannot start with also gives HTTP 422, with a code and the number of rows. The service finds other problems of the data later, because they need the complete data. The run then ends as `failed`, and `error_message` is one line of text. It names at most ten records for each type of problem and gives the number of the others. Some problems appear only after you correct the first ones, for example a station that never opens or an error of MRP or the scheduler.
 - `warnings` in the detail lists facts about the data that do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. The list is null until the run has read its data. The service also writes the warnings to its log.

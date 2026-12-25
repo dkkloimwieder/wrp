@@ -86,6 +86,7 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | `material_scope` | `operation`, `order` | `operation` |
 | `priority_policy` | `due_date`, `priority_due_date`, `critical_ratio` | `due_date` |
 | `forecast_scenario` | text | `baseline` |
+| `item_settings` | see below | the stored value of each item |
 
 - `max_extra_days` is one value for all policies. It is not part of the 3650 days. The highest value is one complete year, so each yearly closure is in it. A line that is still open after a year waits for something that does not come.
 - A limit on a work center wins over `capacity_limit_pct` of the policy.
@@ -110,7 +111,8 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 ]
 ```
 
-- `place` is `policy`, `item_settings` or `conditions`. Only `policy` is possible yet. A start refuses the other two with "is not built yet".
+- `place` is `policy`, `item_settings` or `conditions`. The place `conditions` is not possible yet. A start refuses it with "is not built yet".
+- For `item_settings`, a value is a change such as `{"set": 5}`. Null means the stored value. The optional field `group` limits the value to one item group.
 - An entry has 1 to 49 values in the form of the setting.
 - Each value gives one more policy, a copy of the first one with this value. The new policies follow the given ones in the order of `vary`. The example gives five more policies.
 - If `vary_combinations` is true, each pair of values gives one policy. Without it, every new policy differs from the first one in one setting only.
@@ -118,6 +120,71 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 - A new policy that is equal to an earlier one is left out. The answers give the number of these entries. An omitted setting is equal to its system setting.
 - All policies together are at most 50. A fault gives the exact number.
 - If a rule of the complete run refuses a value, the fault names the value, for example `vary[0].values[1]`.
+
+### Item settings
+
+`item_settings` of a policy changes what the planner assumes about the items. The stored item data does not change.
+The standard costs, all stock values and the factory use the stored data for every policy. So two policies differ only by their plans.
+
+| Setting | Label | Modes | `set` | Applies to |
+| --- | --- | --- | --- | --- |
+| `safety_stock_qty` | Safety stock | set, percent | from 0 | items that MRP plans |
+| `safety_stock_days` | Safety stock in days | set | 0 to 366 | the same. Not together with `safety_stock_qty` for one group. |
+| `order_period_days` | Order period | set, percent | 1 to 366 | the period of `poq` items and `combine_days` of `l4l` items. Items whose period `combine_days` of the policy replaces stay as they are. |
+| `fixed_order_qty` | Fixed order quantity | set, percent | above 0 | `foq` items |
+| `reorder_point_qty` | Reorder point | set, percent | from 0 | items with a reorder point |
+| `max_stock_qty` | Maximum stock | set, percent | above 0 | `min_max` items |
+| `order_early_days` | Order early | set | 0 to 366 | purchased items that MRP plans by need |
+| `planned_yield_pct` | Planned yield | set, percent | above 0 to 100 | make sources. Needs the event `assembly_scrap_pct`. |
+| `scrap_allowance_pct` | Scrap allowance | set, percent | 0 to 100 | BOM lines, by the group of the parent. Needs the event `part_use_pct`. |
+| `planning_method` | Planning method | set | only `rop` | purchased items whose preferred source is a purchase |
+| `forecast_qty` | Forecast quantity | percent | | forecast quantities |
+
+One example for each mode:
+
+| Mode | JSON | Meaning |
+| --- | --- | --- |
+| stored | the setting is absent or null | each item keeps its stored value |
+| set | `{"safety_stock_days": {"set": 10}}` | one value for all items |
+| percent up | `{"safety_stock_qty": {"percent": "20"}}` | the stored value plus 20 percent |
+| percent down | `{"safety_stock_qty": {"percent": "-20"}}` | the stored value minus 20 percent |
+| by group | `{"safety_stock_days": {"purchased": {"set": 10}, "finished": {"set": 5}}}` | assemblies keep their stored value |
+| choice | `{"planning_method": {"set": "rop"}}` | purchased items get a reorder point |
+
+- The groups are `purchased`, `assembly` and `finished`, as in the stock values. A transferred item has the group of its origin.
+- A percent is from -100 to 1000 with at most four decimal places. For `fixed_order_qty`, `max_stock_qty` and `planned_yield_pct`, the lowest value is -99.9999.
+- A percent of a whole quantity gives a whole quantity, rounded up. Other quantities have six decimal places. Days are rounded half up. Zero stays zero.
+- A planned yield ends at 100. A period of a `poq` item is at least one day.
+- The changes act in this order: yield, allowance and forecast, safety stock, period, planning method, order quantity, reorder point and maximum, early days. So the quantities also act on calculated values.
+- If a changed value breaks a rule of MRP, only this policy fails. The message names at most ten items. The first policy is the base, so its fault ends the run.
+
+**Average demand.** The settings in days use the average daily demand of an item at its site.
+
+```text
+average daily demand = need in the simulated days / number of simulated days, warm-up included
+```
+
+- The need of an item is the open quantity of its sales with a need date in these days, plus its use as a part. A forecast does not count.
+- The use as a part follows the preferred source of each parent, with the stored yield and allowance. A transfer passes the need on to its origin.
+- Only the common pool counts, because the safety stock and the reorder point belong to it. All policies use the same number.
+- A demand is whole for an item with whole units in all its sales and in each BOM. The allowance does not count here. A quantity calculated from a whole demand goes up to a whole one.
+
+**Order early.** A purchase arrives this number of site working days before its need. It is ordered earlier and lies in stock. The lead time does not change.
+If the time is too short, the days shrink, so no need comes later. The choice of the source, the quantity and the late messages stay the same. A refill of the safety stock comes early too.
+
+**Reorder point.** With `planning_method` `rop`, an item has a reorder point and a fixed order quantity. When the stock reaches the point, MRP orders the quantity. Stored values win, and only a missing one is calculated.
+
+```text
+reorder point  = average daily demand * (lead time + replan_days) + safety stock
+order quantity = average daily demand * the longer of the order period and replan_days
+```
+
+- The lead time has calendar days and includes goods processing. It is the longest one of an order on each of the first seven days of the run.
+- The order period is the period of a `poq` item or `combine_days` of an `l4l` item, otherwise 7 days.
+- The order quantity goes up to the minimum and to the multiple of the source.
+- If an item has no demand, its own demand pool or a sale in another pool, it stays with planning by need. `not_possible` gives the number of these items.
+
+**Changed items.** The check, the detail and the command show one row for each policy, condition, setting and group: the items to which the setting can apply, the changed items, and the average before and after. A setting that changes no item gives a warning.
 
 ### Length of the warm-up
 
@@ -293,6 +360,7 @@ A line with releases has one sale for each release. If the item is a phantom, th
 | Subject | Planner |
 | --- | --- |
 | All sales and forecasts | Known from the start of the run |
+| Item settings of the policy | They replace the stored values. The factory uses the real yield and the real part use of the random events. |
 | Shipped sale | Stays in the input as a fulfilled quantity, so it still consumes its forecast |
 | Running operation | Known end. MRP counts the remaining hours. The scheduler gets the station closed until then. |
 | Later operation of a started job | Starts no earlier than the end of the previous one plus move, wait and queue time |
@@ -629,6 +697,9 @@ Ctrl-C during `run` cancels the run. After a cancel, also from another process, 
 - One currency.
 - The start data of section 3 is not supported.
 - The scheduler must be finite, forward and with material checks.
+- MRP advises to move a purchase that arrives early to its need. The simulation ignores this advice.
+- A reorder point lot has one fixed quantity in each plan. After a large sale, several plans are necessary to fill the stock again.
+- If a plan knows all sales from the start, a comparison helps planning by need and not the reorder point. The run has a warning.
 - An open purchase from before the start also costs `item.unit_cost`.
 - MRP does not know future stops. It plans with complete daily hours.
 - MRP waits for each late order. It does not check whether a new purchase can arrive earlier.
@@ -752,3 +823,13 @@ The order of the owner did not settle these points.
 67. The window counts from `replan_days` and not from the date of the next plan. So the number of extra days changes no release in the counted days.
 68. A purchase from before the start keeps its first receipt date. If it comes late, it still covers the need of this date.
 69. If fewer good units come from a job than the needs expect, the schedule already leaves out the missing units while the goods are in processing.
+
+### Item settings
+
+70. The early days of a purchase act after the choice of the source and after the netting. So they change no quantity and no other order. With capacity on, a later plan finds the same purchases again.
+71. An open sale on any date in another pool keeps an item with planning by need. Otherwise nobody orders for this sale.
+72. If one BOM revision makes items of several groups, all these groups need the same scrap allowance. Otherwise the policy fails with a message.
+73. An item with several values counts with their mean in the averages, for example with several BOM lines or forecast rows. The scrap allowance is in percent there.
+74. Whether a demand is whole is one fact for the item at all its sites.
+75. An isolated part below a phantom that is not isolated counts for the pool of the made item. MRP uses the common pool there. Only the settings in days see this difference.
+76. If a setting has an effect in one policy but not in another one, the warning names the policy. Otherwise the warning has no name.

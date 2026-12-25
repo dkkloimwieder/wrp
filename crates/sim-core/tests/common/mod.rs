@@ -41,6 +41,7 @@ use sim_core::world::{
     Job, JobLine, Opening, OperationRun, OperationStatus, ProcessingLot, Purchase, Transfer, World,
 };
 
+pub mod changed;
 pub mod random_plant;
 
 pub const HOUR: i64 = 3_600;
@@ -439,6 +440,11 @@ impl Plant {
 impl Plant {
     /// Invented costs for every source, operation and station.
     pub fn costs(&self, settings: &RunSettings) -> CostBasis {
+        self.costs_from(settings, self.prices())
+    }
+
+    /// Invented prices, rates and standard lots.
+    fn prices(&self) -> CostInput {
         let mut input = CostInput::default();
         for policy in &self.catalog.policies {
             input.unit_costs.insert(policy.item_id.clone(), units(3));
@@ -455,11 +461,11 @@ impl Plant {
         for source in makes.filter(|s| s.source_type == SourceType::Make) {
             input.standard_lots.insert(source.id.clone(), units(7));
         }
-        self.costs_from(settings, input)
+        input
     }
 
     /// Costs from these prices, rates and standard lots. Each station is a work center.
-    pub fn costs_from(&self, settings: &RunSettings, mut input: CostInput) -> CostBasis {
+    pub fn costs_from(&self, settings: &RunSettings, input: CostInput) -> CostBasis {
         let calendars = self.schedule.calendars.iter();
         let stations: Vec<_> = calendars
             .map(|calendar| StationCalendar {
@@ -468,13 +474,23 @@ impl Plant {
                 open: calendar.intervals.clone(),
             })
             .collect();
+        let input = self.with_operations(input);
+        let costs = standard_costs(&self.catalog, &input).unwrap();
+        let period = Period::new(&self.clock, settings).unwrap();
+        CostBasis::new(&self.catalog, &input.unit_costs, &costs, &stations, period).unwrap()
+    }
+
+    /// Adds the operations of every route to the inputs of the costs.
+    fn with_operations(&self, mut input: CostInput) -> CostInput {
         for (revision, route) in &self.schedule.operations {
             let rows = route.iter().map(|step| RawOperation {
                 id: ExtKey(format!("{} {}", revision.0, step.line_number)),
                 number: step.line_number.to_string(),
                 work_center_id: match &step.requirements[0].selector {
                     ResourceSelector::Specific(id) => ExtKey(id.0.clone()),
-                    ResourceSelector::Group { .. } => stations[0].work_center_id.clone(),
+                    ResourceSelector::Group { .. } => {
+                        ExtKey(self.schedule.calendars[0].calendar_id.0.clone())
+                    }
                 },
                 setup_s: Some(step.base_setup_s.into()),
                 run_rate: Some(match step.run_duration {
@@ -486,9 +502,7 @@ impl Plant {
                 .operations
                 .insert(ExtKey(revision.0.clone()), rows.collect());
         }
-        let costs = standard_costs(&self.catalog, &input).unwrap();
-        let period = Period::new(&self.clock, settings).unwrap();
-        CostBasis::new(&self.catalog, &input.unit_costs, &costs, &stations, period).unwrap()
+        input
     }
 
     /// Start data of a complete run in which every case has the same inputs.

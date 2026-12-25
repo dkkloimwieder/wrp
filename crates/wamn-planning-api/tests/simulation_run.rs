@@ -55,6 +55,80 @@ async fn the_answer_of_a_start_has_the_size_of_the_run(pool: PgPool) -> TestResu
     Ok(())
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn changed_items_are_in_the_answers_of_a_run(pool: PgPool) -> TestResult {
+    let factory = Factory::new(&pool, "UTC").await?;
+    factory.demand().await?;
+    let mut settings = settings(12, 1);
+    settings["policies"][1] = json!({
+        "name": "more stock", "display_horizon_days": DISPLAY,
+        "item_settings": {
+            "safety_stock_days": {"purchased": {"set": 10}},
+            "order_early_days": {"set": 3},
+            "fixed_order_qty": {"percent": "-20"}
+        }
+    });
+    settings["vary"] = json!([
+        {"place": "item_settings", "setting": "safety_stock_days", "group": "purchased",
+         "values": [{"set": 5}, null]}
+    ]);
+    let started = call(&pool, "POST", RUN, &settings, 202).await?;
+    // The first policy has no item settings, so null is equal to it.
+    assert_eq!(
+        (&started["policies"], &started["left_out"]),
+        (&json!(3), &json!(1))
+    );
+    let id: Uuid = started["run_id"].as_str().context("run_id")?.parse()?;
+    wait_for_end(&pool, id).await?;
+    let run = get(&pool, &format!("/api/simulation/{id}")).await?;
+    assert_eq!(run["status"], "completed", "{run}");
+    let paths = [
+        "item_settings.fixed_order_qty",
+        "item_settings.order_early_days",
+        "item_settings.safety_stock_days",
+    ];
+    assert_eq!(run["varied"], json!(paths));
+    let policy = |index: usize| &run["policies"][index];
+    assert_eq!(
+        policy(2)["name"],
+        "Safety stock in days, purchased items: 5"
+    );
+    assert_eq!(
+        policy(1)["changes"]["item_settings.order_early_days"],
+        json!({"set": 3})
+    );
+    let changes = |index: usize| policy(index)["results"][0]["item_changes"].clone();
+    assert_eq!(changes(0), json!([]));
+    let rows = changes(1);
+    let rows = rows.as_array().context("rows")?;
+    let keys: Vec<_> = rows
+        .iter()
+        .map(|row| (&row["setting"], &row["group"]))
+        .collect();
+    let all = ["purchased", "assembly", "finished"].map(|group| json!(group));
+    let [stock, fixed, early] =
+        ["safety_stock_days", "fixed_order_qty", "order_early_days"].map(|key| json!(key));
+    assert_eq!(
+        keys,
+        [
+            (&stock, &all[0]),
+            (&fixed, &all[0]),
+            (&fixed, &all[1]),
+            (&fixed, &all[2]),
+            (&early, &all[0]),
+        ]
+    );
+    assert!(rows[0]["changed"].as_u64() > Some(0), "{}", rows[0]);
+    assert_eq!(
+        (&rows[1]["items"], &rows[1]["average_after"]),
+        (&json!(0), &Value::Null)
+    );
+    let warnings = run["warnings"].as_array().context("warnings")?;
+    let text = "Fixed order quantity changes no item, because no item has one.";
+    assert!(warnings.contains(&json!(text)), "{warnings:?}");
+    Ok(())
+}
+
 /// Starts a run and reads its detail until it ends.
 async fn complete(pool: &PgPool, settings: &Value) -> Result<Value> {
     let started = call(pool, "POST", RUN, settings, 202).await?;

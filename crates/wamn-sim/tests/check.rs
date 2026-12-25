@@ -436,6 +436,136 @@ async fn an_omitted_warm_up_covers_the_longest_chain(pool: PgPool) -> TestResult
     Ok(())
 }
 
+fn items(name: &str, settings: Value) -> Value {
+    json!({"name": name, "display_horizon_days": DISPLAY, "item_settings": settings})
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_check_and_the_start_show_the_same_changed_items(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut settings = document(6);
+    settings["policies"]
+        .as_array_mut()
+        .ok_or("policies")?
+        .extend([
+            items("stock", json!({"safety_stock_days": {"set": 10}})),
+            items("early", json!({"order_early_days": {"set": 60}})),
+            items(
+                "percent",
+                json!({"safety_stock_qty": {"purchased": {"percent": "20"}}}),
+            ),
+        ]);
+    let rop = json!({"place": "item_settings", "setting": "planning_method",
+                     "values": [{"set": "rop"}, null]});
+    settings["vary"] = json!([rop]);
+    let answer = check_settings(&pool, &settings).await?;
+    assert!(answer.can_start, "{:?}", answer.errors);
+    let cases = answer.cases.as_ref().ok_or("cases")?;
+    assert_eq!(cases.len(), 5);
+    assert!(cases.iter().all(|case| case.error_message.is_none()));
+    let rows = |case: usize| json!(cases[case].item_changes);
+    assert_eq!(rows(0), json!([]));
+    // Four pumps and eight bolts are due in the six days. The pump has a yield of 90 percent.
+    let row = |setting: &str, group: &str, items: u32, changed: u32, not_possible: u32| {
+        json!({"setting": setting, "group": group, "items": items, "changed": changed,
+               "not_possible": not_possible})
+    };
+    let counted = |case: usize| -> Vec<Value> {
+        let rows = cases[case].item_changes.iter().map(|change| {
+            let mut row = json!(change);
+            if let Some(fields) = row.as_object_mut() {
+                fields.remove("average_before");
+                fields.remove("average_after");
+            }
+            row
+        });
+        rows.collect()
+    };
+    assert_eq!(answer.policies[4]["name"], "Planning method: Reorder point");
+    let rop = counted(4);
+    assert_eq!(rop.len(), 1);
+    assert_eq!(rop[0]["group"], "purchased");
+    // Nobody sells valves in these days, so their part has no demand. A changed method has
+    // no average.
+    assert!(rop[0]["changed"].as_u64() > Some(0) && rop[0]["not_possible"].as_u64() > Some(0));
+    assert_eq!(rows(4)[0]["average_after"], json!(null));
+    let stock = counted(1);
+    let groups: Vec<_> = stock.iter().map(|row| row["group"].clone()).collect();
+    assert_eq!(groups, ["purchased", "assembly", "finished"]);
+    assert_eq!(rows(1)[0]["average_before"], "0");
+    // Only purchased items have early days, and all of them get the same number.
+    let early = &counted(2)[0];
+    let count = early["items"].as_u64().ok_or("items")?;
+    let count = u32::try_from(count)?;
+    assert_eq!(
+        *early,
+        row("order_early_days", "purchased", count, count, 0)
+    );
+    assert_eq!(rows(2)[0]["average_after"], "60");
+    let no_effect = "Safety stock for purchased items changes no item, because all values are 0.";
+    assert!(answer.warnings.iter().any(|text| text == no_effect));
+    let text = format_check(&answer);
+    assert!(text.contains("Changed item settings"), "{text}");
+
+    let id = complete(&pool, &settings).await?;
+    let stored = read_run(&pool, id).await?;
+    let results = stored.results.as_ref().ok_or("results")?;
+    for (case, result) in cases.iter().zip(results) {
+        assert_eq!(result.item_changes, case.item_changes);
+        assert!(result.outcome.is_ok());
+    }
+    let warnings = stored.record.warnings.clone().ok_or("warnings")?;
+    assert!(warnings.iter().any(|text| text == no_effect));
+    let text = format_run(&stored);
+    assert!(text.contains("Changed item settings"), "{text}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_changed_value_that_mrp_refuses_fails_only_its_policy(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    // MRP fills up the stock of two parts. The maximum must be above the reorder point.
+    sqlx::query(
+        "UPDATE item_planning_policy SET planning_method = 'rop', lot_sizing_rule = 'min_max',
+                reorder_point_qty = 5, max_stock_qty = 30
+         WHERE item_id = ANY($1)",
+    )
+    .bind(vec![f.shell, f.bolt])
+    .execute(&pool)
+    .await?;
+    let mut settings = document(4);
+    settings["vary"] = json!([
+        {"place": "item_settings", "setting": "max_stock_qty", "values": [{"set": "4"}, {"set": "9"}]}
+    ]);
+    let answer = check_settings(&pool, &settings).await?;
+    assert!(answer.can_start, "{:?}", answer.errors);
+    let cases = answer.cases.as_ref().ok_or("cases")?;
+    let message = cases[1].error_message.as_deref().ok_or("refused")?;
+    let start = "MRP refuses the changed data for the plan of 2026-01-05: 2 items are not valid: \
+                 test-bolt at test-site, test-shell at test-site. ";
+    assert!(message.starts_with(start), "{message}");
+    assert!(message.contains("max_stock_qty"), "{message}");
+    assert_eq!(cases[1].item_changes[0].changed, 2);
+    assert!(cases[0].error_message.is_none() && cases[2].error_message.is_none());
+
+    let id = complete(&pool, &settings).await?;
+    let stored = read_run(&pool, id).await?;
+    let results = stored.results.ok_or("results")?;
+    assert_eq!(
+        results[1].outcome.as_ref().err().map(String::as_str),
+        Some(message)
+    );
+    assert!(results[0].outcome.is_ok() && results[2].outcome.is_ok());
+
+    // The first policy is the base, so its fault prevents the start.
+    settings["policies"][0]["item_settings"] = json!({"max_stock_qty": {"set": "4"}});
+    settings["vary"] = json!(null);
+    assert!(!check_settings(&pool, &settings).await?.can_start);
+    Ok(())
+}
+
 const NO_SALE: &str =
     "No sale is due on the first simulated day, so the factory has little work then.";
 

@@ -197,6 +197,7 @@ impl SnapshotBuilder {
             fixed_order_qty: None,
             period_order_days: None,
             combine_days: 1,
+            order_early_days: 0,
             safety_stock_qty: Decimal::ZERO,
             safety_stock_policy: SafetyStockPolicy::Soft,
             reorder_point_qty: None,

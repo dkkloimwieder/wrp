@@ -212,8 +212,12 @@ impl<'a> Shop<'a> {
         let day = self.schedule_day(order, need);
         let policy = self.policy(&order.node);
         let trigger = order.trigger_type();
+        let (source, units) = (order.source, order.start_qty);
+        let schedule = self
+            .calendars
+            .lot(source, policy, trigger, day, units, true)?;
         self.calendars
-            .lot(order.source, policy, trigger, day, order.start_qty, true)
+            .order_early(source, policy, trigger, day, units, schedule)
     }
 
     fn production(

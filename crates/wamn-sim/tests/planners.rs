@@ -24,7 +24,9 @@ use sim_core::fixture;
 use sim_core::ids::{NeedKey, PegSupply, PurchaseId, SupplyKey, WorkRef};
 use sim_core::input::StartData;
 use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
-use sim_core::settings::{CombineDays, Policy, RunSettings};
+use sim_core::settings::{
+    ByGroup, Change, CombineDays, ItemSettings, PlanningChoice, Policy, Range, RunSettings,
+};
 use sim_core::world::{QueuedOperation, World};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -411,11 +413,15 @@ async fn compare(pool: &PgPool, mut settings: RunSettings, winter_due: bool) -> 
     }
     let settings = factory::prepare(pool, settings).await?;
     let data = start_data(pool, &settings).await?;
+    compare_data(pool, &data, winter_due).await
+}
+
+async fn compare_data(pool: &PgPool, data: &StartData, winter_due: bool) -> TestResult<Rows> {
     let start = data.settings.start_date;
     let mut seen = Rows::default();
     for (index, policy) in data.settings.policies.iter().enumerate() {
         let expected = stored(pool, policy, start).await?;
-        let collector = Collector::new(&data, index);
+        let collector = Collector::new(data, index);
         let case = &data.cases[index];
         let inputs = &data.inputs(case)?;
         let factory = &data.conditions[0].factory;
@@ -492,6 +498,86 @@ async fn row_23_the_first_plan_equals_the_runs_on_the_database(pool: PgPool) -> 
     assert!(has(&seen.pegs, " order:") && has(&seen.pegs, " inventory "));
     assert!(has(&seen.operations, "#2") && has(&seen.operations, " unscheduled "));
     assert!(has(&seen.transfers, "#2") && has(&seen.transfers, " scheduled "));
+    Ok(())
+}
+
+/// Writes the changed items of a case to the database, as a user could do it.
+async fn store_items(pool: &PgPool, changed: &PlanningSnapshot) -> TestResult {
+    let id = |key: &mrp_core::ExtKey| Uuid::try_parse(&key.0);
+    let days = |days: u32| i32::try_from(days);
+    for row in &changed.policies {
+        sqlx::query(
+            "UPDATE item_planning_policy SET planning_method = $3, lot_sizing_rule = $4,
+                    fixed_order_qty = $5, period_order_days = $6, combine_days = $7,
+                    safety_stock_qty = $8, reorder_point_qty = $9, max_stock_qty = $10
+             WHERE item_id = $1 AND site_location_id = $2",
+        )
+        .bind(id(&row.item_id)?)
+        .bind(id(&row.site_location_id)?)
+        .bind(code(&row.planning_method))
+        .bind(code(&row.lot_sizing_rule))
+        .bind(row.fixed_order_qty)
+        .bind(row.period_order_days.map(days).transpose()?)
+        .bind(days(row.combine_days)?)
+        .bind(row.safety_stock_qty)
+        .bind(row.reorder_point_qty)
+        .bind(row.max_stock_qty)
+        .execute(pool)
+        .await?;
+    }
+    for source in &changed.sources {
+        sqlx::query("UPDATE item_source SET yield_pct = $2 WHERE id = $1")
+            .bind(id(&source.id)?)
+            .bind(source.yield_pct)
+            .execute(pool)
+            .await?;
+    }
+    for line in changed.boms.iter().flat_map(|bom| &bom.components) {
+        sqlx::query("UPDATE bom_operation_line SET scrap_allowance_rate = $2 WHERE id = $1")
+            .bind(id(&line.bom_operation_line_id)?)
+            .bind(line.scrap_allowance_rate)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_23_changed_items_give_the_plan_of_a_changed_database(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "America/New_York").await?;
+    f.demand().await?;
+    let mut settings = settings(20, &["without capacity", "capacity"]);
+    let set = |days| Some(ByGroup::All(Change::Set(days)));
+    let percent = |text: &str| Some(ByGroup::All(Change::Set(factory::decimal(text))));
+    let items = ItemSettings {
+        safety_stock_days: set(4),
+        order_period_days: set(6),
+        planned_yield_pct: percent("80"),
+        scrap_allowance_pct: percent("10"),
+        planning_method: Some(ByGroup::All(Change::Set(PlanningChoice::Rop))),
+        fixed_order_qty: Some(ByGroup::All(Change::Percent(factory::decimal("50")))),
+        ..ItemSettings::default()
+    };
+    for (policy, capacity) in settings.policies.iter_mut().zip([false, true]) {
+        policy.item_settings = items.clone();
+        policy.plan_capacity = Some(capacity);
+        policy.combine_days = Some(CombineDays::Item);
+        policy.release_days = Some(0);
+    }
+    let range = || vec![Range::normal(0.into(), 5.into())];
+    settings.event_variants.assembly_scrap_pct = range();
+    settings.event_variants.part_use_pct = range();
+    let settings = factory::prepare(&pool, settings).await?;
+    let data = start_data(&pool, &settings).await?;
+    let changed = data.inputs(&data.cases[0])?;
+    assert_ne!(changed.snapshot.policies, data.bases[0].snapshot.policies);
+    let start = data.settings.start_date;
+    let before = stored(&pool, &data.settings.policies[0], start).await?;
+    store_items(&pool, &changed.snapshot).await?;
+    let seen = compare_data(&pool, &data, false).await?;
+    let after = stored(&pool, &data.settings.policies[0], start).await?;
+    assert_ne!(before.orders, after.orders);
+    assert!(has(&seen.orders, " purchase ") && has(&seen.orders, " work "));
     Ok(())
 }
 

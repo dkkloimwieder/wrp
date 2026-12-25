@@ -562,6 +562,45 @@ fn add_plan_digests(
 }
 
 #[test]
+fn early_purchases_make_no_need_later() {
+    let mut moved = 0;
+    for seed in 0..500 {
+        let mut s = loaded(seed);
+        let capacity = s.capacity.take();
+        for mode in [None, capacity] {
+            s.capacity = mode;
+            for policy in &mut s.policies {
+                policy.order_early_days = 0;
+            }
+            let without = plan(&s).unwrap();
+            for policy in &mut s.policies {
+                policy.order_early_days = 1 + u32::try_from(seed % 7).unwrap();
+            }
+            let with = plan(&s).unwrap();
+            // The part has no safety stock, so its orders have the same units.
+            assert_eq!(with.planned_orders.len(), without.planned_orders.len());
+            for (late, early) in without.planned_orders.iter().zip(&with.planned_orders) {
+                assert_eq!(early.quantity, late.quantity, "seed {seed}");
+                assert_eq!(early.required_release_date, late.required_release_date);
+                assert_eq!(early.past_due, late.past_due, "seed {seed}");
+                if late.order_type == OrderType::Purchase {
+                    assert!(early.available_date <= late.available_date, "seed {seed}");
+                    moved += usize::from(early.available_date < late.available_date);
+                } else {
+                    assert_eq!(early.available_date, late.available_date, "seed {seed}");
+                }
+            }
+            for (late, early) in without.requirements.iter().zip(&with.requirements) {
+                assert_eq!(early.id, late.id);
+                let dates = [late, early].map(|row| row.projected_coverage_date);
+                assert!(dates[1] <= dates[0], "seed {seed}: {dates:?}");
+            }
+        }
+    }
+    assert!(moved > 100, "{moved} early purchases");
+}
+
+#[test]
 fn yields_reach_every_order_and_booking() {
     for seed in 0..200 {
         let mut s = loaded(seed);

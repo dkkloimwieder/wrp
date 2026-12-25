@@ -142,12 +142,13 @@ async fn read_shorter(
     settings: &CompleteSettings,
     progress: &Arc<Progress>,
 ) -> Result<(StartData, u32), Error> {
-    match read(db, settings, progress).await {
+    // The state of the read is large, so it lies on the heap and not in every caller.
+    match Box::pin(read(db, settings, progress)).await {
         // Another read takes long with many items, so this is only for the errors that need it.
         Err(error) if settings.run.max_extra_days > 0 && error.can_need_a_shorter_range() => {
             let mut settings = settings.clone();
             settings.run.max_extra_days = 0;
-            let (mut data, chain) = read(db, &settings, progress).await?;
+            let (mut data, chain) = Box::pin(read(db, &settings, progress)).await?;
             data.warnings.insert(0, fewer_days(0, &error.to_string()));
             Ok((data, chain))
         }
@@ -423,7 +424,9 @@ async fn read(
                 });
             }
         }
-        warnings.extend(item_settings::warnings(&cases, &settings));
+        let context = &changes.context;
+        let items = item_settings::warnings(&settings, &cases, &bases, &conditions, context);
+        warnings.extend(items);
         warnings.extend(sim_core::conditions::warnings(&settings, &bases));
         // Every extraction has the same sources. The base of the comparison is the first one.
         let chain = warm_up::chain(&bases[0], counted_through, &settings, &sold)?;
@@ -690,14 +693,34 @@ fn check_case(
         refused: None,
     };
     check_plans(&mut case, &days[..counted], progress);
-    let fault = case
-        .refused
-        .map(|(day, error)| format!("MRP refuses the changed data for the plan of {day}: {error}"));
+    let fault = case.refused.take().map(|(day, error)| {
+        let items = refused_items(&case.snapshot);
+        format!("MRP refuses the changed data for the plan of {day}: {items}{error}")
+    });
     Changed {
         horizons: case.horizons,
         item_changes,
         fault,
     }
+}
+
+/// Names the first items whose changed values break a rule of MRP.
+///
+/// The text ends before the first error of MRP. It is empty if the error has no item.
+fn refused_items(snapshot: &PlanningSnapshot) -> String {
+    let faults = catalog_faults(snapshot).unwrap_or_default().into_iter();
+    // The sources of a plan depend on its date and not on a setting.
+    let faults = faults.filter(|fault| !fault.error.is_missing_route());
+    let nodes: BTreeSet<_> = faults.map(|fault| fault.node).collect();
+    let items = snapshot.policies.iter().filter(|row| {
+        nodes.contains(&NodeKey {
+            item_id: row.item_id.clone(),
+            site_location_id: row.site_location_id.clone(),
+        })
+    });
+    let names = items.map(|row| row.durable_key.replace('\0', " at "));
+    let texts = ("item is not valid", "items are not valid");
+    problems::named(names, texts).map_or_else(String::new, |(_, text)| format!("{text} "))
 }
 
 /// Returns the later of two midnights, as the MRP and scheduling runs do.

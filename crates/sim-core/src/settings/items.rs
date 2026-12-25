@@ -201,6 +201,16 @@ impl ItemSettings {
         self.entries().into_iter().map(|(key, _)| key).collect()
     }
 
+    /// Returns the groups of each change that is present, or nothing for one change for all items.
+    pub(crate) fn groups(&self) -> Vec<(&'static str, Option<Vec<ItemGroup>>)> {
+        let entries = self.entries().into_iter();
+        let groups = entries.map(|(key, entries)| {
+            let groups = entries.into_iter().map(|entry| entry.group);
+            (key, groups.collect())
+        });
+        groups.collect()
+    }
+
     // A new field does not compile until it is here.
     fn entries(&self) -> Vec<(&'static str, Vec<Entry>)> {
         let Self {

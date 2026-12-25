@@ -172,6 +172,12 @@ pub struct ItemPlanningPolicy {
     /// Calendar days in a shortage group. Zero keeps needs separate.
     #[serde(default)]
     pub combine_days: u32,
+    /// Site working days that a purchase arrives before its need.
+    ///
+    /// The days shrink if the time is too short, so they never make a need later. They
+    /// change no order at a reorder point.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub order_early_days: u32,
     /// Target minimum free balance in the common pool.
     pub safety_stock_qty: Decimal,
     /// Response to a safety stock shortfall.
@@ -233,6 +239,10 @@ pub enum SourceType {
     Make,
     /// Move stock from another site.
     Transfer,
+}
+
+fn is_zero(days: &u32) -> bool {
+    *days == 0
 }
 
 fn default_priority() -> u32 {

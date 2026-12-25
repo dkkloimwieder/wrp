@@ -13,7 +13,7 @@ use mrp_core::fixture::day;
 use mrp_core::horizon::calculation_horizons;
 use sim_core::result::TrialValues;
 use sim_core::runner::{NoRunWatch, run};
-use sim_core::settings::{EventVariants, LateVariant, Range, RunSettings};
+use sim_core::settings::{ByGroup, Change, EventVariants, LateVariant, Policy, Range, RunSettings};
 use sqlx::PgPool;
 use tokio::time::sleep;
 use uuid::Uuid;
@@ -451,6 +451,56 @@ async fn a_run_in_progress_knows_its_open_plans(pool: PgPool) -> TestResult {
     let error = work.await?.err().ok_or("canceled")?;
     assert!(error.is_run_canceled(), "{error}");
     assert_eq!(read_record(&pool, id).await?.open_replans, None);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_changed_case_keeps_its_counted_days_if_mrp_refuses_an_extra_day(
+    pool: PgPool,
+) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    // Nobody can make the cap, so each trial uses all possible extra days.
+    sqlx::query(
+        "UPDATE item_planning_policy SET lot_sizing_rule = 'foq', fixed_order_qty = 100
+         WHERE item_id = $1",
+    )
+    .bind(f.wire)
+    .execute(&pool)
+    .await?;
+    let mut settings = short();
+    settings.policies.truncate(1);
+    let mut changed = Policy {
+        name: "small lots".into(),
+        ..settings.policies[0].clone()
+    };
+    changed.item_settings.safety_stock_days = Some(ByGroup::All(Change::Set(3)));
+    changed.item_settings.order_early_days = Some(ByGroup::All(Change::Set(2)));
+    changed.item_settings.fixed_order_qty = Some(ByGroup::All(Change::Set(1.into())));
+    settings.policies.push(changed);
+    settings.max_extra_days = 40;
+    // Only the plans of the extra days see this sale. It needs 30,000 lots of one wire.
+    let data = start_data(&pool, &prepare(&pool, settings.clone()).await?).await?;
+    let seen = data.cases[1].horizons[&day(14)];
+    let need = i32::try_from((seen - day(0)).num_days())? + 5;
+    let sale = f.east.sales_order("wires").await?;
+    f.east.sales_line(sale, 1, f.wire, 30_000, 0, need).await?;
+
+    settings.max_extra_days = 0;
+    let without = simulate(&pool, settings.clone()).await?;
+    settings.max_extra_days = 40;
+    let with = simulate(&pool, settings).await?;
+    assert_eq!(with.record.failed_cases, 0);
+    assert_eq!(counted(&with), counted(&without));
+    let extra: Vec<_> = trials(&with).iter().map(|trial| trial.extra_days).collect();
+    assert_eq!(extra[0], Some(40));
+    assert!(extra[1] < Some(40), "{extra:?}");
+    let text = "Policy small lots: the extra days end before ";
+    let warnings = warnings(&with);
+    assert!(
+        warnings.iter().any(|row| row.starts_with(text)),
+        "{warnings:?}"
+    );
     Ok(())
 }
 

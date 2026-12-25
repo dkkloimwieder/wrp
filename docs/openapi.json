@@ -4299,7 +4299,7 @@
                   "properties": {
                     "fixed_order_qty": {
                       "additionalProperties": false,
-                      "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -4363,7 +4363,7 @@
                     },
                     "forecast_qty": {
                       "additionalProperties": false,
-                      "description": "Forecast quantity. Forecast quantities that the plan assumes. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Forecast quantity. Forecast quantities that the plan assumes. percent is a change of the stored value. Either one change for all items or one change for each group.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -4411,7 +4411,7 @@
                     },
                     "max_stock_qty": {
                       "additionalProperties": false,
-                      "description": "Maximum stock. Stock that an order fills up to, for items with a minimum and a maximum. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Maximum stock. Stock that an order fills up to, for items with a minimum and a maximum. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -4475,7 +4475,7 @@
                     },
                     "order_early_days": {
                       "additionalProperties": false,
-                      "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group.",
                       "properties": {
                         "purchased": {
                           "additionalProperties": false,
@@ -4501,7 +4501,7 @@
                     },
                     "order_period_days": {
                       "additionalProperties": false,
-                      "description": "Order period. One order covers the needs of this many days. The combined days of the policy win. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Order period. One order covers the needs of this many days. The combined days of the policy win. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -4565,7 +4565,7 @@
                     },
                     "planned_yield_pct": {
                       "additionalProperties": false,
-                      "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Scrap of assemblies.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -4629,7 +4629,7 @@
                     },
                     "planning_method": {
                       "additionalProperties": false,
-                      "description": "Planning method. Order from the stock level in place of the dated needs. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Planning method. Order from the stock level in place of the dated needs. Either one change for all items or one change for each group.",
                       "properties": {
                         "purchased": {
                           "additionalProperties": false,
@@ -4659,7 +4659,7 @@
                     },
                     "reorder_point_qty": {
                       "additionalProperties": false,
-                      "description": "Reorder point. Stock at which MRP orders again, for items with a reorder point. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Reorder point. Stock at which MRP orders again, for items with a reorder point. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -4723,7 +4723,7 @@
                     },
                     "safety_stock_days": {
                       "additionalProperties": false,
-                      "description": "Safety stock in days. Each item keeps stock for this many days of its average demand. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Safety stock in days. Each item keeps stock for this many days of its average demand. Either one change for all items or one change for each group.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -4771,7 +4771,7 @@
                     },
                     "safety_stock_qty": {
                       "additionalProperties": false,
-                      "description": "Safety stock. Quantity of each item that stays in stock. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Safety stock. Quantity of each item that stays in stock. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -4835,7 +4835,7 @@
                     },
                     "scrap_allowance_pct": {
                       "additionalProperties": false,
-                      "description": "Scrap allowance. Extra parts that the plan adds, in percent. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Scrap allowance. Extra parts that the plan adds, in percent. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -5043,7 +5043,7 @@
             ]
           },
           "vary": {
-            "description": "Settings to compare with several values, at most 20 entries. Each value gives one more policy or condition, a copy of the first one with this value and a name such as Early start: 14. An entry that is equal to an earlier one is left out. Only the place policy is possible yet.",
+            "description": "Settings to compare with several values, at most 20 entries. Each value gives one more policy or condition, a copy of the first one with this value and a name such as Early start: 14. An entry that is equal to an earlier one is left out. The place conditions is not possible yet.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -5933,7 +5933,7 @@
                   "properties": {
                     "fixed_order_qty": {
                       "additionalProperties": false,
-                      "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -5997,7 +5997,7 @@
                     },
                     "forecast_qty": {
                       "additionalProperties": false,
-                      "description": "Forecast quantity. Forecast quantities that the plan assumes. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Forecast quantity. Forecast quantities that the plan assumes. percent is a change of the stored value. Either one change for all items or one change for each group.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -6045,7 +6045,7 @@
                     },
                     "max_stock_qty": {
                       "additionalProperties": false,
-                      "description": "Maximum stock. Stock that an order fills up to, for items with a minimum and a maximum. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Maximum stock. Stock that an order fills up to, for items with a minimum and a maximum. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -6109,7 +6109,7 @@
                     },
                     "order_early_days": {
                       "additionalProperties": false,
-                      "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group.",
                       "properties": {
                         "purchased": {
                           "additionalProperties": false,
@@ -6135,7 +6135,7 @@
                     },
                     "order_period_days": {
                       "additionalProperties": false,
-                      "description": "Order period. One order covers the needs of this many days. The combined days of the policy win. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Order period. One order covers the needs of this many days. The combined days of the policy win. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -6199,7 +6199,7 @@
                     },
                     "planned_yield_pct": {
                       "additionalProperties": false,
-                      "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Scrap of assemblies.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -6263,7 +6263,7 @@
                     },
                     "planning_method": {
                       "additionalProperties": false,
-                      "description": "Planning method. Order from the stock level in place of the dated needs. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Planning method. Order from the stock level in place of the dated needs. Either one change for all items or one change for each group.",
                       "properties": {
                         "purchased": {
                           "additionalProperties": false,
@@ -6293,7 +6293,7 @@
                     },
                     "reorder_point_qty": {
                       "additionalProperties": false,
-                      "description": "Reorder point. Stock at which MRP orders again, for items with a reorder point. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Reorder point. Stock at which MRP orders again, for items with a reorder point. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -6357,7 +6357,7 @@
                     },
                     "safety_stock_days": {
                       "additionalProperties": false,
-                      "description": "Safety stock in days. Each item keeps stock for this many days of its average demand. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Safety stock in days. Each item keeps stock for this many days of its average demand. Either one change for all items or one change for each group.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -6405,7 +6405,7 @@
                     },
                     "safety_stock_qty": {
                       "additionalProperties": false,
-                      "description": "Safety stock. Quantity of each item that stays in stock. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Safety stock. Quantity of each item that stays in stock. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -6469,7 +6469,7 @@
                     },
                     "scrap_allowance_pct": {
                       "additionalProperties": false,
-                      "description": "Scrap allowance. Extra parts that the plan adds, in percent. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                      "description": "Scrap allowance. Extra parts that the plan adds, in percent. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -6677,7 +6677,7 @@
             ]
           },
           "vary": {
-            "description": "Settings to compare with several values, at most 20 entries. Each value gives one more policy or condition, a copy of the first one with this value and a name such as Early start: 14. An entry that is equal to an earlier one is left out. Only the place policy is possible yet.",
+            "description": "Settings to compare with several values, at most 20 entries. Each value gives one more policy or condition, a copy of the first one with this value and a name such as Early start: 14. An entry that is equal to an earlier one is left out. The place conditions is not possible yet.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -29642,14 +29642,14 @@
                               "additionalProperties": false,
                               "properties": {
                                 "average_after": {
-                                  "description": "Average over the items with a value, rounded to six decimal places. Null without such an item.",
+                                  "description": "Average over the items with a value, rounded to six decimal places. An item with several values, for example several BOM lines, counts with their mean. Null without such an item.",
                                   "type": [
                                     "string",
                                     "null"
                                   ]
                                 },
                                 "average_before": {
-                                  "description": "Average over the items with a value, rounded to six decimal places. Null without such an item.",
+                                  "description": "Average over the items with a value, rounded to six decimal places. An item with several values, for example several BOM lines, counts with their mean. Null without such an item.",
                                   "type": [
                                     "string",
                                     "null"
@@ -30019,7 +30019,7 @@
                               },
                               "item_settings.fixed_order_qty": {
                                 "additionalProperties": false,
-                                "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -30083,7 +30083,7 @@
                               },
                               "item_settings.forecast_qty": {
                                 "additionalProperties": false,
-                                "description": "Forecast quantity. Forecast quantities that the plan assumes. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Forecast quantity. Forecast quantities that the plan assumes. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -30131,7 +30131,7 @@
                               },
                               "item_settings.max_stock_qty": {
                                 "additionalProperties": false,
-                                "description": "Maximum stock. Stock that an order fills up to, for items with a minimum and a maximum. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Maximum stock. Stock that an order fills up to, for items with a minimum and a maximum. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -30195,7 +30195,7 @@
                               },
                               "item_settings.order_early_days": {
                                 "additionalProperties": false,
-                                "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "purchased": {
                                     "additionalProperties": false,
@@ -30221,7 +30221,7 @@
                               },
                               "item_settings.order_period_days": {
                                 "additionalProperties": false,
-                                "description": "Order period. One order covers the needs of this many days. The combined days of the policy win. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Order period. One order covers the needs of this many days. The combined days of the policy win. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -30285,7 +30285,7 @@
                               },
                               "item_settings.planned_yield_pct": {
                                 "additionalProperties": false,
-                                "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Scrap of assemblies.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -30349,7 +30349,7 @@
                               },
                               "item_settings.planning_method": {
                                 "additionalProperties": false,
-                                "description": "Planning method. Order from the stock level in place of the dated needs. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Planning method. Order from the stock level in place of the dated needs. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "purchased": {
                                     "additionalProperties": false,
@@ -30379,7 +30379,7 @@
                               },
                               "item_settings.reorder_point_qty": {
                                 "additionalProperties": false,
-                                "description": "Reorder point. Stock at which MRP orders again, for items with a reorder point. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Reorder point. Stock at which MRP orders again, for items with a reorder point. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -30443,7 +30443,7 @@
                               },
                               "item_settings.safety_stock_days": {
                                 "additionalProperties": false,
-                                "description": "Safety stock in days. Each item keeps stock for this many days of its average demand. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Safety stock in days. Each item keeps stock for this many days of its average demand. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -30491,7 +30491,7 @@
                               },
                               "item_settings.safety_stock_qty": {
                                 "additionalProperties": false,
-                                "description": "Safety stock. Quantity of each item that stays in stock. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Safety stock. Quantity of each item that stays in stock. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -30555,7 +30555,7 @@
                               },
                               "item_settings.scrap_allowance_pct": {
                                 "additionalProperties": false,
-                                "description": "Scrap allowance. Extra parts that the plan adds, in percent. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Scrap allowance. Extra parts that the plan adds, in percent. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -32170,7 +32170,7 @@
                               },
                               "item_settings.fixed_order_qty": {
                                 "additionalProperties": false,
-                                "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -32234,7 +32234,7 @@
                               },
                               "item_settings.forecast_qty": {
                                 "additionalProperties": false,
-                                "description": "Forecast quantity. Forecast quantities that the plan assumes. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Forecast quantity. Forecast quantities that the plan assumes. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -32282,7 +32282,7 @@
                               },
                               "item_settings.max_stock_qty": {
                                 "additionalProperties": false,
-                                "description": "Maximum stock. Stock that an order fills up to, for items with a minimum and a maximum. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Maximum stock. Stock that an order fills up to, for items with a minimum and a maximum. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -32346,7 +32346,7 @@
                               },
                               "item_settings.order_early_days": {
                                 "additionalProperties": false,
-                                "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "purchased": {
                                     "additionalProperties": false,
@@ -32372,7 +32372,7 @@
                               },
                               "item_settings.order_period_days": {
                                 "additionalProperties": false,
-                                "description": "Order period. One order covers the needs of this many days. The combined days of the policy win. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Order period. One order covers the needs of this many days. The combined days of the policy win. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -32436,7 +32436,7 @@
                               },
                               "item_settings.planned_yield_pct": {
                                 "additionalProperties": false,
-                                "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Scrap of assemblies.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -32500,7 +32500,7 @@
                               },
                               "item_settings.planning_method": {
                                 "additionalProperties": false,
-                                "description": "Planning method. Order from the stock level in place of the dated needs. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Planning method. Order from the stock level in place of the dated needs. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "purchased": {
                                     "additionalProperties": false,
@@ -32530,7 +32530,7 @@
                               },
                               "item_settings.reorder_point_qty": {
                                 "additionalProperties": false,
-                                "description": "Reorder point. Stock at which MRP orders again, for items with a reorder point. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Reorder point. Stock at which MRP orders again, for items with a reorder point. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -32594,7 +32594,7 @@
                               },
                               "item_settings.safety_stock_days": {
                                 "additionalProperties": false,
-                                "description": "Safety stock in days. Each item keeps stock for this many days of its average demand. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Safety stock in days. Each item keeps stock for this many days of its average demand. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -32642,7 +32642,7 @@
                               },
                               "item_settings.safety_stock_qty": {
                                 "additionalProperties": false,
-                                "description": "Safety stock. Quantity of each item that stays in stock. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Safety stock. Quantity of each item that stays in stock. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -32706,7 +32706,7 @@
                               },
                               "item_settings.scrap_allowance_pct": {
                                 "additionalProperties": false,
-                                "description": "Scrap allowance. Extra parts that the plan adds, in percent. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                "description": "Scrap allowance. Extra parts that the plan adds, in percent. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -32952,14 +32952,14 @@
                                     "additionalProperties": false,
                                     "properties": {
                                       "average_after": {
-                                        "description": "Average over the items with a value, rounded to six decimal places. Null without such an item.",
+                                        "description": "Average over the items with a value, rounded to six decimal places. An item with several values, for example several BOM lines, counts with their mean. Null without such an item.",
                                         "type": [
                                           "string",
                                           "null"
                                         ]
                                       },
                                       "average_before": {
-                                        "description": "Average over the items with a value, rounded to six decimal places. Null without such an item.",
+                                        "description": "Average over the items with a value, rounded to six decimal places. An item with several values, for example several BOM lines, counts with their mean. Null without such an item.",
                                         "type": [
                                           "string",
                                           "null"
@@ -33345,7 +33345,7 @@
                                 "properties": {
                                   "fixed_order_qty": {
                                     "additionalProperties": false,
-                                    "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                    "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                     "properties": {
                                       "assembly": {
                                         "additionalProperties": false,
@@ -33409,7 +33409,7 @@
                                   },
                                   "forecast_qty": {
                                     "additionalProperties": false,
-                                    "description": "Forecast quantity. Forecast quantities that the plan assumes. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                    "description": "Forecast quantity. Forecast quantities that the plan assumes. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                     "properties": {
                                       "assembly": {
                                         "additionalProperties": false,
@@ -33457,7 +33457,7 @@
                                   },
                                   "max_stock_qty": {
                                     "additionalProperties": false,
-                                    "description": "Maximum stock. Stock that an order fills up to, for items with a minimum and a maximum. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                    "description": "Maximum stock. Stock that an order fills up to, for items with a minimum and a maximum. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                     "properties": {
                                       "assembly": {
                                         "additionalProperties": false,
@@ -33521,7 +33521,7 @@
                                   },
                                   "order_early_days": {
                                     "additionalProperties": false,
-                                    "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group. Not possible yet.",
+                                    "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group.",
                                     "properties": {
                                       "purchased": {
                                         "additionalProperties": false,
@@ -33547,7 +33547,7 @@
                                   },
                                   "order_period_days": {
                                     "additionalProperties": false,
-                                    "description": "Order period. One order covers the needs of this many days. The combined days of the policy win. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                    "description": "Order period. One order covers the needs of this many days. The combined days of the policy win. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                     "properties": {
                                       "assembly": {
                                         "additionalProperties": false,
@@ -33611,7 +33611,7 @@
                                   },
                                   "planned_yield_pct": {
                                     "additionalProperties": false,
-                                    "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                    "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Scrap of assemblies.",
                                     "properties": {
                                       "assembly": {
                                         "additionalProperties": false,
@@ -33675,7 +33675,7 @@
                                   },
                                   "planning_method": {
                                     "additionalProperties": false,
-                                    "description": "Planning method. Order from the stock level in place of the dated needs. Either one change for all items or one change for each group. Not possible yet.",
+                                    "description": "Planning method. Order from the stock level in place of the dated needs. Either one change for all items or one change for each group.",
                                     "properties": {
                                       "purchased": {
                                         "additionalProperties": false,
@@ -33705,7 +33705,7 @@
                                   },
                                   "reorder_point_qty": {
                                     "additionalProperties": false,
-                                    "description": "Reorder point. Stock at which MRP orders again, for items with a reorder point. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                    "description": "Reorder point. Stock at which MRP orders again, for items with a reorder point. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                     "properties": {
                                       "assembly": {
                                         "additionalProperties": false,
@@ -33769,7 +33769,7 @@
                                   },
                                   "safety_stock_days": {
                                     "additionalProperties": false,
-                                    "description": "Safety stock in days. Each item keeps stock for this many days of its average demand. Either one change for all items or one change for each group. Not possible yet.",
+                                    "description": "Safety stock in days. Each item keeps stock for this many days of its average demand. Either one change for all items or one change for each group.",
                                     "properties": {
                                       "assembly": {
                                         "additionalProperties": false,
@@ -33817,7 +33817,7 @@
                                   },
                                   "safety_stock_qty": {
                                     "additionalProperties": false,
-                                    "description": "Safety stock. Quantity of each item that stays in stock. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                    "description": "Safety stock. Quantity of each item that stays in stock. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
                                     "properties": {
                                       "assembly": {
                                         "additionalProperties": false,
@@ -33881,7 +33881,7 @@
                                   },
                                   "scrap_allowance_pct": {
                                     "additionalProperties": false,
-                                    "description": "Scrap allowance. Extra parts that the plan adds, in percent. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. Not possible yet.",
+                                    "description": "Scrap allowance. Extra parts that the plan adds, in percent. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
                                     "properties": {
                                       "assembly": {
                                         "additionalProperties": false,

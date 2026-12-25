@@ -182,8 +182,14 @@ pub fn calculate(
         let mut gap_limit = snapshot.display_horizon_date;
         let node_gaps = gaps.0.get(node);
         if let (Some(policy), Some(routes)) = (policies.get(&key), sources.get(&key)) {
-            let processing = policy.gr_processing_days;
             for source in routes {
+                // A purchase that arrives early is ordered early too.
+                let processing = match source.source_type {
+                    SourceType::Buy => policy
+                        .gr_processing_days
+                        .saturating_add(policy.order_early_days),
+                    SourceType::Make | SourceType::Transfer => policy.gr_processing_days,
+                };
                 // Only the inputs of this route can delay its release.
                 let start = if let Some(origin) = &source.src_site_location_id {
                     // An origin outside the planning scope has no local dependencies.

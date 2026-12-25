@@ -61,25 +61,6 @@ fn the_new_fields_with_nothing_set_are_the_same_run() {
 #[test]
 fn a_part_that_is_not_built_yet_is_refused_and_not_ignored() {
     let mut document = small();
-    document["event_variants"] = planner_events();
-    for setting in SETTINGS {
-        if setting.place != Place::ItemSettings {
-            continue;
-        }
-        let change = match (setting.modes[0], setting.value_type) {
-            (Mode::Percent, _) => json!({"percent": "1"}),
-            (Mode::Set, ValueType::Whole) => json!({"set": 1}),
-            (Mode::Set, ValueType::Choice) => json!({"set": "rop"}),
-            (Mode::Set, _) => json!({"set": "1"}),
-        };
-        document["policies"][0]["item_settings"] = json!({setting.key: change});
-        let expected = format!(
-            "invalid_setting policies[0].item_settings.{} is not built yet",
-            setting.key
-        );
-        assert_eq!(faults(&document), [expected]);
-    }
-    let mut document = small();
     for setting in SETTINGS {
         if setting.place != Place::Conditions {
             continue;
@@ -107,10 +88,7 @@ fn a_part_that_is_not_built_yet_is_refused_and_not_ignored() {
     ]);
     assert_eq!(
         faults(&document),
-        [
-            "invalid_setting vary[0].setting is not built yet",
-            "invalid_setting vary[2].setting is not built yet",
-        ]
+        ["invalid_setting vary[2].setting is not built yet"]
     );
     // A setting of the complete run has one value for all policies.
     document["vary"] = json!([{"place": "policy", "setting": "days", "values": [30]}]);
@@ -118,6 +96,31 @@ fn a_part_that_is_not_built_yet_is_refused_and_not_ignored() {
         faults(&document),
         ["invalid_setting vary[0].setting is not a setting of policy"]
     );
+}
+
+#[test]
+fn every_item_setting_is_accepted_alone_and_in_vary() {
+    let mut document = small();
+    document["event_variants"] = planner_events();
+    for setting in SETTINGS {
+        if setting.place != Place::ItemSettings {
+            continue;
+        }
+        for mode in setting.modes {
+            let change = match (mode, setting.value_type) {
+                (Mode::Percent, _) => json!({"percent": "1"}),
+                (Mode::Set, ValueType::Whole) => json!({"set": 1}),
+                (Mode::Set, ValueType::Choice) => json!({"set": "rop"}),
+                (Mode::Set, _) => json!({"set": "1"}),
+            };
+            document["policies"][0]["item_settings"] = json!({setting.key: change});
+            document["vary"] = json!([{
+                "place": "item_settings", "setting": setting.key, "group": "purchased",
+                "values": [change]
+            }]);
+            assert_eq!(faults(&document), Vec::<String>::new(), "{}", setting.key);
+        }
+    }
 }
 
 #[test]

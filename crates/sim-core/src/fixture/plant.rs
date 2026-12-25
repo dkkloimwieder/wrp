@@ -578,6 +578,7 @@ impl PlantSpec {
                 Supply::Make { .. } => self.combine_days,
                 _ => 1,
             },
+            order_early_days: 0,
             safety_stock_qty: Decimal::ZERO,
             safety_stock_policy: SafetyStockPolicy::Soft,
             reorder_point_qty: None,
