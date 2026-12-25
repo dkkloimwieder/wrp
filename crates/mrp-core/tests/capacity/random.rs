@@ -512,7 +512,8 @@ fn review_7_purchase_receipt_includes_processing() {
 // capacity/random.rs and running cargo test -p mrp-core --test capacity
 // default_plan_digests with zero expectations. Record the two actual values.
 // FNV-1a over consecutive compact JSON results in seed order, one digest per mode.
-// The second value changed when MRP began to place the hours by date.
+// The second value changed when MRP began to place the hours by date, and again when the
+// first receipt began to serve the lot with the first hours.
 #[test]
 fn default_plan_digests() {
     let mut digests = [0xcbf29ce484222325_u64; 2];
@@ -531,7 +532,7 @@ fn default_plan_digests() {
     }
     assert_eq!(
         digests,
-        [13_124_264_236_880_672_236, 13_218_561_332_050_912_705]
+        [13_124_264_236_880_672_236, 18_260_473_178_879_967_258]
     );
 }
 

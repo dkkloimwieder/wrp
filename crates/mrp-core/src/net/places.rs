@@ -3,6 +3,7 @@
 //! Netting forms the lots without the hours of other work. This file then gives each
 //! lot the date of its own first need and records what the hours by date need.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -16,7 +17,8 @@ use super::{
 };
 use crate::{
     EnabledSupply, ItemPlanningPolicy, LotSizingRule, Pegging, PeggingType, PlanError,
-    PlannedOrder, PlannedOrderId, PoolNodeKey, ReqId, SupplyRef, TriggerType, error, qty,
+    PlannedOrder, PlannedOrderId, PoolNodeKey, ReqId, Requirement, SupplyRef, TriggerType, error,
+    qty,
 };
 
 /// Place of a planned or real lot in its group.
@@ -74,6 +76,7 @@ pub(super) fn settle(
 ) -> Result<(), PlanError> {
     own_dates(routes, plan, refills)?;
     assign_again(plan, pool)?;
+    match_receipts(plan, pool)?;
     own_dates(routes, plan, refills)
 }
 
@@ -217,6 +220,77 @@ fn assign_again(plan: &mut PlanState<'_>, pool: &mut PoolState<'_>) -> Result<()
         }
     }
     pool.sort_queue(plan.calc_horizon_date);
+    Ok(())
+}
+
+// Lots with one need day all need their parts on one day here, but the hours by date
+// place the lot with the lowest number last. So the first receipt belongs to the lot with
+// the highest number, and new lots belong to the lowest numbers. A history gives each real
+// order its own number. Without one, the planned receipt shows this place. Otherwise the
+// first real order goes to the last lot, and MRP pulls a new lot to the old place.
+fn match_receipts(plan: &mut PlanState<'_>, pool: &PoolState<'_>) -> Result<(), PlanError> {
+    let result = &mut plan.result;
+    let has_place = |key: &SupplyRef| pool.supplies[key].place.is_some();
+    // The free units of an order with a history have no receipt of their own here.
+    let no_place = |key: &SupplyRef| pool.supplies[key].receipt.is_some() && !has_place(key);
+    if !result.peggings.iter().any(|peg| no_place(&peg.supply)) {
+        return Ok(());
+    }
+    let of_lot =
+        |row: &&Requirement| matches!(row.enables_supply, Some(EnabledSupply::PlannedOrder(_)));
+    let day = |row: &Requirement| (row.need_date, pool.requirement_priority[&row.id]);
+    let mut pegs = Vec::with_capacity(result.peggings.len());
+    let mut by_need = BTreeMap::<ReqId, Vec<Pegging>>::new();
+    for peg in std::mem::take(&mut result.peggings) {
+        // Stock has no date, so it stays with its need.
+        let dated = has_place(&peg.supply) || no_place(&peg.supply);
+        if peg.pegging_type == PeggingType::Hard || !dated {
+            pegs.push(peg);
+        } else {
+            by_need.entry(peg.requirement_id).or_default().push(peg);
+        }
+    }
+    for rows in result.requirements.chunk_by(|a, b| day(a) == day(b)) {
+        let mut needs = Vec::new();
+        let mut supplies = Vec::new();
+        for row in rows.iter().filter(of_lot) {
+            let mut open = Decimal::ZERO;
+            for peg in by_need.remove(&row.id).into_iter().flatten() {
+                open = qty::checked_add(open, peg.pegged_qty)?;
+                supplies.push((peg.supply, peg.pegged_qty));
+            }
+            needs.push((row.id, open));
+        }
+        supplies.sort_by_key(|(key, _)| {
+            no_place(key).then(|| Reverse(pool.supplies[key].expected_date()))
+        });
+        let mut supplies = supplies.into_iter();
+        let mut rest = supplies.next();
+        for (id, mut open) in needs {
+            while !open.is_zero() {
+                let Some((key, amount)) = &mut rest else {
+                    return Err(error::internal_invariant(
+                        "the supplies of a day must cover its needs again",
+                    ));
+                };
+                let take = open.min(*amount);
+                open = qty::checked_sub(open, take)?;
+                *amount = qty::checked_sub(*amount, take)?;
+                pegs.push(soft_peg(
+                    id,
+                    key.clone(),
+                    pool.supplies[key].expected_date(),
+                    take,
+                ));
+                if amount.is_zero() {
+                    rest = supplies.next();
+                }
+            }
+        }
+    }
+    pegs.extend(by_need.into_values().flatten());
+    merge_pegs(&mut pegs)?;
+    result.peggings = pegs;
     Ok(())
 }
 

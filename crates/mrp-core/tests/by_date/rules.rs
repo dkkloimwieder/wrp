@@ -253,6 +253,43 @@ fn parts_of_a_refill_keep_their_rank_after_the_release() {
 }
 
 #[test]
+fn without_a_history_a_real_order_keeps_the_need_of_its_receipt_date() {
+    // Each pump lot fills one day, so the three lots need their motors on days 7, 8 and 9.
+    // Without the hours, all three lots need them on day 9.
+    let mut b = SnapshotBuilder::default();
+    let (pump, motor) = (b.item("pump"), b.item("motor"));
+    let bom = b.bom(&pump);
+    b.component(&bom, &motor, 1);
+    b.make(&pump, &bom, 1);
+    b.buy(&motor, 3);
+    b.sale(&pump, 24, 10);
+    let mut s = b.build();
+    for source in &mut s.sources {
+        source.max_order_qty = Some(8.into());
+    }
+    hours(&mut s);
+    let motors = |s: &PlanningSnapshot| {
+        let mut lots = new_lots(s);
+        lots.retain(|(_, release, receipt)| (*receipt - *release).num_days() == 3);
+        lots.sort_unstable();
+        lots
+    };
+    assert_eq!(motors(&s), [lot(8, 4, 7), lot(8, 5, 8), lot(8, 6, 9)]);
+
+    // A person orders the first lot. The plan of the other lots stays.
+    let mut b = SnapshotBuilder::default();
+    b.item("motor");
+    let order = b.po(&motor, 8, 7);
+    s.supplies = b.build().supplies;
+    assert_eq!(motors(&s), [lot(8, 5, 8), lot(8, 6, 9)]);
+    let result = plan(&s).unwrap();
+    let peg = result.peggings.iter().find(|peg| peg.supply == order);
+    let need = peg.unwrap().requirement_id;
+    let row = result.requirements.iter().find(|row| row.id == need);
+    assert_eq!(row.unwrap().need_date, day(7));
+}
+
+#[test]
 fn a_group_with_too_few_units_does_not_move_the_next_group() {
     let sales = [(10, 15), (10, 18), (10, 25)];
     let order = Purchase {

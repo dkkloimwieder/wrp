@@ -370,58 +370,23 @@ async fn case_b_changes_its_plan_with_only_plain_commands(pool: PgPool) -> TestR
 #[sqlx::test(migrations = "../../migrations")]
 async fn case_c_changes_its_plan_with_only_plain_commands(pool: PgPool) -> TestResult {
     let (different, late) = run_alone(&pool, &case_c()).await?;
-    // Hours after the need date. The part for sale 9 is late, because MRP orders four plates
-    // again on February 17. A frame moved to an earlier day, so the released job for its
-    // plates came too late for it. The new plates take the steel of sale 9.
-    let expected = [
-        (2, Some(10)),
-        (3, Some(10)),
-        (6, Some(10)),
-        (7, Some(10)),
-        (9, None),
-        (10, Some(34)),
-    ];
-    assert_eq!(late, expected);
+    assert_eq!(late, []);
+    // Without the memory, only the purchases of bolts for released jobs are split.
     assert_lots(
         &different,
         &[
-            ("2026-01-23", 1, "1 OtherOrder"),
-            ("2026-01-24", 1, "1 OtherOrder"),
-            ("2026-01-25", 2, "1 OtherOrder, 1 PartsOfReleasedJobs"),
-            ("2026-01-26", 1, "1 Unknown"),
-            ("2026-01-27", 1, "1 OtherOrder"),
-            ("2026-01-28", 2, "1 OtherOrder, 1 PartsOfReleasedJobs"),
-            ("2026-01-29", 3, "1 NewNeed, 1 OtherOrder, 1 Units"),
-            ("2026-01-30", 2, "1 OtherOrder, 1 PartsOfReleasedJobs"),
-            ("2026-02-01", 1, "1 Unknown"),
-            ("2026-02-04", 2, "1 OtherOrder, 1 Unknown"),
-            (
-                "2026-02-05",
-                3,
-                "1 OtherOrder, 1 PartsOfReleasedJobs, 1 Unknown",
-            ),
-            ("2026-02-06", 3, "1 Group, 1 NewNeed, 1 Units"),
-            ("2026-02-07", 2, "1 OtherOrder, 1 PartsOfReleasedJobs"),
-            ("2026-02-08", 1, "1 OtherOrder"),
-            ("2026-02-09", 1, "1 Unknown"),
-            ("2026-02-10", 2, "1 MovedNeed, 1 OtherOrder"),
-            ("2026-02-11", 2, "1 MovedNeed, 1 OtherOrder"),
-            ("2026-02-12", 1, "1 OtherOrder"),
-            ("2026-02-13", 2, "1 Group, 1 PartsOfReleasedJobs"),
-            ("2026-02-14", 2, "1 OtherOrder, 1 PartsOfReleasedJobs"),
-            ("2026-02-15", 1, "1 OtherOrder"),
-            ("2026-02-16", 1, "1 Unknown"),
-            ("2026-02-17", 3, "1 OtherOrder, 2 Units"),
-            (
-                "2026-02-18",
-                4,
-                "1 OtherOrder, 1 PartsOfReleasedJobs, 2 Units",
-            ),
-            ("2026-02-19", 2, "1 OtherOrder, 1 PartsOfReleasedJobs"),
-            ("2026-02-20", 1, "1 OtherOrder"),
-            ("2026-02-21", 2, "1 OtherOrder, 1 Unknown"),
-            ("2026-02-22", 2, "1 Group, 1 PartsOfReleasedJobs"),
-            ("2026-02-23", 2, "2 Units"),
+            ("2026-01-25", 1, "1 PartsOfReleasedJobs"),
+            ("2026-01-28", 1, "1 PartsOfReleasedJobs"),
+            ("2026-01-29", 2, "1 NewNeed, 1 Units"),
+            ("2026-01-30", 1, "1 PartsOfReleasedJobs"),
+            ("2026-02-05", 1, "1 PartsOfReleasedJobs"),
+            ("2026-02-06", 2, "1 NewNeed, 1 Units"),
+            ("2026-02-07", 1, "1 PartsOfReleasedJobs"),
+            ("2026-02-13", 1, "1 PartsOfReleasedJobs"),
+            ("2026-02-14", 1, "1 PartsOfReleasedJobs"),
+            ("2026-02-18", 1, "1 PartsOfReleasedJobs"),
+            ("2026-02-19", 1, "1 PartsOfReleasedJobs"),
+            ("2026-02-22", 1, "1 PartsOfReleasedJobs"),
             ("2026-02-25", 1, "1 PartsOfReleasedJobs"),
         ],
     );
