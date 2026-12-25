@@ -877,6 +877,63 @@ async fn a_late_lot_without_hours_is_stored(pool: PgPool) -> Result<()> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn a_refill_that_waits_for_hours_is_ordered_once(pool: PgPool) -> Result<()> {
+    // Each lot of 16 fills one day. The sales take the first three days, so the refill of
+    // today comes on Friday. A new refill would find the hours of today beside this order.
+    let (f, _) = route(&pool).await?;
+    sqlx::query("UPDATE item_planning_policy SET safety_stock_qty = 16")
+        .execute(&pool)
+        .await?;
+    let item = f.item("shaft").await?;
+    let bom = f.bom("shaft route", item).await?;
+    f.make(item, bom, 2).await?;
+    sqlx::raw_sql(
+        "UPDATE system_setting SET capacity_limit_pct = 100;
+         UPDATE calendar SET workday_mask = 31;
+         UPDATE bom_operation SET run_rate = 1, setup_time = 0;",
+    )
+    .execute(&pool)
+    .await?;
+    let sale = f.sales_order("sale").await?;
+    for line in 1..=3 {
+        f.sales_line(sale, line, item, 16, 0, line).await?;
+    }
+    let options = RunOptions {
+        run_type: RunType::Authoritative,
+        ..simulation(options())
+    };
+    for convert in [false, true] {
+        let id = run(&pool, &options).await?.run_id;
+        let refills: Vec<(Uuid, chrono::NaiveDate)> = sqlx::query_as(
+            "SELECT id, receipt_date FROM mrp_planned_order
+             WHERE mrp_run_id = $1 AND trigger_type = 'safety_stock_refill'",
+        )
+        .bind(id)
+        .fetch_all(&pool)
+        .await?;
+        if convert {
+            assert_eq!(refills, []);
+            let firm = sqlx::query_scalar("SELECT id FROM mrp_firm_planned_order")
+                .fetch_one(&pool)
+                .await?;
+            wamn_mrp::convert_firm_planned_order(&pool, firm).await?;
+        } else {
+            assert_eq!(refills.len(), 1);
+            assert_eq!(refills[0].1, day(4));
+            wamn_mrp::firm_planned_order(&pool, refills[0].0).await?;
+        }
+        let snapshot = extract(&pool, &options.extract).await?.snapshot;
+        assert_eq!(snapshot.supplies[0].wanted_date, None);
+        assert_eq!(snapshot.supplies[0].refill_date, Some(day(1)));
+        let lots = plan(&snapshot)?.planned_orders;
+        // The three sales keep their own lots.
+        let dates: Vec<_> = lots.iter().map(|lot| lot.receipt_date).collect();
+        assert_eq!(dates, [day(1), day(2), day(3)]);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn firming_leaves_out_the_hours_of_an_old_past_due_lot(pool: PgPool) -> Result<()> {
     let (f, ..) = cross_subsidiary_route(&pool).await?;
     plan_sale(&f, 16, 16, 7).await?;

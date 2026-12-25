@@ -739,6 +739,10 @@ For make lots with bookings, use the daily placement rules below.
   | Work order | `required_completion_at` |
   | Firm planned order and its converted order | Also the first need of the lot in the pegs of the run that planned it. The earlier date counts. Without that run, use only the dates of the order. |
 
+* **Refill date of an order:** A late refill of the safety stock can have no need. `SupplyOccurrence.refill_date` is the day on which it could be usable without the hours of other work.
+  Extraction reads it from `suggested_date` of the `capacity_delay` message of the run that planned the order. The check of the safety stock counts the order from this day, so MRP plans no second refill.
+  Needs still count the order from its first date or its expected date.
+
 * **Overdue orders:** The receipt date is the revised ETA, or the fixed date without one. If it is before Day 0, count the open order as a receipt on Day 0.
   This holds for work orders, purchases, transfers and firm planned orders. Add goods processing to get the usable date.
   Netting counts the order from its old date, so it stays with its need, and MRP plans no second order.
@@ -1072,6 +1076,9 @@ This order never depends on hours.
 * Each lot of a split gets the date of the first need that it covers. This is its **plan date**. Its release in the empty shop is the need date of its parts.
   To find it, MRP assigns the supplies of a pool to the needs a second time. The order of the supplies is first day of the group, last usable day, number in the group, and existing orders before new lots.
   An existing order without a history takes the earlier of its own date and the first need that it covered.
+* Without a history, open orders with equal needs serve the lots with the first hours, by receipt date.
+  Planned lots with one need day and one priority have equal needs in step 1. Step 2 places the lot with the lowest number last.
+  So the new lots go to the lowest numbers, and the open order with the first receipt goes to the highest number. This changes no quantity. Stock stays with its need.
 * All lots of one item, site, pool and trigger with the same first need day are one **group**, also with `combine_days = 0`. A new lot takes the lowest free number of its group.
 * If the lots of a POQ period also restore the safety stock, they all keep the first day of the period.
 * Needs with equal date, priority and rank sort by their parent: item, site, pool, trigger, plan date and number in the group. The BOM line comes last.
@@ -1401,7 +1408,7 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
        and the check falls on or before `calc_horizon_date`. In `refill`, skip any lot
        whose last usable day falls before the day under review.
        With capacity on, count all eligible supply through the check day, including receipts beyond the calculation horizon.
-       A lot that waits for hours counts from its day, also if it is firm. So a firm refill that is late plans no second refill.
+       A lot that waits for hours counts from its day, also if it is firm. A firm or converted refill counts from its refill date (section 4.1). So a late refill plans no second refill.
        Find the attainable date for a new refill of the remaining gap before counting any late receipts.
        Count dependable free receipts and pending refills once through the later of that date and the running cutoff.
        With capacity on, use this same limit for receipts beyond the horizon, even without a shortage group.
@@ -1709,8 +1716,8 @@ Late lots book no hours, so firming stores no days for them. After firming, sect
 
 For the random conversion test, use the same 1,000 cases with capacity off and with capacity on at buffer settings 0 and 1.
 Convert all planned orders and plan again. Count cases in which MRP orders again.
-With capacity off, allow one such case in 500. With capacity on, the units ordered again must stay below 1.5 percent of the units of the first plan.
-A late lot without a need loses its first date in the database, so MRP can order such a refill again.
+With capacity off, allow one such case in 500. With capacity on, the units ordered again must stay below 0.6 percent of the units of the first plan.
+The rest has one known reason: the hours move a need to a day before every open order. If a new lot can come in time without the hours of other work, MRP plans it.
 
 | Regression Scenario | Required Result |
 | :--- | :--- |
@@ -1993,6 +2000,9 @@ A late lot without a need loses its first date in the database, so MRP can order
 | 286. A purchase covers a five-day period, and its lead time grows beyond the period. Release the purchase and plan again. | Count the real units of the period first. Order nothing for them again. |
 | 287. An item waits for engineering. Its job took parts early. | Report one `engineering_hold` for the real need and none for the early parts. |
 | 288. Capacity off. Needs of 16, 16 and 8 are due on D0. A purchase of 20 comes on D3. A converted purchase of 20 comes on D7, and its first need is D0. | The first need gets the units of D3, as before the conversion. Order nothing. |
+| 289. No history. Three pump lots of one sale fill one day each, so their motors are due on D7, D8 and D9. A person orders the motors for D7. | The order serves the need of D7. The two other motor lots keep D8 and D9. |
+| 290. The sales of another item take the station for three days, so a refill of today comes on D4. Firm it, plan again, convert it and plan again. | Order no second refill. Each sale keeps its own lot. |
+| 291. Follow random plants without a history. All work is as planned. | The units ordered differ by less than 0.2 percent from the plants with a history. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the
@@ -2157,6 +2167,8 @@ pub struct SupplyOccurrence {
     pub revised_eta_date: Option<NaiveDate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wanted_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refill_date: Option<NaiveDate>,
     pub available_date: Option<NaiveDate>,
     pub start_date: Option<NaiveDate>,
     pub remaining_run_days: Option<u32>,

@@ -68,6 +68,7 @@ fn supply_row(
         started: false,
         fixed_receipt_date: Some(receipt),
         wanted_date: None,
+        refill_date: None,
         revised_eta_date: None,
         available_date: Some(receipt),
         start_date: None,

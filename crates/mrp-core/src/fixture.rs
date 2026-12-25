@@ -372,6 +372,7 @@ impl SnapshotBuilder {
             started: false,
             fixed_receipt_date: Some(day(receipt)),
             wanted_date: None,
+            refill_date: None,
             revised_eta_date: None,
             available_date: (receipt >= 0).then(|| day(receipt)),
             start_date: None,

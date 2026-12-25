@@ -81,6 +81,7 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
             started: false,
             fixed_receipt_date: Some(row.receipt_date),
             wanted_date: None,
+            refill_date: None,
             revised_eta_date: None,
             available_date: Some(row.available_date),
             start_date: Some(row.release_date),

@@ -3,6 +3,7 @@
 
 use mrp_core::fixture::{SnapshotBuilder, day};
 use mrp_core::{PlanningSnapshot, SupplyType, plan};
+use rust_decimal::Decimal;
 
 #[path = "by_date/free_hours.rs"]
 mod free_hours;
@@ -108,6 +109,7 @@ const DAILY: Case = Case {
     release: 7,
     horizon: None,
     capacity: true,
+    history: true,
     days: 40,
 };
 
@@ -136,10 +138,11 @@ fn follow(features: &str, case: Case, plants: u64) -> Outcome {
         total.late_days += out.late_days;
         total.late_lots += out.late_lots;
         total.lots += out.lots;
+        total.units += out.units;
         total.first = total.first.or(out.first);
     }
     eprintln!(
-        "| {features} | {:?} {} {} {:?} {} | {touched} of {plants} | {} of {} | {} of {}, {} days | {} of {} |",
+        "| {features} | {:?} {} {} {:?} {} | {touched} of {plants} | {} of {} | {} of {}, {} days | {} of {} | {} units |",
         case.mode,
         case.replan,
         case.release,
@@ -151,7 +154,8 @@ fn follow(features: &str, case: Case, plants: u64) -> Outcome {
         total.sales,
         total.late_days,
         total.late_lots,
-        total.lots
+        total.lots,
+        total.units
     );
     total
 }
@@ -169,6 +173,23 @@ fn work_ahead_of_the_plan_changes_no_other_lot() {
 #[test]
 fn all_features_together_change_no_other_lot() {
     assert_same("psltvLbfy", DAILY, 6);
+}
+
+#[test]
+fn without_a_history_the_plants_order_nearly_the_same_units() {
+    // Real orders can miss a need that moved to an earlier day. Nothing else is ordered twice.
+    let planned = Case {
+        mode: Mode::Plan,
+        ..DAILY
+    };
+    let plain = Case {
+        history: false,
+        ..planned
+    };
+    let expected = follow("pslt", planned, 20).units;
+    let units = follow("pslt", plain, 20).units;
+    let more = (units - expected) * Decimal::ONE_THOUSAND;
+    assert!(more < expected * Decimal::TWO, "{expected} {units}");
 }
 
 #[test]
@@ -263,7 +284,13 @@ fn table() {
 fn one() {
     let features = std::env::var("BY_DATE_FEATURES").unwrap_or_default();
     let case = Case {
+        mode: if std::env::var("BY_DATE_AS_PLANNED").is_ok() {
+            Mode::Plan
+        } else {
+            Mode::Early
+        },
         capacity: std::env::var("BY_DATE_CAPACITY_OFF").is_err(),
+        history: std::env::var("BY_DATE_PLAIN").is_err(),
         horizon: number("BY_DATE_HORIZON").map(|days| i32::try_from(days).unwrap()),
         ..DAILY
     };

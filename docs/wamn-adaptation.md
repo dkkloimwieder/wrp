@@ -342,6 +342,7 @@ The planner cannot recover rows that the caller omits.
   Read `requested_at` of the purchase line and `required_completion_at` of the work order.
   For a firm planned order and its converted order, also read the first need from the pegs of the run that planned it. Keep that run as long as the order is open.
   Without a first date, an order counts from its expected date, and MRP can order again for an earlier need.
+  For a refill of the safety stock, also read `suggested_date` of its `capacity_delay` message into `SupplyOccurrence.refill_date`. Without it, MRP orders a late refill again on each day.
 - Overdue receipts. Every open order past its receipt date counts on Day 0. MRP waits for an order that never comes, so somebody must cancel it.
 - Firm planned orders. Copy `mrp_firm_planned_order.item_source_id` to `SupplyOccurrence.item_source_id`.
   Include the source for the same item and site even after expiry or deactivation.

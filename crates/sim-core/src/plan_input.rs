@@ -406,6 +406,7 @@ impl<'a> PlanInput<'a> {
             started: false,
             fixed_receipt_date: Some(receipt_date),
             wanted_date: None,
+            refill_date: None,
             revised_eta_date: None,
             available_date: Some(available_date),
             start_date: None,

@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{Datelike, Days, NaiveDate};
 use mrp_core::fixture::day;
 use mrp_core::{
-    CompactPlanningResult, DemandOccurrence, DemandRef, EarlyPart, EnabledSupply, ExtKey,
-    LotGroupId, LotOrigin, LotSizingRule, OpenPart, OpeningStock, OrderType, PastGroup, PastOrder,
-    PlanHistory, PlannedOrder, PlanningMethod, PlanningSnapshot, PoolNodeKey, ReleasedOperation,
-    SupplyOccurrence, SupplyRef, SupplyType, TriggerType, plan_compact,
+    ActionTarget, ActionType, CompactPlanningResult, DemandOccurrence, DemandRef, EarlyPart,
+    EnabledSupply, ExtKey, LotGroupId, LotOrigin, LotSizingRule, OpenPart, OpeningStock, OrderType,
+    PastGroup, PastOrder, PlanHistory, PlannedOrder, PlanningMethod, PlanningSnapshot, PoolNodeKey,
+    ReleasedOperation, SupplyOccurrence, SupplyRef, SupplyType, TriggerType, plan_compact,
 };
 use rust_decimal::Decimal;
 
@@ -33,6 +33,8 @@ pub struct Case {
     /// Days that the plan sees, or all sales from the start.
     pub horizon: Option<i32>,
     pub capacity: bool,
+    /// Whether a plan gets the values of the simulation, or only what a database stores.
+    pub history: bool,
     pub days: i32,
 }
 
@@ -53,6 +55,8 @@ pub struct Lot {
     pub origin: LotOrigin,
     pub group: LotGroupId,
     pub need: Option<NaiveDate>,
+    /// Day of a refill that waits for hours, from its message.
+    refill: Option<NaiveDate>,
     pub late: bool,
     pub pegs: Vec<String>,
     parts: Vec<Part>,
@@ -78,6 +82,8 @@ pub struct Outcome {
     pub late_days: i64,
     pub late_lots: usize,
     pub lots: usize,
+    /// Units of all orders and of the last plan.
+    pub units: Decimal,
     pub first: Option<String>,
 }
 
@@ -166,6 +172,15 @@ pub fn lots(snapshot: &PlanningSnapshot, result: &CompactPlanningResult<'_>) -> 
         assert!(input.past_open_s.values().all(|seconds| *seconds > 0));
     }
     let needs = result.first_needs();
+    let waits: BTreeMap<_, _> = result
+        .actions()
+        .iter()
+        .filter(|row| row.action_type == ActionType::CapacityDelay)
+        .filter_map(|row| match row.target {
+            ActionTarget::PlannedOrder(id) => Some((id, row.suggested_date?)),
+            _ => None,
+        })
+        .collect();
     // Other work moves a lot only to an earlier day. Only a reorder lot searches
     // forward, because it has no need date.
     let reorders = snapshot
@@ -196,6 +211,8 @@ pub fn lots(snapshot: &PlanningSnapshot, result: &CompactPlanningResult<'_>) -> 
                     "{view:?} {origin:?}"
                 );
             }
+            let refill = view.trigger_type == TriggerType::SafetyStockRefill;
+            let refill = waits.get(&id).copied().filter(|_| refill);
             let mut days = days.unwrap_or_default();
             let booked = route.into_iter().flatten().map(|op| {
                 let seconds = op.required_s(view.start_qty).unwrap();
@@ -208,6 +225,7 @@ pub fn lots(snapshot: &PlanningSnapshot, result: &CompactPlanningResult<'_>) -> 
                 origin,
                 group: result.lot_group_id(id).unwrap(),
                 need: needs.get(&id).copied(),
+                refill,
                 late,
                 pegs: pegs.remove(&id).unwrap_or_default(),
                 parts: parts.remove(&id).unwrap_or_default(),
@@ -274,6 +292,9 @@ pub fn run(seed: u64, base: &PlanningSnapshot, case: Case, verbose: bool) -> Out
         ship(&mut sales, &mut stock, today, &mut out);
         work(&mut orders, &mut stock, today, mode, &mut g);
     }
+    let planned = previous.iter().flatten();
+    let made = orders.iter().map(|real| &real.lot);
+    out.units = made.chain(planned).map(|lot| lot.order.quantity).sum();
     out
 }
 
@@ -544,7 +565,9 @@ fn view(
         if today < end && !history.groups.contains(&group) {
             history.groups.push(group);
         }
-        if let Some(input) = &mut s.capacity {
+        if let Some(input) = &mut s.capacity
+            && (case.history || !real.arrived)
+        {
             let rows = real.lot.booked.iter();
             let rows = rows.map(|(center, seconds, booked)| ReleasedOperation {
                 work_center_id: center,
@@ -553,7 +576,13 @@ fn view(
             });
             input.add_released_order(rows, today).unwrap();
         }
-        let supply = supply(real);
+        let mut supply = supply(real);
+        if !case.history {
+            // The database finds the first need in the pegs of the run, and the day of a
+            // late refill in its message.
+            supply.wanted_date = real.lot.need.filter(|date| *date < order.available_date);
+            supply.refill_date = real.lot.refill;
+        }
         let (supply_type, id) = (supply.supply_type, supply.id.clone());
         if !real.arrived {
             s.supplies.push(supply);
@@ -622,7 +651,11 @@ fn view(
             history.orders.push(past);
         }
     }
-    s.history = Some(history);
+    s.history = Some(if case.history {
+        history
+    } else {
+        PlanHistory::default()
+    });
     s
 }
 
@@ -645,6 +678,7 @@ fn supply(real: &Real) -> SupplyOccurrence {
         started: order.order_type == OrderType::Work && real.started.is_some(),
         fixed_receipt_date: Some(order.receipt_date),
         wanted_date: None,
+        refill_date: None,
         revised_eta_date: None,
         available_date: Some(order.available_date),
         start_date: Some(order.release_date),

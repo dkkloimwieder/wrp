@@ -168,6 +168,12 @@ pub(super) fn convert(mut s: PlanningSnapshot, r: &PlanningResult, half: bool) -
         let gr_days = policy.unwrap().gr_processing_days;
         let due = mrp_core::schedule::due_date(&site, o.receipt_date, need, gr_days).unwrap();
         row.wanted_date = Some(due).filter(|date| *date < o.receipt_date);
+        let delay = r.actions.iter().find(|m| {
+            m.action_type == mrp_core::ActionType::CapacityDelay
+                && m.target == mrp_core::ActionTarget::PlannedOrder(o.id)
+        });
+        let refill = o.trigger_type == mrp_core::TriggerType::SafetyStockRefill;
+        row.refill_date = delay.and_then(|m| m.suggested_date).filter(|_| refill);
         row.bom_id = o.bom_id.clone();
         row.vendor_id = o.vendor_id.clone();
         row.available_date = Some(o.available_date);
@@ -492,11 +498,10 @@ fn capacity_13_convert_and_replan() {
     eprintln!(
         "Competing groups: {more_late} cases with more late make lots, {more_delays} with more capacity delays, {either} with either increase"
     );
-    // A late lot without a need loses its first date in the database. After a firm of
-    // the whole plan, MRP can order such a refill again.
+    // Without the values of the simulation, a few parts are needed before their orders.
     assert!(all[0].cases <= cases().div_ceil(500));
     for (on, first) in all[1..].iter().zip(&before[1..]) {
-        assert!(on.units * Decimal::ONE_HUNDRED < first.units * Decimal::new(15, 1));
+        assert!(on.units * Decimal::ONE_THOUSAND < first.units * Decimal::from(6));
     }
 }
 

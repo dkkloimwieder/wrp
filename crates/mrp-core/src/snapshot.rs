@@ -412,6 +412,12 @@ pub struct SupplyOccurrence {
     /// the need for which somebody placed it, and MRP plans no second order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wanted_date: Option<NaiveDate>,
+    /// Date on which a late order could be usable without the hours of other work.
+    ///
+    /// Set it only for an order that a plan made for the safety stock. Such an order counts
+    /// for the stock from this date on, so MRP plans no second one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refill_date: Option<NaiveDate>,
     /// Revised receipt estimate, if supplied for an overdue order.
     pub revised_eta_date: Option<NaiveDate>,
     /// Nominal usable date after processing, including a firm planned order's frozen floor.

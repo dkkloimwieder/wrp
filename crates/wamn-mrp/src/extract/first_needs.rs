@@ -1,7 +1,8 @@
 //! First needs of orders that an MRP run planned, before and after their conversion.
 //!
 //! An order can come later than its need, and a new order could come earlier. The
-//! first need keeps the order for its need, so MRP plans no second one.
+//! first need keeps the order for its need, so MRP plans no second one. A refill of the
+//! safety stock can have no need. The message about its late hours has its day.
 
 use std::collections::BTreeMap;
 
@@ -13,15 +14,15 @@ use uuid::Uuid;
 use super::{Occurrences, before, key};
 use crate::{Error, error};
 
-/// Sets the first date of each planned order from the pegs of its run.
+/// Sets the first date and the refill date of each planned order from its run.
 ///
-/// Without that run, or without a peg, an order keeps the dates that it has.
+/// Without that run, an order keeps the dates that it has.
 pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Result<(), Error> {
     if !out.supplies.iter().any(can_be_planned) {
         return Ok(());
     }
     // A conversion makes one line. Lines that somebody added have other needs.
-    let rows: Vec<(Uuid, NaiveDate)> = sqlx::query_as(
+    let rows: Vec<(Uuid, Option<NaiveDate>, Option<NaiveDate>)> = sqlx::query_as(
         "WITH planned AS (
              SELECT id, origin_run_id, origin_planned_order_id
              FROM mrp_firm_planned_order WHERE status = 'firmed'
@@ -43,20 +44,30 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
                                        AND l.line_number = 1 AND l.item_id = f.item_id
              JOIN transfer_order_line_status s ON s.id = l.status_id AND s.open
          )
-         SELECT o.id, min(r.need_date)
+         SELECT o.id, min(r.need_date),
+                min(m.suggested_date) FILTER (WHERE p.trigger_type = 'safety_stock_refill')
          FROM planned o
          JOIN mrp_supply s ON s.mrp_run_id = o.origin_run_id
                           AND s.planned_order_id = o.origin_planned_order_id
-         JOIN mrp_pegging p ON p.mrp_run_id = s.mrp_run_id AND p.supply_id = s.id
-         JOIN mrp_requirement r ON r.mrp_run_id = p.mrp_run_id AND r.id = p.requirement_id
+         JOIN mrp_planned_order p ON p.mrp_run_id = s.mrp_run_id AND p.id = s.planned_order_id
+         LEFT JOIN mrp_pegging g ON g.mrp_run_id = s.mrp_run_id AND g.supply_id = s.id
+         LEFT JOIN mrp_requirement r ON r.mrp_run_id = g.mrp_run_id AND r.id = g.requirement_id
+         LEFT JOIN mrp_action_message m ON m.mrp_run_id = s.mrp_run_id AND m.supply_id = s.id
+                                       AND m.action_type = 'capacity_delay'
          GROUP BY o.id",
     )
     .fetch_all(db)
     .await?;
-    let needs: BTreeMap<_, _> = rows.into_iter().map(|(id, need)| (key(id), need)).collect();
+    let rows = rows.into_iter();
+    let dates: BTreeMap<_, _> = rows
+        .map(|(id, need, refill)| (key(id), (need, refill)))
+        .collect();
     for supply in out.supplies.iter_mut().filter(|row| can_be_planned(row)) {
-        let (Some(&need), Some(receipt)) = (needs.get(&supply.id), supply.fixed_receipt_date)
-        else {
+        let Some(&(need, refill)) = dates.get(&supply.id) else {
+            continue;
+        };
+        supply.refill_date = refill;
+        let (Some(need), Some(receipt)) = (need, supply.fixed_receipt_date) else {
             continue;
         };
         let site = out

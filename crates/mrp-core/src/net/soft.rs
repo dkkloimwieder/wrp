@@ -1078,7 +1078,11 @@ impl Routes<'_> {
                         refill_day =
                             Some(self.attainable_day(TriggerType::SafetyStockRefill, day, gap)?);
                     }
-                    if balance.netting_date > refill_day.max(pool.running_cutoff) {
+                    // A refill that waits for other work counts from the day that it could
+                    // have without it.
+                    let refill = balance.receipt.and_then(|row| row.refill_date);
+                    let date = balance.netting_date.min(refill.or(balance.netting_date));
+                    if date > refill_day.max(pool.running_cutoff) {
                         let Some(existing) = &plan.existing else {
                             break;
                         };
