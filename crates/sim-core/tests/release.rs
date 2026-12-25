@@ -166,6 +166,7 @@ fn origin(plan_date: u32, plan_release: u32, trigger_type: TriggerType) -> LotOr
         number: 1,
         priority: 0,
         refill_rank: false,
+        available_date: None,
     }
 }
 
