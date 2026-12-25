@@ -55,8 +55,10 @@ async fn all_tables_and_values(pool: PgPool) -> Result {
     let expected: Vec<String> = sqlx::query_scalar(
         "SELECT tablename::text FROM pg_tables
          WHERE schemaname=current_schema AND tablename <> '_sqlx_migrations'
-           -- tests/simulation.rs covers these tables. No whole read returns them.
-           AND tablename NOT IN ('sim_run', 'sim_result', 'sim_item_cost',
+           -- tests/simulation.rs and tests/explain.rs cover these tables. No whole read returns them.
+           AND tablename NOT IN ('sched_start_reason', 'sched_gap', 'sched_center_day',
+                                 'sched_sale', 'sched_holder', 'sched_holder_sale',
+                                 'sim_run', 'sim_result', 'sim_item_cost',
                                  'sim_daily', 'sim_site_daily', 'sim_line_result',
                                  'sim_item_stock', 'sim_case')
          ORDER BY tablename COLLATE \"C\"",

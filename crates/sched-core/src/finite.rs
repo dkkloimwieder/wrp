@@ -16,16 +16,20 @@ use crate::{
 /// A ready transfer precedes every pick, because it uses no resource. Its
 /// receiving work then takes part in the next pick.
 ///
+/// Also return the operations and transfers in the order of their placement,
+/// including those without a place. Each one follows its predecessors.
+///
 /// # Errors
 ///
 /// Return an error for unrepresentable arithmetic.
 /// Infeasible placements are operation outcomes.
-pub(crate) fn schedule(
+pub(crate) fn schedule<'v>(
     snapshot: &SchedulingSnapshot,
-    view: &Validated<'_>,
-) -> Result<SchedulingResult, SchedError> {
+    view: &'v Validated<'_>,
+) -> Result<(SchedulingResult, Vec<&'v NodeKey>), SchedError> {
     let config = &snapshot.config;
     let mut placements = BTreeMap::new();
+    let mut sequence = Vec::with_capacity(view.topological_order.len());
     let mut occupied = Occupancy::new();
     let baselines = crp::baselines(view, config)?;
     let mut pending = BTreeMap::new();
@@ -45,6 +49,7 @@ pub(crate) fn schedule(
         let placement = place(view, config, key, &placements, &mut occupied)?;
         let scheduled = placement.window.is_ok();
         placements.insert(key, placement);
+        sequence.push(key);
         if !scheduled {
             continue;
         }
@@ -74,9 +79,10 @@ pub(crate) fn schedule(
                 key,
                 unscheduled(view, key, ExceptionType::PredecessorUnscheduled)?,
             );
+            sequence.push(key);
         }
     }
-    crp::report(view, placements, &baselines)
+    Ok((crp::report(view, placements, &baselines)?, sequence))
 }
 
 // Assign each operation a unique rank once. Zero work outranks every pick,

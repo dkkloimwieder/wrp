@@ -17,6 +17,7 @@ mod backward;
 mod crp;
 mod duration;
 mod error;
+pub mod explain;
 mod finite;
 #[cfg(feature = "test-util")]
 pub mod fixture;
@@ -68,8 +69,28 @@ pub fn schedule(snapshot: &SchedulingSnapshot) -> Result<SchedulingResult, Sched
     let view = validate::validate(snapshot)?;
     match snapshot.config.capacity_mode {
         CapacityMode::Infinite => crp::schedule(snapshot, &view),
-        CapacityMode::Finite => finite::schedule(snapshot, &view),
+        CapacityMode::Finite => finite::schedule(snapshot, &view).map(|(result, _)| result),
     }
+}
+
+/// Computes the same finite schedule as [schedule] and explains it.
+///
+/// The explanation reads the finished schedule and changes no decision.
+///
+/// # Errors
+///
+/// Returns the errors of [schedule]. Also returns [SchedError] for infinite capacity,
+/// for a sale without a supply and for load buckets that do not cover the horizon
+/// exactly one time.
+pub fn schedule_explained(
+    snapshot: &SchedulingSnapshot,
+    context: &explain::ExplainContext<'_>,
+) -> Result<(SchedulingResult, explain::Explanation), SchedError> {
+    explain::check(snapshot)?;
+    let view = validate::validate(snapshot)?;
+    let (result, sequence) = finite::schedule(snapshot, &view)?;
+    let explanation = explain::explain(snapshot, &view, &result, sequence, context)?;
+    Ok((result, explanation))
 }
 
 /// Checks feasibility against raw snapshot data independently of scheduling.

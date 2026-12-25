@@ -14542,6 +14542,108 @@
         ],
         "type": "object"
       },
+      "sched_center_day": {
+        "additionalProperties": false,
+        "properties": {
+          "day": {
+            "format": "date",
+            "type": "string"
+          },
+          "gap_does_not_fit_s": {
+            "type": "integer"
+          },
+          "gap_no_more_work_s": {
+            "type": "integer"
+          },
+          "gap_part_s": {
+            "type": "integer"
+          },
+          "gap_previous_operation_s": {
+            "type": "integer"
+          },
+          "gap_release_date_s": {
+            "type": "integer"
+          },
+          "gap_supplying_order_s": {
+            "type": "integer"
+          },
+          "gap_transfer_s": {
+            "type": "integer"
+          },
+          "group_id": {
+            "description": "The work center, if it is a group. A station of several groups counts in each one, so never add work centers.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "held_s": {
+            "description": "Open seconds between setup and run in which an operation held a station and did nothing.",
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "late_days": {
+            "description": "Days late of these sales.",
+            "type": "integer"
+          },
+          "late_sales": {
+            "description": "Late sales with a wait on their path that began here on this day. Never add days, because one sale can count on several days.",
+            "type": "integer"
+          },
+          "open_s": {
+            "description": "Open seconds of all stations. It is the sum of setup_s, run_s, held_s and the seven gaps.",
+            "type": "integer"
+          },
+          "resource_id": {
+            "description": "The work center, if it is one station outside of all groups or with an operation that names it.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_s": {
+            "type": "integer"
+          },
+          "sched_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "setup_s": {
+            "type": "integer"
+          },
+          "wait_s": {
+            "description": "Open seconds of this day in which operations waited for their station.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "day",
+          "gap_does_not_fit_s",
+          "gap_no_more_work_s",
+          "gap_part_s",
+          "gap_previous_operation_s",
+          "gap_release_date_s",
+          "gap_supplying_order_s",
+          "gap_transfer_s",
+          "group_id",
+          "held_s",
+          "id",
+          "late_days",
+          "late_sales",
+          "open_s",
+          "resource_id",
+          "run_s",
+          "sched_run_id",
+          "setup_s",
+          "wait_s"
+        ],
+        "type": "object"
+      },
       "sched_exception_message": {
         "additionalProperties": false,
         "properties": {
@@ -14629,6 +14731,344 @@
           "sched_order_id",
           "sched_run_id",
           "sched_transfer_id"
+        ],
+        "type": "object"
+      },
+      "sched_gap": {
+        "additionalProperties": false,
+        "properties": {
+          "before_late_sale": {
+            "description": "Whether the next operation is on the path of a late sale.",
+            "type": "boolean"
+          },
+          "end_at": {
+            "description": "Start of the next operation or of the next gap, or the end of the horizon. A gap can include closed nights.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "next_item_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_operation_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "open_s": {
+            "description": "Open seconds of the station in the gap.",
+            "type": "integer"
+          },
+          "reason": {
+            "description": "What the next operation waited for. does_not_fit: it was ready, but did not fit before the closing time. For the other reasons, its row in sched_start_reason has the holder.",
+            "enum": [
+              "part",
+              "transfer",
+              "supplying_order",
+              "previous_operation",
+              "release_date",
+              "does_not_fit",
+              "no_more_work"
+            ],
+            "type": "string"
+          },
+          "resource_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sched_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "start_at": {
+            "description": "First open second of the gap.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "before_late_sale",
+          "end_at",
+          "id",
+          "next_item_id",
+          "next_operation_id",
+          "open_s",
+          "reason",
+          "resource_id",
+          "sched_run_id",
+          "start_at"
+        ],
+        "type": "object"
+      },
+      "sched_holder": {
+        "additionalProperties": false,
+        "properties": {
+          "gap_late_s": {
+            "description": "The seconds of gap_path_s before operations on the path of a late sale.",
+            "type": "integer"
+          },
+          "gap_path_s": {
+            "description": "Open seconds of the gaps whose next operation has the holder on its path.",
+            "type": "integer"
+          },
+          "gap_s": {
+            "description": "Open seconds of the gaps whose next operation waits directly for this holder.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "group_id": {
+            "description": "The work center, or the one at which the operation runs.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "holder_type": {
+            "description": "Each type has at most 2,000 rows, the largest first. sched_run has the number of all holders. Values of two holders overlap, so never add them.",
+            "enum": [
+              "part",
+              "order",
+              "operation",
+              "transfer",
+              "work_center"
+            ],
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "item_id": {
+            "description": "The part, with site_location_id.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "late_days": {
+            "type": "integer"
+          },
+          "late_days_other": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "late_days_own": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "late_s": {
+            "type": "integer"
+          },
+          "late_s_other": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "late_s_own": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "late_sales": {
+            "description": "Late sales with the holder on their path.",
+            "type": "integer"
+          },
+          "late_sales_other": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "late_sales_own": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "operation_schedule_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resource_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "saved_days_other": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "saved_days_own": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "saved_s_other": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "saved_s_own": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sched_order_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sched_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sched_transfer_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "site_location_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unscheduled_sales": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "gap_late_s",
+          "gap_path_s",
+          "gap_s",
+          "group_id",
+          "holder_type",
+          "id",
+          "item_id",
+          "late_days",
+          "late_days_other",
+          "late_days_own",
+          "late_s",
+          "late_s_other",
+          "late_s_own",
+          "late_sales",
+          "late_sales_other",
+          "late_sales_own",
+          "operation_schedule_id",
+          "resource_id",
+          "saved_days_other",
+          "saved_days_own",
+          "saved_s_other",
+          "saved_s_own",
+          "sched_order_id",
+          "sched_run_id",
+          "sched_transfer_id",
+          "site_location_id",
+          "unscheduled_sales"
+        ],
+        "type": "object"
+      },
+      "sched_holder_sale": {
+        "additionalProperties": false,
+        "properties": {
+          "customer_id": {
+            "description": "Customer of the sale, for filters.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "holder_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "late_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "late_s": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "need_date": {
+            "description": "Need date of the sale, for filters.",
+            "format": "date",
+            "type": "string"
+          },
+          "own": {
+            "type": "boolean"
+          },
+          "saved_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "saved_s": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sched_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sched_sale_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "customer_id",
+          "holder_id",
+          "late_days",
+          "late_s",
+          "need_date",
+          "own",
+          "saved_days",
+          "saved_s",
+          "sched_run_id",
+          "sched_sale_id"
         ],
         "type": "object"
       },
@@ -15096,6 +15536,10 @@
               "null"
             ]
           },
+          "explained": {
+            "description": "Whether the run has an explanation. Read this first. If it is false, sched_start_reason, sched_gap, sched_center_day, sched_sale, sched_holder and sched_holder_sale have no rows for the run, and that does not mean zero.",
+            "type": "boolean"
+          },
           "fail_fast": {
             "type": "boolean"
           },
@@ -15137,6 +15581,27 @@
               "null"
             ]
           },
+          "operation_holders": {
+            "description": "Number of operations with a value above zero. Null without an explanation.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "order_holders": {
+            "description": "Number of orders with a value above zero. Null without an explanation.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "part_holders": {
+            "description": "Number of parts with a value above zero, also those beyond the 2,000 rows of sched_holder. Null without an explanation.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "planning_timezone": {
             "type": "string"
           },
@@ -15162,6 +15627,20 @@
           },
           "status": {
             "type": "string"
+          },
+          "transfer_holders": {
+            "description": "Number of transfers with a value above zero. Null without an explanation.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "work_center_holders": {
+            "description": "Number of work centers, also those with the value zero. Null without an explanation.",
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -15171,6 +15650,7 @@
           "direction",
           "engine_version",
           "error_message",
+          "explained",
           "fail_fast",
           "horizon_end_at",
           "id",
@@ -15179,13 +15659,144 @@
           "material_scope",
           "max_days_early",
           "mrp_run_id",
+          "operation_holders",
+          "order_holders",
+          "part_holders",
           "planning_timezone",
           "priority_policy",
           "simulation",
           "snapshot_at",
           "snapshot_uri",
           "started_at",
-          "status"
+          "status",
+          "transfer_holders",
+          "work_center_holders"
+        ],
+        "type": "object"
+      },
+      "sched_sale": {
+        "additionalProperties": false,
+        "properties": {
+          "customer_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "item_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "last_operation_id": {
+            "description": "First step of the path, if it is an operation. It decides the end or has no place.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_order_id": {
+            "description": "First step of the path, if it is an order with invalid data.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_transfer_id": {
+            "description": "First step of the path, if it is a transfer.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "late_days": {
+            "description": "The same delay in days, rounded up.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "late_s": {
+            "description": "Seconds from midnight at the end of the need date, zero if on time. Null without a date.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "need_date": {
+            "description": "Need date of the supply that decides the end. Releases have their own dates.",
+            "format": "date",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why the sale has no date. invalid_data: its supply has invalid data. not_in_schedule: the schedule does not contain its production, for example because the last operation runs now.",
+            "enum": [
+              "predecessor_unscheduled",
+              "material_unavailable",
+              "no_qualified_resource",
+              "no_fit_in_horizon",
+              "invalid_data",
+              "not_in_schedule",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sales_order_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sales_order_line_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sched_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "site_location_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "scheduled",
+              "unscheduled"
+            ],
+            "type": "string"
+          },
+          "usable_at": {
+            "description": "When the last direct production ends or the last transfer is usable, as in the summary. Null without a date.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "customer_id",
+          "id",
+          "item_id",
+          "last_operation_id",
+          "last_order_id",
+          "last_transfer_id",
+          "late_days",
+          "late_s",
+          "need_date",
+          "reason",
+          "sales_order_id",
+          "sales_order_line_id",
+          "sched_run_id",
+          "site_location_id",
+          "status",
+          "usable_at"
         ],
         "type": "object"
       },
@@ -15280,6 +15891,149 @@
         "required": [
           "receiving_cutoff_time",
           "site_location_id"
+        ],
+        "type": "object"
+      },
+      "sched_start_reason": {
+        "additionalProperties": false,
+        "properties": {
+          "first_start_at": {
+            "description": "Start on the same station without other work. Null for a transfer or without a place.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gain_s": {
+            "description": "Open seconds of the station from improved_start_at to the start. Zero if another condition has the same time.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "holder_due_later": {
+            "description": "Whether the station did the work of an order with a later due time first. Null for a transfer or without a place.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "holder_item_id": {
+            "description": "The part that held the work, at the site of the work.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "holder_operation_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "holder_order_id": {
+            "description": "Only for an order with invalid data. A scheduled order holds work with one of its operations.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "holder_transfer_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "ID of the operation schedule or of the transfer.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "improved_start_at": {
+            "description": "Start without the last condition. The order of the work on the station stays. Null for a transfer, an operation without work or without a place.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "late_sale": {
+            "description": "Whether the work is on the path of a late sale.",
+            "type": "boolean"
+          },
+          "operation_schedule_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ready_at": {
+            "description": "Latest time of all conditions except the station. Null without a place.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "The last condition of the start. For equal times the first of part, transfer, supplying_order, previous_operation, release_date and schedule_start wins. station: the work was ready, but its station had other work. Work without a place has the status_reason of the schedule.",
+            "enum": [
+              "part",
+              "transfer",
+              "supplying_order",
+              "previous_operation",
+              "release_date",
+              "schedule_start",
+              "station",
+              "predecessor_unscheduled",
+              "material_unavailable",
+              "no_qualified_resource",
+              "no_fit_in_horizon"
+            ],
+            "type": "string"
+          },
+          "sched_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sched_transfer_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wait_s": {
+            "description": "Open seconds of the station from first_start_at to the start. Closed time does not count.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "first_start_at",
+          "gain_s",
+          "holder_due_later",
+          "holder_item_id",
+          "holder_operation_id",
+          "holder_order_id",
+          "holder_transfer_id",
+          "id",
+          "improved_start_at",
+          "late_sale",
+          "operation_schedule_id",
+          "ready_at",
+          "reason",
+          "sched_run_id",
+          "sched_transfer_id",
+          "wait_s"
         ],
         "type": "object"
       },
@@ -26946,7 +27700,7 @@
       "get": {
         "parameters": [
           {
-            "description": "Only for sched_order, sched_operation_schedule, sched_transfer, sched_resource_booking, sched_capacity_load, sched_capacity_load_capability, sched_exception_message. Defaults to the authoritative run. Without one, no rows match.",
+            "description": "Only for sched_order, sched_operation_schedule, sched_transfer, sched_resource_booking, sched_capacity_load, sched_capacity_load_capability, sched_exception_message, sched_start_reason, sched_gap, sched_center_day, sched_sale, sched_holder, sched_holder_sale. Defaults to the authoritative run. Without one, no rows match.",
             "in": "query",
             "name": "run",
             "schema": {
@@ -27103,7 +27857,13 @@
               "sched_resource_booking",
               "sched_capacity_load",
               "sched_capacity_load_capability",
-              "sched_exception_message"
+              "sched_exception_message",
+              "sched_start_reason",
+              "sched_gap",
+              "sched_center_day",
+              "sched_sale",
+              "sched_holder",
+              "sched_holder_sale"
             ],
             "type": "string"
           }
@@ -27157,7 +27917,7 @@
                   "limit": false,
                   "offset": false,
                   "run": {
-                    "description": "Only for sched_order, sched_operation_schedule, sched_transfer, sched_resource_booking, sched_capacity_load, sched_capacity_load_capability, sched_exception_message. Defaults to the authoritative run. Without one, no rows match.",
+                    "description": "Only for sched_order, sched_operation_schedule, sched_transfer, sched_resource_booking, sched_capacity_load, sched_capacity_load_capability, sched_exception_message, sched_start_reason, sched_gap, sched_center_day, sched_sale, sched_holder, sched_holder_sale. Defaults to the authoritative run. Without one, no rows match.",
                     "format": "uuid",
                     "type": "string"
                   },
@@ -27321,9 +28081,32 @@
         "sched_capacity_load_capability": [
           "capability.code"
         ],
+        "sched_center_day": [
+          "resource.code",
+          "group.code"
+        ],
         "sched_exception_message": [
           "resource.code",
           "group.code"
+        ],
+        "sched_gap": [
+          "resource.code",
+          "next_item.number"
+        ],
+        "sched_holder": [
+          "item.number",
+          "item.base_uom.code",
+          "site_location.number",
+          "order.durable_key",
+          "operation_schedule.line_number",
+          "transfer.durable_key",
+          "group.code",
+          "resource.code"
+        ],
+        "sched_holder_sale": [
+          "customer.number",
+          "sales_order_line.number",
+          "item.number"
         ],
         "sched_operation_schedule": [
           "work_order_operation.number",
@@ -27367,6 +28150,14 @@
           "site_location.number"
         ],
         "sched_run": [],
+        "sched_sale": [
+          "item.number",
+          "item.base_uom.code",
+          "site_location.number",
+          "customer.number",
+          "sales_order.number",
+          "sales_order_line.number"
+        ],
         "sched_setup_family": [],
         "sched_setup_matrix": [
           "resource.code",
@@ -27376,6 +28167,12 @@
         ],
         "sched_site_policy": [
           "site_location.number"
+        ],
+        "sched_start_reason": [
+          "order.number_or_type",
+          "item.number",
+          "operation_schedule.line_number",
+          "holder_item.number"
         ],
         "sched_transfer": [
           "item.number",
@@ -27432,11 +28229,39 @@
         "sched_capacity_load_capability": [
           "capability.code"
         ],
+        "sched_center_day": [
+          "resource.code",
+          "group.code"
+        ],
         "sched_exception_message": [
           "exception_type",
           "reason",
           "resource.code",
           "group.code"
+        ],
+        "sched_gap": [
+          "reason",
+          "resource.code",
+          "next_item.number"
+        ],
+        "sched_holder": [
+          "holder_type",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "order.durable_key",
+          "transfer.durable_key",
+          "group.code",
+          "resource.code"
+        ],
+        "sched_holder_sale": [
+          "customer.number",
+          "customer.name",
+          "sales_order_line.number",
+          "item.number",
+          "item.name"
         ],
         "sched_operation_schedule": [
           "status",
@@ -27511,6 +28336,19 @@
           "snapshot_uri",
           "status"
         ],
+        "sched_sale": [
+          "reason",
+          "status",
+          "customer.number",
+          "customer.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "sales_order.number",
+          "sales_order_line.number",
+          "site_location.number",
+          "site_location.name"
+        ],
         "sched_setup_family": [
           "code",
           "name"
@@ -27525,6 +28363,14 @@
         "sched_site_policy": [
           "site_location.number",
           "site_location.name"
+        ],
+        "sched_start_reason": [
+          "reason",
+          "order.number_or_type",
+          "work_order.number",
+          "item.number",
+          "item.name",
+          "holder_item.number"
         ],
         "sched_transfer": [
           "durable_key",
@@ -27595,9 +28441,36 @@
         "sched_capacity_load_capability": [
           "capability.code"
         ],
+        "sched_center_day": [
+          "resource.code",
+          "group.code"
+        ],
         "sched_exception_message": [
           "resource.code",
           "group.code"
+        ],
+        "sched_gap": [
+          "resource.code",
+          "next_item.number"
+        ],
+        "sched_holder": [
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "order.durable_key",
+          "operation_schedule.line_number",
+          "transfer.durable_key",
+          "group.code",
+          "resource.code"
+        ],
+        "sched_holder_sale": [
+          "customer.number",
+          "customer.name",
+          "sales_order_line.number",
+          "item.number",
+          "item.name"
         ],
         "sched_operation_schedule": [
           "bom_operation.number",
@@ -27651,6 +28524,17 @@
           "group.code",
           "resource.code"
         ],
+        "sched_sale": [
+          "customer.number",
+          "customer.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "sales_order.number",
+          "sales_order_line.number",
+          "site_location.number",
+          "site_location.name"
+        ],
         "sched_setup_matrix": [
           "resource.code",
           "group.code",
@@ -27660,6 +28544,14 @@
         "sched_site_policy": [
           "site_location.number",
           "site_location.name"
+        ],
+        "sched_start_reason": [
+          "order.number_or_type",
+          "work_order.number",
+          "item.number",
+          "item.name",
+          "operation_schedule.line_number",
+          "holder_item.number"
         ],
         "sched_transfer": [
           "dst_site_location.number",
@@ -28289,13 +29181,19 @@
                 "sched_resource_booking",
                 "sched_capacity_load",
                 "sched_capacity_load_capability",
-                "sched_exception_message"
+                "sched_exception_message",
+                "sched_start_reason",
+                "sched_gap",
+                "sched_center_day",
+                "sched_sale",
+                "sched_holder",
+                "sched_holder_sale"
               ],
               "type": "string"
             }
           },
           {
-            "description": "Only for sched_order, sched_operation_schedule, sched_transfer, sched_resource_booking, sched_capacity_load, sched_capacity_load_capability, sched_exception_message. Defaults to the authoritative run. Without one, no rows match.",
+            "description": "Only for sched_order, sched_operation_schedule, sched_transfer, sched_resource_booking, sched_capacity_load, sched_capacity_load_capability, sched_exception_message, sched_start_reason, sched_gap, sched_center_day, sched_sale, sched_holder, sched_holder_sale. Defaults to the authoritative run. Without one, no rows match.",
             "in": "query",
             "name": "run",
             "schema": {
@@ -28453,6 +29351,24 @@
                             "$ref": "#/components/schemas/sched_exception_message"
                           },
                           {
+                            "$ref": "#/components/schemas/sched_start_reason"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_gap"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_center_day"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_sale"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_holder"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_holder_sale"
+                          },
+                          {
                             "additionalProperties": true,
                             "description": "Each group includes its keys and count. Other numeric and integer columns give sum_COLUMN as a decimal string without trailing fractional zeros. Other dates and timestamps give min_COLUMN and max_COLUMN in the original format. An aggregate is null when no values are present.",
                             "properties": {
@@ -28565,9 +29481,36 @@
         "sched_capacity_load_capability": [
           "capability.code"
         ],
+        "sched_center_day": [
+          "resource.code",
+          "group.code"
+        ],
         "sched_exception_message": [
           "resource.code",
           "group.code"
+        ],
+        "sched_gap": [
+          "resource.code",
+          "next_item.number"
+        ],
+        "sched_holder": [
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "order.durable_key",
+          "operation_schedule.line_number",
+          "transfer.durable_key",
+          "group.code",
+          "resource.code"
+        ],
+        "sched_holder_sale": [
+          "customer.number",
+          "customer.name",
+          "sales_order_line.number",
+          "item.number",
+          "item.name"
         ],
         "sched_operation_schedule": [
           "bom_operation.number",
@@ -28621,6 +29564,17 @@
           "group.code",
           "resource.code"
         ],
+        "sched_sale": [
+          "customer.number",
+          "customer.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "sales_order.number",
+          "sales_order_line.number",
+          "site_location.number",
+          "site_location.name"
+        ],
         "sched_setup_matrix": [
           "resource.code",
           "group.code",
@@ -28630,6 +29584,14 @@
         "sched_site_policy": [
           "site_location.number",
           "site_location.name"
+        ],
+        "sched_start_reason": [
+          "order.number_or_type",
+          "work_order.number",
+          "item.number",
+          "item.name",
+          "operation_schedule.line_number",
+          "holder_item.number"
         ],
         "sched_transfer": [
           "dst_site_location.number",
@@ -28717,11 +29679,39 @@
         "sched_capacity_load_capability": [
           "capability.code"
         ],
+        "sched_center_day": [
+          "resource.code",
+          "group.code"
+        ],
         "sched_exception_message": [
           "exception_type",
           "reason",
           "resource.code",
           "group.code"
+        ],
+        "sched_gap": [
+          "reason",
+          "resource.code",
+          "next_item.number"
+        ],
+        "sched_holder": [
+          "holder_type",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "order.durable_key",
+          "transfer.durable_key",
+          "group.code",
+          "resource.code"
+        ],
+        "sched_holder_sale": [
+          "customer.number",
+          "customer.name",
+          "sales_order_line.number",
+          "item.number",
+          "item.name"
         ],
         "sched_operation_schedule": [
           "status",
@@ -28796,6 +29786,19 @@
           "snapshot_uri",
           "status"
         ],
+        "sched_sale": [
+          "reason",
+          "status",
+          "customer.number",
+          "customer.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "sales_order.number",
+          "sales_order_line.number",
+          "site_location.number",
+          "site_location.name"
+        ],
         "sched_setup_family": [
           "code",
           "name"
@@ -28810,6 +29813,14 @@
         "sched_site_policy": [
           "site_location.number",
           "site_location.name"
+        ],
+        "sched_start_reason": [
+          "reason",
+          "order.number_or_type",
+          "work_order.number",
+          "item.number",
+          "item.name",
+          "holder_item.number"
         ],
         "sched_transfer": [
           "durable_key",

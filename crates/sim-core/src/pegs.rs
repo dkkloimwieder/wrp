@@ -138,7 +138,7 @@ pub(crate) fn material_rows(
         let row = |supply, uncertain, ready_at| MaterialRow {
             consumer: consumer.clone(),
             line: String::new(),
-            part: None,
+            item: None,
             growth: None,
             lot: None,
             lot_operation: None,

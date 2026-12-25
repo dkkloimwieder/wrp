@@ -463,7 +463,7 @@ impl Choice<'_> {
 }
 
 /// Resolves the working days used by a validated edge, empty for wall time.
-fn days<'a>(view: &Validated<'a>, lag: &EdgeLag) -> &'a [SiteWorkingDay] {
+pub(crate) fn days<'a>(view: &Validated<'a>, lag: &EdgeLag) -> &'a [SiteWorkingDay] {
     match lag {
         EdgeLag::WallSeconds(_) => &[],
         EdgeLag::WorkingDays {

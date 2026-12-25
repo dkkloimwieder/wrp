@@ -1,5 +1,6 @@
 //! Admission and completion of scheduling runs.
 
+use sched_core::explain::Explanation;
 use sched_core::{CapacityMode, PriorityPolicy, SchedTime, SchedulingResult};
 use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
@@ -226,6 +227,7 @@ pub(crate) async fn finish(
     run: &mut RunHandle,
     extracted: &Extracted,
     result: &SchedulingResult,
+    explanation: Option<&Explanation>,
 ) -> Result<RunOutcome, Error> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -248,7 +250,7 @@ pub(crate) async fn finish(
         .bind(&extracted.planning_timezone)
         .execute(&mut *tx)
         .await?;
-    let counts = persist::persist(&mut tx, run, extracted, result).await?;
+    let counts = persist::persist(&mut tx, run, extracted, result, explanation).await?;
     sqlx::query(
         "UPDATE sched_run SET status = $2, completed_at = now() WHERE id = $1 RETURNING id",
     )

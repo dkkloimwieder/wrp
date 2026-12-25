@@ -1028,6 +1028,8 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     schemas["PlannedOrderRow"] = complete(planned);
     let mut paths = json!({});
     paths["/api/scheduling/summary"]["get"] = scheduling_summary();
+    // Only the reads of one table return the explanation of a schedule.
+    let scheduled = [tables::SCHEDULING_RESULTS, tables::SCHEDULING_DETAILS].concat();
     for (path, group, whole, results) in [
         ("/api/catalog", "Catalog", tables::CATALOG, &[][..]),
         ("/api/operations", "Operations", tables::OPERATIONS, &[][..]),
@@ -1036,7 +1038,7 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
             "/api/scheduling",
             "Scheduling",
             tables::SCHEDULING_INPUTS,
-            tables::SCHEDULING_RESULTS,
+            scheduled.as_slice(),
         ),
     ] {
         let mut get = operation(

@@ -31,6 +31,8 @@ pub(crate) struct ExportTimeout(pub std::time::Duration);
 struct Tables {
     whole: &'static [&'static str],
     results: &'static [&'static str],
+    /// Results that only the reads of one table return.
+    details: &'static [&'static str],
     prefix: &'static str,
     path: &'static str,
     /// Whether a published run answers a read without a run ID.
@@ -40,6 +42,7 @@ struct Tables {
 const CATALOG: Tables = Tables {
     whole: tables::CATALOG,
     results: &[],
+    details: &[],
     prefix: "catalog",
     path: "/api/catalog",
     published: false,
@@ -47,6 +50,7 @@ const CATALOG: Tables = Tables {
 const OPERATIONS: Tables = Tables {
     whole: tables::OPERATIONS,
     results: &[],
+    details: &[],
     prefix: "operations",
     path: "/api/operations",
     published: false,
@@ -54,6 +58,7 @@ const OPERATIONS: Tables = Tables {
 const MRP: Tables = Tables {
     whole: tables::MRP,
     results: tables::MRP_RESULTS,
+    details: &[],
     prefix: "mrp",
     path: "/api/mrp",
     published: true,
@@ -61,6 +66,7 @@ const MRP: Tables = Tables {
 const SCHEDULING: Tables = Tables {
     whole: tables::SCHEDULING_INPUTS,
     results: tables::SCHEDULING_RESULTS,
+    details: tables::SCHEDULING_DETAILS,
     prefix: "sched",
     path: "/api/scheduling",
     published: true,
@@ -68,6 +74,7 @@ const SCHEDULING: Tables = Tables {
 const SIMULATION: Tables = Tables {
     whole: &[],
     results: tables::SIMULATION_RESULTS,
+    details: &[],
     prefix: "sim",
     path: "/api/simulation",
     published: false,

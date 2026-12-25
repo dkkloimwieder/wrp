@@ -26,7 +26,7 @@ pub(super) async fn read(
 ) -> Result<Response, Error> {
     let Path(table) = path.map_err(|_| invalid("table"))?;
     let table = table.as_str();
-    let result = tables.results.contains(&table);
+    let result = tables.results.contains(&table) || tables.details.contains(&table);
     if !result && !tables.whole.contains(&table) {
         return Err(Error::new(StatusCode::NOT_FOUND, "Unknown table."));
     }

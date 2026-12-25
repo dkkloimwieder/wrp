@@ -11,7 +11,7 @@ use tokio::sync::mpsc::{self, error::SendTimeoutError};
 use uuid::Uuid;
 
 use super::{Column, Error, invalid};
-use crate::readable;
+use crate::{readable, tables};
 
 pub(super) fn projection(
     table: &str,
@@ -68,7 +68,8 @@ fn cell(table: &str, c: &str, ty: &str) -> String {
             // PostgreSQL's TZ uses the session zone. Set it locally for this transaction.
             let zone = match table {
                 "sched_run" => "set_config('TimeZone',t.planning_timezone,true)",
-                _ if crate::tables::SCHEDULING_RESULTS.contains(&table) =>
+                _ if tables::SCHEDULING_RESULTS.contains(&table)
+                    || tables::SCHEDULING_DETAILS.contains(&table) =>
                     "(SELECT set_config('TimeZone',planning_timezone,true) FROM sched_run WHERE id=$1)",
                 _ => "(SELECT set_config('TimeZone',timezone,true) FROM system_setting)",
             };

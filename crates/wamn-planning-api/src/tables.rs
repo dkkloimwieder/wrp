@@ -156,4 +156,15 @@ pub(crate) const SCHEDULING_RESULTS: &[&str] = &[
     "sched_exception_message",
 ];
 
+/// Explanation of a finite schedule. The read of a whole run leaves these tables out,
+/// because they would push a large run over its limit of rows.
+pub(crate) const SCHEDULING_DETAILS: &[&str] = &[
+    "sched_start_reason",
+    "sched_gap",
+    "sched_center_day",
+    "sched_sale",
+    "sched_holder",
+    "sched_holder_sale",
+];
+
 pub(crate) const SIMULATION_RESULTS: &[&str] = &["sim_result", "sim_item_cost"];

@@ -111,6 +111,7 @@ The repository separates planning, database access, and migrations.
 - `crates/wamn-mrp/` is the Postgres layer and the `wamn-mrp` command.
 - `crates/sched-core/` schedules operations and verifies results in memory.
   The due date of a late planned order is the last receipt date in time for its first need. Only `schedule::due_date` in `mrp-core` has this rule. The simulation calls it, and `advisory.rs` and `convert.rs` call `schedule::stored_due_date`.
+  `src/explain.rs` and its submodules explain a finite schedule. They read the finished result and never change a decision. The rules for sales there and in `wamn-sched/src/extract/sales.rs` are those of `wamn-planning-api/src/read/summary.sql`. Change both together.
 - `crates/wamn-sched/` reads scheduling inputs, stores results and provides the `wamn-sched` command.
 - `crates/wamn-planning-api/` serves the planning data and actions as JSON over HTTP. It has no planning or scheduling logic.
   If a migration changes a table, rebuild `docs/openapi.json` with the `make_openapi` example.
@@ -156,6 +157,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0017_simulation_charts.sql` creates `sim_daily`, `sim_site_daily`, `sim_line_result` and `sim_item_stock` for charts, adds `condition_number` and `condition_name` to the other results, adds the nullable `extra_days` to `sim_result` and protects finished simulations and all their results.
 - `migrations/0018_simulation_cases.sql` creates `sim_case` for the end of each policy in each condition. It adds the speed and `start_data` to `sim_run`.
   If a migration adds a table with start data, add it to `wamn-sim/src/fingerprint.rs`.
+- `migrations/0019_sched_explanation.sql` adds six tables with the explanation of a finite schedule and `explained` with the numbers of holders to `sched_run`. Keep these tables out of `SCHEDULING_RESULTS`, because the read of a whole run has a limit of rows.
 
 ### Scheduling milestone 3
 

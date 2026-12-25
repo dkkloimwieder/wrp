@@ -692,6 +692,35 @@ Both show seconds and the work center number and name. `mrp_firm_planned_order_l
 A late lot has no rows in `mrp_planned_order_load`, because it books no hours. `mrp_capacity_load` does not count it either.
 Look for `capacity_delay` in `mrp_action_message` when other work delays a lot past its need or refill day.
 
+### Explain a schedule
+
+Each finite schedule stores why its work starts when it does. The scheduler makes no other decision for this.
+Read `sched_run.explained` first. It is false for infinite capacity and for runs before migration 0019. Then the tables below have no rows, and that does not mean zero.
+
+| Table | One row for | Use |
+| --- | --- | --- |
+| `sched_start_reason` | an operation or a transfer | The last condition of the start and what held it. Hours of waiting for the station. |
+| `sched_gap` | open time in which a station has no operation | What the next operation waited for. |
+| `sched_center_day` | a work center and a day | Setup, run, held time and seven reasons for gaps. Together they are the open time. |
+| `sched_sale` | a sales line with production or a transfer | Its end and its delay, by the rules of the [summary](#compare-two-schedules). |
+| `sched_holder` | a part, order, operation or transfer | The late sales and the gaps behind it. |
+
+```bash
+curl -fsS "$api/scheduling/table/sched_start_reason?group_by=reason" | jq '.rows[] | {reason, count, sum_wait_s}'
+curl -fsS "$api/scheduling/table/sched_holder?holder_type=part&sort=-late_days&limit=10" | jq
+curl -fsS "$api/scheduling/table/sched_gap?group_by=reason&before_late_sale=true" | jq
+```
+
+- Each operation has one holder or none: the part, the transfer or the other operation that decided its start. The path of a sale goes from its last supply along the holders to the first one.
+- The reason `station` means that the work was ready, but its station had other work. A closed night or a setup that does not fit before closing is no wait.
+- `gain_s` gives the open seconds by which the work could start earlier without its last condition. The order of the work on the station stays the same. If two conditions have the same time, it is zero.
+- A part that is there at the start of the schedule holds nothing.
+- A path shows only the last condition. After you remove it, another one can appear. Only a new schedule proves the effect.
+- Never add the values of two holders, of two work centers or of two days. One late sale can count for each of them.
+- `sched_holder` keeps the 2,000 largest rows of each type. `sched_run.part_holders` and the other numbers count all of them.
+- `GET /api/scheduling` does not return these tables. Use the [table reads](#read-one-table) and [CSV exports](#export-a-table-as-csv).
+- The schedule does not contain an operation that runs now. Its station looks free, so the first reasons and gaps of this station can be wrong.
+
 ### Firm or convert several orders
 
 Send up to 1,000 distinct IDs in `{"ids":["ID", "..."]}` to `POST /api/mrp/planned-order/firm` or `POST /api/mrp/firm-planned-order/convert`.
@@ -987,7 +1016,7 @@ A separate dependency graph follows actual assignments, including old jobs. It c
 ### Scheduling stages and crates
 
 [wamn-sched](crates/wamn-sched/) reads a snapshot in one read-only transaction.
-[sched-core](crates/sched-core/) schedules the operations and verifies the result.
+[sched-core](crates/sched-core/) schedules the operations, explains a finite schedule and verifies the result.
 `wamn-sched` saves the result and ejected orders together.
 See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for work order dates and shift segments.
 
@@ -1017,6 +1046,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0016](migrations/0016_simulation_cancel.sql) adds the state `canceled` and `cancel_requested_at` to `sim_run`.
 - [0017](migrations/0017_simulation_charts.sql) creates `sim_daily`, `sim_site_daily`, `sim_line_result` and `sim_item_stock` with the values for charts. It adds `condition_number` and `condition_name` to `sim_result` and `sim_item_cost`, adds the nullable `extra_days` to `sim_result` and refuses later changes of finished simulations and their results.
 - [0018](migrations/0018_simulation_cases.sql) creates `sim_case` and adds the start of the calculation, its speed and the checksums of the start data to `sim_run`.
+- [0019](migrations/0019_sched_explanation.sql) creates `sched_start_reason`, `sched_gap`, `sched_center_day`, `sched_sale`, `sched_holder` and `sched_holder_sale` with the explanation of a finite schedule. It adds `explained` and five numbers of holders to `sched_run`.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

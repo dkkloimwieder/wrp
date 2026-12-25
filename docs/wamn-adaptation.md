@@ -13,6 +13,7 @@ Keep the `sched_run.max_days_early` column and both constraints from [migration 
 Keep `sched_run.material_scope` and both checks from [migration 0009](../migrations/0009_material_scope.sql).
 The default is `operation`. The value `order` requires `material_mode = 'on'`.
 Keep `sched_transfer`, its triggers and `sched_exception_message.sched_transfer_id` from [migration 0010](../migrations/0010_sched_transfer.sql).
+Keep the six tables of the explanation, their triggers and the new columns of `sched_run` from [migration 0019](../migrations/0019_sched_explanation.sql).
 Keep the columns and checks from [migration 0011](../migrations/0011_planned_yield.sql). See [planned yield](#planned-yield).
 
 The Planning API in `wamn-planning-api` is a stand-in.
@@ -543,6 +544,11 @@ It does not write them. WAMN decides how a planner applies the scheduled dispatc
 If `fulfilled_quantity` grows after the MRP run, the scheduler treats these units as goods in transit that arrive at `delivery_at`.
 If one of the two dates is missing, the scheduler uses `item_source.lead_time_days` of the only active transfer source for the route, as MRP does.
 A converted transfer uses line 1 of its transfer order, because conversion creates one line.
+
+A finite run also stores its explanation in `sched_start_reason`, `sched_gap`, `sched_center_day`, `sched_sale`, `sched_holder` and `sched_holder_sale`.
+Read `sched_run.explained` first. If it is false, these tables have no rows for the run.
+`sched_sale` refers to `sales_order_line`, `sales_order` and `customer`. PostgreSQL refuses their delete while a schedule refers to them, as it does for `mrp_requirement`.
+All these tables start their primary key with `sched_run_id`. A schedule with 100,000 operations adds about 200,000 rows.
 
 By default, the extractor ejects an advisory order if its BOM revision has no active operation.
 It keeps the order and one `invalid_data` message per fault, with no operation row.

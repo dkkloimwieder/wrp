@@ -4,9 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
+use sched_core::explain::Explanation;
 use sched_core::{
-    ExceptionType, LoadTarget, NodeKey, OpKey, OperationScheduleStatus, OrderRef, SchedTransfer,
-    ScheduledOperation, ScheduledTransfer, SchedulingResult, TransferRef, apply_lag,
+    ExceptionType, ExtKey, LoadTarget, NodeKey, OpKey, OperationScheduleStatus, OrderRef,
+    SchedOrder, SchedTime, SchedTransfer, ScheduledOperation, ScheduledTransfer, SchedulingResult,
+    TransferRef, apply_lag,
 };
 use sqlx::{PgConnection, Postgres, QueryBuilder};
 use uuid::Uuid;
@@ -77,6 +79,8 @@ macro_rules! ledger {
         }
     };
 }
+
+mod explain;
 
 ledger!(Order, "sched_order", {
     id: Uuid,
@@ -451,6 +455,7 @@ pub(crate) async fn persist(
     run: &RunHandle,
     extracted: &Extracted,
     result: &SchedulingResult,
+    explanation: Option<&Explanation>,
 ) -> Result<PersistSummary, Error> {
     let sched_run_id = run.run_id();
     let clock = Clock::new(run.options().extract.snapshot_at);
@@ -495,6 +500,7 @@ pub(crate) async fn persist(
             status_reason: r.status_reason.as_ref().map(Code::code),
         });
     }
+    let operation_ids: Vec<_> = operations.iter().map(|op| op.id).collect();
     let mut notices = Vec::new();
     for ejected in &extracted.ejected_orders {
         let sched_order_id = order_ids[&ejected.order.order_ref];
@@ -712,6 +718,18 @@ pub(crate) async fn persist(
             .await?
             .rows_affected();
         }
+    }
+    if let Some(explanation) = explanation {
+        let stored = explain::Stored {
+            sched_run_id,
+            clock,
+            extracted,
+            result,
+            operations: &operation_ids,
+            orders: &order_ids,
+            transfers: &transfer_ids,
+        };
+        explain::insert(db, &stored, explanation).await?;
     }
     Ok(PersistSummary {
         operations,

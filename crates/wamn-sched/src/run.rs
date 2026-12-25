@@ -1,11 +1,15 @@
 //! End-to-end scheduling and verification.
 
-use sched_core::{schedule, verify_schedule};
+use sched_core::explain::{ExplainContext, ExplainLimits, Explanation};
+use sched_core::material::Supply;
+use sched_core::{
+    CapacityMode, SchedError, SchedulingResult, schedule, schedule_explained, verify_schedule,
+};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::control::{self, RunHandle};
-use crate::{Error, PersistSummary, RunOptions, extract};
+use crate::{Error, Extracted, PersistSummary, RunOptions, extract};
 
 /// Status of a successful run at completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,20 +37,71 @@ pub struct RunOutcome {
 
 /// Admits, extracts, schedules, verifies and commits one run.
 ///
+/// A finite schedule gets an explanation in its own tables.
+///
 /// # Errors
 ///
 /// Returns the original error and tries to record it on the admitted run.
 pub async fn run(pool: &PgPool, options: &RunOptions) -> Result<RunOutcome, Error> {
+    run_with_limits(pool, options, ExplainLimits::default()).await
+}
+
+/// Runs like [run] with other limits for the explanation.
+///
+/// # Errors
+///
+/// Returns the original error and tries to record it on the admitted run.
+pub async fn run_with_limits(
+    pool: &PgPool,
+    options: &RunOptions,
+    limits: ExplainLimits,
+) -> Result<RunOutcome, Error> {
     let mut handle = control::admit(pool, options).await?;
     let outcome = async {
         let options = handle.options();
         let extracted = extract::extract_for_run(pool, &options.extract, options.run_type).await?;
-        let result = schedule(&extracted.snapshot)?;
+        let (result, explanation) = match extracted.snapshot.config.capacity_mode {
+            CapacityMode::Infinite => (schedule(&extracted.snapshot)?, None),
+            CapacityMode::Finite => {
+                let (result, explanation) = explained(&extracted, limits)?;
+                (result, Some(explanation))
+            }
+        };
         verify_schedule(&extracted.snapshot, &result)?;
-        control::finish(pool, &mut handle, &extracted, &result).await
+        control::finish(pool, &mut handle, &extracted, &result, explanation.as_ref()).await
     }
     .await;
     record_failure(pool, &mut handle, outcome).await
+}
+
+fn explained(
+    extracted: &Extracted,
+    limits: ExplainLimits,
+) -> Result<(SchedulingResult, Explanation), SchedError> {
+    let orders = extracted.ejected_orders.iter().map(|e| {
+        let supply = Supply::Order(e.order.order_ref.clone());
+        (supply, e.order.durable_key.clone())
+    });
+    let transfers = extracted.ejected_transfers.iter().map(|e| {
+        let supply = Supply::Transfer(e.transfer.transfer_ref.clone());
+        (supply, e.transfer.durable_key.clone())
+    });
+    let sales: Vec<_> = extracted.sales.iter().map(|s| s.sale.clone()).collect();
+    let receipts = extracted.receipts.iter();
+    schedule_explained(
+        &extracted.snapshot,
+        &ExplainContext {
+            parts: &extracted.parts,
+            ejected_supplies: &extracted.ejected_supplies,
+            ejected: &orders.chain(transfers).collect(),
+            sales: &sales,
+            goods_processing: &receipts
+                .map(|(id, r)| (id.clone(), r.lag.clone()))
+                .collect(),
+            receiving_days: &extracted.receiving_days,
+            limits,
+        },
+    )
 }
 
 async fn record_failure(
@@ -70,9 +125,9 @@ async fn record_failure(
 pub async fn complete(
     pool: &PgPool,
     handle: &mut RunHandle,
-    extracted: &crate::Extracted,
-    result: &sched_core::SchedulingResult,
+    extracted: &Extracted,
+    result: &SchedulingResult,
 ) -> Result<RunOutcome, Error> {
-    let outcome = control::finish(pool, handle, extracted, result).await;
+    let outcome = control::finish(pool, handle, extracted, result, None).await;
     record_failure(pool, handle, outcome).await
 }

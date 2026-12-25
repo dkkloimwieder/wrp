@@ -1,18 +1,20 @@
 //! External material readiness and dependencies on scheduled supplies.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use sched_core::{
-    EdgeLag, NodeKey, OpKey, OrderRef, SchedulingSnapshot, TransferRef,
+    CapacityMode, EdgeLag, NodeKey, OpKey, OrderRef, SchedulingSnapshot, TransferRef,
     material::{
-        Consumer, LotUse, MaterialContext, MaterialIssue, MaterialRow, Supply, add_edges, resolve,
+        Consumer, LotUse, MaterialContext, MaterialIssue, MaterialRow, PartItem, Supply, add_edges,
+        resolve,
     },
 };
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::{Clock, Extracted, MaterialScope, Receipt, cycles};
+use super::{Clock, Extracted, MaterialScope, Receipt, cycles, sales};
 use crate::{
     Error,
     convert::{key, uuid},
@@ -25,6 +27,7 @@ struct Input {
     order_id: Uuid,
     operation_id: Option<Uuid>,
     line: String,
+    part_id: Option<Uuid>,
     part: Option<String>,
     growth: Option<(String, String)>,
     lot: Option<(String, String, String)>,
@@ -45,6 +48,37 @@ struct Consumers {
     transfer_lines: Vec<Uuid>,
 }
 
+/// SQL for the present type of the supply `u`, after firming and conversion to `c`.
+macro_rules! supply_type {
+    () => {
+        "CASE WHEN c.status = 'converted' THEN c.order_type || '_order'
+              WHEN c.id IS NOT NULL THEN 'firm_planned_order'
+              ELSE u.supply_type END"
+    };
+}
+
+/// SQL for the identifier that belongs to [supply_type].
+macro_rules! supply_id {
+    () => {
+        "coalesce(c.converted_work_order_id, c.converted_purchase_order_id,
+                  (SELECT l.id FROM transfer_order_line l
+                   WHERE l.transfer_order_id = c.converted_transfer_order_id AND l.line_number = 1
+                     AND l.item_id = c.item_id AND l.demand_pool_id = c.demand_pool_id),
+                  c.converted_transfer_order_id, c.id, u.work_order_id, u.planned_order_id, u.purchase_order_line_id,
+                  u.purchase_order_line_release_id, u.transfer_order_line_id)"
+    };
+}
+
+/// SQL that finds the firm planned order `c` of the supply `u`.
+macro_rules! firm_supply {
+    () => {
+        "LEFT JOIN mrp_firm_planned_order c
+              ON c.id = u.firm_planned_order_id
+              OR (c.origin_run_id = u.mrp_run_id AND c.origin_planned_order_id = u.planned_order_id)"
+    };
+}
+pub(super) use {firm_supply, supply_id, supply_type};
+
 /// Number leaves as in `wamn_mrp::firm::freeze_lines`. Conversion keeps
 /// those line numbers even when a component falls back to the first step.
 async fn inputs(
@@ -52,9 +86,8 @@ async fn inputs(
     run: Uuid,
     timezone: &str,
     consumers: &Consumers,
-    scope: MaterialScope,
 ) -> Result<Vec<Input>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as(concat!(
         "WITH RECURSIVE needs AS (
              -- MRP counts uncertain pegs as uncovered. For scheduled supplies
              -- the precedence edge determines when those units are ready.
@@ -142,12 +175,12 @@ async fn inputs(
              -- A transfer without a dispatch requirement still gives a row.
              UNION ALL
              SELECT 'planned_transfer', t.id, NULL::uuid, '', r.item_id, coalesce(p.id, r.id), NULL::record
-             FROM unnest($5::uuid[]) t(id)
+             FROM unnest($4::uuid[]) t(id)
              LEFT JOIN needs r ON r.demand_planned_order_id = t.id AND r.parent_requirement_id IS NULL
              LEFT JOIN planned p ON p.demand_planned_order_id = t.id
              UNION ALL
              SELECT 'firm_planned_transfer', t.id, NULL::uuid, '', c.item_id, c.need_id, NULL::record
-             FROM unnest($6::uuid[]) t(id) LEFT JOIN components c ON c.id = t.id
+             FROM unnest($5::uuid[]) t(id) LEFT JOIN components c ON c.id = t.id
              UNION ALL
              SELECT 'transfer', l.id, NULL::uuid, '', l.item_id,
                     CASE WHEN n.id IS NOT NULL THEN coalesce(leaf.id, r.id, c.need_id) END,
@@ -167,7 +200,7 @@ async fn inputs(
              LEFT JOIN needs n ON n.id = coalesce(r.id, c.comparison_id)
                   AND n.item_id = l.item_id AND n.demand_pool_id = l.demand_pool_id
                   AND n.site_location_id = h.src_site_location_id
-             WHERE l.id = ANY($7)
+             WHERE l.id = ANY($6)
          ), moved AS (
              -- Lines with units on their way, and the day on which the site can use them.
              SELECT l.id, CASE WHEN l.line_number = 1 THEN l.transfer_order_id END AS converted_id,
@@ -229,24 +262,20 @@ async fn inputs(
                  JOIN mrp_requirement need ON need.mrp_run_id = $1 AND need.id = p.requirement_id
              ) covered WHERE covered.total <= covered.qty
          )
-         SELECT i.*, part.number AS part, op.bom_operation_id AS lot_operation_id,
+         SELECT i.*, part.id AS part_id, part.number AS part, op.bom_operation_id AS lot_operation_id,
                 CASE WHEN lot.expiration_at < 'infinity' THEN ROW(lot.id, item.number::text, lot.expiration_at::text) END AS lot,
                 r.required_qty > coalesce(r.assigned_qty, 0) AS has_unassigned,
-                CASE WHEN way.id IS NOT NULL THEN 'transfer_in_transit'
-                     WHEN c.status = 'converted' THEN c.order_type || '_order'
-                     WHEN c.id IS NOT NULL THEN 'firm_planned_order'
-                     ELSE u.supply_type END AS supply_type,
-                coalesce(c.converted_work_order_id, c.converted_purchase_order_id,
-                         (SELECT l.id FROM transfer_order_line l
-                          WHERE l.transfer_order_id = c.converted_transfer_order_id AND l.line_number = 1
-                            AND l.item_id = c.item_id AND l.demand_pool_id = c.demand_pool_id),
-                         c.converted_transfer_order_id, c.id, u.work_order_id, u.planned_order_id, u.purchase_order_line_id,
-                         u.purchase_order_line_release_id, u.transfer_order_line_id) AS supply_id,
+                CASE WHEN way.id IS NOT NULL THEN 'transfer_in_transit' ELSE ",
+        supply_type!(),
+        " END AS supply_type,
+                ",
+        supply_id!(),
+        " AS supply_id,
                 way.id IS NULL AND (p.supply_uncertain OR c.status = 'cancelled') IS TRUE AS uncertain,
                 (coalesce(way.available_date, p.effective_avail_date) + coalesce(s.receiving_cutoff_time, time '00:00'))
                     AT TIME ZONE $2::text AS ready_at
          FROM inputs i LEFT JOIN leaves r ON r.id = i.need_id
-         LEFT JOIN item part ON $4 AND part.id = coalesce(r.item_id, i.item_id)
+         LEFT JOIN item part ON part.id = coalesce(r.item_id, i.item_id)
          LEFT JOIN planned_operations op ON i.order_type = 'planned_order' AND op.id = i.need_id
          LEFT JOIN mrp_pegging p ON p.mrp_run_id = $1 AND p.requirement_id = r.id
          LEFT JOIN on_the_way way ON way.id = p.id
@@ -254,18 +283,17 @@ async fn inputs(
          LEFT JOIN inventory inv ON inv.id = u.inventory_id
          LEFT JOIN lot ON lot.id = coalesce(u.lot_id, inv.lot_id)
          LEFT JOIN item ON item.id = lot.item_id
-         LEFT JOIN mrp_firm_planned_order c
-              ON c.id = u.firm_planned_order_id
-              OR (c.origin_run_id = u.mrp_run_id AND c.origin_planned_order_id = u.planned_order_id)
+         ",
+        firm_supply!(),
+        "
          LEFT JOIN sched_site_policy s ON s.site_location_id = r.site_location_id
          -- Even an empty phantom can grow after MRP.
          WHERE i.need_id IS NULL OR r.id IS NOT NULL OR i.growth IS NOT NULL
-         ORDER BY i.order_type, i.order_id, i.operation_id, i.line, i.need_id, p.id",
-    )
+         ORDER BY i.order_type, i.order_id, i.operation_id, i.line, i.need_id, p.id"
+    ))
     .bind(run)
     .bind(timezone)
     .bind(&consumers.work_steps)
-    .bind(scope == MaterialScope::Order)
     .bind(&consumers.planned_transfers)
     .bind(&consumers.firm_planned_transfers)
     .bind(&consumers.transfer_lines)
@@ -314,8 +342,42 @@ async fn started_orders(
     Ok(ids.into_iter().collect())
 }
 
+/// Returns the supply with a type and identifier of [supply_type] and [supply_id].
+///
+/// Give the transfers of this schedule, also the ejected ones.
+pub(super) fn supply(
+    supply_type: Option<&str>,
+    id: Option<Uuid>,
+    transfers: &BTreeSet<TransferRef>,
+) -> Supply {
+    match (supply_type, id) {
+        (Some("inventory"), _) => Supply::Inventory,
+        (Some("transfer_order" | "transfer_awaiting_dispatch"), Some(id)) => {
+            Supply::Transfer(TransferRef::TransferOrderLine(key(id)))
+        }
+        (Some(order_type), Some(id)) => {
+            // A planned or firm planned order can be a transfer.
+            let transfer = match order_type {
+                "planned_order" => Some(TransferRef::PlannedOrder(key(id))),
+                "firm_planned_order" => Some(TransferRef::FirmPlannedOrder(key(id))),
+                _ => None,
+            };
+            match transfer.filter(|t| transfers.contains(t)) {
+                Some(transfer) => Supply::Transfer(transfer),
+                None => order_ref(order_type, id).map_or(Supply::External, Supply::Order),
+            }
+        }
+        _ => Supply::External,
+    }
+}
+
 impl Input {
-    fn row(self, clock: Clock, transfers: &BTreeSet<TransferRef>) -> Result<MaterialRow, Error> {
+    fn row(
+        self,
+        clock: Clock,
+        transfers: &BTreeSet<TransferRef>,
+        items: &mut BTreeMap<Uuid, Arc<PartItem>>,
+    ) -> Result<MaterialRow, Error> {
         let consumer = match self.order_type.as_str() {
             "planned_transfer" => Consumer::Transfer(TransferRef::PlannedOrder(key(self.order_id))),
             "firm_planned_transfer" => {
@@ -328,29 +390,21 @@ impl Input {
                 self.operation_id.map(key),
             ),
         };
-        let supply = match (self.supply_type.as_deref(), self.supply_id) {
-            (Some("inventory"), _) => Supply::Inventory,
-            (Some("transfer_order" | "transfer_awaiting_dispatch"), Some(id)) => {
-                Supply::Transfer(TransferRef::TransferOrderLine(key(id)))
-            }
-            (Some(order_type), Some(id)) => {
-                // A planned or firm planned order can be a transfer.
-                let transfer = match order_type {
-                    "planned_order" => Some(TransferRef::PlannedOrder(key(id))),
-                    "firm_planned_order" => Some(TransferRef::FirmPlannedOrder(key(id))),
-                    _ => None,
-                };
-                match transfer.filter(|t| transfers.contains(t)) {
-                    Some(transfer) => Supply::Transfer(transfer),
-                    None => order_ref(order_type, id).map_or(Supply::External, Supply::Order),
-                }
-            }
-            _ => Supply::External,
-        };
+        // All rows of one item share its number.
+        let item = self.part_id.zip(self.part).map(|(id, number)| {
+            let item = items.entry(id);
+            let item = item.or_insert_with(|| {
+                Arc::new(PartItem {
+                    number,
+                    id: key(id),
+                })
+            });
+            item.clone()
+        });
         Ok(MaterialRow {
             consumer,
             line: self.line,
-            part: self.part,
+            item,
             growth: self.growth,
             lot: self.lot.map(|(id, item, expiration_at)| LotUse {
                 id,
@@ -359,7 +413,7 @@ impl Input {
             }),
             lot_operation: self.lot_operation_id.map(key),
             has_unassigned: self.has_unassigned,
-            supply,
+            supply: supply(self.supply_type.as_deref(), self.supply_id, transfers),
             uncertain: self.uncertain,
             ready_at: self.ready_at.map(|at| clock.to_sched(at)).transpose()?,
         })
@@ -407,20 +461,24 @@ pub(super) async fn load(
         let supply = Supply::Transfer(e.transfer.transfer_ref.clone());
         (supply, e.transfer.durable_key.clone())
     });
-    let ejected = orders.chain(transfers).collect();
+    let ejected: BTreeMap<_, _> = orders.chain(transfers).collect();
     let ejected_transfers = data.ejected_transfers.iter().map(|e| &e.transfer);
-    let known = data
+    let known: BTreeSet<_> = data
         .snapshot
         .transfers
         .iter()
         .chain(ejected_transfers)
         .map(|t| t.transfer_ref.clone())
         .collect();
-    let rows = inputs(db, mrp_run_id, &data.planning_timezone, &consumers, scope)
+    let mut items = BTreeMap::new();
+    let rows = inputs(db, mrp_run_id, &data.planning_timezone, &consumers)
         .await?
         .into_iter()
-        .map(|input| input.row(clock, &known))
+        .map(|input| input.row(clock, &known, &mut items))
         .collect::<Result<Vec<_>, _>>()?;
+    if data.snapshot.config.capacity_mode == CapacityMode::Finite {
+        data.sales = sales::load(db, clock, mrp_run_id, &data.planning_timezone, &known).await?;
+    }
     let context = MaterialContext {
         scope,
         started: &started,
@@ -435,6 +493,7 @@ pub(super) async fn load(
     data.ejected_transfers.extend(transfers);
     data.ejected_supplies = links.ejected_supplies;
     data.unavailable_parts = links.unavailable_parts;
+    data.parts = links.parts;
     data.lots = links.lots;
     data.warnings
         .extend(links.issues.iter().map(|issue| warning(issue, mrp_run_id)));

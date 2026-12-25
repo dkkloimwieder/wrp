@@ -23,5 +23,5 @@ pub use run::{RunOutcome, RunStatus, run};
 #[cfg(feature = "test-util")]
 pub mod test_util {
     pub use crate::control::{RunHandle, admit, fail};
-    pub use crate::run::complete;
+    pub use crate::run::{complete, run_with_limits};
 }

@@ -7,18 +7,18 @@ use sched_core::{
 };
 use std::collections::BTreeMap;
 
-fn source_key(order: &mut OrderRef) -> &mut ExtKey {
+pub fn source_key(order: &mut OrderRef) -> &mut ExtKey {
     match order {
         OrderRef::WorkOrder(id) | OrderRef::FirmPlannedOrder(id) | OrderRef::PlannedOrder(id) => id,
     }
 }
 
-fn visit_op(op: &mut OpKey, visit: &mut impl FnMut(&mut ExtKey)) {
+pub fn visit_op(op: &mut OpKey, visit: &mut impl FnMut(&mut ExtKey)) {
     visit(source_key(&mut op.order_ref));
     visit(&mut op.op_id);
 }
 
-fn transfer_key(transfer: &mut TransferRef) -> &mut ExtKey {
+pub fn transfer_key(transfer: &mut TransferRef) -> &mut ExtKey {
     match transfer {
         TransferRef::PlannedOrder(id)
         | TransferRef::FirmPlannedOrder(id)
@@ -26,7 +26,7 @@ fn transfer_key(transfer: &mut TransferRef) -> &mut ExtKey {
     }
 }
 
-fn visit_node(node: &mut NodeKey, visit: &mut impl FnMut(&mut ExtKey)) {
+pub fn visit_node(node: &mut NodeKey, visit: &mut impl FnMut(&mut ExtKey)) {
     match node {
         NodeKey::Operation(op) => visit_op(op, visit),
         NodeKey::Transfer(id) => visit(transfer_key(id)),
@@ -157,6 +157,22 @@ fn restore(result: &mut SchedulingResult, original: &BTreeMap<ExtKey, ExtKey>) {
     }
 }
 
+/// Replaces every external key and returns the new key of each old one.
+pub fn relabel(input: &mut SchedulingSnapshot) -> BTreeMap<ExtKey, ExtKey> {
+    let mut keys = std::collections::BTreeSet::new();
+    visit_input(input, |k| {
+        keys.insert(k.clone());
+    });
+    let replacements: BTreeMap<_, _> = keys
+        .into_iter()
+        .rev()
+        .enumerate()
+        .map(|(i, old)| (old, ExtKey(format!("new-{i:04}"))))
+        .collect();
+    visit_input(input, |k| *k = replacements[k].clone());
+    replacements
+}
+
 /// Compares all canonical result vectors before and after shuffling and relabeling.
 pub fn check_shuffle_and_replacement(
     mut input: SchedulingSnapshot,
@@ -166,17 +182,7 @@ pub fn check_shuffle_and_replacement(
     shuffle(&mut input, seed);
     assert_eq!(checked(&input)?, baseline);
 
-    let mut keys = std::collections::BTreeSet::new();
-    visit_input(&mut input, |k| {
-        keys.insert(k.clone());
-    });
-    let replacements: BTreeMap<_, _> = keys
-        .into_iter()
-        .rev()
-        .enumerate()
-        .map(|(i, old)| (old, ExtKey(format!("new-{i:04}"))))
-        .collect();
-    visit_input(&mut input, |k| *k = replacements[k].clone());
+    let replacements = relabel(&mut input);
     let mut result = checked(&input)?;
     let inverse = replacements.into_iter().map(|(a, b)| (b, a)).collect();
     restore(&mut result, &inverse);

@@ -115,6 +115,177 @@ fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
                 "Link for display only. The scheduled operation that uses the goods and starts first, or null.",
             ),
         ],
+        "sched_run" => &[
+            (
+                "explained",
+                "Whether the run has an explanation. Read this first. If it is false, sched_start_reason, sched_gap, sched_center_day, sched_sale, sched_holder and sched_holder_sale have no rows for the run, and that does not mean zero.",
+            ),
+            (
+                "part_holders",
+                "Number of parts with a value above zero, also those beyond the 2,000 rows of sched_holder. Null without an explanation.",
+            ),
+            (
+                "order_holders",
+                "Number of orders with a value above zero. Null without an explanation.",
+            ),
+            (
+                "operation_holders",
+                "Number of operations with a value above zero. Null without an explanation.",
+            ),
+            (
+                "transfer_holders",
+                "Number of transfers with a value above zero. Null without an explanation.",
+            ),
+            (
+                "work_center_holders",
+                "Number of work centers, also those with the value zero. Null without an explanation.",
+            ),
+        ],
+        "sched_start_reason" => &[
+            ("id", "ID of the operation schedule or of the transfer."),
+            (
+                "reason",
+                "The last condition of the start. For equal times the first of part, transfer, supplying_order, previous_operation, release_date and schedule_start wins. station: the work was ready, but its station had other work. Work without a place has the status_reason of the schedule.",
+            ),
+            (
+                "holder_item_id",
+                "The part that held the work, at the site of the work.",
+            ),
+            (
+                "holder_order_id",
+                "Only for an order with invalid data. A scheduled order holds work with one of its operations.",
+            ),
+            (
+                "ready_at",
+                "Latest time of all conditions except the station. Null without a place.",
+            ),
+            (
+                "first_start_at",
+                "Start on the same station without other work. Null for a transfer or without a place.",
+            ),
+            (
+                "wait_s",
+                "Open seconds of the station from first_start_at to the start. Closed time does not count.",
+            ),
+            (
+                "improved_start_at",
+                "Start without the last condition. The order of the work on the station stays. Null for a transfer, an operation without work or without a place.",
+            ),
+            (
+                "gain_s",
+                "Open seconds of the station from improved_start_at to the start. Zero if another condition has the same time.",
+            ),
+            (
+                "holder_due_later",
+                "Whether the station did the work of an order with a later due time first. Null for a transfer or without a place.",
+            ),
+            (
+                "late_sale",
+                "Whether the work is on the path of a late sale.",
+            ),
+        ],
+        "sched_gap" => &[
+            ("start_at", "First open second of the gap."),
+            (
+                "end_at",
+                "Start of the next operation or of the next gap, or the end of the horizon. A gap can include closed nights.",
+            ),
+            ("open_s", "Open seconds of the station in the gap."),
+            (
+                "reason",
+                "What the next operation waited for. does_not_fit: it was ready, but did not fit before the closing time. For the other reasons, its row in sched_start_reason has the holder.",
+            ),
+            (
+                "before_late_sale",
+                "Whether the next operation is on the path of a late sale.",
+            ),
+        ],
+        "sched_center_day" => &[
+            (
+                "group_id",
+                "The work center, if it is a group. A station of several groups counts in each one, so never add work centers.",
+            ),
+            (
+                "resource_id",
+                "The work center, if it is one station outside of all groups or with an operation that names it.",
+            ),
+            (
+                "open_s",
+                "Open seconds of all stations. It is the sum of setup_s, run_s, held_s and the seven gaps.",
+            ),
+            (
+                "held_s",
+                "Open seconds between setup and run in which an operation held a station and did nothing.",
+            ),
+            (
+                "wait_s",
+                "Open seconds of this day in which operations waited for their station.",
+            ),
+            (
+                "late_sales",
+                "Late sales with a wait on their path that began here on this day. Never add days, because one sale can count on several days.",
+            ),
+            ("late_days", "Days late of these sales."),
+        ],
+        "sched_sale" => &[
+            (
+                "need_date",
+                "Need date of the supply that decides the end. Releases have their own dates.",
+            ),
+            (
+                "usable_at",
+                "When the last direct production ends or the last transfer is usable, as in the summary. Null without a date.",
+            ),
+            (
+                "late_s",
+                "Seconds from midnight at the end of the need date, zero if on time. Null without a date.",
+            ),
+            ("late_days", "The same delay in days, rounded up."),
+            (
+                "reason",
+                "Why the sale has no date. invalid_data: its supply has invalid data. not_in_schedule: the schedule does not contain its production, for example because the last operation runs now.",
+            ),
+            (
+                "last_operation_id",
+                "First step of the path, if it is an operation. It decides the end or has no place.",
+            ),
+            (
+                "last_transfer_id",
+                "First step of the path, if it is a transfer.",
+            ),
+            (
+                "last_order_id",
+                "First step of the path, if it is an order with invalid data.",
+            ),
+        ],
+        "sched_holder" => &[
+            (
+                "holder_type",
+                "Each type has at most 2,000 rows, the largest first. sched_run has the number of all holders. Values of two holders overlap, so never add them.",
+            ),
+            ("item_id", "The part, with site_location_id."),
+            (
+                "group_id",
+                "The work center, or the one at which the operation runs.",
+            ),
+            ("late_sales", "Late sales with the holder on their path."),
+            (
+                "gap_s",
+                "Open seconds of the gaps whose next operation waits directly for this holder.",
+            ),
+            (
+                "gap_path_s",
+                "Open seconds of the gaps whose next operation has the holder on its path.",
+            ),
+            (
+                "gap_late_s",
+                "The seconds of gap_path_s before operations on the path of a late sale.",
+            ),
+        ],
+        "sched_holder_sale" => &[
+            ("customer_id", "Customer of the sale, for filters."),
+            ("need_date", "Need date of the sale, for filters."),
+        ],
         "sim_result" => &[
             ("condition_number", CONDITION),
             (
@@ -390,7 +561,10 @@ pub(super) async fn build(db: &mut PgConnection) -> Result<String> {
         }
         schemas[group] = complete(Value::Object(fields));
     }
-    for &name in tables::SIMULATION_RESULTS {
+    for &name in tables::SCHEDULING_DETAILS
+        .iter()
+        .chain(tables::SIMULATION_RESULTS)
+    {
         let (row, types) = read_row(db, name).await?;
         schemas[name] = row;
         columns.insert(name, types);

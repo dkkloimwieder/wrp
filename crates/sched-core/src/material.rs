@@ -5,6 +5,7 @@
 //! dependencies on scheduled supplies. [add_edges] adds these with their lags.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -71,6 +72,20 @@ pub struct LotUse {
     pub expiration_at: String,
 }
 
+/// The item of an input or a dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PartItem {
+    /// Item number, which decides the order of the parts.
+    pub number: String,
+    /// Item identifier.
+    pub id: ExtKey,
+}
+
+/// When each part of one operation or transfer is there.
+///
+/// A part without a date has no known arrival or is not fully covered.
+pub type PartDates = BTreeMap<Arc<PartItem>, Option<SchedTime>>;
+
 /// One assigned supply of an input or a dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterialRow {
@@ -78,8 +93,8 @@ pub struct MaterialRow {
     pub consumer: Consumer,
     /// Input line for messages, empty for a transfer.
     pub line: String,
-    /// Item number for messages with order scope.
-    pub part: Option<String>,
+    /// Item for messages with order scope and for an explanation, if the caller needs them.
+    pub item: Option<Arc<PartItem>>,
     /// Remaining and planned quantity, if the need has grown since MRP.
     pub growth: Option<(String, String)>,
     /// Lot of the supply, if it expires.
@@ -165,6 +180,10 @@ pub struct MaterialLinks {
     pub ejected_supplies: BTreeMap<NodeKey, BTreeSet<String>>,
     /// Item numbers that block each step, only with order scope.
     pub unavailable_parts: BTreeMap<NodeKey, BTreeSet<String>>,
+    /// Parts that wait for a date after the start of the schedule or have none.
+    ///
+    /// A supply in the schedule and an ejected supply are not parts.
+    pub parts: BTreeMap<NodeKey, PartDates>,
     /// Expiring lots that each step uses, only with material checks.
     pub lots: BTreeMap<OpKey, BTreeSet<LotUse>>,
     /// Needs that differ from the MRP run, in the order of the rows.
@@ -174,7 +193,9 @@ pub struct MaterialLinks {
 /// What one supply means for the node that waits for it.
 struct Limit<'a> {
     unavailable: bool,
-    part: Option<&'a String>,
+    item: Option<&'a Arc<PartItem>>,
+    // Whether a message names the part.
+    named: bool,
     rejected: Option<&'a String>,
     supplier: Option<&'a NodeKey>,
     ready_at: Option<SchedTime>,
@@ -186,10 +207,14 @@ impl MaterialLinks {
             *status = MaterialStatus::UnknownBlocked;
         }
         if limit.unavailable
-            && let Some(part) = limit.part
+            && let Some(item) = limit.item
         {
-            let parts = self.unavailable_parts.entry(node.clone()).or_default();
-            parts.insert(part.clone());
+            if limit.named {
+                let parts = self.unavailable_parts.entry(node.clone()).or_default();
+                parts.insert(item.number.clone());
+            }
+            let parts = self.parts.entry(node.clone()).or_default();
+            parts.insert(item.clone(), None);
         }
         if let Some(name) = limit.rejected {
             let names = self.ejected_supplies.entry(node.clone()).or_default();
@@ -202,6 +227,14 @@ impl MaterialLinks {
                 MaterialStatus::ReadyAt(old) => MaterialStatus::ReadyAt(old.max(ready)),
                 MaterialStatus::UnknownBlocked => MaterialStatus::UnknownBlocked,
             };
+            if ready.0 > 0
+                && !limit.unavailable
+                && let Some(item) = limit.item
+            {
+                let parts = self.parts.entry(node.clone()).or_default();
+                let date = parts.entry(item.clone()).or_insert(Some(ready));
+                *date = date.map(|old| old.max(ready));
+            }
         }
     }
 }
@@ -259,7 +292,8 @@ pub fn resolve(
                 || (external
                     && (row.uncertain
                         || (row.ready_at.is_none() && row.supply != Supply::Inventory))),
-            part: None,
+            item: row.item.as_ref(),
+            named: false,
             rejected,
             supplier: supplier.as_ref(),
             ready_at: row.ready_at.filter(|_| !row.uncertain),
@@ -312,7 +346,7 @@ pub fn resolve(
         // Only readiness and supply dependencies apply twice. The input,
         // its messages and its lot still belong to the consuming operation.
         let upfront = context.scope == MaterialScope::Order && !context.started.contains(&owner);
-        limit.part = row.part.as_ref().filter(|_| upfront);
+        limit.named = upfront;
         let first = (upfront && index != 0).then_some(0);
         for target in std::iter::once(index).chain(first) {
             let op = &mut ops[target];
@@ -350,10 +384,11 @@ pub fn add_edges(
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
 
     use super::{
-        Consumer, MaterialContext, MaterialIssue, MaterialRow, MaterialScope, Supply, add_edges,
-        resolve,
+        Consumer, MaterialContext, MaterialIssue, MaterialRow, MaterialScope, PartItem, Supply,
+        add_edges, resolve,
     };
     use crate::fixture::{SnapshotBuilder, op_key, operation};
     use crate::{
@@ -370,7 +405,7 @@ mod tests {
         MaterialRow {
             consumer,
             line: String::new(),
-            part: None,
+            item: None,
             growth: None,
             lot: None,
             lot_operation: None,
@@ -556,6 +591,80 @@ mod tests {
             [
                 (node(&bought, "check"), EdgeLag::WallSeconds(5)),
                 (node(&made, "cut"), EdgeLag::WallSeconds(60)),
+            ]
+        );
+    }
+
+    #[test]
+    fn parts_keep_the_latest_date_or_none() {
+        let mut b = SnapshotBuilder::default();
+        b.config(Direction::Forward, MaterialConstraintMode::On, 1000);
+        let job = b.order("job", 900, [step("cut", 1), step("weld", 2)]);
+        let made = b.order("made", 900, [step("cut", 1)]);
+        let snapshot = b.build();
+        let need = |item: &str, supply: Supply, ready_at: Option<i64>| MaterialRow {
+            item: Some(Arc::new(PartItem {
+                number: item.into(),
+                id: ExtKey(format!("id-{item}")),
+            })),
+            ..row(
+                Consumer::Order(job.clone(), Some(ExtKey("weld".into()))),
+                supply,
+                ready_at,
+            )
+        };
+        let short = MaterialRow {
+            has_unassigned: Some(true),
+            ..need("short", Supply::Order(made.clone()), Some(100))
+        };
+        let bad = Supply::Order(OrderRef::WorkOrder(ExtKey("bad".into())));
+        let rows = [
+            need("bolt", Supply::External, Some(200)),
+            need("bolt", Supply::External, Some(300)),
+            need("bolt", Supply::Inventory, Some(100)),
+            // One delivery without a date blocks the part, whatever comes later.
+            need("axle", Supply::External, None),
+            need("axle", Supply::External, Some(100)),
+            short,
+            // Stock that is there, production and an ejected order are not parts.
+            need("stock", Supply::Inventory, Some(0)),
+            need("shelf", Supply::Inventory, None),
+            need("made", Supply::Order(made), Some(400)),
+            need("bad", bad.clone(), Some(400)),
+        ];
+        let ejected = BTreeMap::from([(bad, "work:bad".to_owned())]);
+        let started = BTreeSet::new();
+        let dates = |scope| {
+            let context = MaterialContext {
+                scope,
+                started: &started,
+                ejected: &ejected,
+            };
+            let links = resolve(&mut snapshot.clone(), rows.clone(), &context);
+            let parts = links.parts.into_iter().map(|(node, dates)| {
+                let dates = dates
+                    .into_iter()
+                    .map(|(item, date)| (item.number.clone(), date.map(|at| at.0)));
+                (node, dates.collect::<Vec<_>>())
+            });
+            parts.collect::<Vec<_>>()
+        };
+        let expected = vec![
+            ("axle".to_owned(), None),
+            ("bolt".to_owned(), Some(300)),
+            ("short".to_owned(), None),
+        ];
+        let weld = NodeKey::from(op_key(&job, "weld"));
+        assert_eq!(
+            dates(MaterialScope::Operation),
+            [(weld.clone(), expected.clone())]
+        );
+        // With order scope, the first step waits for the same parts.
+        assert_eq!(
+            dates(MaterialScope::Order),
+            [
+                (op_key(&job, "cut").into(), expected.clone()),
+                (weld, expected)
             ]
         );
     }

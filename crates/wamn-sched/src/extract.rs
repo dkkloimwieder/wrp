@@ -5,9 +5,11 @@ mod calendars;
 mod catalog;
 mod cycles;
 pub use catalog::{CatalogFault, catalog_faults};
+pub(crate) use sales::SaleLine;
 mod material;
 mod operations;
 mod resources;
+mod sales;
 mod sites;
 mod transfers;
 mod work_orders;
@@ -19,7 +21,8 @@ pub use sched_core::material::MaterialScope;
 use sched_core::{
     CapacityMode, Direction, EdgeLag, ExtKey, MaterialConstraintMode, NodeKey, OpKey,
     PriorityPolicy, SchedOrder, SchedTime, SchedTransfer, ScheduleConfig, SchedulingSnapshot,
-    SiteWorkingDay, StaticSchedule, TransferRef, material::LotUse,
+    SiteWorkingDay, StaticSchedule, TransferRef,
+    material::{LotUse, PartDates},
 };
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -104,6 +107,10 @@ pub struct Extracted {
     /// Durable keys of ejected supplies for each waiting operation or transfer.
     pub ejected_supplies: BTreeMap<NodeKey, BTreeSet<String>>,
     pub(crate) unavailable_parts: BTreeMap<NodeKey, BTreeSet<String>>,
+    /// Parts of each operation and transfer for the explanation.
+    pub(crate) parts: BTreeMap<NodeKey, PartDates>,
+    /// Sales lines with production or transfers, only for a finite schedule.
+    pub(crate) sales: Vec<SaleLine>,
     pub(crate) lots: BTreeMap<OpKey, BTreeSet<LotUse>>,
     pub(crate) receipts: BTreeMap<TransferRef, Receipt>,
     /// Working days of each destination, also after the horizon.
@@ -288,6 +295,8 @@ pub(crate) async fn extract_for_run(
         ejected_transfers: Vec::new(),
         ejected_supplies: BTreeMap::new(),
         unavailable_parts: BTreeMap::new(),
+        parts: BTreeMap::new(),
+        sales: Vec::new(),
         lots: BTreeMap::new(),
         receipts: BTreeMap::new(),
         receiving_days: BTreeMap::new(),

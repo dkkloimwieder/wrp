@@ -942,9 +942,84 @@ fn fields_for(table: &str, has: impl Fn(&str) -> bool) -> Vec<Field> {
                 ],
             );
         }
-        "sched_capacity_load" | "sched_exception_message" => {
+        "sched_capacity_load" | "sched_exception_message" | "sched_center_day" => {
             add(&["resource_id"], &[RESOURCE]);
             add(&["group_id"], &[GROUP_CODE]);
+        }
+        "sched_start_reason" => {
+            add(
+                &["sched_run_id", "operation_schedule_id"],
+                &[
+                    (
+                        "order.number_or_type",
+                        "coalesce(w.number,f.order_type,p.order_type)",
+                        &[OP, ORDER, WORK, FIRM, PLAN],
+                    ),
+                    ("item.number", "i.number", &[OP, ORDER, ORDER_ITEM]),
+                    ("operation_schedule.line_number", "op.line_number", &[OP]),
+                ],
+            );
+            add_number!("holder_item", "item");
+        }
+        "sched_gap" => {
+            add(&["resource_id"], &[RESOURCE]);
+            add_number!("next_item", "item");
+        }
+        "sched_sale" => {
+            add(&["item_id"], &[ITEM_NUMBER, ITEM_UNIT]);
+            add(&["site_location_id"], &[SITE]);
+            add_number!("customer");
+            add_number!("sales_order");
+            add_number!("sales_order_line");
+        }
+        "sched_holder" => {
+            // An operation names its order too.
+            const HOLDER_ORDER: &str = "LEFT JOIN sched_order o ON (o.sched_run_id,o.id)=(t.sched_run_id,coalesce(t.sched_order_id,op.sched_order_id))";
+            add(&["item_id"], &[ITEM_NUMBER, ITEM_UNIT]);
+            add(&["site_location_id"], &[SITE]);
+            add(
+                &["sched_run_id", "sched_order_id", "operation_schedule_id"],
+                &[("order.durable_key", "o.durable_key", &[OP, HOLDER_ORDER])],
+            );
+            add(
+                &["sched_run_id", "operation_schedule_id"],
+                &[("operation_schedule.line_number", "op.line_number", &[OP])],
+            );
+            add(
+                &["sched_run_id", "sched_transfer_id"],
+                &[(
+                    "transfer.durable_key",
+                    "tr.durable_key",
+                    &[
+                        "LEFT JOIN sched_transfer tr ON (tr.sched_run_id,tr.id)=(t.sched_run_id,t.sched_transfer_id)",
+                    ],
+                )],
+            );
+            add(&["group_id"], &[GROUP_CODE]);
+            add(&["resource_id"], &[RESOURCE]);
+        }
+        "sched_holder_sale" => {
+            const SALE: &str =
+                "LEFT JOIN sched_sale s ON (s.sched_run_id,s.id)=(t.sched_run_id,t.sched_sale_id)";
+            add_number!("customer");
+            add(
+                &["sched_run_id", "sched_sale_id"],
+                &[
+                    (
+                        "sales_order_line.number",
+                        "l.number",
+                        &[
+                            SALE,
+                            "LEFT JOIN sales_order_line l ON l.id=s.sales_order_line_id",
+                        ],
+                    ),
+                    (
+                        "item.number",
+                        "i.number",
+                        &[SALE, "LEFT JOIN item i ON i.id=s.item_id"],
+                    ),
+                ],
+            );
         }
         _ => {}
     }

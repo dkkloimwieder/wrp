@@ -4,6 +4,7 @@
     reason = "Each test binary uses a different subset of scheduling rows."
 )]
 
+pub(crate) mod explained;
 #[path = "../../../wamn-mrp/tests/common/mod.rs"]
 pub(crate) mod mrp;
 
