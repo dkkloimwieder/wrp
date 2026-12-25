@@ -127,9 +127,9 @@ async fn extra_days_change_only_the_shipments_and_are_stored(pool: PgPool) -> Te
             "{warning}"
         );
     }
-    // 55 plans each day and 11 plans every fifth day, for two trials.
+    // Both policies make a schedule on each of 55 days, in two trials.
     let record = &with.record;
-    assert_eq!((record.replans_done, record.replans_total), (132, 132));
+    assert_eq!((record.replans_done, record.replans_total), (220, 220));
     let text = format_run(&with);
     assert!(text.contains("Extra days after the counted days"), "{text}");
 
@@ -167,7 +167,8 @@ async fn a_run_ends_with_its_last_line_and_counts_all_plans(pool: PgPool) -> Tes
     }
     let record = &run.record;
     assert_eq!(record.replans_done, record.replans_total);
-    assert_eq!(record.replans_total, 203 + 41);
+    // Both policies can make a schedule on each of 203 days.
+    assert_eq!(record.replans_total, 2 * 203);
     assert!(warnings(&run).is_empty());
     Ok(())
 }
@@ -345,16 +346,17 @@ async fn a_closure_after_the_counted_days_ends_only_the_extra_days(pool: PgPool)
     let without = simulate(&pool, settings).await?;
     let run = simulate(&pool, short()).await?;
     assert_eq!(counted(&run), counted(&without));
-    // The stations close on day 36. The next plan of the second policy is on day 40.
+    // The stations close on day 36. The second policy has its next plan on day 40, but
+    // it makes a schedule on each day.
     let extra: Vec<_> = trials(&run).iter().map(|trial| trial.extra_days).collect();
-    assert_eq!(extra, [Some(21), Some(25)]);
+    assert_eq!(extra, [Some(21), Some(21)]);
     let record = &run.record;
     assert_eq!(record.replans_done, record.replans_total);
     let warnings = warnings(&run);
     assert_eq!(warnings.len(), 4, "{warnings:?}");
     for (warning, start) in warnings.iter().zip([
         "Policy base: the extra days end before 2026-02-10, because the plan does not fit the ",
-        "Policy every fifth day: the extra days end before 2026-02-14, because the plan does not ",
+        "Policy every fifth day: the extra days end before 2026-02-10, because the plan does not ",
     ]) {
         assert!(warning.starts_with(start), "{warnings:?}");
         assert!(

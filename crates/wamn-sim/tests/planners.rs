@@ -415,7 +415,10 @@ async fn compare(pool: &PgPool, settings: RunSettings, winter_due: bool) -> Test
         let mut planner =
             PolicyPlanner::new(factory, inputs, &case.horizons, None, policy, &collector)?;
         let world = World::new(inputs.opening.clone())?;
-        planner.plan(start, SchedTime(0), &world)?;
+        let plan = planner.plan(start, SchedTime(0), &world)?;
+        let mut world = world;
+        world.apply_plan(plan)?;
+        planner.schedule(start, SchedTime(0), &world)?;
         let rows = collector.rows();
         let name = &policy.name;
         assert_eq!(rows.orders, expected.orders, "{name}");

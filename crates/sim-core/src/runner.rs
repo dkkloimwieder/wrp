@@ -553,6 +553,7 @@ fn run_trial(
     let mut planner =
         PolicyPlanner::new(factory, inputs, &start.horizons, known_days, policy, watch)?;
     let dates: Vec<_> = settings.replan_dates(policy).collect();
+    let schedule_dates: Vec<_> = settings.schedule_dates(policy).collect();
     let trial = Trial {
         seed: settings.seed,
         number: id.trial,
@@ -563,7 +564,7 @@ fn run_trial(
     let plan = TrialPlan {
         scope: policy.material_scope,
         replan_dates: &dates,
-        schedule_dates: &[],
+        schedule_dates: &schedule_dates,
         counted_from: settings.counted_from().ok_or_else(outside)?,
         end_date: settings.end_date().ok_or_else(outside)?,
         last_date: settings.last_date().ok_or_else(outside)?,

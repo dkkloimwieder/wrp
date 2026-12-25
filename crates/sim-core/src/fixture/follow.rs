@@ -62,11 +62,12 @@ pub fn follow(plant: &PlantInputs, sales: &BTreeMap<String, String>) -> Result<F
         inputs: Vec::new(),
     };
     let dates: Vec<_> = settings.replan_dates(policy).collect();
+    let schedule_dates: Vec<_> = settings.schedule_dates(policy).collect();
     let outside = || error::outside_clock("the end of the run");
     let trial = TrialPlan {
         scope: policy.material_scope,
         replan_dates: &dates,
-        schedule_dates: &[],
+        schedule_dates: &schedule_dates,
         counted_from: settings.counted_from().ok_or_else(outside)?,
         end_date: settings.end_date().ok_or_else(outside)?,
         last_date: settings.last_date().ok_or_else(outside)?,

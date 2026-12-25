@@ -403,6 +403,7 @@ impl PlantSpec {
     }
 
     // The start data of a database covers a year and the longest transit after the run.
+    // The horizon of the last schedule is shorter, because each plan covers the run.
     fn end_of_clock(&self, last_horizon: NaiveDate) -> NaiveDate {
         let transfers = self.goods.iter().filter_map(|good| match good.supply {
             Supply::Transfer { .. } => Some(good.lead_days),

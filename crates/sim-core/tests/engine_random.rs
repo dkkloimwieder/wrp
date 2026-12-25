@@ -4,7 +4,10 @@
 
 mod common;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+
+use chrono::NaiveDate;
 
 use common::random_plant::{CLOCK_DAYS, DAYS, all_events, plant, with_capacity};
 use common::{Options, Plant, Run, units};
@@ -13,14 +16,17 @@ use proptest::test_runner::Config;
 use proptest::{prelude::any, proptest};
 use rust_decimal::Decimal;
 use sched_core::SchedTime;
-use sim_core::engine::RandomEvents;
+use sim_core::SimError;
+use sim_core::assign::NewPlan;
+use sim_core::engine::{Observer, Planner, RandomEvents};
 use sim_core::fixture::settings as run_settings;
 use sim_core::ids::WorkRef;
 use sim_core::ledger::{Ledger, Totals};
 use sim_core::planner::NoWatch;
 use sim_core::random::Trial;
 use sim_core::settings::{Events, LateVariant, Range};
-use sim_core::world::{Job, OperationStatus, WorkSegment};
+use sim_core::stations::Schedule;
+use sim_core::world::{Job, JobLine, OperationStatus, WorkSegment, World};
 
 /// Compares each period with its schedule and returns the number of operations and transfers.
 fn check_schedule(run: &Run) -> (usize, usize) {
@@ -240,6 +246,105 @@ fn row_25_without_events_every_operation_follows_its_schedule() {
         "{operations} operations, {transfers} transfers, {across} across a plan, {ships} sales"
     );
     assert!(operations > 2_000 && transfers > 200 && across > 100 && ships > 500);
+}
+
+/// The factory before a schedule, without the times of the schedule.
+#[derive(Default)]
+struct Before(RefCell<Option<World>>);
+
+struct Watched<'a, P> {
+    planner: P,
+    before: &'a Before,
+}
+
+impl<P: Planner> Planner for Watched<'_, P> {
+    fn plan(
+        &mut self,
+        date: NaiveDate,
+        now: SchedTime,
+        world: &World,
+    ) -> Result<NewPlan, SimError> {
+        self.planner.plan(date, now, world)
+    }
+
+    fn schedule(
+        &mut self,
+        date: NaiveDate,
+        now: SchedTime,
+        world: &World,
+    ) -> Result<Schedule, SimError> {
+        *self.before.0.borrow_mut() = Some(world.clone());
+        self.planner.schedule(date, now, world)
+    }
+
+    fn part_use(&self, job: &Job, line: &JobLine) -> Result<(Decimal, Decimal), SimError> {
+        self.planner.part_use(job, line)
+    }
+}
+
+/// Compares the factory directly before and after each schedule.
+struct Unchanged<'a> {
+    before: &'a Before,
+    plans: usize,
+    schedules: usize,
+}
+
+impl Observer for Unchanged<'_> {
+    fn planned(&mut self, _: &World) {
+        self.plans += 1;
+    }
+
+    fn scheduled(&mut self, world: &World) {
+        self.schedules += 1;
+        let before = self.before.0.take().unwrap();
+        let without_times = |world: &World| {
+            let mut jobs = world.jobs().clone();
+            for step in jobs.values_mut().flat_map(|job| &mut job.operations) {
+                (step.scheduled_start_at, step.scheduled_end_at) = (None, None);
+            }
+            jobs
+        };
+        assert_eq!(without_times(&before), without_times(world));
+        assert_eq!(before.lots(), world.lots());
+        assert_eq!(before.purchases(), world.purchases());
+        assert_eq!(before.transfers(), world.transfers());
+        assert_eq!(before.processing(), world.processing());
+        assert_eq!(before.sales(), world.sales());
+        assert_eq!(before.stock(), world.stock());
+        assert_eq!(before.assignments(), world.assignments());
+    }
+}
+
+#[test]
+fn a_schedule_changes_only_scheduled_times() {
+    let (mut plans, mut schedules) = (0, 0);
+    for seed in 0..60 {
+        let (mut plant, mut options) = plant(seed);
+        if seed % 2 == 0 {
+            with_capacity(&mut plant);
+        }
+        let events = events(seed);
+        options.events = Some(&events);
+        (options.replan_days, options.schedule_days) = (4, Some(1));
+        let before = Before::default();
+        let prepared = plant.prepare(&options);
+        let mut planner = Watched {
+            planner: prepared.planner(NoWatch),
+            before: &before,
+        };
+        let mut observer = Unchanged {
+            before: &before,
+            plans: 0,
+            schedules: 0,
+        };
+        plant
+            .run_with(&options, &mut planner, &mut observer)
+            .unwrap();
+        plans += observer.plans;
+        schedules += observer.schedules;
+    }
+    // Each run has twelve days.
+    assert_eq!((plans, schedules), (60 * 3, 60 * 12));
 }
 
 fn check_random_events(seed: u64) {

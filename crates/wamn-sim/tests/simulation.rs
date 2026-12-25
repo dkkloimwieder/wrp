@@ -96,11 +96,13 @@ async fn one_call_runs_and_stores_a_complete_simulation(pool: PgPool) -> TestRes
     assert_eq!(record.warnings.as_ref(), Some(&warnings));
     assert_eq!(record.status, RunStatus::Completed);
     assert_eq!((record.trials_done, record.trials_total), (4, 4));
-    assert_eq!((record.replans_done, record.replans_total), (90, 90));
+    // Both policies make a schedule on each of 30 days, in two trials.
+    assert_eq!((record.replans_done, record.replans_total), (120, 120));
     // The stored settings have a value for everything that the caller omitted.
     let policy = &record.settings["policies"][0];
     let expected = json!({
-        "name": "base", "replan_days": 1, "display_horizon_days": factory::DISPLAY,
+        "name": "base", "replan_days": 1, "schedule_days": 1, "release_days": 7,
+        "released_work_dates": "planned", "display_horizon_days": factory::DISPLAY,
         "combine_days": "item", "plan_capacity": true, "capacity_limit_pct": "85",
         "capacity_buffer_days": 0, "max_days_early": 0, "material_scope": "operation",
         "priority_policy": "due_date", "forecast_scenario": "baseline", "item_settings": {}
@@ -707,6 +709,23 @@ async fn policies_share_equal_planning_inputs_and_cover_the_last_plan(pool: PgPo
     assert!(last > day(59 + 40 + 60), "{last}");
     assert!(base.snapshot.calc_horizon_date >= last);
     assert!(data.conditions[0].factory.clock.day(last).is_ok());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_calendars_cover_the_last_schedule(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?.demand().await?;
+    let mut settings = settings(200, &["one plan"]);
+    settings.policies[0].replan_days = 200;
+    settings.policies[0].display_horizon_days = 500;
+    let complete = prepare(&pool, settings).await?;
+    let data = start_data(&pool, &complete).await?;
+    // Only the first day has a plan, and the last day still has a schedule.
+    assert_eq!(data.cases[0].horizons.len(), 1);
+    let policy = &data.settings.policies[0];
+    assert_eq!(data.settings.schedule_dates(policy).last(), Some(day(199)));
+    let clock = &data.conditions[0].factory.clock;
+    assert!(clock.day(day(199 + 500)).is_ok());
     Ok(())
 }
 

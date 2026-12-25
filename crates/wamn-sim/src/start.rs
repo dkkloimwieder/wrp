@@ -321,7 +321,12 @@ async fn read(
     facts.extend(no_later_need(&longs, &settings));
 
     let last = longs.iter().map(|long| long.snapshot.calc_horizon_date);
-    let last = last.max().unwrap_or(settings.start_date);
+    // The last schedule can be much later than the last plan, and it covers as many days.
+    let schedules = settings.policies.iter().filter_map(|policy| {
+        let day = settings.schedule_dates(policy).last()?;
+        day.checked_add_days(Days::new(policy.display_horizon_days.into()))
+    });
+    let last = last.chain(schedules).max().unwrap_or(settings.start_date);
     let end = settings.last_date().unwrap_or(settings.start_date);
     let margin = margin_days(&longs[0].snapshot, &settings.conditions);
     let end = end.checked_add_days(Days::new(margin.into()));
