@@ -124,6 +124,7 @@ impl<'a> History<'a> {
         let row = RealRow {
             need_date: row.need_date,
             early: false,
+            plan_day: None,
         };
         pending.need_date = order.origin.plan_release;
         pending.priority = priority(order);
@@ -189,6 +190,7 @@ impl<'a> History<'a> {
                     row: RealRow {
                         need_date: order.release_date,
                         early: true,
+                        plan_day: None,
                     },
                 };
                 let mut row = early_need(id, order.origin.plan_release, part.quantity, need);
@@ -218,6 +220,7 @@ impl<'a> History<'a> {
                     row: RealRow {
                         need_date: today,
                         early: true,
+                        plan_day: None,
                     },
                 };
                 let id = ExtKey("early goods".to_owned());

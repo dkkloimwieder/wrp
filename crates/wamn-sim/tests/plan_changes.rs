@@ -22,7 +22,7 @@ use record::{Event, record};
 use rust_decimal::Decimal;
 use sim_core::engine::{Loss, RandomEvents};
 use sim_core::fixture::changes::{
-    Change, Day, Field, OrderView, PlanView, Progress, Reason, all_changes, changes, table,
+    Day, Field, OrderView, PlanView, Progress, all_changes, changes, table,
 };
 use sim_core::fixture::date;
 use sim_core::fixture::follow::{follow, follow_with};
@@ -141,29 +141,13 @@ fn text(plan: &PlanView, release_days: u32) -> Vec<String> {
 /// Lots of a plan that differ, with the number of each first reason.
 type Different = (String, usize, String);
 
-/// Returns the first reason why a lot is different.
-fn first_reason(change: &Change, plan: &PlanView, progress: &Progress) -> String {
-    let mut lots = plan.planned.iter();
-    let lot = lots.find(|lot| lot.to_string() == change.order);
-    let real = |user: &String| user.starts_with("WO-") || progress.released.contains_key(user);
-    // With the memory, all lots of a released group need their parts on one day. Without it,
-    // each job needs them at its own release, so one purchase becomes several.
-    if change.root == Reason::Unknown
-        && change.field == Field::Split
-        && lot.is_some_and(|lot| lot.users.iter().any(real))
-    {
-        return "PartsOfReleasedJobs".to_owned();
-    }
-    format!("{:?}", change.root)
-}
-
 /// Counts the lots whose own values differ. The place among the waiting work is not one.
 fn count_lots(before: &PlanView, after: &PlanView, progress: &Progress) -> Option<Different> {
     let found = changes(before, after, progress);
     let mut lots = BTreeMap::new();
     for change in found.iter().filter(|row| row.field != Field::Priority) {
         println!("{change}");
-        let reason = || first_reason(change, before, progress);
+        let reason = || format!("{:?}", change.root);
         lots.entry(&change.order).or_insert_with(reason);
     }
     let mut reasons = BTreeMap::<_, usize>::new();
@@ -186,13 +170,6 @@ fn print_lots(title: &str, days: &[Day], different: &[Different]) {
             day.view.planned.len()
         );
     }
-}
-
-/// Compares the counts with the known ones of a case.
-fn assert_lots(found: &[Different], expected: &[(&str, usize, &str)]) {
-    let found = found.iter();
-    let found = found.map(|(date, count, reasons)| (date.as_str(), *count, reasons.as_str()));
-    assert_eq!(found.collect::<Vec<_>>(), expected);
 }
 
 /// Repeats a run of the simulation on a database and compares every plan.
@@ -345,62 +322,24 @@ async fn run_alone(pool: &PgPool, plant: &PlantSpec) -> TestResult<(Vec<Differen
     Ok((different, late))
 }
 
-// Test 14 of the order. The rows are the known differences of the second pass: the lots that
-// the plain command plans in another way on this day, because no table has the memory.
+// Test 14 of the order. MRP plans the same lots with and without the memory, although no
+// table has it. The parts of a released job count on the day without the hours of other work.
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_14_case_a_on_the_database(pool: PgPool) -> TestResult {
-    assert_lots(
-        &run(&pool, &case_a(), 7).await?,
-        &[
-            ("2026-01-06", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-07", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-17", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-18", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-19", 1, "1 PartsOfReleasedJobs"),
-        ],
-    );
+    assert_eq!(run(&pool, &case_a(), 7).await?, []);
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_14_case_b_on_the_database(pool: PgPool) -> TestResult {
-    assert_lots(
-        &run(&pool, &case_b(), 7).await?,
-        &[
-            ("2026-01-28", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-01", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-02", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-03", 1, "1 PartsOfReleasedJobs"),
-        ],
-    );
+    assert_eq!(run(&pool, &case_b(), 7).await?, []);
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_14_case_c_on_the_database(pool: PgPool) -> TestResult {
-    assert_lots(
-        &run(&pool, &case_c(), 7).await?,
-        &[
-            ("2026-01-24", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-25", 2, "2 PartsOfReleasedJobs"),
-            ("2026-01-26", 2, "2 PartsOfReleasedJobs"),
-            ("2026-01-27", 2, "2 PartsOfReleasedJobs"),
-            ("2026-01-28", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-29", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-05", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-06", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-08", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-09", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-10", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-13", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-18", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-19", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-22", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-23", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-24", 1, "1 PartsOfReleasedJobs"),
-        ],
-    );
+    assert_eq!(run(&pool, &case_c(), 7).await?, []);
     Ok(())
 }
 
@@ -488,71 +427,36 @@ async fn row_10_a_job_without_units_gives_the_same_new_orders(pool: PgPool) -> T
 
 /// Test 13 of the order of the whole units, for the case with a second site and transfers.
 ///
-/// The plans with the memory are equal. Without it the lots differ for the same reasons as in
-/// case C, so only their number is here.
+/// The plans are equal with and without the memory, as in the other cases.
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_14_case_d_on_the_database(pool: PgPool) -> TestResult {
-    let different = run(&pool, &case_d(), 7).await?;
-    assert_eq!(different.len(), 28);
+    assert_eq!(run(&pool, &case_d(), 7).await?, []);
     Ok(())
 }
 
-// The known differences if somebody works with the plain commands on every day.
+// Somebody works with the plain commands on every day.
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn case_a_changes_its_plan_with_only_plain_commands(pool: PgPool) -> TestResult {
+async fn case_a_keeps_its_plan_with_only_plain_commands(pool: PgPool) -> TestResult {
     let (different, late) = run_alone(&pool, &case_a()).await?;
     assert_eq!(late, []);
-    assert_lots(
-        &different,
-        &[
-            ("2026-01-06", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-17", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-18", 2, "2 Units"),
-        ],
-    );
+    assert_eq!(different, []);
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn case_b_changes_its_plan_with_only_plain_commands(pool: PgPool) -> TestResult {
+async fn case_b_keeps_its_plan_with_only_plain_commands(pool: PgPool) -> TestResult {
     let (different, late) = run_alone(&pool, &case_b()).await?;
     assert_eq!(late, []);
-    assert_lots(
-        &different,
-        &[
-            ("2026-01-28", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-01", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-02", 2, "2 Units"),
-            ("2026-02-03", 2, "2 Units"),
-        ],
-    );
+    assert_eq!(different, []);
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn case_c_changes_its_plan_with_only_plain_commands(pool: PgPool) -> TestResult {
+async fn case_c_keeps_its_plan_with_only_plain_commands(pool: PgPool) -> TestResult {
     let (different, late) = run_alone(&pool, &case_c()).await?;
     assert_eq!(late, []);
-    // Without the memory, only the purchases of bolts for released jobs are split.
-    assert_lots(
-        &different,
-        &[
-            ("2026-01-25", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-28", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-29", 2, "1 NewNeed, 1 Units"),
-            ("2026-01-30", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-05", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-06", 2, "1 NewNeed, 1 Units"),
-            ("2026-02-07", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-13", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-14", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-18", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-19", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-22", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-25", 1, "1 PartsOfReleasedJobs"),
-        ],
-    );
+    assert_eq!(different, []);
     Ok(())
 }
 

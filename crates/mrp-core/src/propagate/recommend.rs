@@ -21,6 +21,13 @@ struct PoolDemand {
     rescheduled_out: BTreeMap<SupplyRef, NaiveDate>,
 }
 
+/// Open orders that netting leaves for the advice.
+pub(super) struct Receipts<'a> {
+    pub(super) unassigned: &'a [net::UnassignedReceipt<'a>],
+    /// Firm orders that are late only because hours moved their need.
+    pub(super) kept_firm_orders: &'a BTreeSet<ExtKey>,
+}
+
 /// Assess unused balances and the earliest assigned need from the same final pegs.
 ///
 /// A pure reserve refill has no customer peg. Its alternatives still protect the safety floor.
@@ -29,10 +36,11 @@ pub(super) fn run(
     calendars: &CalendarIndex<'_>,
     assignments: AssignmentIndex,
     dates: &Dates,
-    unassigned: &[net::UnassignedReceipt<'_>],
+    receipts: &Receipts<'_>,
     mut margins: BTreeMap<&PoolNodeKey, Margin>,
     result: &mut CompactPlanningResult,
 ) -> Result<(), PlanError> {
+    let unassigned = receipts.unassigned;
     let mut pools = BTreeMap::<&PoolNodeKey, PoolDemand>::new();
     for balance in unassigned {
         pools.entry(&balance.receipt.node).or_default();
@@ -138,6 +146,7 @@ pub(super) fn run(
             &sources,
             calendars,
             earliest,
+            receipts.kept_firm_orders,
             &mut margins,
             &mut pools,
             &mut result.actions,
@@ -233,6 +242,7 @@ fn reschedule(
     sources: &ReceiptSources<'_>,
     calendars: &CalendarIndex<'_>,
     earliest: BTreeMap<(SupplyType, &ExtKey), (NaiveDate, NaiveDate, Decimal)>,
+    kept_firm_orders: &BTreeSet<ExtKey>,
     margins: &mut BTreeMap<&PoolNodeKey, Margin>,
     pools: &mut BTreeMap<&PoolNodeKey, PoolDemand>,
     actions: &mut Vec<ActionMessage>,
@@ -247,7 +257,11 @@ fn reschedule(
     receipts.sort_unstable_by_key(|s| (&s.durable_key, s.supply_type, &s.id));
     for receipt in receipts {
         // Firm planned orders are frozen. Only the undispatched leg of a transfer can move.
-        if receipt_route(receipt.supply_type).is_none() {
+        // If a firm order is late only because of hours, MRP plans no other order for its
+        // need, so it gets the message too.
+        let kept = receipt.supply_type == SupplyType::FirmPlannedOrder
+            && kept_firm_orders.contains(&receipt.id);
+        if receipt_route(receipt.supply_type).is_none() && !kept {
             continue;
         }
         let Some(&(need, available, reserved)) = earliest.get(&(receipt.supply_type, &receipt.id))

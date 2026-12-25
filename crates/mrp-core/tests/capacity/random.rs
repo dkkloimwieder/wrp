@@ -505,6 +505,31 @@ fn capacity_13_convert_and_replan() {
     }
 }
 
+/// The same without a safety stock. The rest is a small open rest that can come sooner than
+/// the complete quantity, so MRP does not wait for the late order.
+#[test]
+fn converted_orders_without_a_safety_stock_are_almost_never_ordered_again() {
+    for buffer in [0, 1] {
+        let mut before = Decimal::ZERO;
+        let mut again = Decimal::ZERO;
+        for seed in 0..cases() {
+            let mut s = loaded(seed);
+            cap(&mut s).capacity_buffer_days = buffer;
+            for policy in &mut s.policies {
+                policy.safety_stock_qty = Decimal::ZERO;
+            }
+            let units = |r: &PlanningResult| -> Decimal {
+                r.planned_orders.iter().map(|o| o.quantity).sum()
+            };
+            let r = plan(&s).unwrap();
+            before += units(&r);
+            again += units(&plan(&convert(s, &r, false)).unwrap());
+        }
+        eprintln!("buffer {buffer}: {again} of {before} units again");
+        assert!(again * Decimal::ONE_THOUSAND < before, "{again} {before}");
+    }
+}
+
 #[test]
 fn review_7_purchase_receipt_includes_processing() {
     let s = loaded(2);

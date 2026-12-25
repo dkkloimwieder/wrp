@@ -130,6 +130,26 @@ impl Production<'_> {
         Ok((dates, fits))
     }
 
+    /// Returns the latest release from this day on that still meets the need, without other work.
+    pub fn latest_release(
+        &self,
+        start_qty: Decimal,
+        from: NaiveDate,
+    ) -> Result<Option<NaiveDate>, PlanError> {
+        let steps = self.steps(start_qty)?;
+        let mut blocked = vec![false; steps.len()];
+        let none = Bookings::default();
+        let shop = Shop {
+            unloaded: true,
+            first: from,
+            ..self.shop(&none, &none)?
+        };
+        let found = self.backward(&shop, &steps, self.deadline()?, &mut blocked)?;
+        found
+            .map(|(rows, _)| Ok(self.dates(&rows, 0)?.0))
+            .transpose()
+    }
+
     /// Places the lot as late as possible in the free hours before its need.
     pub(super) fn place(&self, start_qty: Decimal, booked: &Bookings) -> Result<Place, PlanError> {
         let none = Bookings::default();

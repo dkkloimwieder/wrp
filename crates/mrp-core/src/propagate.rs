@@ -338,7 +338,10 @@ pub(crate) fn run(
         calendars,
         assignments,
         &dates,
-        &inputs.receipts,
+        &recommend::Receipts {
+            unassigned: &inputs.receipts,
+            kept_firm_orders: &inputs.kept_firm_orders,
+        },
         margins,
         result,
     )

@@ -28,6 +28,7 @@ mod forecast;
 mod hard;
 mod hold;
 mod lineage;
+mod moved;
 mod phantom;
 mod places;
 mod soft;
@@ -50,6 +51,9 @@ struct PlanState<'a> {
     #[cfg(feature = "test-util")]
     cutoffs: Option<&'a mut BTreeMap<ReqId, NaiveDate>>,
     retained_orders: BTreeSet<EnabledSupply>,
+    // Latest releases of open orders without the hours of other work.
+    plan_releases: BTreeMap<EnabledSupply, NaiveDate>,
+    kept_firm_orders: BTreeSet<ExtKey>,
     // Owned requirements, orders and pegs live only for the active pool.
     result: PlanningResult,
     // Places of the active pool's orders, and the business keys of its requirements.
@@ -145,6 +149,8 @@ pub(crate) struct ProjectionInputs<'a> {
     pub(crate) receipts: Vec<UnassignedReceipt<'a>>,
     pub(crate) requirement_keys: Pages<Lineage<'a>>,
     pub(crate) safety_floors: Vec<SafetyFloor>,
+    /// Firm orders that cover a need too late, because only hours moved this need.
+    pub(crate) kept_firm_orders: BTreeSet<ExtKey>,
     /// Hours of existing orders, only with capacity.
     pub(crate) existing: Option<Bookings>,
     /// One row for each planned lot.
@@ -367,6 +373,7 @@ fn net_pools<'a>(
                 }
                 early::join_parts(plan, &mut pool)?;
                 if let Some(routes) = &routes {
+                    moved::plan_releases(plan, &pool, routes);
                     places::record(plan, &pool, &pool_node, policy, refills);
                     explode::run(plan, &pool, &catalog, &graph.nodes[node], routes)?;
                 }
@@ -379,6 +386,7 @@ fn net_pools<'a>(
                 plan.result.requirements[row].need_date = real.need_date;
             }
             places::prefer_receipts(plan, &mut pool)?;
+            moved::keep_firm_orders(plan, &pool);
             if policy.requires_engineering_def {
                 hold::run(plan, &pool, requirements.clone());
             }
@@ -466,6 +474,7 @@ fn net_pools<'a>(
         ProjectionInputs {
             requirement_keys: plan.requirement_keys,
             safety_floors,
+            kept_firm_orders: plan.kept_firm_orders,
             receipts,
             existing: plan.existing,
             lots: plan.lots,
@@ -508,6 +517,8 @@ impl<'a> PlanState<'a> {
             #[cfg(feature = "test-util")]
             cutoffs: None,
             retained_orders,
+            plan_releases: BTreeMap::new(),
+            kept_firm_orders: BTreeSet::new(),
             places: Vec::new(),
             keys: Vec::new(),
             lots: Vec::new(),
@@ -557,6 +568,9 @@ impl<'a> PlanState<'a> {
             });
             !excluded && !pending.quantity.is_zero()
         });
+        if moved::move_needs(self, pool, policy)? {
+            pool.sort_demands(self.with_capacity.then_some(&self.lots));
+        }
         Ok(())
     }
 

@@ -53,14 +53,15 @@ pub(super) struct Details<'a> {
     pub(super) phantom_parent: Option<ReqId>,
     // Keep the unrounded quantity through every phantom level.
     pub(super) basis: Option<qty::RequirementBasis>,
-    /// Set for the parts of real orders with a history.
+    /// Set for the parts of real orders with a history or with an earlier day by hours.
     pub(super) part: Option<RealPart<'a>>,
 }
 
 /// Part of a real order that takes the place of its planned lot.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct RealPart<'a> {
-    /// None for units that are missing in the stock. No order needs them.
+    /// None for units that are missing in the stock, which no order needs, and for the
+    /// parts of an order without a history.
     pub(super) order: Option<&'a PastOrder>,
     /// BOM lines from the order to the part, see [super::lineage::part_path].
     pub(super) path: String,
@@ -73,6 +74,10 @@ pub(super) struct RealRow {
     pub(super) need_date: NaiveDate,
     /// The order already took the units, so the output has no such need.
     pub(super) early: bool,
+    /// Later day without the hours of other work, for an order without a history.
+    ///
+    /// Netting uses it only if the need has too few units on its real day.
+    pub(super) plan_day: Option<NaiveDate>,
 }
 
 /// Position of a parent among the parents of equal needs.

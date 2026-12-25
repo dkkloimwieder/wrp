@@ -14,7 +14,7 @@ use super::{
 use crate::{
     DemandRef, EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, NodeKey,
     OrderType, Pegging, PeggingType, PlanError, PlannedOrder, PlannedOrderId, PlanningSnapshot,
-    PoolNodeKey, Requirement, SourceType, SupplyRef, TriggerType,
+    PoolNodeKey, Requirement, SourceType, SupplyOccurrence, SupplyRef, TriggerType,
     capacity::{Bookings, Production, rated_route},
     error,
     lot_sizing::{self, Lot, LotBounds, ReorderTarget, StartQty},
@@ -59,6 +59,48 @@ impl Routes<'_> {
     ) -> Result<Schedule, PlanError> {
         let (day, _) = self.for_schedule(need);
         self.by_id[&order.item_source_id].schedule(order.trigger_type, day, order.start_qty)
+    }
+
+    /// Returns the latest release of an open order for a need, without other work.
+    ///
+    /// None if MRP does not know the source of the order, or if no day between its start and
+    /// the need is right. The order then keeps its real dates, so a gap in a calendar or a
+    /// number out of range does not stop the plan.
+    pub(super) fn plan_release(
+        &self,
+        order: &SupplyOccurrence,
+        need: NaiveDate,
+    ) -> Option<NaiveDate> {
+        let route = self.by_id.values().find(|route| {
+            let source = route.source;
+            match (&order.item_source_id, source.source_type) {
+                (Some(id), _) => source.id == *id,
+                (None, SourceType::Make) => order.bom_id.is_some() && source.bom_id == order.bom_id,
+                (None, SourceType::Transfer) => {
+                    order.src_site_location_id.is_some()
+                        && source.src_site_location_id == order.src_site_location_id
+                }
+                (None, SourceType::Buy) => false,
+            }
+        })?;
+        let good = qty::checked_add(order.received_qty, order.remaining_qty);
+        let units = match order.start_qty {
+            Some(units) => units,
+            None => qty::checked_add(good.ok()?, order.withheld_qty).ok()?,
+        };
+        let day = TargetDay {
+            need,
+            schedule: need,
+        };
+        if let Some(production) = route.production(TriggerType::MrpShortage, day).ok()? {
+            return production.latest_release(units, order.start_date?).ok()?;
+        }
+        // An order without hours of its own starts earlier only because its need moved.
+        if order.available_date? >= need {
+            return None;
+        }
+        let days = route.calendars.for_quantity(route.source, units).ok()?;
+        days.backward(need, order.gr_processing_days).ok()
     }
 
     fn for_schedule(&self, day: NaiveDate) -> (TargetDay, Vec<&ItemSource>) {

@@ -674,7 +674,7 @@ fn supply(real: &Real) -> SupplyOccurrence {
         remaining_qty: order.quantity,
         received_qty: Decimal::ZERO,
         withheld_qty: Decimal::ZERO,
-        start_qty: None,
+        start_qty: Some(order.start_qty).filter(|&start| start != order.quantity),
         started: order.order_type == OrderType::Work && real.started.is_some(),
         fixed_receipt_date: Some(order.receipt_date),
         wanted_date: None,
@@ -688,7 +688,7 @@ fn supply(real: &Real) -> SupplyOccurrence {
         src_site_location_id: order.src_site_location_id.clone(),
         item_source_id: None,
         vendor_id: None,
-        bom_id: None,
+        bom_id: order.bom_id.clone(),
         vendor_calendar_id: None,
     }
 }

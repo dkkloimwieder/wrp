@@ -934,6 +934,74 @@ async fn a_refill_that_waits_for_hours_is_ordered_once(pool: PgPool) -> Result<(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn a_need_that_hours_moved_gives_a_message_and_no_second_purchase(
+    pool: PgPool,
+) -> Result<()> {
+    // A gear needs one wire, and 16 gears fill one day. The wires come on Thursday for the
+    // sale of Friday. Then the shafts of Monday take the hours of Thursday and Friday, so the
+    // gears start on Wednesday.
+    let (f, bom) = route(&pool).await?;
+    let gear: Uuid = sqlx::query_scalar("SELECT id FROM item")
+        .fetch_one(&pool)
+        .await?;
+    let wire = f.item("wire").await?;
+    f.buy(wire, 1).await?;
+    f.component(bom, 1, wire, 1, 0).await?;
+    let shaft = f.item("shaft").await?;
+    let other = f.bom("shaft route", shaft).await?;
+    f.make(shaft, other, 2).await?;
+    sqlx::raw_sql(
+        "UPDATE system_setting SET capacity_limit_pct = 100;
+         UPDATE calendar SET workday_mask = 31;
+         UPDATE bom_operation SET run_rate = 1, setup_time = 0;",
+    )
+    .execute(&pool)
+    .await?;
+    let sale = f.sales_order("sale").await?;
+    f.sales_line(sale, 1, gear, 16, 0, 4).await?;
+    let options = RunOptions {
+        run_type: RunType::Authoritative,
+        ..simulation(options())
+    };
+    let planned = async |order_type: &str| -> Result<Vec<(Uuid, chrono::NaiveDate)>> {
+        let run_id = run(&pool, &options).await?.run_id;
+        let rows = sqlx::query_as(
+            "SELECT id, release_date FROM mrp_planned_order
+             WHERE mrp_run_id = $1 AND order_type = $2 AND item_id <> $3",
+        );
+        let rows = rows.bind(run_id).bind(order_type).bind(shaft);
+        Ok(rows.fetch_all(&pool).await?)
+    };
+    let wires = planned("purchase").await?;
+    assert_eq!(wires.len(), 1);
+    let wires = wamn_mrp::firm_planned_order(&pool, wires[0].0).await?.id;
+    f.sales_line(sale, 2, shaft, 32, 0, 7).await?;
+    let gears = planned("work").await?;
+    assert_eq!(gears.len(), 1);
+    assert_eq!(gears[0].1, day(2));
+    let gears = wamn_mrp::firm_planned_order(&pool, gears[0].0).await?.id;
+
+    for convert in [None, Some(gears), Some(wires)] {
+        if let Some(id) = convert {
+            wamn_mrp::convert_firm_planned_order(&pool, id).await?;
+        }
+        assert_eq!(planned("purchase").await?, []);
+        assert_eq!(planned("work").await?, []);
+        let messages: Vec<(chrono::NaiveDate, chrono::NaiveDate, Uuid)> = sqlx::query_as(
+            "SELECT m.scheduled_date, m.suggested_date, m.item_id
+             FROM mrp_action_message m JOIN mrp_supply s ON s.mrp_run_id = m.mrp_run_id
+                                                        AND s.id = m.supply_id
+             WHERE m.action_type = 'reschedule_in'
+               AND m.mrp_run_id = (SELECT authoritative_run_id FROM mrp_planning_control)",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(messages, [(day(3), day(2), wire)], "{convert:?}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn firming_leaves_out_the_hours_of_an_old_past_due_lot(pool: PgPool) -> Result<()> {
     let (f, ..) = cross_subsidiary_route(&pool).await?;
     plan_sale(&f, 16, 16, 7).await?;

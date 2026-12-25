@@ -7,6 +7,8 @@ use rust_decimal::Decimal;
 
 #[path = "by_date/free_hours.rs"]
 mod free_hours;
+#[path = "by_date/moved.rs"]
+mod moved;
 #[path = "by_date/plant.rs"]
 mod plant;
 #[path = "by_date/review.rs"]
@@ -309,7 +311,6 @@ fn whole_units_change_no_other_lot() {
 
 #[test]
 fn without_a_history_the_plants_order_nearly_the_same_units() {
-    // Real orders can miss a need that moved to an earlier day. Nothing else is ordered twice.
     let planned = Case {
         mode: Mode::Plan,
         ..DAILY
@@ -318,10 +319,15 @@ fn without_a_history_the_plants_order_nearly_the_same_units() {
         history: false,
         ..planned
     };
-    let expected = follow("pslt", planned, 20).units;
-    let units = follow("pslt", plain, 20).units;
-    let more = (units - expected) * Decimal::ONE_THOUSAND;
-    assert!(more < expected * Decimal::TWO, "{expected} {units}");
+    // The parts of open orders can be late by hours, and MRP orders nothing twice for them.
+    // Only the check of the safety stock can still plan a refill beside a late order.
+    let hundred_thousand = Decimal::from(100_000);
+    for (features, limit) in [("lt", 1), ("ltvLbfy", 1), ("pslt", 50)] {
+        let expected = follow(features, planned, 20).units;
+        let units = follow(features, plain, 20).units;
+        let more = (units - expected) * hundred_thousand;
+        assert!(more < expected * Decimal::from(limit), "{expected} {units}");
+    }
 }
 
 #[test]
