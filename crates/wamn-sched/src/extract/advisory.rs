@@ -1,7 +1,7 @@
 //! Firmed work and the selected run's unclaimed planned orders.
 
 use chrono::{DateTime, NaiveDate, Utc};
-use mrp_core::{Calendar, CalendarDef, schedule::Schedule};
+use mrp_core::{Calendar, CalendarDef, schedule};
 use rust_decimal::Decimal;
 use sched_core::{
     OrderRef, SchedOrder,
@@ -64,61 +64,64 @@ impl Advisory {
 }
 
 #[derive(sqlx::FromRow)]
-struct PastDue {
+struct Late {
     id: Uuid,
-    required_release_date: NaiveDate,
-    release_date: NaiveDate,
     receipt_date: NaiveDate,
     available_date: NaiveDate,
+    first_need: NaiveDate,
     workday_mask: i16,
     exceptions: Vec<(NaiveDate, bool)>,
 }
 
-impl PastDue {
+impl Late {
     fn due_date(self) -> Option<NaiveDate> {
         let calendar = CalendarDef {
             id: mrp_core::ExtKey(String::new()),
             workday_mask: u8::try_from(self.workday_mask).ok()?,
             exceptions: self.exceptions.into_iter().collect(),
         };
-        let schedule = Schedule {
-            required_release_date: self.required_release_date,
-            release_date: self.release_date,
-            receipt_date: self.receipt_date,
-            available_date: self.available_date,
-            past_due: true,
-        };
-        schedule.due_date(&Calendar::new(&calendar)).ok()
+        let calendar = Calendar::new(&calendar);
+        // The stored dates have the processing days of the plan, also after a change of the policy.
+        let days = schedule::working_days(&calendar, self.receipt_date, self.available_date);
+        days.and_then(|days| {
+            schedule::due_date(&calendar, self.receipt_date, Some(self.first_need), days)
+        })
+        .ok()
     }
 }
 
-/// Returns the past due orders and their due dates, see [Schedule::due_date].
+/// Returns the orders that come too late for their first need, and their
+/// [due dates](schedule::due_date).
 ///
-/// A firm order takes the dates of its planned order. If that run no longer exists,
-/// or if the site has no usable calendar, the receipt date stays the due date.
-async fn past_due_orders(
+/// The receipt date is the due date of every other order. It also stays the due date if the
+/// run of a firm order no longer exists, or if the site has no usable calendar.
+async fn late_orders(
     db: &mut PgConnection,
     mrp_run_id: Uuid,
 ) -> sqlx::Result<(Vec<Uuid>, Vec<NaiveDate>)> {
-    let rows = sqlx::query_as::<_, PastDue>(
-        "WITH late AS (
-             SELECT id, mrp_run_id, id AS origin FROM mrp_planned_order
-             WHERE mrp_run_id = $1 AND order_type = 'work' AND past_due
+    let rows = sqlx::query_as::<_, Late>(
+        "WITH work AS (
+             SELECT id, mrp_run_id, id AS origin, site_location_id, receipt_date, available_date
+             FROM mrp_planned_order WHERE mrp_run_id = $1 AND order_type = 'work'
              UNION ALL
-             SELECT id, origin_run_id, origin_planned_order_id FROM mrp_firm_planned_order
-             WHERE status = 'firmed' AND order_type = 'work'
+             SELECT id, origin_run_id, origin_planned_order_id, site_location_id,
+                    receipt_date, available_date
+             FROM mrp_firm_planned_order WHERE status = 'firmed' AND order_type = 'work'
+         ), needs AS (
+             SELECT w.id, min(r.need_date) AS first_need FROM work w
+             JOIN mrp_supply s ON s.mrp_run_id = w.mrp_run_id AND s.planned_order_id = w.origin
+             JOIN mrp_pegging g ON g.mrp_run_id = s.mrp_run_id AND g.supply_id = s.id
+             JOIN mrp_requirement r ON r.mrp_run_id = g.mrp_run_id AND r.id = g.requirement_id
+             GROUP BY w.id
          )
-         SELECT late.id, o.required_release_date, o.release_date, o.receipt_date, o.available_date,
-                cal.workday_mask,
+         SELECT w.id, w.receipt_date, w.available_date, n.first_need, cal.workday_mask,
                 ARRAY(SELECT (e.exception_date, e.working_day) FROM calendar_exception e
                       WHERE e.calendar_id = cal.id) AS exceptions
-         FROM late
-         JOIN mrp_planned_order o ON o.mrp_run_id = late.mrp_run_id AND o.id = late.origin AND o.past_due
-         JOIN location_calendar lc ON lc.site_location_id = o.site_location_id
+         FROM work w JOIN needs n ON n.id = w.id AND n.first_need < w.available_date
+         JOIN location_calendar lc ON lc.site_location_id = w.site_location_id
          JOIN calendar cal ON cal.id = lc.calendar_id AND cal.active
          -- The header check reports other dates.
-         WHERE isfinite(o.required_release_date) AND isfinite(o.release_date)
-           AND isfinite(o.receipt_date) AND isfinite(o.available_date)",
+         WHERE isfinite(w.receipt_date) AND isfinite(w.available_date)",
     )
     .bind(mrp_run_id)
     .fetch_all(db)
@@ -137,7 +140,7 @@ pub(super) async fn load(
     options: &ExtractOptions,
     data: &mut Extracted,
 ) -> Result<(), Error> {
-    let (late, due_dates) = past_due_orders(db, mrp_run_id).await?;
+    let (late, due_dates) = late_orders(db, mrp_run_id).await?;
     // Rank splits separately so fail_fast still decodes headers in the original order.
     // MRP assigns planned UUIDv7s in run-local order. Firming preserves both
     // origin IDs even when the original run is later removed.

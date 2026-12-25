@@ -2,7 +2,7 @@
 
 mod load;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
 use mrp_core::{
@@ -586,6 +586,7 @@ fn validate_result(
             }
         }
         let mut seconds = BTreeMap::new();
+        let mut placed = BTreeSet::new();
         for row in result.planned_order_loads() {
             let order = result.planned_order(orders.get(row.planned_order_id.0)?);
             if order.order_type != OrderType::Work
@@ -605,8 +606,8 @@ fn validate_result(
             *left = left
                 .checked_sub(row.load_s)
                 .ok_or_else(|| error::invalid_result("operation load overflow"))?;
-            // A past due lot reserves no hours, so the total of the day leaves it out.
-            if !order.past_due && !center(&row.work_center_id)?.unlimited {
+            placed.insert(order.id);
+            if !center(&row.work_center_id)?.unlimited {
                 let total = seconds
                     .entry((&row.work_center_id, row.load_date))
                     .or_insert(0_i64);
@@ -615,7 +616,9 @@ fn validate_result(
                     .ok_or_else(|| error::invalid_result("daily load overflow"))?;
             }
         }
-        if remaining.values().any(|&s| s != 0) {
+        // A late lot has no hours. Every other lot has all of them.
+        let mut left = remaining.iter();
+        if left.any(|((order, ..), &s)| s != 0 && placed.contains(order)) {
             return Err(error::invalid_result(
                 "operation load differs from required seconds",
             ));

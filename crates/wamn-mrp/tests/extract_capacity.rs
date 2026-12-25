@@ -860,6 +860,23 @@ async fn rejects_missing_operation_even_with_matching_daily_totals(pool: PgPool)
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn a_late_lot_without_hours_is_stored(pool: PgPool) -> Result<()> {
+    let (f, ..) = cross_subsidiary_route(&pool).await?;
+    plan_sale(&f, 16, 16, 7).await?;
+    let (handle, mut result) = plan_for_validation(&pool).await?;
+    // It has no share of a daily total. A lot with some hours needs all of them, see
+    // rejects_missing_operation_even_with_matching_daily_totals.
+    assert!(!result.planned_order_loads.is_empty());
+    result.planned_order_loads.clear();
+    result.capacity_loads.clear();
+    wamn_mrp::test_util::persist(&pool, &handle, &result).await?;
+    let stored = wamn_mrp::persist::load_run(&pool, handle.run_id()).await?;
+    assert_eq!(stored.planned_orders, result.planned_orders);
+    assert!(stored.planned_order_loads.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn rejects_wrong_operation_seconds_even_with_matching_daily_totals(
     pool: PgPool,
 ) -> Result<()> {

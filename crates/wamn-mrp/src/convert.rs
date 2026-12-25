@@ -11,8 +11,8 @@
 //!   UUID with a type prefix and child line numbers. Issue dates use release.
 //! - Dates become local midnight in the planning timezone. Purchase lines
 //!   request and promise the receipt date. Work orders are due at planned end.
-//!   For a past due order, [Schedule::due_date](mrp_core::schedule::Schedule::due_date)
-//!   leaves out the days by which MRP moved it.
+//!   A late work order is due at its first need, see
+//!   [due_date](mrp_core::schedule::due_date).
 //! - Each item uses its family's active base unit. Frozen component
 //!   quantities already include scrap.
 //! - Copy the selected revision's active operations, including optional ones.
@@ -20,10 +20,7 @@
 //!   with no source reference. Operations without inputs start at release.
 
 use chrono::NaiveDate;
-use mrp_core::{
-    Calendar, CalendarDef, OrderType,
-    schedule::{self, Schedule},
-};
+use mrp_core::{Calendar, CalendarDef, OrderType, schedule};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -186,8 +183,8 @@ async fn receipt_details(db: &mut PgConnection, id: Uuid) -> Result<ReceiptDetai
         site_location_id: Uuid,
         receipt_date: NaiveDate,
         available_date: NaiveDate,
-        /// Dates of the past due planned order, if its run still exists.
-        moved: Option<(NaiveDate, NaiveDate)>,
+        /// Earliest need with a peg to the planned order, if its run still exists.
+        first_need: Option<NaiveDate>,
         gr_processing_days: i32,
         calendar_id: Option<Uuid>,
         workday_mask: Option<i16>,
@@ -195,9 +192,11 @@ async fn receipt_details(db: &mut PgConnection, id: Uuid) -> Result<ReceiptDetai
     }
     let row: Receipt = sqlx::query_as(
         "SELECT u.id AS uom_id, c.site_location_id, c.receipt_date, c.available_date,
-                (SELECT (o.required_release_date, o.release_date) FROM mrp_planned_order o
-                 WHERE o.mrp_run_id = c.origin_run_id AND o.id = c.origin_planned_order_id
-                   AND o.past_due) AS moved,
+                (SELECT min(r.need_date) FROM mrp_supply s
+                 JOIN mrp_pegging g ON g.mrp_run_id = s.mrp_run_id AND g.supply_id = s.id
+                 JOIN mrp_requirement r ON r.mrp_run_id = g.mrp_run_id AND r.id = g.requirement_id
+                 WHERE s.mrp_run_id = c.origin_run_id
+                   AND s.planned_order_id = c.origin_planned_order_id) AS first_need,
                 coalesce(p.gr_processing_days, 0) AS gr_processing_days,
                 cal.id AS calendar_id, cal.workday_mask,
                 ARRAY(SELECT (e.exception_date, e.working_day) FROM calendar_exception e
@@ -226,18 +225,10 @@ async fn receipt_details(db: &mut PgConnection, id: Uuid) -> Result<ReceiptDetai
     let calendar = Calendar::new(&calendar);
     let operational_date = schedule::add_gr_days(&calendar, row.receipt_date, days)
         .map_err(error::receipt_schedule)?;
-    let due_date = match row.moved {
-        Some((required_release_date, release_date)) => Schedule {
-            required_release_date,
-            release_date,
-            receipt_date: row.receipt_date,
-            available_date: row.available_date,
-            past_due: true,
-        }
-        .due_date(&calendar)
-        .map_err(error::receipt_schedule)?,
-        None => row.receipt_date,
-    };
+    // The frozen dates have the processing days of the plan, as in the scheduler.
+    let due_date = schedule::working_days(&calendar, row.receipt_date, row.available_date)
+        .and_then(|days| schedule::due_date(&calendar, row.receipt_date, row.first_need, days))
+        .map_err(error::receipt_schedule)?;
     let frozen_date = row.available_date;
     let availability_change = (operational_date != frozen_date).then_some(AvailabilityChange {
         frozen_date,
