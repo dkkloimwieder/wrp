@@ -137,6 +137,7 @@ async fn inputs(
                          THEN ROW(trim_scale(q.remaining)::text, trim_scale(n.required_qty)::text) END AS growth
              FROM work_order_operation_line l
              JOIN work_order_operation o ON o.id = l.work_order_operation_id
+             JOIN work_order w ON w.id = o.work_order_id
              JOIN work_order_operation_line_type t ON t.id = l.type_id
              JOIN work_order_operation_line_status s ON s.id = l.status_id
              LEFT JOIN item i ON i.id = l.item_id
@@ -144,7 +145,12 @@ async fn inputs(
              CROSS JOIN LATERAL (SELECT l.expected_quantity * (1 + l.scrap_allowance_rate) AS gross) g
              LEFT JOIN unit_of_measure_type y ON y.id = u.uom_type_id
              CROSS JOIN LATERAL (
-                 SELECT open_need((g.gross - l.consumed_quantity) * u.conversion_rate, y.whole_units) AS remaining
+                 -- MRP reads the same need, also after a loss at an earlier operation.
+                 SELECT open_part_need(l.expected_quantity, l.quantity_per_unit, l.scrap_allowance_rate,
+                                       l.consumed_quantity, u.conversion_rate, y.whole_units, w.start_qty,
+                                       CASE WHEN w.scrapped_quantity > 0
+                                            THEN scrapped_before(w.id, o.line_number)
+                                            ELSE 0 END) AS remaining
              ) q
              -- Compare the line itself, but keep every material leaf for coverage.
              LEFT JOIN needs r ON r.demand_work_order_operation_line_id = l.id AND r.parent_requirement_id IS NULL
@@ -326,7 +332,7 @@ async fn started_orders(
          JOIN work_order_operation_status s ON s.id = o.status_id
          LEFT JOIN production_execution_operation e ON e.work_order_operation_id = o.id
          WHERE w.id IN (SELECT work_order_id FROM work_order_operation WHERE id = ANY($1))
-           AND (w.built_quantity > 0 OR e.completed_quantity > 0
+           AND (w.built_quantity > 0 OR w.scrapped_quantity > 0 OR e.completed_quantity > 0
                 OR e.started_at <= $2 OR e.ended_at <= $2
                 -- The open flag controls planning. Only the code describes progress.
                 OR s.code IN ('started', 'in_progress', 'closed')

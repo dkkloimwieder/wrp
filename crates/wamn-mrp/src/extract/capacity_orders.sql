@@ -5,7 +5,7 @@
            u.uom_type_id <> s.uom_type_id OR wu.uom_type_id <> s.uom_type_id
                OR coalesce(cardinality(p.bad_execution_units), 0) > 0 AS bad_unit,
            p.target_base, p.remaining,
-           p.remaining = p.target_base AND NOT EXISTS (
+           p.remaining = p.target_base - p.before_base AND NOT EXISTS (
                SELECT FROM production_execution_operation e
                JOIN production_execution h ON h.id = e.production_execution_id
                WHERE e.work_order_operation_id = s.work_operation_id

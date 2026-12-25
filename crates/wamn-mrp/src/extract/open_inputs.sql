@@ -1,4 +1,5 @@
 -- Open material inputs of open jobs. $1 is the planning timezone and $2 the planning date.
+-- Units that were lost at an earlier operation need no parts at the later ones.
 WITH inputs AS (
     SELECT w.number AS order_number, o.line_number AS operation_number, l.line_number,
            l.id, o.work_order_id, l.item_id, w.site_location_id,
@@ -6,6 +7,9 @@ WITH inputs AS (
            coalesce((coalesce(o.planned_start_at, w.planned_start_at)
                      AT TIME ZONE $1::text)::date, $2::date) AS need_date,
            l.expected_quantity * (1 + l.scrap_allowance_rate) AS gross,
+           l.expected_quantity, l.quantity_per_unit, l.scrap_allowance_rate, w.start_qty,
+           CASE WHEN w.scrapped_quantity > 0 THEN scrapped_before(w.id, o.line_number)
+                ELSE 0 END AS scrapped_before,
            CASE WHEN l.expected_quantity IS NULL AND l.quantity_per_unit > 0
                 THEN l.number END AS ratio_line,
            l.consumed_quantity, u.conversion_rate, y.whole_units, EXISTS (
@@ -23,7 +27,9 @@ WITH inputs AS (
     LEFT JOIN unit_of_measure u ON u.id = l.uom_id AND u.uom_type_id = i.uom_type_id
     WHERE ws.open AND os.open AND ls.open AND t.code = 'input'
 ), balances AS (
-    SELECT i.*, open_need((i.gross - i.consumed_quantity) * i.conversion_rate, i.whole_units) AS quantity
+    SELECT i.*, open_part_need(i.expected_quantity, i.quantity_per_unit, i.scrap_allowance_rate,
+                               i.consumed_quantity, i.conversion_rate, i.whole_units,
+                               i.start_qty, i.scrapped_before) AS quantity
     FROM inputs i
     WHERE i.ratio_line IS NOT NULL
        OR (i.item_id IS NOT NULL AND i.gross > i.consumed_quantity)

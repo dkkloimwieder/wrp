@@ -46,6 +46,7 @@ struct Output {
     remaining: Decimal,
     built_quantity: Decimal,
     quantity: Decimal,
+    // Units started without the lost ones.
     start_qty: Decimal,
     uom_id: Uuid,
     conversion_rate: Option<Decimal>,
@@ -65,8 +66,8 @@ pub(super) async fn load(
     let rows = sqlx::query_as::<_, Output>(
         "SELECT w.id, w.number, w.item_id, w.site_location_id, w.demand_pool_id, w.uom_id, w.bom_id,
                 greatest(0, w.quantity - w.built_quantity) AS remaining, w.built_quantity,
-                w.quantity, w.start_qty, u.conversion_rate,
-                w.built_quantity = 0 AND NOT EXISTS (
+                w.quantity, w.start_qty - w.scrapped_quantity AS start_qty, u.conversion_rate,
+                w.built_quantity = 0 AND w.scrapped_quantity = 0 AND NOT EXISTS (
                     SELECT 1 FROM work_order_operation o
                     JOIN work_order_operation_line l ON l.work_order_operation_id = o.id
                     JOIN work_order_operation_line_type t ON t.id = l.type_id

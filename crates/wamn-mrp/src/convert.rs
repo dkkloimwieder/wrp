@@ -16,7 +16,11 @@
 //!   still covers its first need. Work orders are due at the due date of the plan.
 //!   Transfers have only one date.
 //! - Each item uses its family's active base unit. Frozen component
-//!   quantities already include scrap.
+//!   quantities already include scrap. They are rounded, so an input also gets the ratio
+//!   of the BOM line, which gives the need of fewer units after a loss. The ratio has the
+//!   allowance too. It is for one started unit. An input stays without a ratio if six
+//!   decimal places cannot hold it, if it is below a phantom, or if the BOM line does not
+//!   give the frozen quantity any more.
 //! - Copy the selected revision's active operations, including optional ones.
 //!   Inputs without a source in that route go under the first operation
 //!   with no source reference. Operations without inputs start at release.
@@ -369,6 +373,21 @@ async fn copy_operations(
              LEFT JOIN (bom_operation_line b JOIN route r ON r.id = b.bom_operation_id)
                ON b.id = l.bom_operation_line_id
              WHERE l.firm_planned_order_id = $1 AND l.line_type = 'component'
+         ), ratios AS (
+             SELECT l.id, ratio.per_unit
+             FROM inputs l JOIN bom_operation_line b ON b.id = l.source_line_id AND b.item_id = l.item_id
+             JOIN unit_of_measure u ON u.id = b.uom_id
+             JOIN unit_of_measure_type y ON y.id = u.uom_type_id
+             JOIN work_order w ON w.id = $2 JOIN item made ON made.id = w.item_id
+             JOIN unit_of_measure stock ON stock.id = made.stock_uom_id
+             CROSS JOIN LATERAL (
+                 SELECT b.quantity_per_unit * u.conversion_rate * (1 + b.scrap_allowance_rate) AS parts
+             ) need
+             CROSS JOIN LATERAL (
+                 SELECT round(need.parts / stock.conversion_rate, 6) AS per_unit
+             ) ratio
+             WHERE ratio.per_unit * stock.conversion_rate = need.parts
+               AND open_need(ratio.per_unit * w.start_qty, y.whole_units) = l.quantity
          ), operations AS (
              INSERT INTO work_order_operation
                  (work_order_id, line_number, number, bom_operation_id, optional,
@@ -386,14 +405,16 @@ async fn copy_operations(
          ), components AS (
              INSERT INTO work_order_operation_line
                  (work_order_operation_id, line_number, number, item_id, demand_pool_id, uom_id,
-                  expected_quantity, bom_operation_line_id, type_id, status_id, requirement_id)
+                  expected_quantity, quantity_per_unit, bom_operation_line_id, type_id, status_id,
+                  requirement_id)
              SELECT o.id, l.line_number, o.number || '-' || l.line_number,
-                    l.item_id, l.demand_pool_id, u.id, l.quantity, l.source_line_id,
+                    l.item_id, l.demand_pool_id, u.id, l.quantity, ratios.per_unit, l.source_line_id,
                     (SELECT id FROM work_order_operation_line_type WHERE code = 'input'),
                     (SELECT id FROM work_order_operation_line_status WHERE code = 'open'),
                     (SELECT id FROM operation_requirement WHERE code = 'material')
              FROM inputs l JOIN operations o ON o.bom_operation_id = l.operation_id
              JOIN item i ON i.id = l.item_id
+             LEFT JOIN ratios ON ratios.id = l.id
              LEFT JOIN unit_of_measure u ON u.uom_type_id = i.uom_type_id AND u.base AND u.active
              RETURNING uom_id
          )

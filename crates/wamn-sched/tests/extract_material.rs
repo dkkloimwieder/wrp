@@ -1361,6 +1361,76 @@ async fn the_open_need_of_a_whole_item_equals_the_need_of_mrp(pool: PgPool) -> T
     Ok(())
 }
 
+// 3 units need one dozen. A share of a dozen has no exact decimal number.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_need_after_a_loss_equals_the_need_of_mrp(pool: PgPool) -> TestResult {
+    let (f, step, mut options) = stocked_input(&pool, 0).await?;
+    sqlx::query("UPDATE work_order_operation_line SET expected_quantity = 1, uom_id = $1")
+        .bind(f.case)
+        .execute(&pool)
+        .await?;
+    sqlx::raw_sql(
+        "UPDATE unit_of_measure_type SET whole_units = true;
+         UPDATE inventory SET quantity = 12;
+         UPDATE work_order SET quantity = 3, start_qty = 3;
+         UPDATE work_order_operation SET quantity = 3;
+         INSERT INTO work_order_operation
+             (work_order_id, line_number, number, work_center_id, run_rate, type_id, status_id)
+         SELECT work_order_id, 5, 'prepare', work_center_id, 1, type_id, status_id
+         FROM work_order_operation",
+    )
+    .execute(&pool)
+    .await?;
+    let (work_order_id, operation_id) = sqlx::query_as(
+        "SELECT work_order_id, id FROM work_order_operation WHERE number = 'prepare'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let loss = wamn_mrp::ops::PostScrap {
+        work_order_id,
+        operation_id,
+        quantity: 1.into(),
+        uom_id: f.uom,
+        scrapped_at: at(0),
+        consumptions: vec![],
+    };
+    // The run before the loss still covers the smaller need.
+    let before = run_mrp(&pool).await?.run_id;
+    wamn_mrp::ops::post_scrap(&pool, loss.clone()).await?;
+    options.extract.mrp_run_id = Some(before);
+    let outcome = run(&pool, &options).await?;
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    options.extract.mrp_run_id = Some(run_mrp(&pool).await?.run_id);
+    let outcome = run(&pool, &options).await?;
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    // Read the number itself. A run after a second loss has a smaller need.
+    wamn_mrp::ops::post_scrap(&pool, loss).await?;
+    options.extract.mrp_run_id = Some(run_mrp(&pool).await?.run_id);
+    sqlx::raw_sql(
+        "UPDATE work_order_operation SET scrapped_quantity = 1 WHERE number = 'prepare';
+         UPDATE work_order SET scrapped_quantity = 1",
+    )
+    .execute(&pool)
+    .await?;
+    let outcome = run(&pool, &options).await?;
+    let [warning] = &outcome.warnings[..] else {
+        return Err(format!("expected one warning, got {:?}", outcome.warnings).into());
+    };
+    let line: String = sqlx::query_scalar(
+        "SELECT number FROM work_order_operation_line WHERE work_order_operation_id = $1",
+    )
+    .bind(step)
+    .fetch_one(&pool)
+    .await?;
+    assert!(
+        warning.contains(&line)
+            && warning.contains("8 base units remaining")
+            && warning.contains("required 4."),
+        "{warning}"
+    );
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_14_changed_item_is_missing(pool: PgPool) -> TestResult {
     let (f, _, options) = stocked_input(&pool, 0).await?;

@@ -432,6 +432,21 @@ async fn operation_status_can_show_progress_without_an_execution(pool: PgPool) -
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn a_loss_shows_progress_without_an_execution(pool: PgPool) -> TestResult {
+    let job = work_with_later_receipt(&pool).await?;
+    assert_eq!(first_start(&job).await?, Some(SchedTime(172_800)));
+    sqlx::raw_sql(
+        "UPDATE work_order SET start_qty = 2, scrapped_quantity = 1;
+         UPDATE work_order_operation SET quantity = 2;
+         UPDATE work_order_operation SET scrapped_quantity = 1 WHERE line_number = 5",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(first_start(&job).await?, Some(SchedTime(0)));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn work_in_progress_keeps_the_remaining_steps_independent(pool: PgPool) -> TestResult {
     let job = work_with_later_receipt(&pool).await?;
     let earlier = work_step(&job, 1).await?;

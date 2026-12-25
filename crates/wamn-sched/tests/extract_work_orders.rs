@@ -391,3 +391,49 @@ async fn closed_steps_are_skipped_on_an_open_order(pool: PgPool) -> TestResult {
     assert_eq!(data.snapshot.orders[0].operations.len(), 1);
     Ok(())
 }
+
+// 100 units, 8 lost at the first operation and 46 of the 92 others built.
+#[sqlx::test(migrations = "../../migrations")]
+async fn lost_units_leave_the_same_work_as_in_mrp(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("part").await?;
+    let wo = f.work_order("WO", item, 100, 0, -1, 2).await?;
+    sqlx::query(
+        "INSERT INTO work_order_operation
+             (work_order_id, line_number, number, work_center_id, uom_id, type_id, status_id)
+         SELECT work_order_id, 20, 'cases', work_center_id, $1, type_id, status_id
+         FROM work_order_operation",
+    )
+    .bind(f.case)
+    .execute(&pool)
+    .await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate = 12")
+        .execute(&pool)
+        .await?;
+    SchedFixture { base: &f }
+        .group("group", Some(f.site.work_center))
+        .await?;
+    let loss = wamn_mrp::ops::PostScrap {
+        work_order_id: wo.id,
+        operation_id: wo.operation,
+        quantity: 8.into(),
+        uom_id: f.uom,
+        scrapped_at: at(0),
+        consumptions: vec![],
+    };
+    wamn_mrp::ops::post_scrap(&pool, loss).await?;
+    let left = async || {
+        let order = read(&f).await?.snapshot.orders.remove(0);
+        let steps = order.operations.iter().map(|op| op.remaining_qty);
+        Ok::<_, wamn_sched::Error>((order.quantity, steps.collect::<Vec<_>>()))
+    };
+    // 92 each are 7.666667 cases.
+    let expected = vec![92.into(), Decimal::new(7_666_667, 6)];
+    assert_eq!(left().await?, (92.into(), expected));
+    sqlx::query("UPDATE work_order SET built_quantity = 46")
+        .execute(&pool)
+        .await?;
+    let expected = vec![46.into(), Decimal::new(3_833_334, 6)];
+    assert_eq!(left().await?, (92.into(), expected));
+    Ok(())
+}

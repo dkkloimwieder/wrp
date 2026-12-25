@@ -1,5 +1,6 @@
 -- Do not join daily rows to executions. Only a unique, unchanged conversion
--- can inherit the firm's bookings. Include closed steps in the identity check.
+-- can inherit the firm's bookings. Include closed steps in the identity check. Lost units
+-- reduce the order quantity, but the bookings still belong to the units started.
 WITH firms AS (
     SELECT f.*, count(*) OVER (PARTITION BY converted_work_order_id) AS links
     FROM mrp_firm_planned_order f
@@ -12,7 +13,9 @@ WITH firms AS (
     LEFT JOIN unit_of_measure u ON u.id = w.uom_id
     WHERE f.status = 'firmed' OR (
         ws.open AND f.links = 1 AND w.item_id = f.item_id AND w.site_location_id = f.site_location_id
-        AND w.bom_revision_id = f.bom_revision_id AND w.quantity * u.conversion_rate = f.quantity
+        AND w.bom_revision_id = f.bom_revision_id
+        AND w.quantity * u.conversion_rate
+            = least(f.quantity, f.start_qty - w.scrapped_quantity * u.conversion_rate)
         AND w.start_qty * u.conversion_rate = f.start_qty
         AND (w.planned_start_at AT TIME ZONE $1)::date = f.release_date
         AND (w.planned_end_at AT TIME ZONE $1)::date = f.receipt_date

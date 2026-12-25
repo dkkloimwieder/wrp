@@ -53,7 +53,8 @@ async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgR
                     o.planned_start_at::text AS raw_start,
                     CASE WHEN o.setup_time < 0 THEN -1 ELSE ceil(o.setup_time) END AS setup_s,
                     trunc(o.run_rate, 6) AS run_rate, o.planned_start_at,
-                    o.quantity AS target, coalesce(o.uom_id, w.uom_id) AS unit
+                    o.quantity AS target, coalesce(o.uom_id, w.uom_id) AS unit,
+                    lost.scrapped_before, w.scrapped_quantity - lost.scrapped_before AS scrapped_from
              FROM work_order w
              JOIN work_order_status ws ON ws.id = w.status_id
              JOIN item i ON i.id = w.item_id
@@ -62,6 +63,10 @@ async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgR
              JOIN unit_of_measure wu ON wu.id = w.uom_id
              LEFT JOIN unit_of_measure ou ON ou.id = o.uom_id
              JOIN work_center c ON c.id = o.work_center_id
+             CROSS JOIN LATERAL (
+                 SELECT CASE WHEN w.scrapped_quantity > 0 THEN scrapped_before(w.id, o.line_number)
+                             ELSE 0 END AS scrapped_before
+             ) lost
              WHERE ws.open AND os.open AND NOT EXISTS (
                  SELECT FROM production_execution_operation e
                  JOIN production_execution h ON h.id = e.production_execution_id

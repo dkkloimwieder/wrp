@@ -3,6 +3,8 @@
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 
+use rust_decimal::Decimal;
+
 /// An operation failure with a capture-site backtrace.
 #[derive(Debug)]
 pub struct Error {
@@ -53,6 +55,8 @@ enum ErrorType {
     OverallocatedInput(String, uuid::Uuid),
     #[error("receipt would leave insufficient supply for reservations on purchase release {0}")]
     OverallocatedRelease(uuid::Uuid),
+    #[error("cannot scrap {1} units of work order {0}, because only {2} units are in process")]
+    ScrapAboveProcess(String, Decimal, Decimal),
     #[error("inventory item does not match the work order input")]
     Item,
     #[error("inventory and input belong to different demand pools")]
@@ -206,6 +210,14 @@ pub(crate) fn overallocated_input(number: String, id: uuid::Uuid) -> Error {
 
 pub(crate) fn overallocated_release(id: uuid::Uuid) -> Error {
     capture(ErrorType::OverallocatedRelease(id))
+}
+
+pub(crate) fn scrap_above_process(number: &str, quantity: Decimal, process: Decimal) -> Error {
+    capture(ErrorType::ScrapAboveProcess(
+        number.into(),
+        quantity.normalize(),
+        process.normalize(),
+    ))
 }
 
 pub(crate) fn item() -> Error {
@@ -381,6 +393,10 @@ impl Error {
     /// Returns whether a receipt would strand reservations on another purchase release.
     pub fn is_overallocated_release(&self) -> bool {
         matches!(self.error_type, ErrorType::OverallocatedRelease(_))
+    }
+    /// Returns whether a loss was larger than the units in process.
+    pub fn is_scrap_above_process(&self) -> bool {
+        matches!(self.error_type, ErrorType::ScrapAboveProcess(..))
     }
     /// Returns whether an input and inventory item differed.
     pub fn is_wrong_item(&self) -> bool {
