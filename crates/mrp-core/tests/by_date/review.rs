@@ -3,8 +3,8 @@
 use chrono::NaiveDate;
 use mrp_core::fixture::{SnapshotBuilder, day};
 use mrp_core::{
-    ActionType, CapacityInput, PlanningResult, PlanningSnapshot, PoolNodeKey, SupplyRef,
-    SupplyType, plan,
+    ActionType, CapacityInput, LotSizingRule, PlanningMethod, PlanningResult, PlanningSnapshot,
+    PoolNodeKey, SafetyStockPolicy, SupplyRef, SupplyType, plan,
 };
 use rust_decimal::Decimal;
 
@@ -21,6 +21,11 @@ fn on(days: &[i32]) -> Vec<Option<NaiveDate>> {
     days.iter().map(|&date| Some(day(date))).collect()
 }
 
+fn supply_of(result: &PlanningResult, need: usize) -> Vec<&SupplyRef> {
+    let id = result.requirements[need].id;
+    result.pegs(id).map(|peg| &peg.supply).collect()
+}
+
 /// Adds purchases of one item with their units and receipt days.
 fn purchases(s: &mut PlanningSnapshot, item: &PoolNodeKey, rows: &[(i32, i32)]) -> Vec<SupplyRef> {
     let mut b = SnapshotBuilder::default();
@@ -31,6 +36,37 @@ fn purchases(s: &mut PlanningSnapshot, item: &PoolNodeKey, rows: &[(i32, i32)]) 
         .collect();
     s.supplies.extend(b.build().supplies);
     keys
+}
+
+#[test]
+fn a_period_lot_for_the_floor_stays_on_the_day_of_its_group() {
+    let (mut s, pump) = pumps(&[(25, 10), (10, 60)]);
+    let mut b = SnapshotBuilder::default();
+    b.item("pump");
+    b.free_stock(&pump, 10);
+    s.opening_stock = b.build().opening_stock;
+    for center in s.capacity.as_mut().unwrap().work_centers.values_mut() {
+        center.weekly = center.weekly.map(|mut day| {
+            day.bucket_s *= 10;
+            day
+        });
+    }
+    s.sources[0].max_order_qty = Some(Decimal::TEN);
+    let policy = &mut s.policies[0];
+    policy.lot_sizing_rule = LotSizingRule::Poq;
+    policy.period_order_days = Some(5);
+    policy.safety_stock_qty = Decimal::TEN;
+    policy.safety_stock_policy = SafetyStockPolicy::Hard;
+    let result = plan(&s).unwrap();
+    // The lots of 10, 10 and 5 cover the sale of day 10 and restore the stock.
+    let received: Vec<_> = result
+        .planned_orders
+        .iter()
+        .map(|o| (o.quantity, o.receipt_date))
+        .collect();
+    let first = |units: i32| (units.into(), day(10));
+    assert_eq!(received[..3], [first(10), first(10), first(5)]);
+    assert_eq!(result.actions_by_type(ActionType::Shortage).count(), 0);
 }
 
 #[test]
@@ -65,6 +101,94 @@ fn a_buffer_does_not_release_a_lot_before_its_source_is_valid() {
     let result = plan(&s).unwrap();
     assert_eq!(new_lots(&s), [lot(8, 16, 17)]);
     assert_eq!(result.planned_order_loads[0].load_date, day(16));
+}
+
+#[test]
+fn a_purchase_with_a_late_promise_does_not_take_the_need_of_another_one() {
+    for capacity in [false, true] {
+        for sold_before in [false, true] {
+            let sales: &[_] = if sold_before {
+                &[(10, 5), (10, 8)]
+            } else {
+                &[(10, 8)]
+            };
+            let (mut s, motor) = motors(sales, 1);
+            if !capacity {
+                s.capacity = None;
+            }
+            let keys = purchases(&mut s, &motor, &[(10, 20), (10, 8)]);
+            s.supplies[0].wanted_date = Some(day(5));
+            let result = plan(&s).unwrap();
+            assert!(result.planned_orders.is_empty());
+            if sold_before {
+                // The sale of day 5 keeps the purchase that somebody placed for it.
+                assert_eq!(coverage(&result), on(&[20, 8]));
+            } else {
+                assert_eq!(coverage(&result), on(&[8]));
+                assert_eq!(supply_of(&result, 0), [&keys[1]]);
+                let cancel: Vec<_> = result.actions_by_type(ActionType::Cancel).collect();
+                assert_eq!(cancel.len(), 1);
+                assert_eq!(cancel[0].scheduled_date, Some(day(20)));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_refill_or_reorder_leaves_a_late_order_to_its_need() {
+    // A new lot takes 20 days. The order comes three days late, or it is overdue.
+    for (need, receipt, processing, covered) in [(5, 8, 0, 8), (0, -1, 2, 2), (1, -1, 2, 2)] {
+        for reorder in [false, true] {
+            for capacity in [false, true] {
+                let (mut s, motor) = motors(&[(10, need)], 1);
+                if !capacity {
+                    s.capacity = None;
+                }
+                s.sources[0].lead_time_days = 20;
+                let policy = &mut s.policies[0];
+                policy.gr_processing_days = processing;
+                if reorder {
+                    policy.planning_method = PlanningMethod::Rop;
+                    policy.lot_sizing_rule = LotSizingRule::Foq;
+                    policy.fixed_order_qty = Some(20.into());
+                    policy.reorder_point_qty = Some(15.into());
+                } else {
+                    policy.safety_stock_qty = Decimal::TEN;
+                }
+                let keys = purchases(&mut s, &motor, &[(10, receipt)]);
+                s.supplies[0].gr_processing_days = processing;
+                let result = plan(&s).unwrap();
+                assert_eq!(result.planned_orders.len(), 1);
+                assert_eq!(
+                    supply_of(&result, 0),
+                    [&keys[0]],
+                    "{need} {reorder} {capacity}"
+                );
+                assert_eq!(coverage(&result), on(&[covered]));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_overdue_order_stays_with_its_need_beside_a_new_lot() {
+    for receipt in [-1, 1] {
+        let need = receipt;
+        for capacity in [false, true] {
+            let (mut s, motor) = motors(&[(10, need), (5, need + 2)], 1);
+            if !capacity {
+                s.capacity = None;
+            }
+            s.sources[0].lead_time_days = 20;
+            s.policies[0].gr_processing_days = 2;
+            purchases(&mut s, &motor, &[(10, receipt)]);
+            s.supplies[0].gr_processing_days = 2;
+            s.supplies[0].available_date = (receipt > 0).then(|| day(receipt + 2));
+            let ready = receipt.max(0) + 2;
+            let result = plan(&s).unwrap();
+            assert_eq!(coverage(&result), on(&[ready, 22]), "{receipt} {capacity}");
+        }
+    }
 }
 
 #[test]

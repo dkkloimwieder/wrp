@@ -64,18 +64,25 @@ pub(super) fn priority(pool: &PoolState<'_>, order: &PlannedOrder) -> Priority {
 ///
 /// The second assignment uses the order of the groups. New lots and real orders of
 /// one group then have the same places in each later plan.
+///
+/// If the lots also restore the safety stock, all lots keep the day of their group.
 pub(super) fn settle(
     routes: &Routes<'_>,
     plan: &mut PlanState<'_>,
     pool: &mut PoolState<'_>,
+    refills: bool,
 ) -> Result<(), PlanError> {
-    own_dates(routes, plan)?;
+    own_dates(routes, plan, refills)?;
     assign_again(plan, pool)?;
-    own_dates(routes, plan)
+    own_dates(routes, plan, refills)
 }
 
 // Only a lot for a shortage has a need of its own. A refill keeps its day.
-fn own_dates(routes: &Routes<'_>, plan: &mut PlanState<'_>) -> Result<(), PlanError> {
+fn own_dates(
+    routes: &Routes<'_>,
+    plan: &mut PlanState<'_>,
+    refills: bool,
+) -> Result<(), PlanError> {
     let before = plan.completed.len();
     let result = &mut plan.result;
     let mut first = BTreeMap::new();
@@ -93,7 +100,7 @@ fn own_dates(routes: &Routes<'_>, plan: &mut PlanState<'_>) -> Result<(), PlanEr
             continue;
         }
         place.plan_date = place.first_day;
-        let Some(&need) = first.get(&order.id) else {
+        let Some(&need) = first.get(&order.id).filter(|_| !refills) else {
             continue;
         };
         // An overdue need keeps its date. Its group starts on Day 0.
@@ -111,6 +118,8 @@ fn own_dates(routes: &Routes<'_>, plan: &mut PlanState<'_>) -> Result<(), PlanEr
 fn assign_again(plan: &mut PlanState<'_>, pool: &mut PoolState<'_>) -> Result<(), PlanError> {
     let result = &mut plan.result;
     let mut covered = BTreeMap::<ReqId, Decimal>::new();
+    let before = plan.completed.len();
+    let mut first = BTreeMap::<SupplyRef, NaiveDate>::new();
     let mut amounts: BTreeMap<SupplyRef, Decimal> = pool
         .queue
         .iter()
@@ -121,6 +130,11 @@ fn assign_again(plan: &mut PlanState<'_>, pool: &mut PoolState<'_>) -> Result<()
         if peg.pegging_type == PeggingType::Hard {
             pegs.push(peg);
             continue;
+        }
+        if matches!(peg.supply, SupplyRef::External { .. }) {
+            let need = result.requirements[peg.requirement_id.slot() - before].need_date;
+            let day = first.entry(peg.supply.clone()).or_insert(need);
+            *day = need.min(*day);
         }
         let total = covered.entry(peg.requirement_id).or_default();
         *total = qty::checked_add(*total, peg.pegged_qty)?;
@@ -140,9 +154,15 @@ fn assign_again(plan: &mut PlanState<'_>, pool: &mut PoolState<'_>) -> Result<()
             let balance = &pool.supplies[&key];
             let place = balance.place;
             let position = (
-                place.map(|p| p.first_day).or(balance.netting_date),
+                // A late order stays before the new lots with the need that it covers.
+                place.map(|p| p.first_day).or_else(|| {
+                    let date = balance.netting_date?;
+                    Some(first.get(&key).map_or(date, |need| date.min(*need)))
+                }),
                 balance.last_usable_date.unwrap_or(NaiveDate::MAX),
                 place.map(|p| (p.trigger_type, p.number)),
+                // Of two late orders, the first one to arrive comes first.
+                balance.netting_date.filter(|_| place.is_none()),
                 matches!(key, SupplyRef::Planned(_)),
                 balance.durable_key,
                 key,
@@ -157,7 +177,7 @@ fn assign_again(plan: &mut PlanState<'_>, pool: &mut PoolState<'_>) -> Result<()
             continue;
         };
         while !open.is_zero() {
-            let Some(((_, expiry, _, _, _, key), amount)) = order.get_mut(next) else {
+            let Some(((_, expiry, .., key), amount)) = order.get_mut(next) else {
                 return Err(error::internal_invariant(
                     "the second assignment must cover what the first one covered",
                 ));
@@ -206,6 +226,7 @@ pub(super) fn record(
     pool: &PoolState<'_>,
     node: &Arc<PoolNodeKey>,
     policy: &ItemPlanningPolicy,
+    refills: bool,
 ) {
     let before = plan.completed.len();
     let Some(first) = plan.result.planned_orders.first().map(|order| order.id) else {
@@ -231,7 +252,7 @@ pub(super) fn record(
             refill_rank: rank == DemandRank::SafetyStockRefill,
             // A reorder lot has no need date and takes Day 0.
             need: match place.trigger_type {
-                TriggerType::MrpShortage => None,
+                TriggerType::MrpShortage => refills.then_some(place.first_day),
                 TriggerType::SafetyStockRefill | TriggerType::RopTrigger => Some(place.first_day),
             },
             direct: false,
@@ -283,11 +304,12 @@ pub(super) fn record(
     }
 }
 
-/// Gives receipts that are on time to needs that would wait for a late refill.
+/// Gives earlier receipts to needs that would wait for a late refill or a late order.
 ///
-/// A refill or reorder lot counts from its day, also if it arrives later. So it can
-/// take a need from a receipt that is on time. This changes only the pegs of the
-/// output. No lot changes, and the links for the hours by date stay.
+/// A refill or reorder lot counts from its day and a late order from its first date,
+/// also if they arrive later. So they can take a need from a receipt that comes before
+/// them. This changes only the pegs of the output. No lot changes, and the links for
+/// the hours by date stay.
 pub(super) fn prefer_receipts(
     plan: &mut PlanState<'_>,
     pool: &mut PoolState<'_>,
@@ -310,10 +332,11 @@ pub(super) fn prefer_receipts(
         .filter_map(|i| {
             let peg = &pegs[i];
             let ready = arrival(&peg.supply);
+            let refill = reserve(&peg.supply);
             let late = peg.pegging_type == PeggingType::Soft
-                && reserve(&peg.supply)
+                && (refill || pool.supplies[&peg.supply].later_date.is_some())
                 && ready > Some(need(peg.requirement_id));
-            late.then_some((i, ready))
+            late.then_some((i, ready, refill))
         })
         .collect();
     if late.is_empty() {
@@ -335,16 +358,19 @@ pub(super) fn prefer_receipts(
     let mut receipts: Vec<_> = used.chain(free).collect();
     receipts.sort_unstable();
     let mut added = Vec::new();
-    for (i, ready) in late {
+    for (i, ready, refill) in late {
         let (id, supply) = (pegs[i].requirement_id, pegs[i].supply.clone());
-        let day = need(id);
-        for (date, key, other) in receipts.iter().take_while(|(date, _, _)| *date <= day) {
+        let sooner = receipts
+            .iter()
+            .take_while(|(date, _, _)| Some(*date) < ready);
+        for (date, key, other) in sooner {
             let open = pegs[i].pegged_qty;
             if open.is_zero() {
                 break;
             }
             let quantity = match other {
-                Some(j) if Some(need(pegs[*j].requirement_id)) >= ready => {
+                // A need gives its receipt away only for a refill that is still on time.
+                Some(j) if refill && Some(need(pegs[*j].requirement_id)) >= ready => {
                     open.min(pegs[*j].pegged_qty)
                 }
                 Some(_) => continue,

@@ -358,14 +358,16 @@ fn net_pools<'a>(
                     floor,
                 )
                 .map_err(|e| e.at_lot_limit(node, plan.rows.limit, plan.rows.remaining))?;
+                // The lots of a period can restore the safety stock.
+                let refills = floor.is_some() && policy.lot_sizing_rule == LotSizingRule::Poq;
                 if plan.with_capacity
                     && let Some(routes) = &routes
                 {
-                    places::settle(routes, plan, &mut pool)?;
+                    places::settle(routes, plan, &mut pool, refills)?;
                 }
                 early::join_parts(plan, &mut pool)?;
                 if let Some(routes) = &routes {
-                    places::record(plan, &pool, &pool_node, policy);
+                    places::record(plan, &pool, &pool_node, policy, refills);
                     explode::run(plan, &pool, &catalog, &graph.nodes[node], routes)?;
                 }
             }
@@ -376,9 +378,7 @@ fn net_pools<'a>(
                 let row = id.slot() - plan.completed.len();
                 plan.result.requirements[row].need_date = real.need_date;
             }
-            if plan.with_capacity {
-                places::prefer_receipts(plan, &mut pool)?;
-            }
+            places::prefer_receipts(plan, &mut pool)?;
             if policy.requires_engineering_def {
                 hold::run(plan, &pool, requirements.clone());
             }

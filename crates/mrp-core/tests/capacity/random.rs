@@ -307,7 +307,21 @@ fn capacity_12_random_load_and_sequence() {
                 && o.bom_revision_id.is_some()
                 && o.trigger_type == mrp_core::TriggerType::MrpShortage
             {
-                assert_eq!(booked, o.available_date <= *need, "seed {seed}, {o:?}");
+                // The lots of a period with a safety stock are due on its first day, also
+                // if their first need is later.
+                let policies = s.policies.iter().filter(|row| {
+                    (&row.item_id, &row.site_location_id)
+                        == (&o.node.item_id, &o.node.site_location_id)
+                });
+                let refills = policies.clone().any(|row| {
+                    row.lot_sizing_rule == mrp_core::LotSizingRule::Poq
+                        && !row.safety_stock_qty.is_zero()
+                });
+                let on_time = o.available_date <= *need;
+                assert!(
+                    booked == on_time || refills && !booked,
+                    "seed {seed}, {o:?}"
+                );
             }
             if let Some(rev) = o.bom_revision_id.as_ref().filter(|_| booked) {
                 let mut prev = o.release_date;
@@ -517,7 +531,7 @@ fn default_plan_digests() {
     }
     assert_eq!(
         digests,
-        [13_124_264_236_880_672_236, 16_234_604_075_940_887_326]
+        [13_124_264_236_880_672_236, 13_218_561_332_050_912_705]
     );
 }
 
