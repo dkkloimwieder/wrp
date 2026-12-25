@@ -384,6 +384,69 @@ proptest! {
     }
 }
 
+// Changes the digest with the text of some rows.
+fn add_rows(digest: &mut u64, rows: &[String]) {
+    for byte in rows.iter().flat_map(|row| row.bytes()) {
+        *digest = (*digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
+// Recorded on b28538a, before a job could lose units at each operation and before an order
+// could get smaller. Without scrap and without a random use of parts, nothing may change.
+#[test]
+fn runs_without_a_loss_keep_their_digest() {
+    let no_loss = Events {
+        part_use_pct: None,
+        assembly_scrap_pct: None,
+        ..all_events()
+    };
+    let mut digest = 0xcbf2_9ce4_8422_2325_u64;
+    let mut counts = [0; 4];
+    for seed in 0..40 {
+        for of_seed in [plant, whole_plant] {
+            let (mut plant, mut options) = of_seed(seed);
+            if seed % 2 == 0 {
+                with_capacity(&mut plant);
+            }
+            let events = RandomEvents::new(Trial { seed, number: 1 }, &no_loss).unwrap();
+            options.events = (seed % 4 > 0).then_some(&events);
+            let run = plant.run(&options);
+            let log = &run.log;
+            let started = log.started.iter();
+            let started = started.map(|row| (row.job, row.operation, row.at, row.ended_at));
+            let finished = log.finished.iter();
+            let finished =
+                finished.map(|(at, id, job, good)| (at, id, job.start_qty, job.quantity, good));
+            let lots = run.plans.iter().flat_map(|plan| &plan.plan.lots);
+            let lots = lots.map(|lot| {
+                let dates = (lot.release_date, lot.receipt_date, lot.projected_date);
+                (&lot.node, lot.start_qty, lot.quantity, dates)
+            });
+            let shipped = run.world.sales().iter().map(|sale| sale.shipped_at);
+            let lists = [
+                started.map(|row| format!("{row:?}")).collect::<Vec<_>>(),
+                finished.map(|row| format!("{row:?}")).collect(),
+                lots.map(|row| format!("{row:?}")).collect(),
+                shipped.map(|row| format!("{row:?}")).collect(),
+            ];
+            for (count, rows) in counts.iter_mut().zip(&lists) {
+                *count += rows.len();
+                add_rows(&mut digest, rows);
+            }
+            let others = [
+                format!("{:?}", log.taken),
+                format!("{:?}", log.dispatched),
+                format!("{:?}", log.placed),
+            ];
+            add_rows(&mut digest, &others);
+        }
+    }
+    assert_eq!(
+        (counts, digest),
+        ([1_054, 448, 7_174, 874], 6_557_222_911_154_684_981)
+    );
+}
+
 // Recorded on d584904, before items could have whole units. No unit type of these plants
 // has whole units, so whole units must not change their runs.
 #[test]
