@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
 
-use common::random_plant::{CLOCK_DAYS, DAYS, all_events, plant, with_capacity};
+use common::random_plant::{CLOCK_DAYS, DAYS, all_events, plant, whole_plant, with_capacity};
 use common::{Options, Plant, Run, units};
 use mrp_core::{OrderType, PoolNodeKey, SourceType};
 use proptest::test_runner::Config;
@@ -425,6 +425,36 @@ fn runs_with_all_events_keep_their_digest() {
     );
 }
 
+/// Repeats a run with the ledger and checks that no money is lost.
+///
+/// Returns the sums of the money and the number of delivered lines.
+fn check_money(plant: &Plant, options: &Options, run: &Run) -> (Totals, u32) {
+    let basis = plant.costs(&run_settings(DAYS, &["base"]));
+    let mut ledger = Ledger::new(&basis, &plant.world()).unwrap();
+    let prepared = plant.prepare(options);
+    let mut planner = prepared.planner(NoWatch);
+    let world = plant.run_with(options, &mut planner, &mut ledger).unwrap();
+    world.check();
+    ledger.check(&world).unwrap();
+    let totals = *ledger.totals();
+    // The values change no event.
+    assert_eq!(world.sales(), run.world.sales());
+    assert_eq!(world.stations(), run.world.stations());
+    assert!(world.jobs().keys().eq(run.world.jobs().keys()));
+
+    let shipped = world.sales().iter().filter(|s| s.shipped_at.is_some());
+    let shipped = u32::try_from(shipped.count()).unwrap();
+    let result = ledger.finish(&world, &plant.clock).unwrap();
+    let lines = &result.values;
+    assert_eq!(
+        lines.lines_due,
+        lines.lines_on_time + lines.lines_late + lines.lines_not_shipped
+    );
+    let delivered = lines.lines_on_time + lines.lines_late;
+    assert!(delivered <= shipped);
+    (totals, delivered)
+}
+
 #[test]
 fn the_ledger_books_every_event_of_the_engine_without_a_loss_of_money() {
     let mut sums = Totals::default();
@@ -441,33 +471,11 @@ fn the_ledger_books_every_event_of_the_engine_without_a_loss_of_money() {
         let events = events(seed);
         options.events = (seed % 3 > 0).then_some(&events);
         let run = plant.run(&options);
-
-        let basis = plant.costs(&run_settings(DAYS, &["base"]));
-        let mut ledger = Ledger::new(&basis, &plant.world()).unwrap();
-        let prepared = plant.prepare(&options);
-        let mut planner = prepared.planner(NoWatch);
-        let world = plant.run_with(&options, &mut planner, &mut ledger).unwrap();
-        world.check();
-        ledger.check(&world).unwrap();
-        let totals = *ledger.totals();
-        // The values change no event.
-        assert_eq!(world.sales(), run.world.sales(), "{seed}");
-        assert_eq!(world.stations(), run.world.stations(), "{seed}");
-        assert!(world.jobs().keys().eq(run.world.jobs().keys()), "{seed}");
-
+        let (totals, lines) = check_money(&plant, &options, &run);
         for (_, _, job, good) in &run.log.finished {
             scrapped += job.start_qty - good;
         }
-        let shipped = world.sales().iter().filter(|s| s.shipped_at.is_some());
-        let shipped = u32::try_from(shipped.count()).unwrap();
-        let result = ledger.finish(&world, &plant.clock).unwrap();
-        let lines = &result.values;
-        assert_eq!(
-            lines.lines_due,
-            lines.lines_on_time + lines.lines_late + lines.lines_not_shipped
-        );
-        assert!(lines.lines_on_time + lines.lines_late <= shipped, "{seed}");
-        delivered += lines.lines_on_time + lines.lines_late;
+        delivered += lines;
         sums.purchased += totals.purchased;
         sums.labor += totals.labor;
         sums.overhead += totals.overhead;
@@ -480,6 +488,48 @@ fn the_ledger_books_every_event_of_the_engine_without_a_loss_of_money() {
         scrapped > units(100) && delivered > 100,
         "{scrapped}, {delivered}"
     );
+}
+
+/// Test 22 of the whole units, which is test 2 of the order. The log of each run checks that
+/// all orders, stocks and parts are whole after each plan and each event.
+#[test]
+fn whole_items_stay_whole_in_random_plants_with_losses() {
+    let (mut planned_loss, mut scrapped, mut splits) = (Decimal::ZERO, Decimal::ZERO, 0);
+    let (mut extra, mut fewer, mut fractions, mut delivered) = (0, 0, 0, 0);
+    for seed in 0..150 {
+        let (mut plant, mut options) = whole_plant(seed);
+        let events = events(seed);
+        for capacity in [false, true] {
+            if capacity {
+                with_capacity(&mut plant);
+            }
+            for random in [None, Some(&events)] {
+                options.events = random;
+                let run = plant.run(&options);
+                check_balances(&plant, &run);
+                check_work(&run);
+                delivered += check_money(&plant, &options, &run).1;
+
+                for (_, _, job, good) in &run.log.finished {
+                    planned_loss += job.start_qty - job.quantity;
+                    scrapped += job.start_qty - good;
+                    for line in &job.lines {
+                        extra += usize::from(line.needed > line.planned);
+                        fewer += usize::from(line.needed < line.planned);
+                        fractions += usize::from(!line.needed.fract().is_zero());
+                    }
+                }
+                let lots = run.plans.iter().flat_map(|plan| &plan.plan.lots);
+                splits += lots.filter(|lot| lot.split_index > 1).count();
+            }
+        }
+    }
+    // The plants must have every case that can give a part of a unit.
+    println!("{planned_loss} units of planned loss, {scrapped} scrapped, {splits} splits");
+    println!("{extra} times more parts, {fewer} times fewer, {fractions} parts of kilograms");
+    println!("{delivered} lines");
+    assert!(planned_loss > units(1_000) && scrapped > units(1_000) && splits > 1_000);
+    assert!(extra > 200 && fewer > 200 && fractions > 500 && delivered > 1_000);
 }
 
 #[test]

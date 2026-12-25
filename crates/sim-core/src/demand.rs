@@ -23,7 +23,7 @@ pub struct AverageDemand {
     /// Simulated days, warm-up included.
     days: u64,
     places: BTreeMap<NodeKey, Need>,
-    /// Items that somebody sells or uses in parts of a unit.
+    /// Items that somebody sells or uses in parts of a unit. An item with whole units is not one.
     fractional: BTreeSet<ExtKey>,
 }
 
@@ -70,7 +70,7 @@ impl AverageDemand {
         round_quantity(need.unwrap_or_default()).normalize()
     }
 
-    /// Whether everybody sells and uses the item in whole units.
+    /// Whether the item has whole units, or everybody sells and uses it in whole units.
     #[must_use]
     pub fn is_whole(&self, item: &ExtKey) -> bool {
         !self.fractional.contains(item)
@@ -104,8 +104,8 @@ impl AverageDemand {
 /// not count. The preferred source of each item passes its need on to the parts, with the
 /// stored yield and allowance.
 ///
-/// The demand of an item is whole if all its sales are whole, and each BOM uses whole
-/// units of it without the allowance.
+/// The demand of an item is whole if its unit type has whole units. It is also whole if all
+/// its sales are whole, and each BOM uses whole units of it without the allowance.
 ///
 /// # Errors
 ///
@@ -177,6 +177,9 @@ pub fn average_demand(
                 }
             }
         }
+    }
+    for item in snapshot.whole_items() {
+        fractional.remove(item);
     }
     Ok(AverageDemand {
         days: settings.simulated_days().max(1),

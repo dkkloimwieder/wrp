@@ -454,6 +454,7 @@ async fn compare_data(pool: &PgPool, data: &StartData, winter_due: bool) -> Test
         assert_eq!(rows.messages, expected.messages, "{name}");
         assert!(!rows.messages.is_empty(), "{name}");
         seen.orders.extend(rows.orders);
+        seen.needs.extend(rows.needs);
         seen.pegs.extend(rows.pegs);
         seen.operations.extend(rows.operations);
         seen.transfers.extend(rows.transfers);
@@ -542,22 +543,11 @@ async fn store_items(pool: &PgPool, changed: &PlanningSnapshot) -> TestResult {
     Ok(())
 }
 
-#[sqlx::test(migrations = "../../migrations")]
-async fn row_23_changed_items_give_the_plan_of_a_changed_database(pool: PgPool) -> TestResult {
-    let f = Factory::new(&pool, "America/New_York").await?;
-    f.demand().await?;
+/// Compares the plans with changed items with the plans of a changed database.
+///
+/// The policies have the same items, first without capacity and then with it.
+async fn compare_changed_items(pool: &PgPool, items: ItemSettings) -> TestResult<Rows> {
     let mut settings = settings(20, &["without capacity", "capacity"]);
-    let set = |days| Some(ByGroup::All(Change::Set(days)));
-    let percent = |text: &str| Some(ByGroup::All(Change::Set(factory::decimal(text))));
-    let items = ItemSettings {
-        safety_stock_days: set(4),
-        order_period_days: set(6),
-        planned_yield_pct: percent("80"),
-        scrap_allowance_pct: percent("10"),
-        planning_method: Some(ByGroup::All(Change::Set(PlanningChoice::Rop))),
-        fixed_order_qty: Some(ByGroup::All(Change::Percent(factory::decimal("50")))),
-        ..ItemSettings::default()
-    };
     for (policy, capacity) in settings.policies.iter_mut().zip([false, true]) {
         policy.item_settings = items.clone();
         policy.plan_capacity = Some(capacity);
@@ -567,17 +557,74 @@ async fn row_23_changed_items_give_the_plan_of_a_changed_database(pool: PgPool) 
     let range = || vec![Range::normal(0.into(), 5.into())];
     settings.event_variants.assembly_scrap_pct = range();
     settings.event_variants.part_use_pct = range();
-    let settings = factory::prepare(&pool, settings).await?;
-    let data = start_data(&pool, &settings).await?;
+    let settings = factory::prepare(pool, settings).await?;
+    let data = start_data(pool, &settings).await?;
     let changed = data.inputs(&data.cases[0])?;
-    assert_ne!(changed.snapshot.policies, data.bases[0].snapshot.policies);
+    assert_ne!(changed.snapshot, data.bases[0].snapshot);
     let start = data.settings.start_date;
-    let before = stored(&pool, &data.settings.policies[0], start).await?;
-    store_items(&pool, &changed.snapshot).await?;
-    let seen = compare_data(&pool, &data, false).await?;
-    let after = stored(&pool, &data.settings.policies[0], start).await?;
+    let before = stored(pool, &data.settings.policies[0], start).await?;
+    store_items(pool, &changed.snapshot).await?;
+    let seen = compare_data(pool, &data, false).await?;
+    let after = stored(pool, &data.settings.policies[0], start).await?;
     assert_ne!(before.orders, after.orders);
     assert!(has(&seen.orders, " purchase ") && has(&seen.orders, " work "));
+    Ok(seen)
+}
+
+fn set_percent(text: &str) -> Option<ByGroup<Change<Decimal>>> {
+    Some(ByGroup::All(Change::Set(factory::decimal(text))))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_23_changed_items_give_the_plan_of_a_changed_database(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "America/New_York").await?;
+    f.demand().await?;
+    let set = |days| Some(ByGroup::All(Change::Set(days)));
+    let items = ItemSettings {
+        safety_stock_days: set(4),
+        order_period_days: set(6),
+        planned_yield_pct: set_percent("80"),
+        scrap_allowance_pct: set_percent("10"),
+        planning_method: Some(ByGroup::All(Change::Set(PlanningChoice::Rop))),
+        fixed_order_qty: Some(ByGroup::All(Change::Percent(factory::decimal("50")))),
+        ..ItemSettings::default()
+    };
+    compare_changed_items(&pool, items).await?;
+    Ok(())
+}
+
+// Test 26 of the whole units.
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_23_whole_items_with_losses_give_the_orders_of_the_database(
+    pool: PgPool,
+) -> TestResult {
+    let f = Factory::new(&pool, "America/New_York").await?;
+    f.demand().await?;
+    // No order multiple may hide a missing rule for whole units.
+    sqlx::raw_sql(
+        "UPDATE unit_of_measure_type SET whole_units = true;
+         UPDATE item_source SET order_multiple = NULL WHERE source_type = 'make';",
+    )
+    .execute(&pool)
+    .await?;
+    let items = ItemSettings {
+        planned_yield_pct: set_percent("95"),
+        scrap_allowance_pct: set_percent("2"),
+        ..ItemSettings::default()
+    };
+    let seen = compare_changed_items(&pool, items).await?;
+    let mut losses = 0;
+    for order in &seen.orders {
+        let words: Vec<_> = order.split(' ').collect();
+        let [start, quantity] = [6, 7].map(|n| words[n].parse::<Decimal>());
+        let (start, quantity) = (start?, quantity?);
+        assert!(start.is_integer() && quantity.is_integer(), "{order}");
+        losses += usize::from(start > quantity);
+    }
+    assert!(losses > 3, "{losses} orders with a planned loss");
+    let mut units = seen.needs.iter().map(|need| need.split(' ').nth(4));
+    assert!(!seen.needs.is_empty());
+    assert!(units.all(|units| units.is_some_and(|units| !units.contains('.'))));
     Ok(())
 }
 

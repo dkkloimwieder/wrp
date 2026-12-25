@@ -12,7 +12,7 @@ use rust_decimal::Decimal;
 use sim_core::events::{
     ChangeRange, Factor, LateOrders, MeanHours, OrderKey, Percent, PercentRange, Range,
     StationStops, TransferKey, part_use_factor, purchase_days_late, run_factor, scrapped_units,
-    setup_factor, station_stop, transfer_days_late,
+    setup_factor, station_stop, transfer_days_late, used_units,
 };
 use sim_core::random::{Distribution, Trial};
 
@@ -290,6 +290,54 @@ fn whole_lots_scrap_the_whole_part_and_sometimes_one_more() {
         assert_eq!(scrapped(n, "10.5"), number("0.525"));
         assert_eq!(scrapped(n, "0.00001"), number("0.000001"));
     }
+}
+
+// Test 23 of the whole units: 4 pumps with one motor each use 2 percent more motors.
+#[test]
+fn whole_parts_use_the_whole_part_and_sometimes_one_more() {
+    let more = factors("1.02", "1.02");
+    let used = |n, whole| {
+        let four = number("4");
+        used_units(TRIAL, pump(n), &["7"], more, four, Decimal::ONE, whole).unwrap()
+    };
+    let five = (0..DRAWS).filter(|&n| {
+        let units = used(n, true);
+        assert!([4, 5].map(Decimal::from).contains(&units), "{units}");
+        units == Decimal::from(5)
+    });
+    // 8 percent, with a tolerance of half a point.
+    assert!(five.count().abs_diff(8_000) < 500);
+    for n in 0..1000 {
+        assert_eq!(used(n, true), used(n, true));
+        assert_eq!(used(n, false), number("4.08"));
+    }
+}
+
+#[test]
+fn whole_units_keep_the_drawn_factor_and_never_fall_with_more_units() {
+    let range = factors("0.9", "1.25");
+    let (half, rate) = (number("0.5"), number("3"));
+    for n in 0..200 {
+        let factor = part_use_factor(TRIAL, pump(n), &["7", "8"], range);
+        let mut last = Decimal::ZERO;
+        for started in (0..40).map(Decimal::from) {
+            let need = started * half;
+            let used =
+                |whole| used_units(TRIAL, pump(n), &["7", "8"], range, need, rate, whole).unwrap();
+            let (exact, units) = (used(false), used(true));
+            assert_eq!(Some(exact), factor.quantity(need, rate));
+            assert!(
+                units == exact.floor() || units == exact.ceil(),
+                "{units}, {exact}"
+            );
+            assert!(units >= last, "{units} after {last}");
+            last = units;
+        }
+    }
+    let one = Decimal::ONE;
+    let bad = |need, rate| used_units(TRIAL, pump(1), &["7"], range, need, rate, true);
+    assert_eq!(bad(-one, one), None);
+    assert_eq!(bad(one, Decimal::ZERO), None);
 }
 
 #[test]

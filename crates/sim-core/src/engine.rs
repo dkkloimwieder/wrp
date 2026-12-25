@@ -334,6 +334,8 @@ pub struct Factory<'a> {
     pub processing_days: &'a BTreeMap<NodeKey, u32>,
     /// Business keys for the random events.
     pub names: &'a Names,
+    /// Items whose quantities are whole numbers of base units.
+    pub whole_items: &'a BTreeSet<ExtKey>,
 }
 
 /// Business keys of items and sites, which give every policy the same random events.
@@ -606,6 +608,7 @@ struct Engine<'a, P> {
     schedule: &'a StaticSchedule,
     processing_days: &'a BTreeMap<NodeKey, u32>,
     names: &'a Names,
+    whole_items: &'a BTreeSet<ExtKey>,
     scope: MaterialScope,
     release: &'a ReleaseRule,
     random: Option<&'a RandomEvents>,
@@ -658,6 +661,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             schedule,
             processing_days,
             names,
+            whole_items,
         } = *factory;
         // PostgreSQL uses the later of two midnights, so the plans do too.
         let midnight = |date| Ok::<_, SimError>(clock.day(date)?.local.start_at);
@@ -721,6 +725,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             schedule,
             processing_days,
             names,
+            whole_items,
             scope: trial.scope,
             release: trial.release,
             random: trial.events,
@@ -1593,13 +1598,14 @@ impl<'a, P: Planner> Engine<'a, P> {
             let line = &job.lines[index];
             let path: Vec<_> = line.path.iter().map(|key| &**key).collect();
             let order = self.order_key(&job.node, job.count)?;
-            let factor = events::part_use_factor(trial, order, &path, range);
             let (numerator, denominator) = self.planner.part_use(job, line)?;
-            let needed = job
-                .start_qty
-                .checked_mul(numerator)
-                .and_then(|units| factor.quantity(units, denominator))
-                .ok_or_else(|| error::arithmetic_overflow("number of used parts"))?;
+            let whole = self.whole_items.contains(&line.node.item_id);
+            let units = job.start_qty.checked_mul(numerator);
+            let needed = units.and_then(|units| {
+                events::used_units(trial, order, &path, range, units, denominator, whole)
+            });
+            let needed =
+                needed.ok_or_else(|| error::arithmetic_overflow("number of used parts"))?;
             if needed != planned {
                 let node = line.node.clone();
                 self.world.set_needed(id, index, needed)?;

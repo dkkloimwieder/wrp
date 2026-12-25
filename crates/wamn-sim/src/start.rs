@@ -392,6 +392,13 @@ async fn read(
                 sites: numbers(costs.names.sites),
             },
             pools,
+            // Every extraction has the same items.
+            whole_items: bases[0]
+                .snapshot
+                .whole_items()
+                .into_iter()
+                .cloned()
+                .collect(),
         });
         let mut conditions = Vec::with_capacity(settings.conditions.len());
         for (condition, demand) in settings.conditions.iter().zip(changes.demands) {

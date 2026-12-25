@@ -37,6 +37,8 @@ pub struct FactoryData {
     pub names: Names,
     /// Business number of each demand pool.
     pub pools: BTreeMap<ExtKey, String>,
+    /// Items whose quantities are whole numbers of base units.
+    pub whole_items: BTreeSet<ExtKey>,
 }
 
 impl FactoryData {
@@ -47,6 +49,7 @@ impl FactoryData {
             schedule: &self.schedule,
             processing_days: &self.processing_days,
             names: &self.names,
+            whole_items: &self.whole_items,
         }
     }
 }

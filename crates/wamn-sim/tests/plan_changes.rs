@@ -56,6 +56,7 @@ async fn compare_start(pool: &PgPool, plant: &PlantSpec) -> TestResult {
     let (a, b) = (&own.factory, &*stored.conditions[0].factory);
     same("names", &a.names, &b.names);
     same("pools", &a.pools, &b.pools);
+    assert_eq!(a.whole_items, b.whole_items);
     same("goods processing", &a.processing_days, &b.processing_days);
     same("operations", &a.schedule.operations, &b.schedule.operations);
     same("days", &a.schedule.local_days, &b.schedule.local_days);
@@ -74,6 +75,16 @@ async fn compare_start(pool: &PgPool, plant: &PlantSpec) -> TestResult {
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_description_of_case_a_equals_its_database(pool: PgPool) -> TestResult {
     compare_start(&pool, &case_a()).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_description_without_whole_units_equals_its_database(pool: PgPool) -> TestResult {
+    let plant = PlantSpec {
+        whole_units: false,
+        ..case_a()
+    };
+    assert_eq!(plant.inputs()?.factory.whole_items.len(), 0);
+    compare_start(&pool, &plant).await
 }
 
 #[sqlx::test(migrations = "../../migrations")]

@@ -667,6 +667,79 @@ async fn a_changed_value_that_mrp_refuses_fails_only_its_policy(pool: PgPool) ->
     Ok(())
 }
 
+/// Somebody can write a fraction with SQL, before or after the type gets whole units.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stored_fraction_of_a_whole_item_stops_the_start_with_its_record(
+    pool: PgPool,
+) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    sqlx::query("UPDATE unit_of_measure_type SET whole_units = true")
+        .execute(&pool)
+        .await?;
+    let answer = check_settings(&pool, &document(4)).await?;
+    assert!(answer.can_start, "{:?}", answer.errors);
+    sqlx::query(
+        "INSERT INTO demand_forecast (id, item_id, site_location_id, demand_pool_id, bucket_date,
+                                      quantity, uom_id)
+         SELECT uuidv7(), i.id, $2, default_demand_pool_id(), $3, 2.5, i.stock_uom_id
+         FROM item i WHERE i.id = $1",
+    )
+    .bind(f.pump)
+    .bind(f.west.site.id)
+    .bind(day(3))
+    .execute(&pool)
+    .await?;
+    let answer = check_settings(&pool, &document(4)).await?;
+    assert!(!answer.can_start);
+    let [text] = &errors(&answer)[..] else {
+        return Err(format!("{:?}", answer.errors).into());
+    };
+    let expected = "quantity is 2.5 for forecast test-pump at test-site on 2026-01-08, but item \
+                    test-pump has whole units";
+    assert!(text.ends_with(expected), "{text}");
+    Ok(())
+}
+
+// Test 24 of the whole units.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_change_that_breaks_whole_units_fails_its_policy_and_names_the_items(
+    pool: PgPool,
+) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    // One started pump with a yield of 99 percent gives no good one.
+    sqlx::raw_sql(
+        "UPDATE unit_of_measure_type SET whole_units = true;
+         UPDATE item_source s SET max_order_qty = 1, yield_pct = 100 FROM item i
+             WHERE i.id = s.item_id AND i.number = 'test-pump';",
+    )
+    .execute(&pool)
+    .await?;
+    let mut settings = document(4);
+    settings["event_variants"] = json!({"assembly_scrap_pct": [{"low": "0", "high": "2"}]});
+    settings["vary"] = json!([
+        {"place": "item_settings", "setting": "planned_yield_pct", "values": [{"set": "99"}]},
+        {"place": "item_settings", "setting": "safety_stock_qty", "group": "finished",
+         "values": [{"set": "10.5"}, {"set": "10"}]}
+    ]);
+    let answer = check_settings(&pool, &settings).await?;
+    assert!(answer.can_start, "{:?}", answer.errors);
+    let cases = answer.cases.as_ref().ok_or("cases")?;
+    let texts: Vec<_> = cases.iter().map(|case| &case.error_message).collect();
+    let [None, Some(no_good), Some(half), None] = texts[..] else {
+        return Err(format!("{texts:?}").into());
+    };
+    let refused = "MRP refuses the changed data for the plan of 2026-01-05: ";
+    for text in [no_good, half] {
+        assert!(text.starts_with(refused), "{text}");
+        assert!(text.contains("test-pump at test-site"), "{text}");
+    }
+    assert!(half.contains("safety_stock_qty is 10.5"), "{half}");
+    assert!(half.contains("has whole units"), "{half}");
+    Ok(())
+}
+
 const NO_SALE: &str =
     "No sale is due on the first simulated day, so the factory has little work then.";
 

@@ -749,7 +749,12 @@ fn reorder_values(
             let period = period.max(replan_days.saturating_mul(2));
             // MRP refuses a quantity of zero, and a very small demand can round to it.
             let units = demand.units(node, period.into())?;
-            let units = units.max(Decimal::new(1, 6));
+            let least = if row.whole_units {
+                Decimal::ONE
+            } else {
+                Decimal::new(1, 6)
+            };
+            let units = units.max(least);
             let bounds = lot_sizing::validate(&purchase.source)?;
             let lot = bounds.split_total(StartQty::new(units))?;
             lot.start.normalize()
@@ -898,6 +903,7 @@ pub fn warnings(
                 kept.insert(name.clone());
             }
             if changes(&own.planned_yield_pct, group)
+                && !row.whole_units
                 && no_multiple.contains(&node)
                 && demand.is_whole(&node.item_id)
             {

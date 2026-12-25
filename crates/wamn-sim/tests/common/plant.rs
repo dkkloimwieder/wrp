@@ -98,12 +98,14 @@ impl<'a> Shop<'a> {
             .await?;
         sqlx::query(
             "WITH family AS (
-                 INSERT INTO unit_of_measure_type (code, name) VALUES ('units', 'Units') RETURNING id
+                 INSERT INTO unit_of_measure_type (code, name, whole_units)
+                 VALUES ('units', 'Units', $2) RETURNING id
              )
              INSERT INTO unit_of_measure (id, uom_type_id, code, name, base, conversion_rate)
              SELECT $1, id, 'each', 'Each', true, 1 FROM family",
         )
         .bind(self.uom)
+        .bind(self.plant.whole_units)
         .execute(self.pool)
         .await?;
         sqlx::query(

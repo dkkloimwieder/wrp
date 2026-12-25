@@ -1,6 +1,8 @@
 //! Random plants with two sites, three stations and three levels.
 
-use mrp_core::{CapacityDay, CapacityInput, CapacityOperation, ExtKey, WorkCenterCapacity};
+use mrp_core::{
+    CapacityDay, CapacityInput, CapacityOperation, ExtKey, SourceType, WorkCenterCapacity,
+};
 use rust_decimal::Decimal;
 use sched_core::material::MaterialScope;
 use sched_core::{ResourceSelector, RunDuration};
@@ -177,6 +179,39 @@ pub fn plant(seed: u64) -> (Plant, Options<'static>) {
         events: None,
     };
     (b.build(opening), options)
+}
+
+/// The plant of a seed with losses, limits for each order and whole units.
+///
+/// Only Q is in kilograms. Each sale has one unit, because the losses need more units of each
+/// part. A small lot can have only half of its units as good ones, so the count of [CLOCK_DAYS]
+/// is no limit here. Use fixed seeds: a run whose orders do not fit into the clock fails.
+pub fn whole_plant(seed: u64) -> (Plant, Options<'static>) {
+    let (mut plant, options) = plant(seed);
+    // Another generator, so the plant stays the one of the seed.
+    let mut c = Choices(Generator::new(!seed));
+    for item in ["A", "B", "C", "D", "P"] {
+        plant.make_whole(&ExtKey(item.into()));
+    }
+    for source in &mut plant.catalog.sources {
+        if source.source_type == SourceType::Make {
+            source.yield_pct = units([100, 99, 95, 80][c.below(4) as usize]);
+        }
+        source.max_order_qty = [None, Some(5), Some(20)][c.below(3) as usize].map(units);
+        source.order_multiple = c.one_in(2).then(|| units(3));
+    }
+    for line in plant
+        .catalog
+        .boms
+        .iter_mut()
+        .flat_map(|bom| &mut bom.components)
+    {
+        line.scrap_allowance_rate = Decimal::new([0, 2, 10][c.below(3) as usize], 2);
+    }
+    for sale in &mut plant.opening.sales {
+        sale.quantity = units(1);
+    }
+    (plant, options)
 }
 
 /// Lets MRP plan with the open hours of the stations. Each station is a work center.

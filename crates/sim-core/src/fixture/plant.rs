@@ -187,6 +187,8 @@ pub struct PlantSpec {
     pub goods: Vec<Good>,
     /// Sales in the order of their numbers.
     pub sales: Vec<SaleSpec>,
+    /// Whether each quantity of every item is a whole number of base units.
+    pub whole_units: bool,
 }
 
 /// Start data of a simulation of a plant with one policy.
@@ -217,6 +219,8 @@ fn position<T>(rows: &[T], what: &str, matches: impl Fn(&T) -> bool) -> usize {
 
 impl PlantSpec {
     /// Starts a plant with one site, a shift of eight hours and work on every day.
+    ///
+    /// All its items have whole units.
     pub fn new(name: &str, days: u32) -> Self {
         Self {
             name: name.to_owned(),
@@ -228,6 +232,7 @@ impl PlantSpec {
             stations: Vec::new(),
             goods: Vec::new(),
             sales: Vec::new(),
+            whole_units: true,
         }
     }
 
@@ -564,7 +569,7 @@ impl PlantSpec {
         ItemPlanningPolicy {
             durable_key: format!("{}\0{}", good.item, self.sites[good.site]),
             item_id: key(Row::Item, self.item(&good.item)),
-            whole_units: false,
+            whole_units: self.whole_units,
             site_location_id: key(Row::Site, good.site),
             planning_method: PlanningMethod::Mrp,
             phantom: false,
@@ -609,7 +614,7 @@ impl PlantSpec {
         ItemSource {
             id: key(Row::Source, n),
             item_id: key(Row::Item, self.item(&good.item)),
-            whole_units: false,
+            whole_units: self.whole_units,
             site_location_id: key(Row::Site, good.site),
             source_type: match good.supply {
                 Supply::Buy => SourceType::Buy,
@@ -761,6 +766,7 @@ impl PlantSpec {
         }
         let items = self.item_names().into_iter().enumerate();
         let sites = self.sites.iter().enumerate();
+        let whole_items = items.clone().filter(|_| self.whole_units);
         Ok(FactoryData {
             clock,
             schedule,
@@ -775,6 +781,7 @@ impl PlantSpec {
                     .collect(),
             },
             pools: BTreeMap::from([(key(Row::Pool, 0), "COMMON".to_owned())]),
+            whole_items: whole_items.map(|(n, _)| key(Row::Item, n)).collect(),
         })
     }
 }

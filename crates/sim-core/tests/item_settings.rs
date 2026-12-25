@@ -10,7 +10,7 @@ use common::random_plant::{DAYS, all_variants, plant as random_plant};
 use common::{Plant, PlantBuilder, step, units};
 use mrp_core::fixture::SnapshotBuilder;
 use mrp_core::{
-    ItemPlanningPolicy, LotSizingRule, NodeKey, PlanningMethod, PoolNodeKey, SourceType,
+    ExtKey, ItemPlanningPolicy, LotSizingRule, NodeKey, PlanningMethod, PoolNodeKey, SourceType,
 };
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -255,6 +255,65 @@ fn days_of_safety_stock_use_the_average_demand() {
     // The allowance gives 24.72 bolts, but nobody buys a part of a bolt.
     assert_eq!((stock("bolt"), stock("grease")), (units(25), dec("1.5")));
     assert_eq!(stock("fixed"), Decimal::ZERO);
+}
+
+// Test 24 of the whole units.
+#[test]
+fn a_whole_item_gets_whole_calculated_quantities() {
+    let grease = |whole: bool, quantity: &str| {
+        shop(|plant| {
+            plant.catalog.boms[0].components[2].quantity_per_unit = dec(quantity);
+            if whole {
+                plant.make_whole(&ExtKey("grease".into()));
+            }
+        })
+    };
+    let stock = |shop: &Shop| {
+        let days = json!({"safety_stock_days": {"set": 3}});
+        change(&shop.plant, days).item("grease").safety_stock_qty
+    };
+    // Two pumps start on each day, so 4.3 units are the need of a day.
+    assert_eq!(stock(&grease(false, "2.15")), dec("12.9"));
+    let shop = grease(true, "2.15");
+    let demand = shop.plant.demand(&settings(SIMULATED, &["base"]));
+    assert_eq!(demand.daily(&key(&shop.grease)), dec("4.3"));
+    assert!(demand.is_whole(&shop.grease.item_id));
+    assert_eq!(stock(&shop), units(13));
+
+    // The vendor needs 4 days and the next plan comes one day later. An order covers 7 days.
+    let rop = json!({"planning_method": {"set": "rop"}});
+    let values = |shop: &Shop| {
+        let changed = change(&shop.plant, rop.clone());
+        let row = changed.item("grease");
+        (row.reorder_point_qty.unwrap(), row.fixed_order_qty.unwrap())
+    };
+    assert_eq!(values(&grease(false, "2.15")), (dec("21.5"), dec("30.1")));
+    assert_eq!(values(&shop), (units(22), units(31)));
+}
+
+#[test]
+fn the_smallest_calculated_order_of_a_whole_item_is_one_unit() {
+    // The frame passes on so little demand that its steel rounds to zero.
+    let order = |whole: bool| {
+        let shop = shop(|plant| {
+            for bom in &mut plant.catalog.boms {
+                bom.components[0].quantity_per_unit = Decimal::new(1, 6);
+            }
+            // The first site buys the steel itself.
+            let steel = plant.catalog.sources.iter_mut();
+            for source in steel.filter(|source| source.item_id.0 == "steel") {
+                source.active = source.source_type == SourceType::Buy;
+                source.site_location_id.0 = "site".into();
+            }
+            if whole {
+                plant.make_whole(&ExtKey("steel".into()));
+            }
+        });
+        let changed = change(&shop.plant, json!({"planning_method": {"set": "rop"}}));
+        changed.item("steel").fixed_order_qty
+    };
+    assert_eq!(order(false), Some(Decimal::new(1, 6)));
+    assert_eq!(order(true), Some(units(1)));
 }
 
 #[test]
@@ -691,13 +750,13 @@ fn a_change_without_an_effect_gives_a_warning() {
 
 #[test]
 fn settings_that_act_less_than_expected_give_a_warning() {
-    let shop = shop(|plant| {
+    let mut shop = shop(|plant| {
         for row in &mut plant.catalog.policies {
             row.durable_key = format!("{}\0{}", row.item_id.0, row.site_location_id.0);
         }
         plant.catalog.policies[3].planning_time_fence_days = 5;
     });
-    let warnings = |items: Value| {
+    let warnings = |shop: &Shop, items: Value| {
         let base = ("base", json!({}));
         let mut run = run_settings(&[base, ("changed", items)]);
         let range = || vec![Range::normal(units(0), units(5))];
@@ -711,7 +770,7 @@ fn settings_that_act_less_than_expected_give_a_warning() {
                  bolt at site.";
     let early = json!({"order_early_days": {"set": 2}, "safety_stock_qty": {"percent": "10"}});
     assert_eq!(
-        warnings(early),
+        warnings(&shop, early),
         [
             fence,
             "2 items have a reorder point, so Order early has no effect on them. Use a safety \
@@ -724,17 +783,27 @@ fn settings_that_act_less_than_expected_give_a_warning() {
     let points = json!({
         "safety_stock_qty": {"set": "5"}, "reorder_point_qty": {"set": "20"}
     });
-    assert_eq!(warnings(points), [fence]);
+    assert_eq!(warnings(&shop, points), [fence]);
     assert_eq!(
-        warnings(json!({"planned_yield_pct": {"set": "85"}})),
+        warnings(&shop, json!({"planned_yield_pct": {"set": "85"}})),
         [
             fence,
             "2 items are used in whole units but have no order multiple, so a changed yield can \
              start a part of a unit: frame at site, pump at site.",
         ]
     );
+    // MRP plans only whole pumps, so nobody can start a part of one.
+    shop.plant.make_whole(&ExtKey("pump".into()));
     assert_eq!(
-        warnings(json!({"planning_method": {"set": "rop"}})),
+        warnings(&shop, json!({"planned_yield_pct": {"set": "85"}})),
+        [
+            fence,
+            "1 item is used in whole units but has no order multiple, so a changed yield can \
+             start a part of a unit: frame at site.",
+        ]
+    );
+    assert_eq!(
+        warnings(&shop, json!({"planning_method": {"set": "rop"}})),
         [
             fence,
             "A plan knows all sales from the start. This helps the policies that plan by need, so \
@@ -742,7 +811,7 @@ fn settings_that_act_less_than_expected_give_a_warning() {
         ]
     );
     // Without item settings there is nothing to say.
-    assert_eq!(warnings(json!({})), Vec::<String>::new());
+    assert_eq!(warnings(&shop, json!({})), Vec::<String>::new());
 }
 
 fn simulate(data: &StartData) -> sim_core::result::SimulationResult {

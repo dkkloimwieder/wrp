@@ -324,6 +324,22 @@ impl Plant {
         World::new(opening).unwrap()
     }
 
+    /// Gives an item whole units at every site.
+    pub fn make_whole(&mut self, item: &ExtKey) {
+        let policies = self.catalog.policies.iter_mut();
+        for row in policies.filter(|row| row.item_id == *item) {
+            row.whole_units = true;
+        }
+        let sources = self.catalog.sources.iter_mut();
+        for row in sources.filter(|row| row.item_id == *item) {
+            row.whole_units = true;
+        }
+    }
+
+    pub fn whole_items(&self) -> BTreeSet<ExtKey> {
+        self.catalog.whole_items().into_iter().cloned().collect()
+    }
+
     pub fn midnight(&self, date: NaiveDate) -> SchedTime {
         self.clock.day(date).unwrap().local.start_at
     }
@@ -344,12 +360,14 @@ impl Plant {
             .map(date);
         let schedule_dates: Vec<_> = schedule_dates.collect();
         let release = ReleaseRule::new(&policy_of(options), &self.catalog);
+        let whole_items = self.whole_items();
         simulate(
             &Factory {
                 clock: &self.clock,
                 schedule: &self.schedule,
                 processing_days: &self.processing_days,
                 names: &self.names,
+                whole_items: &whole_items,
             },
             &TrialPlan {
                 scope: options.scope,
@@ -403,6 +421,7 @@ impl Plant {
                 processing_days: self.processing_days.clone(),
                 names: self.names.clone(),
                 pools: BTreeMap::from([(ExtKey("common".into()), "COMMON".into())]),
+                whole_items: self.whole_items(),
             },
             policy: policy_of(options),
         }
@@ -422,7 +441,10 @@ impl Plant {
             plans: Vec::new(),
             schedules: Vec::new(),
         };
-        let mut log = Log::default();
+        let mut log = Log {
+            whole_items: self.whole_items(),
+            ..Log::default()
+        };
         let world = self.run_with(options, &mut planner, &mut log).unwrap();
         world.check();
         let Keeper {
@@ -751,6 +773,47 @@ pub struct Log {
     pub taken: Vec<(SchedTime, JobId, Parts)>,
     pub finished: Vec<(SchedTime, JobId, Job, Decimal)>,
     pub stops: Vec<(sched_core::ExtKey, SchedTime, SchedTime)>,
+    /// Items that must never have a part of a unit.
+    pub whole_items: BTreeSet<ExtKey>,
+}
+
+/// Checks that these items have only whole units everywhere in the factory.
+fn check_whole(world: &World, items: &BTreeSet<ExtKey>) {
+    let mut rows: Vec<(&str, &PoolNodeKey, Decimal)> = Vec::new();
+    for (node, balance) in world.stock().iter() {
+        rows.push(("stock", node, balance.usable()));
+        rows.push(("stock in processing", node, balance.processing()));
+    }
+    let lots = world.processing().values();
+    rows.extend(lots.map(|lot| ("processing", &*lot.node, lot.quantity)));
+    for lot in world.lots().values() {
+        rows.push(("started units of a lot", &lot.node, lot.start_qty));
+        rows.push(("lot", &lot.node, lot.quantity));
+        let lines = lot.lines.iter();
+        rows.extend(lines.map(|line| ("part of a lot", &*line.node, line.quantity)));
+    }
+    let purchases = world.purchases().values();
+    rows.extend(purchases.map(|row| ("purchase", &*row.node, row.quantity)));
+    let ordered = world.ordered().values();
+    rows.extend(ordered.map(|row| ("ordered transfer", &*row.node, row.quantity)));
+    let transfers = world.transfers().values();
+    rows.extend(transfers.map(|row| ("transfer", &*row.node, row.quantity)));
+    for job in world.jobs().values() {
+        rows.push(("started units of a job", &job.node, job.start_qty));
+        rows.push(("job", &job.node, job.quantity));
+        for line in &job.lines {
+            rows.push(("planned part of a job", &line.node, line.planned));
+            rows.push(("part of a job", &line.node, line.needed));
+        }
+    }
+    for (_, need) in world.assignments().needs() {
+        rows.push(("need", need.node(), need.open()));
+        rows.push(("reserved units", need.node(), need.reserved()));
+    }
+    for (what, node, units) in rows {
+        let whole = units.fract().is_zero() || !items.contains(&node.item_id);
+        assert!(whole, "{what} of {node:?}: {units}");
+    }
 }
 
 impl Log {
@@ -771,8 +834,14 @@ impl Observer for Log {
         Ok(())
     }
 
-    fn planned(&mut self, _: &World) {
+    fn planned(&mut self, world: &World) {
         self.plans.push(self.now());
+        check_whole(world, &self.whole_items);
+    }
+
+    fn check(&self, world: &World) -> Result<(), SimError> {
+        check_whole(world, &self.whole_items);
+        Ok(())
     }
 
     fn place_purchase(

@@ -13,7 +13,8 @@ const STACK: &str = "\n   0: ";
 
 /// Business number of each record that an error can name.
 ///
-/// A source has no number, so its item, its site and its origin describe it.
+/// A source has no number, so its item, its site and its origin describe it. The item, the
+/// site and the date describe a forecast.
 const NUMBERS: &str = "
     SELECT id, number FROM item WHERE id = ANY($1)
     UNION ALL SELECT id, number FROM location WHERE id = ANY($1)
@@ -32,6 +33,11 @@ const NUMBERS: &str = "
     UNION ALL SELECT id, number FROM purchase_order_line_release WHERE id = ANY($1)
     UNION ALL SELECT id, number FROM sales_order_line WHERE id = ANY($1)
     UNION ALL SELECT id, number FROM sales_order_line_release WHERE id = ANY($1)
+    UNION ALL
+    SELECT f.id, i.number || ' at ' || l.number || ' on ' || to_char(f.bucket_date, 'YYYY-MM-DD')
+    FROM demand_forecast f JOIN item i ON i.id = f.item_id
+    JOIN location l ON l.id = f.site_location_id
+    WHERE f.id = ANY($1)
     UNION ALL
     SELECT s.id, i.number || ' at ' || l.number || CASE s.source_type
                WHEN 'make' THEN ' (make with BOM ' || b.number || ')'

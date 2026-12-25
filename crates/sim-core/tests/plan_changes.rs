@@ -260,6 +260,33 @@ fn row_01_case_d_keeps_its_plan() -> TestResult {
     keeps_its_plan(&case_d())
 }
 
+/// Test 25 of the whole units. All quantities of the cases are whole and nothing is lost, so
+/// the flag changes nothing. The tests above run the same cases with the flag.
+#[test]
+fn whole_units_do_not_change_a_plant_with_whole_quantities() -> TestResult {
+    for plant in [case_a(), case_b(), case_c(), case_d()] {
+        assert!(plant.whole_units);
+        let other = PlantSpec {
+            whole_units: false,
+            ..plant.clone()
+        };
+        assert_eq!(other.inputs()?.factory.whole_items.len(), 0);
+        assert!(plant.inputs()?.factory.whole_items.len() > 2);
+        let weekly = Days {
+            replan: 7,
+            ..daily(7)
+        };
+        for days in [daily(0), daily(7), weekly] {
+            let (whole, plain) = (run(&plant, days)?, run(&other, days)?);
+            let name = &plant.name;
+            assert!(whole.inputs[0].policies.iter().all(|row| row.whole_units));
+            assert_eq!(whole.days, plain.days, "case {name}, {days:?}");
+            assert_eq!(whole.world, plain.world, "case {name}, {days:?}");
+        }
+    }
+    Ok(())
+}
+
 /// The first lot is in the window and the second one is not. Both belong to one group, so
 /// both become jobs together, and the next plan has nothing to change.
 #[test]

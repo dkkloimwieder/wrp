@@ -457,8 +457,47 @@ pub fn part_use_factor(
     path: &[&str],
     range: ChangeRange,
 ) -> Factor {
+    draw_part_use(trial, job, path, range).0
+}
+
+/// Returns the factor of a part and the generator after its draw.
+fn draw_part_use(
+    trial: Trial,
+    job: OrderKey<'_>,
+    path: &[&str],
+    range: ChangeRange,
+) -> (Factor, Generator) {
     let texts = [&[job.item, job.site], path].concat();
-    factor(trial, EventType::PartUse, &texts, job.number, 0, range)
+    let mut generator = draw(trial, EventType::PartUse, &texts, job.number, 0);
+    let factor = Factor(range.0.draw(&mut generator));
+    (factor, generator)
+}
+
+/// Returns the units of one part that a job really uses.
+///
+/// The value is the one of [Factor::quantity] with the factor of [part_use_factor]. If the
+/// part is `whole`, the use is a whole number: the whole part of the value, and one more unit
+/// with a probability equal to the fraction. More units of the job never use fewer parts.
+///
+/// Returns `None` in the same cases as [Factor::quantity].
+#[must_use]
+pub fn used_units(
+    trial: Trial,
+    job: OrderKey<'_>,
+    path: &[&str],
+    range: ChangeRange,
+    numerator: Decimal,
+    denominator: Decimal,
+    whole: bool,
+) -> Option<Decimal> {
+    let (factor, mut generator) = draw_part_use(trial, job, path, range);
+    let exact = factor.quantity(numerator, denominator)?;
+    if !whole {
+        return Some(exact);
+    }
+    let rest = u64::try_from(exact.fract() * Decimal::from(MICROS)).ok()?;
+    let more = u8::from(generator.chance(rest, MICROS));
+    exact.trunc().checked_add(more.into())
 }
 
 fn factor(
