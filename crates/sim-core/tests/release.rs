@@ -154,6 +154,37 @@ fn row_09_waiting_jobs_never_change_their_order() {
     assert!(compared > 1_000, "{compared}");
 }
 
+/// The only known reason for a changed plan without an event: a need is over before its
+/// order can become real. All needs up to today are then one group.
+#[test]
+fn needs_that_are_over_join_the_needs_of_today() {
+    let ordered = |closed: &[u32]| {
+        let mut b = PlantBuilder::new(60);
+        b.first_site(closed, 0);
+        let p = b.item("P");
+        b.catalog.buy(&p, 0);
+        let plant = b.build(Opening {
+            sales: vec![sale("1", &p, 1, 0), sale("2", &p, 2, 1)],
+            ..Opening::default()
+        });
+        let run = plant.run(&Options {
+            days: 2,
+            release_days: 7,
+            ..Options::default()
+        });
+        let lots = |day: usize| -> Vec<_> {
+            let lots = run.plan_of(day).plan.lots.iter();
+            lots.map(|lot| (lot.quantity, lot.release_date)).collect()
+        };
+        (lots(0), lots(1))
+    };
+    let row = |quantity, day| (units(quantity), date(day));
+    // The first purchase goes out on day 0, so the second one stays alone.
+    assert_eq!(ordered(&[]), (vec![row(1, 0), row(2, 1)], vec![row(2, 1)]));
+    // The site is closed on day 0, so nothing can go out before the next plan.
+    assert_eq!(ordered(&[0]), (vec![row(1, 1), row(2, 1)], vec![row(3, 1)]));
+}
+
 fn origin(plan_date: u32, plan_release: u32, trigger_type: TriggerType) -> LotOrigin {
     LotOrigin {
         plan_date: date(plan_date),

@@ -9,8 +9,10 @@ use std::collections::BTreeMap;
 use mrp_core::{PlanHistory, PlanningSnapshot, plan_compact};
 use sim_core::fixture::changes::{Change, Field, PlanView, Progress, all_changes, changes, table};
 use sim_core::fixture::follow::{Followed, follow, view_alone};
-use sim_core::fixture::plant::{PlantSpec, case_a, case_b, case_c, case_d};
+use sim_core::fixture::plant::{PlantInputs, PlantSpec, case_a, case_b, case_c, case_d};
 use sim_core::fixture::{DAY_S, date, midnight};
+
+mod plain;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -31,12 +33,18 @@ const fn daily(release: u32) -> Days {
     }
 }
 
+impl Days {
+    fn set(self, inputs: &mut PlantInputs) {
+        let policy = &mut inputs.settings.policies[0];
+        policy.replan_days = self.replan;
+        policy.schedule_days = Some(self.schedule);
+        policy.release_days = Some(self.release);
+    }
+}
+
 fn run(plant: &PlantSpec, days: Days) -> TestResult<Followed> {
     let mut inputs = plant.inputs()?;
-    let policy = &mut inputs.settings.policies[0];
-    policy.replan_days = days.replan;
-    policy.schedule_days = Some(days.schedule);
-    policy.release_days = Some(days.release);
+    days.set(&mut inputs);
     Ok(follow(&inputs, &plant.sale_names())?)
 }
 
@@ -106,6 +114,25 @@ fn group() -> PlantSpec {
     plant
 }
 
+/// A small group that does not fit into the release window.
+///
+/// The fans and the pumps share the bench, and both need motors on several days. So the
+/// window cuts the group of the motors.
+fn long_group() -> PlantSpec {
+    let mut plant = PlantSpec::new("long group", 24);
+    plant.workday_mask = 0b001_1111;
+    plant.combine_days = 7;
+    plant.station("mill", "main");
+    plant.station("bench", "main");
+    plant.buy("wire", "main", 5);
+    plant.make("motor", "main", 4, &[("mill", 4)], &[("wire", 3, 0)]);
+    plant.make("pump", "main", 4, &[("bench", 4)], &[("motor", 1, 0)]);
+    plant.make("fan", "main", 4, &[("bench", 4)], &[("motor", 1, 0)]);
+    plant.sale("fan", 13, 19);
+    plant.sale("pump", 17, 21);
+    plant
+}
+
 /// Case C with a group for each day of a need.
 fn case_c_without_groups() -> PlantSpec {
     let mut plant = case_c();
@@ -137,15 +164,40 @@ fn one_plan_can_be_done_in_time() -> TestResult {
     Ok(())
 }
 
+/// The machine has no free hour in the days before the need of the later pumps, so the lots
+/// of four items need a fixed order there. A plant with more room would prove less.
 #[test]
-fn case_c_uses_about_70_percent_of_its_hours() -> TestResult {
+fn case_b_has_at_least_twelve_full_days_in_a_row() -> TestResult {
+    let plant = case_b();
+    let run = run_once(&plant)?;
+    let mut work = BTreeMap::<_, i64>::new();
+    for order in &run.days[0].view.planned {
+        for ((_, day), seconds) in &order.hours {
+            *work.entry(*day).or_default() += seconds;
+        }
+    }
+    let shift = i64::from(plant.shift.1 - plant.shift.0) * 3_600;
+    let (mut row, mut longest) = (0, 0);
+    for day in 0..plant.days {
+        let full = work.get(&date(day)) == Some(&shift);
+        row = if full { row + 1 } else { 0 };
+        longest = longest.max(row);
+    }
+    assert!(longest >= 12, "{longest}: {work:?}");
+    Ok(())
+}
+
+#[test]
+fn case_c_uses_64_percent_of_its_hours() -> TestResult {
     let plant = case_c();
     assert_eq!((plant.stations.len(), plant.sales.len()), (3, 10));
     let run = run_once(&plant)?;
-    // The steel comes after ten working days, so no work can begin before day 14.
+    // The steel comes after ten working days, so no work can begin before day 14. The count
+    // began on the first day with work before. MRP now works later, so this day is later and
+    // the same work gives 82 percent. The new count does not depend on the plan.
     let load = load(&plant, &run.days[0].view, 14);
     assert_eq!(load.len(), 3);
-    assert!(load.values().all(|pct| (60..=75).contains(pct)), "{load:?}");
+    assert!(load.values().all(|pct| *pct == 64), "{load:?}");
     Ok(())
 }
 
@@ -167,6 +219,11 @@ fn keeps_its_plan(plant: &PlantSpec) -> TestResult {
         let run = run(plant, days)?;
         assert_eq!(differences(plant, &run), [], "{days:?}");
         assert_eq!(late_sales(plant, &run), [], "{days:?}");
+        let mut inputs = plant.inputs()?;
+        days.set(&mut inputs);
+        let plain = plain::compare(&inputs, true)?;
+        assert_eq!(plain.faults, [""; 0], "{days:?}");
+        assert!(plain.compared > 0, "{days:?}");
         // The same days as with one plan at the start.
         assert_eq!(shipping_days(&run), once, "{days:?}");
         // The check had something to compare: orders that waited and orders that became real.
@@ -209,6 +266,19 @@ fn a_group_keeps_its_plan_with_a_release_seven_days_ahead() -> TestResult {
     keeps_its_plan(&group())
 }
 
+/// The group does not fit into the window. If only the lots inside the window become jobs, the
+/// rest of the group gets other lots in the next plan.
+#[test]
+fn a_group_that_the_window_cuts_goes_out_as_a_whole() -> TestResult {
+    let plant = long_group();
+    keeps_its_plan(&plant)?;
+    let mut inputs = plant.inputs()?;
+    daily(7).set(&mut inputs);
+    let cut = plain::compare(&inputs, false)?;
+    assert!(!cut.faults.is_empty());
+    Ok(())
+}
+
 /// The first pump starts on day 11. After that, the motor has its next need after the ring.
 #[test]
 fn row_02_the_motor_of_case_b_keeps_its_later_lots_on_the_same_days() -> TestResult {
@@ -229,11 +299,9 @@ fn row_02_the_motor_of_case_b_keeps_its_later_lots_on_the_same_days() -> TestRes
     Ok(())
 }
 
-/// Without the history, MRP forms other groups and lots. So the check can find a difference.
-#[test]
-fn the_plan_of_case_c_needs_its_history() -> TestResult {
-    let plant = case_c();
-    let run = run(&plant, daily(7))?;
+/// Counts the plans that change if MRP does not get the history.
+fn plans_that_need_the_history(plant: &PlantSpec) -> TestResult<usize> {
+    let run = run(plant, daily(7))?;
     let inputs = plant.inputs()?;
     let sales = plant.sale_names();
     let mut different = 0;
@@ -256,7 +324,16 @@ fn the_plan_of_case_c_needs_its_history() -> TestResult {
         let found = changes(&before.view, &view(&without)?, &after.progress);
         different += usize::from(planned(found));
     }
-    assert!(different > 5, "{different}");
+    Ok(different)
+}
+
+/// Without the history, MRP forms other groups and lots. So the check can find a difference.
+#[test]
+fn the_plans_need_the_history() -> TestResult {
+    let case_c = plans_that_need_the_history(&case_c())?;
+    assert!(case_c > 5, "{case_c}");
+    let group = plans_that_need_the_history(&long_group())?;
+    assert!(group > 0, "{group}");
     Ok(())
 }
 

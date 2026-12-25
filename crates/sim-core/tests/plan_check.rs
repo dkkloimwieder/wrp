@@ -346,10 +346,27 @@ fn a_released_order_keeps_item_quantity_parts_and_due_date() {
     let released = progress(&[("1", "WO-1")], &[]);
     assert_eq!(changes(&before, &after.view(), &released), []);
 
-    // New planned dates of released work are no difference. The due date is one.
-    after.released[0].release_date = date(3);
-    after.released[0].receipt_date = date(4);
-    assert_eq!(changes(&before, &after.view(), &released), []);
+    // The source, the site and the dates come from the plan that released the order.
+    type Change = fn(&mut OrderView);
+    let others: [(Field, Change); 4] = [
+        (Field::Source, |row| row.source = "other".to_owned()),
+        (Field::Item, |row| row.place.1 = "east".to_owned()),
+        (Field::Release, |row| row.release_date = date(3)),
+        (Field::Receipt, |row| row.receipt_date = date(4)),
+    ];
+    for (field, change) in others {
+        let mut other = after.clone();
+        change(&mut other.released[0]);
+        let found = changes(&before, &other.view(), &released);
+        let fields: Vec<_> = found.iter().map(|row| row.field).collect();
+        assert_eq!(fields, [field]);
+        // A purchase of a group can go out before its own release date.
+        let mut purchase = (before.clone(), other);
+        purchase.0.planned[0].order_type = OrderType::Purchase;
+        purchase.1.released[0].order_type = OrderType::Purchase;
+        let found = changes(&purchase.0, &purchase.1.view(), &released);
+        assert_eq!(found.is_empty(), field == Field::Release);
+    }
     let order = &mut after.released[0];
     order.quantity = 4.into();
     order.due_at = date(12).into();

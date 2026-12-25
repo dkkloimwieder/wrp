@@ -72,7 +72,7 @@ pub fn follow_with(
         seen: &seen,
         progress: &progress,
         open: None,
-        receipts: BTreeMap::new(),
+        transfers: BTreeMap::new(),
         days: Vec::new(),
         inputs: Vec::new(),
     };
@@ -276,11 +276,11 @@ impl Names<'_> {
         NaiveDateTime::from(self.plant.settings.start_date) + TimeDelta::seconds(at.0)
     }
 
-    // `receipts` has the planned receipt of each transfer that left.
+    // `dates` has the planned dates of each transfer that left.
     fn released(
         &self,
         world: &World,
-        receipts: &BTreeMap<TransferId, NaiveDate>,
+        dates: &BTreeMap<TransferId, (NaiveDate, NaiveDate)>,
     ) -> Result<Vec<OrderView>, SimError> {
         let mut rows = Vec::new();
         for (id, job) in world.jobs() {
@@ -324,13 +324,16 @@ impl Names<'_> {
         }
         for (id, row) in world.transfers() {
             // A late departure moves the promise, but not the order.
-            let promised = self.time(row.promised_arrival_at).date();
-            let receipt_date = receipts.get(id).copied().unwrap_or(promised);
+            let real = || {
+                let day = |at| self.time(at).date();
+                (day(row.dispatched_at), day(row.promised_arrival_at))
+            };
+            let (release_date, receipt_date) = dates.get(id).copied().unwrap_or_else(real);
             rows.push(OrderView {
                 order_type: OrderType::Transfer,
                 source: row.item_source_id.0.clone(),
                 quantity: row.quantity,
-                release_date: self.time(row.dispatched_at).date(),
+                release_date,
                 receipt_date,
                 due_at: receipt_date.into(),
                 ..self.moving(SupplyKey::Transfer(*id), &row.node)?
@@ -390,7 +393,7 @@ struct Follower<'a> {
     seen: &'a RefCell<Seen>,
     progress: &'a RefCell<Progress>,
     open: Option<Open>,
-    receipts: BTreeMap<TransferId, NaiveDate>,
+    transfers: BTreeMap<TransferId, (NaiveDate, NaiveDate)>,
     days: Vec<Day>,
     inputs: Vec<PlanningSnapshot>,
 }
@@ -411,10 +414,21 @@ impl Planner for Follower<'_> {
         world: &World,
     ) -> Result<NewPlan, SimError> {
         let plan = self.planner.plan(date, now, world)?;
+        let mut seen = self.seen.take();
+        // The due time of the planned lot and not the one of its later job, so the next plan
+        // shows whether the release kept it.
+        let due = plan.lots.iter();
+        let due = due.filter_map(|lot| Some((planned(lot.id), lot.due_at?)));
+        let due: BTreeMap<_, _> = due.collect();
+        for row in &mut seen.planned {
+            if let Some(due) = due.get(&row.id) {
+                row.due_at = self.names.time(*due);
+            }
+        }
         self.open = Some(Open {
             date,
-            seen: self.seen.take(),
-            released: self.names.released(world, &self.receipts)?,
+            seen,
+            released: self.names.released(world, &self.transfers)?,
             progress: self.progress.take(),
         });
         Ok(plan)
@@ -428,11 +442,11 @@ impl Planner for Follower<'_> {
     ) -> Result<Schedule, SimError> {
         let answer = self.planner.schedule(date, now, world)?;
         let ordered = world.ordered().iter();
-        self.receipts
-            .extend(ordered.map(|(id, row)| (*id, row.receipt_date)));
+        self.transfers
+            .extend(ordered.map(|(id, row)| (*id, (row.release_date, row.receipt_date))));
         let schedule = self.seen.borrow_mut().schedule.take();
         // A day with only a schedule has no new plan to compare.
-        let Some(mut open) = self.open.take() else {
+        let Some(open) = self.open.take() else {
             return Ok(answer);
         };
         // The factory can release orders between the plan and its schedule. The view of the
@@ -447,16 +461,6 @@ impl Planner for Follower<'_> {
             let id = real(order);
             old.get(id.as_str()).map_or(id, |old| (*old).to_owned())
         };
-        let lots = world.lots().values();
-        let lots = lots.filter_map(|lot| Some((planned(lot.id), lot.due_at?)));
-        let jobs = world.jobs().iter();
-        let jobs = jobs.map(|(id, job)| (name(SupplyKey::Job(*id)), job.due_at));
-        let due: BTreeMap<_, _> = lots.chain(jobs).collect();
-        for row in &mut open.seen.planned {
-            if let Some(due) = due.get(&row.id) {
-                row.due_at = self.names.time(*due);
-            }
-        }
         let mut orders = schedule.map(|input| input.orders).unwrap_or_default();
         // The same order as in the scheduler with the due date rule.
         orders.sort_by(|a, b| (a.due_at, &a.durable_key).cmp(&(b.due_at, &b.durable_key)));

@@ -15,6 +15,8 @@ use sim_core::fixture::plant::{PlantInputs, PlantSpec};
 use sim_core::random::Generator;
 use sim_core::settings::{CombineDays, ReleasedWorkDates};
 
+mod plain;
+
 struct Choices(Generator);
 
 impl Choices {
@@ -161,7 +163,7 @@ fn lots(
 /// PLANTS sets another number of plants.
 #[test]
 fn row_15_random_plants_keep_their_plans() {
-    let (mut plans, mut orders, mut moved) = (0, 0, 0);
+    let (mut plans, mut orders, mut moved, mut compared) = (0, 0, 0, 0);
     let plants = std::env::var("PLANTS").map_or(30, |text| text.parse().unwrap());
     let mut reasons = BTreeMap::<Reason, usize>::new();
     let mut wrong = Vec::new();
@@ -189,6 +191,11 @@ fn row_15_random_plants_keep_their_plans() {
                 );
             }
         }
+        if inputs.settings.policies[0].released_work_dates == Some(ReleasedWorkDates::Planned) {
+            let plain = plain::compare(&inputs, true).unwrap();
+            assert_eq!(plain.faults, [""; 0], "{seed}");
+            compared += plain.compared;
+        }
         for change in &found {
             *reasons.entry(change.root).or_default() += 1;
         }
@@ -209,5 +216,6 @@ fn row_15_random_plants_keep_their_plans() {
     for row in &wrong {
         println!("{row}");
     }
+    assert!(compared > 0);
     assert!(wrong.is_empty(), "{} of {plants} plants", wrong.len());
 }

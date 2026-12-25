@@ -4,8 +4,9 @@
 //!
 //! - An order that was not released and is still not released keeps its source, quantity,
 //!   release date and receipt date.
-//! - A released order keeps its item, quantity, parts and due date. This starts with the
-//!   planned order that became real.
+//! - A released order keeps its item, site, source, quantity, parts, release date, receipt
+//!   date and due time. This starts with the planned order that became real. Only the release
+//!   date of a purchase can change, because the purchases of a group go out together.
 //! - The waiting work keeps its order by priority.
 //!
 //! # How an order finds itself in the next run
@@ -278,7 +279,7 @@ pub struct Progress {
 /// Value that changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Field {
-    /// Item of a released order.
+    /// Item or site of a released order.
     Item,
     /// Source of an order.
     Source,
@@ -466,6 +467,7 @@ impl<'a> Check<'a> {
         for order in &self.after.released {
             open.insert(&order.id, order);
         }
+        let place = |order: &OrderView| format!("{}@{}", order.place.0, order.place.1);
         let real = self.before.released.iter().map(|order| (order, &order.id));
         let became = self.before.planned.iter();
         let became = became.filter_map(|order| Some((order, progress.released.get(&order.id)?)));
@@ -480,12 +482,24 @@ impl<'a> Check<'a> {
             };
             self.partners.insert(&old.id, &new.id);
             for (field, a, b) in [
-                (Field::Item, old.place.0.clone(), new.place.0.clone()),
+                (Field::Item, place(old), place(new)),
+                (Field::Source, old.source.clone(), new.source.clone()),
                 (Field::Quantity, units(old), units(new)),
                 (Field::Parts, parts(old), parts(new)),
+                (
+                    Field::Release,
+                    old.release_date.to_string(),
+                    new.release_date.to_string(),
+                ),
+                (
+                    Field::Receipt,
+                    old.receipt_date.to_string(),
+                    new.receipt_date.to_string(),
+                ),
                 (Field::Due, old.due_at.to_string(), new.due_at.to_string()),
             ] {
-                if a != b {
+                let early = field == Field::Release && new.order_type == OrderType::Purchase;
+                if a != b && !early {
                     let why = Why::new(Reason::Unknown, "a released order must not change");
                     self.add(new, field, (a, b), why);
                 }
