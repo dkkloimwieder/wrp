@@ -78,7 +78,7 @@ fn event_variants() -> Value {
     }
     let mut events = nullable(object(events, &[]));
     events["description"] = json!(
-        "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. Several variants of one event are not possible yet."
+        "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. With several variants, each combination of the variants of all events is one condition, and each policy runs in each condition. Policies multiplied by conditions is at most 50."
     );
     events
 }
@@ -182,7 +182,7 @@ fn settings() -> Value {
         json!("The policies to compare. The first one is the base of the comparison.");
     let mut conditions = nullable(array(object(condition(), &["name"])));
     conditions["description"] = json!(
-        "The world outside of the policies. Each policy runs in each condition. Omitted, null or an empty list means one condition with the stored data. Own conditions are not possible yet."
+        "The world outside of the policies. Each policy runs in each condition. Omitted, null or an empty list means one condition with the stored data. A start refuses every change of the stored data, because it is not built yet."
     );
     let mut vary = nullable(array(object(
         json!({

@@ -9,9 +9,10 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
+use wamn_sim::metric::{MetricFilters, MetricRequest, read_metrics};
 use wamn_sim::{
-    CheckAnswer, Error, RunStatus, StartedRun, check_settings, format_check, last_speed,
-    parse_settings, read_record, read_run, start_run,
+    CheckAnswer, Error, RunStatus, StartedRun, check_settings, format_check, format_run,
+    last_speed, parse_settings, read_record, read_run, start_run,
 };
 
 fn document(days: u32) -> Value {
@@ -440,5 +441,83 @@ async fn the_row_limit_of_a_plan_has_no_effect(pool: PgPool) -> TestResult {
         results.push(read_run(&pool, id).await?.results);
     }
     assert_eq!(results[0], results[1]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_combination_of_the_event_variants_is_a_condition(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut settings = document(12);
+    settings["trials"] = json!(2);
+    settings["event_variants"] = json!({
+        "run_time_pct": [{"low": "0", "high": "0"}, {"low": "900", "high": "900"}],
+        "setup_time_pct": [{"low": "-10", "high": "10"}]
+    });
+    settings["vary"] = json!([vary("max_days_early", json!([-1]))]);
+    let answer = check_settings(&pool, &settings).await?;
+    assert!(answer.can_start, "{:?}", answer.errors);
+    let expected = ["Random run time: 0 %", "Random run time: +900 %"];
+    assert_eq!(names(&answer.conditions), expected);
+    assert_eq!(answer.conditions[1]["event_variants"]["run_time_pct"], 2);
+    assert_eq!(answer.conditions[1]["event_variants"]["setup_time_pct"], 1);
+    assert_eq!((answer.trials, answer.replans), (Some(8), Some(96)));
+
+    let id = complete(&pool, &settings).await?;
+    let stored = read_run(&pool, id).await?;
+    let record = &stored.record;
+    assert_eq!((record.trials_done, record.replans_done), (8, 96));
+    let varied: Vec<_> = record.varied_conditions().into_iter().collect();
+    assert_eq!(varied, ["event_variants.run_time_pct"]);
+    let results = stored.results.as_ref().ok_or("results")?;
+    let of: Vec<_> = results
+        .iter()
+        .map(|row| (&*row.policy, &*row.condition, row.trials().len()))
+        .collect();
+    let policies = ["base", "Early start: -1"];
+    let all = policies.map(|policy| expected.map(|condition| (policy, condition, 2)));
+    assert_eq!(of, all.concat());
+    // Ten times the run time needs more hours and leaves more lines open.
+    let [quick, slow] = [0, 1].map(|index| &results[index].trials()[0]);
+    assert!(slow.lines_on_time < quick.lines_on_time, "{slow:?}");
+
+    // Each table has the rows of both conditions, and the text names both.
+    for table in [
+        "sim_result",
+        "sim_item_cost",
+        "sim_daily",
+        "sim_site_daily",
+        "sim_line_result",
+        "sim_item_stock",
+    ] {
+        let sql =
+            format!("SELECT DISTINCT policy_number, condition_number FROM {table} ORDER BY 1, 2");
+        let numbers: Vec<(i32, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&pool)
+            .await?;
+        assert_eq!(numbers, [(1, 1), (1, 2), (2, 1), (2, 2)], "{table}");
+    }
+    let text = format_run(&stored);
+    assert!(text.contains("base / Random run time: +900 %"), "{text}");
+    let request = MetricRequest {
+        metrics: vec!["lines_on_time".into()],
+        by: vec!["condition".into()],
+        filters: MetricFilters {
+            policy: Some([1].into()),
+            ..MetricFilters::default()
+        },
+        limit: 10,
+        ..MetricRequest::default()
+    };
+    let metrics = json!(read_metrics(&pool, id, &request).await?);
+    let members = &metrics["dimensions"][0]["members"];
+    assert_eq!(members[1]["label"], expected[1]);
+    assert_eq!(members[1]["details"]["event_variants"]["run_time_pct"], 2);
+    assert_eq!(metrics["total"], 2);
+
+    // The stored settings make the same conditions again and not more of them.
+    let again = check_settings(&pool, &record.start_settings()).await?;
+    assert_eq!(names(&again.conditions), expected);
+    assert_eq!(names(&again.policies), policies);
     Ok(())
 }

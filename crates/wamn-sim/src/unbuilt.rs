@@ -4,7 +4,7 @@
 //! silently. Whoever builds a part removes its line here.
 
 use sim_core::registry::Place;
-use sim_core::settings::{Condition, EventChoice, RunSettings, STORED_DATA, SettingFault};
+use sim_core::settings::{RunSettings, SettingFault};
 
 use crate::Vary;
 
@@ -24,11 +24,19 @@ const ITEM_SETTINGS: &[&str] = &[
     "forecast_qty",
 ];
 
+const CONDITIONS: &[&str] = &[
+    "supplier_lead_time_days",
+    "transfer_days",
+    "setup_time",
+    "sales_qty",
+    "sales_known_days",
+];
+
 /// Returns whether a run uses this setting.
 pub(crate) fn is_built(place: Place, key: &str) -> bool {
     match place {
         Place::ItemSettings => !ITEM_SETTINGS.contains(&key),
-        Place::Conditions => false,
+        Place::Conditions => !CONDITIONS.contains(&key),
         Place::Policy | Place::EventVariants => true,
     }
 }
@@ -43,18 +51,12 @@ pub(crate) fn faults(run: &RunSettings, vary: &[Vary]) -> Vec<SettingFault> {
             faults.push(SettingFault::new(field, MESSAGE));
         }
     }
-    // The result tables have no column for the condition yet. The start gives the only
-    // condition its event variants, and they are part of the stored settings.
-    let conditions = run.conditions.iter().map(|condition| Condition {
-        event_variants: EventChoice::default(),
-        ..condition.clone()
-    });
-    if !conditions.eq([Condition::new(STORED_DATA)]) {
-        faults.push(SettingFault::new("conditions", MESSAGE));
-    }
-    if run.event_variants.combinations() > 1 {
-        let message = format!("with several variants of one event {MESSAGE}");
-        faults.push(SettingFault::new("event_variants", message));
+    for (index, condition) in run.conditions.iter().enumerate() {
+        let keys = condition.keys().into_iter();
+        for key in keys.filter(|key| CONDITIONS.contains(key)) {
+            let field = format!("conditions[{index}].{key}");
+            faults.push(SettingFault::new(field, MESSAGE));
+        }
     }
     for (index, entry) in vary.iter().enumerate() {
         if !is_built(entry.place, &entry.setting) {

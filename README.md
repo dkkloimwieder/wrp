@@ -837,6 +837,7 @@ curl -fsS "$api/simulation?status=completed&limit=10" | jq '.simulations'
 - `warnings` in the detail lists facts about the data that do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. The list is null until the run has read its data. The service also writes the warnings to its log.
 - If another simulation runs in the database, the answer is HTTP 409 with its `run_id`.
 - `replans_total` has the plans of all extra days. If a trial ends earlier, `replans_done` also counts the plans that it did not need. So the quotient never falls, and it reaches 1 only with the last trial.
+- If an event of `event_variants` has several variants, each policy runs with each of them. The detail has one condition for each combination.
 - `remaining_seconds` estimates the rest of the calculation. It is null until as many trials ended as the run has threads.
 - `heartbeat_at` changes about every two seconds. If it is much older, the service of the run stopped. The next start of the service or of a simulation marks such a run as `failed`. A cancel ends it at once.
 

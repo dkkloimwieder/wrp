@@ -3224,7 +3224,7 @@
         "description": "Null has the same meaning as an omitted field. Unknown fields are errors. The detail of a run returns the settings with a value for every default.",
         "properties": {
           "conditions": {
-            "description": "The world outside of the policies. Each policy runs in each condition. Omitted, null or an empty list means one condition with the stored data. Own conditions are not possible yet.",
+            "description": "The world outside of the policies. Each policy runs in each condition. Omitted, null or an empty list means one condition with the stored data. A start refuses every change of the stored data, because it is not built yet.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -3339,7 +3339,7 @@
           },
           "event_variants": {
             "additionalProperties": false,
-            "description": "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. Several variants of one event are not possible yet.",
+            "description": "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. With several variants, each combination of the variants of all events is one condition, and each policy runs in each condition. Policies multiplied by conditions is at most 50.",
             "properties": {
               "assembly_scrap_pct": {
                 "description": "A job loses a part of its started units. This replaces the planned yield. One value for each job. 0 means no loss, also if the plan expects one. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
@@ -4593,7 +4593,7 @@
         "description": "The settings with a value for every default. Without events, a new start accepts them. The conditions are the entries before the matrix with the event variants.",
         "properties": {
           "conditions": {
-            "description": "The world outside of the policies. Each policy runs in each condition. Omitted, null or an empty list means one condition with the stored data. Own conditions are not possible yet.",
+            "description": "The world outside of the policies. Each policy runs in each condition. Omitted, null or an empty list means one condition with the stored data. A start refuses every change of the stored data, because it is not built yet.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -4708,7 +4708,7 @@
           },
           "event_variants": {
             "additionalProperties": false,
-            "description": "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. Several variants of one event are not possible yet.",
+            "description": "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. With several variants, each combination of the variants of all events is one condition, and each policy runs in each condition. Policies multiplied by conditions is at most 50.",
             "properties": {
               "assembly_scrap_pct": {
                 "description": "A job loses a part of its started units. This replaces the planned yield. One value for each job. 0 means no loss, also if the plan expects one. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",

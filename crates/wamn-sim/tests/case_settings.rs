@@ -80,15 +80,25 @@ fn a_part_that_is_not_built_yet_is_refused_and_not_ignored() {
         assert_eq!(faults(&document), [expected]);
     }
     let mut document = small();
+    for setting in SETTINGS {
+        if setting.place != Place::Conditions {
+            continue;
+        }
+        let change = match setting.modes[0] {
+            Mode::Percent => json!({"percent": "1"}),
+            Mode::Set => json!({"set": 1}),
+        };
+        document["conditions"] = json!([{"name": "today"}, {"name": "b", setting.key: change}]);
+        let expected = format!(
+            "invalid_setting conditions[1].{} is not built yet",
+            setting.key
+        );
+        assert_eq!(faults(&document), [expected]);
+    }
+    // A name changes nothing, and a policy setting can be in vary.
     document["conditions"] = json!([{"name": "today"}]);
     document["vary"] =
         json!([{"place": "policy", "setting": "max_days_early", "values": [14, -1]}]);
-    assert_eq!(
-        faults(&document),
-        ["invalid_setting conditions is not built yet"]
-    );
-    // A policy setting can be in vary, because a run already uses it.
-    document["conditions"] = json!(null);
     assert_eq!(faults(&document), Vec::<String>::new());
     document["vary"] = json!([
         {"place": "item_settings", "setting": "safety_stock_days", "values": [{"set": 5}]},
@@ -219,14 +229,12 @@ fn a_missing_event_is_a_fault_and_a_wrong_event_is_not_a_missing_one() {
 }
 
 #[test]
-fn several_variants_wait_for_the_storage() {
+fn an_omitted_distribution_is_the_normal_one() {
     let mut document = small();
     document["event_variants"] =
         json!({"run_time_pct": [{"low": "0", "high": "5"}, {"low": "10", "high": "30"}]});
-    assert_eq!(
-        faults(&document),
-        ["invalid_setting event_variants with several variants of one event is not built yet"]
-    );
+    let two = parse_settings(&document).unwrap();
+    assert_eq!(two.run.event_variants.combinations(), 2);
     // An omitted distribution is the normal one.
     document["event_variants"] = json!({"run_time_pct": [{"low": "0", "high": "5"}]});
     let omitted = parse_settings(&document).unwrap();

@@ -276,7 +276,9 @@ Without it, MRP orders the same goods again at each replan.
 ## 8. Random events
 
 The setting `event_variants` has a list of variants for each event. An event without a variant never happens.
-One variant counts in every case. The simulation does not accept several variants of one event yet.
+One variant counts in every case. If an event has several variants, the run compares them.
+Each combination of the variants of all events is then one condition, and each policy runs in each condition. Policies * conditions is at most 50.
+The name of a condition has the variants that differ, for example "Late purchases: 40 %, 5 to 15 days". A policy is compared only with the first policy in the same condition.
 
 ```json
 {
@@ -329,7 +331,7 @@ With `long_tail`, the first days are the most common ones and the last day is ra
 Each value comes from a stable hash of the seed, the trial, the event, a business key and a count.
 The count is the number of the real order, for example the third real purchase of item X at site Y.
 Station stops depend only on the seed, the trial and the station.
-Therefore two policies see the same stops, and the third purchase of X is late in both or in neither.
+Therefore two policies see the same stops, and the third purchase of X is late in both or in neither. Two variants of an event use the same position in their range. So only the ranges make two conditions different.
 A second attempt uses the same value.
 The generator uses whole numbers only, so each machine gives the same values.
 

@@ -83,6 +83,30 @@ impl Condition {
         }
     }
 
+    /// Returns the keys of the changes that are present.
+    #[must_use]
+    pub fn keys(&self) -> Vec<&'static str> {
+        // A new field does not compile until it is here.
+        let Self {
+            name: _,
+            event_variants: _,
+            supplier_lead_time_days,
+            transfer_days,
+            setup_time,
+            sales_qty,
+            sales_known_days,
+        } = self;
+        let rows = [
+            ("supplier_lead_time_days", supplier_lead_time_days.is_some()),
+            ("transfer_days", transfer_days.is_some()),
+            ("setup_time", setup_time.is_some()),
+            ("sales_qty", sales_qty.is_some()),
+            ("sales_known_days", sales_known_days.is_some()),
+        ];
+        let present = rows.into_iter().filter(|(_, present)| *present);
+        present.map(|(key, _)| key).collect()
+    }
+
     /// Checks every change.
     pub(super) fn validate(&self, path: &str, faults: &mut Faults) {
         // A new field does not compile until it is here.
