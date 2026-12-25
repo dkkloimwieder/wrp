@@ -232,7 +232,7 @@ fn known(run: &Run, day: usize) -> (NaiveDate, MaterialStatus) {
     let [supply] = supplies[..] else {
         unreachable!("one supply on day {day}, got {supplies:?}")
     };
-    let status = plan.sched_input.orders[0].operations[0].material_status;
+    let status = plan.sched_input().orders[0].operations[0].material_status;
     (supply.fixed_receipt_date.unwrap(), status)
 }
 
@@ -548,16 +548,27 @@ fn a_late_job_does_not_get_a_second_lot() {
 
 // ---- Plants with a fixed plan ----
 
-struct Script<F>(F);
+struct Script<F> {
+    answer: F,
+    schedule: Schedule,
+}
+
+fn script<F: FnMut(SchedTime, &World) -> (NewPlan, Schedule)>(answer: F) -> Script<F> {
+    Script {
+        answer,
+        schedule: Schedule::default(),
+    }
+}
 
 impl<F: FnMut(SchedTime, &World) -> (NewPlan, Schedule)> Planner for Script<F> {
-    fn plan(
-        &mut self,
-        _: NaiveDate,
-        now: SchedTime,
-        world: &World,
-    ) -> Result<(NewPlan, Schedule), SimError> {
-        Ok((self.0)(now, world))
+    fn plan(&mut self, _: NaiveDate, now: SchedTime, world: &World) -> Result<NewPlan, SimError> {
+        let (plan, schedule) = (self.answer)(now, world);
+        self.schedule = schedule;
+        Ok(plan)
+    }
+
+    fn schedule(&mut self, _: NaiveDate, _: SchedTime, _: &World) -> Result<Schedule, SimError> {
+        Ok(self.schedule.clone())
     }
 
     fn part_use(&self, _: &Job, _: &JobLine) -> Result<(Decimal, Decimal), SimError> {
@@ -636,7 +647,7 @@ impl Bench {
     fn run_on(&self, plant: &Plant, days: u32, events: Option<&Events>) -> common::Log {
         let events = events.map(random);
         let mut log = common::Log::default();
-        let mut script = Script(|_, _: &World| {
+        let mut script = script(|_, _: &World| {
             let plan = NewPlan {
                 lots: self.lots.clone(),
                 needs: self.needs.clone(),
@@ -1063,7 +1074,7 @@ fn the_last_second_ships_sales_but_starts_nothing() {
     b.station("M1", &p.site_location_id, ALL_DAY, &[]);
     let mut plant = b.build(bench.opening.clone());
     plant.schedule.operations = bench.routes.clone();
-    let mut script = Script(|_, _: &World| {
+    let mut script = script(|_, _: &World| {
         let plan = NewPlan {
             lots: bench.lots.clone(),
             needs: bench.needs.clone(),
@@ -1104,7 +1115,7 @@ fn a_schedule_that_does_not_fit_the_plan_is_an_error() {
         vec![row(lot_1, 0, Some("M9"))],
         vec![row(lot_1, 0, Some("M1")), row(lot_1, 0, None)],
     ] {
-        let mut script = Script(|_, _: &World| {
+        let mut script = script(|_, _: &World| {
             let mut made = lot(1, OrderType::Work, &node("A1", "site"), 1);
             made.operations = 1;
             let plan = NewPlan {

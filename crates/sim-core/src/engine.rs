@@ -9,7 +9,7 @@
 //! 1. Operations and repairs end, then stations stop.
 //! 2. Goods arrive, then goods leave processing.
 //! 3. Late orders get a new promise.
-//! 4. The planner makes a new plan.
+//! 4. The planner makes a new plan and a schedule, or only a schedule.
 //! 5. Purchases are placed.
 //! 6. Transfers leave.
 //! 7. Sales ship.
@@ -53,9 +53,8 @@ use crate::{SimError, error};
 pub trait Planner {
     /// Plans from the state of the factory at a local midnight.
     ///
-    /// The answer has the plan of MRP and the finite schedule for it. Both
-    /// must know only what a planner knows: the promised dates, not the real
-    /// arrivals.
+    /// The answer has the new orders and who gets their units. The planner must
+    /// know only what a planner knows: the promised dates, not the real arrivals.
     ///
     /// After a random delay, the known arrival of an order or the end of
     /// running work can be at [SimClock::end_at] or later. The planner must
@@ -64,12 +63,24 @@ pub trait Planner {
     /// # Errors
     ///
     /// Any error ends the trial.
-    fn plan(
+    fn plan(&mut self, date: NaiveDate, now: SchedTime, world: &World)
+    -> Result<NewPlan, SimError>;
+
+    /// Places the work of the factory at a local midnight.
+    ///
+    /// The call follows each plan, after the factory took it. It also comes alone on
+    /// the days with only a schedule. The orders are then those of the last plan. The
+    /// same limits as in [Self::plan] apply to the known times.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn schedule(
         &mut self,
         date: NaiveDate,
         now: SchedTime,
         world: &World,
-    ) -> Result<(NewPlan, Schedule), SimError>;
+    ) -> Result<Schedule, SimError>;
 
     /// Returns the units of a part for one started unit, without the scrap allowance.
     ///
@@ -110,8 +121,11 @@ pub trait Observer {
         Ok(())
     }
 
-    /// Looks at the factory directly after it got a new plan.
+    /// Looks at the factory directly after it took a new plan, before the schedule.
     fn planned(&mut self, world: &World) {}
+
+    /// Looks at the factory directly after it got a schedule, with or without a new plan.
+    fn scheduled(&mut self, world: &World) {}
 
     /// Checks the state after each pass. Only debug builds call it.
     ///
@@ -327,6 +341,11 @@ pub struct TrialPlan<'a> {
     pub scope: MaterialScope,
     /// Dates of the plans in ascending order, also those of the extra days.
     pub replan_dates: &'a [NaiveDate],
+    /// Dates of the schedules in ascending order, also those of the extra days.
+    ///
+    /// Each plan makes a schedule too, so its date can be here or not. No date can be
+    /// before the first plan.
+    pub schedule_dates: &'a [NaiveDate],
     /// First counted date. The trial waits for the sales with a need date from here on.
     pub counted_from: NaiveDate,
     /// First date after the counted days.
@@ -514,6 +533,7 @@ enum Event {
 enum PlanEvent {
     NewPromise(SupplyKey),
     Replan(NaiveDate),
+    Reschedule(NaiveDate),
     PlacePurchase(PlannedOrderId),
 }
 
@@ -590,6 +610,8 @@ struct Engine<'a, P> {
     end_date: NaiveDate,
     end_at: SchedTime,
     replans: Vec<(SchedTime, NaiveDate)>,
+    // Every schedule, also the one of each plan.
+    schedules: Vec<(SchedTime, NaiveDate)>,
 
     world: World,
     planner: &'a mut P,
@@ -603,7 +625,7 @@ struct Engine<'a, P> {
     waiting: BTreeMap<Arc<PoolNodeKey>, BTreeSet<Check>>,
     // Stations whose next operation is due but cannot start.
     overdue: BTreeSet<usize>,
-    // The present plan ends here. The next plan replaces every wake-up.
+    // The present schedule ends here. The next one replaces every wake-up.
     until: (SchedTime, NaiveDate),
     places: BTreeMap<(WorkRef, usize), Place>,
     earliest_starts: BTreeMap<PlannedOrderId, SchedTime>,
@@ -634,17 +656,40 @@ impl<'a, P: Planner> Engine<'a, P> {
                 "the extra days must follow the counted days",
             ));
         }
-        let mut replans = Vec::with_capacity(trial.replan_dates.len());
-        for &date in trial.replan_dates {
-            replans.push((midnight(date)?, date));
-        }
-        if !replans.is_sorted_by(|a, b| a < b)
-            || replans.last().is_some_and(|(at, _)| *at >= end_at)
-        {
+        let times = |dates: &[NaiveDate]| {
+            let mut rows = Vec::with_capacity(dates.len());
+            for &date in dates {
+                rows.push((midnight(date)?, date));
+            }
+            if !rows.is_sorted_by(|a, b| a < b) || rows.last().is_some_and(|(at, _)| *at >= end_at)
+            {
+                return Err(error::invalid_start(
+                    "the dates of the plans and schedules must ascend and end before the run",
+                ));
+            }
+            Ok(rows)
+        };
+        let replans = times(trial.replan_dates)?;
+        let schedules: BTreeSet<_> = times(trial.schedule_dates)?.into_iter().collect();
+        if schedules.first() < replans.first() && !schedules.is_empty() {
             return Err(error::invalid_start(
-                "the dates of the plans must ascend and end before the run",
+                "the first schedule must not be before the first plan",
             ));
         }
+        let reschedules = schedules
+            .iter()
+            .filter(|row| replans.binary_search(row).is_err())
+            .map(|&(at, date)| (at, PlanEvent::Reschedule(date)));
+        let plan_events = replans
+            .iter()
+            .map(|&(at, date)| (at, PlanEvent::Replan(date)))
+            .chain(reschedules)
+            .collect();
+        let schedules = schedules
+            .iter()
+            .chain(&replans)
+            .copied()
+            .collect::<BTreeSet<_>>();
 
         let mut sales: Vec<_> = (0..world.sales().len()).map(SaleId).collect();
         sales.sort_by_key(|id| {
@@ -683,11 +728,9 @@ impl<'a, P: Planner> Engine<'a, P> {
             counted_end,
             end_date: trial.last_date,
             end_at,
-            plan_events: replans
-                .iter()
-                .map(|&(at, date)| (at, PlanEvent::Replan(date)))
-                .collect(),
+            plan_events,
             replans,
+            schedules: schedules.into_iter().collect(),
             world,
             planner,
             observer,
@@ -728,7 +771,11 @@ impl<'a, P: Planner> Engine<'a, P> {
                 while let Some((_, event)) = pop_at(&mut self.plan_events, now) {
                     match event {
                         PlanEvent::NewPromise(supply) => self.new_promise(supply),
-                        PlanEvent::Replan(date) => self.replan(now, date)?,
+                        PlanEvent::Replan(date) => {
+                            self.take_plan(now, date)?;
+                            self.follow_schedule(now, date)?;
+                        }
+                        PlanEvent::Reschedule(date) => self.follow_schedule(now, date)?,
                         PlanEvent::PlacePurchase(lot) => {
                             let id = self.observer.place_purchase(&mut self.world, lot)?;
                             self.expect_purchase(now, id)?;
@@ -834,7 +881,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         }
     }
 
-    // The next plan drops every wake-up, so later ones have no effect.
+    // The next schedule drops every wake-up, so later ones have no effect.
     fn wake(&mut self, at: SchedTime, check: Check) {
         if at <= self.until.0 {
             self.wakes.insert((at, check));
@@ -843,24 +890,24 @@ impl<'a, P: Planner> Engine<'a, P> {
 
     // ---- Plans ----
 
-    fn replan(&mut self, now: SchedTime, date: NaiveDate) -> Result<(), SimError> {
-        let next = self.replans.partition_point(|(at, _)| *at <= now);
+    // The first of these dates after an instant, or the end of the trial.
+    fn next_of(&self, dates: &[(SchedTime, NaiveDate)], now: SchedTime) -> (SchedTime, NaiveDate) {
+        let next = dates.partition_point(|(at, _)| *at <= now);
         let end = (self.end_at, self.end_date);
-        self.until = self.replans.get(next).copied().unwrap_or(end);
-        let (plan, schedule) = self.planner.plan(date, now, &self.world)?;
-        self.world.apply_plan(plan)?;
+        dates.get(next).copied().unwrap_or(end)
+    }
 
+    // Replaces all planned orders and their claims. Real orders stay.
+    fn take_plan(&mut self, now: SchedTime, date: NaiveDate) -> Result<(), SimError> {
+        let plan = self.planner.plan(date, now, &self.world)?;
+        self.world.apply_plan(plan)?;
+        self.observer.planned(&self.world);
         self.plan_events
             .retain(|(_, event)| !matches!(event, PlanEvent::PlacePurchase(_)));
-        self.wakes.clear();
-        self.waiting.clear();
-        self.overdue.clear();
-        self.checks = Checks::default();
-        self.set_schedule(now, schedule)?;
-
+        let (_, next_plan) = self.next_of(&self.replans, now);
         for lot in self.world.lots().values() {
             // A purchase of the date of the next plan can still change.
-            if lot.order_type == OrderType::Purchase && lot.release_date < self.until.1 {
+            if lot.order_type == OrderType::Purchase && lot.release_date < next_plan {
                 let at = if lot.release_date > date {
                     self.clock.day(lot.release_date)?.local.start_at
                 } else {
@@ -870,6 +917,18 @@ impl<'a, P: Planner> Engine<'a, P> {
                     .insert((at, PlanEvent::PlacePurchase(lot.id)));
             }
         }
+        Ok(())
+    }
+
+    // Takes a new schedule. Every transfer, sale and station looks at its goods again.
+    fn follow_schedule(&mut self, now: SchedTime, date: NaiveDate) -> Result<(), SimError> {
+        self.until = self.next_of(&self.schedules, now);
+        let schedule = self.planner.schedule(date, now, &self.world)?;
+        self.wakes.clear();
+        self.waiting.clear();
+        self.overdue.clear();
+        self.checks = Checks::default();
+        self.set_schedule(now, schedule)?;
         for (rank, id) in self.sales.iter().enumerate() {
             let sale = &self.world.sales()[id.0];
             if sale.order.need_date > self.until.1 {
@@ -884,7 +943,7 @@ impl<'a, P: Planner> Engine<'a, P> {
                 self.wakes.insert((at, Check::Sale(rank)));
             }
         }
-        self.observer.planned(&self.world);
+        self.observer.scheduled(&self.world);
         Ok(())
     }
 

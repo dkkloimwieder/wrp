@@ -21,17 +21,21 @@ use crate::{SimError, error};
 
 const DAY_S: u64 = 86_400;
 
-/// A step of one replan that begins now, with the result of the step before it.
+/// A step of a plan or a schedule that begins now, with the result of the step before it.
 ///
-/// The factory works from the last step of a replan to the next replan.
+/// The factory works from the last step of a schedule to the next plan or schedule.
 #[derive(Debug, Clone, Copy)]
 pub enum Stage<'a> {
     /// Builds the input of MRP.
     MrpInput,
     /// Calculates the plan from this input.
     Mrp(&'a PlanningSnapshot),
-    /// Reads the plan and builds the input of the scheduler.
-    ScheduleInput(&'a CompactPlanningResult<'a>),
+    /// Reads this plan. The factory then takes it.
+    Plan(&'a CompactPlanningResult<'a>),
+    /// Builds the input of the scheduler from the state of the factory.
+    ///
+    /// This is the first step on a day with only a schedule.
+    ScheduleInput,
     /// Calculates the schedule from this input.
     Schedule(&'a SchedulingSnapshot),
     /// Returns to the factory with this schedule.
@@ -42,12 +46,12 @@ pub enum Stage<'a> {
 ///
 /// The simulation itself reads no clock.
 pub trait PlanWatch {
-    /// Whether the trial must end before the next plan.
+    /// Whether the trial must end before the next plan or schedule.
     fn is_stopped(&self) -> bool {
         false
     }
 
-    /// Sees the begin of each step of a replan.
+    /// Sees the begin of each step of a plan or a schedule.
     #[expect(unused_variables, reason = "the names explain the empty default")]
     fn stage(&self, date: NaiveDate, stage: Stage<'_>) {}
 }
@@ -97,34 +101,32 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
         })
     }
 
+    // Every step asks this first, so a stopped trial ends before its next plan or schedule.
+    fn go_on(&self) -> Result<(), SimError> {
+        if self.watch.is_stopped() {
+            return Err(error::stopped());
+        }
+        Ok(())
+    }
+
     fn plan_with(
         &mut self,
         date: NaiveDate,
         now: SchedTime,
         world: &World,
         times: Times,
-    ) -> Result<(NewPlan, Schedule), SimError> {
-        if self.watch.is_stopped() {
-            return Err(error::stopped());
-        }
+    ) -> Result<NewPlan, SimError> {
+        self.go_on()?;
         self.watch.stage(date, Stage::MrpInput);
         self.input.update(&self.shop, date, now, world)?;
         self.watch.stage(date, Stage::Mrp(self.input.snapshot()));
+        // The result needs much memory, so it ends here.
         let result = plan_compact(self.input.snapshot())?;
-        self.watch.stage(date, Stage::ScheduleInput(&result));
-
-        let plan = {
-            let due = self.sched_input(now, world, times)?;
-            read_plan(&result, world, &self.factory.routes, |order| {
-                due.due_at(self.input.due_date(order)?)
-            })?
-        };
-        // The scheduler needs much memory, and nothing reads this plan again.
-        drop(result);
-        let mut planned = world.clone();
-        planned.apply_plan(plan.clone())?;
-        let schedule = self.schedule_with(date, now, &planned, times)?;
-        Ok((plan, schedule))
+        self.watch.stage(date, Stage::Plan(&result));
+        let due = self.sched_input(now, world, times)?;
+        read_plan(&result, world, &self.factory.routes, |order| {
+            due.due_at(self.input.due_date(order)?)
+        })
     }
 
     fn sched_input<'b>(
@@ -152,6 +154,8 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
         world: &World,
         times: Times,
     ) -> Result<Schedule, SimError> {
+        self.go_on()?;
+        self.watch.stage(date, Stage::ScheduleInput);
         let input = self.sched_input(now, world, times)?;
         let snapshot = input.build()?;
         self.watch.stage(date, Stage::Schedule(&snapshot));
@@ -162,20 +166,6 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
         self.watch.stage(date, Stage::Factory(&answer));
         let routes = &self.factory.schedule.operations;
         Schedule::read(&snapshot, &answer, input.horizon, world, routes)
-    }
-
-    /// Makes a schedule for the orders that the factory has at this instant.
-    ///
-    /// # Errors
-    ///
-    /// Any error ends the trial.
-    pub fn schedule(
-        &mut self,
-        date: NaiveDate,
-        now: SchedTime,
-        world: &World,
-    ) -> Result<Schedule, SimError> {
-        self.schedule_with(date, now, world, Times::Exact)
     }
 
     /// Plans with the dates of the database in place of the exact times.
@@ -193,7 +183,11 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
         now: SchedTime,
         world: &World,
     ) -> Result<(NewPlan, Schedule), SimError> {
-        self.plan_with(date, now, world, Times::Dates)
+        let plan = self.plan_with(date, now, world, Times::Dates)?;
+        let mut world = world.clone();
+        world.apply_plan(plan.clone())?;
+        let schedule = self.schedule_with(date, now, &world, Times::Dates)?;
+        Ok((plan, schedule))
     }
 }
 
@@ -203,8 +197,17 @@ impl<W: PlanWatch> Planner for PolicyPlanner<'_, W> {
         date: NaiveDate,
         now: SchedTime,
         world: &World,
-    ) -> Result<(NewPlan, Schedule), SimError> {
+    ) -> Result<NewPlan, SimError> {
         self.plan_with(date, now, world, Times::Exact)
+    }
+
+    fn schedule(
+        &mut self,
+        date: NaiveDate,
+        now: SchedTime,
+        world: &World,
+    ) -> Result<Schedule, SimError> {
+        self.schedule_with(date, now, world, Times::Exact)
     }
 
     fn part_use(&self, job: &Job, line: &JobLine) -> Result<(Decimal, Decimal), SimError> {

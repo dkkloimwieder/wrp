@@ -230,8 +230,8 @@ impl Collector {
 impl PlanWatch for &Collector {
     fn stage(&self, _: NaiveDate, stage: Stage<'_>) {
         match stage {
-            Stage::MrpInput | Stage::Mrp(_) => {}
-            Stage::ScheduleInput(result) => self.plan(result),
+            Stage::MrpInput | Stage::Mrp(_) | Stage::ScheduleInput => {}
+            Stage::Plan(result) => self.plan(result),
             Stage::Schedule(input) => *self.schedule.borrow_mut() = Some(input.clone()),
             Stage::Factory(result) => self.schedule(result),
         }

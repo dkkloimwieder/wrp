@@ -57,6 +57,7 @@ pub fn follow(plant: &PlantInputs, sales: &BTreeMap<String, String>) -> Result<F
         names,
         seen: &seen,
         progress: &progress,
+        open: None,
         days: Vec::new(),
         inputs: Vec::new(),
     };
@@ -65,6 +66,7 @@ pub fn follow(plant: &PlantInputs, sales: &BTreeMap<String, String>) -> Result<F
     let trial = TrialPlan {
         scope: policy.material_scope,
         replan_dates: &dates,
+        schedule_dates: &[],
         counted_from: settings.counted_from().ok_or_else(outside)?,
         end_date: settings.end_date().ok_or_else(outside)?,
         last_date: settings.last_date().ok_or_else(outside)?,
@@ -331,13 +333,13 @@ impl PlanWatch for Watch<'_> {
     fn stage(&self, _: NaiveDate, stage: Stage<'_>) {
         match stage {
             Stage::Mrp(input) => self.seen.borrow_mut().input = Some(input.clone()),
-            Stage::ScheduleInput(result) => {
+            Stage::Plan(result) => {
                 let input = self.seen.borrow_mut().input.take();
                 let rows = self.names.read(result).expect("a plan of this plant");
                 *self.seen.borrow_mut() = Seen { input, ..rows };
             }
             Stage::Schedule(input) => self.seen.borrow_mut().schedule = Some(input.clone()),
-            Stage::MrpInput | Stage::Factory(_) => {}
+            Stage::MrpInput | Stage::ScheduleInput | Stage::Factory(_) => {}
         }
     }
 }
@@ -347,8 +349,17 @@ struct Follower<'a> {
     names: Names<'a>,
     seen: &'a RefCell<Seen>,
     progress: &'a RefCell<Progress>,
+    open: Option<Open>,
     days: Vec<Day>,
     inputs: Vec<PlanningSnapshot>,
+}
+
+/// Rows of a plan that waits for its schedule.
+struct Open {
+    date: NaiveDate,
+    seen: Seen,
+    released: Vec<OrderView>,
+    progress: Progress,
 }
 
 impl Planner for Follower<'_> {
@@ -357,50 +368,81 @@ impl Planner for Follower<'_> {
         date: NaiveDate,
         now: SchedTime,
         world: &World,
-    ) -> Result<(NewPlan, Schedule), SimError> {
-        let answer = self.planner.plan(date, now, world)?;
-        let mut seen = self.seen.take();
-        let schedule = seen.schedule.take();
+    ) -> Result<NewPlan, SimError> {
+        let plan = self.planner.plan(date, now, world)?;
+        self.open = Some(Open {
+            date,
+            seen: self.seen.take(),
+            released: self.names.released(world)?,
+            progress: self.progress.take(),
+        });
+        Ok(plan)
+    }
+
+    fn schedule(
+        &mut self,
+        date: NaiveDate,
+        now: SchedTime,
+        world: &World,
+    ) -> Result<Schedule, SimError> {
+        let answer = self.planner.schedule(date, now, world)?;
+        let schedule = self.seen.borrow_mut().schedule.take();
+        // A day with only a schedule has no new plan to compare.
+        let Some(mut open) = self.open.take() else {
+            return Ok(answer);
+        };
+        // The factory can release orders between the plan and its schedule. The view of the
+        // plan has them as planned orders, and the next progress reports the release.
+        let started = self.progress.borrow();
+        let old: BTreeMap<&str, &str> = started
+            .released
+            .iter()
+            .map(|(old, new)| (new.as_str(), old.as_str()))
+            .collect();
+        let name = |order: SupplyKey| {
+            let id = real(order);
+            old.get(id.as_str()).map_or(id, |old| (*old).to_owned())
+        };
+        let lots = world.lots().values();
+        let lots = lots.filter_map(|lot| Some((planned(lot.id), lot.due_at?)));
+        let jobs = world.jobs().iter();
+        let jobs = jobs.map(|(id, job)| (name(SupplyKey::Job(*id)), job.due_at));
+        let due: BTreeMap<_, _> = lots.chain(jobs).collect();
+        for row in &mut open.seen.planned {
+            if let Some(due) = due.get(&row.id) {
+                row.due_at = self.names.time(*due);
+            }
+        }
         let mut orders = schedule.map(|input| input.orders).unwrap_or_default();
         // The same order as in the scheduler with the due date rule.
         orders.sort_by(|a, b| (a.due_at, &a.durable_key).cmp(&(b.due_at, &b.durable_key)));
-        let mut waiting = Vec::new();
-        for order in orders {
-            let work = WorkRef::from_order_ref(&order.order_ref);
-            let id = match work {
-                Some(WorkRef::Planned(lot)) => {
-                    let id = planned(lot);
-                    let row = seen.planned.iter_mut().find(|row| row.id == id);
-                    if let Some(row) = row {
-                        row.due_at = self.names.time(SchedTime(now.0 + order.due_at.0));
-                    }
-                    id
+        let waiting = orders.iter().filter_map(|order| {
+            let work = WorkRef::from_order_ref(&order.order_ref)?;
+            if let WorkRef::Job(job) = work {
+                let steps = &world.jobs()[&job].operations;
+                if steps
+                    .iter()
+                    .any(|step| step.status != OperationStatus::Waiting)
+                {
+                    return None;
                 }
-                Some(WorkRef::Job(job)) => {
-                    let steps = &world.jobs()[&job].operations;
-                    if steps
-                        .iter()
-                        .any(|step| step.status != OperationStatus::Waiting)
-                    {
-                        continue;
-                    }
-                    real(SupplyKey::Job(job))
-                }
-                None => continue,
-            };
-            waiting.push(id);
-        }
-        let released = self.names.released(world)?;
+            }
+            Some(match work {
+                WorkRef::Planned(lot) => planned(lot),
+                WorkRef::Job(job) => name(SupplyKey::Job(job)),
+            })
+        });
+        let seen = open.seen;
         self.days.push(Day {
             view: PlanView::new(
-                date,
-                (seen.planned, released),
+                open.date,
+                (seen.planned, open.released),
                 &seen.needs,
                 &seen.pegs,
-                waiting,
+                waiting.collect(),
                 seen.open_hours,
             ),
-            progress: self.progress.take(),
+            progress: open.progress,
         });
         self.inputs.extend(seen.input);
         Ok(answer)

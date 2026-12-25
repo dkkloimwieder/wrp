@@ -162,11 +162,14 @@ pub fn plant(seed: u64) -> (Plant, Options<'static>) {
                 .push(purchase(&number.to_string(), node, quantity, c.below(5)));
         }
     }
+    let replan_days = 1 + c.below(4);
     let options = Options {
         days: DAYS,
-        replan_days: 1 + c.below(4),
+        replan_days,
         scope: [MaterialScope::Operation, MaterialScope::Order][c.below(2) as usize],
         max_days_early: [0, 2, -1][c.below(3) as usize],
+        // The last choice, so the plants stay the same.
+        schedule_days: Some(1 + c.below(replan_days)),
         events: None,
     };
     (b.build(opening), options)

@@ -112,7 +112,7 @@ impl RunWatch for Watch {
                     0
                 }
                 Stage::Mrp(_) => 1,
-                Stage::ScheduleInput(result) => {
+                Stage::Plan(result) => {
                     if self.count_lots {
                         let next = lots(result);
                         let old = std::mem::replace(&mut clock.lots, next);
@@ -128,6 +128,16 @@ impl RunWatch for Watch {
                     }
                     if let Some(row) = clock.rows.last_mut() {
                         row.planned_orders = result.planned_orders().len();
+                    }
+                    2
+                }
+                Stage::ScheduleInput => {
+                    // A day with only a schedule has its own row.
+                    if clock.rows.last().is_none_or(|row| row.date != date) {
+                        clock.rows.push(Row {
+                            date,
+                            ..Row::default()
+                        });
                     }
                     2
                 }

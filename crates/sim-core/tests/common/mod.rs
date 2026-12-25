@@ -290,6 +290,8 @@ pub struct Plant {
 pub struct Options<'a> {
     pub days: u32,
     pub replan_days: u32,
+    /// Absent means only a schedule with each plan.
+    pub schedule_days: Option<u32>,
     pub scope: MaterialScope,
     pub max_days_early: i32,
     pub events: Option<&'a RandomEvents>,
@@ -300,6 +302,7 @@ impl Default for Options<'_> {
         Self {
             days: 10,
             replan_days: 1,
+            schedule_days: None,
             scope: MaterialScope::Operation,
             max_days_early: 0,
             events: None,
@@ -328,6 +331,12 @@ impl Plant {
     ) -> Result<World, SimError> {
         let step = usize::try_from(options.replan_days).unwrap();
         let replan_dates: Vec<_> = (0..options.days).step_by(step).map(date).collect();
+        // The schedules count again from each plan.
+        let schedule_days = options.schedule_days.unwrap_or(options.replan_days);
+        let schedule_dates = (0..options.days)
+            .filter(|day| (day % options.replan_days).is_multiple_of(schedule_days))
+            .map(date);
+        let schedule_dates: Vec<_> = schedule_dates.collect();
         simulate(
             &Factory {
                 clock: &self.clock,
@@ -338,6 +347,7 @@ impl Plant {
             &TrialPlan {
                 scope: options.scope,
                 replan_dates: &replan_dates,
+                schedule_dates: &schedule_dates,
                 counted_from: date(0),
                 end_date: date(options.days),
                 last_date: date(options.days),
@@ -389,6 +399,7 @@ impl Plant {
             policy: Policy {
                 display_horizon_days: DISPLAY_DAYS,
                 replan_days: options.replan_days,
+                schedule_days: options.schedule_days,
                 material_scope: options.scope,
                 max_days_early: options.max_days_early,
                 ..Policy::new("base")
@@ -408,12 +419,20 @@ impl Plant {
             planner: prepared.planner(&inputs),
             inputs: &inputs,
             plans: Vec::new(),
+            schedules: Vec::new(),
         };
         let mut log = Log::default();
         let world = self.run_with(options, &mut planner, &mut log).unwrap();
         world.check();
-        let plans = planner.plans;
-        Run { world, plans, log }
+        let Keeper {
+            plans, schedules, ..
+        } = planner;
+        Run {
+            world,
+            plans,
+            schedules,
+            log,
+        }
     }
 }
 
@@ -568,6 +587,7 @@ struct Keeper<'a> {
     planner: PolicyPlanner<'a, &'a Inputs>,
     inputs: &'a Inputs,
     plans: Vec<Planned>,
+    schedules: Vec<Scheduled>,
 }
 
 impl Planner for Keeper<'_> {
@@ -576,16 +596,35 @@ impl Planner for Keeper<'_> {
         date: NaiveDate,
         now: SchedTime,
         world: &World,
-    ) -> Result<(NewPlan, Schedule), SimError> {
-        let (plan, schedule) = self.planner.plan(date, now, world)?;
+    ) -> Result<NewPlan, SimError> {
+        let plan = self.planner.plan(date, now, world)?;
         self.plans.push(Planned {
             at: now,
             input: self.inputs.mrp.take().unwrap(),
-            sched_input: self.inputs.schedule.take().unwrap(),
+            sched_input: None,
             plan: plan.clone(),
+        });
+        Ok(plan)
+    }
+
+    fn schedule(
+        &mut self,
+        date: NaiveDate,
+        now: SchedTime,
+        world: &World,
+    ) -> Result<Schedule, SimError> {
+        let schedule = self.planner.schedule(date, now, world)?;
+        let input = self.inputs.schedule.take();
+        let plan = self.plans.last_mut().unwrap();
+        self.schedules.push(Scheduled {
+            at: now,
+            plan_at: plan.at,
             schedule: schedule.clone(),
         });
-        Ok((plan, schedule))
+        if plan.at == now {
+            plan.sched_input = input;
+        }
+        Ok(schedule)
     }
 
     fn part_use(&self, job: &Job, line: &JobLine) -> Result<(Decimal, Decimal), SimError> {
@@ -597,12 +636,24 @@ impl Planner for Keeper<'_> {
 pub struct Planned {
     pub at: SchedTime,
     pub input: PlanningSnapshot,
-    pub sched_input: SchedulingSnapshot,
+    sched_input: Option<SchedulingSnapshot>,
     pub plan: NewPlan,
+}
+
+/// One schedule, with a plan or alone.
+pub struct Scheduled {
+    pub at: SchedTime,
+    /// Time of the plan whose lots it has.
+    pub plan_at: SchedTime,
     pub schedule: Schedule,
 }
 
 impl Planned {
+    /// The input of the schedule that follows the plan at once.
+    pub fn sched_input(&self) -> &SchedulingSnapshot {
+        self.sched_input.as_ref().unwrap()
+    }
+
     /// Units of an item in the new orders of this plan.
     pub fn ordered(&self, node: &PoolNodeKey) -> Decimal {
         let lots = self.plan.lots.iter().filter(|lot| *lot.node == *node);
@@ -614,6 +665,7 @@ impl Planned {
 pub struct Run {
     pub world: World,
     pub plans: Vec<Planned>,
+    pub schedules: Vec<Scheduled>,
     pub log: Log,
 }
 
@@ -641,7 +693,6 @@ impl Run {
 pub struct Started {
     pub at: SchedTime,
     pub job: JobId,
-    pub lot: Option<PlannedOrderId>,
     pub node: PoolNodeKey,
     pub operation: usize,
     pub run: OperationRun,
@@ -658,7 +709,8 @@ pub type Parts = Vec<(PoolNodeKey, Decimal)>;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Log {
     now: Option<SchedTime>,
-    lots: BTreeMap<JobId, (SchedTime, PlannedOrderId)>,
+    /// Time of the plan and lot of each job.
+    pub lots: BTreeMap<JobId, (SchedTime, PlannedOrderId)>,
     pub plans: Vec<SchedTime>,
     pub started: Vec<Started>,
     pub dispatched: Vec<(SchedTime, PlannedOrderId, TransferId, Trip)>,
@@ -787,12 +839,9 @@ impl Observer for Log {
         operation: usize,
         run: OperationRun,
     ) -> Result<(), SimError> {
-        let plan = self.plans.last().copied();
-        let lot = self.lots.get(&job).filter(|(at, _)| Some(*at) == plan);
         self.started.push(Started {
             at: self.now(),
             job,
-            lot: lot.map(|(_, lot)| *lot),
             node: PoolNodeKey::clone(&world.jobs()[&job].node),
             operation,
             end_at: run.end_at,

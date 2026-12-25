@@ -26,8 +26,17 @@ use sim_core::world::{Job, OperationStatus, WorkSegment};
 fn check_schedule(run: &Run) -> (usize, usize) {
     let end = SchedTime(i64::MAX);
     let mut done = (0, 0);
-    for (index, planned) in run.plans.iter().enumerate() {
-        let until = run.plans.get(index + 1).map_or(end, |next| next.at);
+    // A lot that became a job has the name of the job.
+    let jobs: BTreeMap<_, _> = run.log.lots.iter().map(|(id, lot)| (*lot, *id)).collect();
+    for (index, planned) in run.schedules.iter().enumerate() {
+        let until = run.schedules.get(index + 1).map_or(end, |next| next.at);
+        let real_name = |work| match work {
+            WorkRef::Planned(lot) => {
+                let job = jobs.get(&(planned.plan_at, lot)).copied();
+                job.map_or(work, WorkRef::Job)
+            }
+            WorkRef::Job(_) => work,
+        };
         // The first differences explain the later ones.
         let mut expected = Vec::new();
         for row in &planned.schedule.operations {
@@ -35,14 +44,14 @@ fn check_schedule(run: &Run) -> (usize, usize) {
                 expected.push((
                     row.start_at,
                     row.end_at,
-                    row.work,
+                    real_name(row.work),
                     row.operation,
                     row.station.clone(),
                 ));
             }
         }
         let last = run.log.last_time();
-        expected.retain(|row| row.0 < last || index + 1 < run.plans.len());
+        expected.retain(|row| row.0 < last || index + 1 < run.schedules.len());
         let real = run
             .log
             .started
@@ -50,7 +59,7 @@ fn check_schedule(run: &Run) -> (usize, usize) {
             .filter(|row| planned.at <= row.at && row.at < until);
         let mut real: Vec<_> = real
             .map(|row| {
-                let work = row.lot.map_or(WorkRef::Job(row.job), WorkRef::Planned);
+                let work = WorkRef::Job(row.job);
                 (
                     row.at,
                     row.end_at,
@@ -60,7 +69,6 @@ fn check_schedule(run: &Run) -> (usize, usize) {
                 )
             })
             .collect();
-        // A lot that became a job in this period keeps its name in the schedule.
         expected.sort();
         real.sort();
         let first = expected.iter().zip(&real).position(|(a, b)| a != b);
@@ -68,12 +76,8 @@ fn check_schedule(run: &Run) -> (usize, usize) {
         assert_eq!(
             expected.get(first),
             real.get(first),
-            "plan at {:?}, needs {:?}",
+            "schedule at {:?}",
             planned.at,
-            expected.get(first).map(|row| {
-                let lots = &planned.plan.lots;
-                lots.iter().find(|lot| WorkRef::Planned(lot.id) == row.2)
-            })
         );
         done.0 += real.len();
 
@@ -90,7 +94,11 @@ fn check_schedule(run: &Run) -> (usize, usize) {
             .map(|row| (row.0, row.1))
             .collect();
         real.sort();
-        assert_eq!(expected, real, "transfers of the plan at {:?}", planned.at);
+        assert_eq!(
+            expected, real,
+            "transfers of the schedule at {:?}",
+            planned.at
+        );
         done.1 += real.len();
     }
     done
