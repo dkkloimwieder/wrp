@@ -7,7 +7,7 @@ use rust_decimal::Decimal;
 
 use super::{AssignmentIndex, Dates, Projected, Timing, peg_date, safety::Margin};
 use crate::{
-    ActionMessage, ActionType, CompactPlanningResult, ExtKey, ItemSource, PlanError,
+    ActionMessage, ActionTarget, ActionType, CompactPlanningResult, ExtKey, ItemSource, PlanError,
     PlannedOrderId, PlanningSnapshot, PoolNodeKey, SafetyStockPolicy, SourceType, SupplyOccurrence,
     SupplyRef, SupplyType, net, qty,
     schedule::{CalendarIndex, add_gr_days, receipt_by},
@@ -48,6 +48,15 @@ pub(super) fn run(
             .is_none_or(|d| d > order.available_date)
         {
             delayed.insert(SupplyRef::Planned(PlannedOrderId::from_slot(i)));
+        }
+    }
+    // A lot without free hours is late without a late input. Its needs can use a receipt
+    // that is free.
+    for message in &result.actions {
+        if message.action_type == ActionType::CapacityDelay
+            && let ActionTarget::PlannedOrder(id) = message.target
+        {
+            delayed.insert(SupplyRef::Planned(id));
         }
     }
     // Input delays can persist through firming and conversion.
