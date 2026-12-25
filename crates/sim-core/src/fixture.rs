@@ -17,6 +17,10 @@ use crate::ids::{NeedKey, PegSupply};
 use crate::settings::{Policy, RunSettings};
 use crate::world::{OpenPurchase, OpenSale, OperationRun, WorkSegment};
 
+pub mod changes;
+pub mod follow;
+pub mod plant;
+
 /// Seconds of one day of the fixture clock.
 pub const DAY_S: i64 = 86_400;
 

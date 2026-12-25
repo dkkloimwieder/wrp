@@ -128,6 +128,8 @@ The repository separates planning, database access, and migrations.
   Do not repeat a rule of `wamn-mrp` or `wamn-sched` there. Move such a rule to `mrp-core` or `sched-core`. The `row_23` and `row_24` tests compare both paths.
   `crates/wamn-sim/src/problems.rs` has the texts for data that prevents a run. Keep each message on one line, because the API shows only the first line of `error_message`.
   `crates/wamn-sim/src/message.rs` replaces IDs by business numbers in the message of a failed run. If an error can name another table, add the table there.
+- `crates/sim-core/src/fixture/plant.rs` describes small plants for the simulation and for a database, and `fixture/changes.rs` compares two MRP runs of a plant.
+  `crates/wamn-sim/tests/common/plant.rs` writes such a plant to a database and does the work of each day on time. If you change a plant, both sides must stay equal.
 - `migrations/0001_wamn_base_standin.sql` creates the base catalog stand-ins and lookup rows for MRP, the shift calendars, `work_center_shift_calendar` and `system_setting`.
 - `migrations/0002_wamn_mrp.sql` creates the MRP tables and protects the output of finished runs.
 - `migrations/0003_sched_base_standin.sql` adds the base catalog stand-ins for employees, equipment and production executions.

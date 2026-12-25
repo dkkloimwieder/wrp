@@ -1,0 +1,484 @@
+//! Runs a plant in the simulation and keeps every plan for the check between two runs.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
+use mrp_core::{
+    CompactPlanningResult, DemandRef, ExtKey, OrderType, PlannedOrderId, PlanningSnapshot,
+    PoolNodeKey,
+};
+use rust_decimal::Decimal;
+use sched_core::{SchedTime, SchedulingSnapshot};
+
+use super::changes::{Day, Hours, NeedView, OrderView, PegView, Place, PlanView, Progress, User};
+use super::plant::PlantInputs;
+use crate::assign::NewPlan;
+use crate::engine::{NoObserver, Observer, Planner, TrialPlan, simulate};
+use crate::ids::{JobId, PegSupply, PurchaseId, SupplyKey, TransferId, WorkRef};
+use crate::planner::{PlanWatch, PolicyPlanner, Stage};
+use crate::stations::Schedule;
+use crate::world::{Job, JobLine, OperationStatus, Purchase, Transfer, World};
+use crate::{SimError, error};
+
+/// One run of a plant.
+#[derive(Debug)]
+pub struct Followed {
+    /// Every plan with the work since the plan before it.
+    pub days: Vec<Day>,
+    /// Input of MRP for each plan.
+    pub inputs: Vec<PlanningSnapshot>,
+    /// Last state of the factory.
+    pub world: World,
+}
+
+/// Runs a plant without random events and keeps every plan.
+///
+/// `sales` gives the name of each sales line.
+///
+/// # Errors
+///
+/// Returns the errors of the simulation.
+pub fn follow(plant: &PlantInputs, sales: &BTreeMap<String, String>) -> Result<Followed, SimError> {
+    let settings = &plant.settings;
+    let policy = &settings.policies[0];
+    let names = Names { plant, sales };
+    let seen = RefCell::new(Seen::default());
+    let progress = RefCell::new(Progress::default());
+    let mut follower = Follower {
+        planner: PolicyPlanner::new(
+            &plant.factory,
+            &plant.inputs,
+            policy,
+            Watch { names, seen: &seen },
+        )?,
+        names,
+        seen: &seen,
+        progress: &progress,
+        days: Vec::new(),
+        inputs: Vec::new(),
+    };
+    let dates: Vec<_> = settings.replan_dates(policy).collect();
+    let outside = || error::outside_clock("the end of the run");
+    let trial = TrialPlan {
+        scope: policy.material_scope,
+        replan_dates: &dates,
+        counted_from: settings.counted_from().ok_or_else(outside)?,
+        end_date: settings.end_date().ok_or_else(outside)?,
+        last_date: settings.last_date().ok_or_else(outside)?,
+        events: None,
+    };
+    let ended = simulate(
+        &plant.factory.factory(),
+        &trial,
+        World::new(plant.inputs.opening.clone())?,
+        &mut follower,
+        &mut Reporter(&progress),
+    )?;
+    Ok(Followed {
+        days: follower.days,
+        inputs: follower.inputs,
+        world: ended.world,
+    })
+}
+
+/// Reads a plan as if it stood alone, without real orders and without a schedule.
+///
+/// # Errors
+///
+/// Returns the errors of the names of the plant.
+pub fn view_alone(
+    plant: &PlantInputs,
+    sales: &BTreeMap<String, String>,
+    date: NaiveDate,
+    result: &CompactPlanningResult<'_>,
+) -> Result<PlanView, SimError> {
+    let mut rows = Names { plant, sales }.read(result)?;
+    // The real orders are absent here, so a need of such an order leads nowhere.
+    let known: Vec<_> = rows.planned.iter().map(|order| order.id.clone()).collect();
+    rows.needs.retain(|need| match &need.user {
+        User::Sale(_) => true,
+        User::Order(id) => known.contains(id),
+    });
+    let needs: Vec<_> = rows.needs.iter().map(|need| need.id.clone()).collect();
+    rows.pegs.retain(|peg| needs.contains(&peg.need));
+    Ok(PlanView::new(
+        date,
+        (rows.planned, Vec::new()),
+        &rows.needs,
+        &rows.pegs,
+        Vec::new(),
+        rows.open_hours,
+    ))
+}
+
+fn planned(id: PlannedOrderId) -> String {
+    format!("PLAN-{}", id.0)
+}
+
+fn real(supply: SupplyKey) -> String {
+    match supply {
+        SupplyKey::Planned(id) => planned(id),
+        SupplyKey::Purchase(id) => format!("PO-{id}"),
+        SupplyKey::Job(id) => format!("WO-{id}"),
+        SupplyKey::Transfer(id) => format!("TO-{id}"),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Names<'a> {
+    plant: &'a PlantInputs,
+    sales: &'a BTreeMap<String, String>,
+}
+
+/// Rows of the last plan that need no state of the factory.
+#[derive(Debug, Default)]
+struct Seen {
+    input: Option<PlanningSnapshot>,
+    planned: Vec<OrderView>,
+    needs: Vec<NeedView>,
+    pegs: Vec<PegView>,
+    open_hours: Hours,
+    schedule: Option<SchedulingSnapshot>,
+}
+
+impl Names<'_> {
+    fn place(&self, node: &PoolNodeKey) -> Result<Place, SimError> {
+        let names = &self.plant.factory.names;
+        let item = names.items.get(&node.item_id);
+        let site = names.sites.get(&node.site_location_id);
+        item.cloned()
+            .zip(site.cloned())
+            .ok_or_else(|| error::invalid_start(format!("{node:?} has no name")))
+    }
+
+    fn part(&self, node: &PoolNodeKey) -> Result<String, SimError> {
+        let (item, site) = self.place(node)?;
+        Ok(format!("{item}@{site}"))
+    }
+
+    fn station(&self, id: &ExtKey) -> Result<String, SimError> {
+        let capacity = self.plant.inputs.snapshot.capacity.as_ref();
+        let center = capacity.and_then(|input| input.work_centers.get(id));
+        center
+            .map(|center| center.number.clone())
+            .ok_or_else(|| error::invalid_start(format!("{} has no hours", id.0)))
+    }
+
+    fn read(&self, result: &CompactPlanningResult<'_>) -> Result<Seen, SimError> {
+        let mut seen = Seen::default();
+        let mut hours = BTreeMap::<PlannedOrderId, Hours>::new();
+        for row in result.planned_order_loads() {
+            let slot = (self.station(&row.work_center_id)?, row.load_date);
+            let hours = hours.entry(row.planned_order_id).or_default();
+            *hours.entry(slot).or_default() += row.load_s;
+        }
+        for order in result.planned_orders() {
+            seen.planned.push(OrderView {
+                id: planned(order.id),
+                place: self.place(order.node)?,
+                order_type: order.order_type,
+                source: order.item_source_id.0.clone(),
+                quantity: order.quantity,
+                release_date: order.release_date,
+                receipt_date: order.receipt_date,
+                due_at: order.receipt_date.into(),
+                parts: BTreeMap::new(),
+                hours: hours.remove(&order.id).unwrap_or_default(),
+                split_index: order.split_index,
+                need_date: None,
+                group_need: None,
+                needed: Decimal::ZERO,
+                needs: BTreeSet::new(),
+                users: BTreeSet::new(),
+                lot: 0,
+            });
+        }
+        for need in result.requirements() {
+            let unknown = || error::invalid_plan(format!("{:?} is unknown", need.demand));
+            let user = match &*need.demand {
+                DemandRef::PlannedWorkOrder(id) => {
+                    let order = seen
+                        .planned
+                        .iter_mut()
+                        .find(|order| order.id == planned(*id));
+                    let order = order.ok_or_else(unknown)?;
+                    let part = self.part(need.node)?;
+                    *order.parts.entry(part).or_default() += need.required_qty;
+                    User::Order(planned(*id))
+                }
+                DemandRef::PlannedTransferOrder(id) => User::Order(planned(*id)),
+                DemandRef::WorkOrderOperationLine(line) => {
+                    let (job, _) = JobId::from_line_key(line).ok_or_else(unknown)?;
+                    User::Order(real(SupplyKey::Job(job)))
+                }
+                DemandRef::SalesOrderLine(line) => {
+                    User::Sale(self.sales.get(&line.0).cloned().ok_or_else(unknown)?)
+                }
+                _ => return Err(unknown()),
+            };
+            seen.needs.push(NeedView {
+                id: need.id.0.to_string(),
+                place: self.place(need.node)?,
+                need_date: need.need_date,
+                user,
+            });
+        }
+        for peg in result.peggings() {
+            let supply = PegSupply::from_ref(&peg.supply)
+                .ok_or_else(|| error::invalid_plan(format!("{:?} is unknown", peg.supply)))?;
+            if let PegSupply::Order(order) = supply {
+                seen.pegs.push(PegView {
+                    need: peg.requirement_id.0.to_string(),
+                    order: real(order),
+                    quantity: peg.pegged_qty,
+                });
+            }
+        }
+        for row in result
+            .capacity_loads()
+            .iter()
+            .filter(|row| row.existing_s > 0)
+        {
+            let slot = (self.station(&row.work_center_id)?, row.load_date);
+            seen.open_hours.insert(slot, row.existing_s);
+        }
+        Ok(seen)
+    }
+
+    fn time(&self, at: SchedTime) -> NaiveDateTime {
+        NaiveDateTime::from(self.plant.settings.start_date) + TimeDelta::seconds(at.0)
+    }
+
+    fn released(&self, world: &World) -> Result<Vec<OrderView>, SimError> {
+        let mut rows = Vec::new();
+        for (id, job) in world.jobs() {
+            let mut parts = BTreeMap::<_, Decimal>::new();
+            for line in &job.lines {
+                *parts.entry(self.part(&line.node)?).or_default() += line.planned;
+            }
+            rows.push(OrderView {
+                order_type: OrderType::Work,
+                source: job.item_source_id.0.clone(),
+                quantity: job.quantity,
+                release_date: job.release_date,
+                receipt_date: job.receipt_date,
+                due_at: self.time(job.due_at),
+                parts,
+                ..self.moving(SupplyKey::Job(*id), &job.node)?
+            });
+        }
+        for (id, row) in world.purchases() {
+            let source = row.item_source_id.as_ref();
+            rows.push(OrderView {
+                order_type: OrderType::Purchase,
+                source: source.map(|id| id.0.clone()).unwrap_or_default(),
+                quantity: row.quantity,
+                release_date: row.issue_date.unwrap_or_default(),
+                receipt_date: row.promised_date,
+                due_at: row.promised_date.into(),
+                ..self.moving(SupplyKey::Purchase(*id), &row.node)?
+            });
+        }
+        for (id, row) in world.transfers() {
+            let promised = self.time(row.promised_arrival_at);
+            rows.push(OrderView {
+                order_type: OrderType::Transfer,
+                source: row.item_source_id.0.clone(),
+                quantity: row.quantity,
+                release_date: self.time(row.dispatched_at).date(),
+                receipt_date: promised.date(),
+                due_at: promised.date().into(),
+                ..self.moving(SupplyKey::Transfer(*id), &row.node)?
+            });
+        }
+        Ok(rows)
+    }
+
+    // The common values of a real order. The caller replaces the others.
+    fn moving(&self, id: SupplyKey, node: &PoolNodeKey) -> Result<OrderView, SimError> {
+        Ok(OrderView {
+            id: real(id),
+            place: self.place(node)?,
+            order_type: OrderType::Work,
+            source: String::new(),
+            quantity: Decimal::ZERO,
+            release_date: NaiveDate::MIN,
+            receipt_date: NaiveDate::MIN,
+            due_at: NaiveDateTime::MIN,
+            parts: BTreeMap::new(),
+            hours: Hours::new(),
+            split_index: 0,
+            need_date: None,
+            group_need: None,
+            needed: Decimal::ZERO,
+            needs: BTreeSet::new(),
+            users: BTreeSet::new(),
+            lot: 0,
+        })
+    }
+}
+
+struct Watch<'a> {
+    names: Names<'a>,
+    seen: &'a RefCell<Seen>,
+}
+
+impl PlanWatch for Watch<'_> {
+    #[expect(clippy::expect_used, reason = "a fixture stops the test")]
+    fn stage(&self, _: NaiveDate, stage: Stage<'_>) {
+        match stage {
+            Stage::Mrp(input) => self.seen.borrow_mut().input = Some(input.clone()),
+            Stage::ScheduleInput(result) => {
+                let input = self.seen.borrow_mut().input.take();
+                let rows = self.names.read(result).expect("a plan of this plant");
+                *self.seen.borrow_mut() = Seen { input, ..rows };
+            }
+            Stage::Schedule(input) => self.seen.borrow_mut().schedule = Some(input.clone()),
+            Stage::MrpInput | Stage::Factory(_) => {}
+        }
+    }
+}
+
+struct Follower<'a> {
+    planner: PolicyPlanner<'a, Watch<'a>>,
+    names: Names<'a>,
+    seen: &'a RefCell<Seen>,
+    progress: &'a RefCell<Progress>,
+    days: Vec<Day>,
+    inputs: Vec<PlanningSnapshot>,
+}
+
+impl Planner for Follower<'_> {
+    fn plan(
+        &mut self,
+        date: NaiveDate,
+        now: SchedTime,
+        world: &World,
+    ) -> Result<(NewPlan, Schedule), SimError> {
+        let answer = self.planner.plan(date, now, world)?;
+        let mut seen = self.seen.take();
+        let schedule = seen.schedule.take();
+        let mut orders = schedule.map(|input| input.orders).unwrap_or_default();
+        // The same order as in the scheduler with the due date rule.
+        orders.sort_by(|a, b| (a.due_at, &a.durable_key).cmp(&(b.due_at, &b.durable_key)));
+        let mut waiting = Vec::new();
+        for order in orders {
+            let work = WorkRef::from_order_ref(&order.order_ref);
+            let id = match work {
+                Some(WorkRef::Planned(lot)) => {
+                    let id = planned(lot);
+                    let row = seen.planned.iter_mut().find(|row| row.id == id);
+                    if let Some(row) = row {
+                        row.due_at = self.names.time(SchedTime(now.0 + order.due_at.0));
+                    }
+                    id
+                }
+                Some(WorkRef::Job(job)) => {
+                    let steps = &world.jobs()[&job].operations;
+                    if steps
+                        .iter()
+                        .any(|step| step.status != OperationStatus::Waiting)
+                    {
+                        continue;
+                    }
+                    real(SupplyKey::Job(job))
+                }
+                None => continue,
+            };
+            waiting.push(id);
+        }
+        let released = self.names.released(world)?;
+        self.days.push(Day {
+            view: PlanView::new(
+                date,
+                (seen.planned, released),
+                &seen.needs,
+                &seen.pegs,
+                waiting,
+                seen.open_hours,
+            ),
+            progress: self.progress.take(),
+        });
+        self.inputs.extend(seen.input);
+        Ok(answer)
+    }
+
+    fn part_use(&self, job: &Job, line: &JobLine) -> Result<(Decimal, Decimal), SimError> {
+        self.planner.part_use(job, line)
+    }
+}
+
+/// Reports what the factory did since the last plan.
+struct Reporter<'a>(&'a RefCell<Progress>);
+
+impl Reporter<'_> {
+    fn became(&self, lot: PlannedOrderId, order: SupplyKey) {
+        let mut progress = self.0.borrow_mut();
+        progress.released.insert(planned(lot), real(order));
+    }
+
+    fn ended(&self, order: SupplyKey) {
+        self.0.borrow_mut().finished.insert(real(order));
+    }
+}
+
+impl Observer for Reporter<'_> {
+    fn place_purchase(
+        &mut self,
+        world: &mut World,
+        lot: PlannedOrderId,
+    ) -> Result<PurchaseId, SimError> {
+        let id = NoObserver.place_purchase(world, lot)?;
+        self.became(lot, SupplyKey::Purchase(id));
+        Ok(id)
+    }
+
+    fn receive_purchase(
+        &mut self,
+        world: &mut World,
+        id: PurchaseId,
+        usable_at: SchedTime,
+    ) -> Result<Purchase, SimError> {
+        self.ended(SupplyKey::Purchase(id));
+        NoObserver.receive_purchase(world, id, usable_at)
+    }
+
+    fn dispatch(
+        &mut self,
+        world: &mut World,
+        lot: PlannedOrderId,
+        trip: sched_core::Trip,
+    ) -> Result<TransferId, SimError> {
+        let id = NoObserver.dispatch(world, lot, trip)?;
+        self.became(lot, SupplyKey::Transfer(id));
+        Ok(id)
+    }
+
+    fn receive_transfer(
+        &mut self,
+        world: &mut World,
+        id: TransferId,
+        usable_at: SchedTime,
+    ) -> Result<Transfer, SimError> {
+        self.ended(SupplyKey::Transfer(id));
+        NoObserver.receive_transfer(world, id, usable_at)
+    }
+
+    fn create_job(&mut self, world: &mut World, lot: PlannedOrderId) -> Result<JobId, SimError> {
+        let id = NoObserver.create_job(world, lot)?;
+        self.became(lot, SupplyKey::Job(id));
+        Ok(id)
+    }
+
+    fn finish_job(
+        &mut self,
+        world: &mut World,
+        job: JobId,
+        good: Decimal,
+        usable_at: SchedTime,
+    ) -> Result<Job, SimError> {
+        self.ended(SupplyKey::Job(job));
+        NoObserver.finish_job(world, job, good, usable_at)
+    }
+}
