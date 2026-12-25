@@ -46,7 +46,9 @@ pub use compact::{CompactPlanningResult, PeggingView, PlannedOrderView, Requirem
 #[doc(inline)]
 pub use error::PlanError;
 #[doc(inline)]
-pub use history::{EarlyPart, LotGroup, LotGroupId, LotOrigin, PastGroup, PastOrder, PlanHistory};
+pub use history::{
+    EarlyPart, LotGroup, LotGroupId, LotOrigin, OpenPart, PastGroup, PastOrder, PlanHistory,
+};
 #[doc(inline)]
 pub use ids::{
     DemandRef, EnabledSupply, ExtKey, NodeKey, PlannedOrderId, PoolNodeKey, ReqId, SupplyRef,

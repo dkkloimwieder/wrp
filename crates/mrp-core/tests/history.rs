@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mrp_core::fixture::{SnapshotBuilder, day};
 use mrp_core::{
-    EarlyPart, ExtKey, LotSizingRule, PastGroup, PastOrder, PlanError, PlanHistory, PlannedOrderId,
-    PlanningSnapshot, TriggerType, plan_compact,
+    EarlyPart, ExtKey, LotSizingRule, OpenPart, PastGroup, PastOrder, PlanError, PlanHistory,
+    PlannedOrderId, PlanningSnapshot, TriggerType, plan_compact,
 };
 use rust_decimal::Decimal;
 
@@ -148,7 +148,12 @@ fn snapshot_json_contains_the_new_fields_only_if_they_have_a_value()
         orders: vec![PastOrder {
             supply: purchase,
             node: motor.clone(),
+            release_date: origin.plan_release,
             origin,
+            open_parts: vec![OpenPart {
+                demand: s.demands[1].demand.clone(),
+                line_path: vec!["10".into()],
+            }],
             early_units: Decimal::TWO,
             early_parts: vec![EarlyPart {
                 node: motor,

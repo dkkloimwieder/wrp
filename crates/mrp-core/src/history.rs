@@ -16,8 +16,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    LotSizingRule, PlanningSnapshot, PoolNodeKey, SupplyRef, TriggerType, compact::Order,
-    pages::Pages,
+    DemandRef, LotSizingRule, PlanningSnapshot, PoolNodeKey, SupplyRef, TriggerType,
+    compact::Order, pages::Pages,
 };
 
 /// Values of a planned lot that a later plan needs after the lot becomes real.
@@ -106,15 +106,40 @@ pub struct PastOrder {
     pub node: PoolNodeKey,
     /// Values of the planned lot.
     pub origin: LotOrigin,
+    /// Planned release of the order, with the hours of other work. It never changes.
+    ///
+    /// It is the real need date of the parts of the order. MRP needs it for
+    /// parts that a closed order took early, because they have no demand row.
+    pub release_date: NaiveDate,
+    /// Open parts of the order, one row for each of its demand rows in the snapshot.
+    ///
+    /// The simulation fills this for each plan, for each part that the job did
+    /// not take yet. A transfer has no BOM line and needs no row. MRP sorts these
+    /// parts like the parts of a planned lot, also below a phantom item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_parts: Vec<OpenPart>,
     /// Good units of the order that are in stock before its plan date.
     ///
     /// Goods in processing are still an open supply and do not count here. Zero
-    /// from the plan date on.
+    /// from the plan date on. A safety stock refill keeps the value for the days
+    /// that it covers after its plan date: `combine_days` of the item, or
+    /// `period_order_days` for period order quantity if this is more.
     #[serde(default, skip_serializing_if = "Decimal::is_zero")]
     pub early_units: Decimal,
     /// Parts that the order took before its plan release. Empty from the plan release on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub early_parts: Vec<EarlyPart>,
+}
+
+/// BOM lines of one open part of an order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenPart {
+    /// Demand row of the part in the snapshot.
+    pub demand: DemandRef,
+    /// Durable keys of the BOM lines from the order to the part, one for each level.
+    ///
+    /// A part of the order itself has one key. A part below a phantom has more.
+    pub line_path: Vec<String>,
 }
 
 /// Units of one part that an order took before its plan release.
