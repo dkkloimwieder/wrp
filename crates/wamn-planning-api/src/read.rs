@@ -22,6 +22,9 @@ use crate::{error::Error, tables};
 // A whole run can exceed PostgreSQL's 1 GB string limit and exhaust browser memory.
 pub(crate) const RUN_ROW_LIMIT: i64 = 500_000;
 
+/// Longest path of a sale in one answer.
+const PATH_STEPS: i32 = 1_000;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RunLimit(pub i64);
 
@@ -110,21 +113,17 @@ pub(crate) async fn scheduling(
     read(pool, uri, SCHEDULING.whole, Some((&SCHEDULING, limit.0))).await
 }
 
-pub(crate) async fn scheduling_summary(
-    State(pool): State<PgPool>,
-    uri: Uri,
-) -> Result<Response, Error> {
-    let requested = requested_run(&uri, true)?;
-    let mut tx = snapshot(&pool).await?;
+/// Selects a finished schedule, by default the published one.
+async fn finished_schedule(db: &mut PgConnection, requested: Option<Uuid>) -> Result<Uuid, Error> {
     let run = SCHEDULING
-        .run(&mut tx, requested)
+        .run(&mut *db, requested)
         .await?
         .ok_or_else(|| Error::new(StatusCode::CONFLICT, "No schedule is published."))?;
     if let Some(status) = sqlx::query_scalar::<_, String>(
         "SELECT status FROM sched_run WHERE id=$1 AND status IN ('running','failed')",
     )
     .bind(run)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(db)
     .await?
     {
         return Err(Error::new(
@@ -132,10 +131,60 @@ pub(crate) async fn scheduling_summary(
             format!("The scheduling run has status '{status}'."),
         ));
     }
+    Ok(run)
+}
+
+pub(crate) async fn scheduling_summary(
+    State(pool): State<PgPool>,
+    uri: Uri,
+) -> Result<Response, Error> {
+    let requested = requested_run(&uri, true)?;
+    let mut tx = snapshot(&pool).await?;
+    let run = finished_schedule(&mut tx, requested).await?;
     let body = sqlx::query_scalar(include_str!("read/summary.sql"))
         .bind(run)
         .fetch_one(&mut *tx)
         .await?;
+    tx.commit().await?;
+    Ok(json(body))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathParameters {
+    run: Option<String>,
+    sale: String,
+}
+
+/// Returns the steps from a sale back along the holders of its schedule.
+pub(crate) async fn scheduling_path(
+    State(pool): State<PgPool>,
+    uri: Uri,
+) -> Result<Response, Error> {
+    let invalid_query = || Error::new(StatusCode::BAD_REQUEST, "Invalid query parameters.");
+    let Query(params) = Query::<PathParameters>::try_from_uri(&uri).map_err(|_| invalid_query())?;
+    let id = |text: &str| Uuid::parse_str(text).map_err(|_| invalid_query());
+    let sale = id(&params.sale)?;
+    let requested = params.run.as_deref().map(id).transpose()?;
+    let mut tx = snapshot(&pool).await?;
+    let run = finished_schedule(&mut tx, requested).await?;
+    let explained: bool = sqlx::query_scalar("SELECT explained FROM sched_run WHERE id=$1")
+        .bind(run)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !explained {
+        return Err(Error::new(
+            StatusCode::CONFLICT,
+            "The scheduling run has no explanation.",
+        ));
+    }
+    let body = sqlx::query_scalar(include_str!("read/path.sql"))
+        .bind(run)
+        .bind(sale)
+        .bind(PATH_STEPS)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "Unknown sale."))?;
     tx.commit().await?;
     Ok(json(body))
 }

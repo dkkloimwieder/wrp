@@ -3,13 +3,15 @@
 mod common;
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use common::explained::{Example, hour};
-use common::{SchedFixture, at};
-use sched_core::CapacityMode;
+use common::{Fixture, SchedFixture, at};
+use sched_core::explain::ExplainLimits;
+use sched_core::{CapacityMode, MaterialConstraintMode, SchedTime, schedule};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
-use wamn_sched::{RunType, run};
+use wamn_sched::test_util::run_with_limits;
+use wamn_sched::{ExtractOptions, RunOptions, RunType, run};
 
 type Time = DateTime<Utc>;
 /// Station, start, end, open hours, reason, next item and whether a late sale follows.
@@ -34,6 +36,20 @@ async fn count(pool: &PgPool, table: &str, run: Uuid) -> Result<i64> {
         .bind(run)
         .fetch_one(pool)
         .await?)
+}
+
+/// Whether the run has an explanation, and its numbers of holders.
+async fn counts(pool: &PgPool, run: Uuid) -> Result<(bool, [Option<i32>; 5])> {
+    let row: (bool, Vec<Option<i32>>) = sqlx::query_as(
+        "SELECT explained, ARRAY[part_holders, order_holders, operation_holders, transfer_holders,
+                                 work_center_holders]
+         FROM sched_run WHERE id = $1",
+    )
+    .bind(run)
+    .fetch_one(pool)
+    .await?;
+    let numbers = row.1.try_into().map_err(|v| anyhow::anyhow!("{v:?}"))?;
+    Ok((row.0, numbers))
 }
 
 /// Name of the item of an operation schedule in the example.
@@ -215,14 +231,80 @@ async fn example_sales_and_holders_survive_the_database(pool: PgPool) -> Result<
             row("operation", "S2 at M2", [1, 18, 1, 0, 0, 0]),
         ]
     );
-    let counts: (bool, i32, i32, i32, i32) = sqlx::query_as(
-        "SELECT explained, part_holders, order_holders, operation_holders, transfer_holders
-         FROM sched_run WHERE id = $1",
+    assert_eq!(counts(&pool, id).await?, (true, [1, 4, 4, 0, 3].map(Some)));
+
+    let shares: Vec<(String, [Option<i64>; 7])> = sqlx::query_as::<_, (String, Vec<Option<i64>>)>(
+        "SELECT split_part(i.number, '-', 2),
+                ARRAY[h.late_sales_own, h.late_sales_other, h.unscheduled_sales, h.saved_s_own / 3600,
+                      h.saved_s_other / 3600, h.saved_days_own, h.saved_days_other]
+         FROM sched_holder h
+         LEFT JOIN sched_order o ON o.id = h.sched_order_id
+         JOIN item i ON i.id = coalesce(h.item_id, o.item_id)
+         WHERE h.sched_run_id = $1 AND h.late_s = h.late_s_own + h.late_s_other
+           AND h.late_days = h.late_days_own + h.late_days_other ORDER BY h.id",
     )
     .bind(id)
-    .fetch_one(&pool)
+    .fetch_all(&pool)
+    .await?
+    .into_iter()
+    .map(|(name, values)| Ok((name, values.try_into().map_err(|v| anyhow::anyhow!("{v:?}"))?)))
+    .collect::<Result<_>>()?;
+    let share = |name: &str, values: [i64; 7]| (name.to_owned(), values.map(Some));
+    assert_eq!(
+        shares,
+        [
+            share("X", [1, 1, 0, 10, 2, 1, 0]),
+            share("P", [1, 1, 0, 10, 2, 1, 0]),
+            share("Q", [1, 0, 0, 4, 0, 0, 0]),
+            share("S1", [1, 0, 0, 10, 0, 1, 0]),
+            share("S2", [1, 0, 0, 4, 0, 0, 0]),
+        ]
+    );
+    let centers: Vec<(String, i32, i64, i64, i64)> = sqlx::query_as(
+        "SELECT r.code, h.late_sales, h.late_days, h.gap_path_s / 3600, h.gap_late_s / 3600
+         FROM sched_holder h JOIN sched_resource r ON r.id = h.resource_id
+         WHERE h.sched_run_id = $1 AND h.holder_type = 'work_center'
+           AND num_nonnulls(h.late_sales_own, h.unscheduled_sales, h.gap_s, h.saved_s_own) = 0 ORDER BY h.id",
+    )
+    .bind(id)
+    .fetch_all(&pool)
     .await?;
-    assert_eq!(counts, (true, 1, 4, 4, 0));
+    let center = |code: &str, sales, days, gaps| (code.to_owned(), sales, days, gaps, gaps);
+    assert_eq!(
+        centers,
+        [
+            center("M1", 1, 1, 4),
+            center("M0", 0, 0, 0),
+            center("M2", 0, 0, 0)
+        ]
+    );
+    let pairs: Vec<(String, i32, bool, i32, i64, i32)> = sqlx::query_as(
+        "SELECT split_part(i.number, '-', 2), l.line_number, p.own, p.late_days, p.saved_s / 3600, p.saved_days
+         FROM sched_holder_sale p
+         JOIN sched_holder h ON (h.sched_run_id, h.id) = (p.sched_run_id, p.holder_id)
+         LEFT JOIN sched_order o ON o.id = h.sched_order_id
+         JOIN item i ON i.id = coalesce(h.item_id, o.item_id)
+         JOIN sched_sale s ON (s.sched_run_id, s.id) = (p.sched_run_id, p.sched_sale_id)
+         JOIN sales_order_line l ON l.id = s.sales_order_line_id
+         WHERE p.sched_run_id = $1 AND (p.customer_id, p.need_date, p.late_s) = (s.customer_id, s.need_date, s.late_s)
+         ORDER BY h.id, l.line_number",
+    )
+    .bind(id)
+    .fetch_all(&pool)
+    .await?;
+    let pair = |name: &str, line, own, hours, days| (name.to_owned(), line, own, 1, hours, days);
+    assert_eq!(
+        pairs,
+        [
+            pair("X", 1, true, 10, 1),
+            pair("X", 2, false, 2, 0),
+            pair("P", 1, true, 10, 1),
+            pair("P", 2, false, 2, 0),
+            pair("Q", 2, true, 4, 0),
+            pair("S1", 1, true, 10, 1),
+            pair("S2", 2, true, 4, 0),
+        ]
+    );
 
     let days: Vec<(String, i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT r.code || ' ' || to_char(d.day, 'FMDy'), d.run_s / 3600, d.wait_s / 3600, d.gap_part_s / 3600,
@@ -260,12 +342,7 @@ async fn only_a_finished_finite_run_has_an_explanation(pool: PgPool) -> Result<(
         for table in TABLES {
             assert_eq!(count(&pool, table, id).await?, 0, "{table}");
         }
-        let row: (bool, Option<i32>) =
-            sqlx::query_as("SELECT explained, part_holders FROM sched_run WHERE id = $1")
-                .bind(id)
-                .fetch_one(&pool)
-                .await?;
-        assert_eq!(row, (false, None));
+        assert_eq!(counts(&pool, id).await?, (false, [None; 5]));
     }
     Ok(())
 }
@@ -304,31 +381,195 @@ async fn a_finished_run_keeps_its_explanation(pool: PgPool) -> Result<()> {
     let example = Example::new(&pool).await?;
     let id = run(&pool, &example.options()).await?.run_id;
     for table in TABLES {
-        if count(&pool, table, id).await? == 0 {
-            continue;
-        }
-        for sql in [
+        assert!(count(&pool, table, id).await? > 0, "{table}");
+        let mut changes = vec![
             format!("DELETE FROM {table}"),
             format!("UPDATE {table} SET sched_run_id = sched_run_id"),
-            format!("INSERT INTO {table} SELECT * FROM {table}"),
-        ] {
+        ];
+        // These two tables have no key except the ID, so a copy only meets the guard.
+        if matches!(table, "sched_gap" | "sched_holder") {
+            changes.push(format!(
+                "INSERT INTO {table} SELECT (jsonb_populate_record(r, jsonb_build_object('id', uuidv7()))).*
+                 FROM {table} r LIMIT 1"
+            ));
+        }
+        for sql in changes {
             let error = sqlx::query(AssertSqlSafe(sql.clone())).execute(&pool).await;
             let code = error
                 .as_ref()
                 .err()
                 .and_then(|e| e.as_database_error()?.code().map(String::from));
-            // The insert guard runs after the primary key.
-            let expected = if sql.starts_with("INSERT") {
-                "23505"
-            } else {
-                "SC001"
-            };
-            assert_eq!(code.as_deref(), Some(expected), "{sql}: {error:?}");
+            assert_eq!(code.as_deref(), Some("SC001"), "{sql}: {error:?}");
         }
+        let guards: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_trigger
+             WHERE tgrelid = $1::regclass AND tgfoid = 'guard_sched_output'::regproc",
+        )
+        .bind(table)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(guards, 2, "{table}");
     }
     let changed = sqlx::query("UPDATE sched_run SET explained = false, part_holders = NULL")
         .execute(&pool)
         .await;
     assert!(changed.is_err());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn limits_keep_the_numbers_and_leave_saved_values_empty(pool: PgPool) -> Result<()> {
+    let example = Example::new(&pool).await?;
+    let mut options = example.options();
+    options.run_type = RunType::Simulation;
+    let limits = |holders_per_type, recalculated| ExplainLimits {
+        holders_per_type,
+        recalculated,
+        ..ExplainLimits::default()
+    };
+    // One row for each type, and one for each work center.
+    let id = run_with_limits(&pool, &options, limits(1, 1_000))
+        .await?
+        .run_id;
+    assert_eq!(count(&pool, "sched_holder", id).await?, 6);
+    assert_eq!(counts(&pool, id).await?, (true, [1, 4, 4, 0, 3].map(Some)));
+
+    // Nothing is calculated, so no value is zero. All pairs stay.
+    let id = run_with_limits(&pool, &options, limits(2_000, 0))
+        .await?
+        .run_id;
+    let empty: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT FROM sched_holder WHERE sched_run_id = $1
+                            AND num_nonnulls(saved_s_own, saved_s_other, saved_days_own, saved_days_other) > 0)
+            AND NOT EXISTS (SELECT FROM sched_holder_sale WHERE sched_run_id = $1
+                            AND num_nonnulls(saved_s, saved_days) > 0)",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(empty);
+    assert_eq!(count(&pool, "sched_holder_sale", id).await?, 7);
+    Ok(())
+}
+
+/// Start, end, delay, status and reason of an operation by its step.
+type Placed = (Uuid, Option<Time>, Option<Time>, i64, String);
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_explanation_changes_no_stored_schedule(pool: PgPool) -> Result<()> {
+    let example = Example::new(&pool).await?;
+    let options = example.options();
+    // The scheduler without an explanation reads the same data.
+    let extracted = wamn_sched::extract(&pool, &options.extract).await?;
+    let plain = schedule(&extracted.snapshot)?;
+    let time = |at: SchedTime| options.extract.snapshot_at + TimeDelta::seconds(at.0);
+    let mut expected: Vec<Placed> = plain
+        .operations
+        .iter()
+        .map(|op| {
+            let step = op.op_key.op_id.0.parse()?;
+            let start = op.scheduled_start_at.map(time);
+            let end = op.scheduled_end_at.map(time);
+            let late_s = i64::try_from(op.late_s)?;
+            Ok((step, start, end, late_s, format!("{:?}", op.status_reason)))
+        })
+        .collect::<Result<_>>()?;
+    expected.sort();
+    let id = run(&pool, &options).await?.run_id;
+    let stored: Vec<Placed> = sqlx::query_as(
+        "SELECT bom_operation_id, scheduled_start_at, scheduled_end_at, late_s,
+                CASE status_reason WHEN 'insufficient_lead_time' THEN 'Some(InsufficientLeadTime)'
+                     WHEN 'capacity_constrained' THEN 'Some(CapacityConstrained)'
+                     WHEN 'predecessor_delayed' THEN 'Some(PredecessorDelayed)'
+                     WHEN 'material_delayed' THEN 'Some(MaterialDelayed)'
+                     ELSE coalesce(status_reason, 'None') END
+         FROM sched_operation_schedule WHERE sched_run_id = $1 ORDER BY 1",
+    )
+    .bind(id)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(stored, expected);
+    assert_eq!(stored.len(), 6);
+    Ok(())
+}
+
+/// A wait for a station: both items, the receipt dates by MRP and the stored due times.
+#[derive(Debug, sqlx::FromRow)]
+struct Wait {
+    item: String,
+    holder: String,
+    receipt_date: NaiveDate,
+    holder_receipt_date: NaiveDate,
+    due_at: Time,
+    holder_due_at: Time,
+    holder_due_later: bool,
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_late_lot_is_due_for_its_first_need_and_not_at_its_receipt(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let s = SchedFixture { base: &f };
+    let shift = s.calendar("shift").await?;
+    s.exception(shift, at(0), at(60), true).await?;
+    s.resource("A", shift, "work_center", Some(f.site.work_center))
+        .await?;
+    // The item "late" has a lead time of six days, but its sale is on Day 2. The item
+    // "next" is due on Day 4. Each job takes ten hours.
+    for (label, days, need) in [("late", 6, 2), ("next", 1, 4)] {
+        let item = f.item(label).await?;
+        let bom = f.bom(label, item).await?;
+        f.make(item, bom, days).await?;
+        sqlx::query("INSERT INTO sched_bom_operation_policy (bom_operation_id, fixed_run_s) VALUES ($1, 36000)")
+            .bind(bom.operation)
+            .execute(&pool)
+            .await?;
+        f.sales_line(f.sales_order(label).await?, 1, item, 1, 0, need)
+            .await?;
+    }
+    let mrp = wamn_mrp::run(
+        &pool,
+        &wamn_mrp::RunOptions {
+            extract: wamn_mrp::ExtractOptions::new(at(0)),
+            run_type: wamn_mrp::RunType::Authoritative,
+            snapshot_uri: None,
+        },
+    )
+    .await?;
+    let options = RunOptions {
+        run_type: RunType::Simulation,
+        extract: ExtractOptions {
+            horizon_end_at: at(30),
+            mrp_run_id: Some(mrp.run_id),
+            // Both jobs are ready at the start.
+            material_mode: MaterialConstraintMode::On,
+            max_days_early: -1,
+            ..s.options()
+        },
+    };
+    let id = run(&pool, &options).await?.run_id;
+    let waits: Vec<Wait> = sqlx::query_as(
+        "WITH work AS (
+             SELECT s.id, o.due_at, p.receipt_date, split_part(i.number, '-', 2) AS item
+             FROM sched_operation_schedule s JOIN sched_order o ON o.id = s.sched_order_id
+             JOIN mrp_planned_order p ON p.id = o.planned_order_id JOIN item i ON i.id = o.item_id
+             WHERE s.sched_run_id = $1
+         )
+         SELECT w.item, h.item AS holder, w.receipt_date, h.receipt_date AS holder_receipt_date,
+                w.due_at, h.due_at AS holder_due_at, r.holder_due_later
+         FROM sched_start_reason r JOIN work w ON w.id = r.operation_schedule_id
+         JOIN work h ON h.id = r.holder_operation_id
+         WHERE r.sched_run_id = $1 AND r.reason = 'station'",
+    )
+    .bind(id)
+    .fetch_all(&pool)
+    .await?;
+    let [wait] = waits.as_slice() else {
+        anyhow::bail!("{waits:?}");
+    };
+    assert_eq!((wait.item.as_str(), wait.holder.as_str()), ("next", "late"));
+    // By its receipt date the late lot would be the less urgent one.
+    assert!(wait.holder_receipt_date > wait.receipt_date, "{wait:?}");
+    assert!(wait.holder_due_at < wait.due_at, "{wait:?}");
+    assert!(!wait.holder_due_later);
     Ok(())
 }

@@ -1,156 +1,37 @@
 //! Late sales and gaps behind each holder.
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
 use std::ops::{AddAssign, Range};
 
 use super::shop::Shop;
 use super::{
-    ExplainContext, Gap, Holder, HolderCounts, HolderKey, HolderSums, Sale, SaleResult, SaleTimes,
+    ExplainContext, Gap, Holder, HolderCounts, HolderKey, HolderSums, LateSums, Reason, SaleResult,
     StartReason,
 };
 use crate::material::Supply;
-use crate::{OrderRef, SchedTime, TransferRef, duration};
-
-const DAY_S: u64 = 86_400;
-
-/// Finds the end of each sale and the supply that decides it.
-pub(super) fn sales(shop: &Shop<'_>, context: &ExplainContext<'_>) -> Vec<SaleResult> {
-    let supplies = Supplies::new(shop, context);
-    context
-        .sales
-        .iter()
-        .map(|sale| supplies.sale(sale))
-        .collect()
-}
-
-/// Finds the supplies of the sales in the schedule.
-struct Supplies<'a> {
-    shop: &'a Shop<'a>,
-    context: &'a ExplainContext<'a>,
-    // Only lookups use these maps, so their order does not matter.
-    orders: HashMap<&'a OrderRef, usize>,
-    transfers: HashMap<&'a TransferRef, usize>,
-    ejected: BTreeMap<&'a Supply, usize>,
-}
-
-impl<'a> Supplies<'a> {
-    fn new(shop: &'a Shop<'a>, context: &'a ExplainContext<'a>) -> Self {
-        let orders = shop.orders.iter();
-        let transfers = shop.transfers.iter().enumerate();
-        let ejected = shop.ejected.iter().enumerate();
-        Self {
-            orders: orders
-                .map(|o| (&o.input.order_ref, o.operations.end - 1))
-                .collect(),
-            transfers: transfers.map(|(i, t)| (&t.transfer_ref, i)).collect(),
-            ejected: ejected.map(|(i, &(_, supply))| (supply, i)).collect(),
-            shop,
-            context,
-        }
-    }
-
-    fn holder(&self, supply: &Supply) -> Option<Holder> {
-        let known = match supply {
-            Supply::Order(id) => self.orders.get(id).copied().map(Holder::Operation),
-            Supply::Transfer(id) => self.transfers.get(id).copied().map(Holder::Transfer),
-            Supply::Inventory | Supply::External => None,
-        };
-        known.or_else(|| self.ejected.get(supply).copied().map(Holder::Ejected))
-    }
-
-    /// Returns when the goods of a supply are usable.
-    ///
-    /// Production has no goods processing here, as in the summary of a schedule.
-    fn usable_at(&self, holder: Holder) -> Option<SchedTime> {
-        match holder {
-            Holder::Operation(index) => self.shop.windows[index].ok().map(|(_, end_at)| end_at),
-            Holder::Transfer(index) => {
-                let (_, arrival_at) = self.shop.windows[self.shop.operations.len() + index].ok()?;
-                let transfer = self.shop.transfers[index];
-                let days = self
-                    .context
-                    .receiving_days
-                    .get(&transfer.dst_site_location_id);
-                duration::apply_lag(
-                    arrival_at,
-                    self.context.goods_processing.get(&transfer.transfer_ref)?,
-                    days.map(Vec::as_slice).unwrap_or_default(),
-                    self.shop.horizon,
-                )
-            }
-            Holder::Part(_) | Holder::Ejected(_) => None,
-        }
-    }
-
-    fn sale(&self, sale: &Sale) -> SaleResult {
-        let supplies: Vec<_> = sale
-            .supplies
-            .iter()
-            .enumerate()
-            .map(|(index, row)| {
-                let last = self.holder(&row.supply);
-                let usable_at = last.and_then(|holder| self.usable_at(holder));
-                (index, last, usable_at.map(|at| (at, row.need_end_at)))
-            })
-            .collect();
-        // Work comes first, then ejected supplies and then unknown ones.
-        let first = supplies
-            .iter()
-            .filter(|(_, _, times)| times.is_none())
-            .min_by_key(|(_, last, _)| (last.is_none(), *last));
-        if let Some(&(supply, last, _)) = first {
-            return SaleResult {
-                supply,
-                last,
-                times: None,
-            };
-        }
-        let latest = supplies
-            .iter()
-            .filter_map(|&(supply, last, times)| {
-                let (usable_at, need_end_at) = times?;
-                Some((
-                    supply,
-                    last,
-                    usable_at,
-                    usable_at.0.saturating_sub(need_end_at.0),
-                ))
-            })
-            .min_by_key(|&(_, last, _, delay)| (Reverse(delay), last));
-        let Some((supply, last, usable_at, delay)) = latest else {
-            unreachable!("each sale has a supply");
-        };
-        let late_s = u64::try_from(delay).unwrap_or(0);
-        SaleResult {
-            supply,
-            last,
-            times: Some(SaleTimes {
-                usable_at,
-                late_s,
-                late_days: late_s.div_ceil(DAY_S),
-            }),
-        }
-    }
-}
 
 /// Values on one node or on all nodes behind it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Sums {
-    pub(super) late_days: u64,
-    pub(super) gap_late_s: u64,
-    pub(super) gap_path_s: u64,
-    pub(super) late_sales: u64,
-    pub(super) late_s: u64,
+    pub(super) late: LateSums,
+    unscheduled_sales: u64,
+    gap_path_s: u64,
+    gap_late_s: u64,
+}
+
+impl AddAssign for LateSums {
+    fn add_assign(&mut self, other: Self) {
+        self.sales += other.sales;
+        self.seconds += other.seconds;
+        self.days += other.days;
+    }
 }
 
 impl AddAssign for Sums {
     fn add_assign(&mut self, other: Self) {
-        self.late_days += other.late_days;
-        self.gap_late_s += other.gap_late_s;
+        self.late += other.late;
+        self.unscheduled_sales += other.unscheduled_sales;
         self.gap_path_s += other.gap_path_s;
-        self.late_sales += other.late_sales;
-        self.late_s += other.late_s;
+        self.gap_late_s += other.gap_late_s;
     }
 }
 
@@ -161,9 +42,16 @@ impl AddAssign for Sums {
 pub(super) struct Forest {
     /// Range of each node in a walk that visits a node before everything behind it.
     ranges: Vec<Range<usize>>,
+    /// First node of the path of each node before the first wait for a station.
+    own_roots: Vec<usize>,
     below: Vec<Sums>,
+    /// The late sales behind each node without a wait for a station between them.
+    own_below: Vec<LateSums>,
     /// Gaps that wait directly for each node.
     gap_s: Vec<u64>,
+    /// Station, holder, open seconds and seconds before a late sale of each gap with a holder.
+    gaps: Vec<(usize, usize, u64, u64)>,
+    operations: usize,
     work: usize,
     parts: usize,
 }
@@ -183,32 +71,45 @@ impl Forest {
         let count = work + parts + shop.ejected.len();
         let mut forest = Self {
             ranges: Vec::new(),
+            own_roots: (0..count).collect(),
             below: vec![Sums::default(); count],
+            own_below: vec![LateSums::default(); count],
             gap_s: vec![0; count],
+            gaps: Vec::new(),
+            operations: shop.operations.len(),
             work,
             parts,
         };
         let parents: Vec<Option<usize>> = (0..count)
-            .map(|node| {
-                let holder = reasons.get(node)?.holder?;
-                Some(forest.node(shop, holder))
-            })
+            .map(|node| Some(forest.node(reasons.get(node)?.holder?)))
             .collect();
+        let own_parent =
+            |node: usize| parents[node].filter(|_| reasons[node].reason != Reason::Station);
         for sale in sales {
-            if let (Some(last), Some(times)) = (sale.last, sale.times)
-                && times.late_s > 0
-            {
-                let node = forest.node(shop, last);
-                forest.below[node] += Sums {
-                    late_sales: 1,
-                    late_s: times.late_s,
-                    late_days: times.late_days,
-                    ..Sums::default()
-                };
+            let Some(last) = sale.last else { continue };
+            let node = forest.node(last);
+            match sale.times {
+                None => forest.below[node].unscheduled_sales += 1,
+                Some(times) if times.late_s > 0 => {
+                    let late = LateSums {
+                        sales: 1,
+                        seconds: times.late_s,
+                        days: times.late_days,
+                    };
+                    forest.below[node].late += late;
+                    forest.own_below[node] += late;
+                }
+                Some(_) => {}
+            }
+        }
+        add_up(shop, &mut forest.own_below, own_parent);
+        for &node in &shop.sequence {
+            if let Some(parent) = own_parent(node) {
+                forest.own_roots[node] = forest.own_roots[parent];
             }
         }
         // The marks of the gaps need the late sales behind all work.
-        forest.add_up(shop, &parents);
+        add_up(shop, &mut forest.below, |node| parents[node]);
         let mut gap_sums = vec![Sums::default(); count];
         for gap in gaps {
             let Some(next) = gap.next else { continue };
@@ -216,44 +117,43 @@ impl Forest {
             let Some(parent) = parents[next].filter(|_| gap.reason == reasons[next].reason) else {
                 continue;
             };
+            let late_s = if gap.before_late_sale { gap.open_s } else { 0 };
+            forest.gaps.push((gap.station, parent, gap.open_s, late_s));
             forest.gap_s[parent] += gap.open_s;
-            gap_sums[parent] += Sums {
-                gap_path_s: gap.open_s,
-                gap_late_s: if gap.before_late_sale { gap.open_s } else { 0 },
-                ..Sums::default()
-            };
+            gap_sums[parent].gap_path_s += gap.open_s;
+            gap_sums[parent].gap_late_s += late_s;
         }
-        std::mem::swap(&mut forest.below, &mut gap_sums);
-        forest.add_up(shop, &parents);
-        for (total, late) in forest.below.iter_mut().zip(gap_sums) {
-            *total += late;
+        add_up(shop, &mut gap_sums, |node| parents[node]);
+        for (total, gaps) in forest.below.iter_mut().zip(gap_sums) {
+            *total += gaps;
         }
         forest.ranges = ranges(shop, &parents);
         forest
     }
 
-    fn node(&self, shop: &Shop<'_>, holder: Holder) -> usize {
+    /// Returns the node of a holder.
+    pub(super) fn node(&self, holder: Holder) -> usize {
         match holder {
             Holder::Operation(index) => index,
-            Holder::Transfer(index) => shop.operations.len() + index,
+            Holder::Transfer(index) => self.operations + index,
             Holder::Part(index) => self.work + index,
             Holder::Ejected(index) => self.work + self.parts + index,
         }
     }
 
-    // Each holder was placed before the work that waited for it.
-    fn add_up(&mut self, shop: &Shop<'_>, parents: &[Option<usize>]) {
-        for &node in shop.sequence.iter().rev() {
-            if let Some(parent) = parents[node] {
-                let behind = self.below[node];
-                self.below[parent] += behind;
-            }
-        }
+    /// Returns the range that contains a node and everything behind it.
+    pub(super) fn range(&self, node: usize) -> Range<usize> {
+        self.ranges[node].clone()
+    }
+
+    /// Whether no wait for a station lies on the way from a node to one before it.
+    pub(super) fn is_own(&self, node: usize, before: usize) -> bool {
+        self.own_roots[node] == self.own_roots[before]
     }
 
     /// Whether some work is on the path of a late sale.
     pub(super) fn is_late(&self, work: usize) -> bool {
-        self.below[work].late_sales > 0
+        self.below[work].late.sales > 0
     }
 
     /// Adds the values behind several nodes. Each path counts one time.
@@ -265,8 +165,21 @@ impl Forest {
         sums
     }
 
+    /// Adds the late sales behind several nodes without a wait for a station between them.
+    fn sum_own(&self, nodes: impl IntoIterator<Item = usize>) -> LateSums {
+        let mut sums = LateSums::default();
+        let mut nodes: Vec<_> = nodes.into_iter().collect();
+        nodes.sort_unstable_by_key(|&node| (self.own_roots[node], self.ranges[node].start));
+        for tree in nodes.chunk_by(|&a, &b| self.is_own(a, b)) {
+            for node in self.tops(tree.iter().copied()) {
+                sums += self.own_below[node];
+            }
+        }
+        sums
+    }
+
     /// Keeps the nodes that have no other one of them on the way to their root.
-    fn tops(&self, nodes: impl IntoIterator<Item = usize>) -> Vec<usize> {
+    pub(super) fn tops(&self, nodes: impl IntoIterator<Item = usize>) -> Vec<usize> {
         let mut nodes: Vec<_> = nodes.into_iter().collect();
         nodes.sort_unstable_by_key(|&node| self.ranges[node].start);
         let mut end = 0;
@@ -278,6 +191,27 @@ impl Forest {
             top
         });
         nodes
+    }
+
+    /// Whether one of the nodes from [Self::tops] is on the path of a node.
+    fn has_top(&self, tops: &[usize], node: usize) -> bool {
+        let at = self.ranges[node].start;
+        let after = tops.partition_point(|&top| self.ranges[top].start <= at);
+        after > 0 && at < self.ranges[tops[after - 1]].end
+    }
+}
+
+// Each holder was placed before the work that waited for it.
+fn add_up<T: AddAssign + Copy>(
+    shop: &Shop<'_>,
+    values: &mut [T],
+    parent: impl Fn(usize) -> Option<usize>,
+) {
+    for &node in shop.sequence.iter().rev() {
+        if let Some(parent) = parent(node) {
+            let behind = values[node];
+            values[parent] += behind;
+        }
     }
 }
 
@@ -307,94 +241,161 @@ fn ranges(shop: &Shop<'_>, parents: &[Option<usize>]) -> Vec<Range<usize>> {
     ranges
 }
 
+/// One holder with its business key.
+struct Row<K> {
+    key: K,
+    holder: HolderKey,
+    sums: Sums,
+    own: Option<LateSums>,
+    gap_s: Option<u64>,
+}
+
 /// Lists the holders of each type with a value above zero, the largest first.
+///
+/// Each work center has its row, also without a value.
 pub(super) fn holders(
     shop: &Shop<'_>,
     forest: &Forest,
+    reasons: &[StartReason],
     context: &ExplainContext<'_>,
 ) -> (Vec<HolderSums>, HolderCounts) {
     let limit = context.limits.holders_per_type;
     let mut result = Vec::new();
-    let single = |node: usize| (forest.below[node], forest.gap_s[node]);
-    let ejected = shop
-        .ejected
-        .iter()
-        .enumerate()
-        .map(|(index, &(name, supply))| {
-            let node = forest.work + forest.parts + index;
-            (name, supply, single(node))
-        });
+    fn single<K>(forest: &Forest, key: K, holder: HolderKey, node: usize) -> Row<K> {
+        Row {
+            key,
+            holder,
+            sums: forest.below[node],
+            own: Some(forest.own_below[node]),
+            gap_s: Some(forest.gap_s[node]),
+        }
+    }
+    let ejected = shop.ejected.iter().enumerate();
+    let ejected = ejected.filter_map(|(index, &(name, supply))| {
+        let holder = match supply {
+            Supply::Order(id) => HolderKey::Order(id.clone()),
+            Supply::Transfer(id) => HolderKey::Transfer(id.clone()),
+            Supply::Inventory | Supply::External => return None,
+        };
+        let node = forest.node(Holder::Ejected(index));
+        Some(single(forest, name, holder, node))
+    });
+    let (lost_orders, lost_transfers): (Vec<_>, Vec<_>) =
+        ejected.partition(|row| matches!(row.holder, HolderKey::Order(_)));
+
     let parts = (0..forest.parts).map(|index| {
-        let sums = single(forest.work + index);
-        (index, HolderKey::Part(index), sums)
+        let node = forest.node(Holder::Part(index));
+        single(forest, index, HolderKey::Part(index), node)
     });
     let parts = largest(parts, limit, &mut result);
 
     let orders = shop.orders.iter().map(|order| {
-        let sums = forest.sum(order.operations.clone());
-        let gap_s = forest.gap_s[order.operations.clone()].iter().sum();
-        let key = HolderKey::Order(order.input.order_ref.clone());
-        (order.input.durable_key.as_str(), key, (sums, gap_s))
+        let steps = order.operations.clone();
+        Row {
+            key: order.input.durable_key.as_str(),
+            holder: HolderKey::Order(order.input.order_ref.clone()),
+            sums: forest.sum(steps.clone()),
+            own: Some(forest.sum_own(steps.clone())),
+            gap_s: Some(forest.gap_s[steps].iter().sum()),
+        }
     });
-    let lost = ejected
-        .clone()
-        .filter_map(|(name, supply, sums)| match supply {
-            Supply::Order(id) => Some((name, HolderKey::Order(id.clone()), sums)),
-            _ => None,
-        });
-    let orders = largest(orders.chain(lost), limit, &mut result);
+    let orders = largest(orders.chain(lost_orders), limit, &mut result);
 
-    let operations =
-        (0..shop.operations.len()).map(|index| (index, HolderKey::Operation(index), single(index)));
+    let operations = (0..forest.operations)
+        .map(|index| single(forest, index, HolderKey::Operation(index), index));
     let operations = largest(operations, limit, &mut result);
 
     let transfers = shop.transfers.iter().enumerate().map(|(index, transfer)| {
-        let sums = single(shop.operations.len() + index);
-        let key = HolderKey::Transfer(transfer.transfer_ref.clone());
-        (transfer.durable_key.as_str(), key, sums)
+        let holder = HolderKey::Transfer(transfer.transfer_ref.clone());
+        let node = forest.node(Holder::Transfer(index));
+        single(forest, transfer.durable_key.as_str(), holder, node)
     });
-    let lost = ejected.filter_map(|(name, supply, sums)| match supply {
-        Supply::Transfer(id) => Some((name, HolderKey::Transfer(id.clone()), sums)),
-        _ => None,
-    });
-    let transfers = largest(transfers.chain(lost), limit, &mut result);
+    let transfers = largest(transfers.chain(lost_transfers), limit, &mut result);
+
+    let centers = centers(shop, forest, reasons);
+    let work_centers = centers.len();
+    result.extend(centers);
     let counts = HolderCounts {
         parts,
         orders,
         operations,
         transfers,
+        work_centers,
     };
     (result, counts)
 }
 
-/// Adds the first holders of one type and returns how many have a value.
+/// Adds up the sales and gaps whose path waits at each work center at least one time.
 ///
-/// Equal values follow the business key.
+/// The gaps at the stations of the center itself do not count.
+fn centers(shop: &Shop<'_>, forest: &Forest, reasons: &[StartReason]) -> Vec<HolderSums> {
+    let mut waits = vec![Vec::new(); shop.centers.len()];
+    for (index, operation) in shop.operations.iter().enumerate() {
+        if let Some((station, _)) = operation.place
+            && reasons[index].reason == Reason::Station
+        {
+            for &center in &shop.stations[station].centers {
+                waits[center].push(index);
+            }
+        }
+    }
+    let tops: Vec<_> = waits.into_iter().map(|nodes| forest.tops(nodes)).collect();
+    let mut sums: Vec<_> = tops.iter().map(|t| forest.sum(t.iter().copied())).collect();
+    for &(station, holder, open_s, late_s) in &forest.gaps {
+        for &center in &shop.stations[station].centers {
+            if forest.has_top(&tops[center], holder) {
+                sums[center].gap_path_s -= open_s;
+                sums[center].gap_late_s -= late_s;
+            }
+        }
+    }
+    let rows = sums.into_iter().enumerate().map(|(index, sums)| Row {
+        key: index,
+        holder: HolderKey::Center(index),
+        sums,
+        own: None,
+        gap_s: None,
+    });
+    let mut rows: Vec<_> = rows.collect();
+    sort(&mut rows);
+    rows.into_iter().map(HolderSums::from).collect()
+}
+
+impl<K> From<Row<K>> for HolderSums {
+    fn from(row: Row<K>) -> Self {
+        Self {
+            // Work without a place never waits at a station.
+            unscheduled_sales: row.own.map(|_| row.sums.unscheduled_sales),
+            holder: row.holder,
+            late: row.sums.late,
+            own: row.own,
+            gap_s: row.gap_s,
+            gap_path_s: row.sums.gap_path_s,
+            gap_late_s: row.sums.gap_late_s,
+            saved: None,
+        }
+    }
+}
+
+/// Puts the largest values first. Equal values follow the business key.
+fn sort<K: Ord>(rows: &mut [Row<K>]) {
+    rows.sort_unstable_by(|a, b| {
+        let values = |s: &Sums| (s.unscheduled_sales, s.late.days, s.gap_late_s, s.gap_path_s);
+        let order = values(&b.sums).cmp(&values(&a.sums));
+        order.then_with(|| a.key.cmp(&b.key))
+    });
+}
+
+/// Adds the first holders of one type and returns how many have a value.
 fn largest<K: Ord>(
-    holders: impl Iterator<Item = (K, HolderKey, (Sums, u64))>,
+    rows: impl Iterator<Item = Row<K>>,
     limit: usize,
     result: &mut Vec<HolderSums>,
 ) -> usize {
-    let mut rows: Vec<_> = holders
-        .filter(|(_, _, (sums, gap_s))| *sums != Sums::default() || *gap_s > 0)
-        .collect();
-    rows.sort_unstable_by(|(a, _, (left, _)), (b, _, (right, _))| {
-        let order = |s: &Sums| (s.late_days, s.gap_late_s, s.gap_path_s);
-        order(right).cmp(&order(left)).then_with(|| a.cmp(b))
-    });
+    // Each gap on a holder is also on its path.
+    let mut rows: Vec<_> = rows.filter(|row| row.sums != Sums::default()).collect();
+    sort(&mut rows);
     let count = rows.len();
-    result.extend(
-        rows.into_iter()
-            .take(limit)
-            .map(|(_, holder, (sums, gap_s))| HolderSums {
-                holder,
-                late_sales: sums.late_sales,
-                late_s: sums.late_s,
-                late_days: sums.late_days,
-                gap_s,
-                gap_path_s: sums.gap_path_s,
-                gap_late_s: sums.gap_late_s,
-            }),
-    );
+    result.extend(rows.into_iter().take(limit).map(HolderSums::from));
     count
 }

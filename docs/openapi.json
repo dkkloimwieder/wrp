@@ -14817,11 +14817,11 @@
             "type": "integer"
           },
           "gap_path_s": {
-            "description": "Open seconds of the gaps whose next operation has the holder on its path.",
+            "description": "Open seconds of the gaps whose next operation has the holder on its path. For a work center, only gaps at stations outside of it, before work with a wait at the center on its path.",
             "type": "integer"
           },
           "gap_s": {
-            "description": "Open seconds of the gaps whose next operation waits directly for this holder.",
+            "description": "Open seconds of the gaps whose next operation waits directly for this holder. Null for a work center.",
             "type": [
               "integer",
               "null"
@@ -14889,16 +14889,18 @@
             ]
           },
           "late_sales": {
-            "description": "Late sales with the holder on their path.",
+            "description": "Late sales with the holder on their path. For a work center, late sales whose path waits at one of its stations at least one time.",
             "type": "integer"
           },
           "late_sales_other": {
+            "description": "late_sales minus late_sales_own. Null for a work center.",
             "type": [
               "integer",
               "null"
             ]
           },
           "late_sales_own": {
+            "description": "The part of late_sales with the holder before the first wait for a station. The other columns that end with _own follow the same rule. Null for a work center.",
             "type": [
               "integer",
               "null"
@@ -14919,24 +14921,28 @@
             ]
           },
           "saved_days_other": {
+            "description": "The same for the sales of late_days_other.",
             "type": [
               "integer",
               "null"
             ]
           },
           "saved_days_own": {
+            "description": "Days late before minus days late after, each rounded up, for the sales of late_days_own.",
             "type": [
               "integer",
               "null"
             ]
           },
           "saved_s_other": {
+            "description": "The same for the sales of late_s_other.",
             "type": [
               "integer",
               "null"
             ]
           },
           "saved_s_own": {
+            "description": "Seconds late that disappear without the holder, for the sales of late_s_own. The station and the order of all other work stay, so only a new schedule proves the effect. Only the first 100 parts and 100 orders have the four saved values. Null means not calculated, zero means that nothing is saved.",
             "type": [
               "integer",
               "null"
@@ -14968,6 +14974,7 @@
             ]
           },
           "unscheduled_sales": {
+            "description": "Sales without a date with the holder on their path. They have no late days. Null for a work center.",
             "type": [
               "integer",
               "null"
@@ -15014,6 +15021,7 @@
             "type": "string"
           },
           "holder_id": {
+            "description": "ID in sched_holder. Only the parts and orders with saved values have rows, up to 100 of each type.",
             "format": "uuid",
             "type": "string"
           },
@@ -15024,6 +15032,7 @@
             ]
           },
           "late_s": {
+            "description": "Seconds late of the sale. Null for a sale without a date.",
             "type": [
               "integer",
               "null"
@@ -15035,6 +15044,7 @@
             "type": "string"
           },
           "own": {
+            "description": "Whether the holder is on the path of the sale before the first wait for a station.",
             "type": "boolean"
           },
           "saved_days": {
@@ -15044,6 +15054,7 @@
             ]
           },
           "saved_s": {
+            "description": "Seconds late that disappear without the holder. Null for a sale without a date or without a calculation.",
             "type": [
               "integer",
               "null"
@@ -28604,6 +28615,182 @@
           "resource.code",
           "group.code"
         ]
+      }
+    },
+    "/api/scheduling/path": {
+      "get": {
+        "description": "Each step names the last condition of its start, and the next step is what held it. The path of a late sale starts at the supply with the largest delay. The path of a sale without a date starts at its first supply without a usable time. If the schedule does not contain this supply at all, the list of steps is empty. A run that is running, has failed or has no explanation returns 409.",
+        "parameters": [
+          {
+            "description": "ID of the row in sched_sale.",
+            "in": "query",
+            "name": "sale",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Scheduling run ID. Defaults to the published schedule. Without one, the answer is 409.",
+            "in": "query",
+            "name": "run",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "complete": {
+                      "description": "False if the path has more than 1,000 steps. The answer then has the first 1,000.",
+                      "type": "boolean"
+                    },
+                    "sale": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "steps": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "end_at": {
+                            "description": "End of the operation, arrival of the transfer or latest date of the part. Null without a date.",
+                            "format": "date-time",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "holder_due_later": {
+                            "description": "Whether the next step belongs to an order with a later due time and the station did it first. Null for a transfer, a part and work without a place.",
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "id": {
+                            "description": "ID of the operation schedule, the scheduled transfer, the item or the scheduled order.",
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "own": {
+                            "description": "True up to the first wait for a station. The steps after it belong to other work.",
+                            "type": "boolean"
+                          },
+                          "position": {
+                            "description": "1 is the last supply of the sale.",
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "reason": {
+                            "description": "Reason of the start, or why the work has no place, as in sched_start_reason. The next step is its holder. Null for a part, and for an order or a transfer with invalid data.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "start_at": {
+                            "description": "Start of the operation or dispatch of the transfer. Null for a part and for work without a place.",
+                            "format": "date-time",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "type": {
+                            "description": "An order appears only if it has invalid data.",
+                            "enum": [
+                              "operation",
+                              "transfer",
+                              "part",
+                              "order"
+                            ],
+                            "type": "string"
+                          },
+                          "wait_s": {
+                            "description": "Open seconds of waiting for the station. Null for a transfer, a part and work without a place.",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "end_at",
+                          "holder_due_later",
+                          "id",
+                          "own",
+                          "position",
+                          "reason",
+                          "start_at",
+                          "type",
+                          "wait_s"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "complete",
+                    "sale",
+                    "steps"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Follow a sale back to what decided its end."
       }
     },
     "/api/scheduling/run": {

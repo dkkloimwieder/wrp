@@ -16,18 +16,23 @@ use wamn_sim::test_util::{fingerprint_tables, start_data_unrestricted};
 use wamn_sim::{SimulationSettings, StartedRun, read_record, start_data, start_run};
 
 /// Tables that do not change a simulation or that must be empty for a start.
-const LEFT_OUT: [&str; 14] = [
+const LEFT_OUT: [&str; 19] = [
     // Results and the settings of a run.
     "_sqlx_migrations",
     "item_standard_cost",
     "mrp_",
     "sched_capacity_load",
+    "sched_center_day",
     "sched_exception_message",
+    "sched_gap",
+    "sched_holder",
     "sched_operation_schedule",
     "sched_order",
     "sched_planning_control",
     "sched_resource_booking",
     "sched_run",
+    "sched_sale",
+    "sched_start_reason",
     "sim_",
     "system_setting",
     // Open orders prevent a start.

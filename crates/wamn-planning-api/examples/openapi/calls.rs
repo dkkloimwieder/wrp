@@ -202,6 +202,48 @@ fn scheduling_summary() -> Value {
     get
 }
 
+fn scheduling_path() -> Value {
+    let time = json!({"type":["string","null"],"format":"date-time"});
+    let note = |mut schema: Value, text: &str| {
+        schema["description"] = json!(text);
+        schema
+    };
+    let step = complete(json!({
+        "position":{"type":"integer","minimum":1,"description":"1 is the last supply of the sale."},
+        "type":{"type":"string","enum":["operation","transfer","part","order"],"description":"An order appears only if it has invalid data."},
+        "id":{"type":"string","format":"uuid","description":"ID of the operation schedule, the scheduled transfer, the item or the scheduled order."},
+        "reason":{"type":["string","null"],"description":"Reason of the start, or why the work has no place, as in sched_start_reason. The next step is its holder. Null for a part, and for an order or a transfer with invalid data."},
+        "own":{"type":"boolean","description":"True up to the first wait for a station. The steps after it belong to other work."},
+        "start_at":note(time.clone(), "Start of the operation or dispatch of the transfer. Null for a part and for work without a place."),
+        "end_at":note(time, "End of the operation, arrival of the transfer or latest date of the part. Null without a date."),
+        "wait_s":{"type":["integer","null"],"description":"Open seconds of waiting for the station. Null for a transfer, a part and work without a place."},
+        "holder_due_later":{"type":["boolean","null"],"description":"Whether the next step belongs to an order with a later due time and the station did it first. Null for a transfer, a part and work without a place."}
+    }));
+    let mut get = operation(
+        "Follow a sale back to what decided its end.",
+        complete(json!({
+            "sale":{"type":"string","format":"uuid"},
+            "complete":{"type":"boolean","description":"False if the path has more than 1,000 steps. The answer then has the first 1,000."},
+            "steps":array(step)
+        })),
+        &[400, 404, 409, 500],
+    );
+    get["parameters"] = json!([
+        {"in":"query","name":"sale","required":true,"schema":{"type":"string","format":"uuid"},
+         "description":"ID of the row in sched_sale."},
+        {"in":"query","name":"run","schema":{"type":"string","format":"uuid"},
+         "description":"Scheduling run ID. Defaults to the published schedule. Without one, the answer is 409."}
+    ]);
+    get["description"] = json!(
+        "Each step names the last condition of its start, and the next step is what held it. \
+         The path of a late sale starts at the supply with the largest delay. \
+         The path of a sale without a date starts at its first supply without a usable time. \
+         If the schedule does not contain this supply at all, the list of steps is empty. \
+         A run that is running, has failed or has no explanation returns 409."
+    );
+    get
+}
+
 fn order_filters(columns: &TableColumns, table: &str) -> Value {
     let mut props = json!({
         "search":{"type":"string","minLength":1,"description":"Case-insensitive literal substring. Specify search_in for these order tables."},
@@ -1028,6 +1070,7 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     schemas["PlannedOrderRow"] = complete(planned);
     let mut paths = json!({});
     paths["/api/scheduling/summary"]["get"] = scheduling_summary();
+    paths["/api/scheduling/path"]["get"] = scheduling_path();
     // Only the reads of one table return the explanation of a schedule.
     let scheduled = [tables::SCHEDULING_RESULTS, tables::SCHEDULING_DETAILS].concat();
     for (path, group, whole, results) in [

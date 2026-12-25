@@ -703,18 +703,26 @@ Read `sched_run.explained` first. It is false for infinite capacity and for runs
 | `sched_gap` | open time in which a station has no operation | What the next operation waited for. |
 | `sched_center_day` | a work center and a day | Setup, run, held time and seven reasons for gaps. Together they are the open time. |
 | `sched_sale` | a sales line with production or a transfer | Its end and its delay, by the rules of the [summary](#compare-two-schedules). |
-| `sched_holder` | a part, order, operation or transfer | The late sales and the gaps behind it. |
+| `sched_holder` | a part, order, operation, transfer or work center | The late sales, the sales without a date and the gaps behind it. |
+| `sched_holder_sale` | a large part or order and one sale behind it | The delay of the sale and the delay that disappears without the holder. |
 
 ```bash
 curl -fsS "$api/scheduling/table/sched_start_reason?group_by=reason" | jq '.rows[] | {reason, count, sum_wait_s}'
 curl -fsS "$api/scheduling/table/sched_holder?holder_type=part&sort=-late_days&limit=10" | jq
 curl -fsS "$api/scheduling/table/sched_gap?group_by=reason&before_late_sale=true" | jq
+sale=$(curl -fsS "$api/scheduling/table/sched_sale?sort=-late_days&limit=1" | jq -r '.rows[0].id')
+curl -fsS "$api/scheduling/path?sale=$sale" | jq
 ```
+
+`GET /api/scheduling/path?run=ID&sale=ID` returns the steps from a sale back to the root, at most 1,000. Omit `run` for the published schedule.
 
 - Each operation has one holder or none: the part, the transfer or the other operation that decided its start. The path of a sale goes from its last supply along the holders to the first one.
 - The reason `station` means that the work was ready, but its station had other work. A closed night or a setup that does not fit before closing is no wait.
-- `gain_s` gives the open seconds by which the work could start earlier without its last condition. The order of the work on the station stays the same. If two conditions have the same time, it is zero.
+- `gain_s` gives the open seconds by which the work can start earlier without its last condition. The order of the work on the station stays the same. If two conditions have the same time, it is zero.
 - A part that is there at the start of the schedule holds nothing.
+- The columns with `_own` count the sales with the holder before the first wait for a station on their path. The columns with `_other` count all other sales behind the holder.
+- The columns with `saved_` give the delay that disappears if a part is there at the start, or if an order uses no station. The station and the order of all other work stay. Only the first 100 parts and 100 orders have these values. Null means not calculated, and zero means that nothing is saved.
+- A work center holds the late sales whose path waits at one of its stations. Its gaps are those at other stations.
 - A path shows only the last condition. After you remove it, another one can appear. Only a new schedule proves the effect.
 - Never add the values of two holders, of two work centers or of two days. One late sale can count for each of them.
 - `sched_holder` keeps the 2,000 largest rows of each type. `sched_run.part_holders` and the other numbers count all of them.

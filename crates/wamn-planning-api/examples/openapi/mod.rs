@@ -268,21 +268,65 @@ fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
                 "group_id",
                 "The work center, or the one at which the operation runs.",
             ),
-            ("late_sales", "Late sales with the holder on their path."),
+            (
+                "late_sales",
+                "Late sales with the holder on their path. For a work center, late sales whose path waits at one of its stations at least one time.",
+            ),
+            (
+                "late_sales_own",
+                "The part of late_sales with the holder before the first wait for a station. The other columns that end with _own follow the same rule. Null for a work center.",
+            ),
+            (
+                "late_sales_other",
+                "late_sales minus late_sales_own. Null for a work center.",
+            ),
+            (
+                "unscheduled_sales",
+                "Sales without a date with the holder on their path. They have no late days. Null for a work center.",
+            ),
             (
                 "gap_s",
-                "Open seconds of the gaps whose next operation waits directly for this holder.",
+                "Open seconds of the gaps whose next operation waits directly for this holder. Null for a work center.",
             ),
             (
                 "gap_path_s",
-                "Open seconds of the gaps whose next operation has the holder on its path.",
+                "Open seconds of the gaps whose next operation has the holder on its path. For a work center, only gaps at stations outside of it, before work with a wait at the center on its path.",
             ),
             (
                 "gap_late_s",
                 "The seconds of gap_path_s before operations on the path of a late sale.",
             ),
+            (
+                "saved_s_own",
+                "Seconds late that disappear without the holder, for the sales of late_s_own. The station and the order of all other work stay, so only a new schedule proves the effect. Only the first 100 parts and 100 orders have the four saved values. Null means not calculated, zero means that nothing is saved.",
+            ),
+            ("saved_s_other", "The same for the sales of late_s_other."),
+            (
+                "saved_days_own",
+                "Days late before minus days late after, each rounded up, for the sales of late_days_own.",
+            ),
+            (
+                "saved_days_other",
+                "The same for the sales of late_days_other.",
+            ),
         ],
         "sched_holder_sale" => &[
+            (
+                "holder_id",
+                "ID in sched_holder. Only the parts and orders with saved values have rows, up to 100 of each type.",
+            ),
+            (
+                "own",
+                "Whether the holder is on the path of the sale before the first wait for a station.",
+            ),
+            (
+                "late_s",
+                "Seconds late of the sale. Null for a sale without a date.",
+            ),
+            (
+                "saved_s",
+                "Seconds late that disappear without the holder. Null for a sale without a date or without a calculation.",
+            ),
             ("customer_id", "Customer of the sale, for filters."),
             ("need_date", "Need date of the sale, for filters."),
         ],

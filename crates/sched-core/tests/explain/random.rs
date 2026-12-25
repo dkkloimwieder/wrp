@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use proptest::prelude::RngExt;
 use proptest::test_runner::{RngAlgorithm, TestRng};
-use sched_core::explain::{Explanation, HolderKey, SaleResult};
-use sched_core::{LoadTarget, TimeInterval, project, run_s};
+use sched_core::explain::{
+    Explanation, HolderKey, HolderSums, LateSums, Sale, SaleResult, Saved, SavedSums,
+};
+use sched_core::{LoadTarget, TimeInterval, TransferRoute, apply_lag, project, run_s};
 
 use super::{
     EdgeLag, ExtKey, Facts, HOUR, Holder, MaterialConstraintMode, NodeKey, PartItem,
@@ -237,6 +239,11 @@ impl<'a> Plain<'a> {
         }
     }
 
+    fn days(&self, site: &ExtKey) -> &[SiteWorkingDay] {
+        let table = self.s.site_day_tables.iter().find(|t| t.id == *site);
+        &table.unwrap().working_days
+    }
+
     fn calendar(&self, station: usize) -> &[TimeInterval] {
         let id = &self.e.stations[station];
         let resource = self.s.resources.iter().find(|r| r.id == *id).unwrap();
@@ -306,6 +313,29 @@ impl<'a> Plain<'a> {
         }
     }
 
+    /// Cuts a path after its first wait for a station.
+    fn own_path<'p>(&self, path: &'p [Holder]) -> &'p [Holder] {
+        let waits = |step: &Holder| match step {
+            Holder::Operation(index) => self.e.operations[*index].reason == Reason::Station,
+            _ => false,
+        };
+        match path.iter().position(waits) {
+            Some(last) => &path[..=last],
+            None => path,
+        }
+    }
+
+    /// Whether a path has a wait at a station of a work center.
+    fn waits_at(&self, path: &[Holder], center: usize) -> bool {
+        path.iter().any(|step| {
+            let Holder::Operation(index) = step else {
+                return false;
+            };
+            self.e.operations[*index].reason == Reason::Station
+                && center_has(self, center, self.stations[*index].unwrap())
+        })
+    }
+
     fn on_path(&self, path: &[Holder], holder: &HolderKey) -> bool {
         path.iter().any(|step| match (step, holder) {
             (Holder::Part(a), HolderKey::Part(b)) => a == b,
@@ -363,7 +393,19 @@ fn check_waits(p: &Plain<'_>, hits: &mut BTreeMap<&'static str, u32>) {
             }
         }
         assert_eq!(window.0, start);
-        assert_eq!(row.holder, holder);
+        // This search also meets work that the scheduler placed later. If its end gives the
+        // same start, the real holder comes after it.
+        if row.holder != holder {
+            let (Some(Holder::Operation(real)), Some(Holder::Operation(found))) =
+                (row.holder, holder)
+            else {
+                unreachable!("each wait has an operation as its holder");
+            };
+            let (found, real) = (p.windows[found].unwrap(), p.windows[real].unwrap());
+            assert!(found.1 <= real.0 && real.1 <= start);
+            assert_eq!(p.place(index, real.1), start);
+            *hits.entry("later work in a gap").or_default() += 1;
+        }
     }
 }
 
@@ -421,6 +463,27 @@ fn check_sums(p: &Plain<'_>, hits: &mut BTreeMap<&'static str, u32>) {
         assert_eq!(row.late_sale, is_late(index));
     }
     for row in &p.e.holders {
+        if let HolderKey::Center(center) = row.holder {
+            check_center(p, center, row, &late);
+            continue;
+        }
+        let mut own = LateSums::default();
+        for (sale, path) in &late {
+            if p.on_path(p.own_path(path), &row.holder) {
+                let times = sale.times.unwrap();
+                own.sales += 1;
+                own.seconds += times.late_s;
+                own.days += times.late_days;
+            }
+        }
+        assert_eq!(row.own, Some(own), "{:?}", row.holder);
+        let open = p.e.sales.iter().filter(|s| s.times.is_none());
+        let open = open.filter(|s| {
+            s.last
+                .is_some_and(|last| p.on_path(&p.path(last), &row.holder))
+        });
+        let open = u64::try_from(open.count()).unwrap();
+        assert_eq!(row.unscheduled_sales, Some(open));
         let mut expected = [0; 6];
         for (sale, path) in &late {
             if p.on_path(path, &row.holder) {
@@ -447,21 +510,22 @@ fn check_sums(p: &Plain<'_>, hits: &mut BTreeMap<&'static str, u32>) {
             }
         }
         let actual = [
-            row.late_sales,
-            row.late_s,
-            row.late_days,
-            row.gap_s,
+            row.late.sales,
+            row.late.seconds,
+            row.late.days,
+            row.gap_s.unwrap(),
             row.gap_path_s,
             row.gap_late_s,
         ];
         assert_eq!(actual, expected, "{:?}", row.holder);
-        assert!(actual.iter().any(|value| *value > 0));
+        assert!(open > 0 || actual.iter().any(|value| *value > 0));
         *hits
             .entry(match row.holder {
                 HolderKey::Part(_) => "parts",
                 HolderKey::Order(_) => "orders",
                 HolderKey::Operation(_) => "operations",
                 HolderKey::Transfer(_) => "transfers",
+                HolderKey::Center(_) => unreachable!("checked above"),
             })
             .or_default() += 1;
     }
@@ -489,6 +553,238 @@ fn check_sums(p: &Plain<'_>, hits: &mut BTreeMap<&'static str, u32>) {
         assert_eq!(day.late_days, days.iter().sum::<u64>());
         if !days.is_empty() {
             *hits.entry("days with a late sale").or_default() += 1;
+        }
+    }
+}
+
+/// Compares the row of a work center with one walk for each sale and gap.
+fn check_center(
+    p: &Plain<'_>,
+    center: usize,
+    row: &HolderSums,
+    late: &[(&SaleResult, Vec<Holder>)],
+) {
+    let mut sums = LateSums::default();
+    for (sale, path) in late {
+        if p.waits_at(path, center) {
+            let times = sale.times.unwrap();
+            sums.sales += 1;
+            sums.seconds += times.late_s;
+            sums.days += times.late_days;
+        }
+    }
+    assert_eq!(row.late, sums);
+    let mut gaps = [0, 0];
+    for gap in &p.e.gaps {
+        let holder = gap.next.and_then(|next| p.e.operations[next].holder);
+        if let Some(holder) = holder
+            && gap.reason != Reason::DoesNotFit
+            && !center_has(p, center, gap.station)
+            && p.waits_at(&p.path(holder), center)
+        {
+            gaps[0] += gap.open_s;
+            gaps[1] += if gap.before_late_sale { gap.open_s } else { 0 };
+        }
+    }
+    assert_eq!([row.gap_path_s, row.gap_late_s], gaps);
+}
+
+/// Calculates the end of all work again without one holder, by a plain recursion.
+struct Again<'a> {
+    p: &'a Plain<'a>,
+    facts: &'a Facts,
+    removed: Option<&'a HolderKey>,
+    ends: BTreeMap<usize, i64>,
+}
+
+impl Again<'_> {
+    fn is_removed(&self, index: usize) -> bool {
+        let row = self.p.r.operations.get(index);
+        row.is_some_and(|op| self.removed == Some(&HolderKey::Order(op.op_key.order_ref.clone())))
+    }
+
+    fn node(&self, index: usize) -> NodeKey {
+        match index.checked_sub(self.p.r.operations.len()) {
+            None => self.p.r.operations[index].op_key.clone().into(),
+            Some(trip) => self.p.r.transfers[trip].transfer_ref.clone().into(),
+        }
+    }
+
+    fn after(&mut self, from: &NodeKey, lag: &EdgeLag) -> i64 {
+        let count = self.p.windows.len();
+        let from = (0..count).find(|&i| self.node(i) == *from).unwrap();
+        let end = SchedTime(self.end(from));
+        let days = match lag {
+            EdgeLag::WallSeconds(_) => &[][..],
+            EdgeLag::WorkingDays {
+                site_day_table_id, ..
+            } => self.p.days(site_day_table_id),
+        };
+        let horizon = self.p.s.config.horizon_end_at;
+        apply_lag(end, lag, days, horizon).unwrap().0
+    }
+
+    fn end(&mut self, index: usize) -> i64 {
+        if let Some(end) = self.ends.get(&index) {
+            return *end;
+        }
+        let end = self.calculate(index);
+        self.ends.insert(index, end);
+        end
+    }
+
+    fn calculate(&mut self, index: usize) -> i64 {
+        let s = self.p.s;
+        let node = self.node(index);
+        let mut ready = 0;
+        for edge in s.precedence_edges.iter().filter(|e| e.successor == node) {
+            ready = ready.max(self.after(&edge.predecessor, &edge.lag));
+        }
+        let (site, release) = match &node {
+            NodeKey::Operation(key) => {
+                let order = s.orders.iter().find(|o| o.order_ref == key.order_ref);
+                let order = order.unwrap();
+                let step = order.operations.iter().position(|op| op.op_id == key.op_id);
+                // The generator gives the steps of a route in their order.
+                if let Some(before) = step.unwrap().checked_sub(1) {
+                    let before = &order.operations[before];
+                    let after = &order.operations[step.unwrap()];
+                    let lag = before.wait_s + before.move_s + after.queue_s;
+                    let from = op_key(&order.order_ref, &before.op_id.0).into();
+                    ready = ready.max(self.after(&from, &EdgeLag::WallSeconds(lag)));
+                }
+                (&order.site_location_id, order.earliest_start_at)
+            }
+            NodeKey::Transfer(id) => {
+                let trip = s.transfers.iter().find(|t| t.transfer_ref == *id).unwrap();
+                (&trip.src_site_location_id, trip.planned_dispatch_at)
+            }
+        };
+        ready = ready.max(release.map_or(0, |at| at.0));
+        if s.config.material_mode == MaterialConstraintMode::On {
+            for (item, date) in self.facts.parts.get(&node).into_iter().flatten() {
+                let gone = matches!(self.removed, Some(HolderKey::Part(index)) if {
+                    let part = &self.p.e.parts[*index];
+                    part.item == *item && part.site_location_id == *site
+                });
+                if !gone {
+                    ready = ready.max(date.unwrap().0);
+                }
+            }
+        }
+        if let NodeKey::Transfer(id) = &node {
+            let trip = s.transfers.iter().find(|t| t.transfer_ref == *id).unwrap();
+            let route = TransferRoute {
+                src_days: self.p.days(&trip.src_site_location_id),
+                dst_days: self.p.days(&trip.dst_site_location_id),
+                local_days: &s.local_days,
+                transit_days: trip.transit_days,
+            };
+            return route.first_trip(SchedTime(ready)).unwrap().arrival_at.0;
+        }
+        if self.is_removed(index) {
+            return ready;
+        }
+        let start = self.p.windows[index].unwrap().0;
+        let before = (0..self.p.stations.len())
+            .filter(|&other| {
+                self.p.stations[index].is_some()
+                    && self.p.stations[other] == self.p.stations[index]
+                    && self.p.windows[other].unwrap().0 < start
+                    && !self.is_removed(other)
+            })
+            .max_by_key(|&other| self.p.windows[other].unwrap().0);
+        if let Some(before) = before {
+            ready = ready.max(self.end(before));
+        }
+        self.p.window(index, ready).1
+    }
+
+    /// Returns the seconds late of a sale, or None without a date.
+    fn late_s(&mut self, sale: &Sale) -> Option<u64> {
+        let mut late_s = 0;
+        for row in &sale.supplies {
+            let count = self.p.windows.len();
+            let nodes = (0..count).filter(|&i| match (self.node(i), &row.supply) {
+                (NodeKey::Operation(a), Supply::Order(b)) => a.order_ref == *b,
+                (NodeKey::Transfer(a), Supply::Transfer(b)) => a == *b,
+                _ => false,
+            });
+            let last = nodes.max().filter(|&last| self.p.windows[last].is_some())?;
+            let mut end = self.end(last);
+            if let Supply::Transfer(id) = &row.supply {
+                let lag = &self.facts.goods_processing[id];
+                let EdgeLag::WorkingDays {
+                    site_day_table_id, ..
+                } = lag
+                else {
+                    unreachable!("goods processing counts working days");
+                };
+                let days = &self.facts.receiving_days[site_day_table_id];
+                let horizon = self.p.s.config.horizon_end_at;
+                end = apply_lag(SchedTime(end), lag, days, horizon)?.0;
+            }
+            late_s = late_s.max(u64::try_from(end - row.need_end_at.0).unwrap_or(0));
+        }
+        Some(late_s)
+    }
+}
+
+/// Compares the saved values with a complete second calculation of the schedule.
+fn check_saved(p: &Plain<'_>, facts: &Facts, hits: &mut BTreeMap<&'static str, u32>) {
+    let again = |removed| Again {
+        p,
+        facts,
+        removed,
+        ends: BTreeMap::new(),
+    };
+    // Without a removal, the rule gives the stored times.
+    let mut same = again(None);
+    for index in (0..p.windows.len()).filter(|&index| p.windows[index].is_some()) {
+        assert_eq!(same.end(index), p.windows[index].unwrap().1);
+    }
+    for (index, row) in p.e.holders.iter().enumerate() {
+        let calculated = matches!(row.holder, HolderKey::Part(_) | HolderKey::Order(_));
+        assert_eq!(row.saved.is_some(), calculated);
+        let Some(saved) = row.saved else { continue };
+        let mut without = again(Some(&row.holder));
+        let mut sums = SavedSums::default();
+        for (number, (sale, result)) in facts.sales.iter().zip(&p.e.sales).enumerate() {
+            let mut pairs = p.e.holder_sales.iter();
+            let pair = pairs.find(|pair| pair.holder == index && pair.sale == number);
+            let path = result.last.map(|last| p.path(last)).unwrap_or_default();
+            let late = result.times.map(|times| times.late_s);
+            let behind = p.on_path(&path, &row.holder) && late != Some(0);
+            assert_eq!(pair.is_some(), behind);
+            let new = result.times.and_then(|_| without.late_s(sale));
+            let difference = late.zip(new).map(|(late, new)| {
+                assert!(new <= late, "a removal makes sale {number} later");
+                Saved {
+                    seconds: late - new,
+                    days: late.div_ceil(86_400) - new.div_ceil(86_400),
+                }
+            });
+            let Some(pair) = pair else {
+                // Only sales behind the holder can get earlier.
+                assert_eq!(difference.unwrap_or_default(), Saved::default());
+                continue;
+            };
+            assert_eq!(pair.own, p.on_path(p.own_path(&path), &row.holder));
+            assert_eq!(pair.saved, difference);
+            let sum = if pair.own {
+                &mut sums.own
+            } else {
+                &mut sums.other
+            };
+            sum.seconds += difference.unwrap_or_default().seconds;
+            sum.days += difference.unwrap_or_default().days;
+        }
+        assert_eq!(saved, sums, "{:?}", row.holder);
+        if sums.own.seconds > 0 {
+            *hits.entry("saved own").or_default() += 1;
+        }
+        if sums.other.seconds > 0 {
+            *hits.entry("saved other").or_default() += 1;
         }
     }
 }
@@ -588,7 +884,7 @@ fn restore(e: &mut Explanation, change: impl Fn(&ExtKey) -> ExtKey) {
         let id = match &mut row.holder {
             HolderKey::Order(order) => source_key(order),
             HolderKey::Transfer(transfer) => transfer_key(transfer),
-            HolderKey::Part(_) | HolderKey::Operation(_) => continue,
+            HolderKey::Part(_) | HolderKey::Operation(_) | HolderKey::Center(_) => continue,
         };
         *id = change(id);
     }
@@ -608,6 +904,7 @@ fn random_plants_agree_with_plain_searches() -> Result<(), SchedError> {
         check_waits(&plain, &mut hits);
         check_gaps(&plain);
         check_sums(&plain, &mut hits);
+        check_saved(&plain, &facts, &mut hits);
         shuffle(&mut s, seed);
         assert_eq!(
             facts.explain(&s)?.1,
@@ -634,6 +931,8 @@ fn random_plants_agree_with_plain_searches() -> Result<(), SchedError> {
         "operations",
         "transfers",
         "days with a late sale",
+        "saved own",
+        "saved other",
     ] {
         assert!(
             hits.get(event).is_some_and(|n| *n >= 100),

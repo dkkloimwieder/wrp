@@ -13,6 +13,8 @@
 mod days;
 mod gaps;
 mod reasons;
+mod sales;
+mod saved;
 mod shop;
 mod sums;
 
@@ -48,12 +50,20 @@ pub struct SaleSupply {
 pub struct ExplainLimits {
     /// Holders to return for each type. Work centers have no limit.
     pub holders_per_type: usize,
+    /// Parts and orders with saved values, the first ones of each list.
+    pub saved_holders: usize,
+    /// Operations and transfers that can get a new time for all saved values together.
+    ///
+    /// The limit counts work and not time, so equal input gives an equal explanation.
+    pub recalculated: usize,
 }
 
 impl Default for ExplainLimits {
     fn default() -> Self {
         Self {
             holders_per_type: 2_000,
+            saved_holders: 100,
+            recalculated: 2_000_000,
         }
     }
 }
@@ -290,6 +300,42 @@ pub enum HolderKey {
         /// Transfer identity.
         TransferRef,
     ),
+    /// Position in [Explanation::centers]. It holds work that waits for its stations.
+    Center(
+        /// Position from zero.
+        usize,
+    ),
+}
+
+/// Late sales with their delays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LateSums {
+    /// Number of sales.
+    pub sales: u64,
+    /// Sum of the seconds late.
+    pub seconds: u64,
+    /// Sum of the days late, each rounded up.
+    pub days: u64,
+}
+
+/// Delay that disappears without a holder.
+///
+/// The station and the order of all other work stay. Only a new schedule proves the effect.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Saved {
+    /// Seconds late before minus seconds late after the removal.
+    pub seconds: u64,
+    /// The same difference in days late, each rounded up.
+    pub days: u64,
+}
+
+/// Saved values of all sales behind one holder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SavedSums {
+    /// Sales with the holder on their path before the first wait for a station.
+    pub own: Saved,
+    /// All other sales.
+    pub other: Saved,
 }
 
 /// What one holder held.
@@ -300,17 +346,42 @@ pub struct HolderSums {
     /// The holder.
     pub holder: HolderKey,
     /// Late sales with the holder on their path.
-    pub late_sales: u64,
-    /// Seconds late of these sales.
-    pub late_s: u64,
-    /// Days late of these sales.
-    pub late_days: u64,
+    pub late: LateSums,
+    /// The part of them with the holder before the first wait for a station.
+    ///
+    /// None for a work center.
+    pub own: Option<LateSums>,
+    /// Sales without a date with the holder on their path. None for a work center.
+    pub unscheduled_sales: Option<u64>,
     /// Seconds of the gaps whose next operation waits directly for the holder.
-    pub gap_s: u64,
+    ///
+    /// None for a work center, because it never holds an operation directly.
+    pub gap_s: Option<u64>,
     /// Seconds of the gaps whose next operation has the holder on its path.
+    ///
+    /// The gaps at the stations of a work center do not count for this center.
     pub gap_path_s: u64,
     /// The part of `gap_path_s` before operations on the path of a late sale.
     pub gap_late_s: u64,
+    /// Delay that disappears without the holder.
+    ///
+    /// None without a calculation: for operations, transfers and work centers, and beyond
+    /// one of the [ExplainLimits]. Zero means that nothing is saved.
+    pub saved: Option<SavedSums>,
+}
+
+/// One sale behind a holder with saved values, late or without a date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderSale {
+    /// Position in [Explanation::holders].
+    pub holder: usize,
+    /// Position in [Explanation::sales].
+    pub sale: usize,
+    /// Whether the holder is on the path before the first wait for a station.
+    pub own: bool,
+    /// Delay that disappears without the holder. None for a sale without a date or
+    /// without a calculation.
+    pub saved: Option<Saved>,
 }
 
 /// Number of holders with a value above zero, before the limit.
@@ -324,6 +395,8 @@ pub struct HolderCounts {
     pub operations: usize,
     /// Transfers.
     pub transfers: usize,
+    /// All work centers, also those without a value.
+    pub work_centers: usize,
 }
 
 /// Why the work of a finite schedule starts when it does.
@@ -349,6 +422,8 @@ pub struct Explanation {
     pub sales: Vec<SaleResult>,
     /// Holders by type, each with the largest values first.
     pub holders: Vec<HolderSums>,
+    /// Sales behind the first parts and orders, by holder and sale.
+    pub holder_sales: Vec<HolderSale>,
     /// Number of holders before the limit.
     pub counts: HolderCounts,
 }
@@ -369,13 +444,16 @@ pub(crate) fn explain(
     let shop = Shop::new(snapshot, view, result, sequence, context);
     let mut reasons = reasons::all(&shop);
     let mut gaps = gaps::all(&shop, &reasons);
-    let sales = sums::sales(&shop, context);
+    let supplies = sales::Supplies::new(&shop, context);
+    let sales = sales::all(&supplies);
     let forest = sums::Forest::new(&shop, &reasons, &sales, &mut gaps);
     for (node, reason) in reasons.iter_mut().enumerate() {
         reason.late_sale = forest.is_late(node);
     }
     let center_days = days::all(&shop, &reasons, &gaps, &forest);
-    let (holders, counts) = sums::holders(&shop, &forest, context);
+    let (mut holders, counts) = sums::holders(&shop, &forest, &reasons, context);
+    let holder_sales = saved::all(&shop, &forest, &supplies, context, &sales, &mut holders);
+    drop(supplies);
     let transfers = reasons.split_off(shop.operations.len());
     Ok(Explanation {
         operations: reasons,
@@ -388,6 +466,7 @@ pub(crate) fn explain(
         center_days,
         sales,
         holders,
+        holder_sales,
         counts,
     })
 }

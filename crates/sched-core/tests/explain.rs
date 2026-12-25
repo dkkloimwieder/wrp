@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use sched_core::explain::{
     Center, ExplainContext, ExplainLimits, Explanation, Gap, GapSeconds, Holder, HolderKey,
-    HolderSums, Reason, Sale, SaleSupply, StartReason,
+    HolderSums, Reason, Sale, SaleSupply, SavedSums, StartReason,
 };
 use sched_core::fixture::{SnapshotBuilder, op_key, operation};
 use sched_core::material::{PartDates, PartItem, Supply};
@@ -314,12 +314,13 @@ fn rows(holders: &[HolderSums]) -> Vec<Row> {
     };
     holders
         .iter()
+        .filter(|h| !matches!(h.holder, HolderKey::Center(_)))
         .map(|h| {
             let values = [
-                h.late_sales,
-                hours(h.late_s),
-                h.late_days,
-                hours(h.gap_s),
+                h.late.sales,
+                hours(h.late.seconds),
+                h.late.days,
+                hours(h.gap_s.unwrap()),
                 hours(h.gap_path_s),
                 hours(h.gap_late_s),
             ];
@@ -388,11 +389,13 @@ fn a_limit_keeps_the_largest_holders_and_counts_all() -> Result<(), SchedError> 
     let (snapshot, mut facts) = example();
     facts.limits.holders_per_type = 1;
     let (_, e) = facts.explain(&snapshot)?;
-    let kept: Vec<_> = e.holders.iter().map(|h| h.holder.clone()).collect();
+    let kept: Vec<_> = rows(&e.holders).into_iter().map(|row| row.0).collect();
     assert_eq!(
         kept,
         [HolderKey::Part(0), order("P"), HolderKey::Operation(P)]
     );
+    // Each work center has its row.
+    assert_eq!((e.holders.len(), e.counts.work_centers), (6, 3));
     assert_eq!(e.counts.orders, 4);
     assert_eq!(e.counts.operations, 4);
     Ok(())
@@ -433,6 +436,142 @@ fn example_divides_the_hours_of_each_center_and_day() -> Result<(), SchedError> 
     assert_eq!(tuesday.gaps.supplying_order, 4 * H);
     // The sale of T waits here, but it is on time.
     assert_eq!((tuesday.late_sales, tuesday.late_days), (0, 0));
+    Ok(())
+}
+
+/// Late sales, late days, gap_path_s and gap_late_s of each work center by name.
+fn center_rows(e: &Explanation) -> Vec<(&str, [u64; 4])> {
+    let rows = e.holders.iter().filter_map(|h| {
+        let HolderKey::Center(index) = h.holder else {
+            return None;
+        };
+        assert_eq!(
+            (h.own, h.unscheduled_sales, h.gap_s, h.saved),
+            (None, None, None, None)
+        );
+        let values = [
+            h.late.sales,
+            h.late.days,
+            h.gap_path_s / H,
+            h.gap_late_s / H,
+        ];
+        Some((center_name(&e.centers[index]), values))
+    });
+    rows.collect()
+}
+
+#[test]
+fn example_gives_each_center_its_gaps_elsewhere() -> Result<(), SchedError> {
+    let (snapshot, facts) = example();
+    let (_, e) = facts.explain(&snapshot)?;
+    // Q waits at M1, so the gap before S2 counts there.
+    let expected = [("M1", [1, 1, 4, 4]), ("M0", [0; 4]), ("M2", [0; 4])];
+    assert_eq!(center_rows(&e), expected);
+    Ok(())
+}
+
+/// Own and other late days, and the saved hours and days of both.
+type Shares = (HolderKey, [u64; 2], Option<[u64; 4]>);
+
+fn shares(e: &Explanation) -> Vec<Shares> {
+    let holders = e.holders.iter().filter(|h| h.own.is_some());
+    holders
+        .map(|h| {
+            let own = h.own.unwrap().days;
+            let saved = h.saved.map(|s| {
+                [
+                    s.own.seconds / H,
+                    s.own.days,
+                    s.other.seconds / H,
+                    s.other.days,
+                ]
+            });
+            (h.holder.clone(), [own, h.late.days - own], saved)
+        })
+        .collect()
+}
+
+#[test]
+fn example_divides_own_and_other_sales_and_saves_their_delay() -> Result<(), SchedError> {
+    let (snapshot, facts) = example();
+    let (_, e) = facts.explain(&snapshot)?;
+    assert_eq!(
+        shares(&e),
+        [
+            (HolderKey::Part(0), [1, 1], Some([10, 1, 2, 0])),
+            (order("P"), [1, 1], Some([10, 1, 2, 0])),
+            (order("Q"), [1, 0], Some([4, 0, 0, 0])),
+            (order("S1"), [1, 0], Some([10, 1, 0, 0])),
+            (order("S2"), [1, 0], Some([4, 0, 0, 0])),
+            (HolderKey::Operation(P), [1, 1], None),
+            (HolderKey::Operation(Q), [1, 0], None),
+            (HolderKey::Operation(S1), [1, 0], None),
+            (HolderKey::Operation(S2), [1, 0], None),
+        ]
+    );
+    let pairs: Vec<_> = e
+        .holder_sales
+        .iter()
+        .map(|p| (p.holder, p.sale, p.own, p.saved.map(|s| s.seconds / H)))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            (0, 0, true, Some(10)),
+            (0, 1, false, Some(2)),
+            (1, 0, true, Some(10)),
+            (1, 1, false, Some(2)),
+            (2, 1, true, Some(4)),
+            (3, 0, true, Some(10)),
+            (4, 1, true, Some(4)),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_limit_of_work_leaves_later_holders_without_a_saved_value() -> Result<(), SchedError> {
+    let (snapshot, mut facts) = example();
+    let (_, complete) = facts.explain(&snapshot)?;
+    let count = |e: &Explanation| e.holders.iter().filter(|h| h.saved.is_some()).count();
+    assert_eq!(count(&complete), 5);
+    let mut seen = Vec::new();
+    for limit in 0..40 {
+        facts.limits.recalculated = limit;
+        let (_, e) = facts.explain(&snapshot)?;
+        let known = count(&e);
+        // The first holders keep their complete values, and no later one has a value.
+        for (index, (holder, all)) in e.holders.iter().zip(&complete.holders).enumerate() {
+            let expected = all.saved.filter(|_| index < known);
+            assert_eq!(holder.saved, expected, "limit {limit}, holder {index}");
+        }
+        assert_eq!(e.holder_sales.len(), complete.holder_sales.len());
+        for (pair, all) in e.holder_sales.iter().zip(&complete.holder_sales) {
+            assert_eq!(pair.saved, all.saved.filter(|_| pair.holder < known));
+        }
+        seen.push(known);
+    }
+    assert_eq!((seen[0], seen[39]), (0, 5));
+    assert!(seen.is_sorted());
+
+    facts.limits = ExplainLimits {
+        saved_holders: 1,
+        ..ExplainLimits::default()
+    };
+    let (_, e) = facts.explain(&snapshot)?;
+    let saved = e.holders.iter().filter(|h| h.saved.is_some());
+    let saved: Vec<_> = saved.map(|h| h.holder.clone()).collect();
+    assert_eq!(saved, [HolderKey::Part(0), order("P")]);
+    Ok(())
+}
+
+#[test]
+fn facts_for_the_explanation_change_no_schedule() -> Result<(), SchedError> {
+    for (snapshot, facts) in [example(), urgent_job_waits_two_days(), two_waits_in_a_row()] {
+        let plain = schedule(&snapshot)?;
+        assert_eq!(Facts::default().explain(&snapshot)?.0, plain);
+        assert_eq!(facts.explain(&snapshot)?.0, plain);
+    }
     Ok(())
 }
 
@@ -537,7 +676,7 @@ fn a_later_release_date_holds_without_a_holder() -> Result<(), SchedError> {
     );
     assert_eq!(e.operations, [expected]);
     assert_eq!(e.gaps[0].reason, Reason::ReleaseDate);
-    assert!(e.holders.is_empty());
+    assert!(rows(&e.holders).is_empty());
     Ok(())
 }
 
@@ -630,6 +769,36 @@ fn work_that_fills_a_gap_later_is_never_the_holder() -> Result<(), SchedError> {
     Ok(())
 }
 
+#[test]
+fn later_work_in_front_of_the_holder_changes_nothing() -> Result<(), SchedError> {
+    let (mut b, m) = week(&["a"]);
+    b.order("A", at(1, 0), [job(1, &m[0], 2)]);
+    let mut setup = job(1, &m[0], 1);
+    setup.base_setup_s = 4 * H;
+    b.order("B", at(2, 0), [setup]);
+    b.order("C", at(3, 0), [job(1, &m[0], 2)]);
+    let mut s = b.build();
+    for (order, hour) in s.orders.iter_mut().zip([20, 17, 17]) {
+        order.earliest_start_at = Some(SchedTime(at(0, hour)));
+    }
+    let (result, e) = Facts::default().explain(&s)?;
+    assert_eq!(
+        result.operations[2].scheduled_start_at,
+        Some(SchedTime(at(0, 17)))
+    );
+    // The setup of B does not fit after C either. But C came later, and A moved B.
+    let b = &e.operations[1];
+    assert_eq!(
+        (b.reason, b.holder),
+        (Reason::Station, Some(Holder::Operation(0)))
+    );
+    assert_eq!(
+        (b.first_start_at, b.wait_s),
+        (Some(SchedTime(at(0, 17))), Some(5 * H))
+    );
+    Ok(())
+}
+
 /// Work center W1 of the design. The less urgent job A goes first.
 fn urgent_job_waits_two_days() -> (SchedulingSnapshot, Facts) {
     let (mut b, m) = week(&["W1"]);
@@ -650,6 +819,16 @@ fn a_wait_counts_its_hours_each_day_and_its_late_sale_once() -> Result<(), Sched
     assert_eq!(row.holder, Some(Holder::Operation(0)));
     assert_eq!(row.holder_due_later, Some(true));
     assert_eq!(e.sales[0].times.unwrap().late_s, 14 * H);
+    // Without the other job, B ends on Monday at 14:00.
+    let other = |hours: u64, days: u64| Some([0, 0, hours, days]);
+    assert_eq!(
+        shares(&e)[..2],
+        [
+            (order("A"), [0, 1], other(14, 1)),
+            (order("B"), [1, 0], Some([14, 1, 0, 0]))
+        ]
+    );
+    assert_eq!(center_rows(&e), [("W1", [1, 1, 0, 0])]);
     let days: Vec<_> = e
         .center_days
         .iter()
@@ -792,6 +971,11 @@ fn two_waits_at_one_center_count_on_both_days() -> Result<(), SchedError> {
         (1, "Tue", 1, 1),
     ];
     assert_eq!(late, days);
+    // The sale counts one time in the complete schedule.
+    assert_eq!(
+        center_rows(&e),
+        [("both", [1, 1, 0, 0]), ("a", [1, 1, 0, 0])]
+    );
     let [monday, tuesday] = &e.center_days[..2] else {
         unreachable!("the week has five days");
     };
@@ -851,7 +1035,7 @@ fn work_without_a_place_names_its_reason() -> Result<(), SchedError> {
     let row = &e.operations[0];
     assert_eq!((row.ready_at, row.wait_s, row.gain_s), (None, None, None));
     // Only gaps before placed work have a holder.
-    assert!(e.holders.is_empty());
+    assert!(rows(&e.holders).is_empty());
     Ok(())
 }
 
@@ -891,6 +1075,28 @@ fn a_sale_without_a_time_starts_at_the_first_open_supply() -> Result<(), SchedEr
         ]
     );
     assert!(!e.operations[1].late_sale);
+    // The ejected transfer and the order without a place each hold one sale.
+    let holders: Vec<_> = e
+        .holders
+        .iter()
+        .filter(|h| h.unscheduled_sales.is_some())
+        .map(|h| (h.holder.clone(), h.unscheduled_sales, h.late.sales, h.saved))
+        .collect();
+    let lost = HolderKey::Transfer(TransferRef::PlannedOrder(ExtKey("bad".into())));
+    assert_eq!(
+        holders,
+        [
+            (order("long"), Some(1), 0, Some(SavedSums::default())),
+            (HolderKey::Operation(1), Some(1), 0, None),
+            (lost, Some(1), 0, None),
+        ]
+    );
+    let pairs: Vec<_> = e
+        .holder_sales
+        .iter()
+        .map(|p| (p.sale, p.own, p.saved))
+        .collect();
+    assert_eq!(pairs, [(0, true, None)]);
     Ok(())
 }
 
@@ -916,7 +1122,7 @@ fn the_release_with_the_largest_delay_decides() -> Result<(), SchedError> {
     facts.sale([(Supply::Order(work), at(0, 10))]);
     let (_, e) = facts.explain(&b.build())?;
     assert_eq!(e.sales[0].times.unwrap().late_days, 0);
-    assert!(e.holders.is_empty());
+    assert!(rows(&e.holders).is_empty());
     Ok(())
 }
 

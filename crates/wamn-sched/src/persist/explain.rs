@@ -103,9 +103,33 @@ ledger!(HolderRow, "sched_holder", {
     late_sales: i32,
     late_s: i64,
     late_days: i64,
+    late_sales_own: Option<i32>,
+    late_sales_other: Option<i32>,
+    late_s_own: Option<i64>,
+    late_s_other: Option<i64>,
+    late_days_own: Option<i64>,
+    late_days_other: Option<i64>,
+    unscheduled_sales: Option<i32>,
     gap_s: Option<i64>,
     gap_path_s: i64,
     gap_late_s: i64,
+    saved_s_own: Option<i64>,
+    saved_s_other: Option<i64>,
+    saved_days_own: Option<i64>,
+    saved_days_other: Option<i64>,
+});
+
+ledger!(HolderSaleRow, "sched_holder_sale", {
+    sched_run_id: Uuid,
+    holder_id: Uuid,
+    sched_sale_id: Uuid,
+    own: bool,
+    customer_id: Uuid,
+    need_date: NaiveDate,
+    late_s: Option<i64>,
+    late_days: Option<i32>,
+    saved_s: Option<i64>,
+    saved_days: Option<i32>,
 });
 
 /// Stored rows that the explanation refers to.
@@ -153,6 +177,10 @@ fn center_ids(center: &Center) -> Result<(Option<Uuid>, Option<Uuid>), Error> {
 
 fn bigint(column: &str, value: u64) -> Result<i64, Error> {
     integer(column, value)
+}
+
+fn optional<T: TryFrom<u64>>(column: &str, value: Option<u64>) -> Result<Option<T>, Error> {
+    value.map(|value| integer(column, value)).transpose()
 }
 
 fn count(column: &str, value: usize) -> Result<i32, Error> {
@@ -219,7 +247,6 @@ impl Stored<'_> {
             .transpose()?;
         let holder = holder.unwrap_or_default();
         let time = |at: Option<SchedTime>| at.map(|at| self.time(at)).transpose();
-        let seconds = |value: Option<u64>| value.map(|s| bigint("wait_s", s)).transpose();
         Ok(StartRow {
             sched_run_id: self.sched_run_id,
             id,
@@ -232,15 +259,15 @@ impl Stored<'_> {
             holder_order_id: holder.order,
             ready_at: time(row.ready_at)?,
             first_start_at: time(row.first_start_at)?,
-            wait_s: seconds(row.wait_s)?,
+            wait_s: optional("wait_s", row.wait_s)?,
             improved_start_at: time(row.improved_start_at)?,
-            gain_s: seconds(row.gain_s)?,
+            gain_s: optional("gain_s", row.gain_s)?,
             holder_due_later: row.holder_due_later,
             late_sale: row.late_sale,
         })
     }
 
-    fn sale(&self, e: &Explanation, index: usize) -> Result<SaleRow, Error> {
+    fn sale(&self, e: &Explanation, index: usize, id: Uuid) -> Result<SaleRow, Error> {
         let line = &self.extracted.sales[index];
         let sale = &e.sales[index];
         let reason = match (sale.times, sale.last) {
@@ -262,7 +289,7 @@ impl Stored<'_> {
         let times = sale.times;
         Ok(SaleRow {
             sched_run_id: self.sched_run_id,
-            id: Uuid::now_v7(),
+            id,
             sales_order_line_id: line.line_id,
             sales_order_id: line.order_id,
             customer_id: line.customer_id,
@@ -386,13 +413,14 @@ pub(super) async fn insert(
     });
     insert_rows!(DayRow, db, days);
 
-    insert_rows!(
-        SaleRow,
-        db,
-        (0..e.sales.len()).map(|index| stored.sale(e, index))
-    );
+    let ids = |count: usize| -> Vec<Uuid> { (0..count).map(|_| Uuid::now_v7()).collect() };
+    let sale_ids = ids(e.sales.len());
+    let sales = sale_ids.iter().enumerate();
+    let sales = sales.map(|(index, &id)| stored.sale(e, index, id));
+    insert_rows!(SaleRow, db, sales);
 
-    let holders = e.holders.iter().map(|row| {
+    let holder_ids = ids(e.holders.len());
+    let holders = e.holders.iter().zip(&holder_ids).map(|(row, &id)| {
         let mut ids = HolderIds::default();
         let mut site_location_id = None;
         let mut center = (None, None);
@@ -425,10 +453,17 @@ pub(super) async fn insert(
                 ids.transfer = Some(stored.transfer(id)?);
                 "transfer"
             }
+            HolderKey::Center(index) => {
+                center = centers[*index];
+                "work_center"
+            }
         };
+        let late = row.late;
+        let own = row.own;
+        let saved = row.saved;
         Ok(HolderRow {
             sched_run_id,
-            id: Uuid::now_v7(),
+            id,
             holder_type,
             item_id: ids.item,
             site_location_id,
@@ -437,19 +472,48 @@ pub(super) async fn insert(
             sched_transfer_id: ids.transfer,
             group_id: center.0,
             resource_id: center.1,
-            late_sales: integer("late_sales", row.late_sales)?,
-            late_s: bigint("late_s", row.late_s)?,
-            late_days: bigint("late_days", row.late_days)?,
-            gap_s: Some(bigint("gap_s", row.gap_s)?),
+            late_sales: integer("late_sales", late.sales)?,
+            late_s: bigint("late_s", late.seconds)?,
+            late_days: bigint("late_days", late.days)?,
+            late_sales_own: optional("late_sales_own", own.map(|own| own.sales))?,
+            late_sales_other: optional("late_sales_other", own.map(|own| late.sales - own.sales))?,
+            late_s_own: optional("late_s_own", own.map(|own| own.seconds))?,
+            late_s_other: optional("late_s_other", own.map(|own| late.seconds - own.seconds))?,
+            late_days_own: optional("late_days_own", own.map(|own| own.days))?,
+            late_days_other: optional("late_days_other", own.map(|own| late.days - own.days))?,
+            unscheduled_sales: optional("unscheduled_sales", row.unscheduled_sales)?,
+            gap_s: optional("gap_s", row.gap_s)?,
             gap_path_s: bigint("gap_path_s", row.gap_path_s)?,
             gap_late_s: bigint("gap_late_s", row.gap_late_s)?,
+            saved_s_own: optional("saved_s_own", saved.map(|s| s.own.seconds))?,
+            saved_s_other: optional("saved_s_other", saved.map(|s| s.other.seconds))?,
+            saved_days_own: optional("saved_days_own", saved.map(|s| s.own.days))?,
+            saved_days_other: optional("saved_days_other", saved.map(|s| s.other.days))?,
         })
     });
     insert_rows!(HolderRow, db, holders);
 
+    let pairs = e.holder_sales.iter().map(|pair| {
+        let line = &stored.extracted.sales[pair.sale];
+        let sale = &e.sales[pair.sale];
+        Ok(HolderSaleRow {
+            sched_run_id,
+            holder_id: holder_ids[pair.holder],
+            sched_sale_id: sale_ids[pair.sale],
+            own: pair.own,
+            customer_id: line.customer_id,
+            need_date: line.need_dates[sale.supply],
+            late_s: optional("late_s", sale.times.map(|t| t.late_s))?,
+            late_days: optional("late_days", sale.times.map(|t| t.late_days))?,
+            saved_s: optional("saved_s", pair.saved.map(|s| s.seconds))?,
+            saved_days: optional("saved_days", pair.saved.map(|s| s.days))?,
+        })
+    });
+    insert_rows!(HolderSaleRow, db, pairs);
+
     sqlx::query(
         "UPDATE sched_run SET explained = true, part_holders = $2, order_holders = $3,
-                operation_holders = $4, transfer_holders = $5
+                operation_holders = $4, transfer_holders = $5, work_center_holders = $6
          WHERE id = $1",
     )
     .bind(sched_run_id)
@@ -457,6 +521,7 @@ pub(super) async fn insert(
     .bind(count("order_holders", e.counts.orders)?)
     .bind(count("operation_holders", e.counts.operations)?)
     .bind(count("transfer_holders", e.counts.transfers)?)
+    .bind(count("work_center_holders", e.counts.work_centers)?)
     .execute(db)
     .await?;
     Ok(())

@@ -11,7 +11,7 @@ pub(super) fn all(shop: &Shop<'_>) -> Vec<StartReason> {
         .map(|index| match shop.windows[index] {
             Ok((start_at, _)) => {
                 conditions.clear();
-                let end = |from: usize| shop.windows[from].ok().map(|(_, end_at)| end_at);
+                let end = |from| shop.end(from);
                 let known = shop.conditions(index, end, |c| conditions.push(c));
                 assert!(known.is_some(), "placed work follows unplaced work");
                 placed(shop, index, start_at, &conditions)
@@ -79,7 +79,7 @@ fn placed(
             .fold(SchedTime(0), SchedTime::max);
         if let Some(before) = position.checked_sub(1) {
             let before = shop.stations[station].queue[before];
-            if let Ok((_, end_at)) = shop.windows[before] {
+            if let Some(end_at) = shop.end(before) {
                 other = other.max(end_at);
             }
         }
@@ -99,9 +99,9 @@ fn station_holder(shop: &Shop<'_>, index: usize, start_at: SchedTime, queue: &[u
         if shop.rank[earlier] > shop.rank[index] {
             continue;
         }
-        let moved = shop.windows[earlier]
-            .ok()
-            .and_then(|(_, end_at)| shop.place(index, end_at));
+        let moved = shop
+            .end(earlier)
+            .and_then(|end_at| shop.place(index, end_at));
         if moved.map(|(start_at, _)| start_at) != Some(start_at) {
             break;
         }

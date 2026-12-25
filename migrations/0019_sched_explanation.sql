@@ -15,10 +15,10 @@ ALTER TABLE sched_run
                                   transfer_holders, work_center_holders) = 0
     );
 
--- One row for each operation and transfer that the scheduler tried to place.
+-- One row for each operation and transfer that the scheduler tried to place. Each row refers to
+-- its operation or transfer in the same run, so a second key to sched_run only costs time.
 CREATE TABLE sched_start_reason (
-    sched_run_id          uuid NOT NULL REFERENCES sched_run(id)
-        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    sched_run_id          uuid NOT NULL,
     -- ID of the operation schedule or of the transfer.
     id                    uuid NOT NULL,
     operation_schedule_id uuid,
@@ -74,7 +74,8 @@ CREATE TABLE sched_gap (
                           'does_not_fit', 'no_more_work'
                       )),
     next_operation_id uuid,
-    next_item_id      uuid REFERENCES item(id),
+    -- Item of the order of this operation. The order has the key to the item.
+    next_item_id      uuid,
     before_late_sale  boolean NOT NULL,
     PRIMARY KEY (sched_run_id, id),
     CHECK (end_at > start_at),
@@ -228,14 +229,15 @@ CREATE TABLE sched_holder (
 
 -- The late sales and the sales without a date behind the largest parts and orders. The columns
 -- customer_id and need_date repeat the sale, because a table read filters only its own columns.
+-- The holder and the sale have the keys to the run and to the customer. A schedule with many late
+-- sales has hundreds of thousands of rows here, so more keys only cost time.
 CREATE TABLE sched_holder_sale (
-    sched_run_id  uuid NOT NULL REFERENCES sched_run(id)
-        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    sched_run_id  uuid NOT NULL,
     holder_id     uuid NOT NULL,
     sched_sale_id uuid NOT NULL,
     -- Whether the holder is on the path before the first wait for a station.
     own           boolean NOT NULL,
-    customer_id   uuid NOT NULL REFERENCES customer(id),
+    customer_id   uuid NOT NULL,
     need_date     date NOT NULL,
     -- Null for a sale without a date.
     late_s        bigint CHECK (late_s > 0),

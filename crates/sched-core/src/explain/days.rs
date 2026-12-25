@@ -71,8 +71,8 @@ pub(super) fn all(
             }
             if let Some(waits) = first_days.remove(&(center, day)) {
                 let sums = forest.sum(waits);
-                row.late_sales = sums.late_sales;
-                row.late_days = sums.late_days;
+                row.late_sales = sums.late.sales;
+                row.late_days = sums.late.days;
             }
             rows.push(row);
         }

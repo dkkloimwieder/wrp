@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use super::{Center, ExplainContext, Holder, Part, Reason};
 use crate::material::{PartItem, Supply};
+use crate::transfer::{self, Trip};
 use crate::validate::{Validated, node_sort_key};
 use crate::{
     EdgeLag, ExceptionType, ExtKey, LoadBucketDef, LoadTarget, MaterialConstraintMode,
@@ -71,6 +72,7 @@ pub(super) struct Condition {
 /// The finished schedule by position.
 #[derive(Debug)]
 pub(super) struct Shop<'a> {
+    view: &'a Validated<'a>,
     pub(super) horizon: SchedTime,
     pub(super) operations: Vec<Operation<'a>>,
     pub(super) transfers: Vec<&'a SchedTransfer>,
@@ -103,7 +105,7 @@ pub(super) struct Lists<T> {
 }
 
 impl<T> Lists<T> {
-    fn collect<I: IntoIterator<Item = T>>(lists: impl Iterator<Item = I>) -> Self {
+    pub(super) fn collect<I: IntoIterator<Item = T>>(lists: impl Iterator<Item = I>) -> Self {
         let mut result = Self {
             first: vec![0],
             items: Vec::new(),
@@ -166,6 +168,7 @@ impl<'a> Shop<'a> {
         let mut stations = stations(snapshot, view);
         let (operations, orders) = operations_by_order(view, result, &nodes);
         let mut shop = Self {
+            view,
             horizon: snapshot.config.horizon_end_at,
             transfers: nodes[operations.len()..]
                 .iter()
@@ -325,6 +328,16 @@ impl<'a> Shop<'a> {
         }
     }
 
+    /// Returns the end of an operation or the arrival of a transfer with a place.
+    pub(super) fn end(&self, index: usize) -> Option<SchedTime> {
+        self.windows[index].ok().map(|(_, end_at)| end_at)
+    }
+
+    /// Returns the parts of an operation or a transfer with their dates.
+    pub(super) fn dates(&self, index: usize) -> &[(Option<usize>, SchedTime)] {
+        self.dates.get(index)
+    }
+
     /// Returns the dependencies of an operation or a transfer.
     pub(super) fn edges(&self, index: usize) -> &[Edge<'a>] {
         self.edges.get(index)
@@ -391,6 +404,12 @@ impl<'a> Shop<'a> {
         };
         crate::project(self.stations[station].calendar, op.input, op.run_s, from)
             .map(|window| (window.start_at, window.end_at))
+    }
+
+    /// Returns the first trip of a transfer that is ready at a time.
+    pub(super) fn trip(&self, index: usize, ready_at: SchedTime) -> Option<Trip> {
+        let transfer = self.transfers[index - self.operations.len()];
+        transfer::route(self.view, transfer).first_trip(ready_at)
     }
 
     /// Returns the open seconds of a station from a start to an end.
