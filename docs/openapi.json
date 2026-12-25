@@ -2399,6 +2399,8 @@
               "cause_source",
               "cause_source_received",
               "loss_value",
+              "scrapped_value",
+              "reduced_orders",
               "item_stock_quantity",
               "item_stock_value",
               "item_supply_standard_cost",
@@ -2713,6 +2715,8 @@
                     "cause_source",
                     "cause_source_received",
                     "loss_value",
+                    "scrapped_value",
+                    "reduced_orders",
                     "item_stock_quantity",
                     "item_stock_value",
                     "item_supply_standard_cost",
@@ -2859,7 +2863,13 @@
                     "purchased_value_peak": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "reduced_orders": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "run_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "scrapped_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "setup_hours": {
@@ -3063,7 +3073,13 @@
                     "purchased_value_peak": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "reduced_orders": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "run_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "scrapped_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "setup_hours": {
@@ -3203,7 +3219,13 @@
                     "purchased_value_peak": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "reduced_orders": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "run_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "scrapped_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "setup_hours": {
@@ -3342,7 +3364,13 @@
                     "purchased_value_peak": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "reduced_orders": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "run_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "scrapped_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "setup_hours": {
@@ -4056,7 +4084,7 @@
                 ]
               },
               "part_use_pct": {
-                "description": "A job uses more or fewer parts than the BOM quantity without its scrap allowance. One value for each part of a job. 0 is the BOM quantity without the allowance, and 3 is 3 % more. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
+                "description": "A job uses more or fewer bought parts than the BOM quantity without its scrap allowance. Made parts have no such change, because their loss is their own scrap. One value for each bought part of a job. 0 is the BOM quantity without the allowance, and 3 is 3 % more. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
                 "items": {
                   "additionalProperties": false,
                   "properties": {
@@ -4250,6 +4278,13 @@
             "items": {
               "additionalProperties": false,
               "properties": {
+                "allow_short_production": {
+                  "description": "Whether each released work order or transfer that waits for lost units runs with fewer units. MRP then plans the missing units as new orders. false means that the order keeps its quantity and waits until the units are made again. true also lets a job start with the units that its parts allow, if its real use of parts is above the plan. An order that waits for a late purchase, transfer or job always keeps its quantity. Default true.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "capacity_buffer_days": {
                   "description": "Preferred buffer in site working days. Omit or send null for the system setting.",
                   "maximum": 2147483647,
@@ -4835,7 +4870,7 @@
                     },
                     "scrap_allowance_pct": {
                       "additionalProperties": false,
-                      "description": "Scrap allowance. Extra parts that the plan adds, in percent. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
+                      "description": "Scrap allowance. Extra bought parts that the plan adds, in percent. Made parts have none, because the planned yield covers their loss. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -5455,7 +5490,7 @@
                 ]
               },
               "part_use_pct": {
-                "description": "A job uses more or fewer parts than the BOM quantity without its scrap allowance. One value for each part of a job. 0 is the BOM quantity without the allowance, and 3 is 3 % more. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
+                "description": "A job uses more or fewer bought parts than the BOM quantity without its scrap allowance. Made parts have no such change, because their loss is their own scrap. One value for each bought part of a job. 0 is the BOM quantity without the allowance, and 3 is 3 % more. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
                 "items": {
                   "additionalProperties": false,
                   "properties": {
@@ -5884,6 +5919,13 @@
             "items": {
               "additionalProperties": false,
               "properties": {
+                "allow_short_production": {
+                  "description": "Whether each released work order or transfer that waits for lost units runs with fewer units. MRP then plans the missing units as new orders. false means that the order keeps its quantity and waits until the units are made again. true also lets a job start with the units that its parts allow, if its real use of parts is above the plan. An order that waits for a late purchase, transfer or job always keeps its quantity. Default true.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "capacity_buffer_days": {
                   "description": "Preferred buffer in site working days. Omit or send null for the system setting.",
                   "maximum": 2147483647,
@@ -6469,7 +6511,7 @@
                     },
                     "scrap_allowance_pct": {
                       "additionalProperties": false,
-                      "description": "Scrap allowance. Extra parts that the plan adds, in percent. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
+                      "description": "Scrap allowance. Extra bought parts that the plan adds, in percent. Made parts have none, because the planned yield covers their loss. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
                       "properties": {
                         "assembly": {
                           "additionalProperties": false,
@@ -10837,6 +10879,9 @@
           "name": {
             "description": "Required for a new row.",
             "type": "string"
+          },
+          "whole_units": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -11073,6 +11118,13 @@
               "null"
             ]
           },
+          "scrapped_quantity": {
+            "description": "Use a decimal string to preserve precision.",
+            "type": [
+              "string",
+              "number"
+            ]
+          },
           "site_location": {
             "description": "Site number. Required for a new row.",
             "type": "string"
@@ -11189,6 +11241,13 @@
               "string",
               "number",
               "null"
+            ]
+          },
+          "scrapped_quantity": {
+            "description": "Use a decimal string to preserve precision.",
+            "type": [
+              "string",
+              "number"
             ]
           },
           "setup_time": {
@@ -16646,9 +16705,23 @@
             "description": "Decimal without trailing fractional zeros.",
             "type": "string"
           },
+          "reduced_orders": {
+            "description": "Work orders and transfers whose quantity fell for the first time in the counted days. Null for a run from before this value.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "run_hours": {
             "description": "Decimal without trailing fractional zeros.",
             "type": "string"
+          },
+          "scrapped_value": {
+            "description": "Parts at estimated cost and work of the lost units until their loss. The other values already have this cost. Null for a run from before this value.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "setup_hours": {
             "description": "Decimal without trailing fractional zeros.",
@@ -16727,7 +16800,9 @@
           "processing_value_max",
           "purchased_value_avg",
           "purchased_value_max",
+          "reduced_orders",
           "run_hours",
+          "scrapped_value",
           "setup_hours",
           "sim_run_id",
           "stock_value_avg",
@@ -17124,12 +17199,16 @@
           },
           "name": {
             "type": "string"
+          },
+          "whole_units": {
+            "type": "boolean"
           }
         },
         "required": [
           "code",
           "id",
-          "name"
+          "name",
+          "whole_units"
         ],
         "type": "object"
       },
@@ -17435,6 +17514,10 @@
               "null"
             ]
           },
+          "scrapped_quantity": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
           "site_location_id": {
             "format": "uuid",
             "type": "string"
@@ -17472,6 +17555,7 @@
           "quantity",
           "reference_number",
           "required_completion_at",
+          "scrapped_quantity",
           "site_location_id",
           "start_qty",
           "status_id",
@@ -17539,6 +17623,10 @@
               "null"
             ]
           },
+          "scrapped_quantity": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
           "setup_time": {
             "description": "Decimal without trailing fractional zeros.",
             "type": [
@@ -17579,6 +17667,7 @@
           "planned_start_at",
           "quantity",
           "run_rate",
+          "scrapped_quantity",
           "setup_time",
           "status_id",
           "type_id",
@@ -22272,6 +22361,138 @@
         ]
       }
     },
+    "/api/catalog/unit-of-measure-type/{id}": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "description": "Send whole_units, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The value true returns 422 while stored quantities of this type have fractions. The message names the first ten and gives their number. Only records that a plan or an action still reads count, so closed and canceled orders do not. Shipped units of closed sales lines do. The value false is always possible. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "code": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "string"
+                  },
+                  "id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "name": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "string"
+                  },
+                  "whole_units": {
+                    "description": "With true, each quantity of an item of this type is a whole number in the base unit. Half a dozen is 6 each and valid. The import, the edits and the postings then refuse fractions.",
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "whole_units"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/unit_of_measure_type"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Change a unit_of_measure_type row."
+      }
+    },
     "/api/catalog/vendor-calendar/{vendor_id}": {
       "delete": {
         "description": "HTTP 409 names each table with rows that refer to this row. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity.",
@@ -23202,7 +23423,7 @@
             }
           },
           {
-            "description": "Planned yield of every make source, as a decimal number above 0 and at most 100 with up to six decimal places. If this parameter or scrap_allowance_pct has another value than its default, every source gets order_multiple 1. Lots then start whole units.",
+            "description": "Planned yield of every make source, as a decimal number above 0 and at most 100 with up to six decimal places. The unit type of the demo has whole units, so MRP rounds the units started up and the good units down. The value must leave one good unit in the largest order of each item. It must be at least 50 with max_order_factor 1 and at least 10 with max_order_factor 5. A lower value returns 422.",
             "in": "query",
             "name": "yield_pct",
             "schema": {
@@ -31177,6 +31398,13 @@
                             "additionalProperties": false,
                             "description": "Only the settings that differ from the first policy.",
                             "properties": {
+                              "allow_short_production": {
+                                "description": "Whether each released work order or transfer that waits for lost units runs with fewer units. MRP then plans the missing units as new orders. false means that the order keeps its quantity and waits until the units are made again. true also lets a job start with the units that its parts allow, if its real use of parts is above the plan. An order that waits for a late purchase, transfer or job always keeps its quantity. Default true.",
+                                "type": [
+                                  "boolean",
+                                  "null"
+                                ]
+                              },
                               "capacity_buffer_days": {
                                 "description": "Preferred buffer in site working days. Omit or send null for the system setting.",
                                 "maximum": 2147483647,
@@ -31758,7 +31986,7 @@
                               },
                               "item_settings.scrap_allowance_pct": {
                                 "additionalProperties": false,
-                                "description": "Scrap allowance. Extra parts that the plan adds, in percent. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
+                                "description": "Scrap allowance. Extra bought parts that the plan adds, in percent. Made parts have none, because the planned yield covers their loss. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -33328,6 +33556,13 @@
                             "additionalProperties": false,
                             "description": "Only the settings that differ from the first policy. A key is the path of the setting.",
                             "properties": {
+                              "allow_short_production": {
+                                "description": "Whether each released work order or transfer that waits for lost units runs with fewer units. MRP then plans the missing units as new orders. false means that the order keeps its quantity and waits until the units are made again. true also lets a job start with the units that its parts allow, if its real use of parts is above the plan. An order that waits for a late purchase, transfer or job always keeps its quantity. Default true.",
+                                "type": [
+                                  "boolean",
+                                  "null"
+                                ]
+                              },
                               "capacity_buffer_days": {
                                 "description": "Preferred buffer in site working days. Omit or send null for the system setting.",
                                 "maximum": 2147483647,
@@ -33909,7 +34144,7 @@
                               },
                               "item_settings.scrap_allowance_pct": {
                                 "additionalProperties": false,
-                                "description": "Scrap allowance. Extra parts that the plan adds, in percent. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
+                                "description": "Scrap allowance. Extra bought parts that the plan adds, in percent. Made parts have none, because the planned yield covers their loss. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
                                 "properties": {
                                   "assembly": {
                                     "additionalProperties": false,
@@ -34251,7 +34486,7 @@
                                         },
                                         "cause_scrap": {
                                           "$ref": "#/components/schemas/SimulationStatistic",
-                                          "description": "Difference from good units above or below the planned yield. A decimal number, in money in the one currency of the catalog."
+                                          "description": "Difference from good units above or below the planned yield, without the work and the parts that the lost units did not need any more. A decimal number, in money in the one currency of the catalog."
                                         },
                                         "cause_source": {
                                           "$ref": "#/components/schemas/SimulationStatistic",
@@ -34321,9 +34556,17 @@
                                           "$ref": "#/components/schemas/SimulationStatistic",
                                           "description": "Highest stock of purchased items. A decimal number, in money in the one currency of the catalog."
                                         },
+                                        "reduced_orders": {
+                                          "$ref": "#/components/schemas/SimulationStatistic",
+                                          "description": "Work orders and transfers whose order quantity fell for the first time in the counted days. The reason is scrap, a lost unit of a part or a use of parts above the plan. Each order counts once. Null for a run from before this value. A whole number in each trial, in orders."
+                                        },
                                         "run_hours": {
                                           "$ref": "#/components/schemas/SimulationStatistic",
                                           "description": "Hours of production. A decimal number, in hours."
+                                        },
+                                        "scrapped_value": {
+                                          "$ref": "#/components/schemas/SimulationStatistic",
+                                          "description": "Parts at estimated cost and work of the lost units until their loss, also of open jobs. It is only information: the good units carry this cost, or loss_value has it. Do not add it to another value. Null for a run from before this value. A decimal number, in money in the one currency of the catalog."
                                         },
                                         "setup_hours": {
                                           "$ref": "#/components/schemas/SimulationStatistic",
@@ -34384,7 +34627,9 @@
                                         "processing_value_max",
                                         "purchased_value_avg",
                                         "purchased_value_max",
+                                        "reduced_orders",
                                         "run_hours",
+                                        "scrapped_value",
                                         "setup_hours",
                                         "stock_value_avg",
                                         "stock_value_max",
@@ -34499,6 +34744,13 @@
                             "additionalProperties": false,
                             "description": "The values that the run used.",
                             "properties": {
+                              "allow_short_production": {
+                                "description": "Whether each released work order or transfer that waits for lost units runs with fewer units. MRP then plans the missing units as new orders. false means that the order keeps its quantity and waits until the units are made again. true also lets a job start with the units that its parts allow, if its real use of parts is above the plan. An order that waits for a late purchase, transfer or job always keeps its quantity. Default true.",
+                                "type": [
+                                  "boolean",
+                                  "null"
+                                ]
+                              },
                               "capacity_buffer_days": {
                                 "description": "Preferred buffer in site working days. Omit or send null for the system setting.",
                                 "maximum": 2147483647,
@@ -35084,7 +35336,7 @@
                                   },
                                   "scrap_allowance_pct": {
                                     "additionalProperties": false,
-                                    "description": "Scrap allowance. Extra parts that the plan adds, in percent. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
+                                    "description": "Scrap allowance. Extra bought parts that the plan adds, in percent. Made parts have none, because the planned yield covers their loss. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
                                     "properties": {
                                       "assembly": {
                                         "additionalProperties": false,
@@ -35281,6 +35533,10 @@
                     "settings": {
                       "$ref": "#/components/schemas/SimulationStoredSettings"
                     },
+                    "short_production": {
+                      "description": "False for a run from before the setting allow_short_production. Its settings do not have it, and it worked with allow_short_production false. A copy without this value gets the present default true, so send false for the same rules.",
+                      "type": "boolean"
+                    },
                     "start_date": {
                       "description": "First simulated date.",
                       "format": "date",
@@ -35381,6 +35637,7 @@
                     "replans_total",
                     "seed",
                     "settings",
+                    "short_production",
                     "start_date",
                     "started_at",
                     "status",
@@ -35610,6 +35867,8 @@
                   "cause_source",
                   "cause_source_received",
                   "loss_value",
+                  "scrapped_value",
+                  "reduced_orders",
                   "item_stock_quantity",
                   "item_stock_value",
                   "item_supply_standard_cost",
