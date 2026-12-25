@@ -930,6 +930,14 @@ async fn the_detail_of_an_old_run_matches_the_document(pool: PgPool) -> fake::Te
             .get(&format!("/api/simulation/{}", run.run_id()))
             .await?;
         assert_eq!(detail["settings"]["events"], old);
+        assert_eq!(
+            detail["settings"]["policies"][0]["item_settings"],
+            json!({})
+        );
+        assert_eq!(
+            detail["policies"][0]["settings"]["item_settings"],
+            json!({})
+        );
         // A new start refuses the old form, and its schema says so.
         let start = &api.doc["components"]["schemas"]["SimulationSettings"];
         assert!(check(&api.doc, start, &detail["settings"]).is_err());

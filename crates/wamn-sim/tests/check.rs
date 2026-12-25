@@ -425,3 +425,20 @@ async fn a_policy_that_fails_later_keeps_the_results_of_the_first_one(pool: PgPo
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_row_limit_of_a_plan_has_no_effect(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut results = Vec::new();
+    for limit in [None, Some(5_i64)] {
+        sqlx::query("UPDATE system_setting SET max_plan_rows = $1")
+            .bind(limit)
+            .execute(&pool)
+            .await?;
+        let id = complete(&pool, &document(6)).await?;
+        results.push(read_run(&pool, id).await?.results);
+    }
+    assert_eq!(results[0], results[1]);
+    Ok(())
+}

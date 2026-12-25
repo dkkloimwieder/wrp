@@ -9,7 +9,7 @@ use sqlx::PgConnection;
 /// The parts of the data with their tables.
 ///
 /// Statuses, types and names are a part of the catalog. The settings of a run
-/// already contain the system settings, so `system_setting` is in no part.
+/// already contain the system settings that it uses, so `system_setting` is in no part.
 const PARTS: &[(&str, &[&str])] = &[
     (
         "catalog",

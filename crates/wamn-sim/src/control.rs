@@ -197,8 +197,10 @@ impl RunHandle {
     }
 
     /// Replaces the keys in the text of a failure by business numbers.
+    ///
+    /// It also replaces the null character, which PostgreSQL cannot store.
     pub(crate) async fn readable(&mut self, text: &str) -> String {
-        message::readable(&mut self.session, text).await
+        message::readable(&mut self.session, &without_null(text)).await
     }
 
     /// Stores the failure without results and releases the lock.
@@ -209,7 +211,7 @@ impl RunHandle {
     /// the run before this call. The run then has the status canceled without the message.
     /// Rejects a [lost run](Error::is_run_lost) and propagates database errors.
     pub async fn fail(&mut self, message: &str, done: Counters) -> Result<(), Error> {
-        let message = message.replace('\0', "\u{fffd}");
+        let message = without_null(message);
         self.end(End::Failed(&message), done).await
     }
 
@@ -410,6 +412,10 @@ pub(crate) async fn end_lost_runs(pool: &PgPool) -> Result<Vec<(Uuid, RunStatus)
     let lost = mark_lost_runs(&mut tx).await?;
     tx.commit().await?;
     Ok(lost)
+}
+
+fn without_null(text: &str) -> String {
+    text.replace('\0', "\u{fffd}")
 }
 
 async fn try_lock(session: &mut PgConnection) -> Result<bool, Error> {

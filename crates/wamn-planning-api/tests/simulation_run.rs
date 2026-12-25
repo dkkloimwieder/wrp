@@ -39,6 +39,22 @@ async fn end_wire_source(pool: &PgPool, factory: &Factory) -> sqlx::Result<()> {
     Ok(())
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_answer_of_a_start_has_the_size_of_the_run(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?;
+    let mut settings = settings(2, 1);
+    settings["vary"] = json!([
+        {"place": "policy", "setting": "max_days_early", "values": [0, 14, -1, 14]}
+    ]);
+    let started = call(&pool, "POST", RUN, &settings, 202).await?;
+    assert_eq!(
+        started,
+        json!({"run_id": started["run_id"], "status": "running", "policies": 4, "conditions": 1,
+               "left_out": 2, "days": 2, "warm_up_days": 3})
+    );
+    Ok(())
+}
+
 /// Starts a run and reads its detail until it ends.
 async fn complete(pool: &PgPool, settings: &Value) -> Result<Value> {
     let started = call(pool, "POST", RUN, settings, 202).await?;

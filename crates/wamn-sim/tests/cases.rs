@@ -45,7 +45,7 @@ async fn a_failed_case_keeps_the_results_of_the_others(pool: PgPool) -> TestResu
     assert_eq!(stored.record.failed_cases, 1);
     let mut cases = expected.cases.clone();
     // A person knows the number of the item, not its key.
-    let message = "trial 3, plan of 2026-01-06: no lot for test-gear";
+    let message = "trial 3, plan of 2026-01-06: no lot for test-gear\n   0: frame";
     cases[3].outcome = Err(message.into());
     assert_eq!(stored.results.as_ref(), Some(&cases));
     assert_eq!(result_rows(&pool).await?, (6, 3));
@@ -60,16 +60,30 @@ async fn a_failed_case_keeps_the_results_of_the_others(pool: PgPool) -> TestResu
     let list = list_runs(&pool, &options).await?;
     assert_eq!(list.runs[0].failed_cases, 1);
 
-    let costs: Vec<(i32, i32, String)> = sqlx::query_as(
-        "SELECT policy_number, condition_number, condition_name FROM sim_item_cost ORDER BY 1, 2",
-    )
-    .fetch_all(&pool)
-    .await?;
-    let cost = |policy, condition, name: &str| (policy, condition, name.to_owned());
-    assert_eq!(
-        costs,
-        [cost(1, 1, "today"), cost(1, 2, "slow"), cost(2, 1, "today")]
-    );
+    for table in ["sim_item_cost", "sim_result"] {
+        let sql = format!(
+            "SELECT DISTINCT policy_number, condition_number, condition_name FROM {table}
+             ORDER BY 1, 2"
+        );
+        let rows: Vec<(i32, i32, String)> =
+            sqlx::query_as(AssertSqlSafe(sql)).fetch_all(&pool).await?;
+        let row = |policy, condition, name: &str| (policy, condition, name.to_owned());
+        let expected = [row(1, 1, "today"), row(1, 2, "slow"), row(2, 1, "today")];
+        assert_eq!(rows, expected, "{table}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_null_character_in_a_message_loses_no_results(pool: PgPool) -> TestResult {
+    let mut run = admit(&pool, &matrix_run()).await?;
+    let mut result = matrix_result(result(keys(&pool).await?));
+    result.cases[3].outcome = Err("no lot\0for the job".into());
+    run.finish(&result, DONE).await?;
+    let stored = read_run(&pool, run.run_id()).await?;
+    let cases = stored.results.ok_or("results")?;
+    assert_eq!(cases[3].outcome, Err("no lot\u{fffd}for the job".into()));
+    assert_eq!(result_rows(&pool).await?, (6, 3));
     Ok(())
 }
 
@@ -244,6 +258,8 @@ async fn the_speed_counts_from_the_end_of_the_start_data(pool: PgPool) -> TestRe
         warnings: vec!["The source ends".into()],
         start_data: Some(json!({"stock": "a"})),
     };
+    // The read of the start data takes much longer than the calculation.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     assert!(!run.start_calculation(&facts).await?);
     let during = read_record(&pool, run.run_id()).await?;
     assert!(during.calculation_started_at > Some(during.started_at));
@@ -257,10 +273,10 @@ async fn the_speed_counts_from_the_end_of_the_start_data(pool: PgPool) -> TestRe
     };
     run.finish(&result(keys), done).await?;
     let after = read_record(&pool, run.run_id()).await?;
-    let limit = after.completed_at.ok_or("end")? - after.started_at;
+    let read = after.calculation_started_at.ok_or("start")? - after.started_at;
     let total = after.seconds_per_replan.ok_or("speed")? * Decimal::from(40);
     assert!(total > Decimal::ZERO);
-    assert!(total <= Decimal::from(limit.num_milliseconds() + 1) / Decimal::from(1000));
+    assert!(total < Decimal::new(read.num_milliseconds(), 3), "{total}");
 
     // Nobody calculated the skipped replans, so they have no part in the speed.
     for (skipped_replans, known) in [(38, true), (40, false)] {
@@ -360,5 +376,7 @@ async fn the_command_shows_conditions_failures_and_changed_items(pool: PgPool) -
         );
     }
     assert!(lines.iter().any(|line| line.starts_with("base / slow 100")));
+    // The stack of the failure stays in the database.
+    assert!(!text.contains("frame"), "{text}");
     Ok(())
 }

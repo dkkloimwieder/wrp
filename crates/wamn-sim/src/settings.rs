@@ -690,3 +690,37 @@ pub(crate) fn without_added(stored: &Value) -> Value {
     }
     settings
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_matrix_names_the_entry_and_the_variant_of_each_condition() {
+        let range = |low: &str| json!({"low": low, "high": "50"});
+        let run = json!({
+            "start_date": "2026-01-05", "policies": [{"name": "base"}],
+            "conditions": [{"name": "today"}, {"name": "later"}],
+            "event_variants": {"run_time_pct": [range("0"), range("10")]}
+        });
+        let mut run: RunSettings = serde_json::from_value(run).unwrap();
+        let entries = run.conditions.clone();
+        run.conditions = matrix(&entries, &run.event_variants);
+        let settings = CompleteSettings {
+            note: None,
+            run,
+            entries,
+            generated_from: None,
+            timezone: "UTC".into(),
+        };
+        let stored = document(&settings).unwrap();
+        let rows = stored["condition_matrix"].as_array().unwrap().iter();
+        let places = rows.map(|row| {
+            let variant = &row["event_variants"]["run_time_pct"];
+            (row["condition"].as_u64(), variant.as_u64())
+        });
+        let expected = [(1, 1), (1, 2), (2, 1), (2, 2)].map(|(a, b)| (Some(a), Some(b)));
+        assert_eq!(places.collect::<Vec<_>>(), expected);
+        assert_eq!(stored["conditions"].as_array().map(Vec::len), Some(2));
+    }
+}

@@ -141,6 +141,7 @@ Data that is wrong only for the extra days does not prevent a run. The run then 
 
 The simulation accepts stock, open purchases, open sales, forecasts and the catalog.
 If the database has one of these rows, the run does not start. The message gives the number of rows.
+The system setting `max_plan_rows` has no effect here, because a simulation writes no rows of a plan.
 
 | Code | Rows |
 | --- | --- |
@@ -664,7 +665,7 @@ The order of the owner did not settle these points.
 
 ### Storage of conditions
 
-53. The checksums do not contain the system settings, because the settings of the run already have them. They also leave out tables that must be empty for a start and tables with results.
+53. The checksums do not contain the system settings, because the settings of the run already have those that it uses. They also leave out tables that must be empty for a start and tables with results.
 54. The checksum of the catalog also contains statuses, types and names. A new name then looks like other data, but no change stays hidden.
 55. The API estimates the rest of the calculation from its speed until now. It gives no number after a request to cancel or before each thread made one plan. The last sign of life must also be at most one minute old.
 56. A problem that only the changed data of a case has fails this case and not the run.

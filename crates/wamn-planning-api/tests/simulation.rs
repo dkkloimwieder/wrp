@@ -323,15 +323,19 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
         assert_eq!(during[name], again[name]);
         again.as_object_mut().context("settings")?.remove(name);
     }
+    // This run is older than the item settings. Every answer has them.
+    for policy in again["policies"].as_array_mut().context("policies")? {
+        policy["item_settings"] = json!({});
+    }
     assert_eq!(during["settings"], again);
     assert_eq!(
         during["policies"],
         json!([
             {"number": 1, "name": "base", "changes": {},
-             "settings": {"combine_days": 7, "capacity_limit_pct": "90"},
+             "settings": {"combine_days": 7, "capacity_limit_pct": "90", "item_settings": {}},
              "results": []},
             {"number": 2, "name": "combine 30", "changes": {"combine_days": 30},
-             "settings": {"combine_days": 30, "capacity_limit_pct": "90"},
+             "settings": {"combine_days": 30, "capacity_limit_pct": "90", "item_settings": {}},
              "results": []}
         ])
     );
@@ -609,11 +613,19 @@ async fn both_result_tables_need_a_run_and_have_readable_columns(pool: PgPool) -
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_detail_has_a_result_for_each_condition(pool: PgPool) -> TestResult {
     let keys = keys(&pool).await?;
-    let mut run = admit(&pool, &matrix_run()).await?;
+    let mut new = matrix_run();
+    let from = json!({"vary": [], "vary_combinations": false, "policies": 1, "conditions": 2,
+                      "left_out": 2});
+    new.settings["generated_from"] = from.clone();
+    let mut run = admit(&pool, &new).await?;
     run.finish(&matrix_result(result(keys)), Counters::default())
         .await?;
     let answer = get(&pool, &format!("/api/simulation/{}", run.run_id())).await?;
     assert_eq!(answer["failed_cases"], 1);
+    assert_eq!(
+        (&answer["left_out"], &answer["generated_from"]),
+        (&json!(2), &from)
+    );
     assert_eq!(
         answer["conditions"],
         json!([
@@ -786,5 +798,31 @@ async fn the_settings_list_has_every_setting_and_the_present_defaults(pool: PgPo
         json!({"value": "assembly", "label": "Assemblies"})
     );
     assert_eq!(list["distributions"].as_array().map(Vec::len), Some(3));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_detail_and_the_list_show_the_rest_time(pool: PgPool) -> TestResult {
+    let mut run = admit(&pool, &matrix_run()).await?;
+    let path = format!("/api/simulation/{}", run.run_id());
+    let read = async || {
+        let detail = get(&pool, &path).await?;
+        let list = get(&pool, "/api/simulation").await?;
+        let row = list["simulations"][0]["remaining_seconds"].clone();
+        anyhow::Ok((detail["remaining_seconds"].clone(), row))
+    };
+    assert_eq!(read().await?, (Value::Null, Value::Null));
+    run.start_calculation(&Vec::new().into()).await?;
+    let done = Counters {
+        trials: 2,
+        replans: 20,
+        skipped_replans: 0,
+    };
+    run.save_progress(done).await?;
+    // 20 of 80 replans took 10 seconds.
+    sqlx::query("UPDATE sim_run SET calculation_started_at = heartbeat_at - interval '10 seconds'")
+        .execute(&pool)
+        .await?;
+    assert_eq!(read().await?, (json!(30), json!(30)));
     Ok(())
 }

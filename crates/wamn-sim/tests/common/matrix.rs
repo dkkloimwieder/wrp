@@ -61,7 +61,10 @@ pub fn matrix_result(mut result: SimulationResult) -> SimulationResult {
         average_before: Some(Decimal::ZERO),
         average_after: Some(Decimal::new(184, 1)),
     }];
-    cases[3].outcome = Err(format!("trial 3, plan of 2026-01-06: no lot for {item}"));
+    // A program that records backtraces appends them after the first line.
+    cases[3].outcome = Err(format!(
+        "trial 3, plan of 2026-01-06: no lot for {item}\n   0: frame"
+    ));
     result.cases = cases;
     let mut costs = result.item_costs.clone();
     costs[0].condition_number = 2;

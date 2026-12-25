@@ -422,7 +422,16 @@ fn answer(
     reports: Option<&[CaseReport]>,
     centers: &BTreeMap<String, WorkCenter>,
 ) -> Value {
-    let settings = record.start_settings();
+    let mut settings = record.start_settings();
+    // A run from before the item settings has none. Its answer has the same form as every other.
+    let policies = settings.get_mut("policies").and_then(Value::as_array_mut);
+    for policy in policies
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        policy.entry("item_settings").or_insert_with(|| json!({}));
+    }
     let changes = record.policy_changes();
     let names = record.policy_names();
     let policies: Vec<_> = names
