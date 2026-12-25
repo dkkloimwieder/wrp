@@ -734,7 +734,7 @@ For make lots with bookings, use the daily placement rules below.
   Delay propagation adds the remaining run days and sets the projected date.
   * Keep the stored date. Do not use the end from a schedule. If a new lot can arrive before that end, MRP orders a second lot.
   * Always emit `late_component` for the work order. The reason states that the receipt is overdue and gives the projected date. If an input has no reliable date, the reason leaves out the projected date and names this input problem.
-  * Units that cover safety stock or a reorder level are no excess. For units above that level that no need uses, emit `excess_within_horizon` with the old date. Do not recommend `cancel` or `decrease_qty`.
+  * Units that cover safety stock or a reorder level are no excess. This also applies if an input has no reliable date, because MRP counts on the order and plans no refill. Receipts with a date cover the level first. For units above that level that no need uses, emit `excess_within_horizon` with the old date. Do not recommend `cancel` or `decrease_qty`.
   * A work order with a revised ETA before Day 0 stays uncertain. Overdue purchases, transfers and firm planned orders also stay uncertain.
   * Limit: netting uses Day 0, not the projected date. The order therefore takes the earliest need, even if a later receipt can arrive before the projected date. The same applies to every late work order.
   * Limit: a rework order can use its own item as input. MRP then pegs this input to the output of the same order and reports `dependency_cycle`. The input gets no other supply.
@@ -909,6 +909,7 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
      count working days from the later of planned start and Day 0 to planned end.
    * If the planned end is before Day 0 and the order has progress, the planned interval says nothing about the rest of the work.
      Use the estimate from the rates below for the open operations. If a rate, a unit or regular shifts are missing, keep the full planned interval and do not fail the run.
+     If the order has operations but none is open, the remaining duration is 0 days. If it has no operation at all, keep the full planned interval.
    * If either planned date is missing, use only open `work_order_operation` rows.
      Convert the order's remaining output to units to process: `remaining * start_qty / quantity`, rounded up at six decimal places.
      If `start_qty` equals `quantity`, use the remaining output itself. Then convert it to each operation's unit. An empty operation unit
@@ -1937,6 +1938,8 @@ For each buffer setting, allow at most one more such case than with capacity off
 | 270. An overdue work order covers only safety stock, only a reorder level, or both a sale and safety stock. Then add four units. | Order nothing and report no excess. With four more units, report an excess of 4. |
 | 271. A split has a past due lot of three days and a lot of one day that still fits on D0. | The small lot keeps D0. The large lot takes D1 to D3 and arrives on D4. |
 | 272. An overdue work order lacks an input without any supply. | `late_component` states that the receipt is overdue and that an input prevents a reliable date. It gives no date. |
+| 273. Safety stock 5. An overdue work order for 5 units lacks an input without any supply. Repeat with 9 units, with two orders for 3 and 4 units, and with 5 units and a purchase of 5 on D2. | Order nothing. Report an excess of 0, 4, 2 and 5 units. |
+| 274. A work order for 10 units had to end on D-1. Nine units are built and its only operation is closed. A sale needs one unit on D0. Then delete the operation. | The unit comes on the day of each run. Without any operation, it comes after the full planned interval. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the

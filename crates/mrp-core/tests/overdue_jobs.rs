@@ -149,6 +149,41 @@ fn row_270_an_overdue_job_for_the_safety_stock_is_no_excess() -> Result<(), Plan
 }
 
 #[test]
+fn row_273_an_overdue_job_without_a_date_still_protects_the_safety_stock() -> Result<(), PlanError>
+{
+    // MRP orders no refill, because it counts on the job. A purchase of five
+    // units with a date protects the level first.
+    for (jobs, purchase, excess) in [
+        (&[5][..], false, vec![]),
+        (&[9], false, vec![4]),
+        (&[3, 4], false, vec![2]),
+        (&[5], true, vec![5]),
+    ] {
+        let (mut b, pump) = pump();
+        let bolt = b.item("bolt");
+        for &units in jobs {
+            let job = b.work_order(&pump, units, -4, -1, Some(0));
+            b.work_order_input(&job, &bolt, 1, -4);
+        }
+        if purchase {
+            b.po(&pump, 5, 2);
+        }
+        let mut s = b.build();
+        s.policies[0].safety_stock_qty = 5.into();
+        s.policies[1].planning_method = PlanningMethod::None;
+        let result = plan(&s)?;
+        assert!(result.planned_orders.is_empty());
+        let rows: Vec<_> = result
+            .actions_by_type(ActionType::ExcessWithinHorizon)
+            .map(|row| row.scheduled_qty)
+            .collect();
+        let excess: Vec<_> = excess.into_iter().map(|qty| Some(qty.into())).collect();
+        assert_eq!(rows, excess, "jobs {jobs:?}, purchase {purchase}");
+    }
+    Ok(())
+}
+
+#[test]
 fn row_270_an_overdue_job_for_the_reorder_level_is_no_excess() -> Result<(), PlanError> {
     let mut s = protected(8, None);
     let policy = &mut s.policies[0];

@@ -113,3 +113,41 @@ async fn row_267_a_started_job_without_rates_needs_its_planned_days(pool: PgPool
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_274_a_started_job_without_open_operations_needs_no_more_days(
+    pool: PgPool,
+) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let motor = f.item("motor").await?;
+    let bom = f.bom("motor", motor).await?;
+    f.make(motor, bom, 2).await?;
+    let sale = f.sales_order("sale").await?;
+    f.sales_line(sale, 1, motor, 1, 0, 0).await?;
+    // Nine of ten units are built, and the only operation is closed.
+    let job = f.work_order("late", motor, 10, 9, -11, -1).await?;
+    sqlx::query(
+        "UPDATE work_order_operation SET status_id =
+             (SELECT id FROM work_order_operation_status WHERE code = 'closed') WHERE id = $1",
+    )
+    .bind(job.operation)
+    .execute(&pool)
+    .await?;
+    let date = async |today: i32| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+        let id = run(&pool, today).await?;
+        let sql = "SELECT effective_avail_date FROM mrp_pegging WHERE mrp_run_id = $1";
+        let dates: Vec<chrono::NaiveDate> =
+            sqlx::query_scalar(sql).bind(id).fetch_all(&pool).await?;
+        Ok(dates)
+    };
+    for today in 0..3 {
+        assert_eq!(date(today).await?, [day(today)], "day {today}");
+    }
+    // Without any operation, only the planned interval tells the duration.
+    sqlx::query("DELETE FROM work_order_operation WHERE id = $1")
+        .bind(job.operation)
+        .execute(&pool)
+        .await?;
+    assert_eq!(date(3).await?, [day(13)]);
+    Ok(())
+}

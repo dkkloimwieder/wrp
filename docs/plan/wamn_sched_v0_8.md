@@ -1215,6 +1215,8 @@ The rule needs no stored column. `Schedule::due_date` in `mrp-core` holds it for
 Limits of this rule:
 
 * With capacity on, `receipt_date` also contains days in which the order waits for existing orders. `required_release_date` does not contain them. The due time is then too late by these days and can change between runs.
+* The load limit of a work center or a closed station can also add days to `receipt_date` that the first receipt date did not have. The due time is then too late too.
+* If a lot finds no hours in time, `required_release_date` comes from the lead time of the source, without the calendar and hours of the route. `receipt_date` comes from the hours of the route. If the lead time is longer than the route needs, the due time is too early.
 * The due time of a part follows the release of its late parent.
 * An order that misses its need but is not past due keeps its receipt date as the due time.
 

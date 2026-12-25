@@ -197,6 +197,19 @@ async fn undated_operations(
     .await?)
 }
 
+// Jobs that have operations, but no open one. A job without operations says nothing.
+async fn finished_jobs(db: &mut PgConnection, jobs: Vec<Uuid>) -> Result<Vec<Uuid>, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT o.work_order_id
+         FROM work_order_operation o JOIN work_order_operation_status s ON s.id = o.status_id
+         WHERE o.work_order_id = ANY($1)
+         GROUP BY o.work_order_id HAVING NOT bool_or(s.open)",
+    )
+    .bind(jobs)
+    .fetch_all(db)
+    .await?)
+}
+
 /// Collects missing shifts of open jobs whose duration MRP must estimate.
 ///
 /// Capacity planning needs no shifts for this estimate.
@@ -238,6 +251,7 @@ pub(super) async fn undated_faults(
 ///
 /// A job with a planned interval in the past keeps it if the estimate fails.
 /// Such a job has valid dates, so a missing shift must not stop the run.
+/// If it has operations and none is open, it needs no more days.
 async fn estimate_durations(
     db: &mut PgConnection,
     undated: &BTreeMap<Uuid, (usize, Decimal)>,
@@ -246,6 +260,12 @@ async fn estimate_durations(
 ) -> Result<(), Error> {
     let rows = undated_operations(db, undated.keys().copied().collect()).await?;
     let seconds = duration::weekly_seconds(db, rows.iter().map(|o| &o.duration)).await?;
+    for id in finished_jobs(db, undated.keys().copied().collect()).await? {
+        let supply = &mut supplies[undated[&id].0];
+        if supply.remaining_run_days.is_some() {
+            supply.remaining_run_days = Some(0);
+        }
+    }
     for operations in rows.chunk_by(|a, b| a.work_order_id == b.work_order_id) {
         let first = &operations[0];
         let (index, unprocessed) = undated[&first.work_order_id];
