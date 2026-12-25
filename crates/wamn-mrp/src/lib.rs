@@ -172,7 +172,18 @@ pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::migrate::MigrateEr
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::{Decimal, Error, base_quantity};
+
+    // sqlx uses the number as a key. Two files with one number break each database.
+    #[test]
+    fn each_migration_has_its_own_number() {
+        let migrator = sqlx::migrate!("../../migrations");
+        let numbers = migrator.iter().map(|migration| migration.version);
+        let numbers: BTreeSet<_> = numbers.collect();
+        assert_eq!(numbers.len(), migrator.iter().count());
+    }
 
     #[test]
     fn conversion_preserves_fractional_units_and_rejects_overflow() -> Result<(), Error> {

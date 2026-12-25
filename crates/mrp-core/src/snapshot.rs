@@ -68,6 +68,16 @@ pub struct PlanningSnapshot {
 }
 
 impl PlanningSnapshot {
+    /// Returns the items whose quantities are whole numbers of base units.
+    pub fn whole_items(&self) -> BTreeSet<&ExtKey> {
+        let policies = self.policies.iter().filter(|row| row.whole_units);
+        let sources = self.sources.iter().filter(|row| row.whole_units);
+        policies
+            .map(|row| &row.item_id)
+            .chain(sources.map(|row| &row.item_id))
+            .collect()
+    }
+
     /// Return split lot balances in ascending quantity order for netting and reconciliation.
     pub(crate) fn expiring_stock(&self) -> Vec<(&PoolNodeKey, &ExtKey, &ExpiringStock)> {
         let mut lots: Vec<_> = self
@@ -151,6 +161,11 @@ pub struct ItemPlanningPolicy {
     pub durable_key: String,
     /// Item governed by this policy.
     pub item_id: ExtKey,
+    /// Whether each quantity of the item is a whole number of base units.
+    ///
+    /// All policies and sources of one item have the same value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_units: bool,
     /// Site governed by this policy.
     pub site_location_id: ExtKey,
     /// Replenishment strategy.
@@ -268,6 +283,9 @@ pub struct ItemSource {
     pub id: ExtKey,
     /// Item supplied.
     pub item_id: ExtKey,
+    /// Whether each quantity of the item is a whole number of base units.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_units: bool,
     /// Receiving or producing site.
     pub site_location_id: ExtKey,
     /// Procurement, production or transfer.

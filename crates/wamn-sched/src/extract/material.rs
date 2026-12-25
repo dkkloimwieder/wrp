@@ -142,7 +142,10 @@ async fn inputs(
              LEFT JOIN item i ON i.id = l.item_id
              LEFT JOIN unit_of_measure u ON u.id = l.uom_id AND u.uom_type_id = i.uom_type_id
              CROSS JOIN LATERAL (SELECT l.expected_quantity * (1 + l.scrap_allowance_rate) AS gross) g
-             CROSS JOIN LATERAL (SELECT round((g.gross - l.consumed_quantity) * u.conversion_rate, 6) AS remaining) q
+             LEFT JOIN unit_of_measure_type y ON y.id = u.uom_type_id
+             CROSS JOIN LATERAL (
+                 SELECT open_need((g.gross - l.consumed_quantity) * u.conversion_rate, y.whole_units) AS remaining
+             ) q
              -- Compare the line itself, but keep every material leaf for coverage.
              LEFT JOIN needs r ON r.demand_work_order_operation_line_id = l.id AND r.parent_requirement_id IS NULL
              LEFT JOIN leaves leaf ON leaf.demand_work_order_operation_line_id = l.id
@@ -160,7 +163,7 @@ async fn inputs(
                AND l.item_id IS NOT NULL AND g.gross > l.consumed_quantity
                -- Match MRP. Only a representable gross can be exhausted by rounding.
                AND (q.remaining IS DISTINCT FROM 0
-                    OR round(g.gross * u.conversion_rate, 6) = 0)
+                    OR open_need(g.gross * u.conversion_rate, y.whole_units) = 0)
              UNION ALL
              SELECT 'firm_planned_order', c.id, b.bom_operation_id,
                     c.id || '/' || c.line_number, c.item_id, c.need_id, NULL::record

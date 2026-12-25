@@ -1007,10 +1007,11 @@ async fn check_input_reservations(
         include_str!("extract/active_allocation_lines.sql"),
         ")
          SELECT l.*, i.id AS input_id, i.number AS input_number,
-                round(greatest(0, i.expected_quantity * (1 + i.scrap_allowance_rate)
-                         - i.consumed_quantity) * u.conversion_rate, 6) AS requirement
+                open_need(greatest(0, i.expected_quantity * (1 + i.scrap_allowance_rate)
+                         - i.consumed_quantity) * u.conversion_rate, y.whole_units) AS requirement
          FROM work_order_operation_line i
          JOIN unit_of_measure u ON u.id = i.uom_id
+         JOIN unit_of_measure_type y ON y.id = u.uom_type_id
          JOIN active_lines l ON l.demand_work_order_operation_line_id = i.id
          WHERE i.id = ANY($2)
          ORDER BY i.id, l.id"

@@ -564,6 +564,7 @@ impl PlantSpec {
         ItemPlanningPolicy {
             durable_key: format!("{}\0{}", good.item, self.sites[good.site]),
             item_id: key(Row::Item, self.item(&good.item)),
+            whole_units: false,
             site_location_id: key(Row::Site, good.site),
             planning_method: PlanningMethod::Mrp,
             phantom: false,
@@ -608,6 +609,7 @@ impl PlantSpec {
         ItemSource {
             id: key(Row::Source, n),
             item_id: key(Row::Item, self.item(&good.item)),
+            whole_units: false,
             site_location_id: key(Row::Site, good.site),
             source_type: match good.supply {
                 Supply::Buy => SourceType::Buy,

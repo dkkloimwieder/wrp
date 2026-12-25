@@ -1333,6 +1333,35 @@ async fn row_13_remaining_quantity_after_mrp(pool: PgPool) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn the_open_need_of_a_whole_item_equals_the_need_of_mrp(pool: PgPool) -> TestResult {
+    let (_, _, mut options) = stocked_input(&pool, 0).await?;
+    sqlx::raw_sql(
+        "UPDATE unit_of_measure_type SET whole_units = true;
+         UPDATE work_order_operation_line SET expected_quantity = 4, scrap_allowance_rate = 0.02;
+         UPDATE inventory SET quantity = 5",
+    )
+    .execute(&pool)
+    .await?;
+    options.extract.mrp_run_id = Some(run_mrp(&pool).await?.run_id);
+    let outcome = run(&pool, &options).await?;
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+
+    // 6.12 units need 7. MRP saw 4.08, which needs 5.
+    sqlx::query("UPDATE work_order_operation_line SET expected_quantity = 6")
+        .execute(&pool)
+        .await?;
+    let outcome = run(&pool, &options).await?;
+    let [warning] = &outcome.warnings[..] else {
+        return Err(format!("expected one warning, got {:?}", outcome.warnings).into());
+    };
+    assert!(
+        warning.contains("7 base units remaining") && warning.contains("required 5."),
+        "{warning}"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn row_14_changed_item_is_missing(pool: PgPool) -> TestResult {
     let (f, _, options) = stocked_input(&pool, 0).await?;
     sqlx::query("UPDATE work_order_operation_line SET item_id = $1")

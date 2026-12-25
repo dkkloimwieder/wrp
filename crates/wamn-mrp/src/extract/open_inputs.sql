@@ -8,7 +8,7 @@ WITH inputs AS (
            l.expected_quantity * (1 + l.scrap_allowance_rate) AS gross,
            CASE WHEN l.expected_quantity IS NULL AND l.quantity_per_unit > 0
                 THEN l.number END AS ratio_line,
-           l.consumed_quantity, u.conversion_rate, EXISTS (
+           l.consumed_quantity, u.conversion_rate, y.whole_units, EXISTS (
                SELECT 1 FROM allocation_line a WHERE a.demand_work_order_operation_line_id = l.id
            ) AS referenced
     FROM work_order w
@@ -19,10 +19,11 @@ WITH inputs AS (
     JOIN work_order_operation_line_status ls ON ls.id = l.status_id
     JOIN work_order_operation_line_type t ON t.id = l.type_id
     LEFT JOIN item i ON i.id = l.item_id
+    LEFT JOIN unit_of_measure_type y ON y.id = i.uom_type_id
     LEFT JOIN unit_of_measure u ON u.id = l.uom_id AND u.uom_type_id = i.uom_type_id
     WHERE ws.open AND os.open AND ls.open AND t.code = 'input'
 ), balances AS (
-    SELECT i.*, round((i.gross - i.consumed_quantity) * i.conversion_rate, 6) AS quantity
+    SELECT i.*, open_need((i.gross - i.consumed_quantity) * i.conversion_rate, i.whole_units) AS quantity
     FROM inputs i
     WHERE i.ratio_line IS NOT NULL
        OR (i.item_id IS NOT NULL AND i.gross > i.consumed_quantity)
@@ -30,5 +31,5 @@ WITH inputs AS (
     -- Skip a rounded zero only when the original gross was representable.
     -- Keep missing conversions and initially vanishing inputs for validation.
     SELECT * FROM balances
-    WHERE quantity IS DISTINCT FROM 0 OR round(gross * conversion_rate, 6) = 0
+    WHERE quantity IS DISTINCT FROM 0 OR open_need(gross * conversion_rate, whole_units) = 0
 )

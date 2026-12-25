@@ -122,9 +122,11 @@ pub(super) async fn policies(db: &mut PgConnection) -> Result<Vec<ItemPlanningPo
                 requires_engineering_def, gr_processing_days, lot_sizing_rule, fixed_order_qty,
                 period_order_days, combine_days, safety_stock_qty, safety_stock_policy, reorder_point_qty,
                 max_stock_qty, planning_time_fence_days, reschedule_in_dampener_days,
-                reschedule_out_dampener_days, forecast_consume_back_days, forecast_consume_fwd_days
+                reschedule_out_dampener_days, forecast_consume_back_days, forecast_consume_fwd_days,
+                y.whole_units
          FROM item_planning_policy p
          JOIN item i ON i.id = p.item_id
+         JOIN unit_of_measure_type y ON y.id = i.uom_type_id
          JOIN location l ON l.id = p.site_location_id
          ORDER BY p.item_id, p.site_location_id",
     )
@@ -142,6 +144,7 @@ fn policy(row: &PgRow) -> Result<ItemPlanningPolicy, Error> {
             row.try_get::<&str, _>("site_number")?
         ),
         item_id: key(row.try_get("item_id")?),
+        whole_units: row.try_get("whole_units")?,
         site_location_id: key(row.try_get("site_location_id")?),
         planning_method: match row.try_get("planning_method")? {
             "none" => PlanningMethod::None,
@@ -197,8 +200,10 @@ async fn sources(db: &mut PgConnection, timezone: &str) -> Result<Vec<ItemSource
                      ELSE stock.conversion_rate END AS parent_stock_rate,
                 (s.effective_at AT TIME ZONE $1::text)::date AS effective_date,
                 (s.expiration_at AT TIME ZONE $1::text)::date AS expiration_date,
-                s.lead_time_days, s.yield_pct, s.min_order_qty, s.max_order_qty, s.order_multiple
+                s.lead_time_days, s.yield_pct, s.min_order_qty, s.max_order_qty, s.order_multiple,
+                y.whole_units
          FROM item_source s JOIN item i ON i.id = s.item_id
+         JOIN unit_of_measure_type y ON y.id = i.uom_type_id
          LEFT JOIN unit_of_measure stock ON s.source_type = 'make' AND stock.id = i.stock_uom_id
          LEFT JOIN vendor_calendar vc ON vc.vendor_id = s.vendor_id AND s.active
          LEFT JOIN calendar c ON c.id = vc.calendar_id AND c.active
@@ -218,6 +223,7 @@ async fn sources(db: &mut PgConnection, timezone: &str) -> Result<Vec<ItemSource
             Ok(ItemSource {
                 id: key(row.try_get("id")?),
                 item_id: key(row.try_get("item_id")?),
+                whole_units: row.try_get("whole_units")?,
                 site_location_id: key(row.try_get("site_location_id")?),
                 source_type: match row.try_get("source_type")? {
                     "buy" => SourceType::Buy,

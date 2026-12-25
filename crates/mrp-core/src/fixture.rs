@@ -18,6 +18,8 @@
 //! assert_eq!(snapshot.demands[0].need_date, day(2));
 //! ```
 
+use std::collections::BTreeSet;
+
 use chrono::{NaiveDate, TimeDelta};
 use rust_decimal::Decimal;
 
@@ -101,6 +103,7 @@ fn elapsed_days(start: i32, end: i32) -> Option<u32> {
 #[derive(Debug)]
 pub struct SnapshotBuilder {
     snapshot: PlanningSnapshot,
+    whole: BTreeSet<ExtKey>,
     sequence: u64,
 }
 
@@ -110,6 +113,7 @@ impl Default for SnapshotBuilder {
         let calendar = key("daily");
         Self {
             sequence: 0,
+            whole: BTreeSet::new(),
             snapshot: PlanningSnapshot {
                 max_plan_rows: None,
                 capacity: None,
@@ -145,8 +149,19 @@ impl Default for SnapshotBuilder {
 
 impl SnapshotBuilder {
     /// Returns the snapshot as assembled, including deliberately invalid test cases.
-    pub fn build(self) -> PlanningSnapshot {
+    pub fn build(mut self) -> PlanningSnapshot {
+        for policy in &mut self.snapshot.policies {
+            policy.whole_units = self.whole.contains(&policy.item_id);
+        }
+        for source in &mut self.snapshot.sources {
+            source.whole_units = self.whole.contains(&source.item_id);
+        }
         self.snapshot
+    }
+
+    /// Gives the item whole units at each site, also in rows that follow.
+    pub fn whole(&mut self, node: &PoolNodeKey) {
+        self.whole.insert(node.item_id.clone());
     }
 
     fn id(&mut self, prefix: &str) -> ExtKey {
@@ -187,6 +202,7 @@ impl SnapshotBuilder {
         self.snapshot.policies.push(ItemPlanningPolicy {
             durable_key: format!("{name}\0{}", site.0),
             item_id: item_id.clone(),
+            whole_units: false,
             site_location_id: site.clone(),
             planning_method: PlanningMethod::Mrp,
             phantom: false,
@@ -225,6 +241,7 @@ impl SnapshotBuilder {
         self.snapshot.sources.push_mut(ItemSource {
             id,
             item_id: node.item_id.clone(),
+            whole_units: false,
             site_location_id: node.site_location_id.clone(),
             source_type,
             priority: 1,

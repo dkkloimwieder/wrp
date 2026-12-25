@@ -480,6 +480,83 @@ async fn fractional_scrap_survives_until_final_base_unit_rounding(pool: PgPool) 
     Ok(())
 }
 
+async fn set_whole_units(pool: &PgPool, whole: bool) -> sqlx::Result<()> {
+    sqlx::query("UPDATE unit_of_measure_type SET whole_units = $1")
+        .bind(whole)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_open_need_of_a_whole_item_rounds_up_once(pool: PgPool) -> TestResult {
+    let (f, assembly, motor) = setup(&pool).await?;
+    let job = f.work_order("WO", assembly, 4, 0, 2, 6).await?;
+    let rate = Decimal::new(2, 2);
+    // Each line needs 4.08 units. The last job took more.
+    for (line, consumed) in [(1, 0), (2, 2), (3, 4), (4, 5)] {
+        f.work_order_input(job, line, motor, 4, consumed, rate)
+            .await?;
+    }
+    for (whole, expected) in [
+        (
+            false,
+            [
+                Decimal::new(408, 2),
+                Decimal::new(208, 2),
+                Decimal::new(8, 2),
+            ],
+        ),
+        (true, [5.into(), 3.into(), Decimal::ONE]),
+    ] {
+        set_whole_units(&pool, whole).await?;
+        let s = extract(&pool, &options()).await?.snapshot;
+        let open: Vec<_> = s.demands.iter().map(|row| row.quantity).collect();
+        assert_eq!(open, expected);
+        assert!(s.policies.iter().all(|policy| policy.whole_units == whole));
+        assert!(s.sources.iter().all(|source| source.whole_units == whole));
+        assert_eq!((s.policies.len(), s.sources.len()), (2, 2));
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reservation_can_cover_the_whole_open_need(pool: PgPool) -> TestResult {
+    let (f, assembly, motor) = setup(&pool).await?;
+    let job = f.work_order("WO", assembly, 4, 0, 0, 4).await?;
+    let input = f
+        .work_order_input(job, 1, motor, 4, 0, Decimal::new(2, 2))
+        .await?;
+    let reserved = f.stock("reserved", motor, 4).await?;
+    let free = f.stock("free", motor, 1).await?;
+    let allocation = f.allocation("motors").await?;
+    let supply = Supply::Inventory(&reserved);
+    f.lock(allocation, 1, motor, supply, Demand::WorkInput(input), 4)
+        .await?;
+    let build = PostBuild {
+        work_order_id: job.id,
+        completed_quantity: Decimal::ONE,
+        uom_id: f.uom,
+        location_id: f.site.bin,
+        completed_at: snapshot_at(),
+        consumptions: vec![Consumption {
+            input_line_id: input,
+            inventory_id: free,
+            quantity: Decimal::ONE,
+            uom_id: f.uom,
+        }],
+    };
+    // 3.08 units are open after this build. A whole item needs 4 of them.
+    let refused = post_build(&pool, build.clone()).await;
+    assert!(refused.is_err_and(|error| error.is_overallocated_input()));
+    set_whole_units(&pool, true).await?;
+    post_build(&pool, build).await?;
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(s.demands[0].quantity, 4.into());
+    plan(&s)?;
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn six_operations_at_three_units_per_hour_take_one_day_for_four_units(
     pool: PgPool,
