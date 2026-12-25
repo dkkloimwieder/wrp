@@ -47,8 +47,8 @@ use crate::release::ReleaseRule;
 use crate::settings::{self, EventKey, Events, LateVariant, SettingFault, StopVariant};
 use crate::stations::{Schedule, ScheduledDispatch, StationStopList, begin, begin_random, resume};
 use crate::world::{
-    Job, OperationRun, OperationStatus, PartNeeds, ProcessingLot, Purchase, QueuedOperation,
-    Transfer, World,
+    Job, LossEffects, OperationRun, OperationStatus, PartNeeds, ProcessingLot, Purchase,
+    QueuedOperation, Transfer, World, largest_units,
 };
 use crate::{SimError, error};
 
@@ -396,6 +396,8 @@ pub struct Factory<'a> {
     pub names: &'a Names,
     /// Items whose quantities are whole numbers of base units.
     pub whole_items: &'a BTreeSet<ExtKey>,
+    /// Items that a site makes, also through a transfer. The use of the others is random.
+    pub made_items: &'a BTreeSet<NodeKey>,
 }
 
 /// Business keys of items and sites, which give every policy the same random events.
@@ -744,10 +746,10 @@ struct Engine<'a, P> {
     processing_days: &'a BTreeMap<NodeKey, u32>,
     names: &'a Names,
     whole_items: &'a BTreeSet<ExtKey>,
+    made_items: &'a BTreeSet<NodeKey>,
     scope: MaterialScope,
     release: &'a ReleaseRule,
     random: Option<&'a RandomEvents>,
-    #[expect(dead_code, reason = "the next part of the work reads it")]
     short_production: bool,
     routes: BTreeMap<&'a str, &'a [SchedOperation]>,
     site_days: BTreeMap<&'a str, &'a [SiteWorkingDay]>,
@@ -799,6 +801,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             processing_days,
             names,
             whole_items,
+            made_items,
         } = *factory;
         // PostgreSQL uses the later of two midnights, so the plans do too.
         let midnight = |date| Ok::<_, SimError>(clock.day(date)?.local.start_at);
@@ -863,6 +866,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             processing_days,
             names,
             whole_items,
+            made_items,
             scope: trial.scope,
             release: trial.release,
             random: trial.events,
@@ -930,6 +934,7 @@ impl<'a, P: Planner> Engine<'a, P> {
                         PlanEvent::Replan(date) => {
                             self.take_plan(now, date)?;
                             self.release_orders(now, date)?;
+                            self.leave_out_losses(now, date)?;
                             self.follow_schedule(now, date)?;
                         }
                         PlanEvent::Reschedule(date) => self.follow_schedule(now, date)?,
@@ -1080,6 +1085,36 @@ impl<'a, P: Planner> Engine<'a, P> {
                 };
                 self.plan_events.insert((at, PlanEvent::PlacePurchase(lot)));
             }
+        }
+        Ok(())
+    }
+
+    // Lets the orders of the window run without the lost units that come too late for them.
+    fn leave_out_losses(&mut self, now: SchedTime, date: NaiveDate) -> Result<(), SimError> {
+        if !self.short_production {
+            return Ok(());
+        }
+        for order in self.world.orders_behind_losses() {
+            let order = match order {
+                // Without a release ahead, the lot becomes real now, because the schedule
+                // would let it wait for all its parts.
+                SupplyKey::Planned(id) => {
+                    let lot = &self.world.lots()[&id];
+                    if !self.release.starts_before_next_plan(date, lot)
+                        || !self
+                            .world
+                            .can_start_short(id, &needs_of(self.planner, self.whole_items))?
+                    {
+                        continue;
+                    }
+                    SupplyKey::Job(self.create_job(id)?)
+                }
+                order => order,
+            };
+            let effects = self
+                .world
+                .leave_out_losses(order, &needs_of(self.planner, self.whole_items))?;
+            self.follow_loss(now, effects)?;
         }
         Ok(())
     }
@@ -1445,7 +1480,10 @@ impl<'a, P: Planner> Engine<'a, P> {
             let key = self.order_key(&job.node, job.count)?;
             let lost = random.scrapped_at(key, job, operation)?.min(job.units());
             if lost > Decimal::ZERO {
-                self.scrap(id, operation, lost)?;
+                let short = self.short_production;
+                let needs = needs_of(self.planner, self.whole_items);
+                let effects = self.world.scrap(id, operation, lost, short, &needs)?;
+                self.follow_loss(now, effects)?;
             }
         }
         if is_last || self.world.jobs()[&id].units().is_zero() {
@@ -1457,21 +1495,62 @@ impl<'a, P: Planner> Engine<'a, P> {
         Ok(())
     }
 
-    // Takes units out of a job. The other orders keep their quantities.
-    fn scrap(&mut self, id: JobId, operation: usize, lost: Decimal) -> Result<(), SimError> {
-        let needs = Needs {
-            planner: &*self.planner,
-            whole_items: self.whole_items,
-        };
-        let effects = self.world.scrap(id, operation, lost, &needs)?;
-        self.observer.scrapped(&self.world, id, lost)?;
-        for order in effects.reduced {
+    // Tells what a loss changed, closes the jobs without units and looks again at the orders
+    // that need fewer parts now.
+    fn follow_loss(&mut self, now: SchedTime, effects: LossEffects) -> Result<(), SimError> {
+        let LossEffects {
+            scrapped,
+            reduced,
+            changed,
+            canceled,
+            empty,
+            freed,
+        } = effects;
+        for (id, units) in scrapped {
+            self.observer.scrapped(&self.world, id, units)?;
+        }
+        for order in reduced {
             self.observer.reduced(order);
         }
-        for node in effects.freed {
+        for order in canceled {
+            if let SupplyKey::Job(id) = order {
+                self.forget_places(id);
+            }
+        }
+        for id in empty {
+            self.close_job(now, id)?;
+        }
+        for node in freed {
             self.more_units(&node);
         }
+        for order in changed {
+            match order {
+                SupplyKey::Job(id) => {
+                    let first = (WorkRef::Job(id), 0)..=(WorkRef::Job(id), usize::MAX);
+                    let places = self.places.range(first);
+                    for (_, place) in places {
+                        self.checks.add(Check::Start(*place));
+                    }
+                }
+                SupplyKey::Transfer(id) => {
+                    let row = self.dispatches.get(&id);
+                    // An earlier check would send the goods before their scheduled departure.
+                    if let Some(row) = row.filter(|row| row.dispatch_at <= now) {
+                        self.checks.add(Check::Transfer(row.dispatch_at, id));
+                    }
+                }
+                SupplyKey::Planned(_) | SupplyKey::Purchase(_) => {}
+            }
+        }
         Ok(())
+    }
+
+    fn forget_places(&mut self, id: JobId) {
+        let places = (WorkRef::Job(id), 0)..=(WorkRef::Job(id), usize::MAX);
+        let known: Vec<_> = self.places.range(places).map(|(key, _)| *key).collect();
+        for key in known {
+            self.places.remove(&key);
+        }
     }
 
     // Closes a job after its last operation, or as soon as it has no units.
@@ -1482,9 +1561,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             _ => job.quantity,
         };
         let usable_at = self.ready_after(now, &job.node)?;
-        for operation in 0..job.operations.len() {
-            self.places.remove(&(WorkRef::Job(id), operation));
-        }
+        self.forget_places(id);
         self.observer
             .finish_job(&mut self.world, id, good, usable_at)?;
         if good > Decimal::ZERO {
@@ -1573,6 +1650,10 @@ impl<'a, P: Planner> Engine<'a, P> {
     ///
     /// The caller has checked the scheduled start. If the answer is false,
     /// the event that can change it wakes this place up.
+    ///
+    /// Without a start, the job keeps its units, its parts and its scrap. Only two things can
+    /// be new: a planned lot can be a job, and a job without enough parts for its real use can
+    /// have a higher need, so that MRP orders the rest.
     fn try_start(
         &mut self,
         now: SchedTime,
@@ -1581,6 +1662,12 @@ impl<'a, P: Planner> Engine<'a, P> {
     ) -> Result<bool, SimError> {
         let (work, operation) = (entry.work, entry.operation);
         let check = Check::Start(place);
+        // Another start of this second can have canceled the job.
+        if let WorkRef::Job(id) = work
+            && !self.world.jobs().contains_key(&id)
+        {
+            return Ok(false);
+        }
         match self.after_predecessor(work, operation)? {
             Some(at) if at > now => {
                 self.wake(at, check);
@@ -1592,7 +1679,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         if !self.has_parts(work, operation, check)? {
             return Ok(false);
         }
-        let (revision, units) = match work {
+        let (revision, all) = match work {
             WorkRef::Job(id) => {
                 let job = &self.world.jobs()[&id];
                 (job.bom_revision_id.clone(), job.units())
@@ -1607,7 +1694,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             }
         };
         let mut step = self.step(&revision, operation)?.clone();
-        step.remaining_qty = units;
+        step.remaining_qty = all;
         let mut run = match place {
             Place::NoStation => None,
             Place::Station(index) => {
@@ -1626,39 +1713,39 @@ impl<'a, P: Planner> Engine<'a, P> {
             WorkRef::Job(id) => id,
             WorkRef::Planned(lot) => self.create_job(lot)?,
         };
-        if self.draw_part_use(id, operation)?
-            && !self.has_parts(WorkRef::Job(id), operation, check)?
-        {
+        let Some(units) = self.units_with_parts(id, operation, all, check)? else {
             return Ok(false);
-        }
-        // Without random times, the planned work stays.
-        if let (Some(planned), Place::Station(index), Some(random)) = (&run, place, self.random) {
+        };
+        if let (Some(planned), Place::Station(index)) = (&run, place) {
             let mut run_s = planned.run_s;
-            let job = &self.world.jobs()[&id];
-            let line = step.line_number;
-            let too_long = || error::arithmetic_overflow("number of seconds");
-            if let Some(range) = random.setup {
-                let key = self.order_key(&job.node, job.count)?;
-                let factor = events::setup_factor(random.trial, key, line, range);
-                step.base_setup_s = factor.seconds(step.base_setup_s).ok_or_else(too_long)?;
+            if units < all {
+                step.remaining_qty = units;
+                let name = format!("{id:?}");
+                run_s = sched_core::run_s(&name, &step, self.stations[index].efficiency)?;
             }
-            if let Some(range) = random.run {
-                let key = self.order_key(&job.node, job.count)?;
-                let factor = events::run_factor(random.trial, key, line, range);
-                run_s = factor.seconds(run_s).ok_or_else(too_long)?;
-            }
-            let station = &self.stations[index];
-            let end_at = self.clock.end_at();
-            let real = begin_random(station.id, station.calendar, end_at, &step, run_s, now);
-            let real = real.ok_or_else(|| {
-                error::outside_clock(format!("the end of the work on station {}", station.key))
-            })?;
-            run = self.now_or_later(now, index, real);
+            // Without random times, the planned work stays.
+            run = match self.random {
+                Some(random) => self.random_run(now, index, id, step, run_s, random)?,
+                None if units < all => self.fit(now, index, &step, run_s),
+                None => run,
+            };
             if run.is_none() {
                 return Ok(false);
             }
         }
 
+        // The work begins now.
+        if units < all {
+            let effects =
+                self.world
+                    .reduce(id, units, &needs_of(self.planner, self.whole_items))?;
+            self.follow_loss(now, effects)?;
+        }
+        for (line, used) in self.used(id, operation, units)?.unwrap_or_default() {
+            if let Some(node) = self.world.change_need(id, line, used)? {
+                self.more_units(&node);
+            }
+        }
         let run = run.unwrap_or(OperationRun {
             station: None,
             start_at: now,
@@ -1674,6 +1761,75 @@ impl<'a, P: Planner> Engine<'a, P> {
         self.observer
             .start_operation(&mut self.world, id, operation, run)?;
         Ok(true)
+    }
+
+    // The real work of an operation, if it can begin now.
+    fn random_run(
+        &mut self,
+        now: SchedTime,
+        index: usize,
+        id: JobId,
+        mut step: SchedOperation,
+        mut run_s: u64,
+        random: &RandomEvents,
+    ) -> Result<Option<OperationRun>, SimError> {
+        let job = &self.world.jobs()[&id];
+        let line = step.line_number;
+        let too_long = || error::arithmetic_overflow("number of seconds");
+        if let Some(range) = random.setup {
+            let key = self.order_key(&job.node, job.count)?;
+            let factor = events::setup_factor(random.trial, key, line, range);
+            step.base_setup_s = factor.seconds(step.base_setup_s).ok_or_else(too_long)?;
+        }
+        if let Some(range) = random.run {
+            let key = self.order_key(&job.node, job.count)?;
+            let factor = events::run_factor(random.trial, key, line, range);
+            run_s = factor.seconds(run_s).ok_or_else(too_long)?;
+        }
+        let station = &self.stations[index];
+        let end_at = self.clock.end_at();
+        let real = begin_random(station.id, station.calendar, end_at, &step, run_s, now);
+        let real = real.ok_or_else(|| {
+            error::outside_clock(format!("the end of the work on station {}", station.key))
+        })?;
+        Ok(self.now_or_later(now, index, real))
+    }
+
+    // Units that can start with their real use of parts. Nothing means that the job waits.
+    //
+    // A job whose parts are not enough for one unit waits too, for each policy. A new job in
+    // its place would have the same small number of parts, and it could never start.
+    fn units_with_parts(
+        &mut self,
+        id: JobId,
+        operation: usize,
+        all: Decimal,
+        check: Check,
+    ) -> Result<Option<Decimal>, SimError> {
+        let Some(used) = self.used(id, operation, all)? else {
+            return Ok(Some(all));
+        };
+        if self.world.covers(id, &used)? {
+            return Ok(Some(all));
+        }
+        if self.short_production {
+            let item = &self.world.jobs()[&id].node.item_id;
+            let units = largest_units(all, self.whole_items.contains(item), |units| {
+                let used = self.used(id, operation, units)?;
+                self.world.covers(id, &used.unwrap_or_default())
+            })?;
+            if units > Decimal::ZERO {
+                return Ok(Some(units));
+            }
+        }
+        for (line, units) in used {
+            if units > self.world.jobs()[&id].lines[line].needed {
+                self.world.set_needed(id, line, units)?;
+            }
+        }
+        let needs = self.world.parts(WorkRef::Job(id), operation, self.scope);
+        self.wait_for_units(&needs, check);
+        Ok(None)
     }
 
     // First instant after the operation before this one, with its passive times.
@@ -1751,41 +1907,53 @@ impl<'a, P: Planner> Engine<'a, P> {
         Ok(id)
     }
 
-    // Sets the real need of each part that the operation takes. A second call
-    // draws the same numbers. Returns whether the use of parts is random.
-    fn draw_part_use(&mut self, id: JobId, operation: usize) -> Result<bool, SimError> {
+    // Real use of the parts that an operation takes for some units: position and units. It
+    // changes nothing, and each call gives the same numbers. More units never use fewer
+    // parts. Absent means that the use is not random, so the job takes its planned need.
+    fn used(
+        &self,
+        id: JobId,
+        operation: usize,
+        units: Decimal,
+    ) -> Result<Option<Vec<(usize, Decimal)>>, SimError> {
         let Some((trial, range)) = self.random.and_then(|r| Some((r.trial, r.parts?))) else {
-            return Ok(false);
+            return Ok(None);
         };
-        for (key, planned) in self.world.parts(WorkRef::Job(id), operation, self.scope) {
+        let job = &self.world.jobs()[&id];
+        let order = self.order_key(&job.node, job.count)?;
+        let mut parts = Vec::new();
+        for (key, _) in self.world.parts(WorkRef::Job(id), operation, self.scope) {
             let NeedKey::JobLine(_, index) = key else {
                 continue;
             };
-            let job = &self.world.jobs()[&id];
             let line = &job.lines[index];
-            let path: Vec<_> = line.path.iter().map(|key| &**key).collect();
-            let order = self.order_key(&job.node, job.count)?;
-            let PartUse {
-                numerator,
-                denominator,
-                ..
-            } = self.planner.part_use(&job.item_source_id, &line.path)?;
+            let part = self.planner.part_use(&job.item_source_id, &line.path)?;
             let whole = self.whole_items.contains(&line.node.item_id);
-            let units = job.units().checked_mul(numerator);
-            let needed = units.and_then(|units| {
-                events::used_units(trial, order, &path, range, units, denominator, whole)
-            });
-            let needed =
-                needed.ok_or_else(|| error::arithmetic_overflow("number of used parts"))?;
-            if needed != planned {
-                let node = line.node.clone();
-                self.world.set_needed(id, index, needed)?;
-                if needed < planned {
-                    self.more_units(&node);
-                }
-            }
+            let used = if self.is_made(&line.node) {
+                // The loss of a made part is its own scrap, so its use has no change.
+                let part = PartUse {
+                    allowance: Decimal::ZERO,
+                    ..part
+                };
+                part.need(units, whole)?
+            } else {
+                let path: Vec<_> = line.path.iter().map(|key| &**key).collect();
+                let units = units.checked_mul(part.numerator);
+                let used = units.and_then(|units| {
+                    events::used_units(trial, order, &path, range, units, part.denominator, whole)
+                });
+                used.ok_or_else(|| error::arithmetic_overflow("number of used parts"))?
+            };
+            parts.push((index, used));
         }
-        Ok(true)
+        Ok(Some(parts))
+    }
+
+    fn is_made(&self, node: &PoolNodeKey) -> bool {
+        self.made_items.contains(&NodeKey {
+            item_id: node.item_id.clone(),
+            site_location_id: node.site_location_id.clone(),
+        })
     }
 
     fn order_key(&self, node: &PoolNodeKey, number: u32) -> Result<OrderKey<'a>, SimError> {
@@ -1803,6 +1971,13 @@ struct Needs<'a, P> {
     whole_items: &'a BTreeSet<ExtKey>,
 }
 
+fn needs_of<'a, P>(planner: &'a P, whole_items: &'a BTreeSet<ExtKey>) -> Needs<'a, P> {
+    Needs {
+        planner,
+        whole_items,
+    }
+}
+
 impl<P: Planner> PartNeeds for Needs<'_, P> {
     fn need(
         &self,
@@ -1813,6 +1988,10 @@ impl<P: Planner> PartNeeds for Needs<'_, P> {
     ) -> Result<Decimal, SimError> {
         let whole = self.whole_items.contains(&part.item_id);
         self.planner.part_use(source, path)?.need(units, whole)
+    }
+
+    fn is_whole(&self, item: &ExtKey) -> bool {
+        self.whole_items.contains(item)
     }
 }
 

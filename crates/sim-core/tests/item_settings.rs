@@ -482,13 +482,26 @@ fn the_planner_assumes_another_yield_allowance_and_forecast() {
     // The group is the one of the parent. The averages are in percent.
     assert_eq!(
         numbers(more.row(ItemGroup::Finished)),
-        (1, 1, Some(units(1)), Some(dec("1.5")))
+        (1, 1, Some(dec("1.5")), Some(dec("2.25")))
     );
     let set = change(
         &shop.plant,
         json!({"scrap_allowance_pct": {"assembly": {"set": "3"}}}),
     );
     assert_eq!(rates(&set), [zero, dec("0.03"), zero, dec("0.03")]);
+    // The frame is made, so its loss is its own scrap. Its line keeps the stored allowance.
+    let all = json!({"scrap_allowance_pct": {"set": "10"}});
+    let set = change(&shop.plant, all.clone());
+    let ten = dec("0.1");
+    assert_eq!(rates(&set), [zero, ten, ten, ten]);
+    // The two lines with a bought part count, with 3 and 0 percent.
+    assert_eq!(
+        numbers(set.row(ItemGroup::Finished)),
+        (1, 1, Some(dec("1.5")), Some(units(10)))
+    );
+    let stored = shop_with_allowance_of_the_frame();
+    let kept = change(&stored.plant, all);
+    assert_eq!(rates(&kept), [dec("0.07"), ten, ten, ten]);
 
     let forecasts = |percent: &str| {
         let changed = change(&shop.plant, json!({"forecast_qty": {"percent": percent}}));
@@ -497,6 +510,66 @@ fn the_planner_assumes_another_yield_allowance_and_forecast() {
     };
     assert_eq!(forecasts("15"), [units(12), dec("0.575")]);
     assert_eq!(forecasts("-100"), [zero, zero]);
+}
+
+fn shop_with_allowance_of_the_frame() -> Shop {
+    shop(|plant| plant.catalog.boms[0].components[0].scrap_allowance_rate = dec("0.07"))
+}
+
+// Test 28 b of the scrap design.
+#[test]
+fn row_28_the_preferred_source_decides_what_is_made() {
+    let mut b = PlantBuilder::new(60);
+    let [both, made, steel] = ["both", "made", "steel"].map(|name| b.item(name));
+    let site = both.site_location_id.clone();
+    b.station("M1", &site, &[(0, DAY_S)], &[]);
+    let east = b.site(&[], 0);
+    let [far, far_steel] = ["made", "steel"].map(|name| b.catalog.item_at(name, &east));
+    // The purchase is the first choice, and the site can also make the item.
+    b.catalog.buy(&both, 3);
+    b.make(
+        &both,
+        1,
+        vec![step(10, "M1", 0, 600)],
+        &[(&steel, units(1), 0)],
+    );
+    b.make(
+        &made,
+        1,
+        vec![step(10, "M1", 0, 600)],
+        &[(&steel, units(1), 0), (&both, units(1), 0)],
+    );
+    b.catalog.buy(&steel, 3);
+    b.catalog.transfer(&far, &site, 1);
+    b.catalog.transfer(&far_steel, &site, 1);
+    let mut plant = b.build(Opening::default());
+    for (priority, source) in (1..).zip(&mut plant.catalog.sources) {
+        source.priority = priority;
+    }
+    let items: Vec<_> = plant.made_items().into_iter().collect();
+    let expected = [&made, &far].map(key);
+    assert_eq!(items, expected);
+    for (node, group) in [
+        (&both, ItemGroup::Purchased),
+        (&steel, ItemGroup::Purchased),
+        (&made, ItemGroup::Finished),
+        (&far, ItemGroup::Finished),
+    ] {
+        assert_eq!(plant.context().group(&key(node)), Some(group));
+    }
+    // The allowance goes to all lines, because each part is bought.
+    let changed = change(&plant, json!({"scrap_allowance_pct": {"set": "5"}}));
+    let lines = changed
+        .inputs
+        .snapshot
+        .boms
+        .iter()
+        .flat_map(|bom| &bom.components);
+    assert!(
+        lines
+            .map(|line| line.scrap_allowance_rate)
+            .eq([dec("0.05"); 3])
+    );
 }
 
 #[test]

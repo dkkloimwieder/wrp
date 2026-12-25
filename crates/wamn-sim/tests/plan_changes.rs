@@ -57,6 +57,7 @@ async fn compare_start(pool: &PgPool, plant: &PlantSpec) -> TestResult {
     same("names", &a.names, &b.names);
     same("pools", &a.pools, &b.pools);
     assert_eq!(a.whole_items, b.whole_items);
+    assert_eq!(a.made_items, b.made_items);
     same("goods processing", &a.processing_days, &b.processing_days);
     same("operations", &a.schedule.operations, &b.schedule.operations);
     same("days", &a.schedule.local_days, &b.schedule.local_days);

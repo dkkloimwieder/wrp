@@ -71,6 +71,8 @@ pub struct Claim {
     pub rank: ReqId,
     /// Units that the plan gave to the need.
     pub quantity: Decimal,
+    /// Whether MRP expects the units after the need date.
+    pub late: bool,
 }
 
 /// Reservations in stock and claims on coming orders.
@@ -152,11 +154,13 @@ impl Assignments {
             while let Some(first) = pegs.next_if(|peg| peg.need == row.key) {
                 // Netting can give units of one supply to a need in several passes.
                 let mut quantity = first.quantity;
+                let mut late = first.late;
                 let mut valid = quantity > Decimal::ZERO;
                 while let Some(more) =
                     pegs.next_if(|peg| (peg.need, peg.supply) == (first.need, first.supply))
                 {
                     valid &= more.quantity > Decimal::ZERO;
+                    late |= more.late;
                     quantity = add(quantity, more.quantity)?;
                 }
                 assigned = add(assigned, quantity)?;
@@ -174,6 +178,7 @@ impl Assignments {
                             need: row.key,
                             rank: row.rank,
                             quantity,
+                            late,
                         };
                         claims.push((supply, claim));
                     }
@@ -232,6 +237,110 @@ impl Assignments {
         Ok(from_free
             .iter()
             .all(|(node, quantity)| *quantity <= stock.balance(node).free()))
+    }
+
+    /// Whether these needs find their units now, reserved or free.
+    ///
+    /// The units can be more than the needs have open.
+    pub(crate) fn covers(
+        &self,
+        stock: &Stock,
+        wanted: &[(NeedKey, Decimal)],
+    ) -> Result<bool, SimError> {
+        let mut from_free = BTreeMap::<&PoolNodeKey, Decimal>::new();
+        for (key, quantity) in wanted {
+            let Some(need) = self.needs.get(key) else {
+                missing(*key);
+            };
+            if *quantity > need.reserved {
+                let total = from_free.entry(&need.node).or_default();
+                *total = add(*total, subtract(*quantity, need.reserved)?)?;
+            }
+        }
+        let mut nodes = from_free.iter();
+        Ok(nodes.all(|(node, quantity)| *quantity <= stock.balance(node).free()))
+    }
+
+    /// Returns the units of a need that nobody brings.
+    pub(crate) fn uncovered(&self, key: NeedKey) -> Result<Decimal, SimError> {
+        let Some(need) = self.needs.get(&key) else {
+            missing(key);
+        };
+        let rest = subtract(need.open, need.reserved)?;
+        self.claims_of(key)
+            .try_fold(rest, |rest, (_, claim)| subtract(rest, claim.quantity))
+    }
+
+    /// Iterates over the claims of a need in the order of their orders.
+    pub(crate) fn claims_of(&self, key: NeedKey) -> impl Iterator<Item = (SupplyKey, &Claim)> {
+        let suppliers = self.needs.get(&key).map(|need| need.suppliers.as_slice());
+        let suppliers = suppliers.unwrap_or_default().iter();
+        suppliers.filter_map(move |supply| {
+            let mut claims = self.claims(*supply).iter();
+            Some((*supply, claims.find(|claim| claim.need == key)?))
+        })
+    }
+
+    /// Reserves free units for a need, at most those that nobody brings. Returns their number.
+    pub(crate) fn cover(
+        &mut self,
+        stock: &mut Stock,
+        key: NeedKey,
+        most: Decimal,
+    ) -> Result<Decimal, SimError> {
+        let uncovered = self.uncovered(key)?;
+        let Some(need) = self.needs.get_mut(&key) else {
+            missing(key);
+        };
+        let units = most.min(uncovered).min(stock.balance(&need.node).free());
+        if units <= Decimal::ZERO {
+            return Ok(Decimal::ZERO);
+        }
+        stock.reserve(&need.node, units)?;
+        need.reserved = add(need.reserved, units)?;
+        Ok(units)
+    }
+
+    // Takes units from the claims of a need. The late ones lose them first, and among equal
+    // ones the last order. The need keeps its open units.
+    fn drop_claims(
+        &mut self,
+        key: NeedKey,
+        quantity: Decimal,
+        only_late: bool,
+    ) -> Result<(), SimError> {
+        let claims = self.claims_of(key);
+        let mut rows: Vec<_> = claims.map(|(supply, claim)| (claim.late, supply)).collect();
+        rows.sort_unstable();
+        let mut over = quantity;
+        for (late, supply) in rows.into_iter().rev() {
+            if over <= Decimal::ZERO || only_late && !late {
+                break;
+            }
+            let Some(claims) = self.coming.get_mut(&supply) else {
+                continue;
+            };
+            for claim in claims.iter_mut().filter(|claim| claim.need == key) {
+                let units = over.min(claim.quantity);
+                claim.quantity = subtract(claim.quantity, units)?;
+                over = subtract(over, units)?;
+            }
+            if claims.iter().any(|claim| claim.quantity.is_zero()) {
+                claims.retain(|claim| !claim.quantity.is_zero());
+                if claims.is_empty() {
+                    self.coming.remove(&supply);
+                }
+                if let Some(need) = self.needs.get_mut(&key) {
+                    need.suppliers.retain(|row| *row != supply);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes late units from the claims of a need, so nobody brings them any more.
+    pub(crate) fn drop_late(&mut self, key: NeedKey, quantity: Decimal) -> Result<(), SimError> {
+        self.drop_claims(key, quantity, true)
     }
 
     /// Takes units, first the reserved ones, and closes each need that is served.
@@ -307,11 +416,18 @@ impl Assignments {
         Ok(())
     }
 
-    /// Lowers the claims on an order to the units that it still brings. The last claims
-    /// lose their units first.
-    pub(crate) fn cut(&mut self, supply: SupplyKey, quantity: Decimal) -> Result<(), SimError> {
+    /// Lowers the claims on an order to the units that it still brings.
+    ///
+    /// The last claims lose their units first. Returns the lost units of each need in the
+    /// order of the claims.
+    pub(crate) fn cut(
+        &mut self,
+        supply: SupplyKey,
+        quantity: Decimal,
+    ) -> Result<Vec<(NeedKey, Decimal)>, SimError> {
+        let mut rows = Vec::new();
         let Some(claims) = self.coming.get_mut(&supply) else {
-            return Ok(());
+            return Ok(rows);
         };
         let mut claimed = claims.iter();
         let claimed = claimed.try_fold(Decimal::ZERO, |sum, claim| add(sum, claim.quantity))?;
@@ -322,6 +438,7 @@ impl Assignments {
             let lost = over.min(last.quantity);
             over = subtract(over, lost)?;
             last.quantity = subtract(last.quantity, lost)?;
+            rows.push((last.need, lost));
             if last.quantity.is_zero() {
                 let Some(need) = self.needs.get_mut(&last.need) else {
                     missing(last.need);
@@ -333,13 +450,13 @@ impl Assignments {
         if claims.is_empty() {
             self.coming.remove(&supply);
         }
-        Ok(())
+        rows.reverse();
+        Ok(rows)
     }
 
     /// Changes the units of a need. Reserved units above the new number become free.
     ///
-    /// Units of coming orders above it have no owner any more. The claims on the last orders
-    /// end first.
+    /// Units of coming orders above it have no owner any more. The late claims end first.
     pub(crate) fn resize(
         &mut self,
         stock: &mut Stock,
@@ -358,25 +475,8 @@ impl Assignments {
             self.close(key);
             return Ok(());
         }
-        let mut most = subtract(quantity, need.reserved)?;
-        let mut kept = Vec::with_capacity(need.suppliers.len());
-        for supply in std::mem::take(&mut need.suppliers) {
-            let claims = self.coming.get_mut(&supply);
-            let claims = claims.unwrap_or_else(|| missing(key));
-            for claim in claims.iter_mut().filter(|claim| claim.need == key) {
-                claim.quantity = claim.quantity.min(most);
-                most = subtract(most, claim.quantity)?;
-            }
-            claims.retain(|claim| !claim.quantity.is_zero());
-            if claims.iter().any(|claim| claim.need == key) {
-                kept.push(supply);
-            }
-            if claims.is_empty() {
-                self.coming.remove(&supply);
-            }
-        }
-        need.suppliers = kept;
-        Ok(())
+        let over = -self.uncovered(key)?;
+        self.drop_claims(key, over, false)
     }
 
     /// Gives a need its new key when a planned order becomes real.
@@ -493,6 +593,8 @@ pub struct PegRow {
     pub supply: PegSupply,
     /// Units assigned.
     pub quantity: Decimal,
+    /// Whether MRP expects the units after the need date.
+    pub late: bool,
 }
 
 /// A planned order with everything that the factory needs to make it real.
@@ -725,6 +827,7 @@ pub fn read_plan(
             need,
             supply,
             quantity: peg.pegged_qty,
+            late: peg.late,
         });
     }
     Ok(NewPlan { lots, needs, pegs })

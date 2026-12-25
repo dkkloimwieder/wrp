@@ -15,7 +15,7 @@ use chrono::{Datelike, Days, NaiveDate};
 use mrp_core::horizon::calculation_horizon;
 use mrp_core::{
     BomComponentLine, BomRevisionDef, CalendarDef, CapacityDay, CapacityInput, CapacityOperation,
-    DemandOccurrence, DemandRef, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule,
+    DemandOccurrence, DemandRef, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, NodeKey,
     OpeningStock, PlanningMethod, PlanningSnapshot, PoolNodeKey, SafetyStockPolicy, SiteDef,
     SourceType, WorkCenterCapacity,
 };
@@ -782,7 +782,24 @@ impl PlantSpec {
             },
             pools: BTreeMap::from([(key(Row::Pool, 0), "COMMON".to_owned())]),
             whole_items: whole_items.map(|(n, _)| key(Row::Item, n)).collect(),
+            made_items: self.made_items(),
         })
+    }
+
+    // Each good has one source. A transfer counts as the source at its origin.
+    fn made_items(&self) -> BTreeSet<NodeKey> {
+        let made = self.goods.iter().filter(|good| {
+            let mut origin = *good;
+            while let Supply::Transfer { from } = origin.supply {
+                origin = &self.goods[self.good_at(&origin.item, from)];
+            }
+            matches!(origin.supply, Supply::Make { .. })
+        });
+        made.map(|good| NodeKey {
+            item_id: key(Row::Item, self.item(&good.item)),
+            site_location_id: key(Row::Site, good.site),
+        })
+        .collect()
     }
 }
 

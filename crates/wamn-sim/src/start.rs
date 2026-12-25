@@ -382,6 +382,7 @@ async fn read(
                 .collect(),
             lines,
         };
+        let made_items = item_settings::made_items(&costed, &standard)?;
         let factory = Arc::new(FactoryData {
             clock,
             schedule,
@@ -399,6 +400,7 @@ async fn read(
                 .into_iter()
                 .cloned()
                 .collect(),
+            made_items,
         });
         let mut conditions = Vec::with_capacity(settings.conditions.len());
         for (condition, demand) in settings.conditions.iter().zip(changes.demands) {

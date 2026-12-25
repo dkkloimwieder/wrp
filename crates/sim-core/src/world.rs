@@ -25,7 +25,8 @@ use crate::stock::{Issue, Receipt, Stock, add};
 use crate::{SimError, error};
 
 mod short;
-pub use short::{LossEffects, PartNeeds};
+pub(crate) use short::largest_units;
+pub use short::{LossEffects, LostUnits, PartNeeds};
 
 /// State of the factory before the first plan. The order of the rows has no meaning.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -131,8 +132,10 @@ pub struct OrderedTransfer {
     pub origin_site_location_id: ExtKey,
     /// Item, site and pool that get the goods.
     pub node: Arc<PoolNodeKey>,
-    /// Units to send.
+    /// Units to send. Only a loss at the origin makes this number smaller.
     pub quantity: Decimal,
+    /// Whether the units fell at least once.
+    pub reduced: bool,
     /// Planned departure, which never changes.
     pub release_date: NaiveDate,
     /// Planned receipt before goods processing, which never changes.
@@ -390,6 +393,9 @@ pub struct World {
     without_station: VecDeque<QueuedOperation>,
     // Scheduled seconds of planned lots. A lot that becomes a job takes them with it.
     lot_hours: BTreeMap<(PlannedOrderId, usize), BTreeMap<NaiveDate, i64>>,
+    // Lost units that no newer order replaced, by the node that lost them. Only the rules of
+    // short production read them, and no plan does.
+    lost: BTreeMap<Arc<PoolNodeKey>, Vec<LostUnits>>,
     history: History,
     counters: Counters,
 }
@@ -488,6 +494,7 @@ impl World {
                 .collect(),
             without_station: VecDeque::new(),
             lot_hours: BTreeMap::new(),
+            lost: BTreeMap::new(),
             history: History::default(),
             counters,
         })
@@ -625,7 +632,7 @@ impl World {
         }
         self.set_queues(BTreeMap::new(), Vec::new());
         self.set_hours(WorkHours::new());
-        Ok(())
+        self.count_lost_again()
     }
 
     // Whether a need is open for exactly this quantity of this node.
@@ -939,6 +946,7 @@ impl World {
         );
         self.stock.release(&lot.node, lot.quantity)?;
         self.history.add_units(supply, lot.quantity)?;
+        self.replace_lost(supply, &lot.node, lot.quantity)?;
         self.assignments
             .arrive(&mut self.stock, supply, &lot.node, lot.quantity)?;
         Ok(lot)
@@ -982,6 +990,7 @@ impl World {
                 origin_site_location_id: origin,
                 node: row.node,
                 quantity: row.quantity,
+                reduced: false,
                 release_date: row.release_date,
                 receipt_date: row.receipt_date,
             },
@@ -1460,6 +1469,13 @@ impl World {
                 processing.get(node).copied().unwrap_or_default(),
                 balance.processing(),
                 "the lots in processing of {node:?} do not match its stock"
+            );
+        }
+        for (node, rows) in &self.lost {
+            let valid = rows.iter().all(|row| row.units > Decimal::ZERO);
+            assert!(
+                valid && !rows.is_empty() && rows.is_sorted_by_key(|row| row.after),
+                "the lost units of {node:?} are impossible: {rows:?}"
             );
         }
         for (key, station) in &self.stations {

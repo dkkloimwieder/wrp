@@ -83,6 +83,14 @@ impl ReleaseRule {
         self.release_days > 0 || lot.order_type != OrderType::Work
     }
 
+    /// Whether a work order starts before the next plan and is not real before its start.
+    ///
+    /// The scheduler gives a lot no place before all its parts come. So the factory asks at
+    /// the plan if the lot can run with fewer units.
+    pub(crate) fn starts_before_next_plan(&self, today: NaiveDate, lot: &PlannedLot) -> bool {
+        !self.applies(lot) && self.contains(today, lot)
+    }
+
     /// Finds the orders that become real between the plan of today and the next one.
     pub(crate) fn releases(
         &self,

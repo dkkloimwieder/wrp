@@ -32,7 +32,7 @@ use sim_core::engine::{
 use sim_core::fixture::{DAY_S, date};
 use sim_core::ids::{JobId, PurchaseId, SaleId, SupplyKey, TransferId};
 use sim_core::input::{Case, CaseStart, ConditionStart, FactoryData, PlanningInputs, StartData};
-use sim_core::item_settings::ItemContext;
+use sim_core::item_settings::{ItemContext, made_items};
 use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
 use sim_core::release::ReleaseRule;
 use sim_core::settings::{Policy, ReleasedWorkDates, RunSettings};
@@ -42,6 +42,7 @@ use sim_core::world::{
 };
 
 pub mod changed;
+pub mod losses;
 pub mod random_plant;
 
 pub const HOUR: i64 = 3_600;
@@ -342,6 +343,13 @@ impl Plant {
         self.catalog.whole_items().into_iter().cloned().collect()
     }
 
+    /// Items that a site makes, by the rule of the start data.
+    pub fn made_items(&self) -> BTreeSet<NodeKey> {
+        let input = self.with_operations(self.prices());
+        let costs = standard_costs(&self.catalog, &input).unwrap();
+        made_items(&self.catalog, &costs).unwrap()
+    }
+
     pub fn midnight(&self, date: NaiveDate) -> SchedTime {
         self.clock.day(date).unwrap().local.start_at
     }
@@ -362,7 +370,7 @@ impl Plant {
             .map(date);
         let schedule_dates: Vec<_> = schedule_dates.collect();
         let release = ReleaseRule::new(&policy_of(options), &self.catalog);
-        let whole_items = self.whole_items();
+        let (whole_items, made_items) = (self.whole_items(), self.made_items());
         simulate(
             &Factory {
                 clock: &self.clock,
@@ -370,6 +378,7 @@ impl Plant {
                 processing_days: &self.processing_days,
                 names: &self.names,
                 whole_items: &whole_items,
+                made_items: &made_items,
             },
             &TrialPlan {
                 scope: options.scope,
@@ -425,6 +434,7 @@ impl Plant {
                 names: self.names.clone(),
                 pools: BTreeMap::from([(ExtKey("common".into()), "COMMON".into())]),
                 whole_items: self.whole_items(),
+                made_items: self.made_items(),
             },
             policy: policy_of(options),
         }

@@ -212,6 +212,7 @@ pub fn peg(need: NeedKey, supply: PegSupply, quantity: impl Into<Decimal>) -> Pe
         need,
         supply,
         quantity: quantity.into(),
+        late: false,
     }
 }
 

@@ -75,6 +75,32 @@ fn place(item: &ExtKey, site: &ExtKey) -> NodeKey {
     }
 }
 
+/// Whether the site makes the items of a group, also through a transfer.
+fn is_made(group: Option<ItemGroup>) -> bool {
+    match group {
+        Some(ItemGroup::Finished | ItemGroup::Assembly) => true,
+        Some(ItemGroup::Purchased) | None => false,
+    }
+}
+
+/// Returns the items at a site whose preferred source is a make source.
+///
+/// A transfer counts as the source at its origin. Every other item is bought, also an item
+/// without a standard cost. The use of parts and the scrap allowance of a policy follow this
+/// rule, because the loss of a made part is its own scrap.
+///
+/// # Errors
+///
+/// Returns invalid start data if the costs name a source that the snapshot does not have.
+pub fn made_items(
+    snapshot: &PlanningSnapshot,
+    costs: &StandardCosts,
+) -> Result<BTreeSet<NodeKey>, SimError> {
+    let groups = groups(snapshot, costs)?.into_iter();
+    let made = groups.filter(|(_, group)| is_made(Some(*group)));
+    Ok(made.map(|(node, _)| node).collect())
+}
+
 impl ItemContext {
     /// Collects the facts from the stored data.
     ///
@@ -572,7 +598,13 @@ fn change_allowances(
             )));
         }
         let Some(change) = change else { continue };
-        for line in &mut bom.components {
+        let site = &bom.site_location_id;
+        // The loss of a made part is its own scrap, so its line keeps the stored value.
+        let lines = bom.components.iter_mut().filter(|line| {
+            let part = place(&line.component_item_id, site);
+            !is_made(context.group(&part))
+        });
+        for line in lines {
             let before = in_range(line.scrap_allowance_rate.checked_mul(Decimal::ONE_HUNDRED))?;
             let after = rate(before, change)?;
             // A stored allowance that stays the same keeps its form.

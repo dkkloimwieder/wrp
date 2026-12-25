@@ -362,6 +362,7 @@ fn check_random_events(seed: u64) {
         if capacity {
             with_capacity(&mut plant);
         }
+        options.short_production = capacity == seed.is_multiple_of(2);
         let run = plant.run(&options);
         check_balances(&plant, &run);
         check_work(&run);
@@ -540,6 +541,7 @@ fn the_ledger_books_every_event_of_the_engine_without_a_loss_of_money() {
         // A third of the runs has no events.
         let events = events(seed);
         options.events = (seed % 3 > 0).then_some(&events);
+        options.short_production = seed % 4 > 1;
         let run = plant.run(&options);
         let (totals, lines) = check_money(&plant, &options, &run);
         for (_, _, job, good) in &run.log.finished {
@@ -574,6 +576,7 @@ fn whole_items_stay_whole_in_random_plants_with_losses() {
             if capacity {
                 with_capacity(&mut plant);
             }
+            options.short_production = capacity == (seed % 2 == 0);
             for random in [None, Some(&events)] {
                 options.events = random;
                 let run = plant.run(&options);

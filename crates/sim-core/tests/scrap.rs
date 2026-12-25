@@ -8,35 +8,21 @@ mod common;
 
 use std::collections::BTreeSet;
 
+use common::losses::{finished, losing, rate, taken};
 use common::random_plant::{all_events, plant, whole_plant, with_capacity};
-use common::{HOUR, Options, Plant, PlantBuilder, Run, hour, units};
+use common::{HOUR, Options, Plant, PlantBuilder, hour, units};
 use mrp_core::{PoolNodeKey, SupplyType};
 use rust_decimal::Decimal;
 use sched_core::material::MaterialScope;
-use sched_core::{RunDuration, SchedOperation, SchedTime};
-use sim_core::engine::{Loss, PartUse, Planner, RandomEvents};
+use sim_core::engine::{PartUse, Planner, RandomEvents};
 use sim_core::fixture::sale;
 use sim_core::planner::NoWatch;
 use sim_core::random::Trial;
 use sim_core::settings::{Events, Range};
-use sim_core::world::{Job, Opening, OperationStatus};
+use sim_core::world::{Opening, OperationStatus};
 
 fn decimal(text: &str) -> Decimal {
     text.parse().unwrap()
-}
-
-/// Events that lose only these units: item, number of the job, operation from zero, units.
-fn losing(rows: &[(&PoolNodeKey, u32, usize, i64)], events: &Events) -> RandomEvents {
-    let losses = rows.iter().map(|(node, job, operation, lost)| Loss {
-        item: format!("number {}", node.item_id.0),
-        site: format!("number {}", node.site_location_id.0),
-        job: *job,
-        operation: *operation,
-        units: units(*lost),
-    });
-    let trial = Trial { seed: 1, number: 1 };
-    let events = RandomEvents::new(trial, events).unwrap();
-    events.with_losses(losses.collect())
 }
 
 /// The use of parts is random, but it has no change.
@@ -45,29 +31,6 @@ fn part_use_of_zero() -> Events {
         part_use_pct: Some(Range::normal(units(0), units(0))),
         ..Events::default()
     }
-}
-
-/// An operation that makes some units in an hour.
-fn rate(line_number: i32, station: &str, per_hour: i64) -> SchedOperation {
-    let mut step = common::step(line_number, station, 0, 0);
-    step.run_duration = RunDuration::RatePerHour(units(per_hour));
-    step
-}
-
-/// Finished jobs of an item with their good units.
-fn finished<'a>(run: &'a Run, node: &PoolNodeKey) -> Vec<(&'a Job, Decimal)> {
-    let rows = run.log.finished.iter();
-    let rows = rows.filter(|(_, _, job, _)| *job.node == *node);
-    rows.map(|(_, _, job, good)| (job, *good)).collect()
-}
-
-/// Units of a part that the jobs of the run took, with the time.
-fn taken(run: &Run, part: &PoolNodeKey) -> Vec<(SchedTime, Decimal)> {
-    let rows = run.log.taken.iter().flat_map(|(at, _, parts)| {
-        let parts = parts.iter().filter(|(node, _)| node == part);
-        parts.map(|(_, quantity)| (*at, *quantity))
-    });
-    rows.collect()
 }
 
 /// Ten hours a day, two operations of ten hours, and two parts for each unit at the second one.
@@ -303,6 +266,43 @@ fn row_13_a_job_without_units_ends_at_once() {
         assert_eq!((made[0].0.quantity, made[0].1), (units(100), units(100)));
         assert!(!made[0].0.reduced);
         assert!(run.shipped(0).is_some());
+    }
+}
+
+#[test]
+fn row_28_only_bought_parts_have_a_random_use() {
+    // Ten units of A need ten made M and ten bought P. Both lines have an allowance.
+    let mut b = PlantBuilder::new(60);
+    let [a, m, p] = ["A", "M", "P"].map(|name| b.item(name));
+    b.station("M1", &a.site_location_id, &[(0, 10 * HOUR)], &[]);
+    let parts = [(&m, units(1), 0), (&p, units(1), 0)];
+    b.make(&a, 0, vec![rate(10, "M1", 100)], &parts);
+    b.make(&m, 0, vec![rate(10, "M1", 100)], &[]);
+    b.catalog.buy(&p, 2);
+    let mut plant = b.build(Opening {
+        stock: vec![(m.clone(), units(100)), (p.clone(), units(100))],
+        sales: vec![sale("1", &a, 10, 0)],
+        ..Opening::default()
+    });
+    for bom in &mut plant.catalog.boms {
+        for line in &mut bom.components {
+            line.scrap_allowance_rate = decimal("0.2");
+        }
+    }
+    let more = Events {
+        part_use_pct: Some(Range::normal(units(50), units(50))),
+        ..Events::default()
+    };
+    for (events, of_made, of_bought) in [(None, 12, 12), (Some(more), 10, 15)] {
+        let events =
+            events.map(|events| RandomEvents::new(Trial { seed: 1, number: 1 }, &events).unwrap());
+        let run = plant.run(&Options {
+            days: 1,
+            events: events.as_ref(),
+            ..Options::default()
+        });
+        assert_eq!(taken(&run, &m), [(hour(0, 0), units(of_made))]);
+        assert_eq!(taken(&run, &p), [(hour(0, 0), units(of_bought))]);
     }
 }
 

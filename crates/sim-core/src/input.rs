@@ -39,6 +39,9 @@ pub struct FactoryData {
     pub pools: BTreeMap<ExtKey, String>,
     /// Items whose quantities are whole numbers of base units.
     pub whole_items: BTreeSet<ExtKey>,
+    /// Items that a site makes or gets from a site that makes them. All others are bought.
+    /// [item_settings::made_items] gives them.
+    pub made_items: BTreeSet<NodeKey>,
 }
 
 impl FactoryData {
@@ -50,6 +53,7 @@ impl FactoryData {
             processing_days: &self.processing_days,
             names: &self.names,
             whole_items: &self.whole_items,
+            made_items: &self.made_items,
         }
     }
 }
