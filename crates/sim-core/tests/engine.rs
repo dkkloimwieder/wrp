@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
 use common::{HOUR, Options, Plant, PlantBuilder, Run, hour, step, units};
-use mrp_core::{ExtKey, OrderType, PlannedOrderId, PoolNodeKey, SupplyType};
+use mrp_core::{ExtKey, LotGroupId, OrderType, PlannedOrderId, PoolNodeKey, SupplyType};
 use rust_decimal::Decimal;
 use sched_core::material::MaterialScope;
 use sched_core::{BookingPhase, MaterialStatus, SchedTime};
@@ -16,7 +16,9 @@ use sim_core::SimError;
 use sim_core::assign::{NeedRow, NewPlan, PegRow, PlannedLot};
 use sim_core::engine::{Planner, RandomEvents};
 use sim_core::fixture::{DAY_S, date, lot, need, node, part, peg, purchase, sale};
-use sim_core::ids::{JobId, NeedKey, PegSupply, PurchaseId, SaleId, SupplyKey, WorkRef};
+use sim_core::ids::{
+    JobId, NeedKey, PegSupply, PurchaseId, SaleId, SupplyKey, TransferId, WorkRef,
+};
 use sim_core::random::Trial;
 use sim_core::settings::{Events, LateVariant, Range, StopVariant};
 use sim_core::stations::{Schedule, ScheduledDispatch, ScheduledWork};
@@ -128,7 +130,7 @@ fn row_27_work_and_a_transfer_across_two_plans_count_once() {
     );
     assert_eq!(run.world.stock().balance(&p).usable(), units(2));
 
-    let [(at, _, id, trip)] = &run.log.dispatched[..] else {
+    let [(at, id, trip)] = &run.log.dispatched[..] else {
         unreachable!("one transfer, got {:?}", run.log.dispatched)
     };
     assert_eq!((*at, trip.arrival_at), (hour(0, 0), hour(3, 0)));
@@ -1028,7 +1030,8 @@ fn a_transfer_without_transit_days_supplies_work_in_the_same_second() {
     bench.needs.push(need(sent, 9, &there, 1));
     bench.pegs.push(peg(sent, PegSupply::Stock, 1));
     bench.schedule.transfers.push(ScheduledDispatch {
-        lot: trip.id,
+        // The transfer is the only real order until then.
+        transfer: TransferId(1),
         origin: station(&origin.0),
         transit_days: 0,
         dispatch_at: hour(0, 4),
@@ -1043,6 +1046,142 @@ fn a_transfer_without_transit_days_supplies_work_in_the_same_second() {
     assert_eq!(log.dispatched[0].0, hour(0, 4));
     assert_eq!(log.arrived[0].0, hour(0, 4));
     assert_eq!(starts(&log), [row("A1", 0, 4, 5)]);
+}
+
+/// Plans the orders of [group_of_two] until they are real. Each transfer has its planned
+/// departure in the schedule.
+struct TwoOrders {
+    order_type: OrderType,
+    here: PoolNodeKey,
+    there: PoolNodeKey,
+}
+
+impl Planner for TwoOrders {
+    fn plan(&mut self, _: NaiveDate, _: SchedTime, world: &World) -> Result<NewPlan, SimError> {
+        let mut plan = NewPlan::default();
+        for id in world.ordered().keys() {
+            let goods = NeedKey::Transfer(*id, 0);
+            plan.needs.push(need(goods, id.0, &self.there, 10));
+            plan.pegs.push(peg(goods, PegSupply::Stock, 10));
+        }
+        let ordered = world.purchases().len() + world.ordered().len() + world.transfers().len();
+        if ordered > 0 || !world.stock().balance(&self.here).usable().is_zero() {
+            return Ok(plan);
+        }
+        for (id, day) in [(1, 8), (2, 11)] {
+            let mut row = lot(id, self.order_type, &self.here, 10);
+            row.release_date = date(day);
+            row.receipt_date = date(day + 2);
+            row.group = Some(LotGroupId(1));
+            if self.order_type == OrderType::Transfer {
+                let goods = NeedKey::PlannedTransfer(row.id, 0);
+                plan.needs.push(need(goods, id, &self.there, 10));
+                plan.pegs.push(peg(goods, PegSupply::Stock, 10));
+            }
+            plan.lots.push(row);
+        }
+        Ok(plan)
+    }
+
+    fn schedule(
+        &mut self,
+        _: NaiveDate,
+        _: SchedTime,
+        world: &World,
+    ) -> Result<Schedule, SimError> {
+        let rows = world.ordered().iter().map(|(id, row)| {
+            let day = (row.release_date - date(0)).num_days();
+            ScheduledDispatch {
+                transfer: *id,
+                origin: station(&self.there.site_location_id.0),
+                transit_days: 2,
+                dispatch_at: hour(u32::try_from(day).unwrap(), 0),
+            }
+        });
+        Ok(Schedule {
+            transfers: rows.collect(),
+            ..Schedule::default()
+        })
+    }
+
+    fn part_use(&self, _: &Job, _: &JobLine) -> Result<(Decimal, Decimal), SimError> {
+        Ok((Decimal::ONE, Decimal::ONE))
+    }
+}
+
+/// Two orders of ten units for days 10 and 13 that take two days and belong to one group.
+///
+/// The planner makes a plan on each day and repeats an order until it is real.
+fn group_of_two(order_type: OrderType, fence: u32) -> (Run, PoolNodeKey) {
+    let mut b = PlantBuilder::new(60);
+    let here = b.item("P");
+    let origin = b.site(&[], 0);
+    let there = b.catalog.item_at("P", &origin);
+    let mut plant = b.build(Opening {
+        stock: vec![(there.clone(), units(20))],
+        ..Opening::default()
+    });
+    let mut fenced = plant.catalog.policies.iter_mut();
+    let policy = fenced.find(|row| row.site_location_id == here.site_location_id);
+    policy.unwrap().planning_time_fence_days = fence;
+
+    let mut planner = TwoOrders {
+        order_type,
+        here: here.clone(),
+        there,
+    };
+    let options = Options {
+        days: 15,
+        ..Options::default()
+    };
+    let mut log = common::Log::default();
+    let world = plant.run_with(&options, &mut planner, &mut log).unwrap();
+    let run = Run {
+        world,
+        plans: Vec::new(),
+        schedules: Vec::new(),
+        log,
+    };
+    (run, here)
+}
+
+fn arrivals(run: &Run) -> Vec<SchedTime> {
+    run.log.arrived.iter().map(|row| row.0).collect()
+}
+
+#[test]
+fn all_purchases_of_a_group_go_out_on_its_first_release_date() {
+    // The planning time fence of two days makes both purchases real on day 6.
+    for (fence, placed) in [(0, 8), (2, 6)] {
+        let (run, here) = group_of_two(OrderType::Purchase, fence);
+        let days: Vec<_> = run.log.placed.iter().map(|row| row.0).collect();
+        assert_eq!(days, [hour(placed, 0); 2]);
+        // Each one keeps its own promised date, so no goods come early.
+        assert_eq!(arrivals(&run), [hour(10, 0), hour(13, 0)]);
+        assert_eq!(run.world.stock().balance(&here).usable(), units(20));
+    }
+}
+
+#[test]
+fn all_transfers_of_a_group_are_ordered_together_and_leave_on_their_dates() {
+    for (fence, ordered) in [(0, 8), (2, 6)] {
+        let (run, here) = group_of_two(OrderType::Transfer, fence);
+        let days: Vec<_> = run.log.ordered.iter().map(|row| row.0).collect();
+        assert_eq!(days, [hour(ordered, 0); 2]);
+        let left: Vec<_> = run
+            .log
+            .dispatched
+            .iter()
+            .map(|row| (row.0, row.1))
+            .collect();
+        // The transfers keep their identifiers.
+        assert_eq!(
+            left,
+            [(hour(8, 0), TransferId(1)), (hour(11, 0), TransferId(2))]
+        );
+        assert_eq!(arrivals(&run), [hour(10, 0), hour(13, 0)]);
+        assert_eq!(run.world.stock().balance(&here).usable(), units(20));
+    }
 }
 
 #[test]

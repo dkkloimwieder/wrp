@@ -11,7 +11,7 @@ use chrono::NaiveDate;
 
 use common::random_plant::{CLOCK_DAYS, DAYS, all_events, plant, with_capacity};
 use common::{Options, Plant, Run, units};
-use mrp_core::{OrderType, PlannedOrderId, PoolNodeKey, SourceType};
+use mrp_core::{OrderType, PoolNodeKey, SourceType};
 use proptest::test_runner::Config;
 use proptest::{prelude::any, proptest};
 use rust_decimal::Decimal;
@@ -20,7 +20,7 @@ use sim_core::SimError;
 use sim_core::assign::NewPlan;
 use sim_core::engine::{Observer, Planner, RandomEvents};
 use sim_core::fixture::settings as run_settings;
-use sim_core::ids::WorkRef;
+use sim_core::ids::{TransferId, WorkRef};
 use sim_core::ledger::{Ledger, Totals};
 use sim_core::planner::NoWatch;
 use sim_core::random::Trial;
@@ -88,10 +88,10 @@ fn check_schedule(run: &Run) -> (usize, usize) {
         done.0 += real.len();
 
         let trips = &planned.schedule.transfers;
-        let mut expected: Vec<(SchedTime, PlannedOrderId)> = trips
+        let mut expected: Vec<(SchedTime, TransferId)> = trips
             .iter()
             .filter(|row| row.dispatch_at < until.min(last))
-            .map(|row| (row.dispatch_at, row.lot))
+            .map(|row| (row.dispatch_at, row.transfer))
             .collect();
         expected.sort();
         let real = run.log.dispatched.iter();
@@ -307,6 +307,7 @@ impl Observer for Unchanged<'_> {
         assert_eq!(without_times(&before), without_times(world));
         assert_eq!(before.lots(), world.lots());
         assert_eq!(before.purchases(), world.purchases());
+        assert_eq!(before.ordered(), world.ordered());
         assert_eq!(before.transfers(), world.transfers());
         assert_eq!(before.processing(), world.processing());
         assert_eq!(before.sales(), world.sales());

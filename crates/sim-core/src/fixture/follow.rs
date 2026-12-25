@@ -17,6 +17,7 @@ use crate::assign::NewPlan;
 use crate::engine::{NoObserver, Observer, Planner, TrialPlan, simulate};
 use crate::ids::{JobId, PegSupply, PurchaseId, SupplyKey, TransferId, WorkRef};
 use crate::planner::{PlanWatch, PolicyPlanner, Stage};
+use crate::release::ReleaseRule;
 use crate::stations::Schedule;
 use crate::world::{Job, JobLine, OperationStatus, Purchase, Transfer, World};
 use crate::{SimError, error};
@@ -63,9 +64,11 @@ pub fn follow(plant: &PlantInputs, sales: &BTreeMap<String, String>) -> Result<F
     };
     let dates: Vec<_> = settings.replan_dates(policy).collect();
     let schedule_dates: Vec<_> = settings.schedule_dates(policy).collect();
+    let release = ReleaseRule::new(policy, &plant.inputs.snapshot);
     let outside = || error::outside_clock("the end of the run");
     let trial = TrialPlan {
         scope: policy.material_scope,
+        release: &release,
         replan_dates: &dates,
         schedule_dates: &schedule_dates,
         counted_from: settings.counted_from().ok_or_else(outside)?,
@@ -217,6 +220,10 @@ impl Names<'_> {
                     let (job, _) = JobId::from_line_key(line).ok_or_else(unknown)?;
                     User::Order(real(SupplyKey::Job(job)))
                 }
+                DemandRef::TransferOrderLine(id) => {
+                    let id = TransferId::from_key(id).ok_or_else(unknown)?;
+                    User::Order(real(SupplyKey::Transfer(id)))
+                }
                 DemandRef::SalesOrderLine(line) => {
                     User::Sale(self.sales.get(&line.0).cloned().ok_or_else(unknown)?)
                 }
@@ -283,6 +290,17 @@ impl Names<'_> {
                 receipt_date: row.promised_date,
                 due_at: row.promised_date.into(),
                 ..self.moving(SupplyKey::Purchase(*id), &row.node)?
+            });
+        }
+        for (id, row) in world.ordered() {
+            rows.push(OrderView {
+                order_type: OrderType::Transfer,
+                source: row.item_source_id.0.clone(),
+                quantity: row.quantity,
+                release_date: row.release_date,
+                receipt_date: row.receipt_date,
+                due_at: row.receipt_date.into(),
+                ..self.moving(SupplyKey::Transfer(*id), &row.node)?
             });
         }
         for (id, row) in world.transfers() {
@@ -473,8 +491,9 @@ impl Observer for Reporter<'_> {
         &mut self,
         world: &mut World,
         lot: PlannedOrderId,
+        issue_date: NaiveDate,
     ) -> Result<PurchaseId, SimError> {
-        let id = NoObserver.place_purchase(world, lot)?;
+        let id = NoObserver.place_purchase(world, lot, issue_date)?;
         self.became(lot, SupplyKey::Purchase(id));
         Ok(id)
     }
@@ -489,13 +508,12 @@ impl Observer for Reporter<'_> {
         NoObserver.receive_purchase(world, id, usable_at)
     }
 
-    fn dispatch(
+    fn order_transfer(
         &mut self,
         world: &mut World,
         lot: PlannedOrderId,
-        trip: sched_core::Trip,
     ) -> Result<TransferId, SimError> {
-        let id = NoObserver.dispatch(world, lot, trip)?;
+        let id = NoObserver.order_transfer(world, lot)?;
         self.became(lot, SupplyKey::Transfer(id));
         Ok(id)
     }

@@ -151,6 +151,7 @@ pub fn lot(
         receipt_date: date(0),
         available_date: date(0),
         projected_date: Some(date(0)),
+        group: None,
         split_index: 1,
         past_due_release: None,
         due_at: work.then(|| midnight(0)),

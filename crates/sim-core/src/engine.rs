@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::{Days, NaiveDate};
-use mrp_core::{ExtKey, NodeKey, OrderType, PlannedOrderId, PoolNodeKey};
+use mrp_core::{ExtKey, NodeKey, PlannedOrderId, PoolNodeKey};
 use rust_decimal::Decimal;
 use sched_core::{
     EdgeLag, SchedOperation, SchedTime, SiteWorkingDay, StaticSchedule, TimeInterval,
@@ -41,6 +41,7 @@ use crate::events::{
 };
 use crate::ids::{JobId, NeedKey, PurchaseId, SaleId, SupplyKey, TransferId, WorkRef};
 use crate::random::Trial;
+use crate::release::ReleaseRule;
 use crate::settings::{self, EventKey, Events, LateVariant, SettingFault, StopVariant};
 use crate::stations::{Schedule, ScheduledDispatch, StationStopList, begin, begin_random, resume};
 use crate::world::{
@@ -136,7 +137,7 @@ pub trait Observer {
         Ok(())
     }
 
-    /// Places a planned purchase.
+    /// Places a planned purchase on this date.
     ///
     /// # Errors
     ///
@@ -145,8 +146,9 @@ pub trait Observer {
         &mut self,
         world: &mut World,
         lot: PlannedOrderId,
+        issue_date: NaiveDate,
     ) -> Result<PurchaseId, SimError> {
-        Ok(world.place_purchase(lot))
+        Ok(world.place_purchase(lot, issue_date))
     }
 
     /// Receives a purchase.
@@ -163,18 +165,26 @@ pub trait Observer {
         world.receive_purchase(id, usable_at, Decimal::ZERO)
     }
 
-    /// Sends a planned transfer.
+    /// Orders a planned transfer. Its goods stay at the origin.
     ///
     /// # Errors
     ///
     /// Any error ends the trial.
-    fn dispatch(
+    fn order_transfer(
         &mut self,
         world: &mut World,
         lot: PlannedOrderId,
-        trip: Trip,
     ) -> Result<TransferId, SimError> {
-        world.dispatch(lot, trip, no_value)
+        Ok(world.order_transfer(lot))
+    }
+
+    /// Sends an ordered transfer.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn dispatch(&mut self, world: &mut World, id: TransferId, trip: Trip) -> Result<(), SimError> {
+        world.dispatch(id, trip, no_value)
     }
 
     /// Receives a transfer.
@@ -339,6 +349,8 @@ pub struct Names {
 pub struct TrialPlan<'a> {
     /// Parts that a job needs before it starts.
     pub scope: MaterialScope,
+    /// Which planned orders become real at a plan.
+    pub release: &'a ReleaseRule,
     /// Dates of the plans in ascending order, also those of the extra days.
     pub replan_dates: &'a [NaiveDate],
     /// Dates of the schedules in ascending order, also those of the extra days.
@@ -541,7 +553,7 @@ enum PlanEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Check {
     /// A transfer, by its scheduled departure.
-    Transfer(SchedTime, PlannedOrderId),
+    Transfer(SchedTime, TransferId),
     /// A sale, by its place in the line.
     Sale(usize),
     /// The start of an operation.
@@ -559,7 +571,7 @@ enum Place {
 
 #[derive(Debug, Default)]
 struct Checks {
-    transfers: BTreeSet<(SchedTime, PlannedOrderId)>,
+    transfers: BTreeSet<(SchedTime, TransferId)>,
     sales: BTreeSet<usize>,
     starts: BTreeSet<Place>,
 }
@@ -567,7 +579,7 @@ struct Checks {
 impl Checks {
     fn add(&mut self, check: Check) {
         match check {
-            Check::Transfer(at, lot) => self.transfers.insert((at, lot)),
+            Check::Transfer(at, id) => self.transfers.insert((at, id)),
             Check::Sale(rank) => self.sales.insert(rank),
             Check::Start(place) => self.starts.insert(place),
         };
@@ -594,6 +606,7 @@ struct Engine<'a, P> {
     processing_days: &'a BTreeMap<NodeKey, u32>,
     names: &'a Names,
     scope: MaterialScope,
+    release: &'a ReleaseRule,
     random: Option<&'a RandomEvents>,
     routes: BTreeMap<&'a str, &'a [SchedOperation]>,
     site_days: BTreeMap<&'a str, &'a [SiteWorkingDay]>,
@@ -609,7 +622,6 @@ struct Engine<'a, P> {
     // The last possible end, after all extra days.
     end_date: NaiveDate,
     end_at: SchedTime,
-    replans: Vec<(SchedTime, NaiveDate)>,
     // Every schedule, also the one of each plan.
     schedules: Vec<(SchedTime, NaiveDate)>,
 
@@ -629,7 +641,7 @@ struct Engine<'a, P> {
     until: (SchedTime, NaiveDate),
     places: BTreeMap<(WorkRef, usize), Place>,
     earliest_starts: BTreeMap<PlannedOrderId, SchedTime>,
-    dispatches: BTreeMap<PlannedOrderId, ScheduledDispatch>,
+    dispatches: BTreeMap<TransferId, ScheduledDispatch>,
 }
 
 impl<'a, P: Planner> Engine<'a, P> {
@@ -709,6 +721,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             processing_days,
             names,
             scope: trial.scope,
+            release: trial.release,
             random: trial.events,
             routes: schedule
                 .operations
@@ -729,7 +742,6 @@ impl<'a, P: Planner> Engine<'a, P> {
             end_date: trial.last_date,
             end_at,
             plan_events,
-            replans,
             schedules: schedules.into_iter().collect(),
             world,
             planner,
@@ -773,11 +785,13 @@ impl<'a, P: Planner> Engine<'a, P> {
                         PlanEvent::NewPromise(supply) => self.new_promise(supply),
                         PlanEvent::Replan(date) => {
                             self.take_plan(now, date)?;
+                            self.release_orders(now, date)?;
                             self.follow_schedule(now, date)?;
                         }
                         PlanEvent::Reschedule(date) => self.follow_schedule(now, date)?,
                         PlanEvent::PlacePurchase(lot) => {
-                            let id = self.observer.place_purchase(&mut self.world, lot)?;
+                            let today = self.clock.date_at(now)?;
+                            let id = self.observer.place_purchase(&mut self.world, lot, today)?;
                             self.expect_purchase(now, id)?;
                         }
                     }
@@ -787,8 +801,8 @@ impl<'a, P: Planner> Engine<'a, P> {
             while let Some((_, check)) = pop_at(&mut self.wakes, now) {
                 self.checks.add(check);
             }
-            while let Some((_, lot)) = self.checks.transfers.pop_first() {
-                self.try_dispatch(now, lot)?;
+            while let Some((_, id)) = self.checks.transfers.pop_first() {
+                self.try_dispatch(now, id)?;
             }
             self.ship_sales(now)?;
             while let Some(place) = self.checks.starts.pop_first() {
@@ -890,13 +904,6 @@ impl<'a, P: Planner> Engine<'a, P> {
 
     // ---- Plans ----
 
-    // The first of these dates after an instant, or the end of the trial.
-    fn next_of(&self, dates: &[(SchedTime, NaiveDate)], now: SchedTime) -> (SchedTime, NaiveDate) {
-        let next = dates.partition_point(|(at, _)| *at <= now);
-        let end = (self.end_at, self.end_date);
-        dates.get(next).copied().unwrap_or(end)
-    }
-
     // Replaces all planned orders and their claims. Real orders stay.
     fn take_plan(&mut self, now: SchedTime, date: NaiveDate) -> Result<(), SimError> {
         let plan = self.planner.plan(date, now, &self.world)?;
@@ -904,17 +911,26 @@ impl<'a, P: Planner> Engine<'a, P> {
         self.observer.planned(&self.world);
         self.plan_events
             .retain(|(_, event)| !matches!(event, PlanEvent::PlacePurchase(_)));
-        let (_, next_plan) = self.next_of(&self.replans, now);
-        for lot in self.world.lots().values() {
-            // A purchase of the date of the next plan can still change.
-            if lot.order_type == OrderType::Purchase && lot.release_date < next_plan {
-                let at = if lot.release_date > date {
-                    self.clock.day(lot.release_date)?.local.start_at
+        Ok(())
+    }
+
+    // Makes the orders of the release window real. The schedule of this day sees them.
+    fn release_orders(&mut self, now: SchedTime, date: NaiveDate) -> Result<(), SimError> {
+        let releases = self.release.releases(date, self.world.lots());
+        for lot in releases.transfers {
+            if self.world.can_order(lot) {
+                self.observer.order_transfer(&mut self.world, lot)?;
+            }
+        }
+        for (day, lot) in releases.purchases {
+            // A purchase after the last day has no effect.
+            if day < self.end_date {
+                let at = if day > date {
+                    self.clock.day(day)?.local.start_at
                 } else {
                     now
                 };
-                self.plan_events
-                    .insert((at, PlanEvent::PlacePurchase(lot.id)));
+                self.plan_events.insert((at, PlanEvent::PlacePurchase(lot)));
             }
         }
         Ok(())
@@ -922,7 +938,9 @@ impl<'a, P: Planner> Engine<'a, P> {
 
     // Takes a new schedule. Every transfer, sale and station looks at its goods again.
     fn follow_schedule(&mut self, now: SchedTime, date: NaiveDate) -> Result<(), SimError> {
-        self.until = self.next_of(&self.schedules, now);
+        let next = self.schedules.partition_point(|(at, _)| *at <= now);
+        let end = (self.end_at, self.end_date);
+        self.until = self.schedules.get(next).copied().unwrap_or(end);
         let schedule = self.planner.schedule(date, now, &self.world)?;
         self.wakes.clear();
         self.waiting.clear();
@@ -996,18 +1014,20 @@ impl<'a, P: Planner> Engine<'a, P> {
         self.world.set_queues(queues, without_station);
         self.places = places;
         self.earliest_starts = earliest_starts;
-        self.dispatches = transfers.into_iter().map(|row| (row.lot, row)).collect();
+        self.dispatches = transfers
+            .into_iter()
+            .map(|row| (row.transfer, row))
+            .collect();
         let planned: Vec<_> = self
             .dispatches
             .values()
-            .map(|t| (t.dispatch_at, t.lot))
+            .map(|t| (t.dispatch_at, t.transfer))
             .collect();
-        for (at, lot) in planned {
-            let lot_type = self.world.lots().get(&lot).map(|lot| lot.order_type);
-            if lot_type != Some(OrderType::Transfer) {
-                return Err(error::invalid_plan(format!("{lot:?} is not a transfer")));
+        for (at, id) in planned {
+            if !self.world.ordered().contains_key(&id) {
+                return Err(error::invalid_plan(format!("{id:?} does not wait")));
             }
-            self.wake(at.max(now), Check::Transfer(at, lot));
+            self.wake(at.max(now), Check::Transfer(at, id));
         }
         self.checks.add(Check::Start(Place::NoStation));
         for index in 0..self.stations.len() {
@@ -1131,15 +1151,15 @@ impl<'a, P: Planner> Engine<'a, P> {
             .ok_or_else(|| no_working_day(site))
     }
 
-    fn try_dispatch(&mut self, now: SchedTime, lot: PlannedOrderId) -> Result<(), SimError> {
-        let (Some(row), Some(plan)) = (self.dispatches.get(&lot), self.world.lots().get(&lot))
+    fn try_dispatch(&mut self, now: SchedTime, id: TransferId) -> Result<(), SimError> {
+        let (Some(row), Some(plan)) = (self.dispatches.get(&id), self.world.ordered().get(&id))
         else {
             return Ok(());
         };
-        let check = Check::Transfer(row.dispatch_at, lot);
+        let check = Check::Transfer(row.dispatch_at, id);
         let destination = plan.node.site_location_id.clone();
-        if !self.world.can_dispatch(lot)? {
-            let needs = self.world.assignments().of_transfer(lot);
+        if !self.world.can_dispatch(id)? {
+            let needs = self.world.assignments().of_transfer(id);
             self.wait_for_units(&needs, check);
             return Ok(());
         }
@@ -1157,7 +1177,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             self.wake(trip.dispatch_at, check);
             return Ok(());
         }
-        let id = self.observer.dispatch(&mut self.world, lot, trip)?;
+        self.observer.dispatch(&mut self.world, id, trip)?;
         let mut arrival = trip.arrival_at;
         if let Some(random) = self.random
             && let Some(late) = random.transfers

@@ -9,12 +9,12 @@ use sched_core::material::{MaterialContext, add_edges, resolve};
 use sched_core::{
     CapacityMode, Direction, EdgeLag, ExtKey, MaterialConstraintMode, MaterialStatus, NodeKey,
     ResourceCapabilityWindow, SchedOperation, SchedOrder, SchedTime, SchedTransfer, ScheduleConfig,
-    SchedulingSnapshot, ready_after,
+    SchedulingSnapshot, TransferRef, ready_after,
 };
 
 use crate::assign::PlannedLot;
 use crate::calendar::Horizon;
-use crate::ids::{SupplyKey, WorkRef};
+use crate::ids::{SupplyKey, TransferId, WorkRef};
 use crate::input::FactoryData;
 use crate::pegs::{cutoff, known_end, material_rows, transfer_ref};
 use crate::plan_input::PlanInput;
@@ -309,28 +309,52 @@ impl SchedInput<'_, '_> {
         Ok(())
     }
 
+    // The ordered transfers, then the planned ones.
     fn transfers(&self) -> Result<Vec<SchedTransfer>, SimError> {
         let mut rows = Vec::new();
-        for (lot, durable_key) in self.planned(OrderType::Transfer)? {
-            let transit = (lot.receipt_date - lot.release_date).num_days();
-            let origin = &self.input.source(&lot.item_source_id)?.src_site_location_id;
-            let (Ok(transit_days), Some(origin)) = (u32::try_from(transit), origin) else {
-                return Err(error::invalid_plan(format!("{durable_key} has no trip")));
+        for (id, row) in self.world.ordered() {
+            let trip = Trip {
+                transfer_ref: id.transfer_ref(),
+                durable_key: id.work_key(),
+                node: &row.node,
+                quantity: row.quantity,
+                origin: &row.origin_site_location_id,
+                release_date: row.release_date,
+                receipt_date: row.receipt_date,
             };
-            rows.push(SchedTransfer {
+            rows.push(self.transfer(trip)?);
+        }
+        for (lot, durable_key) in self.planned(OrderType::Transfer)? {
+            let source = self.input.source(&lot.item_source_id)?;
+            let origin = source.src_site_location_id.as_ref();
+            let trip = Trip {
                 transfer_ref: transfer_ref(lot.id),
-                durable_key,
-                item_id: key(&lot.node.item_id),
+                node: &lot.node,
                 quantity: lot.quantity,
-                src_site_location_id: key(origin),
-                dst_site_location_id: key(&lot.node.site_location_id),
-                planned_dispatch_at: Some(self.midnight(lot.release_date)?),
-                transit_days,
-                due_at: self.midnight(lot.receipt_date)?,
-                material_status: MaterialStatus::NotRequired,
-            });
+                origin: origin.ok_or_else(|| no_trip(&durable_key))?,
+                release_date: lot.release_date,
+                receipt_date: lot.receipt_date,
+                durable_key,
+            };
+            rows.push(self.transfer(trip)?);
         }
         Ok(rows)
+    }
+
+    fn transfer(&self, trip: Trip<'_>) -> Result<SchedTransfer, SimError> {
+        let transit = (trip.receipt_date - trip.release_date).num_days();
+        Ok(SchedTransfer {
+            item_id: key(&trip.node.item_id),
+            quantity: trip.quantity,
+            src_site_location_id: key(trip.origin),
+            dst_site_location_id: key(&trip.node.site_location_id),
+            planned_dispatch_at: Some(self.midnight(trip.release_date)?),
+            transit_days: u32::try_from(transit).map_err(|_| no_trip(&trip.durable_key))?,
+            due_at: self.midnight(trip.receipt_date)?,
+            material_status: MaterialStatus::NotRequired,
+            transfer_ref: trip.transfer_ref,
+            durable_key: trip.durable_key,
+        })
     }
 
     // The time at which the units of a coming order are usable, as far as the planner knows.
@@ -356,6 +380,10 @@ impl SchedInput<'_, '_> {
                 let row = self.world.purchases().get(&id).ok_or_else(unknown)?;
                 (&row.node, None, row.promised_date)
             }
+            SupplyKey::Transfer(id) if self.world.ordered().contains_key(&id) => {
+                let row = &self.world.ordered()[&id];
+                (&row.node, None, row.receipt_date.max(self.today()?))
+            }
             SupplyKey::Transfer(id) => {
                 let row = self.world.transfers().get(&id).ok_or_else(unknown)?;
                 let at = row.promised_arrival_at;
@@ -363,14 +391,18 @@ impl SchedInput<'_, '_> {
             }
             SupplyKey::Job(id) => {
                 let job = self.world.jobs().get(&id).ok_or_else(unknown)?;
-                let today = self.factory.clock.date_at(self.horizon.now())?;
-                (&job.node, known_end(job), job.receipt_date.max(today))
+                let date = job.receipt_date.max(self.today()?);
+                (&job.node, known_end(job), date)
             }
         };
         match arrival {
             Some(at) if exact => self.usable_after(node, at).map(Some),
             _ => self.cutoff(node, self.input.usable_date(node, date)?),
         }
+    }
+
+    fn today(&self) -> Result<chrono::NaiveDate, SimError> {
+        self.factory.clock.date_at(self.horizon.now())
     }
 
     fn cutoff(
@@ -415,10 +447,16 @@ impl SchedInput<'_, '_> {
     fn supplier_lag(&self, supplier: &NodeKey) -> Result<EdgeLag, SimError> {
         let work = match supplier {
             NodeKey::Operation(operation) => WorkRef::from_order_ref(&operation.order_ref),
-            NodeKey::Transfer(sched_core::TransferRef::PlannedOrder(id)) => {
+            NodeKey::Transfer(TransferRef::PlannedOrder(id)) => {
                 WorkRef::from_order_ref(&sched_core::OrderRef::PlannedOrder(id.clone()))
             }
-            NodeKey::Transfer(_) => None,
+            NodeKey::Transfer(transfer) => {
+                let id = TransferId::from_transfer_ref(transfer);
+                let row = id.and_then(|id| self.world.ordered().get(&id));
+                return row.map(|row| self.lag(&row.node)).ok_or_else(|| {
+                    error::invalid_plan(format!("the factory has no {supplier:?}"))
+                });
+            }
         };
         let node = match work {
             Some(WorkRef::Job(id)) => self.world.jobs().get(&id).map(|job| &job.node),
@@ -428,6 +466,21 @@ impl SchedInput<'_, '_> {
         node.map(|node| self.lag(node))
             .ok_or_else(|| error::invalid_plan(format!("the factory has no {supplier:?}")))
     }
+}
+
+/// A transfer that has not left, with its planned dates.
+struct Trip<'a> {
+    transfer_ref: TransferRef,
+    durable_key: String,
+    node: &'a PoolNodeKey,
+    quantity: Decimal,
+    origin: &'a mrp_core::ExtKey,
+    release_date: chrono::NaiveDate,
+    receipt_date: chrono::NaiveDate,
+}
+
+fn no_trip(durable_key: &str) -> SimError {
+    error::invalid_plan(format!("{durable_key} has no trip"))
 }
 
 fn has_progress(job: &Job) -> bool {

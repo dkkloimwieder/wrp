@@ -23,7 +23,7 @@ use sim_core::ids::{PegSupply, PurchaseId, SupplyKey};
 use sim_core::input::{PlanningInputs, SalesDetails};
 use sim_core::planner::NoWatch;
 use sim_core::random::Trial;
-use sim_core::settings::{Events, Range};
+use sim_core::settings::{Events, LateVariant, Range};
 use sim_core::world::{Opening, OperationStatus};
 
 const ALL_DAY: &[(i64, i64)] = &[(0, DAY_S)];
@@ -314,6 +314,56 @@ fn part_use_follows_the_units_and_phantoms_without_the_allowance() {
         let all: Decimal = run.log.taken.iter().flat_map(|t| &t.2).map(|t| t.1).sum();
         assert_eq!(all, decimal(used), "{factor:?} {parts:?}");
     }
+}
+
+#[test]
+fn an_ordered_transfer_keeps_its_identifier_and_its_dates_until_its_goods_come() {
+    let mut b = PlantBuilder::new(60);
+    let west = b.item("P");
+    let site = b.site(&[], 0);
+    let east = b.catalog.item_at("P", &site);
+    b.catalog.transfer(&west, &site, 2);
+    b.catalog.buy(&east, 1);
+    let plant = b.build(Opening {
+        sales: vec![sale("1", &west, 6, 4)],
+        ..Opening::default()
+    });
+    // The goods arrive at the origin on day 5 and not on day 2.
+    let events = random(&Events {
+        late_purchases: Some(LateVariant {
+            percent: Decimal::ONE_HUNDRED,
+            days: Range::normal(units(3), units(3)),
+        }),
+        ..Events::default()
+    });
+    let run = plant.run(&Options {
+        days: 10,
+        events: Some(&events),
+        ..Options::default()
+    });
+    let (ordered, id) = run.log.ordered[0];
+    assert_eq!(ordered, hour(2, 0));
+    for day in 3..=6 {
+        let input = &run.plan_of(day).input;
+        let row = input.supplies.iter().find(|row| row.id == id.key());
+        let row = row.unwrap();
+        assert_eq!((&row.node, row.remaining_qty), (&west, units(6)));
+        let line = DemandRef::TransferOrderLine(id.key());
+        let goods = input.demands.iter().find(|row| row.demand == line);
+        if day <= 5 {
+            let goods = goods.unwrap();
+            assert_eq!(row.supply_type, SupplyType::TransferAwaitingDispatch);
+            assert_eq!(row.start_date, Some(date(2)));
+            assert_eq!(goods.node, east);
+            // The planned departure never changes.
+            assert_eq!((goods.need_date, goods.quantity), (date(2), units(6)));
+        } else {
+            assert_eq!(row.supply_type, SupplyType::TransferInTransit);
+            assert_eq!(goods, None);
+        }
+    }
+    assert_eq!(run.log.dispatched[0].0, hour(5, 0));
+    assert_eq!(run.shipped(0), Some(hour(7, 0)));
 }
 
 #[test]

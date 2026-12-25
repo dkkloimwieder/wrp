@@ -185,6 +185,9 @@ fn consumer_of(
         NeedKey::PlannedTransfer(id, _) => {
             return Ok(Some(Consumer::Transfer(transfer_ref(id))));
         }
+        NeedKey::Transfer(id, _) => {
+            return Ok(Some(Consumer::Transfer(id.transfer_ref())));
+        }
         NeedKey::Sale(..) | NeedKey::Other(_) => return Ok(None),
     };
     let step = shop.step(revision, operation)?;
@@ -204,6 +207,9 @@ fn supply_of(supply: SupplyKey, world: &World) -> Supply {
         },
         SupplyKey::Job(id) if world.jobs().contains_key(&id) => {
             Supply::Order(WorkRef::Job(id).order_ref())
+        }
+        SupplyKey::Transfer(id) if world.ordered().contains_key(&id) => {
+            Supply::Transfer(id.transfer_ref())
         }
         SupplyKey::Job(_) | SupplyKey::Purchase(_) | SupplyKey::Transfer(_) => Supply::External,
     }

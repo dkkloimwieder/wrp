@@ -107,6 +107,28 @@ pub struct Purchase {
     pub arrival_date: NaiveDate,
 }
 
+/// A transfer that is ordered but has not left its origin.
+///
+/// The next plan cannot change it. Its goods at the origin are needs of
+/// [Assignments], so a plan can still give it other units.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderedTransfer {
+    /// Place among the real transfers of this item between both sites, from one.
+    pub count: u32,
+    /// Source of the plan.
+    pub item_source_id: ExtKey,
+    /// Site that sends the goods.
+    pub origin_site_location_id: ExtKey,
+    /// Item, site and pool that get the goods.
+    pub node: Arc<PoolNodeKey>,
+    /// Units to send.
+    pub quantity: Decimal,
+    /// Planned departure, which never changes.
+    pub release_date: NaiveDate,
+    /// Planned receipt before goods processing, which never changes.
+    pub receipt_date: NaiveDate,
+}
+
 /// A transfer on its way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transfer {
@@ -311,6 +333,7 @@ pub struct World {
     assignments: Assignments,
     lots: BTreeMap<PlannedOrderId, PlannedLot>,
     purchases: BTreeMap<PurchaseId, Purchase>,
+    ordered: BTreeMap<TransferId, OrderedTransfer>,
     transfers: BTreeMap<TransferId, Transfer>,
     jobs: BTreeMap<JobId, Job>,
     processing: BTreeMap<SupplyKey, ProcessingLot>,
@@ -397,6 +420,7 @@ impl World {
             assignments: Assignments::default(),
             lots: BTreeMap::new(),
             purchases: open,
+            ordered: BTreeMap::new(),
             transfers: BTreeMap::new(),
             jobs: BTreeMap::new(),
             processing: BTreeMap::new(),
@@ -435,6 +459,11 @@ impl World {
     /// Returns the purchases whose goods have not arrived.
     pub fn purchases(&self) -> &BTreeMap<PurchaseId, Purchase> {
         &self.purchases
+    }
+
+    /// Returns the ordered transfers that have not left.
+    pub fn ordered(&self) -> &BTreeMap<TransferId, OrderedTransfer> {
+        &self.ordered
     }
 
     /// Returns the transfers on their way.
@@ -552,6 +581,10 @@ impl World {
                 lot.order_type == OrderType::Transfer
                     && (lot.node.item_id != node.item_id || lot.quantity == quantity)
             }),
+            NeedKey::Transfer(id, _) => self.ordered.get(&id).is_some_and(|row| {
+                row.origin_site_location_id == node.site_location_id
+                    && (row.node.item_id != node.item_id || row.quantity == quantity)
+            }),
             NeedKey::Sale(sale, _) => self.sales.get(sale.0).is_some_and(|sale| {
                 sale.shipped_at.is_none()
                     && (sale.order.node != *node || sale.order.quantity == quantity)
@@ -588,7 +621,11 @@ impl World {
             SupplyKey::Planned(id) => self.lots.get(&id).map(|row| (&row.node, row.quantity)),
             SupplyKey::Purchase(id) => self.purchases.get(&id).map(|row| (&row.node, row.quantity)),
             SupplyKey::Job(id) => self.jobs.get(&id).map(|row| (&row.node, row.quantity)),
-            SupplyKey::Transfer(id) => self.transfers.get(&id).map(|row| (&row.node, row.quantity)),
+            SupplyKey::Transfer(id) => {
+                let ordered = self.ordered.get(&id).map(|row| (&row.node, row.quantity));
+                let moving = self.transfers.get(&id);
+                ordered.or_else(|| moving.map(|row| (&row.node, row.quantity)))
+            }
         }
     }
 
@@ -694,12 +731,15 @@ impl World {
             .can_take(&self.stock, &self.parts(work, operation, scope))
     }
 
-    /// Places a planned purchase. The goods arrive on the promised date.
+    /// Places a planned purchase on this date. The goods arrive on the promised date.
+    ///
+    /// The promised date is the planned receipt, also if the purchase goes out before its
+    /// release date together with its group.
     ///
     /// # Panics
     ///
     /// Panics if the current plan has no such purchase.
-    pub fn place_purchase(&mut self, lot: PlannedOrderId) -> PurchaseId {
+    pub fn place_purchase(&mut self, lot: PlannedOrderId, issue_date: NaiveDate) -> PurchaseId {
         let id = PurchaseId(self.counters.next());
         let row = self.take_lot(lot, OrderType::Purchase);
         self.assignments
@@ -713,7 +753,7 @@ impl World {
                 vendor_id: row.vendor_id,
                 quantity: row.quantity,
                 received_qty: Decimal::ZERO,
-                issue_date: Some(row.release_date),
+                issue_date: Some(issue_date),
                 promised_date: row.receipt_date,
                 arrival_date: row.receipt_date,
             },
@@ -802,10 +842,54 @@ impl World {
         Ok(lot)
     }
 
-    /// Whether all goods of a planned transfer are at the origin, reserved for it or free.
+    /// Whether a planned transfer can become real.
     ///
-    /// An item that is a phantom at the origin leaves as its parts. A transfer
-    /// without a need cannot leave, because nobody knows its parts.
+    /// A transfer without a need could never leave, because nobody knows its parts. It
+    /// stays in the plan.
+    pub fn can_order(&self, lot: PlannedOrderId) -> bool {
+        !self.assignments.of_planned_transfer(lot).is_empty()
+    }
+
+    /// Orders a planned transfer. It takes no goods until it leaves.
+    ///
+    /// The transfer keeps the claims of the lot, also those at the origin.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [Self::can_order] is false.
+    pub fn order_transfer(&mut self, lot: PlannedOrderId) -> TransferId {
+        let id = TransferId(self.counters.next());
+        let row = self.take_lot(lot, OrderType::Transfer);
+        let mut origin = None;
+        for (index, (key, _)) in (0..).zip(self.assignments.of_planned_transfer(lot)) {
+            let node = found(self.assignments.need(key), "need", key).node();
+            // MRP plans all parts at the source site of the transfer.
+            origin.get_or_insert_with(|| node.site_location_id.clone());
+            self.assignments
+                .rename_need(key, NeedKey::Transfer(id, index));
+        }
+        let origin = found(origin, "origin of", lot);
+        self.assignments
+            .rename_supply(SupplyKey::Planned(lot), SupplyKey::Transfer(id));
+        let lane = (item_site(&row.node), origin.clone());
+        self.ordered.insert(
+            id,
+            OrderedTransfer {
+                count: count(&mut self.counters.transfers, lane),
+                item_source_id: row.item_source_id,
+                origin_site_location_id: origin,
+                node: row.node,
+                quantity: row.quantity,
+                release_date: row.release_date,
+                receipt_date: row.receipt_date,
+            },
+        );
+        id
+    }
+
+    /// Whether all goods of an ordered transfer are at the origin, reserved for it or free.
+    ///
+    /// An item that is a phantom at the origin leaves as its parts.
     ///
     /// # Errors
     ///
@@ -813,14 +897,14 @@ impl World {
     ///
     /// # Panics
     ///
-    /// Panics if the current plan has no such transfer.
-    pub fn can_dispatch(&self, lot: PlannedOrderId) -> Result<bool, SimError> {
-        found(self.lots.get(&lot), "planned lot", lot);
-        let needs = self.assignments.of_transfer(lot);
+    /// Panics if the transfer does not exist or has left.
+    pub fn can_dispatch(&self, id: TransferId) -> Result<bool, SimError> {
+        found(self.ordered.get(&id), "ordered transfer", id);
+        let needs = self.assignments.of_transfer(id);
         Ok(!needs.is_empty() && self.assignments.can_take(&self.stock, &needs)?)
     }
 
-    /// Sends a planned transfer, which then arrives at the promised time.
+    /// Sends an ordered transfer, which then arrives at the promised time.
     ///
     /// The function gives the value of units that leave a node.
     ///
@@ -833,36 +917,25 @@ impl World {
     /// Panics if [Self::can_dispatch] is false.
     pub fn dispatch(
         &mut self,
-        lot: PlannedOrderId,
+        id: TransferId,
         trip: sched_core::Trip,
         mut value: impl FnMut(&PoolNodeKey, Decimal) -> Result<Decimal, SimError>,
-    ) -> Result<TransferId, SimError> {
-        assert!(
-            self.can_dispatch(lot)?,
-            "the goods of {lot:?} are not there"
-        );
-        let id = TransferId(self.counters.next());
-        let row = self.take_lot(lot, OrderType::Transfer);
+    ) -> Result<(), SimError> {
+        assert!(self.can_dispatch(id)?, "the goods of {id:?} are not there");
+        let row = found(self.ordered.remove(&id), "ordered transfer", id);
         let mut total = Decimal::ZERO;
-        let mut origin = None;
-        for (key, quantity) in self.assignments.of_transfer(lot) {
+        for (key, quantity) in self.assignments.of_transfer(id) {
             let node = found(self.assignments.need(key), "need", key).shared_node();
             total = add(total, value(&node, quantity)?)?;
             self.assignments
                 .take(&mut self.stock, key, Issue::Send, quantity)?;
-            // MRP plans all parts at the source site of the transfer.
-            origin.get_or_insert_with(|| node.site_location_id.clone());
         }
-        let origin = found(origin, "origin of", lot);
-        self.assignments
-            .rename_supply(SupplyKey::Planned(lot), SupplyKey::Transfer(id));
-        let lane = (item_site(&row.node), origin.clone());
         self.transfers.insert(
             id,
             Transfer {
-                count: count(&mut self.counters.transfers, lane),
+                count: row.count,
                 item_source_id: row.item_source_id,
-                origin_site_location_id: origin,
+                origin_site_location_id: row.origin_site_location_id,
                 node: row.node,
                 quantity: row.quantity,
                 dispatched_at: trip.dispatch_at,
@@ -871,7 +944,7 @@ impl World {
                 value: total,
             },
         );
-        Ok(id)
+        Ok(())
     }
 
     /// Changes the promised and the real arrival of a transfer.

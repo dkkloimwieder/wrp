@@ -14,7 +14,7 @@ use sched_core::{
 
 use crate::calendar::Horizon;
 use crate::events::{StationStops, station_stop};
-use crate::ids::WorkRef;
+use crate::ids::{TransferId, WorkRef};
 use crate::random::Trial;
 use crate::world::{OperationRun, WorkSegment, World};
 use crate::{SimError, error};
@@ -45,11 +45,11 @@ pub struct ScheduledWork {
     pub end_at: SchedTime,
 }
 
-/// One planned transfer with its place in the schedule.
+/// One ordered transfer with its place in the schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduledDispatch {
-    /// Transfer in the plan.
-    pub lot: PlannedOrderId,
+    /// Transfer that waits for its departure.
+    pub transfer: TransferId,
     /// Site that sends the goods.
     pub origin: ExtKey,
     /// Calendar days in transit.
@@ -120,12 +120,17 @@ impl Schedule {
         let mut transfers = Vec::with_capacity(result.transfers.len());
         for row in &result.transfers {
             let Some(at) = row.dispatch_at else { continue };
+            // The next plan can still change a planned transfer, so it does not leave.
+            if matches!(row.transfer_ref, TransferRef::PlannedOrder(_)) {
+                continue;
+            }
+            let transfer = TransferId::from_transfer_ref(&row.transfer_ref);
             let input = trips.get(&row.transfer_ref);
-            let (Some(lot), Some(input)) = (planned_transfer(&row.transfer_ref), input) else {
+            let (Some(transfer), Some(input)) = (transfer, input) else {
                 return Err(unknown(&row.transfer_ref));
             };
             transfers.push(ScheduledDispatch {
-                lot,
+                transfer,
                 origin: input.src_site_location_id.clone(),
                 transit_days: input.transit_days,
                 dispatch_at: horizon.absolute(at)?,
@@ -145,17 +150,6 @@ impl Schedule {
             transfers,
             earliest_starts,
         })
-    }
-}
-
-// Planned transfers and planned lots have the same form of identifier.
-fn planned_transfer(transfer: &TransferRef) -> Option<PlannedOrderId> {
-    let TransferRef::PlannedOrder(id) = transfer else {
-        return None;
-    };
-    match WorkRef::from_order_ref(&sched_core::OrderRef::PlannedOrder(id.clone()))? {
-        WorkRef::Planned(id) => Some(id),
-        WorkRef::Job(_) => None,
     }
 }
 

@@ -34,6 +34,7 @@ use sim_core::ids::{JobId, PurchaseId, SaleId, SupplyKey, TransferId};
 use sim_core::input::{Case, CaseStart, ConditionStart, FactoryData, PlanningInputs, StartData};
 use sim_core::item_settings::ItemContext;
 use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
+use sim_core::release::ReleaseRule;
 use sim_core::settings::{Policy, RunSettings};
 use sim_core::stations::Schedule;
 use sim_core::world::{
@@ -337,6 +338,7 @@ impl Plant {
             .filter(|day| (day % options.replan_days).is_multiple_of(schedule_days))
             .map(date);
         let schedule_dates: Vec<_> = schedule_dates.collect();
+        let release = ReleaseRule::new(&policy_of(options), &self.catalog);
         simulate(
             &Factory {
                 clock: &self.clock,
@@ -346,6 +348,7 @@ impl Plant {
             },
             &TrialPlan {
                 scope: options.scope,
+                release: &release,
                 replan_dates: &replan_dates,
                 schedule_dates: &schedule_dates,
                 counted_from: date(0),
@@ -396,14 +399,7 @@ impl Plant {
                 names: self.names.clone(),
                 pools: BTreeMap::from([(ExtKey("common".into()), "COMMON".into())]),
             },
-            policy: Policy {
-                display_horizon_days: DISPLAY_DAYS,
-                replan_days: options.replan_days,
-                schedule_days: options.schedule_days,
-                material_scope: options.scope,
-                max_days_early: options.max_days_early,
-                ..Policy::new("base")
-            },
+            policy: policy_of(options),
         }
     }
 
@@ -538,6 +534,17 @@ impl Plant {
             context: ItemContext::default(),
             warnings: Vec::new(),
         }
+    }
+}
+
+fn policy_of(options: &Options<'_>) -> Policy {
+    Policy {
+        display_horizon_days: DISPLAY_DAYS,
+        replan_days: options.replan_days,
+        schedule_days: options.schedule_days,
+        material_scope: options.scope,
+        max_days_early: options.max_days_early,
+        ..Policy::new("base")
     }
 }
 
@@ -713,7 +720,8 @@ pub struct Log {
     pub lots: BTreeMap<JobId, (SchedTime, PlannedOrderId)>,
     pub plans: Vec<SchedTime>,
     pub started: Vec<Started>,
-    pub dispatched: Vec<(SchedTime, PlannedOrderId, TransferId, Trip)>,
+    pub ordered: Vec<(SchedTime, TransferId)>,
+    pub dispatched: Vec<(SchedTime, TransferId, Trip)>,
     /// Time, order, usable time, node and units of each receipt.
     pub arrived: Vec<(SchedTime, SupplyKey, SchedTime, PoolNodeKey, Decimal)>,
     /// Units that left their site.
@@ -751,8 +759,9 @@ impl Observer for Log {
         &mut self,
         world: &mut World,
         lot: PlannedOrderId,
+        issue_date: NaiveDate,
     ) -> Result<PurchaseId, SimError> {
-        let id = NoObserver.place_purchase(world, lot)?;
+        let id = NoObserver.place_purchase(world, lot, issue_date)?;
         self.placed.push((self.now(), id));
         Ok(id)
     }
@@ -771,21 +780,26 @@ impl Observer for Log {
         Ok(row)
     }
 
-    fn dispatch(
+    fn order_transfer(
         &mut self,
         world: &mut World,
         lot: PlannedOrderId,
-        trip: Trip,
     ) -> Result<TransferId, SimError> {
-        let id = NoObserver.dispatch(world, lot, trip)?;
+        let id = NoObserver.order_transfer(world, lot)?;
+        self.ordered.push((self.now(), id));
+        Ok(id)
+    }
+
+    fn dispatch(&mut self, world: &mut World, id: TransferId, trip: Trip) -> Result<(), SimError> {
+        NoObserver.dispatch(world, id, trip)?;
         let row = &world.transfers()[&id];
         let origin = PoolNodeKey {
             site_location_id: row.origin_site_location_id.clone(),
             ..PoolNodeKey::clone(&row.node)
         };
         self.sent.push((origin, row.quantity));
-        self.dispatched.push((self.now(), lot, id, trip));
-        Ok(id)
+        self.dispatched.push((self.now(), id, trip));
+        Ok(())
     }
 
     fn receive_transfer(

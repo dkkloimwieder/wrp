@@ -15,7 +15,7 @@ use sim_core::assign::NewPlan;
 use sim_core::basis::{CostBasis, Period, StationCalendar};
 use sim_core::calendar::SimClock;
 use sim_core::charts::{ChartInput, ChartPlan, SalesLineOwner};
-use sim_core::fixture::{clock, lot, need, part, settings};
+use sim_core::fixture::{clock, date, lot, need, part, settings};
 use sim_core::ids::{JobId, NeedKey, SaleId, SupplyKey, TransferId, WorkRef};
 use sim_core::input::Case;
 use sim_core::ledger::{Ledger, TrialResult};
@@ -418,7 +418,7 @@ impl<'a> Factory<'a> {
             lots: vec![row],
             ..NewPlan::default()
         });
-        let id = self.world.place_purchase(id);
+        let id = self.world.place_purchase(id, date(0));
         let now = SchedTime(self.now);
         self.ledger
             .receive_purchase(&mut self.world, id, now)
@@ -447,7 +447,8 @@ impl<'a> Factory<'a> {
             dispatch_at: SchedTime(self.now),
             arrival_at: SchedTime(self.now + HOUR),
         };
-        let id = self.ledger.dispatch(&mut self.world, id, trip).unwrap();
+        let id = self.world.order_transfer(id);
+        self.ledger.dispatch(&mut self.world, id, trip).unwrap();
         self.check();
         id
     }

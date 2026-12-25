@@ -35,6 +35,7 @@ pub mod world;
 
 pub mod events;
 pub mod random;
+pub mod release;
 pub mod report;
 pub mod result;
 

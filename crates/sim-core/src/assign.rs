@@ -10,13 +10,13 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use mrp_core::{
-    CompactPlanningResult, DemandRef, ExtKey, OrderType, PlannedOrderId, PlannedOrderView,
-    PoolNodeKey, ReqId, RequirementView,
+    CompactPlanningResult, DemandRef, ExtKey, LotGroupId, OrderType, PlannedOrderId,
+    PlannedOrderView, PoolNodeKey, ReqId, RequirementView,
 };
 use rust_decimal::Decimal;
 use sched_core::SchedTime;
 
-use crate::ids::{NeedKey, PegSupply, SaleId, SupplyKey, job_line};
+use crate::ids::{NeedKey, PegSupply, SaleId, SupplyKey, TransferId, job_line};
 use crate::stock::{Issue, Stock, add, subtract};
 use crate::world::World;
 use crate::{SimError, error};
@@ -108,10 +108,15 @@ impl Assignments {
     }
 
     /// Returns the open needs of a planned transfer with their open units.
-    pub(crate) fn of_transfer(&self, lot: PlannedOrderId) -> Vec<(NeedKey, Decimal)> {
+    pub(crate) fn of_planned_transfer(&self, lot: PlannedOrderId) -> Vec<(NeedKey, Decimal)> {
         self.open_units(
             NeedKey::PlannedTransfer(lot, 0)..=NeedKey::PlannedTransfer(lot, usize::MAX),
         )
+    }
+
+    /// Returns the open needs of an ordered transfer with their open units.
+    pub(crate) fn of_transfer(&self, id: TransferId) -> Vec<(NeedKey, Decimal)> {
+        self.open_units(NeedKey::Transfer(id, 0)..=NeedKey::Transfer(id, usize::MAX))
     }
 
     fn open_units(&self, keys: RangeInclusive<NeedKey>) -> Vec<(NeedKey, Decimal)> {
@@ -322,7 +327,7 @@ impl Assignments {
         Ok(())
     }
 
-    /// Gives a need its new key when a planned lot becomes a job.
+    /// Gives a need its new key when a planned order becomes real.
     pub(crate) fn rename_need(&mut self, old: NeedKey, new: NeedKey) {
         let Some(need) = self.needs.remove(&old) else {
             missing(old);
@@ -457,7 +462,7 @@ pub struct PlannedLot {
     pub start_qty: Decimal,
     /// Good units planned.
     pub quantity: Decimal,
-    /// Date on which a purchase is placed.
+    /// Date on which the work starts, the purchase is placed or the transfer leaves.
     pub release_date: NaiveDate,
     /// Planned receipt before goods processing.
     pub receipt_date: NaiveDate,
@@ -465,6 +470,9 @@ pub struct PlannedLot {
     pub available_date: NaiveDate,
     /// Date on which the units are usable if all parts come as MRP expects. Absent if nobody knows it.
     pub projected_date: Option<NaiveDate>,
+    /// Number of the group of the lot. All lots of a group become real together.
+    /// Absent means that the lot is alone.
+    pub group: Option<LotGroupId>,
     /// Position in the lots of one split, from one. It gives equal lots their order in the scheduler.
     pub split_index: u32,
     /// Required release date of a past due work order.
@@ -583,6 +591,7 @@ pub fn read_plan(
             receipt_date: order.receipt_date,
             available_date: order.available_date,
             projected_date: order.projected_available_date,
+            group: plan.lot_group_id(order.id),
             split_index: order.split_index,
             past_due_release: (work && order.past_due).then_some(order.required_release_date),
             due_at: if work { Some(due_at(&order)?) } else { None },
@@ -605,6 +614,7 @@ pub fn read_plan(
     // A phantom gives one demand several leaves.
     let mut sale_items = BTreeMap::<SaleId, usize>::new();
     let mut transfer_items = BTreeMap::<PlannedOrderId, usize>::new();
+    let mut ordered_items = BTreeMap::<TransferId, usize>::new();
     let mut needs = Vec::new();
     for (index, row) in plan.requirements().enumerate() {
         // A phantom without parts has no children, no pegs and nothing uncovered.
@@ -632,9 +642,11 @@ pub fn read_plan(
                 NeedKey::Sale(sale, next_item(&mut sale_items, sale))
             }
             DemandRef::Forecast(_) => NeedKey::Other(row.id),
-            DemandRef::TransferOrderLine(_) | DemandRef::FirmPlannedOrderLine(_) => {
-                return Err(unknown());
+            DemandRef::TransferOrderLine(id) => {
+                let id = TransferId::from_key(id).ok_or_else(unknown)?;
+                NeedKey::Transfer(id, next_item(&mut ordered_items, id))
             }
+            DemandRef::FirmPlannedOrderLine(_) => return Err(unknown()),
         };
         keys[index] = Some(key);
         needs.push(NeedRow {

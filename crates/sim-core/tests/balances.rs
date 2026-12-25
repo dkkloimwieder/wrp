@@ -12,7 +12,7 @@ use sched_core::material::MaterialScope;
 use sched_core::{ExtKey, SchedTime, Trip};
 use sim_core::SimError;
 use sim_core::assign::{NewPlan, PlannedLot};
-use sim_core::fixture::{lot, midnight, need, node, part, peg, purchase, run, sale};
+use sim_core::fixture::{date, lot, midnight, need, node, part, peg, purchase, run, sale};
 use sim_core::ids::{NeedKey, PegSupply, SaleId, SupplyKey, WorkRef};
 use sim_core::stock::Flows;
 use sim_core::world::{Opening, OperationStatus, QueuedOperation, World};
@@ -93,7 +93,14 @@ fn random_plan(world: &World, choices: &mut Choices) -> NewPlan {
             ));
         }
     }
-    let mut ranks: Vec<u64> = (1..=40).collect();
+    for (id, row) in world.ordered() {
+        let origin = PoolNodeKey {
+            site_location_id: row.origin_site_location_id.clone(),
+            ..PoolNodeKey::clone(&row.node)
+        };
+        wanted.push((NeedKey::Transfer(*id, 0), origin, row.quantity));
+    }
+    let mut ranks: Vec<u64> = (1..=60).collect();
     choices.shuffle(&mut ranks);
     let mut rank = move || ranks.pop().unwrap();
     let mut plan = NewPlan::default();
@@ -145,6 +152,9 @@ fn random_plan(world: &World, choices: &mut Choices) -> NewPlan {
     }
     for (id, row) in world.purchases() {
         coming(SupplyKey::Purchase(*id), &row.node, row.quantity);
+    }
+    for (id, row) in world.ordered() {
+        coming(SupplyKey::Transfer(*id), &row.node, row.quantity);
     }
     for (id, row) in world.transfers() {
         coming(SupplyKey::Transfer(*id), &row.node, row.quantity);
@@ -291,7 +301,7 @@ fn step(
         }
         2 => {
             if let Some(id) = choices.pick(&lots_of(world, OrderType::Purchase)) {
-                world.place_purchase(id);
+                world.place_purchase(id, date(0));
             }
         }
         3 => {
@@ -326,11 +336,25 @@ fn step(
             }
         }
         5 => {
-            if let Some(id) = choices.pick(&lots_of(world, OrderType::Transfer))
-                && world.can_dispatch(id).unwrap()
+            // Order one and send one, which can be the same.
+            if let Some(lot) = choices.pick(&lots_of(world, OrderType::Transfer)) {
+                assert!(world.can_order(lot));
+                let real = world.order_transfer(lot);
+                let after = reserved(world);
+                for item in [0, 1] {
+                    let old = NeedKey::PlannedTransfer(lot, item);
+                    // The need has another key and the same units.
+                    let new = after.get(&NeedKey::Transfer(real, item));
+                    prop_assert_eq!(before.get(&old), new);
+                    served.insert(old);
+                }
+            }
+            let ids: Vec<_> = world.ordered().keys().copied().collect();
+            if let Some(real) = choices.pick(&ids)
+                && world.can_dispatch(real).unwrap()
             {
                 let mut sent = Vec::new();
-                for key in [0, 1].map(|item| NeedKey::PlannedTransfer(id, item)) {
+                for key in [0, 1].map(|item| NeedKey::Transfer(real, item)) {
                     if let Some(need) = world.assignments().need(key) {
                         sent.push((need.node().clone(), need.open()));
                         served.insert(key);
@@ -340,7 +364,7 @@ fn step(
                     dispatch_at: midnight(0),
                     arrival_at: midnight(1),
                 };
-                let real = world.dispatch(id, trip, value).unwrap();
+                world.dispatch(real, trip, value).unwrap();
                 let row = &world.transfers()[&real];
                 let units: Decimal = sent.iter().map(|(_, quantity)| *quantity).sum();
                 prop_assert_eq!(row.value, units * Decimal::TWO);

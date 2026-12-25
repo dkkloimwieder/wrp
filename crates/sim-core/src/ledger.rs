@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
-use mrp_core::{PlannedOrderId, PoolNodeKey};
+use mrp_core::PoolNodeKey;
 use rust_decimal::Decimal;
 use sched_core::{SchedTime, Trip, material::MaterialScope};
 
@@ -418,7 +418,7 @@ impl<'a> Ledger<'a> {
         Ok(purchase)
     }
 
-    /// Sends a planned transfer, which carries the average cost of its goods.
+    /// Sends an ordered transfer, which carries the average cost of its goods.
     ///
     /// # Errors
     ///
@@ -430,13 +430,12 @@ impl<'a> Ledger<'a> {
     pub fn dispatch(
         &mut self,
         world: &mut World,
-        lot: PlannedOrderId,
+        id: TransferId,
         trip: Trip,
-    ) -> Result<TransferId, SimError> {
-        let id = world.dispatch(lot, trip, |node, units| self.take(node, units))?;
+    ) -> Result<(), SimError> {
+        world.dispatch(id, trip, |node, units| self.take(node, units))?;
         let transfer = &world.transfers()[&id];
-        self.hold(Holding::Transit, &transfer.node, transfer.quantity)?;
-        Ok(id)
+        self.hold(Holding::Transit, &transfer.node, transfer.quantity)
     }
 
     /// Receives a transfer with its value.
@@ -891,13 +890,8 @@ impl Observer for Ledger<'_> {
         Ledger::receive_purchase(self, world, id, usable_at)
     }
 
-    fn dispatch(
-        &mut self,
-        world: &mut World,
-        lot: PlannedOrderId,
-        trip: Trip,
-    ) -> Result<TransferId, SimError> {
-        Ledger::dispatch(self, world, lot, trip)
+    fn dispatch(&mut self, world: &mut World, id: TransferId, trip: Trip) -> Result<(), SimError> {
+        Ledger::dispatch(self, world, id, trip)
     }
 
     fn receive_transfer(

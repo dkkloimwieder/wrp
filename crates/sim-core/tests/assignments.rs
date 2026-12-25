@@ -485,9 +485,11 @@ fn a_transfer_of_a_phantom_sends_every_part_together() {
         panic!("one transfer, got {:?}", world.lots())
     };
     assert_eq!(world.lots()[&lot].order_type, OrderType::Transfer);
-    assert!(!world.can_dispatch(lot).unwrap());
+    let real = world.order_transfer(lot);
+    world.check();
+    assert!(!world.can_dispatch(real).unwrap());
     arrive(&mut world, 1, midnight(1));
-    assert!(world.can_dispatch(lot).unwrap());
+    assert!(world.can_dispatch(real).unwrap());
 
     let trip = Trip {
         dispatch_at: midnight(1),
@@ -496,7 +498,7 @@ fn a_transfer_of_a_phantom_sends_every_part_together() {
     let value = |node: &PoolNodeKey, quantity: Decimal| {
         Ok(quantity * units(if *node == bolt { 3 } else { 5 }))
     };
-    let real = world.dispatch(lot, trip, value).unwrap();
+    world.dispatch(real, trip, value).unwrap();
     world.check();
     let row = &world.transfers()[&real];
     assert_eq!(row.origin_site_location_id, origin);
@@ -619,19 +621,23 @@ fn a_transfer_leaves_once_and_brings_its_value() {
             pegs: vec![peg(sold, supply, 6), peg(sent, PegSupply::Stock, 6)],
         })
         .unwrap();
-    assert!(world.can_dispatch(id).unwrap());
+    let real = world.order_transfer(id);
+    world.check();
+    assert_eq!(real, TransferId(1));
+    assert_eq!(world.stock().balance(&west).reserved(), units(6));
+    assert!(world.can_dispatch(real).unwrap());
     let trip = Trip {
         dispatch_at: midnight(0),
         arrival_at: midnight(2),
     };
-    let real = world
-        .dispatch(id, trip, |from, quantity| {
+    world
+        .dispatch(real, trip, |from, quantity| {
             assert_eq!(*from, west);
             Ok(quantity * units(3))
         })
         .unwrap();
     world.check();
-    assert_eq!(real, TransferId(1));
+    assert!(world.ordered().is_empty());
     assert_eq!(world.stock().balance(&west).usable(), units(2));
     assert_eq!(world.stock().balance(&east).processing(), units(0));
     let on_the_way = &world.transfers()[&real];
@@ -875,8 +881,8 @@ fn numbers_are_unique_and_sort_by_creation() {
         })
         .unwrap();
     assert_eq!(world.create_job(ids[1]), JobId(3));
-    assert_eq!(world.place_purchase(ids[0]), PurchaseId(4));
-    assert_eq!(world.place_purchase(ids[2]), PurchaseId(5));
+    assert_eq!(world.place_purchase(ids[0], date(0)), PurchaseId(4));
+    assert_eq!(world.place_purchase(ids[2], date(0)), PurchaseId(5));
     let counts: Vec<_> = world.purchases().values().map(|p| p.count).collect();
     assert_eq!(counts, [1, 2, 3, 1]);
     assert_eq!(world.jobs()[&JobId(3)].count, 1);

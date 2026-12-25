@@ -7,7 +7,7 @@
 use std::fmt;
 
 use mrp_core::{DemandRef, ExtKey, PlannedOrderId, ReqId, SupplyRef, SupplyType};
-use sched_core::OrderRef;
+use sched_core::{OrderRef, TransferRef};
 
 macro_rules! numbers {
     ($($(#[$doc:meta])* $name:ident;)+) => {$(
@@ -43,7 +43,7 @@ numbers! {
     JobId;
     /// A purchase that is placed or was open at the start.
     PurchaseId;
-    /// A transfer that has left its origin.
+    /// A transfer that is ordered, or that has left its origin.
     TransferId;
 }
 
@@ -94,6 +94,24 @@ impl PurchaseId {
 }
 
 impl TransferId {
+    /// Returns the reference of this transfer in the scheduler.
+    pub fn transfer_ref(self) -> TransferRef {
+        TransferRef::TransferOrderLine(sched_core::ExtKey(self.to_string()))
+    }
+
+    /// Returns the sort key of this transfer in the scheduler.
+    pub fn work_key(self) -> String {
+        format!("transfer:TO-{self}")
+    }
+
+    /// Reads the transfer back from [Self::transfer_ref].
+    pub fn from_transfer_ref(transfer: &TransferRef) -> Option<Self> {
+        match transfer {
+            TransferRef::TransferOrderLine(key) => number(&key.0).map(Self),
+            _ => None,
+        }
+    }
+
     /// Returns the sort key of this transfer in MRP.
     pub fn durable_key(self) -> String {
         format!("order:{self}/{:010}", 1)
@@ -131,6 +149,13 @@ pub enum NeedKey {
         /// Position of the item. Only an item that is a phantom at the origin has more than one.
         usize,
     ),
+    /// One item that an ordered transfer takes from its origin.
+    Transfer(
+        /// Transfer that has not left.
+        TransferId,
+        /// Position of the item, as for a planned transfer.
+        usize,
+    ),
     /// One item of a sale.
     Sale(
         /// Sale that ships the item.
@@ -163,7 +188,7 @@ pub enum SupplyKey {
         /// Job number.
         JobId,
     ),
-    /// A transfer that has left, also while its goods are in processing.
+    /// An ordered transfer, also on its way and while its goods are in processing.
     Transfer(
         /// Transfer number.
         TransferId,
@@ -176,6 +201,7 @@ impl From<SupplyKey> for SupplyRef {
             SupplyKey::Planned(id) => return Self::Planned(id),
             SupplyKey::Purchase(id) => (SupplyType::PurchaseOrderLine, id.key()),
             SupplyKey::Job(id) => (SupplyType::WorkOrder, id.key()),
+            // An ordered transfer has another type until it leaves. Only the factory knows it.
             SupplyKey::Transfer(id) => (SupplyType::TransferInTransit, id.key()),
         };
         Self::External { supply_type, id }
@@ -203,7 +229,9 @@ impl PegSupply {
             SupplyRef::External { supply_type, id } => match supply_type {
                 SupplyType::PurchaseOrderLine => SupplyKey::Purchase(PurchaseId::from_key(id)?),
                 SupplyType::WorkOrder => SupplyKey::Job(JobId::from_key(id)?),
-                SupplyType::TransferInTransit => SupplyKey::Transfer(TransferId::from_key(id)?),
+                SupplyType::TransferInTransit | SupplyType::TransferAwaitingDispatch => {
+                    SupplyKey::Transfer(TransferId::from_key(id)?)
+                }
                 _ => return None,
             },
             _ => return None,

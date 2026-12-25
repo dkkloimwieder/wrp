@@ -13,17 +13,17 @@ use mrp_core::horizon::calculation_horizon;
 use mrp_core::schedule::{CalendarIndex, add_gr_days, working_days};
 use mrp_core::{
     DemandOccurrence, DemandRef, EnabledSupply, ExistingOrder, ExtKey, ItemSource, OpeningStock,
-    PlannedOrderView, PlanningSnapshot, PoolNodeKey, RemainingOperation, SupplyOccurrence,
-    SupplyRef, SupplyType, window,
+    PlanHistory, PlannedOrderView, PlanningSnapshot, PoolNodeKey, RemainingOperation,
+    SupplyOccurrence, SupplyRef, SupplyType, window,
 };
 use rust_decimal::Decimal;
 use sched_core::SchedTime;
 
-use crate::ids::{JobId, SupplyKey};
+use crate::ids::{JobId, SupplyKey, TransferId};
 use crate::input::{FactoryData, PlanningInputs};
 use crate::settings::Policy;
 use crate::shop::Shop;
-use crate::world::{Job, JobLine, OperationStatus, World};
+use crate::world::{Job, JobLine, OperationStatus, OrderedTransfer, World};
 use crate::{SimError, error};
 
 /// Input of MRP for one trial. Each planning day replaces only the moving rows.
@@ -73,7 +73,11 @@ impl<'a> PlanInput<'a> {
                     (key, *days)
                 })
                 .collect(),
-            snapshot: inputs.snapshot.clone(),
+            snapshot: PlanningSnapshot {
+                // MRP then returns the group of each lot.
+                history: Some(PlanHistory::default()),
+                ..inputs.snapshot.clone()
+            },
             sales: inputs.sales.clone(),
             places: Vec::new(),
             shipped: Vec::new(),
@@ -157,6 +161,9 @@ impl<'a> PlanInput<'a> {
         );
         for (id, job) in world.jobs() {
             job_parts(shop, *id, job, &mut demands)?;
+        }
+        for (id, transfer) in world.ordered() {
+            demands.push(transfer_goods(*id, transfer));
         }
         self.snapshot.demands = demands;
         if let Some(capacity) = &mut self.snapshot.capacity {
@@ -263,6 +270,7 @@ impl<'a> PlanInput<'a> {
         world: &World,
     ) -> Result<Vec<SupplyOccurrence>, SimError> {
         let count = world.purchases().len()
+            + world.ordered().len()
             + world.transfers().len()
             + world.processing().len()
             + world.jobs().len();
@@ -283,6 +291,24 @@ impl<'a> PlanInput<'a> {
                 .and_then(|id| self.inputs.vendor_calendars.get(id))
                 .cloned();
             row.vendor_id = vendor.cloned();
+            rows.push(row);
+        }
+        for (id, transfer) in world.ordered() {
+            // Late goods at the origin delay the departure. MRP must not order again.
+            let receipt_date = transfer.receipt_date.max(today);
+            let mut row = self.receipt(
+                SupplyKey::Transfer(*id),
+                id.durable_key(),
+                &transfer.node,
+                transfer.quantity,
+                receipt_date,
+                self.processing_days(&transfer.node),
+            )?;
+            row.supply_type = SupplyType::TransferAwaitingDispatch;
+            row.src_site_location_id = Some(transfer.origin_site_location_id.clone());
+            row.start_date = Some(transfer.release_date);
+            let transit = (transfer.receipt_date - transfer.release_date).num_days();
+            row.remaining_run_days = u32::try_from(transit).ok();
             rows.push(row);
         }
         for (id, transfer) in world.transfers() {
@@ -391,6 +417,26 @@ fn job_parts(
         });
     }
     Ok(())
+}
+
+// Goods that an ordered transfer still needs at its origin. MRP finds the parts of a
+// phantom, as for a planned transfer.
+fn transfer_goods(id: TransferId, transfer: &OrderedTransfer) -> DemandOccurrence {
+    DemandOccurrence {
+        durable_key: id.durable_key(),
+        demand: DemandRef::TransferOrderLine(id.key()),
+        node: PoolNodeKey {
+            site_location_id: transfer.origin_site_location_id.clone(),
+            ..PoolNodeKey::clone(&transfer.node)
+        },
+        need_date: transfer.release_date,
+        quantity: transfer.quantity,
+        fulfilled_qty: Decimal::ZERO,
+        priority: 0,
+        enables_supply: Some(EnabledSupply::TransferAwaitingDispatch(id.key())),
+        parent: None,
+        bom_operation_line_id: None,
+    }
 }
 
 fn has_units(line: &JobLine) -> bool {

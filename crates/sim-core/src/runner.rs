@@ -23,6 +23,7 @@ use crate::input::{Case, CaseStart, StartData};
 use crate::ledger::{ItemSums, Ledger, TrialResult};
 use crate::planner::{PlanWatch, PolicyPlanner, Stage};
 use crate::random::Trial;
+use crate::release::ReleaseRule;
 use crate::report::case_name;
 use crate::result::{CaseTrials, SimulationResult, TrialValues};
 use crate::settings::RunSettings;
@@ -554,6 +555,7 @@ fn run_trial(
         PolicyPlanner::new(factory, inputs, &start.horizons, known_days, policy, watch)?;
     let dates: Vec<_> = settings.replan_dates(policy).collect();
     let schedule_dates: Vec<_> = settings.schedule_dates(policy).collect();
+    let release = ReleaseRule::new(policy, &inputs.snapshot);
     let trial = Trial {
         seed: settings.seed,
         number: id.trial,
@@ -563,6 +565,7 @@ fn run_trial(
     let outside = || error::outside_clock("the end of the run");
     let plan = TrialPlan {
         scope: policy.material_scope,
+        release: &release,
         replan_dates: &dates,
         schedule_dates: &schedule_dates,
         counted_from: settings.counted_from().ok_or_else(outside)?,
