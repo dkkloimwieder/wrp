@@ -11119,7 +11119,7 @@
             ]
           },
           "scrapped_quantity": {
-            "description": "Use a decimal string to preserve precision.",
+            "description": "Units that the order lost until now, in the unit of the order. The number is the sum of the operations. Use a decimal string to preserve precision. A new row without this field gets 0. An existing row keeps its value.",
             "type": [
               "string",
               "number"
@@ -11244,7 +11244,7 @@
             ]
           },
           "scrapped_quantity": {
-            "description": "Use a decimal string to preserve precision.",
+            "description": "Units that this operation lost, in the unit of the work order and not in the unit of the operation. Use a decimal string to preserve precision. A new row without this field gets 0. An existing row keeps its value.",
             "type": [
               "string",
               "number"
@@ -23432,7 +23432,7 @@
             }
           },
           {
-            "description": "Extra share of every BOM line in percent, as a decimal number from 0 to 100 with up to four decimal places.",
+            "description": "Extra share of each BOM line with a bought component in percent, as a decimal number from 0 to 100 with up to four decimal places.",
             "in": "query",
             "name": "scrap_allowance_pct",
             "schema": {
