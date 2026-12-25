@@ -163,6 +163,8 @@ pub struct Job {
     pub release_date: NaiveDate,
     /// Planned receipt date, which never changes.
     pub receipt_date: NaiveDate,
+    /// Required release date, if the planned lot was past due.
+    pub past_due_release: Option<NaiveDate>,
     /// Due time in the scheduler, which never changes.
     pub due_at: SchedTime,
     /// Operations in route order.
@@ -963,6 +965,7 @@ impl World {
                 quantity: row.quantity,
                 release_date: row.release_date,
                 receipt_date: row.receipt_date,
+                past_due_release: row.past_due_release,
                 due_at: found(row.due_at, "due time of", lot),
                 operations,
                 lines,

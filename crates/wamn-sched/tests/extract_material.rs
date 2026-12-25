@@ -537,10 +537,10 @@ async fn overdue_reserved_work_order_precedes_assembly(pool: PgPool) -> TestResu
          JOIN mrp_pegging p ON p.mrp_run_id = r.mrp_run_id AND p.requirement_id = r.id
          JOIN mrp_supply s ON s.mrp_run_id = p.mrp_run_id AND s.id = p.supply_id
          WHERE r.mrp_run_id = $1 AND r.demand_work_order_operation_line_id = $2
-           AND r.required_qty = 2 AND r.uncovered_qty = 1 AND p.pegged_qty = 1
+           AND r.required_qty = 2 AND r.uncovered_qty = 0 AND p.pegged_qty = 1
          GROUP BY r.id
          HAVING bool_or(s.supply_type = 'inventory' AND NOT p.supply_uncertain)
-            AND bool_or(p.pegging_type = 'hard' AND p.supply_uncertain AND s.work_order_id = $3)",
+            AND bool_or(p.pegging_type = 'hard' AND NOT p.supply_uncertain AND s.work_order_id = $3)",
     )
     .bind(mrp.run_id)
     .bind(input)

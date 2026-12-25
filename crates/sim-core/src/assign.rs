@@ -459,6 +459,8 @@ pub struct PlannedLot {
     pub receipt_date: NaiveDate,
     /// Planned date after goods processing.
     pub available_date: NaiveDate,
+    /// Required release date of a past due work order.
+    pub past_due_release: Option<NaiveDate>,
     /// Due time in the scheduler. Only work orders have one.
     pub due_at: Option<SchedTime>,
     /// Number of operations of a work order, otherwise zero.
@@ -572,6 +574,7 @@ pub fn read_plan(
             release_date: order.release_date,
             receipt_date: order.receipt_date,
             available_date: order.available_date,
+            past_due_release: (work && order.past_due).then_some(order.required_release_date),
             due_at: if work { Some(due_at(&order)?) } else { None },
             operations,
             lines: Vec::new(),

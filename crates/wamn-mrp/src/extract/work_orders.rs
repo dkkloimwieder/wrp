@@ -124,12 +124,19 @@ pub(super) async fn load(
                 .map_err(error::receipt_schedule)?;
             // Only recorded progress shortens the planned interval.
             // Propagation moves the attainable start to the snapshot day.
-            let run_start = if row.unstarted {
+            let today = out.snapshot.snapshot_date;
+            let run_start = if row.unstarted || end < today {
                 start
             } else {
-                start.max(out.snapshot.snapshot_date)
+                start.max(today)
             };
             supply.remaining_run_days = Some(working_days(&calendar, run_start, end)?);
+            if !row.unstarted && end < today {
+                // The planned interval is over, but the job is not. The rates give
+                // the days that its open operations still need. Without rates, the
+                // job counts with its whole planned interval.
+                undated.insert(row.id, (out.supplies.len(), unprocessed));
+            }
         } else {
             undated.insert(row.id, (out.supplies.len(), unprocessed));
         }
@@ -227,6 +234,10 @@ pub(super) async fn undated_faults(
     Ok(())
 }
 
+/// Replaces the duration of jobs without a usable planned interval.
+///
+/// A job with a planned interval in the past keeps it if the estimate fails.
+/// Such a job has valid dates, so a missing shift must not stop the run.
 async fn estimate_durations(
     db: &mut PgConnection,
     undated: &BTreeMap<Uuid, (usize, Decimal)>,
@@ -236,11 +247,19 @@ async fn estimate_durations(
     let rows = undated_operations(db, undated.keys().copied().collect()).await?;
     let seconds = duration::weekly_seconds(db, rows.iter().map(|o| &o.duration)).await?;
     for operations in rows.chunk_by(|a, b| a.work_order_id == b.work_order_id) {
-        if plan_capacity
-            && operations
-                .iter()
-                .any(|op| !op.duration.has_shifts(&seconds))
-        {
+        let first = &operations[0];
+        let (index, unprocessed) = undated[&first.work_order_id];
+        let supply = &mut supplies[index];
+        let no_shifts = operations
+            .iter()
+            .any(|op| !op.duration.has_shifts(&seconds));
+        if supply.remaining_run_days.is_some() {
+            if !no_shifts && let Ok(days) = estimate(operations, unprocessed, &seconds) {
+                supply.remaining_run_days = Some(days);
+            }
+            continue;
+        }
+        if plan_capacity && no_shifts {
             // No legacy estimate for the job. Still reject invalid timing and units.
             for op in operations {
                 op.duration.setup_and_rate()?;
@@ -250,33 +269,36 @@ async fn estimate_durations(
             }
             continue;
         }
-        let first = &operations[0];
-        let (index, unprocessed) = undated[&first.work_order_id];
-        let supply = &mut supplies[index];
-        let mut total = Decimal::ZERO;
-        for op in operations {
-            let timing = op.duration.timing(&seconds)?;
-            let conversion = op
-                .conversion_rate
-                .ok_or_else(|| op.duration.invalid("incompatible operation unit"))?;
-            // Divide by base units per operation unit and units per hour together
-            // so a fractional operation quantity is never rounded separately.
-            total = unprocessed
-                .checked_mul(Decimal::from(3600))
-                .and_then(|n| n.checked_div(conversion.checked_mul(timing.rate)?))
-                .and_then(|n| n.checked_add(timing.setup))
-                .and_then(|n| n.checked_mul(timing.workdays))
-                .and_then(|n| n.checked_div(timing.weekly_seconds))
-                .and_then(|n| total.checked_add(n))
-                .ok_or_else(|| op.duration.invalid("duration out of range"))?;
-        }
-        let total = total.round_dp_with_strategy(9, RoundingStrategy::MidpointAwayFromZero);
-        supply.remaining_run_days = Some(
-            u32::try_from(total.ceil())
-                .map_err(|_| first.duration.invalid("duration out of range"))?,
-        );
+        supply.remaining_run_days = Some(estimate(operations, unprocessed, &seconds)?);
     }
     Ok(())
+}
+
+// Working days that the open operations need for the units still to process.
+fn estimate(
+    operations: &[Operation],
+    unprocessed: Decimal,
+    seconds: &BTreeMap<Uuid, Decimal>,
+) -> Result<u32, Error> {
+    let mut total = Decimal::ZERO;
+    for op in operations {
+        let timing = op.duration.timing(seconds)?;
+        let conversion = op
+            .conversion_rate
+            .ok_or_else(|| op.duration.invalid("incompatible operation unit"))?;
+        // Divide by base units per operation unit and units per hour together
+        // so a fractional operation quantity is never rounded separately.
+        total = unprocessed
+            .checked_mul(Decimal::from(3600))
+            .and_then(|n| n.checked_div(conversion.checked_mul(timing.rate)?))
+            .and_then(|n| n.checked_add(timing.setup))
+            .and_then(|n| n.checked_mul(timing.workdays))
+            .and_then(|n| n.checked_div(timing.weekly_seconds))
+            .and_then(|n| total.checked_add(n))
+            .ok_or_else(|| op.duration.invalid("duration out of range"))?;
+    }
+    let total = total.round_dp_with_strategy(9, RoundingStrategy::MidpointAwayFromZero);
+    u32::try_from(total.ceil()).map_err(|_| operations[0].duration.invalid("duration out of range"))
 }
 
 async fn load_inputs(

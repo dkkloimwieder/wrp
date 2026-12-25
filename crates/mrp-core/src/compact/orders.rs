@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use crate::{
     ExtKey, ItemSource, OrderType, PlannedOrder, PlannedOrderId, PoolNodeKey, TriggerType,
+    schedule::Schedule,
 };
 
 #[derive(Debug)]
@@ -131,6 +132,19 @@ pub struct PlannedOrderView<'a> {
     pub past_due: bool,
     /// Replenishment trigger.
     pub trigger_type: TriggerType,
+}
+
+impl PlannedOrderView<'_> {
+    /// Returns the dates of the order.
+    pub fn schedule(&self) -> Schedule {
+        Schedule {
+            required_release_date: self.required_release_date,
+            release_date: self.release_date,
+            receipt_date: self.receipt_date,
+            available_date: self.available_date,
+            past_due: self.past_due,
+        }
+    }
 }
 
 impl<'a> From<&'a PlannedOrder> for PlannedOrderView<'a> {

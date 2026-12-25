@@ -14,7 +14,7 @@ use crate::{
     DemandRef, EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, NodeKey,
     OrderType, Pegging, PeggingType, PlanError, PlannedOrder, PlannedOrderId, PlanningSnapshot,
     PoolNodeKey, Requirement, SourceType, SupplyRef, TriggerType,
-    capacity::{Bookings, Placement, Production},
+    capacity::{Bookings, Loads, Placement, Production},
     error,
     lot_sizing::{self, Lot, LotBounds, ReorderTarget, StartQty},
     qty,
@@ -405,7 +405,7 @@ pub(super) fn run(
             }
             continue;
         }
-        let mut cutoff = need.consume(pool, SupplyPass::Free(routes, &plan.bookings))?;
+        let mut cutoff = need.consume(pool, SupplyPass::Free(routes, &plan.bookings.all))?;
         if !need.open.is_zero()
             && let Some(routes) = with_capacity
             && !pool.beyond_horizon.is_empty()
@@ -419,7 +419,7 @@ pub(super) fn run(
                     sales_or_forecast(requirement),
                     date,
                     need.open,
-                    &plan.bookings,
+                    &plan.bookings.all,
                 )?,
             };
             need.consume(pool, SupplyPass::Beyond(day))?;
@@ -530,7 +530,7 @@ impl Routes<'_> {
             schedule_day,
             quantity,
             &sources,
-            &plan.bookings,
+            &plan.bookings.all,
         )?;
         let running = pool.running_cutoff.map_or(cutoff, |date| date.max(cutoff));
         pool.running_cutoff = Some(running);
@@ -802,6 +802,75 @@ impl Trigger<'_> {
 }
 
 impl Replenishment<'_> {
+    /// Returns the daily placement, or none if the source has no hours of its own.
+    fn production(
+        &self,
+        trigger: TriggerType,
+        direct_demand: bool,
+        target: TargetDay,
+    ) -> Result<Option<Production<'_>>, PlanError> {
+        let Some(input) = &self.snapshot.capacity else {
+            return Ok(None);
+        };
+        let route = self
+            .source
+            .bom_revision_id
+            .as_ref()
+            .and_then(|id| input.routes.get(id))
+            .filter(|route| self.source.source_type == SourceType::Make && !route.is_empty());
+        let Some(route) = route else {
+            return Ok(None);
+        };
+        Ok(Some(Production {
+            input,
+            route,
+            snapshot: self.snapshot,
+            policy: self.policy,
+            site: self.calendars.site(&self.source.site_location_id)?,
+            day: target.schedule,
+            trigger,
+            need: target.need,
+            buffer_days: if direct_demand {
+                input.capacity_buffer_days
+            } else {
+                0
+            },
+        }))
+    }
+
+    /// Releases the past due lots of a final split, see [Production::release_past_due].
+    fn release_past_due(
+        &self,
+        trigger: TriggerType,
+        target: TargetDay,
+        lots: ScheduledLots,
+        booked: &Loads,
+    ) -> Result<ScheduledLots, PlanError> {
+        if lots.iter().all(|(_, schedule, _)| !schedule.past_due) {
+            return Ok(lots);
+        }
+        let Some(production) = self.production(trigger, false, target)? else {
+            return Ok(lots);
+        };
+        let mut trial = Bookings::default();
+        // The lots that keep their hours come first, whatever their place in the split.
+        for (_, _, placement) in lots.iter().filter(|(_, schedule, _)| !schedule.past_due) {
+            if let Some(placement) = placement {
+                production.keep_hours(placement, booked, &mut trial)?;
+            }
+        }
+        lots.into_iter()
+            .map(|(size, schedule, placement)| {
+                if !schedule.past_due {
+                    return Ok((size, schedule, placement));
+                }
+                let (schedule, placement) =
+                    production.release_past_due(size.start, schedule, booked, &mut trial)?;
+                Ok((size, schedule, Some(placement)))
+            })
+            .collect()
+    }
+
     fn schedule_lots(
         &self,
         trigger: TriggerType,
@@ -811,30 +880,7 @@ impl Replenishment<'_> {
         booked: &Bookings,
     ) -> Result<ScheduledLots, PlanError> {
         let day = target.schedule;
-        if let Some(input) = &self.snapshot.capacity
-            && self.source.source_type == SourceType::Make
-            && let Some(route) = self
-                .source
-                .bom_revision_id
-                .as_ref()
-                .and_then(|id| input.routes.get(id))
-            && !route.is_empty()
-        {
-            let mut production = Production {
-                input,
-                route,
-                snapshot: self.snapshot,
-                policy: self.policy,
-                site: self.calendars.site(&self.source.site_location_id)?,
-                day,
-                trigger,
-                need: target.need,
-                buffer_days: if direct_demand {
-                    input.capacity_buffer_days
-                } else {
-                    0
-                },
-            };
+        if let Some(mut production) = self.production(trigger, direct_demand, target)? {
             let mut lots = Vec::with_capacity(sizes.len());
             'retry: loop {
                 let mut trial = Bookings::default();
@@ -1025,7 +1071,7 @@ impl Routes<'_> {
                             false,
                             day,
                             gap,
-                            &plan.bookings,
+                            &plan.bookings.all,
                         )?);
                     }
                     if balance.netting_date > refill_day.max(pool.running_cutoff) {
@@ -1222,14 +1268,17 @@ impl Routes<'_> {
         pool: &mut PoolState<'_>,
         rows: &mut PlanRows,
         orders: &mut Vec<PlannedOrder>,
-        booked: &mut Bookings,
+        booked: &mut Loads,
         loads: &mut Vec<crate::PlannedOrderLoad>,
     ) -> Result<(), PlanError> {
         // A fence can move the release past expiry without changing the source.
-        let (source, lots) = self.on(&trigger, pool, booked, rows)?;
+        let (source, lots) = self.on(&trigger, pool, &booked.all, rows)?;
         // The selected trial already sized the split. Reserve its exact count
         // once, before creating orders, supplies or bookings.
         rows.reserve(lots.len())?;
+        let (day, _) = self.for_schedule(trigger.day);
+        let lots =
+            self.by_id[&source.id].release_past_due(trigger.trigger_type, day, lots, booked)?;
         let intercompany = self.by_id[&source.id].intercompany;
         let order_type = match source.source_type {
             SourceType::Buy => OrderType::Purchase,

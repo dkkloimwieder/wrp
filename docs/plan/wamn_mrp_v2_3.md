@@ -728,7 +728,16 @@ For make lots with bookings, use the daily placement rules below.
   * **Child requirement need dates:** Always **`release_date`** (the attainable production start or transfer dispatch day)—*never* the finished-item `available_date`. Existing work-order inputs use their scheduled operation need date for both netting and delay propagation; downstream consumers use post-processing availability.
 * **Overdue Supply:** An open receipt with `scheduled_date < snapshot_date` and no revised ETA is
   marked `supply_uncertain = true` (`effective_avail_date = NULL` / `Unknown`); it never enters the
-  dated on-time queue.
+  dated on-time queue. An open work order is the only exception. See the next point.
+* **Overdue work orders:** Count an open work order with a planned end before Day 0 and no revised ETA as a receipt on Day 0.
+  Add goods processing to get its netting date. The order covers its need, so MRP plans no second lot for that need.
+  Delay propagation adds the remaining run days and sets the projected date.
+  * Keep the stored date. Do not use the end from a schedule. If a new lot can arrive before that end, MRP orders a second lot.
+  * Always emit `late_component` for the work order. The reason states that the receipt is overdue and gives the projected date. If an input has no reliable date, the reason leaves out the projected date and names this input problem.
+  * Units that cover safety stock or a reorder level are no excess. For units above that level that no need uses, emit `excess_within_horizon` with the old date. Do not recommend `cancel` or `decrease_qty`.
+  * A work order with a revised ETA before Day 0 stays uncertain. Overdue purchases, transfers and firm planned orders also stay uncertain.
+  * Limit: netting uses Day 0, not the projected date. The order therefore takes the earliest need, even if a later receipt can arrive before the projected date. The same applies to every late work order.
+  * Limit: a rework order can use its own item as input. MRP then pegs this input to the output of the same order and reports `dependency_cycle`. The input gets no other supply.
 * **Positive-Feasibility Lot Sizing & Precision:**
   * Validate every active `item_source` before netting. When `order_multiple` ($\mu$) is set, compute positive lower bound $L_+ = \max(\mu, \lceil \text{min}/\mu \rceil \mu)$ and upper bound $U = \lfloor \text{max}/\mu \rfloor \mu$ (when `max` is set); reject $U = 0$ or $L_+ > U$.
   * Four `(max, multiple)` branches: (1) neither: 1 order of $\max(S, \text{min})$; (2) multiple only: 1 order of $\max(L_+, \lceil S / \mu \rceil \mu)$; (3) max only: $k = \max(1, \lceil S / \text{max} \rceil)$, $T = \max(k \cdot \text{min}, S)$; (4) both: $k = \max(1, \lceil S / U \rceil)$, $T = \max(k L_+, \lceil S / \mu \rceil \mu)$, starting each at $L_+$ and distributing $T - k L_+$ up to $U$.
@@ -809,7 +818,8 @@ Use the same rules for receipt cutoffs, source trials and final placement.
    If no lot used a buffer, retry with zero. Keep all bookings from other groups.
    If the backward search fails with a limit of zero, search forward for that lot without a buffer.
    Start at the first allowed site working day in route order.
-   Apply the same rule forward, taking the first day's free hours and restarting on any later open day that cannot provide the required time.
+   If the required release is before Day 0, use the rule for past due lots below.
+   For all other lots, apply the same rule forward, taking the first day's free hours and restarting on any later open day that cannot provide the required time.
    A reorder point lot always starts with this forward search.
    Stop 1,830 calendar days after `calc_horizon_date`. If work remains, fail the run and name the work center.
 5. Release on the first booked date or the preceding site working day if the site closes that day.
@@ -819,6 +829,30 @@ Use the same rules for receipt cutoffs, source trials and final placement.
    Set `required_release_date` to the release for a successful backward search.
    Otherwise use the required date from the lead time rule without capacity.
    Only a required release before Day 0 sets `past_due`. Set each component's need date to `release_date`.
+
+**Past due lots reserve no hours.** A past due lot has a required release before Day 0.
+MRP plans a lot before its parts, so it does not know when a past due lot gets them.
+A reservation of today's hours has a bad effect. The late parts get later hours, and the station waits today. The next run repeats this.
+
+- Place the lot forward from the first allowed day. Count the hours of existing orders and of the other lots in the same split. Ignore all other new lots.
+- Set `release_date` to the first allowed day, even if existing orders fill that day. The parts are then due on that day in each run.
+- Write its days to `mrp_planned_order_load`. Do not add them to `mrp_capacity_load`, and do not take them from other lots.
+- If a split also has lots that are not past due, book those lots first. Then place the past due lots in split order.
+- Apply this rule only to the final lots. Source trials and receipt cutoffs still count all hours, so an existing receipt covers the same needs as before.
+- Emit `past_due_release` as before. Emit `capacity_delay` only if existing orders or the same split delay the lot.
+- The finite schedule decides which late lot gets a station first. It sorts by the due time from before MRP moved the lot. See "Orders and results" in the scheduling document.
+
+`mrp_capacity_load` therefore shows the hours of existing orders and of lots that can still start in time.
+Without a past due lot, this rule changes nothing in the plan.
+
+Example. A pump needs a motor. Each takes one full day on the same machine. The sale needs the pump on Friday.
+On Wednesday the machine stands still, so on Thursday the motor is missing.
+
+| Day | Without the rule | With the rule |
+| :--- | :--- | :--- |
+| Thursday | The pump takes the hours of Thursday. The motor gets Friday. The machine waits. | The motor is past due and starts at once. |
+| Friday | The pump takes the hours of Friday. The motor gets Saturday. The machine waits. | The pump starts. It is one day late. |
+| Each later day | The same again. The machine never makes the pump. | |
 
 **Limits of daily placement.** Two operations of a lot can be days apart if a work center is full. Setup can span closed hours.
 The scheduler pauses a job during closed hours but never interrupts it for another job.
@@ -873,6 +907,8 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
    * If both planned dates exist, keep them. For manual and converted orders with no built
      quantity and no material consumption, keep the full planned interval. After progress,
      count working days from the later of planned start and Day 0 to planned end.
+   * If the planned end is before Day 0 and the order has progress, the planned interval says nothing about the rest of the work.
+     Use the estimate from the rates below for the open operations. If a rate, a unit or regular shifts are missing, keep the full planned interval and do not fail the run.
    * If either planned date is missing, use only open `work_order_operation` rows.
      Convert the order's remaining output to units to process: `remaining * start_qty / quantity`, rounded up at six decimal places.
      If `start_qty` equals `quantity`, use the remaining output itself. Then convert it to each operation's unit. An empty operation unit
@@ -985,6 +1021,7 @@ The extra centers do not bring in unrelated orders.
    Check the stored days in work order line number order. Each operation's last booked day must fall on or before the next operation's first booked day.
    For each outstanding operation, compare its full duration before progress with its stored total in seconds.
    If any check fails, reconstruct the whole order. Otherwise reuse the stored hours and adjust for progress.
+   Firming does not store the days of a past due lot, because that lot reserves no hours. Reconstruct such an order.
 2. For each open operation, convert progress to base units. Use the order's `start_qty` if the operation has no target.
    A completed quantity counts processed units, including scrap. Built output counts good units.
    Convert built output with `built_quantity * start_qty / quantity`, truncated at six decimal places. If `quantity` is 0, keep built output unchanged.
@@ -1000,6 +1037,8 @@ The extra centers do not bring in unrelated orders.
    For a future receipt, work backward from that date using section 4.1 with Day 0 as the lower bound.
    If the work does not fit, repeat backward without bucket limits. Carry all time before Day 0 onto Day 0.
    For receipt on or before Day 0, place remaining work forward from Day 0.
+   For an order from a past due lot, use the `required_release_date` of the lot as the receipt date in this step. It is before Day 0, so the work goes forward into free hours.
+   This also applies after conversion, unless somebody changed the planned end of the work order. If the origin run no longer exists, use the receipt date.
 
 ### 4.3 Per-Node Netting, Iterative Late-Supply Reconciliation & Explosion (`mrp-core`)
 
@@ -1534,7 +1573,7 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
   3. Verify `planned_order.mrp_run_id = control.authoritative_run_id`, insert
      `mrp_firm_planned_order` + frozen `mrp_firm_planned_order_line` rows copied from the run's
      derived `mrp_requirement` rows (phantom leaves only), and increment `last_firming_seq`.
-     In the same transaction, copy the order's daily operation rows to `mrp_firm_planned_order_load`.
+     In the same transaction, copy the order's daily operation rows to `mrp_firm_planned_order_load`. Do not copy the rows of a past due order.
      These rows survive conversion and do not depend on the original run.
      Copy the planned order's `item_source_id` and route fields. Conversion uses the frozen
      route even after a change of source.
@@ -1883,6 +1922,21 @@ For each buffer setting, allow at most one more such case than with capacity off
 | 255. Repeat row 254 for a purchased item, a transferred item and an item with a make and a purchase source. | Keep the snapshot and all orders. |
 | 256. Set the system to 7 days. Then override one run with `item`. | The first run combines 7 days. The second run matches the snapshot and the plan of the item settings. |
 | 257. Leave the setting empty. | Keep all stored policies in the snapshot. Match the snapshot file and the plan from before the setting. |
+| 258. A work order for 5 units had to end on D-4 and needs two more days. A sale needed 5 units on D-3. Plan on five days in a row. | Each plan pegs the sale to the work order and orders nothing. The projected date is two days after each plan. `late_component` says that the receipt is overdue. |
+| 259. Repeat row 258 with a sale of 8 units. | Each plan makes one new lot of 3 units. |
+| 260. Repeat row 258 without a sale. | Emit `excess_within_horizon` with the date D-4. Do not recommend `cancel`. |
+| 261. A sale needs 5 units on D9. A purchase and a transfer of 5 units each had to arrive on D-1. | Order 5 units and emit `review_displaced_receipt` for both receipts. |
+| 262. Repeat row 258 with six daily runs on the database. The work order had to end on D2 and never starts. | No run writes a planned order. From D3 on, each run writes the message about the overdue receipt. |
+| 263. A purchase for D2 covers a sale on D9. Run on D2 and on D3. | The run on D2 orders nothing. The run on D3 replaces the purchase. |
+| 264. A pump needs a motor. Both take a full day on one station. The pump was due yesterday. | Both lots release today and reserve no hours. A lot in time for tomorrow still gets the hours of today. |
+| 265. A lot misses its need because the station is full. Its required release is still ahead. | It searches forward and reserves its hours, as before. |
+| 266. Repeat row 264 while an existing order takes all hours of today. | Both lots release today. Their hours and receipts come one day later. |
+| 267. A work order for 10 units of one day each had to end on D-1. It started on D-3 and nothing is finished. A pump needs one unit on D1. Repeat with one finished unit, no rates and a planned interval of ten days. | The units come ten days after each run. The pump waits for them, and MRP orders no second lot. |
+| 268. Three lots of 8 hours are past due on a station with 8 hours. Firm them, then convert them. A new item is due on D2. | Existing work takes 8 hours on each of three days. The new lot gets the fourth day. |
+| 269. The site works from Monday to Friday. A sale is due on Thursday D3. Schedule on seven working days from D3 on, then firm and convert. | The due time of the lot is D3 in each run. `required_completion_at` is D3. |
+| 270. An overdue work order covers only safety stock, only a reorder level, or both a sale and safety stock. Then add four units. | Order nothing and report no excess. With four more units, report an excess of 4. |
+| 271. A split has a past due lot of three days and a lot of one day that still fits on D0. | The small lot keeps D0. The large lot takes D1 to D3 and arrives on D4. |
+| 272. An overdue work order lacks an input without any supply. | `late_component` states that the receipt is overdue and that an input prevents a reliable date. It gives no date. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the

@@ -68,7 +68,7 @@ fn one_job(parts: i64) -> (Plant, [PoolNodeKey; 2]) {
 }
 
 #[test]
-fn an_open_job_past_its_date_moves_to_today_with_the_time_that_it_needs() {
+fn an_open_job_past_its_date_keeps_it_with_the_time_that_it_needs() {
     let events = random(&Events {
         run_time_factor: Some(fixed("5")),
         ..Events::default()
@@ -94,10 +94,11 @@ fn an_open_job_past_its_date_moves_to_today_with_the_time_that_it_needs() {
     // Until its date, the job keeps the planned interval.
     assert_eq!(row(2), (date(2), Some(0)));
     // The first operation ends on day 3 at 12:00. The second needs 12 hours.
-    assert_eq!(row(3), (date(3), Some(1)));
+    // MRP itself expects a job past its date on the day of the plan.
+    assert_eq!(row(3), (date(2), Some(1)));
     // The second operation runs until day 6.
-    assert_eq!(row(4), (date(4), Some(2)));
-    assert_eq!(row(5), (date(5), Some(1)));
+    assert_eq!(row(4), (date(2), Some(2)));
+    assert_eq!(row(5), (date(2), Some(1)));
     for plan in &run.plans[2..] {
         assert_eq!(plan.ordered(&a), units(0), "plan at {:?}", plan.at);
     }
@@ -124,10 +125,7 @@ fn a_job_that_did_not_start_does_not_get_a_second_lot() {
         for day in 2..=6 {
             let row = supply_of(&run, day, &a);
             assert!(!row.started);
-            assert_eq!(
-                row.fixed_receipt_date,
-                Some(date(u32::try_from(day).unwrap()))
-            );
+            assert_eq!(row.fixed_receipt_date, Some(date(2)));
             assert_eq!(run.plan_of(day).ordered(&a), units(0), "day {day}");
             let parts = run.plan_of(day).input.demands.iter();
             let parts: Vec<_> = parts.filter(|row| row.node == p).collect();
@@ -243,7 +241,7 @@ fn goods_in_processing_stay_a_supply_until_they_are_usable() {
 }
 
 #[test]
-fn no_receipt_of_a_random_plant_lies_in_the_past() {
+fn only_an_open_job_of_a_random_plant_has_a_receipt_in_the_past() {
     let mut open = 0;
     for seed in 0..60 {
         let (plant, mut options) = plant(seed);
@@ -252,13 +250,14 @@ fn no_receipt_of_a_random_plant_lies_in_the_past() {
         options.events = Some(&events);
         for plan in &plant.run(&options).plans {
             for row in &plan.input.supplies {
-                // MRP ignores a receipt before its first day.
+                // MRP ignores any other receipt before its first day.
+                let job = row.supply_type == SupplyType::WorkOrder;
                 assert!(
-                    row.fixed_receipt_date >= Some(plan.input.snapshot_date),
+                    job || row.fixed_receipt_date >= Some(plan.input.snapshot_date),
                     "plant {seed}: {row:?}"
                 );
                 assert!(row.available_date >= row.fixed_receipt_date);
-                open += usize::from(row.supply_type == SupplyType::WorkOrder);
+                open += usize::from(job);
             }
         }
     }

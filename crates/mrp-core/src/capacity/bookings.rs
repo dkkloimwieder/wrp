@@ -6,17 +6,26 @@ use crate::{ExtKey, PlanError, error};
 use chrono::NaiveDate;
 use std::collections::BTreeMap;
 
+/// Hours that are taken when MRP places the next lot.
 #[derive(Default, Debug)]
+pub(crate) struct Loads {
+    /// Existing orders and the new lots that reserve hours.
+    pub(crate) all: Bookings,
+    /// Existing orders alone.
+    pub(super) existing: Bookings,
+}
+
+#[derive(Default, Debug, Clone)]
 pub(crate) struct Bookings(BTreeMap<ExtKey, Center>);
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 struct Center {
     closed: Closures,
     station_closed: Closures,
     days: BTreeMap<NaiveDate, Balance>,
     full: BTreeMap<NaiveDate, NaiveDate>,
 }
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 struct Balance {
     existing: i64,
     load: i64,
@@ -121,7 +130,7 @@ impl Bookings {
         Ok(())
     }
 
-    pub(crate) fn totals(self, input: &CapacityInput) -> Vec<CapacityLoad> {
+    fn totals(self, input: &CapacityInput) -> Vec<CapacityLoad> {
         let mut rows = Vec::new();
         for (id, center) in self.0 {
             let wc = &input.work_centers[&id];
@@ -139,8 +148,23 @@ impl Bookings {
     }
 }
 
-impl Bookings {
+impl Loads {
+    /// Books the hours of existing orders.
     pub(crate) fn preload(snapshot: &crate::PlanningSnapshot) -> Result<Self, PlanError> {
+        let existing = Bookings::preload(snapshot)?;
+        Ok(Self {
+            all: existing.clone(),
+            existing,
+        })
+    }
+
+    pub(crate) fn totals(self, input: &CapacityInput) -> Vec<CapacityLoad> {
+        self.all.totals(input)
+    }
+}
+
+impl Bookings {
+    fn preload(snapshot: &crate::PlanningSnapshot) -> Result<Self, PlanError> {
         use super::place::{Direction, Shop};
         let mut booked = Self::default();
         let Some(input) = &snapshot.capacity else {

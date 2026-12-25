@@ -522,9 +522,8 @@ fn dated_receipt(
     balance: &net::UnassignedReceipt<'_>,
     dates: &Dates,
 ) -> Option<(SupplyRef, NaiveDate)> {
-    if balance.uncertain {
-        return None;
-    }
+    // An uncertain receipt has no projected date. An overdue job has one, so it
+    // can protect the safety stock and the reorder level.
     let key = SupplyRef::External {
         supply_type: balance.receipt.supply_type,
         id: balance.receipt.id.clone(),

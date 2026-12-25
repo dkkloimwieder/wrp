@@ -143,6 +143,7 @@ pub fn lot(
         release_date: date(0),
         receipt_date: date(0),
         available_date: date(0),
+        past_due_release: None,
         due_at: work.then(|| midnight(0)),
         operations: 0,
         lines: Vec::new(),

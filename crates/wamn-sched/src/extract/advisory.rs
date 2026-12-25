@@ -1,6 +1,7 @@
 //! Firmed work and the selected run's unclaimed planned orders.
 
 use chrono::{DateTime, NaiveDate, Utc};
+use mrp_core::{Calendar, CalendarDef, schedule::Schedule};
 use rust_decimal::Decimal;
 use sched_core::{
     OrderRef, SchedOrder,
@@ -62,6 +63,72 @@ impl Advisory {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct PastDue {
+    id: Uuid,
+    required_release_date: NaiveDate,
+    release_date: NaiveDate,
+    receipt_date: NaiveDate,
+    available_date: NaiveDate,
+    workday_mask: i16,
+    exceptions: Vec<(NaiveDate, bool)>,
+}
+
+impl PastDue {
+    fn due_date(self) -> Option<NaiveDate> {
+        let calendar = CalendarDef {
+            id: mrp_core::ExtKey(String::new()),
+            workday_mask: u8::try_from(self.workday_mask).ok()?,
+            exceptions: self.exceptions.into_iter().collect(),
+        };
+        let schedule = Schedule {
+            required_release_date: self.required_release_date,
+            release_date: self.release_date,
+            receipt_date: self.receipt_date,
+            available_date: self.available_date,
+            past_due: true,
+        };
+        schedule.due_date(&Calendar::new(&calendar)).ok()
+    }
+}
+
+/// Returns the past due orders and their due dates, see [Schedule::due_date].
+///
+/// A firm order takes the dates of its planned order. If that run no longer exists,
+/// or if the site has no usable calendar, the receipt date stays the due date.
+async fn past_due_orders(
+    db: &mut PgConnection,
+    mrp_run_id: Uuid,
+) -> sqlx::Result<(Vec<Uuid>, Vec<NaiveDate>)> {
+    let rows = sqlx::query_as::<_, PastDue>(
+        "WITH late AS (
+             SELECT id, mrp_run_id, id AS origin FROM mrp_planned_order
+             WHERE mrp_run_id = $1 AND order_type = 'work' AND past_due
+             UNION ALL
+             SELECT id, origin_run_id, origin_planned_order_id FROM mrp_firm_planned_order
+             WHERE status = 'firmed' AND order_type = 'work'
+         )
+         SELECT late.id, o.required_release_date, o.release_date, o.receipt_date, o.available_date,
+                cal.workday_mask,
+                ARRAY(SELECT (e.exception_date, e.working_day) FROM calendar_exception e
+                      WHERE e.calendar_id = cal.id) AS exceptions
+         FROM late
+         JOIN mrp_planned_order o ON o.mrp_run_id = late.mrp_run_id AND o.id = late.origin AND o.past_due
+         JOIN location_calendar lc ON lc.site_location_id = o.site_location_id
+         JOIN calendar cal ON cal.id = lc.calendar_id AND cal.active
+         -- The header check reports other dates.
+         WHERE isfinite(o.required_release_date) AND isfinite(o.release_date)
+           AND isfinite(o.receipt_date) AND isfinite(o.available_date)",
+    )
+    .bind(mrp_run_id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| Some((row.id, row.due_date()?)))
+        .unzip())
+}
+
 pub(super) async fn load(
     db: &mut PgConnection,
     clock: Clock,
@@ -70,16 +137,18 @@ pub(super) async fn load(
     options: &ExtractOptions,
     data: &mut Extracted,
 ) -> Result<(), Error> {
+    let (late, due_dates) = past_due_orders(db, mrp_run_id).await?;
     // Rank splits separately so fail_fast still decodes headers in the original order.
     // MRP assigns planned UUIDv7s in run-local order. Firming preserves both
     // origin IDs even when the original run is later removed.
     let rows = sqlx::query_as::<_, Advisory>(
         "WITH advisory AS (
-             SELECT 'firm_planned_order' AS order_type, id, item_id, site_location_id, demand_pool_id,
-                    release_date, receipt_date, quantity, start_qty, bom_revision_id, origin_run_id, origin_planned_order_id,
-                    (SELECT p.split_index FROM mrp_planned_order p
-                     WHERE p.mrp_run_id = f.origin_run_id AND p.id = f.origin_planned_order_id) AS split_index
-             FROM mrp_firm_planned_order f WHERE status = 'firmed' AND order_type = 'work'
+             SELECT 'firm_planned_order' AS order_type, f.id, f.item_id, f.site_location_id, f.demand_pool_id,
+                    f.release_date, f.receipt_date, f.quantity, f.start_qty, f.bom_revision_id,
+                    f.origin_run_id, f.origin_planned_order_id, p.split_index
+             FROM mrp_firm_planned_order f
+             LEFT JOIN mrp_planned_order p ON p.mrp_run_id = f.origin_run_id AND p.id = f.origin_planned_order_id
+             WHERE f.status = 'firmed' AND f.order_type = 'work'
              UNION ALL
              SELECT 'planned', id, item_id, site_location_id, demand_pool_id,
                     release_date, receipt_date, quantity, start_qty, bom_revision_id, mrp_run_id, id, split_index
@@ -104,8 +173,9 @@ pub(super) async fn load(
                     ORDER BY a.split_index, origin.admission_seq, a.origin_run_id, a.origin_planned_order_id
                 ) AS rank,
                 (a.release_date - nullif($4::integer, -1))::timestamp AT TIME ZONE $2::text AS earliest_start_at,
-                a.receipt_date::timestamp AT TIME ZONE $2::text AS due_at
+                coalesce(due.due_date, a.receipt_date)::timestamp AT TIME ZONE $2::text AS due_at
          FROM headers a JOIN item i ON i.id = a.item_id
+         LEFT JOIN unnest($5::uuid[], $6::date[]) due(id, due_date) ON due.id = a.id
          LEFT JOIN mrp_run origin ON origin.id = a.origin_run_id
          JOIN bom_revision r ON r.id = a.bom_revision_id
          JOIN bom b ON b.id = r.bom_id
@@ -116,6 +186,8 @@ pub(super) async fn load(
     .bind(&data.planning_timezone)
     .bind(options.fail_fast)
     .bind(options.max_days_early)
+    .bind(late)
+    .bind(due_dates)
     .fetch_all(&mut *db)
     .await
     .map_err(|e| {

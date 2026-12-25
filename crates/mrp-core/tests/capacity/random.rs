@@ -247,6 +247,12 @@ fn capacity_12_random_load_and_sequence() {
         }
         let mut station = BTreeMap::new();
         let mut operations = BTreeMap::new();
+        let past_due: std::collections::BTreeSet<_> = r
+            .planned_orders
+            .iter()
+            .filter(|order| order.past_due)
+            .map(|order| order.id)
+            .collect();
         for l in &r.planned_order_loads {
             assert!(l.load_s > 0);
             let wc = &c.work_centers[&l.work_center_id];
@@ -257,10 +263,13 @@ fn capacity_12_random_load_and_sequence() {
                 .or_insert(0);
             *used += l.load_s * (16 * H / hours.station_s);
             assert!(*used <= 16 * H, "seed {seed}");
-            totals
-                .entry((&l.work_center_id, l.load_date))
-                .or_insert((0, 0))
-                .1 += l.load_s;
+            // A past due lot takes no hours from other lots.
+            if !past_due.contains(&l.planned_order_id) {
+                totals
+                    .entry((&l.work_center_id, l.load_date))
+                    .or_insert((0, 0))
+                    .1 += l.load_s;
+            }
             operations
                 .entry((l.planned_order_id, &l.bom_operation_id))
                 .or_insert_with(Vec::new)
@@ -481,6 +490,7 @@ fn review_7_purchase_receipt_includes_processing() {
 // capacity/random.rs and running cargo test -p mrp-core --test capacity
 // default_plan_digests with zero expectations. Record the two actual values.
 // FNV-1a over consecutive compact JSON results in seed order, one digest per mode.
+// The second value changed when past due lots stopped to reserve hours.
 #[test]
 fn default_plan_digests() {
     let mut digests = [0xcbf29ce484222325_u64; 2];
@@ -499,7 +509,7 @@ fn default_plan_digests() {
     }
     assert_eq!(
         digests,
-        [13_124_264_236_880_672_236, 2_599_810_992_284_212_451]
+        [13_124_264_236_880_672_236, 3_072_756_022_397_141_622]
     );
 }
 
@@ -521,6 +531,25 @@ fn add_plan_digests(
         }
     }
     Ok(())
+}
+
+// Recorded on d081ebc, before past due lots stopped to reserve hours. The rule
+// must not change any plan without such a lot.
+#[test]
+fn plans_without_past_due_lots_keep_their_digest() {
+    let mut digest = 0xcbf29ce484222325_u64;
+    let mut count = 0;
+    for seed in 0..1000 {
+        let result = plan(&loaded(seed)).unwrap();
+        if result.planned_orders.iter().any(|order| order.past_due) {
+            continue;
+        }
+        count += 1;
+        for byte in serde_json::to_string(&result).unwrap().bytes() {
+            digest = (digest ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+    assert_eq!((count, digest), (61, 12_341_558_483_638_450_468));
 }
 
 #[test]

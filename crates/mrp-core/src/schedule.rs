@@ -24,6 +24,32 @@ pub struct Schedule {
     pub past_due: bool,
 }
 
+impl Schedule {
+    /// Returns the receipt date without the days by which MRP moved a past due order.
+    ///
+    /// MRP moves such an order to a later date in each run. The scheduler sorts
+    /// by this date, so an order that waits keeps its place before newer work.
+    /// The moved days are working days of the producing site, as the duration of
+    /// the order is. An order that is not past due keeps its receipt date.
+    ///
+    /// This is the only place of the rule. The simulation, the extraction of the
+    /// scheduler and the conversion to a work order call it.
+    ///
+    /// With capacity on, the receipt date also contains days in which the order
+    /// waits for existing orders. This date is then too late by these days.
+    ///
+    /// # Errors
+    ///
+    /// Returns a scheduling conflict if the calendar has too many closed days.
+    pub fn due_date(&self, site: &Calendar<'_>) -> Result<NaiveDate, PlanError> {
+        if !self.past_due {
+            return Ok(self.receipt_date);
+        }
+        let moved = working_days(site, self.required_release_date, self.release_date)?;
+        site.sub_working_days(self.receipt_date, moved)
+    }
+}
+
 /// Calendar lookups shared by all orders in a snapshot.
 #[derive(Debug)]
 pub struct CalendarIndex<'a> {

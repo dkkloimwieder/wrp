@@ -11,6 +11,8 @@
 //!   UUID with a type prefix and child line numbers. Issue dates use release.
 //! - Dates become local midnight in the planning timezone. Purchase lines
 //!   request and promise the receipt date. Work orders are due at planned end.
+//!   For a past due order, [Schedule::due_date](mrp_core::schedule::Schedule::due_date)
+//!   leaves out the days by which MRP moved it.
 //! - Each item uses its family's active base unit. Frozen component
 //!   quantities already include scrap.
 //! - Copy the selected revision's active operations, including optional ones.
@@ -18,7 +20,10 @@
 //!   with no source reference. Operations without inputs start at release.
 
 use chrono::NaiveDate;
-use mrp_core::{Calendar, CalendarDef, OrderType, schedule};
+use mrp_core::{
+    Calendar, CalendarDef, OrderType,
+    schedule::{self, Schedule},
+};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -122,13 +127,17 @@ pub async fn convert_firm_planned_order(
                 _ => Error::from(e),
             },
         )?;
-    let (uom, availability_change) = receipt_details(&mut tx, firm_planned_order_id).await?;
+    let ReceiptDetails {
+        uom,
+        due_date,
+        availability_change,
+    } = receipt_details(&mut tx, firm_planned_order_id).await?;
     let (order_id, fallback_assignments) = match order_type {
         OrderType::Purchase => (
             purchase(&mut tx, firm_planned_order_id, uom).await?,
             Vec::new(),
         ),
-        OrderType::Work => work(&mut tx, firm_planned_order_id, uom).await?,
+        OrderType::Work => work(&mut tx, firm_planned_order_id, uom, due_date).await?,
         OrderType::Transfer => (
             transfer(&mut tx, firm_planned_order_id, uom).await?,
             Vec::new(),
@@ -161,18 +170,24 @@ pub async fn convert_firm_planned_order(
     })
 }
 
+struct ReceiptDetails {
+    uom: Uuid,
+    /// Date on which a work order must be complete.
+    due_date: NaiveDate,
+    availability_change: Option<AvailabilityChange>,
+}
+
 // All three order types carry the physical receipt date. Use the same
 // destination processing rule as extraction, including zero days without a policy.
-async fn receipt_details(
-    db: &mut PgConnection,
-    id: Uuid,
-) -> Result<(Uuid, Option<AvailabilityChange>), Error> {
+async fn receipt_details(db: &mut PgConnection, id: Uuid) -> Result<ReceiptDetails, Error> {
     #[derive(sqlx::FromRow)]
     struct Receipt {
         uom_id: Uuid,
         site_location_id: Uuid,
         receipt_date: NaiveDate,
         available_date: NaiveDate,
+        /// Dates of the past due planned order, if its run still exists.
+        moved: Option<(NaiveDate, NaiveDate)>,
         gr_processing_days: i32,
         calendar_id: Option<Uuid>,
         workday_mask: Option<i16>,
@@ -180,6 +195,9 @@ async fn receipt_details(
     }
     let row: Receipt = sqlx::query_as(
         "SELECT u.id AS uom_id, c.site_location_id, c.receipt_date, c.available_date,
+                (SELECT (o.required_release_date, o.release_date) FROM mrp_planned_order o
+                 WHERE o.mrp_run_id = c.origin_run_id AND o.id = c.origin_planned_order_id
+                   AND o.past_due) AS moved,
                 coalesce(p.gr_processing_days, 0) AS gr_processing_days,
                 cal.id AS calendar_id, cal.workday_mask,
                 ARRAY(SELECT (e.exception_date, e.working_day) FROM calendar_exception e
@@ -205,14 +223,31 @@ async fn receipt_details(
     };
     let days = u32::try_from(row.gr_processing_days)
         .map_err(|_| error::unknown("gr_processing_days", row.gr_processing_days))?;
-    let operational_date = schedule::add_gr_days(&Calendar::new(&calendar), row.receipt_date, days)
+    let calendar = Calendar::new(&calendar);
+    let operational_date = schedule::add_gr_days(&calendar, row.receipt_date, days)
         .map_err(error::receipt_schedule)?;
+    let due_date = match row.moved {
+        Some((required_release_date, release_date)) => Schedule {
+            required_release_date,
+            release_date,
+            receipt_date: row.receipt_date,
+            available_date: row.available_date,
+            past_due: true,
+        }
+        .due_date(&calendar)
+        .map_err(error::receipt_schedule)?,
+        None => row.receipt_date,
+    };
     let frozen_date = row.available_date;
-    let change = (operational_date != frozen_date).then_some(AvailabilityChange {
+    let availability_change = (operational_date != frozen_date).then_some(AvailabilityChange {
         frozen_date,
         operational_date,
     });
-    Ok((row.uom_id, change))
+    Ok(ReceiptDetails {
+        uom: row.uom_id,
+        due_date,
+        availability_change,
+    })
 }
 
 async fn purchase(db: &mut PgConnection, id: Uuid, uom: Uuid) -> sqlx::Result<Uuid> {
@@ -270,6 +305,7 @@ async fn work(
     db: &mut PgConnection,
     id: Uuid,
     uom: Uuid,
+    due_date: NaiveDate,
 ) -> Result<(Uuid, Vec<FallbackAssignment>), Error> {
     // The header FK permits historical orders to retain a deactivated association.
     // New generation needs approval to remain active through commit.
@@ -290,7 +326,7 @@ async fn work(
               required_completion_at, issued_at, type_id, status_id)
          SELECT 'WO-' || c.id, s.subsidiary_id, s.id, c.item_id, c.demand_pool_id, $2,
                 c.bom_id, c.bom_revision_id, c.quantity, c.start_qty, c.release_date, c.receipt_date,
-                c.receipt_date, c.release_date,
+                $3::date, c.release_date,
                 (SELECT id FROM work_order_type WHERE code = 'standard'),
                 (SELECT id FROM work_order_status WHERE code = 'open')
          FROM mrp_firm_planned_order c JOIN location s ON s.id = c.site_location_id
@@ -298,6 +334,7 @@ async fn work(
     )
     .bind(id)
     .bind(uom)
+    .bind(due_date)
     .fetch_one(&mut *db)
     .await?;
 

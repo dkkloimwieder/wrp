@@ -132,11 +132,15 @@ pub async fn firm_planned_order(
     if firm_planned_order.order_type != "purchase" {
         freeze_lines(&mut tx, &firm_planned_order).await?;
     }
+    // A past due lot reserves no hours. Its days overlap those of other lots, so
+    // the next run gives the firm order free hours instead.
     sqlx::query(
         "INSERT INTO mrp_firm_planned_order_load
              (firm_planned_order_id, bom_operation_id, work_center_id, load_date, load_s)
-         SELECT $1, bom_operation_id, work_center_id, load_date, load_s
-         FROM mrp_planned_order_load WHERE mrp_run_id = $2 AND planned_order_id = $3",
+         SELECT $1, l.bom_operation_id, l.work_center_id, l.load_date, l.load_s
+         FROM mrp_planned_order_load l
+         JOIN mrp_planned_order p ON p.mrp_run_id = l.mrp_run_id AND p.id = l.planned_order_id
+         WHERE l.mrp_run_id = $2 AND l.planned_order_id = $3 AND NOT p.past_due",
     )
     .bind(firm_planned_order.id)
     .bind(run_id)

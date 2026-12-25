@@ -1,6 +1,6 @@
 //! Messages and unassigned receipts from the final balances of one pool.
 
-use super::{UnassignedReceipt, state::PoolState};
+use super::{UnassignedReceipt, is_overdue_job, state::PoolState};
 use crate::{
     ActionMessage, ActionTarget, ActionType, ItemPlanningPolicy, PlanError, PlannedOrder,
     PlanningSnapshot, Requirement, SupplyOccurrence, SupplyRef, SupplyType, error,
@@ -83,7 +83,9 @@ pub(super) fn run<'a>(
         let Some(receipt) = balance.receipt else {
             continue;
         };
-        let scheduled_date = if balance.uncertain {
+        // Units of an overdue job that no need uses get the advice of an uncertain receipt.
+        let uncertain = balance.uncertain || is_overdue_job(receipt, snapshot.snapshot_date);
+        let scheduled_date = if uncertain {
             receipt.fixed_receipt_date
         } else {
             balance.netting_date
@@ -95,7 +97,7 @@ pub(super) fn run<'a>(
             receipt,
             quantity: remaining,
             scheduled_date,
-            uncertain: balance.uncertain,
+            uncertain,
             after_actions,
         });
     }

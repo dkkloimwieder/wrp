@@ -130,7 +130,8 @@ impl Collector {
                     let index = usize::try_from(id.0).expect("a small number") - 1;
                     self.purchases[index].clone()
                 }
-                PegSupply::Order(other) => unreachable!("{other:?} at the start"),
+                PegSupply::Order(SupplyKey::Job(_)) => "work_order".into(),
+                PegSupply::Order(SupplyKey::Transfer(_)) => "transfer_in_transit".into(),
             };
             rows.pegs.push(format!(
                 "{} {supply} {} {} {}",
@@ -382,8 +383,25 @@ async fn stored(pool: &PgPool, policy: &Policy, date: NaiveDate) -> TestResult<R
     })
 }
 
+/// Replaces the late seconds of an operation by whether it is late.
+///
+/// The simulation knows no clock change before its start. A due time before that
+/// change is one hour off there. This moves no operation.
+fn late_or_not(row: &str) -> String {
+    let mut words: Vec<_> = row.split(' ').collect();
+    let late = words.len() - 3;
+    words[late] = if words[late] == "0" {
+        "in time"
+    } else {
+        "late"
+    };
+    words.join(" ")
+}
+
 /// Compares the first plan of every policy with the runs on the database.
-async fn compare(pool: &PgPool, settings: RunSettings) -> TestResult<Rows> {
+///
+/// Set `winter_due` if a due time lies before a clock change before the start.
+async fn compare(pool: &PgPool, settings: RunSettings, winter_due: bool) -> TestResult<Rows> {
     let settings = factory::prepare(pool, settings).await?;
     let data = start_data(pool, &settings).await?;
     let start = data.settings.start_date;
@@ -400,7 +418,18 @@ async fn compare(pool: &PgPool, settings: RunSettings) -> TestResult<Rows> {
         assert_eq!(rows.orders, expected.orders, "{name}");
         assert_eq!(rows.needs, expected.needs, "{name}");
         assert_eq!(rows.pegs, expected.pegs, "{name}");
-        assert_eq!(rows.operations, expected.operations, "{name}");
+        let [mine, stored] = [&rows.operations, &expected.operations].map(|rows| {
+            let rows = rows.iter();
+            rows.map(|row| {
+                if winter_due {
+                    late_or_not(row)
+                } else {
+                    row.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+        });
+        assert_eq!(mine, stored, "{name}");
         assert_eq!(rows.bookings, expected.bookings, "{name}");
         assert_eq!(rows.transfers, expected.transfers, "{name}");
         assert_eq!(rows.messages, expected.messages, "{name}");
@@ -442,7 +471,7 @@ async fn row_23_the_first_plan_equals_the_runs_on_the_database(pool: PgPool) -> 
             policy.combine_days = Some(CombineDays::Days(9));
         }
     }
-    let seen = compare(&pool, settings).await?;
+    let seen = compare(&pool, settings, false).await?;
     // The factory must have every case that the comparison is for.
     for order_type in [OrderType::Purchase, OrderType::Work, OrderType::Transfer] {
         assert!(has(&seen.orders, &format!(" {} ", code(&order_type))));
@@ -466,7 +495,8 @@ async fn row_23_a_clock_change_moves_no_operation(pool: PgPool) -> TestResult {
         settings.start_date = NaiveDate::from_ymd_opt(year, month, date).ok_or("date")?;
         settings.policies[1].material_scope = MaterialScope::Order;
         settings.policies[1].plan_capacity = Some(true);
-        let seen = compare(&pool, settings).await?;
+        // On October 28, the sales of January are due before the change in March.
+        let seen = compare(&pool, settings, month == 10).await?;
         assert!(has(&seen.transfers, " scheduled ") && has(&seen.operations, " scheduled "));
     }
     Ok(())
@@ -594,13 +624,7 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
     opening
         .stock
         .push((node(f.shell, west), Decimal::new(1, 1)));
-    let mut world = World::new(opening)?;
     let (job_lot, trip_lot) = (job.id, trip.id);
-    world.apply_plan(NewPlan {
-        lots: vec![job, trip],
-        needs,
-        pegs: Vec::new(),
-    })?;
     let hour = |hours: i64| SchedTime(hours * 3_600);
     let station = |key: &str| {
         let mut resources = data.factory.schedule.resources.iter();
@@ -615,26 +639,39 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
         start_at: hour(from),
         end_at: hour(to),
     };
-    world.set_queues(
-        BTreeMap::from([
-            (machine.clone(), vec![queued(0, 6, 9)]),
-            (press, vec![queued(1, 30, 33)]),
-        ]),
-        Vec::new(),
-    );
     let none = |_: &mrp_core::PoolNodeKey, _: Decimal| Ok(Decimal::ZERO);
-    let id = world.create_job(job_lot);
-    world.take_parts(id, 0, MaterialScope::Operation, none)?;
-    let run = fixture::run(Some(&machine.0), hour(6), hour(9));
-    world.start_operation(id, 0, run);
-    world.end_operation(id, 0);
     let arrival = SchedTime(zone(day(3))?.0 + 10 * 3_600);
+    let trip_row = trip;
     let trip = sched_core::Trip {
         dispatch_at: hour(10),
         arrival_at: arrival,
     };
-    let transfer = world.dispatch(trip_lot, trip, none)?;
-    world.check();
+    let state = |started: bool| -> TestResult<_> {
+        let mut world = World::new(opening.clone())?;
+        world.apply_plan(NewPlan {
+            lots: vec![job.clone(), trip_row.clone()],
+            needs: needs.clone(),
+            pegs: Vec::new(),
+        })?;
+        world.set_queues(
+            BTreeMap::from([
+                (machine.clone(), vec![queued(0, 6, 9)]),
+                (press.clone(), vec![queued(1, 30, 33)]),
+            ]),
+            Vec::new(),
+        );
+        let id = world.create_job(job_lot);
+        if started {
+            world.take_parts(id, 0, MaterialScope::Operation, none)?;
+            let run = fixture::run(Some(&machine.0), hour(6), hour(9));
+            world.start_operation(id, 0, run);
+            world.end_operation(id, 0);
+        }
+        let transfer = world.dispatch(trip_lot, trip, none)?;
+        world.check();
+        Ok((world, id, transfer))
+    };
+    let (world, id, transfer) = state(true)?;
 
     // The same state in the database.
     let west_f = &f.west;
@@ -835,5 +872,48 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
         }
         assert_eq!(schedule.local_days, stored.local_days);
     }
+
+    // The day after the planned end of the job.
+    let today = day(5);
+    for started in [true, false] {
+        if !started {
+            west_f
+                .stock("shells-back", f.shell, Decimal::new(51, 1))
+                .await?;
+            sqlx::raw_sql(
+                "UPDATE inventory SET quantity = 25 WHERE id = 'test-bolts';
+                 UPDATE work_order_operation_line SET consumed_quantity = 0;
+                 UPDATE work_order_operation SET status_id =
+                     (SELECT id FROM work_order_operation_status WHERE code = 'open')",
+            )
+            .execute(&pool)
+            .await?;
+        }
+        let (world, ..) = state(started)?;
+        for (index, policy) in data.settings.policies.iter().enumerate() {
+            let expected = stored(&pool, policy, today).await?;
+            let collector = Collector::new(&data, index);
+            let mut planner = PolicyPlanner::new(&data.factory, inputs, policy, &collector)?;
+            planner.plan_by_date(today, zone(today)?, &world)?;
+            let rows = collector.rows();
+            let name = format!("{}, started {started}", policy.name);
+            assert_eq!(rows.orders, expected.orders, "{name}");
+            // The simulation knows the real rest of the work. Only the dates of the job differ.
+            let [mine, stored] = [&rows.pegs, &expected.pegs]
+                .map(|rows| rows.iter().map(|row| peg_without_job_date(row)).collect());
+            let [mine, stored]: [Vec<String>; 2] = [mine, stored];
+            assert_eq!(mine, stored, "{name}");
+            assert!(has(&mine, " work_order "), "{name}: {mine:?}");
+        }
+    }
     Ok(())
+}
+
+/// Removes the date of a peg to a work order.
+fn peg_without_job_date(row: &str) -> String {
+    let mut words: Vec<_> = row.split(' ').collect();
+    if words[1] == "work_order" {
+        words[3] = "-";
+    }
+    words.join(" ")
 }

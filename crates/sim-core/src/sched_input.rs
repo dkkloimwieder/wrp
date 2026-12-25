@@ -110,7 +110,7 @@ impl SchedInput<'_, '_> {
         self.horizon.relative(at)
     }
 
-    // A date after the clock keeps its order among later dates.
+    // A date before or after the clock keeps its order among these dates.
     fn midnight(&self, date: chrono::NaiveDate) -> Result<SchedTime, SimError> {
         let clock = &self.factory.clock;
         let days = clock.days();
@@ -122,8 +122,12 @@ impl SchedInput<'_, '_> {
                 let later = index.saturating_sub(last).saturating_mul(86_400);
                 SchedTime(clock.end_at().0.saturating_add(later))
             }
-            // Everything before the run is over.
-            Err(_) => SchedTime(0),
+            // The due time of an old need keeps its order among other old needs.
+            // An earlier clock change moves it by one hour, but never past another date.
+            Err(_) => {
+                let start = days.first().map_or(0, |day| day.local.start_at.0);
+                SchedTime(start.saturating_add(index.saturating_mul(86_400)))
+            }
         };
         self.relative(at)
     }

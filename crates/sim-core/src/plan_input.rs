@@ -1,9 +1,10 @@
 //! The factory as MRP sees it on one planning day.
 //!
 //! The rows are those that an MRP run reads from the database, with two
-//! corrections. An open job past its planned date moves to today, because
-//! MRP ignores a receipt date in the past and would order the goods again.
-//! Goods in processing stay a supply until they are usable.
+//! differences. Goods in processing stay a supply until they are usable. An open
+//! job after its receipt date has the working days that its real work still
+//! needs. The database has only the rates of the open operations for this, or
+//! the planned interval of the job.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -11,8 +12,8 @@ use chrono::{Days, NaiveDate};
 use mrp_core::schedule::{CalendarIndex, add_gr_days, working_days};
 use mrp_core::{
     DemandOccurrence, DemandRef, EnabledSupply, ExistingOrder, ExtKey, ItemSource, OpeningStock,
-    PlanningSnapshot, PoolNodeKey, RemainingOperation, SupplyOccurrence, SupplyRef, SupplyType,
-    window,
+    PlannedOrderView, PlanningSnapshot, PoolNodeKey, RemainingOperation, SupplyOccurrence,
+    SupplyRef, SupplyType, window,
 };
 use rust_decimal::Decimal;
 use sched_core::SchedTime;
@@ -80,6 +81,12 @@ impl<'a> PlanInput<'a> {
         self.processing_days.get(&key).copied().unwrap_or(0)
     }
 
+    /// Returns the due date of a planned order, as the extraction of the scheduler does.
+    pub(crate) fn due_date(&self, order: &PlannedOrderView<'_>) -> Result<NaiveDate, SimError> {
+        let site = self.calendars.site(&order.node.site_location_id)?;
+        Ok(order.schedule().due_date(&site)?)
+    }
+
     pub(crate) fn source(&self, id: &ExtKey) -> Result<&'a ItemSource, SimError> {
         let source = self.sources.get(id.0.as_str()).copied();
         source.ok_or_else(|| error::invalid_plan(format!("source {} is unknown", id.0)))
@@ -131,7 +138,7 @@ impl<'a> PlanInput<'a> {
                 if let Some(route) = capacity.routes.get(&job.bom_revision_id) {
                     capacity
                         .existing_orders
-                        .push(existing_order(*id, job, route, today, now)?);
+                        .push(existing_order(*id, job, route, now)?);
                 }
             }
         }
@@ -295,14 +302,13 @@ impl<'a> PlanInput<'a> {
         id: JobId,
         job: &Job,
     ) -> Result<SupplyOccurrence, SimError> {
-        // MRP ignores a receipt in the past and would plan a second lot.
-        let receipt_date = job.receipt_date.max(today);
+        // MRP expects a job past its date today, so this date can be in the past.
         let mut row = self.receipt(
             SupplyKey::Job(id),
             id.durable_key(),
             &job.node,
             job.quantity,
-            receipt_date,
+            job.receipt_date,
             self.processing_days(&job.node),
         )?;
         row.start_qty = Some(job.start_qty).filter(|start| *start != job.quantity);
@@ -368,7 +374,6 @@ fn existing_order(
     id: JobId,
     job: &Job,
     route: &[mrp_core::CapacityOperation],
-    today: NaiveDate,
     now: SchedTime,
 ) -> Result<ExistingOrder, SimError> {
     if route.len() != job.operations.len() {
@@ -399,7 +404,8 @@ fn existing_order(
     }
     Ok(ExistingOrder {
         id: ExtKey(format!("work:{id}")),
-        receipt_date: job.receipt_date.max(today),
+        // As in the extraction, a job from a past due lot searches forward.
+        receipt_date: job.past_due_release.unwrap_or(job.receipt_date),
         operations,
     })
 }

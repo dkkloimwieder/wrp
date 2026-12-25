@@ -161,8 +161,9 @@ Keep three load tables. Each `load_date` uses the planning time zone. Store dura
 * `mrp_planned_order_load` records `load_s` by planned order, BOM operation and date. Keep `work_center_id` and the foreign key to the order within its run.
   Before writing, check `release_date <= load_date < receipt_date` and require positive seconds.
   Check each operation's work center and total seconds against the route, even when the daily totals agree.
-* `mrp_firm_planned_order_load` copies those bookings under the firm planned order ID in the firming transaction. Keep them through conversion independently of run retention.
+* `mrp_firm_planned_order_load` copies those bookings under the firm planned order ID in the firming transaction. A past due order has no rows there. Keep them through conversion independently of run retention.
 * `mrp_capacity_load` records only days with load by run and finite work center. `capacity_s` applies the percentage. `existing_s` counts earlier commitments and `load_s` includes new lots.
+  A lot with `past_due = true` reserves no hours, so `load_s` leaves it out.
   Keep `0 <= existing_s <= load_s <= greatest(existing_s, capacity_s)`.
 
 Keep the output guards on both run tables. Allow `capacity_delay` in `mrp_action_message` and link it to the lot's `mrp_supply` row.
@@ -519,7 +520,8 @@ Both the stand-in and the catalog identify the two sites on `transfer_order` wit
 ## Schedule publication
 
 Publication updates `sched_planning_control.authoritative_run_id`.
-Use `required_completion_at` for the due date. If it is missing, use the horizon end.
+For a planned order, use the receipt date. If `past_due` is true, subtract the working days of the site between `required_release_date` and `release_date`. Conversion stores the same date in `required_completion_at`.
+For a work order, use `required_completion_at` for the due date. If it is missing, use the horizon end.
 Ignore `planned_end_at`, which is a result of planning and not a requirement.
 Read `sched_resource_booking` for individual shift segments.
 
