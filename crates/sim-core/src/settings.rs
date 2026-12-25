@@ -49,6 +49,12 @@ const MAX_SEED: u64 = (1 << 53) - 1;
 pub const MAX_STOCK_ITEMS: usize = 100;
 /// Most cases of a run. A case is one policy in one condition.
 pub const MAX_CASES: usize = 50;
+/// Release window of a new run that names none.
+///
+/// A policy with more days between two plans uses that number of days.
+pub const DEFAULT_RELEASE_DAYS: u32 = 7;
+/// Days between two schedules of a new run that names none.
+pub const DEFAULT_SCHEDULE_DAYS: u32 = 1;
 /// Most characters of a name of a policy or a condition. Two long labels fit.
 const MAX_NAME: usize = 200;
 
@@ -110,6 +116,21 @@ pub struct Policy {
     /// Days from one plan to the next.
     #[serde(default = "one")]
     pub replan_days: u32,
+    /// Days from one schedule to the next. Each plan also makes a new schedule.
+    ///
+    /// Absent means the days between two plans. Read it with [Self::effective_schedule_days].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_days: Option<u32>,
+    /// Days before its release date at which a planned work order becomes a real job.
+    ///
+    /// Zero and absent mean at its start. Read it with [Self::effective_release_days].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_days: Option<u32>,
+    /// Finish dates and hours that MRP uses for released jobs.
+    ///
+    /// Absent means the planned ones. Read it with [Self::effective_released_work_dates].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_work_dates: Option<ReleasedWorkDates>,
     /// Calendar days that each plan covers.
     #[serde(default = "default_display_horizon")]
     pub display_horizon_days: u32,
@@ -168,6 +189,17 @@ fn default_display_horizon() -> u32 {
 
 fn default_scenario() -> String {
     "baseline".to_owned()
+}
+
+/// Finish dates and hours that MRP uses for released jobs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleasedWorkDates {
+    /// The dates and hours of the plan that released the job.
+    #[default]
+    Planned,
+    /// The dates and hours of the last schedule.
+    Schedule,
 }
 
 /// Priority rules that the finite scheduler supports.
@@ -634,10 +666,16 @@ fn plans_in(days: u64, policy: &Policy) -> u64 {
 
 impl Policy {
     /// Creates a policy with a name and the default of every other setting.
+    ///
+    /// The settings of the release are absent, so the policy works as in a run from before
+    /// these settings.
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             replan_days: one(),
+            schedule_days: None,
+            release_days: None,
+            released_work_dates: None,
             display_horizon_days: default_display_horizon(),
             combine_days: None,
             plan_capacity: None,
@@ -651,6 +689,28 @@ impl Policy {
         }
     }
 
+    /// Returns the days from one schedule to the next.
+    ///
+    /// Without a value this is the behavior of an old run: only a plan makes a schedule.
+    #[must_use]
+    pub fn effective_schedule_days(&self) -> u32 {
+        self.schedule_days.unwrap_or(self.replan_days)
+    }
+
+    /// Returns the days before the release date at which a work order becomes a real job.
+    ///
+    /// Without a value this is the behavior of an old run: a job is real at its start.
+    #[must_use]
+    pub fn effective_release_days(&self) -> u32 {
+        self.release_days.unwrap_or(0)
+    }
+
+    /// Returns which dates and hours MRP uses for released jobs.
+    #[must_use]
+    pub fn effective_released_work_dates(&self) -> ReleasedWorkDates {
+        self.released_work_dates.unwrap_or_default()
+    }
+
     fn validate(&self, path: impl Fn(&str) -> String, faults: &mut Faults) {
         faults.check(
             self.replan_days >= 1,
@@ -660,6 +720,24 @@ impl Policy {
         // Otherwise a need between two plans could be in neither of them.
         let label = registry::setting(Place::Policy, "replan_days")
             .map_or("replan_days", |setting| setting.label);
+        faults.check(
+            self.schedule_days != Some(0),
+            path("schedule_days"),
+            "must be at least 1",
+        );
+        // An interval of zero days between two plans is a fault already.
+        faults.check(
+            self.replan_days == 0 || self.effective_schedule_days() <= self.replan_days,
+            path("schedule_days"),
+            format!("must be at most {label}"),
+        );
+        // Otherwise the released work ends before the next plan releases more.
+        let release = self.effective_release_days();
+        faults.check(
+            release == 0 || release >= self.replan_days,
+            path("release_days"),
+            format!("must be 0 or at least {label}"),
+        );
         faults.check(
             self.display_horizon_days >= self.replan_days.max(1),
             path("display_horizon_days"),
@@ -677,6 +755,7 @@ impl Policy {
             Some(CombineDays::Item) | None => None,
         };
         for (name, days) in [
+            ("release_days", self.release_days),
             ("combine_days", combined),
             ("capacity_buffer_days", self.capacity_buffer_days),
         ] {

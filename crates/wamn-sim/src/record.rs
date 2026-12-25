@@ -71,6 +71,17 @@ impl RunRecord {
         &self.settings["generated_from"]
     }
 
+    /// Returns whether the settings name the release of work orders.
+    ///
+    /// A run from before these settings has none. It made a job real at its start, made a
+    /// schedule only with each MRP run, and used the planned dates of its jobs.
+    #[must_use]
+    pub fn has_release_settings(&self) -> bool {
+        let policies = self.settings["policies"].as_array();
+        let mut policies = policies.into_iter().flatten();
+        policies.any(|policy| policy.get("release_days").is_some())
+    }
+
     /// Returns the number of entries of `vary` that were equal to an earlier one.
     #[must_use]
     pub fn left_out(&self) -> u64 {

@@ -1,8 +1,10 @@
 //! The check of settings without a start.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::Days;
+use mrp_core::{ExtKey, SourceType};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -189,6 +191,7 @@ pub async fn check_settings(pool: &PgPool, document: &Value) -> Result<CheckAnsw
     let replans = settings.run.counted_replans();
     answer.warm_up_days = Some(settings.run.warm_up_days);
     answer.replans = replans.and_then(|count| u32::try_from(count).ok());
+    answer.warnings = prepared.warnings;
 
     let progress = Arc::new(Progress::default());
     let _stop = StopOnDrop(Arc::clone(&progress));
@@ -196,7 +199,7 @@ pub async fn check_settings(pool: &PgPool, document: &Value) -> Result<CheckAnsw
         match start_data_of_check(pool, &settings, &progress).await {
             Ok((data, chain)) => {
                 answer.longest_chain_days = Some(chain);
-                answer.warnings.clone_from(&data.warnings);
+                answer.warnings.extend_from_slice(&data.warnings);
                 answer.warnings.extend(late_sales(&data));
                 answer.cases = Some(cases(pool, &data).await?);
             }
@@ -253,6 +256,81 @@ async fn cases(pool: &PgPool, data: &StartData) -> Result<Vec<CheckedCase>, Erro
 async fn readable(pool: &PgPool, text: &str) -> Result<String, Error> {
     let text = message::readable(&mut *pool.acquire().await?, text).await;
     Ok(text.lines().next().unwrap_or_default().to_owned())
+}
+
+/// Returns the warnings about the release of work orders, for the check and for the run.
+pub(crate) fn release_warnings(data: &StartData) -> Vec<String> {
+    let policies = &data.settings.policies;
+    let mut warnings = Vec::new();
+    for policy in policies {
+        if policy.effective_release_days() > 0 && policy.max_days_early != 0 {
+            warnings.push(format!(
+                "Policy {} releases work ahead. Released jobs start as early as possible, so Early start has no effect.",
+                policy.name
+            ));
+        }
+    }
+    let fences = time_fences(data);
+    if fences.is_empty() {
+        return warnings;
+    }
+    // The release concerns only work orders, so only made items count.
+    let items = |count: usize| match count {
+        1 => ("1 item has a planning time fence.".to_owned(), "Its"),
+        count => (
+            format!("{count} items have a planning time fence."),
+            "Their",
+        ),
+    };
+    if policies
+        .iter()
+        .any(|policy| policy.effective_release_days() == 0)
+    {
+        let (items, their) = items(fences.len());
+        let their = their.to_lowercase();
+        warnings.push(format!(
+            "{items} With Release ahead 0, {their} orders inside the fence move with each plan and never start."
+        ));
+    }
+    let mut longer = BTreeSet::new();
+    let mut most = 0;
+    for policy in policies {
+        let release = u64::from(policy.effective_release_days());
+        for (item, fence) in &fences {
+            let window = u64::from(policy.replan_days) + u64::from(*fence);
+            if release > 0 && window > release {
+                longer.insert(*item);
+                most = most.max(window);
+            }
+        }
+    }
+    if !longer.is_empty() {
+        let (items, their) = items(longer.len());
+        warnings.push(format!(
+            "{items} {their} orders are released up to {most} days ahead."
+        ));
+    }
+    warnings
+}
+
+/// Returns the longest planning time fence of each made item that has one.
+fn time_fences(data: &StartData) -> BTreeMap<&ExtKey, u32> {
+    let mut fences = BTreeMap::new();
+    for base in &data.bases {
+        let sources = base.snapshot.sources.iter();
+        let made: BTreeSet<_> = sources
+            .filter(|source| source.active && source.source_type == SourceType::Make)
+            .map(|source| (&source.item_id, &source.site_location_id))
+            .collect();
+        for policy in &base.snapshot.policies {
+            let days = policy.planning_time_fence_days;
+            if days > 0 && made.contains(&(&policy.item_id, &policy.site_location_id)) {
+                let longest = fences.entry(&policy.item_id).or_insert(0);
+                *longest = days.max(*longest);
+            }
+        }
+    }
+    fences
 }
 
 /// Returns a warning if the first third of the simulated days has no sale.

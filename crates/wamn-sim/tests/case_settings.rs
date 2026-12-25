@@ -366,8 +366,9 @@ fn document_with(place: Place, key: &str, value: Value) -> Value {
     document["event_variants"] = planner_events();
     match place {
         Place::Policy => {
-            if key == "replan_days" {
+            if ["replan_days", "schedule_days"].contains(&key) {
                 document["policies"][0]["display_horizon_days"] = value.clone();
+                document["policies"][0]["replan_days"] = value.clone();
             }
             document["policies"][0][key] = value;
         }

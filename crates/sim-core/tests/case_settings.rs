@@ -10,8 +10,8 @@ use sim_core::fixture::settings;
 use sim_core::registry::{self, EVENTS, Mode, Place, SETTINGS, Setting, ValueType, setting};
 use sim_core::settings::{
     ByGroup, Change, Condition, Distribution, EventKey, EventVariants, FaultCode, ItemGroup,
-    ItemSettings, LateVariant, PlanningChoice, Policy, Range, RunSettings, STORED_DATA,
-    StopVariant,
+    ItemSettings, LateVariant, PlanningChoice, Policy, Range, ReleasedWorkDates, RunSettings,
+    STORED_DATA, StopVariant,
 };
 
 fn number(text: &str) -> Decimal {
@@ -378,8 +378,10 @@ fn run_with(setting: &Setting, value: Value) -> Result<RunSettings, String> {
         Place::Conditions => condition[setting.key] = value,
         Place::EventVariants => unreachable!("an event has its own list"),
     }
-    if setting.key == "replan_days" {
-        policy["display_horizon_days"] = policy["replan_days"].clone();
+    if ["replan_days", "schedule_days"].contains(&setting.key) {
+        let days = policy[setting.key].clone();
+        policy["replan_days"] = days.clone();
+        policy["display_horizon_days"] = days;
     }
     read(
         policy,
@@ -392,6 +394,9 @@ fn the_list_has_every_field_of_the_types_and_no_other_one() {
     let number = Some(ByGroup::All(Change::Percent(Decimal::ONE)));
     let days = Some(ByGroup::All(Change::Set(1)));
     let policy = Policy {
+        schedule_days: Some(1),
+        release_days: Some(1),
+        released_work_dates: Some(ReleasedWorkDates::Schedule),
         combine_days: Some(sim_core::settings::CombineDays::Item),
         plan_capacity: Some(true),
         capacity_limit_pct: Some(Decimal::ONE),
@@ -427,7 +432,7 @@ fn the_list_has_every_field_of_the_types_and_no_other_one() {
     let policy = serde_json::to_value(policy).unwrap();
     let condition = serde_json::to_value(condition).unwrap();
     for (place, fields, count) in [
-        (Place::Policy, keys(policy, &["name", "item_settings"]), 10),
+        (Place::Policy, keys(policy, &["name", "item_settings"]), 13),
         (Place::ItemSettings, keys(items, &[]), 11),
         (Place::Conditions, keys(condition, &["name"]), 5),
     ] {
@@ -472,8 +477,9 @@ fn the_limits_of_the_list_pass_and_the_next_values_fail() {
             for (limit, next) in [(min, -step), (max, step)] {
                 if let Some(limit) = limit {
                     assert!(valid(limit), "{place} {limit}");
-                    // The JSON reader has the highest value of these two, not the type.
-                    let reader = ["replan_days", "display_horizon_days"].contains(&setting.key);
+                    // The JSON reader has the highest value of these three, not the type.
+                    let reader = ["replan_days", "schedule_days", "display_horizon_days"]
+                        .contains(&setting.key);
                     if reader && next > Decimal::ZERO {
                         continue;
                     }

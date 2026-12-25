@@ -9,7 +9,8 @@ use serde_json::{Map, Value, json};
 use sim_core::matrix::unique_name;
 use sim_core::registry::{self, Mode, Place, Setting, ValueType};
 use sim_core::settings::{
-    Condition, FaultCode, ItemGroup, Policy, RunSettings, SettingFault, too_many_cases,
+    Condition, DEFAULT_RELEASE_DAYS, FaultCode, ItemGroup, Policy, RunSettings, SettingFault,
+    too_many_cases,
 };
 
 use crate::change::{decimal, read_change};
@@ -22,6 +23,7 @@ const MAX_ENTRIES: usize = 20;
 const MAX_VALUES: usize = 49;
 /// Most characters of a text value in a name.
 const MAX_TEXT: usize = 60;
+const RELEASE_DAYS: &str = "release_days";
 const FIELDS: [&str; 4] = ["place", "setting", "group", "values"];
 
 /// One setting with the values that the run compares.
@@ -266,6 +268,8 @@ pub(crate) struct Expanded {
     /// What the user wrote, for the stored settings. Absent without `vary`.
     pub(crate) generated_from: Option<Value>,
     pub(crate) origins: Origins,
+    /// What a value of `vary` changes beside its own setting.
+    pub(crate) warnings: Vec<String>,
 }
 
 /// The values of `vary` behind each policy and condition that no user wrote.
@@ -333,6 +337,10 @@ impl Origins {
 /// The entries of one list of the settings.
 struct List<T> {
     entries: Vec<T>,
+    /// The fields of the first entry that each copy starts with.
+    first: Map<String, Value>,
+    /// Adds the values of a copy that depend on its other values.
+    fill: fn(&mut Map<String, Value>),
     /// The entries without their name, in one form for each meaning.
     known: Vec<T>,
     names: BTreeSet<String>,
@@ -341,7 +349,12 @@ struct List<T> {
 }
 
 impl<T: Serialize + DeserializeOwned + PartialEq> List<T> {
-    fn new(entries: Vec<T>, name: impl Fn(&T) -> &str) -> Result<Self, Error> {
+    fn new(
+        entries: Vec<T>,
+        name: impl Fn(&T) -> &str,
+        fill: fn(&mut Map<String, Value>),
+    ) -> Result<Self, Error> {
+        let first = entries.first().map(object).transpose()?;
         let names = entries.iter().map(|entry| name(entry).to_owned());
         let names = names.collect();
         let known = entries.iter().map(|entry| nameless(&object(entry)?));
@@ -349,6 +362,8 @@ impl<T: Serialize + DeserializeOwned + PartialEq> List<T> {
             known: known.collect::<Result<_, _>>()?,
             names,
             entries,
+            first: first.unwrap_or_default(),
+            fill,
             origins: BTreeMap::new(),
             left_out: 0,
         })
@@ -356,10 +371,10 @@ impl<T: Serialize + DeserializeOwned + PartialEq> List<T> {
 
     /// Adds a copy of the first entry with these values, or leaves out an equal one.
     fn add(&mut self, vary: &[Vary], values: &[(usize, usize)]) -> Result<(), Error> {
-        let Some(first) = self.entries.first() else {
+        if self.entries.is_empty() {
             return Ok(());
-        };
-        let mut fields = object(first)?;
+        }
+        let mut fields = self.first.clone();
         let mut texts = Vec::new();
         let mut paths = Vec::new();
         for (entry, value) in values {
@@ -376,6 +391,7 @@ impl<T: Serialize + DeserializeOwned + PartialEq> List<T> {
             texts.push(describe(setting, row.group, chosen));
             paths.push((row.setting.clone(), format!("{path}.values[{value}]")));
         }
+        (self.fill)(&mut fields);
         let same = nameless(&fields)?;
         if self.known.contains(&same) {
             self.left_out += 1;
@@ -390,6 +406,41 @@ impl<T: Serialize + DeserializeOwned + PartialEq> List<T> {
         self.known.push(same);
         Ok(())
     }
+}
+
+/// Returns the release window of a policy that names none.
+///
+/// It is long enough for the work until the next MRP run.
+fn default_release_days(replan_days: u32) -> u32 {
+    DEFAULT_RELEASE_DAYS.max(replan_days)
+}
+
+/// Adds an omitted release window, which depends on the days between two MRP runs.
+fn fill_release_days(policy: &mut Map<String, Value>) {
+    let replan_days = policy.get("replan_days").and_then(Value::as_u64);
+    let replan_days = replan_days.and_then(|days| u32::try_from(days).ok());
+    let days = default_release_days(replan_days.unwrap_or(0));
+    policy.entry(RELEASE_DAYS).or_insert_with(|| json!(days));
+}
+
+/// Names each made policy whose filled release window differs from the first policy.
+fn release_warnings(policies: &List<Policy>) -> Vec<String> {
+    let first = &policies.entries[0];
+    let label = registry::setting(Place::Policy, RELEASE_DAYS)
+        .map_or(RELEASE_DAYS, |setting| setting.label);
+    let mut warnings = Vec::new();
+    for (index, origin) in &policies.origins {
+        let chosen = origin.values.iter().any(|(key, _)| key == RELEASE_DAYS);
+        let policy = &policies.entries[*index];
+        let days = (policy.release_days, first.release_days);
+        if let (false, (Some(own), Some(base))) = (chosen || days.0 == days.1, days) {
+            let name = &policy.name;
+            warnings.push(format!(
+                "Policy {name} also has another {label}: {own} and not {base}."
+            ));
+        }
+    }
+    warnings
 }
 
 fn object(entry: &impl Serialize) -> Result<Map<String, Value>, Error> {
@@ -508,6 +559,8 @@ fn value_text(setting: &Setting, value: &Value) -> String {
 /// Adds a policy or a condition for each value of `vary`.
 ///
 /// The system settings are already in the settings, so equal entries are equal here.
+/// This adds an omitted release window, because it depends on the days between two MRP
+/// runs. If the first policy has none, each copy of it gets its own.
 /// A made entry that is equal to an earlier one is left out. Nobody loses an entry
 /// that the user wrote.
 ///
@@ -520,17 +573,31 @@ pub(crate) fn expand(
     vary: &[Vary],
     combinations: bool,
 ) -> Result<Expanded, Error> {
+    let mut settings = settings;
+    let release_omitted = settings
+        .policies
+        .first()
+        .is_some_and(|p| p.release_days.is_none());
+    for policy in &mut settings.policies {
+        let days = default_release_days(policy.replan_days);
+        policy.release_days.get_or_insert(days);
+    }
     if vary.is_empty() {
         return Ok(Expanded {
             settings,
             generated_from: None,
             origins: Origins::default(),
+            warnings: Vec::new(),
         });
     }
     let written = (settings.policies.len(), settings.conditions.len());
-    let mut settings = settings;
-    let mut policies = List::<Policy>::new(settings.policies, |policy| &policy.name)?;
-    let mut conditions = List::<Condition>::new(settings.conditions, |condition| &condition.name)?;
+    let mut policies =
+        List::<Policy>::new(settings.policies, |policy| &policy.name, fill_release_days)?;
+    if release_omitted {
+        policies.first.remove(RELEASE_DAYS);
+    }
+    let mut conditions =
+        List::<Condition>::new(settings.conditions, |condition| &condition.name, |_| ())?;
     let of_condition = |entry: usize| vary[entry].place == Place::Conditions;
     let values = |entry: usize| (0..vary[entry].values.len()).map(move |value| (entry, value));
     let mut add = |values: &[(usize, usize)]| {
@@ -557,6 +624,7 @@ pub(crate) fn expand(
     if let Some(fault) = too_many_cases(count.0, count.1, events, "vary") {
         return Err(error::invalid_settings(vec![fault]));
     }
+    let warnings = release_warnings(&policies);
     settings.policies = policies.entries;
     settings.conditions = conditions.entries;
     let origins = Origins {
@@ -578,6 +646,7 @@ pub(crate) fn expand(
         settings,
         generated_from: Some(generated_from),
         origins,
+        warnings,
     })
 }
 
@@ -719,6 +788,52 @@ mod tests {
                 "Supplier lead time: +20 %; Sales quantity: -10 %",
                 "Supplier lead time: 40; Sales quantity: -10 %"
             ]
+        );
+    }
+
+    #[test]
+    fn an_omitted_release_window_follows_the_days_of_each_copy() {
+        let place = Place::Policy;
+        let replan = vary(place, "replan_days", None, &json!([1, 7, 30]));
+        let release = vary(place, "release_days", None, &json!([7, 40]));
+        let expanded = expand(run(&json!({})), &[replan.clone(), release.clone()], false).unwrap();
+        let policies = expanded.settings.policies.iter();
+        let windows = policies.map(|row| (row.name.as_str(), row.release_days));
+        assert_eq!(
+            windows.collect::<Vec<_>>(),
+            [
+                ("base", Some(7)),
+                ("Days between MRP runs: 7", Some(7)),
+                ("Days between MRP runs: 30", Some(30)),
+                ("Release ahead: 40", Some(40)),
+            ]
+        );
+        // The value 7 is the filled value of the first policy.
+        assert_eq!(expanded.generated_from.unwrap()["left_out"], 2);
+        let also = "Policy Days between MRP runs: 30 also has another Release ahead: 30 and not 7.";
+        assert_eq!(expanded.warnings, [also]);
+        assert!(expanded.settings.validate(1).is_ok());
+
+        // Both values of a pair decide, and nobody fills a value that the user wrote.
+        let expanded = expand(run(&json!({})), &[replan.clone(), release], true).unwrap();
+        assert_eq!(expanded.warnings, Vec::<String>::new());
+        let faults = expanded.settings.validate(1).unwrap_err();
+        let faults = expanded.origins.rename_all(faults.setting_faults());
+        let texts: Vec<_> = faults.iter().map(ToString::to_string).collect();
+        let short = "must be 0 or at least Days between MRP runs";
+        assert_eq!(texts, [format!("vary[1].values[0] {short}")]);
+
+        let mut written = run(&json!({}));
+        written.policies[0].release_days = Some(7);
+        let expanded = expand(written, &[replan], false).unwrap();
+        assert_eq!(expanded.warnings, Vec::<String>::new());
+        let faults = expanded.settings.validate(1).unwrap_err();
+        assert_eq!(
+            expanded.origins.rename_all(faults.setting_faults())[0].to_string(),
+            format!(
+                "vary[0].values[2] gives the policy \"Days between MRP runs: 30\", \
+                 in which Release ahead {short}"
+            )
         );
     }
 

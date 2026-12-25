@@ -64,7 +64,8 @@ fn null_and_an_omitted_value_mean_the_default() {
         "max_extra_days": null, "trials": null, "seed": null, "threads": null, "events": null,
         "event_variants": null,
         "policies": [{
-            "name": "base", "replan_days": null, "display_horizon_days": null,
+            "name": "base", "replan_days": null, "schedule_days": null, "release_days": null,
+            "released_work_dates": null, "display_horizon_days": null,
             "combine_days": null, "plan_capacity": null, "capacity_limit_pct": null,
             "capacity_buffer_days": null, "max_days_early": null, "material_scope": null,
             "priority_policy": null, "forecast_scenario": null, "item_settings": null
@@ -126,6 +127,45 @@ fn combined_days_are_a_number_or_the_word_item() {
             "must be a whole number from 0 to 2147483647, or the text \"item\""
         );
     }
+}
+
+#[test]
+fn the_intervals_and_the_release_name_their_fault_once() {
+    let with = |fields: Value| {
+        let mut document = small();
+        for (key, value) in fields.as_object().unwrap() {
+            document["policies"][0][key] = value.clone();
+        }
+        faults(&document)
+    };
+    let none = Vec::<String>::new();
+    assert_eq!(
+        with(json!({"replan_days": 7, "release_days": 5})),
+        ["policies[0].release_days must be 0 or at least Days between MRP runs"]
+    );
+    // An omitted interval of the MRP runs is one day.
+    assert_eq!(
+        with(json!({"schedule_days": 2})),
+        ["policies[0].schedule_days must be at most Days between MRP runs"]
+    );
+    // An omitted release window fits each interval.
+    assert_eq!(with(json!({"replan_days": 30})), none);
+    let valid = json!({"replan_days": 7, "schedule_days": 7, "release_days": 0,
+                       "released_work_dates": "schedule"});
+    assert_eq!(with(valid), none);
+    assert_eq!(
+        with(json!({"schedule_days": 0, "release_days": -1, "released_work_dates": "late"})),
+        [
+            "policies[0].schedule_days must be at least 1",
+            "policies[0].release_days must be at least 0",
+            "policies[0].released_work_dates must be one of: planned, schedule",
+        ]
+    );
+    // Nobody can compare a value with a wrong interval.
+    assert_eq!(
+        with(json!({"replan_days": "7", "schedule_days": 7, "release_days": 5})),
+        ["policies[0].replan_days must be a whole number"]
+    );
 }
 
 #[test]

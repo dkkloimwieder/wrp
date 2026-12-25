@@ -329,6 +329,8 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
         policy["item_settings"] = json!({});
     }
     assert_eq!(during["settings"], again);
+    // It is also older than the release settings, and nobody writes them into its answer.
+    assert_eq!(during["release"], false);
     assert_eq!(
         during["policies"],
         json!([
@@ -774,7 +776,7 @@ async fn the_settings_list_has_every_setting_and_the_present_defaults(pool: PgPo
     let rows = list["settings"].as_array().context("settings")?;
     let count = |place: &str| rows.iter().filter(|row| row["place"] == place).count();
     let places = ["policy", "item_settings", "conditions", "event_variants"];
-    assert_eq!(places.map(count), [10, 11, 5, 7]);
+    assert_eq!(places.map(count), [13, 11, 5, 7]);
     let find = |key: &str| {
         let row = rows.iter().find(|row| row["key"] == key);
         row.with_context(|| format!("no {key}"))
@@ -784,6 +786,9 @@ async fn the_settings_list_has_every_setting_and_the_present_defaults(pool: PgPo
         ("capacity_limit_pct", json!("85.5")),
         ("capacity_buffer_days", json!(2)),
         ("combine_days", json!(14)),
+        ("schedule_days", json!(1)),
+        ("release_days", json!(7)),
+        ("released_work_dates", json!("planned")),
         ("max_days_early", json!(0)),
         ("material_scope", json!("operation")),
         ("safety_stock_days", Value::Null),

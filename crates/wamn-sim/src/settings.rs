@@ -14,8 +14,9 @@ use serde_json::{Map, Value, json};
 use sim_core::matrix::matrix;
 use sim_core::registry::{self, Place, SETTINGS};
 use sim_core::settings::{
-    CombineDays, Condition, EQUAL_VARIANT, EventKey, FaultCode, LOW_ABOVE_HIGH, MAX_POLICIES,
-    MAX_STOCK_ITEMS, RunSettings, SettingFault, too_many_cases,
+    CombineDays, Condition, DEFAULT_SCHEDULE_DAYS, EQUAL_VARIANT, EventKey, FaultCode,
+    LOW_ABOVE_HIGH, MAX_POLICIES, MAX_STOCK_ITEMS, ReleasedWorkDates, RunSettings, SettingFault,
+    too_many_cases,
 };
 use sqlx::{PgConnection, PgPool};
 
@@ -167,6 +168,12 @@ const OLD_EVENTS: Field = optional("events", Shape::Replaced("is replaced by eve
 const POLICY: &[Field] = &[
     required("name", Shape::Text),
     optional("replan_days", Shape::Whole(1, DAYS)),
+    optional("schedule_days", Shape::Whole(1, DAYS)),
+    optional("release_days", Shape::Whole(0, DAYS)),
+    optional(
+        "released_work_dates",
+        Shape::OneOf(&["planned", "schedule"]),
+    ),
     optional("display_horizon_days", Shape::Whole(1, DAYS)),
     optional("combine_days", Shape::CombineDays),
     optional("plan_capacity", Shape::Flag),
@@ -543,6 +550,8 @@ pub(crate) struct Prepared {
     pub(crate) settings: CompleteSettings,
     pub(crate) warm_up_omitted: bool,
     pub(crate) origins: vary::Origins,
+    /// Facts about the settings that only the check shows.
+    pub(crate) warnings: Vec<String>,
 }
 
 impl Prepared {
@@ -605,6 +614,11 @@ pub(crate) async fn complete(
     }
     run.threads.get_or_insert_with(processors);
     for policy in &mut run.policies {
+        // The omitted release window depends on vary, so expand fills it.
+        policy.schedule_days.get_or_insert(DEFAULT_SCHEDULE_DAYS);
+        policy
+            .released_work_dates
+            .get_or_insert(ReleasedWorkDates::Planned);
         policy.plan_capacity.get_or_insert(plan_capacity);
         policy.capacity_limit_pct.get_or_insert(limit.normalize());
         policy
@@ -637,6 +651,7 @@ pub(crate) async fn complete(
         },
         warm_up_omitted,
         origins,
+        warnings: expanded.warnings,
     })
 }
 

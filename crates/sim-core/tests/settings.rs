@@ -11,7 +11,8 @@ use sched_core::PriorityPolicy;
 use sched_core::material::MaterialScope;
 use sim_core::fixture::{date, settings};
 use sim_core::settings::{
-    CombineDays, Distribution, EventVariants, LateVariant, Policy, Range, RunSettings, StopVariant,
+    CombineDays, Distribution, EventVariants, LateVariant, Policy, Range, ReleasedWorkDates,
+    RunSettings, StopVariant,
 };
 
 const MAX_THREADS: u32 = 8;
@@ -273,6 +274,71 @@ fn policies_need_different_names_and_a_plan_past_the_next_plan() {
     assert_eq!(
         short(6),
         ["policies[0].display_horizon_days: must be at least Days between MRP runs"]
+    );
+}
+
+#[test]
+fn a_policy_without_the_release_settings_means_the_behavior_of_an_old_run() {
+    let mut policy = Policy::new("old");
+    policy.replan_days = 7;
+    assert_eq!(policy.effective_schedule_days(), 7);
+    assert_eq!(policy.effective_release_days(), 0);
+    assert_eq!(
+        policy.effective_released_work_dates(),
+        ReleasedWorkDates::Planned
+    );
+    let json = serde_json::to_value(&policy).unwrap();
+    for key in ["schedule_days", "release_days", "released_work_dates"] {
+        assert!(json.get(key).is_none(), "{key}");
+    }
+
+    let text = r#"{"name": "new", "replan_days": 7, "schedule_days": 2, "release_days": 14,
+                   "released_work_dates": "schedule"}"#;
+    let policy: Policy = serde_json::from_str(text).unwrap();
+    assert_eq!(policy.effective_schedule_days(), 2);
+    assert_eq!(policy.effective_release_days(), 14);
+    assert_eq!(
+        policy.effective_released_work_dates(),
+        ReleasedWorkDates::Schedule
+    );
+    let again = serde_json::to_string(&policy).unwrap();
+    assert_eq!(serde_json::from_str::<Policy>(&again).unwrap(), policy);
+    let wrong = r#"{"name": "a", "released_work_dates": "late"}"#;
+    assert!(serde_json::from_str::<Policy>(wrong).is_err());
+}
+
+#[test]
+fn the_intervals_and_the_release_must_fit_together() {
+    let none = Vec::<String>::new();
+    let days = |replan, schedule, release| {
+        faults(|s| {
+            let policy = &mut s.policies[0];
+            policy.replan_days = replan;
+            (policy.schedule_days, policy.release_days) = (schedule, release);
+        })
+    };
+    let schedule = "policies[0].schedule_days: must be at most Days between MRP runs";
+    let release = "policies[0].release_days: must be 0 or at least Days between MRP runs";
+    // Released work would run out before the next MRP run.
+    assert_eq!(days(7, None, Some(5)), [release]);
+    assert_eq!(days(1, Some(2), None), [schedule]);
+    assert_eq!(days(7, Some(8), Some(6)), [schedule, release]);
+    for release in [None, Some(0), Some(7), Some(8)] {
+        for schedule in [None, Some(1), Some(7)] {
+            assert_eq!(days(7, schedule, release), none, "{schedule:?} {release:?}");
+        }
+    }
+    assert_eq!(
+        days(1, Some(0), Some(u32::MAX)),
+        [
+            "policies[0].schedule_days: must be at least 1",
+            "policies[0].release_days: must be at most 2147483647",
+        ]
+    );
+    // A wrong interval of the MRP runs is one fault and not two.
+    assert_eq!(
+        days(0, Some(1), Some(7)),
+        ["policies[0].replan_days: must be at least 1"]
     );
 }
 

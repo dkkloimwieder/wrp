@@ -471,6 +471,7 @@ fn answer(
         json!(record.varied_conditions()),
     );
     run.insert("generated_from".into(), record.generated_from().clone());
+    run.insert("release".into(), json!(record.has_release_settings()));
     run.insert("settings".into(), settings);
     run.insert("conditions".into(), json!(conditions));
     run.insert("policies".into(), json!(policies));

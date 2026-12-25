@@ -39,6 +39,7 @@ use wamn_mrp::extract::{cost_input, cost_snapshot};
 use wamn_mrp::{ExtractOptions, Extracted, extract_on};
 use wamn_sched::static_on;
 
+use crate::check::release_warnings;
 use crate::settings::check;
 use crate::{
     CompleteSettings, DataProblem, DataProblemCode, Error, Progress, error, fingerprint, problems,
@@ -440,6 +441,8 @@ async fn read(
     };
     let (mut data, chain, lines) = progress.blocking(complete).await??;
     data.warnings.extend(lines_without_cost(db, &lines).await?);
+    let release = release_warnings(&data);
+    data.warnings.extend(release);
     Ok((data, chain))
 }
 

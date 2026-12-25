@@ -135,6 +135,71 @@ async fn the_check_and_the_start_make_the_same_entries(pool: PgPool) -> TestResu
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn the_release_gives_its_warnings_to_the_check_and_to_the_run(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut settings = document(12);
+    let plain = check_settings(&pool, &settings).await?.warnings;
+    assert!(!plain.iter().any(|text| text.contains("Release")));
+    let new = |warnings: Vec<String>| -> Vec<String> {
+        let warnings = warnings.into_iter();
+        warnings.filter(|text| !plain.contains(text)).collect()
+    };
+
+    // Only work orders are released, so a fence of the bought shell does not count.
+    for (item, days) in [(f.pump, 9), (f.motor, 3), (f.shell, 20)] {
+        sqlx::query(
+            "UPDATE item_planning_policy SET planning_time_fence_days = $2 WHERE item_id = $1",
+        )
+        .bind(item)
+        .bind(days)
+        .execute(&pool)
+        .await?;
+    }
+    settings["policies"][0]["max_days_early"] = json!(-1);
+    settings["vary"] = json!([
+        vary("replan_days", json!([10])),
+        vary("release_days", json!([0]))
+    ]);
+    let answer = check_settings(&pool, &settings).await?;
+    assert_eq!(errors(&answer), Vec::<String>::new());
+    let no_effect = |policy: &str| {
+        format!(
+            "Policy {policy} releases work ahead. Released jobs start as early as possible, \
+             so Early start has no effect."
+        )
+    };
+    let of_both = [
+        no_effect("base"),
+        no_effect("Days between MRP runs: 10"),
+        "2 items have a planning time fence. With Release ahead 0, their orders inside the fence \
+         move with each plan and never start."
+            .to_owned(),
+        // 10 days between two plans and the fence of 9 days.
+        "2 items have a planning time fence. Their orders are released up to 19 days ahead."
+            .to_owned(),
+    ];
+    let also = "Policy Days between MRP runs: 10 also has another Release ahead: 10 and not 7.";
+    let warnings = new(answer.warnings);
+    assert_eq!(warnings[0], also);
+    assert_eq!(warnings[1..], of_both);
+    let id = complete(&pool, &settings).await?;
+    let record = read_record(&pool, id).await?;
+    assert_eq!(new(record.warnings.ok_or("warnings")?), of_both);
+
+    // A daily plan with a window of 7 days contains the fence of 3 days.
+    settings["policies"][0]["max_days_early"] = json!(0);
+    settings["vary"] = json!([]);
+    let answer = check_settings(&pool, &settings).await?;
+    let one = "1 item has a planning time fence. Its orders are released up to 10 days ahead.";
+    assert_eq!(new(answer.warnings), [one]);
+    settings["policies"][0]["release_days"] = json!(10);
+    let answer = check_settings(&pool, &settings).await?;
+    assert_eq!(new(answer.warnings), Vec::<String>::new());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn pairs_of_two_settings_come_only_on_request(pool: PgPool) -> TestResult {
     let mut settings = document(4);
     settings["vary"] = json!([

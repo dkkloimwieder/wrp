@@ -4951,8 +4951,38 @@
                     "null"
                   ]
                 },
+                "release_days": {
+                  "description": "Calendar days before its release date that a planned work order becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                  "maximum": 2147483647,
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "released_work_dates": {
+                  "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default planned.",
+                  "enum": [
+                    "planned",
+                    "schedule",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "replan_days": {
                   "description": "Calendar days from one MRP run to the next. Default 1.",
+                  "maximum": 2147483647,
+                  "minimum": 1,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "schedule_days": {
+                  "description": "Calendar days from one schedule to the next, at most replan_days. Each MRP run also makes a new schedule. Default 1.",
                   "maximum": 2147483647,
                   "minimum": 1,
                   "type": [
@@ -6555,8 +6585,38 @@
                     "null"
                   ]
                 },
+                "release_days": {
+                  "description": "Calendar days before its release date that a planned work order becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                  "maximum": 2147483647,
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "released_work_dates": {
+                  "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default planned.",
+                  "enum": [
+                    "planned",
+                    "schedule",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "replan_days": {
                   "description": "Calendar days from one MRP run to the next. Default 1.",
+                  "maximum": 2147483647,
+                  "minimum": 1,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "schedule_days": {
+                  "description": "Calendar days from one schedule to the next, at most replan_days. Each MRP run also makes a new schedule. Default 1.",
                   "maximum": 2147483647,
                   "minimum": 1,
                   "type": [
@@ -30590,8 +30650,38 @@
                                   "null"
                                 ]
                               },
+                              "release_days": {
+                                "description": "Calendar days before its release date that a planned work order becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                                "maximum": 2147483647,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "released_work_dates": {
+                                "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default planned.",
+                                "enum": [
+                                  "planned",
+                                  "schedule",
+                                  null
+                                ],
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
                               "replan_days": {
                                 "description": "Calendar days from one MRP run to the next. Default 1.",
+                                "maximum": 2147483647,
+                                "minimum": 1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "schedule_days": {
+                                "description": "Calendar days from one schedule to the next, at most replan_days. Each MRP run also makes a new schedule. Default 1.",
                                 "maximum": 2147483647,
                                 "minimum": 1,
                                 "type": [
@@ -32702,8 +32792,38 @@
                                   "null"
                                 ]
                               },
+                              "release_days": {
+                                "description": "Calendar days before its release date that a planned work order becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                                "maximum": 2147483647,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "released_work_dates": {
+                                "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default planned.",
+                                "enum": [
+                                  "planned",
+                                  "schedule",
+                                  null
+                                ],
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
                               "replan_days": {
                                 "description": "Calendar days from one MRP run to the next. Default 1.",
+                                "maximum": 2147483647,
+                                "minimum": 1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "schedule_days": {
+                                "description": "Calendar days from one schedule to the next, at most replan_days. Each MRP run also makes a new schedule. Default 1.",
                                 "maximum": 2147483647,
                                 "minimum": 1,
                                 "type": [
@@ -33847,8 +33967,38 @@
                                   "null"
                                 ]
                               },
+                              "release_days": {
+                                "description": "Calendar days before its release date that a planned work order becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                                "maximum": 2147483647,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "released_work_dates": {
+                                "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default planned.",
+                                "enum": [
+                                  "planned",
+                                  "schedule",
+                                  null
+                                ],
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
                               "replan_days": {
                                 "description": "Calendar days from one MRP run to the next. Default 1.",
+                                "maximum": 2147483647,
+                                "minimum": 1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "schedule_days": {
+                                "description": "Calendar days from one schedule to the next, at most replan_days. Each MRP run also makes a new schedule. Default 1.",
                                 "maximum": 2147483647,
                                 "minimum": 1,
                                 "type": [
@@ -33871,6 +34021,10 @@
                         "type": "object"
                       },
                       "type": "array"
+                    },
+                    "release": {
+                      "description": "False for a run from before the settings schedule_days, release_days and released_work_dates. Its settings do not have them, and it worked with schedule_days equal to replan_days, release_days 0 and released_work_dates planned. A copy without these values gets the present defaults.",
+                      "type": "boolean"
                     },
                     "remaining_seconds": {
                       "description": "Estimated rest of the calculation. Null if the run is not running or was canceled, until as many trials ended as the run has threads (or all trials, if it has fewer), and without a sign of life in the last minute. Each open trial counts with the plans of its own policy until the last counted day, and with the average extra days of the ended trials of the same policy and condition. The value is never 0 while a trial is open.",
@@ -33993,6 +34147,7 @@
                     "max_extra_days",
                     "note",
                     "policies",
+                    "release",
                     "remaining_seconds",
                     "replans_done",
                     "replans_total",

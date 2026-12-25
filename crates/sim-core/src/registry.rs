@@ -10,7 +10,9 @@
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::settings::{Distribution, EventKey, ItemGroup};
+use crate::settings::{
+    DEFAULT_RELEASE_DAYS, DEFAULT_SCHEDULE_DAYS, Distribution, EventKey, ItemGroup,
+};
 
 /// The part of the input that has a setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -417,6 +419,43 @@ pub const SETTINGS: &[Setting] = &[
             ),
             whole(1),
             MAX_STORED,
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(DEFAULT_SCHEDULE_DAYS as i64),
+        ..days(
+            policy(
+                "schedule_days",
+                "Days between schedules",
+                "Calendar days from one schedule to the next. Each MRP run also makes a new schedule. It is at most the days between MRP runs.",
+            ),
+            whole(1),
+            MAX_STORED,
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(DEFAULT_RELEASE_DAYS as i64),
+        ..days(
+            policy(
+                "release_days",
+                "Release ahead",
+                "Calendar days before its release date that a planned work order becomes a real job. 0 means at its start. Otherwise it is at least the days between MRP runs.",
+            ),
+            whole(0),
+            MAX_STORED,
+        )
+    },
+    Setting {
+        value_type: ValueType::Choice,
+        default: DefaultValue::Text("planned"),
+        choices: Some(&[
+            choice("planned", "As planned at the release"),
+            choice("schedule", "From the last schedule"),
+        ]),
+        ..policy(
+            "released_work_dates",
+            "Dates of released work",
+            "Finish dates and hours that MRP uses for released jobs.",
         )
     },
     Setting {

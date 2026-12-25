@@ -159,6 +159,9 @@ fn policy() -> Value {
     let system = "Omit or send null for the system setting.";
     json!({
         "replan_days":whole(1, i32::MAX.into(), "Calendar days from one MRP run to the next. Default 1."),
+        "schedule_days":whole(1, i32::MAX.into(), "Calendar days from one schedule to the next, at most replan_days. Each MRP run also makes a new schedule. Default 1."),
+        "release_days":whole(0, i32::MAX.into(), "Calendar days before its release date that a planned work order becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more."),
+        "released_work_dates":nullable(json!({"type":"string","enum":["planned","schedule"],"description":"Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default planned."})),
         "display_horizon_days":whole(1, i32::MAX.into(), "Calendar days that each plan covers. At least replan_days. Default 180."),
         "combine_days":{"type":["integer","string","null"],"minimum":0,"maximum":i32::MAX,"pattern":"^item$","description":format!("Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. {system}")},
         "plan_capacity":{"type":["boolean","null"],"description":format!("Whether MRP plans with capacity. {system}")},
@@ -489,6 +492,7 @@ fn detail() -> Value {
     );
     fields["left_out"] = json!({"type":"integer","minimum":0,"description":"Entries of vary that were equal to an earlier one."});
     fields["generated_from"] = json!({"type":["object","null"],"additionalProperties":true,"description":"What the user wrote before vary made more entries. Null without vary."});
+    fields["release"] = json!({"type":"boolean","description":"False for a run from before the settings schedule_days, release_days and released_work_dates. Its settings do not have them, and it worked with schedule_days equal to replan_days, release_days 0 and released_work_dates planned. A copy without these values gets the present defaults."});
     fields["conditions"] = array(condition);
     fields["settings"] = reference("SimulationStoredSettings");
     fields["policies"] = array(policy);
