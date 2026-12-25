@@ -172,6 +172,7 @@ fn policy() -> Value {
         "schedule_days":whole(1, i32::MAX.into(), "Calendar days from one schedule to the next, at most replan_days. Each MRP run also makes a new schedule. Default 1."),
         "release_days":whole(0, i32::MAX.into(), "Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more."),
         "released_work_dates":nullable(json!({"type":"string","enum":["planned","schedule"],"description":"Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default planned."})),
+        "allow_short_production":{"type":["boolean","null"],"description":"Whether each released work order or transfer that waits for lost units runs with fewer units. MRP then plans the missing units as new orders. false means that the order keeps its quantity and waits until the units are made again. true also lets a job start with the units that its parts allow, if its real use of parts is above the plan. An order that waits for a late purchase, transfer or job always keeps its quantity. Default true."},
         "display_horizon_days":whole(1, i32::MAX.into(), "Calendar days that each plan covers. At least replan_days. Default 180."),
         "combine_days":{"type":["integer","string","null"],"minimum":0,"maximum":i32::MAX,"pattern":"^item$","description":format!("Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. {system}")},
         "plan_capacity":{"type":["boolean","null"],"description":format!("Whether MRP plans with capacity. {system}")},
@@ -521,6 +522,7 @@ fn detail() -> Value {
     fields["left_out"] = json!({"type":"integer","minimum":0,"description":"Entries of vary that were equal to an earlier one."});
     fields["generated_from"] = json!({"type":["object","null"],"additionalProperties":true,"description":"What the user wrote before vary made more entries. Null without vary."});
     fields["release"] = json!({"type":"boolean","description":"False for a run from before the settings schedule_days, release_days and released_work_dates. Its settings do not have them, and it worked with schedule_days equal to replan_days, release_days 0 and released_work_dates planned. A copy without these values gets the present defaults."});
+    fields["short_production"] = json!({"type":"boolean","description":"False for a run from before the setting allow_short_production. Its settings do not have it, and it worked with allow_short_production false. A copy without this value gets the present default true, so send false for the same rules."});
     fields["conditions"] = array(condition);
     fields["settings"] = reference("SimulationStoredSettings");
     fields["policies"] = array(policy);

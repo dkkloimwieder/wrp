@@ -86,9 +86,16 @@ impl RunRecord {
     /// schedule only with each MRP run, and used the planned dates of its jobs.
     #[must_use]
     pub fn has_release_settings(&self) -> bool {
-        let policies = self.settings["policies"].as_array();
-        let mut policies = policies.into_iter().flatten();
-        policies.any(|policy| policy.get("release_days").is_some())
+        has_policy_key(&self.settings, "release_days")
+    }
+
+    /// Returns whether the settings name the short production.
+    ///
+    /// A run from before this setting has none. Its orders kept their quantity and waited until
+    /// lost units were made again.
+    #[must_use]
+    pub fn has_short_production(&self) -> bool {
+        has_policy_key(&self.settings, "allow_short_production")
     }
 
     /// Returns the number of entries of `vary` that were equal to an earlier one.
@@ -120,6 +127,13 @@ impl RunRecord {
         let rest = each.checked_mul(self.open_replans?.into())?;
         rest.ceil().to_u64()
     }
+}
+
+// A start stores each setting of its time in every policy.
+fn has_policy_key(settings: &Value, key: &str) -> bool {
+    let policies = settings["policies"].as_array();
+    let mut policies = policies.into_iter().flatten();
+    policies.any(|policy| policy.get(key).is_some())
 }
 
 /// Does the work of [RunRecord::condition_changes] for conditions without a run.

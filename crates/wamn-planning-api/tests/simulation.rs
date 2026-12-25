@@ -103,7 +103,9 @@ async fn row_45_one_of_two_starts_runs_and_the_other_gets_409(pool: PgPool) -> T
     assert_eq!(run["policies"][1]["settings"]["combine_days"], "item");
     // Nobody wrote the release windows, so they follow the days between the MRP runs.
     assert_eq!(run["release"], true);
+    assert_eq!(run["short_production"], true);
     for policy in run["policies"].as_array().context("policies")? {
+        assert_eq!(policy["settings"]["allow_short_production"], true);
         assert_eq!(policy["from_default"], json!(["release_days"]));
         assert_eq!(policy["settings"]["release_days"], 7);
     }
@@ -120,7 +122,7 @@ async fn row_45_one_of_two_starts_runs_and_the_other_gets_409(pool: PgPool) -> T
     assert_eq!(copy["policies"][0]["from_default"], json!([]));
     let list = get(&pool, "/api/simulation").await?;
     let row = list["simulations"][0].as_object().context("a run")?;
-    assert!(!row.contains_key("release"));
+    assert!(!row.contains_key("release") && !row.contains_key("short_production"));
     // Three days and 180 possible extra days. Both policies make a schedule on each day.
     assert_eq!(run["replans_total"], 366);
 
@@ -352,6 +354,7 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
     assert_eq!(during["settings"], again);
     // It is also older than the release settings, and nobody writes them into its answer.
     assert_eq!(during["release"], false);
+    assert_eq!(during["short_production"], false);
     assert_eq!(
         during["policies"],
         json!([
@@ -810,7 +813,7 @@ async fn the_settings_list_has_every_setting_and_the_present_defaults(pool: PgPo
     let rows = list["settings"].as_array().context("settings")?;
     let count = |place: &str| rows.iter().filter(|row| row["place"] == place).count();
     let places = ["policy", "item_settings", "conditions", "event_variants"];
-    assert_eq!(places.map(count), [13, 11, 5, 7]);
+    assert_eq!(places.map(count), [14, 11, 5, 7]);
     let find = |key: &str| {
         let row = rows.iter().find(|row| row["key"] == key);
         row.with_context(|| format!("no {key}"))
@@ -823,6 +826,7 @@ async fn the_settings_list_has_every_setting_and_the_present_defaults(pool: PgPo
         ("schedule_days", json!(1)),
         ("release_days", json!(7)),
         ("released_work_dates", json!("planned")),
+        ("allow_short_production", json!(true)),
         ("max_days_early", json!(0)),
         ("material_scope", json!("operation")),
         ("safety_stock_days", Value::Null),
@@ -847,6 +851,12 @@ async fn the_settings_list_has_every_setting_and_the_present_defaults(pool: PgPo
         );
     }
     assert_eq!(find("release_days")?["label"], "Release window");
+    let short = find("allow_short_production")?;
+    assert_eq!(
+        (&short["type"], &short["vary"]),
+        (&json!("flag"), &json!(true))
+    );
+    assert_eq!(short["available"], true);
     let scenario = json!([{"value": "baseline", "label": "baseline"}]);
     assert_eq!(find("forecast_scenario")?["choices"], scenario);
     assert_eq!(find("max_days_early")?["available"], true);

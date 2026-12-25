@@ -65,7 +65,8 @@ fn null_and_an_omitted_value_mean_the_default() {
         "event_variants": null,
         "policies": [{
             "name": "base", "replan_days": null, "schedule_days": null, "release_days": null,
-            "released_work_dates": null, "display_horizon_days": null,
+            "released_work_dates": null, "allow_short_production": null,
+            "display_horizon_days": null,
             "combine_days": null, "plan_capacity": null, "capacity_limit_pct": null,
             "capacity_buffer_days": null, "max_days_early": null, "material_scope": null,
             "priority_policy": null, "forecast_scenario": null, "item_settings": null
@@ -154,11 +155,15 @@ fn the_intervals_and_the_release_name_their_fault_once() {
                        "released_work_dates": "schedule"});
     assert_eq!(with(valid), none);
     assert_eq!(
-        with(json!({"schedule_days": 0, "release_days": -1, "released_work_dates": "late"})),
+        with(
+            json!({"schedule_days": 0, "release_days": -1, "released_work_dates": "late",
+                    "allow_short_production": "yes"})
+        ),
         [
             "policies[0].schedule_days must be at least 1",
             "policies[0].release_days must be at least 0",
             "policies[0].released_work_dates must be one of: planned, schedule",
+            "policies[0].allow_short_production must be true or false",
         ]
     );
     // Nobody can compare a value with a wrong interval.

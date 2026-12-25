@@ -102,7 +102,8 @@ async fn one_call_runs_and_stores_a_complete_simulation(pool: PgPool) -> TestRes
     let policy = &record.settings["policies"][0];
     let expected = json!({
         "name": "base", "replan_days": 1, "schedule_days": 1, "release_days": 7,
-        "released_work_dates": "planned", "display_horizon_days": factory::DISPLAY,
+        "released_work_dates": "planned", "allow_short_production": true,
+        "display_horizon_days": factory::DISPLAY,
         "combine_days": "item", "plan_capacity": true, "capacity_limit_pct": "85",
         "capacity_buffer_days": 0, "max_days_early": 0, "material_scope": "operation",
         "priority_policy": "due_date", "forecast_scenario": "baseline", "item_settings": {}

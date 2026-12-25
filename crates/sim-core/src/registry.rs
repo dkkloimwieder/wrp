@@ -132,6 +132,8 @@ pub enum DefaultValue {
     Whole(i64),
     /// This text.
     Text(&'static str),
+    /// True or false.
+    Flag(bool),
 }
 
 /// One setting with its labels and its limits.
@@ -459,6 +461,16 @@ pub const SETTINGS: &[Setting] = &[
         )
     },
     Setting {
+        value_type: ValueType::Flag,
+        default: DefaultValue::Flag(true),
+        choices: Some(&[flag(true, "Yes"), flag(false, "No")]),
+        ..policy(
+            "allow_short_production",
+            "Short production",
+            "If units are lost, each released order that waits for them runs with fewer units, and MRP plans the missing units as new orders. No means that the order waits until the units are made again.",
+        )
+    },
+    Setting {
         default: DefaultValue::Whole(180),
         ..days(
             policy(
@@ -673,7 +685,7 @@ pub const SETTINGS: &[Setting] = &[
                 items(
                     "scrap_allowance_pct",
                     "Scrap allowance",
-                    "Extra parts that the plan adds, in percent. The group is the one of the parent item.",
+                    "Extra bought parts that the plan adds, in percent. Made parts have none, because the planned yield covers their loss. The group is the one of the parent item.",
                 ),
                 whole(0),
             ),
@@ -852,8 +864,8 @@ pub const EVENTS: &[EventSetting] = &[
     event_setting(
         EventKey::PartUsePct,
         "Random use of parts",
-        "A job uses more or fewer parts than the BOM quantity without its scrap allowance.",
-        "One value for each part of a job. 0 is the BOM quantity without the allowance, and 3 is 3 % more. The type of the distribution decides which values are common.",
+        "A job uses more or fewer bought parts than the BOM quantity without its scrap allowance. Made parts have no such change, because their loss is their own scrap.",
+        "One value for each bought part of a job. 0 is the BOM quantity without the allowance, and 3 is 3 % more. The type of the distribution decides which values are common.",
         &[
             value("low", "From", SettingUnit::PercentChange, TO_MINUS_100, 4),
             value("high", "To", SettingUnit::PercentChange, TO_MINUS_100, 4),

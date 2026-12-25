@@ -229,6 +229,63 @@ async fn the_release_gives_its_warnings_to_the_check_and_to_the_run(pool: PgPool
     Ok(())
 }
 
+/// Test 33 of the design for scrap: a new run, a comparison, a copy and an old run.
+#[sqlx::test(migrations = "../../migrations")]
+async fn short_production_is_on_in_a_new_run_and_off_in_an_old_one(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut settings = document(12);
+    settings["vary"] = json!([vary("allow_short_production", json!([true, false]))]);
+    let answer = check_settings(&pool, &settings).await?;
+    assert!(answer.can_start, "{:?}", answer.errors);
+    // The first policy has the value true already.
+    assert_eq!(answer.left_out, 1);
+    let no = "Short production: No";
+    assert_eq!(names(&answer.policies), ["base", no]);
+    assert_eq!(
+        answer.policies[1]["changes"],
+        json!({"allow_short_production": false})
+    );
+    settings["vary"][0]["values"] = json!([null, "yes"]);
+    assert_eq!(
+        errors(&check_settings(&pool, &settings).await?),
+        [
+            "invalid_setting vary[0].values[0] must not be null, because a policy setting has no stored value",
+            "invalid_setting vary[0].values[1] must be true or false"
+        ]
+    );
+
+    settings["vary"][0]["values"] = json!([false]);
+    let id = complete(&pool, &settings).await?;
+    let record = read_run(&pool, id).await?.record;
+    assert!(record.has_short_production());
+    let stored = |record: &wamn_sim::RunRecord| {
+        let policies = record.settings["policies"].as_array().cloned();
+        let policies = policies.unwrap_or_default().into_iter();
+        policies
+            .map(|policy| policy["allow_short_production"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(stored(&record), [json!(true), json!(false)]);
+    // A copy has the values of the run.
+    let copy = check_settings(&pool, &record.start_settings()).await?;
+    assert_eq!(names(&copy.policies), ["base", no]);
+    assert_eq!(copy.policies[1]["changes"], answer.policies[1]["changes"]);
+
+    // A run from before the setting stays readable. Nobody writes the value into it.
+    let mut old = record.clone();
+    for policy in old.settings["policies"].as_array_mut().ok_or("policies")? {
+        let removed = policy.as_object_mut().ok_or("policy")?;
+        assert!(removed.remove("allow_short_production").is_some());
+    }
+    assert!(!old.has_short_production());
+    assert_eq!(stored(&old), [Value::Null, Value::Null]);
+    let text = old.settings["policies"][0].to_string();
+    let policy: sim_core::settings::Policy = serde_json::from_str(&text)?;
+    assert!(!policy.effective_short_production());
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn pairs_of_two_settings_come_only_on_request(pool: PgPool) -> TestResult {
     let mut settings = document(4);

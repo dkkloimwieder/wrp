@@ -7,7 +7,9 @@ use std::collections::BTreeSet;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sim_core::fixture::settings;
-use sim_core::registry::{self, EVENTS, Mode, Place, SETTINGS, Setting, ValueType, setting};
+use sim_core::registry::{
+    self, DefaultValue, EVENTS, Mode, Place, SETTINGS, Setting, ValueType, setting,
+};
 use sim_core::settings::{
     ByGroup, Change, Condition, Distribution, EventKey, EventVariants, FaultCode, ItemGroup,
     ItemSettings, LateVariant, PlanningChoice, Policy, Range, ReleasedWorkDates, RunSettings,
@@ -397,6 +399,7 @@ fn the_list_has_every_field_of_the_types_and_no_other_one() {
         schedule_days: Some(1),
         release_days: Some(1),
         released_work_dates: Some(ReleasedWorkDates::Schedule),
+        allow_short_production: Some(true),
         combine_days: Some(sim_core::settings::CombineDays::Item),
         plan_capacity: Some(true),
         capacity_limit_pct: Some(Decimal::ONE),
@@ -432,7 +435,7 @@ fn the_list_has_every_field_of_the_types_and_no_other_one() {
     let policy = serde_json::to_value(policy).unwrap();
     let condition = serde_json::to_value(condition).unwrap();
     for (place, fields, count) in [
-        (Place::Policy, keys(policy, &["name", "item_settings"]), 13),
+        (Place::Policy, keys(policy, &["name", "item_settings"]), 14),
         (Place::ItemSettings, keys(items, &[]), 11),
         (Place::Conditions, keys(condition, &["name"]), 5),
     ] {
@@ -555,6 +558,19 @@ fn the_list_has_the_form_of_the_contract() {
             "needs_event": "assembly_scrap_pct", "vary": true
         })
     );
+    assert_eq!(
+        shown(Place::Policy, "allow_short_production"),
+        json!({
+            "key": "allow_short_production", "place": "policy", "label": "Short production",
+            "help": "If units are lost, each released order that waits for them runs with fewer units, and MRP plans the missing units as new orders. No means that the order waits until the units are made again.",
+            "unit": null, "type": "flag", "modes": [], "min": null, "max": null,
+            "decimal_places": null, "percent_min": null, "percent_max": null,
+            "choices": [{"value": true, "label": "Yes"}, {"value": false, "label": "No"}],
+            "groups": [], "needs_event": null, "vary": true
+        })
+    );
+    let short = setting(Place::Policy, "allow_short_production").unwrap();
+    assert_eq!(short.default, DefaultValue::Flag(true));
     let early = shown(Place::Policy, "max_days_early");
     assert_eq!(
         (&early["min"], &early["max"]),

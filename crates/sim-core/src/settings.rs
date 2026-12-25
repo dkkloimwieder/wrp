@@ -131,6 +131,11 @@ pub struct Policy {
     /// Absent means the planned ones. Read it with [Self::effective_released_work_dates].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released_work_dates: Option<ReleasedWorkDates>,
+    /// Whether a released order runs with fewer units if units that it waits for are lost.
+    ///
+    /// Absent means no. Read it with [Self::effective_short_production].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_short_production: Option<bool>,
     /// Calendar days that each plan covers.
     #[serde(default = "default_display_horizon")]
     pub display_horizon_days: u32,
@@ -705,8 +710,8 @@ fn schedule_step(policy: &Policy) -> u64 {
 impl Policy {
     /// Creates a policy with a name and the default of every other setting.
     ///
-    /// The settings of the release are absent, so the policy works as in a run from before
-    /// these settings.
+    /// The settings of the release and the short production are absent, so the policy works
+    /// as in a run from before these settings.
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -714,6 +719,7 @@ impl Policy {
             schedule_days: None,
             release_days: None,
             released_work_dates: None,
+            allow_short_production: None,
             display_horizon_days: default_display_horizon(),
             combine_days: None,
             plan_capacity: None,
@@ -754,6 +760,15 @@ impl Policy {
     #[must_use]
     pub fn effective_released_work_dates(&self) -> ReleasedWorkDates {
         self.released_work_dates.unwrap_or_default()
+    }
+
+    /// Returns whether released orders run with fewer units if units below them are lost.
+    ///
+    /// Without a value this is the behavior of an old run: the orders wait until the units
+    /// are made again.
+    #[must_use]
+    pub fn effective_short_production(&self) -> bool {
+        self.allow_short_production.unwrap_or(false)
     }
 
     fn validate(&self, path: impl Fn(&str) -> String, faults: &mut Faults) {

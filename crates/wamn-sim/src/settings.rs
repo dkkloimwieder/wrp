@@ -177,6 +177,7 @@ const POLICY: &[Field] = &[
         "released_work_dates",
         Shape::OneOf(&["planned", "schedule"]),
     ),
+    optional("allow_short_production", Shape::Flag),
     optional("display_horizon_days", Shape::Whole(1, DAYS)),
     optional("combine_days", Shape::CombineDays),
     optional("plan_capacity", Shape::Flag),
@@ -622,6 +623,7 @@ pub(crate) async fn complete(
         policy
             .released_work_dates
             .get_or_insert(ReleasedWorkDates::Planned);
+        policy.allow_short_production.get_or_insert(true);
         policy.plan_capacity.get_or_insert(plan_capacity);
         policy.capacity_limit_pct.get_or_insert(limit.normalize());
         policy

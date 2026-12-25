@@ -34,6 +34,7 @@ pub async fn setting_list(pool: &PgPool) -> Result<Value, Error> {
         DefaultValue::Stored => Value::Null,
         DefaultValue::Whole(number) => json!(number),
         DefaultValue::Text(text) => json!(text),
+        DefaultValue::Flag(value) => json!(value),
         DefaultValue::System => match setting.key {
             "plan_capacity" => json!(plan_capacity),
             "capacity_limit_pct" => json!(limit.normalize().to_string()),

@@ -307,6 +307,24 @@ fn a_policy_without_the_release_settings_means_the_behavior_of_an_old_run() {
     assert!(serde_json::from_str::<Policy>(wrong).is_err());
 }
 
+// Test 33 of the design for scrap.
+#[test]
+fn a_policy_without_short_production_waits_as_an_old_run_did() {
+    let old = Policy::new("old");
+    assert!(!old.effective_short_production());
+    let json = serde_json::to_value(&old).unwrap();
+    assert!(json.get("allow_short_production").is_none());
+    for (text, allowed) in [("true", true), ("false", false)] {
+        let text = format!(r#"{{"name": "new", "allow_short_production": {text}}}"#);
+        let policy: Policy = serde_json::from_str(&text).unwrap();
+        assert_eq!(policy.effective_short_production(), allowed);
+        let json = serde_json::to_value(&policy).unwrap();
+        assert_eq!(json["allow_short_production"], allowed);
+    }
+    let old: Policy = serde_json::from_str(r#"{"name": "old"}"#).unwrap();
+    assert!(!old.effective_short_production());
+}
+
 #[test]
 fn the_intervals_and_the_release_must_fit_together() {
     let none = Vec::<String>::new();
