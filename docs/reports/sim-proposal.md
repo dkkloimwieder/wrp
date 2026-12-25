@@ -404,3 +404,184 @@ The owner must decide which goal is more important. I did not measure this pair 
 `check/run.sh`, `load.sh` and the files `queue*.txt` repeat the runs. `proposal-own` is the program of fy, and `proposal-span` has the strict rule (`EXP_GROUP=2`).
 Other scripts: `measure.py` (late days, months), `lots.py` (late lots), `same.py` (ship dates), `p1rule.py` and `drift.py` (11.3).
 The worktree fy is unchanged. I dropped my five databases.
+
+## 12. A weekly MRP run
+
+By a third agent, December 24. The owner says that MRP will normally run each week. All results before this section have a daily run.
+Same programs, same four sets of sales, 500 lines. No events, one trial, capacity on, combine_days 7. The files are in `sim-proposal/weekly`.
+All groups of three numbers are on time / late / not shipped.
+
+### 12.1 Verdict
+
+1. **The order of the forms does not change much.** With a weekly run, P1 with the strict group rule and max_days_early 14 is again the best form: 337 / 152 / 12. The present form has 193 / 265 / 42 (means of four sets).
+2. **The gain over the present form is clear.** It is 89 to 204 lines on time.
+3. **A weekly run costs little with this form.** It has 337 lines on time in place of 354. One set is better and three are worse, so the difference is not clear.
+4. **P1 or P3: no clear difference in the shipped lines.** This is also the result of the daily run.
+5. **Keep the fixed due time. With the strict rule it costs no lines on time.** Section 11.6 found a cost of 11 to 45 lines in three sets, but with the old group rule. This corrects point 2 of section 11.9.
+6. max_days_early 14 gives more lines on time in all four sets, but the size of the gain differs much (15 to 73 lines).
+
+### 12.2 Setup
+
+- **The simulation has one interval for MRP and the scheduler.** With replan_days 7, both run only each Monday. The shop follows the same plan and the same schedule for one week. I did not measure a weekly MRP run with a daily schedule. The programs cannot do this.
+- The daily runs keep the first plan until day 140. The weekly runs make a plan each week from day 0. The switch EXP_FROM works only with a daily run.
+- I loaded the four sets into my own databases. The input files are equal to those of section 11. One plan with the present code has the same ship date for each of the 750 lines, in all four sets.
+- 42 runs, 134 minutes in total, the longest 8 minutes.
+
+| Form | Program | Switches |
+|---|---|---|
+| Present (P0) | proposal-own | none |
+| P1 strict | proposal-span | RELEASE, HOURS, DUE, PARTS, and GROUP=2 |
+| P3 strict | proposal-span | RELEASE, DUE, PARTS, and GROUP=2 |
+| P1 strict without fixed due time | proposal-span | RELEASE, HOURS, PARTS, and GROUP=2 |
+
+### 12.3 Results
+
+Means of the four sets. Each cell is **weekly run** (daily run).
+
+| Form | On time | Late | Not shipped | More than 10 days late | Sum of late days | Setup hours | Stock, million |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| One plan, present code | 384 | 112 | 5 | 0 | 359 | 3,396 | 22.66 |
+| One plan, rules of "P1 strict, early 14" | 412 | 82 | 6 | 0 | 255 | 3,791 | 22.40 |
+| Present, early 0 | **193** (224) | **265** (234) | **42** (43) | **96** (85) | **3,562** (2,896) | **3,147** (3,245) | **23.73** (23.37) |
+| Present, early 14 | **224** (259) | **235** (201) | **41** (41) | **84** (75) | **3,180** (2,665) | **3,180** (3,332) | **23.34** (23.25) |
+| P1 strict, early 0 | **293** (288) | **195** (200) | **12** (12) | **4** (8) | **817** (893) | **3,796** (3,951) | **22.74** (22.82) |
+| **P1 strict, early 14** | **337** (354) | **152** (138) | **12** (9) | **13** (8) | **834** (613) | **3,835** (4,035) | **22.69** (22.71) |
+| P3 strict, early 14 | **323** (355) | **167** (138) | **10** (7) | **13** (9) | **851** (594) | **3,899** (4,055) | **22.77** (22.76) |
+| P1 strict, early 14, without fixed due time | **313** (350) | **166** (133) | **22** (17) | **35** (34) | **1,361** (1,220) | **3,806** (4,032) | **23.11** (23.13) |
+
+"Early" is max_days_early. In "more than 10 days late" and "sum of late days", an unshipped line counts as late until November 1.
+
+Lines on time in July and in October 1 to 24. The means of the lines due are 122.5 and 94.
+
+| Form | July, weekly (daily) | October, weekly (daily) |
+|---|---:|---:|
+| One plan, present code | 96 | 71 |
+| One plan, rules of "P1 strict, early 14" | 111 | 74 |
+| Present, early 0 | 73 (69) | 27 (33) |
+| Present, early 14 | 81 (80) | 30 (39) |
+| P1 strict, early 0 | 100 (96) | 35 (33) |
+| **P1 strict, early 14** | 101 (101) | 49 (54) |
+| P3 strict, early 14 | 103 (105) | 43 (55) |
+| P1 strict, early 14, without fixed due time | 92 (96) | 52 (60) |
+
+The plant falls behind until October with the weekly run too. Section 11.8 describes the same for the daily run.
+
+Each set with the weekly run. "Spread" is the highest number of lines on time minus the lowest.
+
+| Form | First | Second | Third | Fourth | Spread, weekly (daily) |
+|---|---:|---:|---:|---:|---:|
+| Present, early 0 | 137 / 310 / 53 | 225 / 218 / 57 | 248 / 237 / 15 | 161 / 295 / 44 | 111 (74) |
+| Present, early 14 | 185 / 259 / 56 | 253 / 220 / 27 | 282 / 186 / 32 | 175 / 276 / 49 | 107 (106) |
+| P1 strict, early 0 | 283 / 203 / 14 | 313 / 177 / 10 | 322 / 167 / 11 | 255 / 231 / 14 | 67 (80) |
+| **P1 strict, early 14** | 341 / 149 / 10 | 341 / 147 / 12 | 337 / 148 / 15 | 328 / 162 / 10 | 13 (42) |
+| P3 strict, early 14 | 307 / 177 / 16 | 333 / 159 / 8 | 337 / 156 / 7 | 316 / 175 / 9 | 30 (47) |
+| P1 strict, early 14, without fixed due time | 282 / 196 / 22 | 346 / 126 / 28 | 328 / 156 / 16 | 294 / 185 / 21 | 64 (46) |
+
+The same for the daily runs that are new here:
+
+| Form, daily run | First | Second | Third | Fourth |
+|---|---:|---:|---:|---:|
+| P1 strict, early 14, without fixed due time | 325 / 159 / 16 | 371 / 109 / 20 | 354 / 135 / 11 | 351 / 130 / 19 |
+| P1 strict, early 0 | 269 / 215 / 16 | 314 / 178 / 8 | 324 / 166 / 10 | 244 / 242 / 14 |
+| Present, early 14 | 198 / 260 / 42 | 304 / 159 / 37 | 298 / 172 / 30 | 235 / 212 / 53 |
+
+### 12.4 Which differences are clear?
+
+The four sets differ much from each other. So I compare two forms inside each set and get four differences.
+- **Clear:** all four differences have the same sign, and their mean is larger than their own spread (highest minus lowest).
+- **Same direction:** all four have the same sign, but the size differs too much for "clear".
+- **Not clear:** the sign changes.
+
+Weekly run:
+
+| Comparison | Measure | First | Second | Third | Fourth | Result |
+|---|---|---:|---:|---:|---:|---|
+| P1 strict, early 14, minus present, early 0 | on time | +204 | +116 | +89 | +167 | **clear** |
+| | not shipped | -43 | -45 | 0 | -34 | not clear, third set equal |
+| | more than 10 days late | -126 | -92 | -22 | -90 | same direction |
+| | setup hours | +908 | +673 | +471 | +700 | **clear**, 15 to 27 percent more |
+| | stock, million | -0.92 | -1.77 | -0.19 | -1.26 | same direction |
+| P1 strict, early 14, minus present, early 14 | on time | +156 | +88 | +55 | +153 | **clear** |
+| | not shipped | -46 | -15 | -17 | -39 | same direction |
+| P1 strict: early 14 minus early 0 | on time | +58 | +28 | +15 | +73 | same direction |
+| | more than 10 days late | +5 | +12 | +24 | -3 | not clear |
+| Present: early 14 minus early 0 | on time | +48 | +28 | +34 | +14 | same direction |
+| P1 strict minus P3 strict, early 14 | on time | +34 | +8 | 0 | +12 | not clear |
+| | not shipped | -6 | +4 | +8 | +1 | not clear |
+| P1 strict, early 14, minus one plan with the same rules | on time | -70 | -45 | -82 | -105 | **clear** |
+| | October | -25 | -4 | -30 | -43 | same direction |
+
+What the fixed due time does ("with" minus "without", P1 strict, early 14):
+
+| Run | Measure | First | Second | Third | Fourth | Result |
+|---|---|---:|---:|---:|---:|---|
+| Weekly | on time | +59 | -5 | +9 | +34 | not clear |
+| | not shipped | -12 | -16 | -1 | -11 | same direction |
+| | more than 10 days late | -39 | -21 | -3 | -23 | same direction |
+| | sum of late days | -882 | -459 | -160 | -606 | same direction |
+| Daily | on time | +2 | -14 | +15 | +12 | not clear |
+| | not shipped | -5 | -14 | -3 | -10 | same direction |
+| | more than 10 days late | -39 | -23 | -16 | -26 | **clear** |
+| | sum of late days | -872 | -504 | -452 | -599 | **clear** |
+| | stock, million | -0.52 | -0.43 | -0.19 | -0.55 | **clear** |
+
+Weekly run minus daily run, lines on time:
+
+| Form | First | Second | Third | Fourth | Result |
+|---|---:|---:|---:|---:|---|
+| Present, early 0 | -44 | -30 | -7 | -43 | same direction |
+| Present, early 14 | -13 | -51 | -16 | -60 | same direction |
+| P1 strict, early 0 | +14 | -1 | -2 | +11 | not clear |
+| P1 strict, early 14 | +14 | -16 | -32 | -35 | not clear |
+| P3 strict, early 14 | -18 | -23 | -31 | -56 | same direction |
+| P1 strict, early 14, without fixed due time | -43 | -25 | -26 | -57 | **clear** |
+
+- For no form is the number of unshipped lines clearly different between the weekly and the daily run.
+- For P1 strict with early 14, the setup hours fall by 123 to 346 with the weekly run (same direction). The stock does not change.
+
+### 12.5 One weak point of the weekly run
+
+In the third set, "P1 strict, early 14" has 26 lines that are more than 10 days late. The daily run has 3.
+16 of the 26 lines are at site 2, need only four items, and have need dates from July 22 to September 3. The longest delay is 46 days.
+I followed three of these lines. Each of them waited for one purchase that arrived in the second half of August. For two of them, the program says that another order got the part.
+The same set has 2 such lines with max_days_early 0, and 10 with a run every 14 days. So the interval alone does not explain this. I did not search further.
+
+### 12.6 A run every 14 days
+
+P1 strict, early 14. I ran all four sets, because a run takes only 90 seconds.
+
+| Interval | First | Second | Third | Fourth | Mean |
+|---|---:|---:|---:|---:|---:|
+| 1 day | 327 / 162 / 11 | 357 / 137 / 6 | 369 / 123 / 8 | 363 / 128 / 9 | 354 / 138 / 9 |
+| 7 days | 341 / 149 / 10 | 341 / 147 / 12 | 337 / 148 / 15 | 328 / 162 / 10 | 337 / 152 / 12 |
+| 14 days | 321 / 167 / 12 | 340 / 151 / 9 | 362 / 129 / 9 | 309 / 173 / 18 | 333 / 155 / 12 |
+
+| Mean of | Every 7 days | Every 14 days |
+|---|---:|---:|
+| More than 10 days late | 13 | 9 |
+| Sum of late days | 834 | 733 |
+| Setup hours | 3,835 | 3,783 |
+| Stock, million | 22.69 | 22.63 |
+| On time in July / October 1 to 24 | 101 / 49 | 101 / 52 |
+
+No difference between 7 and 14 days is clear. This holds only without events. With delays and scrap, a longer interval can be worse.
+
+### 12.7 What this means for the choice
+
+1. **Take the release rule, the strict group rule and the fixed due time.** The weekly run gives no reason for another form.
+2. **Take the column.** It cuts the very late lines, and with the strict rule I found no price for it in lines on time. This holds for the weekly and for the daily run.
+3. **Decide between P1 and P3 by the messages.** With the weekly run, the mean plan has 429 late lots with P1 and 195 with P3 (daily: 393 and 167). This difference is clear.
+4. max_days_early 14 is the better default for lines on time. If very late lines are more important, max_days_early 0 is not worse.
+5. Expect about 335 of 500 lines on time with a weekly run, in place of 193, and about 12 unshipped lines in place of 42. One plan with the same rules has 412 and 6.
+
+### 12.8 Limits
+
+- No events, one catalog, one trial, full load. The four sets differ only in the sales. Four sets are few, so "clear" is a simple test and not a proof.
+- The weekly run also makes the schedule weekly (12.2). A plant that makes a new schedule each day can get another result.
+- I did not measure 250 lines.
+
+### 12.9 Files
+
+`weekly/run.sh`, `load.sh` and `queue1.txt` to `queue4.txt` repeat the runs. The programs are `check/proposal-own` and `check/proposal-span`.
+`weekly/compare.py` prints every measure for each set and all differences of 12.4. In the names of the folders, P1span is P1 strict, P2span is P1 strict without the fixed due time, and d1, d7 and d14 are the interval.
+No worktree changed. I dropped my four databases and deleted `work/tmp` and the two build logs in `work`.
