@@ -372,7 +372,7 @@ The command reads `DATABASE_URL` or accepts `--database-url`.
 - `run --input FILE` simulates all policies of a settings file, stores the results and prints them. The command waits for the end.
 - `show RUN_ID` prints the state and the results of a stored run.
 - `cancel RUN_ID` stops a running simulation, also one of another command or of the API service. It does not wait for the end, which takes a few seconds.
-- `check --input FILE` checks the settings and the data without a start. It prints the policies, the number of replans and the expected time. If the simulation cannot start, the exit code is 1.
+- `check --input FILE` checks the settings and the data without a start. It prints the policies, the number of MRP runs and schedules, and the expected time. If the simulation cannot start, the exit code is 1.
 - `delete RUN_ID...` deletes up to 100 completed, failed or canceled runs with all their results. If one of them is running or unknown, it deletes nothing.
 
 Two example files compare a window of 7 days with one of 30 days for combined needs.
@@ -391,6 +391,19 @@ Each item that MRP plans needs a valid source for every plan of the counted days
 Warnings do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. `run` prints them at once, and `show` prints them with the results.
 Use a fresh database with the [demo catalog](#plan-and-schedule-10000-items) and sales for the counted days.
 Give the sales enough time after the warm-up, and choose a warm-up that is longer than the longest chain of lead times.
+
+Four settings of a policy decide when a planned work order becomes a real job and how often the factory plans.
+They exist only in the simulation. The MRP and scheduler commands and the system settings do not have them.
+
+| Setting | Label | Default | Meaning |
+|---|---|---|---|
+| `replan_days` | Days between MRP runs | 1 | Calendar days from one MRP run to the next. |
+| `schedule_days` | Days between schedules | 1 | Calendar days from one schedule to the next, at most `replan_days`. Each MRP run also makes a new schedule. |
+| `release_days` | Release ahead | 7, or `replan_days` if it is more | A planned work order becomes a real job this many days before its release date. 0 means at its start. Any other value is at least `replan_days`. The released work then lasts until the next MRP run. |
+| `released_work_dates` | Dates of released work | `planned` | Finish dates and hours that MRP uses for released jobs: `planned` for those of the release, `schedule` for those of the last schedule. |
+
+With `release_days` above 0, released jobs start as early as possible, so `max_days_early` has no effect. The check gives a warning.
+If an item has a planning time fence, its window covers at least the fence and `replan_days`. So an order becomes real before the fence can move it.
 
 If a line of the counted days is still open after the last one, the factory works on in extra days.
 A trial ends as soon as each due line is shipped, or after `max_extra_days`. The default is 180 and the highest value is 366. With 0 each trial stops after the last counted day.
@@ -628,7 +641,7 @@ Check `run_id` and `mrp_run_id` first.
 The summary reports `plan_capacity` from the linked MRP run.
 It reports `max_days_early` and `material_scope` from the selected schedule even when it has no linked MRP run.
 Compare `orders.total`, `unscheduled` and `late`. An order runs late when its last operation ends after its due time.
-The due time of a planned order is the start of its receipt date. If the order is past due, the due time leaves out the working days by which MRP moved the release.
+The due time of a planned order is the start of its receipt date. If the order is late for its first need, the due time is the last receipt date that is in time for this need.
 Compare the same fields of `transfers`. A transfer is late when it arrives after its due time.
 The number of unscheduled transfers includes those with invalid data.
 
@@ -830,14 +843,15 @@ curl -fsS "$api/simulation/$run_id" | jq '{status,replans_done,replans_total,err
 curl -fsS "$api/simulation?status=completed&limit=10" | jq '.simulations'
 ```
 
-- `POST /api/simulation/check` takes the same body and starts nothing. It answers with all faults, the problems of the data, the policies, the number of replans and the expected time.
+- `POST /api/simulation/check` takes the same body and starts nothing. It answers with all faults, the problems of the data, the policies, the number of MRP runs (`mrp_runs`), the number of schedules (`replans`) and the expected time.
 - `GET /api/simulation/setting` lists every setting with its label, limits and default.
 - Wrong settings give HTTP 422. The answer lists all of them, each with its field, for example `policies[1].capacity_limit_pct`.
 - Data that a simulation cannot start with also gives HTTP 422, with a code and the number of rows. The service finds other problems of the data later, because they need the complete data. The run then ends as `failed`, and `error_message` is one line of text. It names at most ten records for each type of problem and gives the number of the others. Some problems appear only after you correct the first ones, for example a station that never opens or an error of MRP or the scheduler.
 - `warnings` in the detail lists facts about the data that do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. The list is null until the run has read its data. The service also writes the warnings to its log.
 - If another simulation runs in the database, the answer is HTTP 409 with its `run_id`.
-- `replans_total` has the plans of all extra days. If a trial ends earlier, `replans_done` also counts the plans that it did not need. So the quotient never falls, and it reaches 1 only with the last trial.
+- `replans_total` has the schedules of all extra days, with and without an MRP run. If a trial ends earlier, `replans_done` also counts the schedules that it did not need. So the quotient never falls, and it reaches 1 only with the last trial.
 - If an event of `event_variants` has several variants, each policy runs with each of them. The detail has one condition for each combination.
+- `release` in the detail is false for a run from before the settings `schedule_days`, `release_days` and `released_work_dates`. Such a run made a schedule only with each MRP run, and a job was real at its start. To start the same run again, set `schedule_days` to the value of `replan_days` and `release_days` to 0.
 - `remaining_seconds` estimates the rest of the calculation. It is null until as many trials ended as the run has threads. If the run has fewer trials than threads, all of them must end.
 - `heartbeat_at` changes about every two seconds. If it is much older, the service of the run stopped. The next start of the service or of a simulation marks such a run as `failed`. A cancel ends it at once.
 

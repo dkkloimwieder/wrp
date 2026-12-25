@@ -1204,24 +1204,25 @@ An ejected advisory order without an active BOM operation gets an order row and 
 
 For a work order, the extractor takes `due_at` from `required_completion_at` and leaves `earliest_start_at` null. A null `required_completion_at` gives `due_at = horizon_end_at`. If the extractor cannot decode `required_completion_at`, it reports an order failure and uses the same fallback for the ejected order. It ignores `planned_end_at`, which is a result of planning and not a requirement.
 
-For firm planned orders and planned orders, the extractor sets `due_at` to local midnight on `receipt_date`.
-If the MRP order has `past_due = true`, subtract the days by which MRP moved it.
-Count the working days of the producing site after `required_release_date` up to `release_date`. Go back the same number of working days from `receipt_date`.
-Read the dates from the planned order. For a firm planned order, use the planned order of its origin run. If that run no longer exists or the site has no usable calendar, subtract nothing.
-MRP gives a past due order a new release date and a new receipt date in each run. The corrected due time stays, so an order that waits keeps its place before newer work.
-Conversion writes the corrected date to `required_completion_at` of the work order.
-The rule needs no stored column. `Schedule::due_date` in `mrp-core` holds it for the extractor, the conversion and the simulation. Reports of late orders compare with this due time.
+For firm planned orders and planned orders, the due date is the earlier of these two dates:
 
-Limits of this rule:
+* the `receipt_date` of the order
+* the last receipt date that is in time for the first need of the order
 
-* With capacity on, `receipt_date` also contains days in which the order waits for existing orders. `required_release_date` does not contain them. The due time is then too late by these days and can change between runs.
-* The load limit of a work center or a closed station can also add days to `receipt_date` that the first receipt date did not have. The due time is then too late too.
-* If a lot finds no hours in time, `required_release_date` comes from the lead time of the source, without the calendar and hours of the route. `receipt_date` comes from the hours of the route. If the lead time is longer than the route needs, the due time is too early.
-* The due time of a part follows the release of its late parent.
-* An order that misses its need but is not past due keeps its receipt date as the due time.
+The extractor sets `due_at` to local midnight on this date.
+The first need is the earliest `need_date` of all requirements with a peg to the planned order, in the run that planned it.
+For the last receipt date, take the last working day of the site on or before the need. Then go back the working days of goods processing between `receipt_date` and `available_date`.
 
-For example, a pump takes one day and has a required release on Monday. MRP plans it again on Thursday with a receipt on Friday.
-MRP moved the pump by three days, so its due time is still Tuesday at 00:00. If the site is closed at the weekend and MRP runs on the next Monday, the pump moved by five working days. Its due time is still Tuesday.
+An order that fits keeps its receipt date. If the later days are full, MRP plans an order earlier, and this order also keeps its receipt date.
+A refill of the safety stock keeps its receipt date too, even if its units go to a far sale.
+Only a late order gets the date of its need. Its receipt date is the late finish, and with this date newer work would go first.
+Conversion writes the same date to `required_completion_at` of the work order.
+The rule needs no stored column. `schedule::due_date` in `mrp-core` holds it for the extractor, the conversion and the simulation. Reports of late orders compare with this due time.
+The receipt date counts without a peg, if the origin run of a firm planned order no longer exists, and if the site has no usable calendar.
+The first need of a part is the release of its parent. If the parent is late, this date is not before the day of the plan.
+
+For example, three pumps take one day each on the same machine, and all of them are needed on Wednesday. The plan starts on Monday.
+They arrive on Tuesday, Wednesday and Thursday. The first two pumps keep their receipt dates. The third pump is late, so its due time is Wednesday at 00:00.
 
 For a nonnegative `max_days_early`, subtract that many calendar days from `release_date`.
 Set `earliest_start_at` to local midnight on the resulting date. Both times use the planning time zone.
@@ -1506,6 +1507,7 @@ CREATE INDEX sched_exception_message_transfer_idx
 ### Release dates and material scope
 
 Check the release limit at `0`, a positive number and `-1`. Keep the due date in each case.
+Check the due time of an order that fits, an early order on a full machine, a late order, a refill with a far sale, an order without a need and a firm order without its run. Firm and convert the late order. Its due time stays the same.
 Check local midnight across a time change. Reject values below `-1` and nonzero limits with material checks off.
 Check a receipt without a date even at the default limit.
 

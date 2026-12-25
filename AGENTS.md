@@ -177,7 +177,7 @@ The repository separates planning, database access, and migrations.
 - `crates/mrp-core/src/capacity.rs` and its submodules reserve existing hours and place make lots by work center and day when capacity planning is on.
 - `crates/wamn-mrp/` is the Postgres layer and the `wamn-mrp` command.
 - `crates/sched-core/` schedules operations and verifies results in memory.
-  The due time of a past due planned order leaves out the working days by which MRP moved it. Only `Schedule::due_date` in `mrp-core` has this rule. The simulation, `advisory.rs` and `convert.rs` call it.
+  The due date of a late planned order is the last receipt date in time for its first need. Only `schedule::due_date` in `mrp-core` has this rule. The simulation, `advisory.rs` and `convert.rs` call it.
 - `crates/wamn-sched/` reads scheduling inputs, stores results and provides the `wamn-sched` command.
 - `crates/wamn-planning-api/` serves the planning data and actions as JSON over HTTP. It has no planning or scheduling logic.
   If a migration changes a table, rebuild `docs/openapi.json` with the `make_openapi` example.
@@ -190,7 +190,7 @@ The repository separates planning, database access, and migrations.
   Add a new simulation setting to `sim-core/src/settings.rs`, to the field list in `wamn-sim/src/settings.rs` and to the OpenAPI example.
   Also add it to the list in `sim-core/src/registry.rs`. That list has the label, the limits and the modes of each setting.
   If a part of the input has no effect yet, add it to `wamn-sim/src/unbuilt.rs`, so that a run refuses it.
-  Count the plans of a policy only with `RunSettings::plans`. The totals and the progress use it. A replan that nobody calculates goes to `Progress::skip_replans`, so that the speed leaves it out.
+  Count the schedules of a policy only with `RunSettings::plans`, and its MRP runs with `RunSettings::mrp_runs`. The totals and the progress count schedules. A replan that nobody calculates goes to `Progress::skip_replans`, so that the speed leaves it out.
 - `crates/sim-core/src/charts.rs` records the values of days, sites, sales lines and items for charts, one value for each trial. Never store a statistic over trials there. Only the counted days change these values, also if the factory works on after them.
   `crates/wamn-sim/src/metric.rs` is the registry of the metrics. A new metric is one entry there. Do not add an endpoint for a chart. Rebuild `docs/openapi.json` after a change.
   `crates/wamn-sim/src/metric/compare.rs` compares each metric with a base. If a missing group of a new metric means 0, add the metric to `Metric::is_sum`.
