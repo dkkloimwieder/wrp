@@ -8,8 +8,7 @@ WITH inputs AS (
                      AT TIME ZONE $1::text)::date, $2::date) AS need_date,
            l.expected_quantity * (1 + l.scrap_allowance_rate) AS gross,
            l.expected_quantity, l.quantity_per_unit, l.scrap_allowance_rate, w.start_qty,
-           CASE WHEN w.scrapped_quantity > 0 THEN scrapped_before(w.id, o.line_number)
-                ELSE 0 END AS scrapped_before,
+           lost.scrapped_before,
            CASE WHEN l.expected_quantity IS NULL AND l.quantity_per_unit > 0
                 THEN l.number END AS ratio_line,
            l.consumed_quantity, u.conversion_rate, y.whole_units, EXISTS (
@@ -25,6 +24,14 @@ WITH inputs AS (
     LEFT JOIN item i ON i.id = l.item_id
     LEFT JOIN unit_of_measure_type y ON y.id = i.uom_type_id
     LEFT JOIN unit_of_measure u ON u.id = l.uom_id AND u.uom_type_id = i.uom_type_id
+    CROSS JOIN LATERAL (
+        -- OFFSET 0 keeps one result for each row. Without it, PostgreSQL calls open_part_need
+        -- for each line or repeats this sum. Most orders have no scrap.
+        SELECT CASE WHEN w.scrapped_quantity > 0 THEN (
+                   SELECT coalesce(sum(b.scrapped_quantity), 0) FROM work_order_operation b
+                   WHERE b.work_order_id = w.id AND b.line_number < o.line_number)
+               ELSE 0 END AS scrapped_before OFFSET 0
+    ) lost
     WHERE ws.open AND os.open AND ls.open AND t.code = 'input'
 ), balances AS (
     SELECT i.*, open_part_need(i.expected_quantity, i.quantity_per_unit, i.scrap_allowance_rate,

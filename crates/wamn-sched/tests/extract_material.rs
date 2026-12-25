@@ -774,6 +774,54 @@ async fn completed_supply_keeps_the_mrp_date_until_reopened_with_bad_data(
     Ok(())
 }
 
+// A closed order brings no more units. MRP must run again and find another supply.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_supply_order_that_closed_without_its_units_has_no_date(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    let supply = job.f.work_order("supply", job.part, 2, 0, 0, 1).await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate = 1")
+        .execute(&pool)
+        .await?;
+    let need = job.requirement(0).await?;
+    // Two pegs of one unit each.
+    for _ in 0..2 {
+        job.peg(need, "work_order", Some(supply.id), Some(2), false)
+            .await?;
+    }
+    job.publish_mrp().await?;
+    assert_eq!(job.read().await?.snapshot.precedence_edges.len(), 1);
+    let loss = wamn_mrp::ops::PostScrap {
+        work_order_id: supply.id,
+        operation_id: supply.operation,
+        quantity: 2.into(),
+        uom_id: job.f.uom,
+        scrapped_at: at(0),
+        consumptions: vec![],
+    };
+    assert!(wamn_mrp::ops::post_scrap(&pool, loss).await?.closed);
+    let status = async || {
+        let snapshot = job.read().await?.snapshot;
+        assert_eq!(snapshot.orders.len(), 1);
+        Ok::<_, wamn_sched::Error>(snapshot.orders[0].operations[0].material_status)
+    };
+    assert_eq!(status().await?, MaterialStatus::UnknownBlocked);
+    assert_eq!(
+        job.blocked_reason().await?,
+        "Required material has no known arrival."
+    );
+    // One of the two units is not enough. With both, the order is only finished.
+    let ready = MaterialStatus::ReadyAt(SchedTime(172_800));
+    for (built, expected) in [(1, MaterialStatus::UnknownBlocked), (2, ready)] {
+        sqlx::query("UPDATE work_order SET built_quantity = $2 WHERE id = $1")
+            .bind(supply.id)
+            .bind(built)
+            .execute(&pool)
+            .await?;
+        assert_eq!(status().await?, expected, "{built} built");
+    }
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn ejected_assembly_ignores_its_peg_until_repaired(pool: PgPool) -> TestResult {
     let job = Job::new(&pool).await?;

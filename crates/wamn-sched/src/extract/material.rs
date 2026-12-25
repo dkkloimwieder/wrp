@@ -142,15 +142,21 @@ async fn inputs(
              JOIN work_order_operation_line_status s ON s.id = l.status_id
              LEFT JOIN item i ON i.id = l.item_id
              LEFT JOIN unit_of_measure u ON u.id = l.uom_id AND u.uom_type_id = i.uom_type_id
+             CROSS JOIN LATERAL (
+                 -- OFFSET 0 keeps one result for each row. Without it, PostgreSQL calls open_part_need
+                 -- for each line or repeats this sum. Most orders have no scrap.
+                 SELECT CASE WHEN w.scrapped_quantity > 0 THEN (
+                            SELECT coalesce(sum(b.scrapped_quantity), 0) FROM work_order_operation b
+                            WHERE b.work_order_id = w.id AND b.line_number < o.line_number)
+                        ELSE 0 END AS scrapped_before OFFSET 0
+             ) lost
              CROSS JOIN LATERAL (SELECT l.expected_quantity * (1 + l.scrap_allowance_rate) AS gross) g
              LEFT JOIN unit_of_measure_type y ON y.id = u.uom_type_id
              CROSS JOIN LATERAL (
                  -- MRP reads the same need, also after a loss at an earlier operation.
                  SELECT open_part_need(l.expected_quantity, l.quantity_per_unit, l.scrap_allowance_rate,
                                        l.consumed_quantity, u.conversion_rate, y.whole_units, w.start_qty,
-                                       CASE WHEN w.scrapped_quantity > 0
-                                            THEN scrapped_before(w.id, o.line_number)
-                                            ELSE 0 END) AS remaining
+                                       lost.scrapped_before) AS remaining
              ) q
              -- Compare the line itself, but keep every material leaf for coverage.
              LEFT JOIN needs r ON r.demand_work_order_operation_line_id = l.id AND r.parent_requirement_id IS NULL
@@ -280,7 +286,16 @@ async fn inputs(
                 ",
         supply_id!(),
         " AS supply_id,
-                way.id IS NULL AND (p.supply_uncertain OR c.status = 'cancelled') IS TRUE AS uncertain,
+                way.id IS NULL AND (p.supply_uncertain OR c.status = 'cancelled' OR EXISTS (
+                    -- A work order that closed before it built the pegged units brings no more.
+                    SELECT FROM work_order made
+                    JOIN work_order_status ws ON ws.id = made.status_id
+                    JOIN unit_of_measure mu ON mu.id = made.uom_id
+                    WHERE made.id = coalesce(c.converted_work_order_id, u.work_order_id) AND NOT ws.open
+                      AND made.built_quantity * mu.conversion_rate < (
+                          SELECT sum(g.pegged_qty) FROM mrp_pegging g
+                          WHERE g.mrp_run_id = u.mrp_run_id AND g.supply_id = u.id)
+                )) IS TRUE AS uncertain,
                 (coalesce(way.available_date, p.effective_avail_date) + coalesce(s.receiving_cutoff_time, time '00:00'))
                     AT TIME ZONE $2::text AS ready_at
          FROM inputs i LEFT JOIN leaves r ON r.id = i.need_id

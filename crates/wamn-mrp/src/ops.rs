@@ -140,6 +140,9 @@ pub struct PostScrap {
     /// Physical time of the loss.
     pub scrapped_at: DateTime<Utc>,
     /// Used parts that no build has posted. It can be empty.
+    ///
+    /// The operation of each input must be open, as for a build. Post the parts of an
+    /// operation before it closes.
     pub consumptions: Vec<Consumption>,
 }
 
@@ -877,6 +880,7 @@ pub async fn post_build(pool: &PgPool, request: PostBuild) -> Result<BuildOutcom
     for line in groups.chunk_by(|a, b| a.input_line_id == b.input_line_id) {
         consume_input(&mut tx, &order, line, at).await?;
     }
+    check_stock(&mut tx, &stock, at).await?;
     check_input_reservations(&mut tx, &groups, at).await?;
     let rolled = rollover(
         &mut tx,
@@ -901,6 +905,10 @@ pub async fn post_build(pool: &PgPool, request: PostBuild) -> Result<BuildOutcom
 /// than the order asks for. Operations that did not take their parts yet need parts for
 /// fewer units. Reservations above the new needs or above the new output become free. If no
 /// unit is in process any more, the order closes, also if some of its units are good.
+///
+/// A loss must be exact with six decimal places in the unit of the work order. Used parts
+/// must be exact in the units of the input line, the stock and each partly used reservation.
+/// One piece of a carton of 12 is refused, and three pieces are accepted.
 ///
 /// # Errors
 ///
@@ -967,6 +975,7 @@ pub async fn post_scrap(pool: &PgPool, request: PostScrap) -> Result<ScrapOutcom
         consume_input(&mut tx, &order, line, at).await?;
     }
     let mut freed = free_inputs(&mut tx, &inputs, units.closed, at).await?;
+    check_stock(&mut tx, &stock, at).await?;
     let output = if units.closed {
         Decimal::ZERO
     } else {
@@ -1146,7 +1155,7 @@ async fn free_above(
             continue;
         }
         // Five pieces are no exact number of cartons. Then keep fewer pieces, because an
-        // error would refuse a real loss.
+        // error would refuse a real loss. The next reservations can keep the rest.
         let kept = match exact_quantity(keep, unit) {
             Some(kept) => kept,
             None => keep
@@ -1154,7 +1163,11 @@ async fn free_above(
                 .ok_or_else(|| lock.invalid_quantity())?
                 .trunc(),
         };
-        keep = Decimal::ZERO;
+        keep = kept
+            .checked_mul(unit)
+            .and_then(|kept| keep.checked_sub(kept))
+            .ok_or_else(|| lock.invalid_quantity())?
+            .max(Decimal::ZERO);
         sqlx::query(
             "UPDATE allocation_line SET
                  quantity = CASE WHEN consumed_quantity + $2 > 0 THEN consumed_quantity + $2
@@ -1368,8 +1381,20 @@ async fn withdraw(
         .bind(withdrawn)
         .execute(&mut *db)
         .await?;
-    if !covers_reservations(db, &c.inventory_id, at).await? {
-        return Err(error::stock(&c.inventory_id));
+    Ok(())
+}
+
+// Check each used stock after all withdrawals. A loss frees its own reservations first,
+// because the used parts can be the ones that a later operation no longer needs.
+async fn check_stock(
+    db: &mut PgConnection,
+    stock: &[String],
+    at: DateTime<Utc>,
+) -> Result<(), Error> {
+    for inventory in stock {
+        if !covers_reservations(db, inventory, at).await? {
+            return Err(error::stock(inventory));
+        }
     }
     Ok(())
 }
@@ -1398,14 +1423,21 @@ async fn input_reservations(
          SELECT l.*, i.id AS input_id, i.number AS input_number,
                 open_part_need(i.expected_quantity, i.quantity_per_unit, i.scrap_allowance_rate,
                                i.consumed_quantity, u.conversion_rate, y.whole_units, w.start_qty,
-                               CASE WHEN w.scrapped_quantity > 0
-                                    THEN scrapped_before(w.id, o.line_number) ELSE 0 END) AS need
+                               lost.scrapped_before) AS need
          FROM work_order_operation_line i
          JOIN work_order_operation o ON o.id = i.work_order_operation_id
          JOIN work_order w ON w.id = o.work_order_id
          LEFT JOIN unit_of_measure u ON u.id = i.uom_id
          LEFT JOIN unit_of_measure_type y ON y.id = u.uom_type_id
          JOIN active_lines l ON l.demand_work_order_operation_line_id = i.id
+         CROSS JOIN LATERAL (
+             -- OFFSET 0 keeps one result for each row. Without it, PostgreSQL calls open_part_need
+             -- for each line or repeats this sum. Most orders have no scrap.
+             SELECT CASE WHEN w.scrapped_quantity > 0 THEN (
+                        SELECT coalesce(sum(b.scrapped_quantity), 0) FROM work_order_operation b
+                        WHERE b.work_order_id = w.id AND b.line_number < o.line_number)
+                    ELSE 0 END AS scrapped_before OFFSET 0
+         ) lost
          WHERE i.id = ANY($2)
          ORDER BY i.id, l.supply_inventory_id IS NULL, l.created_at, l.id"
     ))

@@ -13,8 +13,12 @@ WITH steps AS (
     LEFT JOIN work_order_operation o ON o.work_order_id = w.id
     LEFT JOIN work_order_operation_status os ON os.id = o.status_id
     CROSS JOIN LATERAL (
-        SELECT CASE WHEN w.scrapped_quantity > 0 THEN scrapped_before(w.id, o.line_number)
-                    ELSE 0 END AS scrapped_before
+        -- OFFSET 0 keeps one result for each row, so PostgreSQL does not repeat this sum.
+        -- Most orders have no scrap.
+        SELECT CASE WHEN w.scrapped_quantity > 0 THEN (
+                   SELECT coalesce(sum(b.scrapped_quantity), 0) FROM work_order_operation b
+                   WHERE b.work_order_id = w.id AND b.line_number < o.line_number)
+               ELSE 0 END AS scrapped_before OFFSET 0
     ) lost
     WHERE os.open OR (o.id IS NULL AND w.quantity > w.built_quantity)
 )

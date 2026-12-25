@@ -1402,3 +1402,90 @@ async fn a_stored_allowance_counts_for_a_made_part(pool: PgPool) -> TestResult {
     );
     Ok(())
 }
+
+/// 100 pumps with one motor each at both operations. The one lot of motors is reserved for
+/// the second operation.
+async fn reserved_for_the_next_operation(pool: &PgPool) -> TestResult<(Plant, Uuid, String, Uuid)> {
+    let p = plant(pool, 100, 100).await?;
+    let motor = p.f.item("motor").await?;
+    let first = p.f.work_order_input(p.job, 1, motor, 100, 0, 0).await?;
+    let second = p.f.work_order_input(p.paint, 1, motor, 100, 0, 0).await?;
+    let stock = p.f.stock("motors", motor, 100).await?;
+    let allocation = p.f.allocation("parts").await?;
+    let (supply, demand) = (Supply::Inventory(&stock), Demand::WorkInput(second));
+    let lock = p.f.lock(allocation, 1, motor, supply, demand, 100).await?;
+    Ok((p, first, stock, lock))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_lost_order_can_use_the_parts_that_it_had_reserved(pool: PgPool) -> TestResult {
+    let (p, line, stock, lock) = reserved_for_the_next_operation(&pool).await?;
+    let mut request = p.scrap(p.job, 100);
+    request.consumptions = vec![p.uses(line, &stock, 100)];
+    assert!(post_scrap(&pool, request).await?.closed);
+    assert_eq!(balance(&pool, &stock).await?, Decimal::ZERO);
+    assert_eq!(reserved(&pool, lock).await?.0, "cancelled");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_loss_uses_only_the_parts_that_it_makes_free(pool: PgPool) -> TestResult {
+    let (p, line, stock, lock) = reserved_for_the_next_operation(&pool).await?;
+    let mut request = p.scrap(p.job, 8);
+    // The 92 pumps that are left need 92 of the 100 motors.
+    request.consumptions = vec![p.uses(line, &stock, 9)];
+    refused(&pool, request.clone(), Error::is_insufficient_stock).await?;
+    request.consumptions = vec![p.uses(line, &stock, 8)];
+    let outcome = post_scrap(&pool, request).await?;
+    assert_eq!(freed(&outcome), [(lock, 8.into())]);
+    assert_eq!(balance(&pool, &stock).await?, Decimal::from(92));
+    assert_eq!(reserved(&pool, lock).await?, active(92));
+    // A build frees nothing.
+    let build = p.build(1, vec![p.uses(line, &stock, 1)]);
+    let before = rows(&pool).await?;
+    let result = post_build(&pool, build).await;
+    assert!(result.is_err_and(|error| error.is_insufficient_stock()));
+    assert_eq!(rows(&pool).await?, before);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn pieces_keep_what_whole_cartons_cannot_hold(pool: PgPool) -> TestResult {
+    let p = plant(&pool, 96, 96).await?;
+    let motor = p.f.item("motor").await?;
+    let line = p.f.work_order_input(p.paint, 1, motor, 192, 0, 0).await?;
+    let stock = p.f.stock("motors", motor, 200).await?;
+    let allocation = p.f.allocation("parts").await?;
+    let (supply, demand) = (Supply::Inventory(&stock), Demand::WorkInput(line));
+    let mut cartons = p.f.clone();
+    cartons.uom = p.f.case;
+    let ten = cartons
+        .lock(allocation, 1, motor, supply, demand, 10)
+        .await?;
+    let pieces = p.f.lock(allocation, 2, motor, supply, demand, 72).await?;
+    // 58 pumps need 116 motors. 9 cartons have 108, and the pieces keep the other 8.
+    let outcome = post_scrap(&pool, p.scrap(p.job, 38)).await?;
+    assert_eq!(freed(&outcome), [(pieces, 64.into()), (ten, 1.into())]);
+    assert_eq!(reserved(&pool, ten).await?, active(9));
+    assert_eq!(reserved(&pool, pieces).await?, active(8));
+    Ok(())
+}
+
+// PostgreSQL calls a function for each line if it cannot put its text into the statement.
+// Then MRP reads the needs of all jobs five times slower, also without any scrap.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_statement_of_the_open_needs_contains_the_formula(pool: PgPool) -> TestResult {
+    let plan: Vec<String> = sqlx::query_scalar(concat!(
+        "EXPLAIN (VERBOSE) ",
+        include_str!("../src/extract/open_inputs.sql"),
+        "SELECT * FROM open_inputs ORDER BY id"
+    ))
+    .bind("UTC")
+    .bind(at(0).date_naive())
+    .fetch_all(&pool)
+    .await?;
+    let calls = |name: &str| plan.iter().filter(|line| line.contains(name)).count();
+    assert!(calls("scrapped_quantity") > 0);
+    assert_eq!((calls("open_part_need("), calls("open_need(")), (0, 0));
+    Ok(())
+}

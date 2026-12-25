@@ -64,8 +64,12 @@ async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgR
              LEFT JOIN unit_of_measure ou ON ou.id = o.uom_id
              JOIN work_center c ON c.id = o.work_center_id
              CROSS JOIN LATERAL (
-                 SELECT CASE WHEN w.scrapped_quantity > 0 THEN scrapped_before(w.id, o.line_number)
-                             ELSE 0 END AS scrapped_before
+                 -- OFFSET 0 keeps one result for each row, so PostgreSQL does not repeat this sum.
+                 -- Most orders have no scrap.
+                 SELECT CASE WHEN w.scrapped_quantity > 0 THEN (
+                            SELECT coalesce(sum(b.scrapped_quantity), 0) FROM work_order_operation b
+                            WHERE b.work_order_id = w.id AND b.line_number < o.line_number)
+                        ELSE 0 END AS scrapped_before OFFSET 0
              ) lost
              WHERE ws.open AND os.open AND NOT EXISTS (
                  SELECT FROM production_execution_operation e

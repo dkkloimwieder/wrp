@@ -18,18 +18,15 @@ ALTER TABLE sim_result
     ADD COLUMN scrapped_value numeric(24, 6) CHECK (scrapped_value >= 0),
     ADD COLUMN reduced_orders integer CHECK (reduced_orders >= 0);
 
--- Units that an order lost at the operations before the given line number. These units never
--- reached the operation. Call it only for orders with scrap, because most orders have none.
-CREATE FUNCTION scrapped_before(order_id uuid, operation_line integer) RETURNS numeric
-    LANGUAGE sql STABLE PARALLEL SAFE
-    RETURN (SELECT coalesce(sum(o.scrapped_quantity), 0) FROM work_order_operation o
-            WHERE o.work_order_id = order_id AND o.line_number < operation_line);
-
 -- Open need of one input line of a job in base units. MRP, the postings and the scheduler
 -- must agree on it. expected is the need of all started units before the allowance.
 -- per_unit is the need of one started unit with the allowance, or NULL if nobody knows it.
 -- expected can be rounded already, so prefer the ratio while both numbers still agree.
--- Divide last and round once. The need of an unknown quantity or unit is unknown.
+-- scrapped_before counts the units that the order lost at operations with a lower line
+-- number. They never reached this one. Divide last and round once. The need of an unknown
+-- quantity or unit is unknown.
+-- PostgreSQL puts this text into a statement only if scrapped_before is a plain column there.
+-- Otherwise it calls the function for each line, which takes many times as long.
 CREATE FUNCTION open_part_need(expected numeric, per_unit numeric, allowance numeric,
         consumed numeric, rate numeric, whole_units boolean,
         start_qty numeric, scrapped_before numeric) RETURNS numeric
