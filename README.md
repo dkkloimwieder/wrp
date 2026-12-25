@@ -887,7 +887,7 @@ curl -fsS "$api/simulation/$run_id/metric?metric=missed_lines&by=item&policy=2&b
 - The stock value and the costs of completed jobs can also have the dimension `site`. A job counts completely on the day of its end.
 - Two work centers can share a station, so `stop_hours` of several work centers have no sum. Then `work_center` must be in `by`. The list names such dimensions in `single_value`.
 - If the stored values cannot answer a combination, the answer is HTTP 422. It lists all faults and the possible choices.
-- The dimension `condition` is ready for runs under several conditions. Today each run has one condition, number 1 with the name `stored data`.
+- With several conditions, for example several variants of an event, select one `condition` or put it into `by`. A run without them has only number 1 with the name `stored data`.
 - `failed` lists the selected policies and conditions without results. A missing row of a count means 0 only for the others.
 - A run that is not completed gives HTTP 409. Runs from before migration 0017 answer only by policy, condition, trial and work center, and the costs of supplied units also by item and site.
 - The stock history covers the items with the highest sales. Name up to 100 other items in the setting `stock_items`.

@@ -412,8 +412,8 @@ pub const SETTINGS: &[Setting] = &[
         ..days(
             policy(
                 "replan_days",
-                "Days between plans",
-                "Days from one plan to the next.",
+                "Days between MRP runs",
+                "Calendar days from one MRP run to the next.",
             ),
             whole(1),
             MAX_STORED,
@@ -425,7 +425,7 @@ pub const SETTINGS: &[Setting] = &[
             policy(
                 "display_horizon_days",
                 "Planning horizon",
-                "Calendar days that each plan covers. It is at least the days between plans.",
+                "Calendar days that each plan covers. It is at least the days between MRP runs.",
             ),
             whole(1),
             MAX_STORED,
@@ -473,7 +473,7 @@ pub const SETTINGS: &[Setting] = &[
             policy(
                 "capacity_buffer_days",
                 "Capacity buffer",
-                "Days between the planned end of a lot and its need.",
+                "Working days of the site that MRP tries to keep between the end of a lot and its receipt. Only for new lots that cover sales or forecasts.",
             ),
             whole(0),
             MAX_STORED,

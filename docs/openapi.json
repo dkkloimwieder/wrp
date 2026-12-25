@@ -4952,7 +4952,7 @@
                   ]
                 },
                 "replan_days": {
-                  "description": "Days from one plan to the next. Default 1.",
+                  "description": "Calendar days from one MRP run to the next. Default 1.",
                   "maximum": 2147483647,
                   "minimum": 1,
                   "type": [
@@ -6556,7 +6556,7 @@
                   ]
                 },
                 "replan_days": {
-                  "description": "Days from one plan to the next. Default 1.",
+                  "description": "Calendar days from one MRP run to the next. Default 1.",
                   "maximum": 2147483647,
                   "minimum": 1,
                   "type": [
@@ -15634,7 +15634,7 @@
             "type": "string"
           },
           "condition_number": {
-            "description": "Number of the condition from 1, one entry of the world outside of the policies. Every run has only number 1 today.",
+            "description": "Number of the condition from 1. A condition is one entry of the world outside of the policies with one variant of each random event. Each policy runs in each condition. A run without a list of conditions and without several variants of an event has only number 1.",
             "type": "integer"
           },
           "cost_difference": {
@@ -15752,7 +15752,7 @@
             "type": "string"
           },
           "condition_number": {
-            "description": "Number of the condition from 1, one entry of the world outside of the policies. Every run has only number 1 today.",
+            "description": "Number of the condition from 1. A condition is one entry of the world outside of the policies with one variant of each random event. Each policy runs in each condition. A run without a list of conditions and without several variants of an event has only number 1.",
             "type": "integer"
           },
           "extra_days": {
@@ -30591,7 +30591,7 @@
                                 ]
                               },
                               "replan_days": {
-                                "description": "Days from one plan to the next. Default 1.",
+                                "description": "Calendar days from one MRP run to the next. Default 1.",
                                 "maximum": 2147483647,
                                 "minimum": 1,
                                 "type": [
@@ -32703,7 +32703,7 @@
                                 ]
                               },
                               "replan_days": {
-                                "description": "Days from one plan to the next. Default 1.",
+                                "description": "Calendar days from one MRP run to the next. Default 1.",
                                 "maximum": 2147483647,
                                 "minimum": 1,
                                 "type": [
@@ -33848,7 +33848,7 @@
                                 ]
                               },
                               "replan_days": {
-                                "description": "Days from one plan to the next. Default 1.",
+                                "description": "Calendar days from one MRP run to the next. Default 1.",
                                 "maximum": 2147483647,
                                 "minimum": 1,
                                 "type": [

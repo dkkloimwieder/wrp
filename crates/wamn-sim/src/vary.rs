@@ -740,8 +740,8 @@ mod tests {
         assert_eq!(
             texts,
             [
-                "vary[1].values[0] must be at least Days between plans",
-                "vary[1].values[1] must be at least Days between plans"
+                "vary[1].values[0] must be at least Days between MRP runs",
+                "vary[1].values[1] must be at least Days between MRP runs"
             ]
         );
         let expanded = expand(run(&json!({})), &list[..1], false).unwrap();
@@ -749,8 +749,8 @@ mod tests {
         let faults = expanded.origins.rename_all(faults.setting_faults());
         assert_eq!(
             faults[0].to_string(),
-            "vary[0].values[1] gives the policy \"Days between plans: 200\", \
-             in which Planning horizon must be at least Days between plans"
+            "vary[0].values[1] gives the policy \"Days between MRP runs: 200\", \
+             in which Planning horizon must be at least Days between MRP runs"
         );
         // The path of an entry of the user stays.
         let own = SettingFault::new("policies[0].name", "must not be empty");

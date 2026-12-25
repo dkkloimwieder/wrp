@@ -128,7 +128,8 @@ pub struct Policy {
         skip_serializing_if = "Option::is_none"
     )]
     pub capacity_limit_pct: Option<Decimal>,
-    /// Days between the planned end of a lot and its need. Absent means the system setting.
+    /// Working days of the site between the end of a lot and its receipt, for lots that
+    /// cover sales or forecasts. Absent means the system setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity_buffer_days: Option<u32>,
     /// Calendar days that a lot may start before its release date, or -1 for no limit.

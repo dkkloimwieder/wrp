@@ -158,7 +158,7 @@ fn policy_paths() -> Value {
 fn policy() -> Value {
     let system = "Omit or send null for the system setting.";
     json!({
-        "replan_days":whole(1, i32::MAX.into(), "Days from one plan to the next. Default 1."),
+        "replan_days":whole(1, i32::MAX.into(), "Calendar days from one MRP run to the next. Default 1."),
         "display_horizon_days":whole(1, i32::MAX.into(), "Calendar days that each plan covers. At least replan_days. Default 180."),
         "combine_days":{"type":["integer","string","null"],"minimum":0,"maximum":i32::MAX,"pattern":"^item$","description":format!("Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. {system}")},
         "plan_capacity":{"type":["boolean","null"],"description":format!("Whether MRP plans with capacity. {system}")},

@@ -272,7 +272,7 @@ fn policies_need_different_names_and_a_plan_past_the_next_plan() {
     assert_eq!(short(7), Vec::<String>::new());
     assert_eq!(
         short(6),
-        ["policies[0].display_horizon_days: must be at least Days between plans"]
+        ["policies[0].display_horizon_days: must be at least Days between MRP runs"]
     );
 }
 

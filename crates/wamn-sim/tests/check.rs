@@ -224,8 +224,8 @@ async fn faults_are_in_the_answer_and_no_data_is_read(pool: PgPool) -> TestResul
     assert_eq!(
         errors(&answer),
         [
-            "invalid_setting vary[0].values[1] gives the policy \"Days between plans: 200\", \
-             in which Planning horizon must be at least Days between plans"
+            "invalid_setting vary[0].values[1] gives the policy \"Days between MRP runs: 200\", \
+             in which Planning horizon must be at least Days between MRP runs"
         ]
     );
     settings["vary"][0]["values"] = json!([7]);
