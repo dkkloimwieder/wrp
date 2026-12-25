@@ -8,8 +8,7 @@ use uuid::Uuid;
 
 use crate::{Error, error};
 
-// Count wall-clock seconds on a repeating week. Intersect the current and
-// preceding week's shifts with [0, 604800) before merging all calendars.
+// Reads the open seconds of the normal week for centers with an active calendar.
 pub(super) async fn weekly_seconds<'a>(
     db: &mut PgConnection,
     operations: impl Iterator<Item = &'a Operation>,
@@ -18,27 +17,16 @@ pub(super) async fn weekly_seconds<'a>(
     if centers.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let rows = sqlx::query_as::<_, (Uuid, Decimal)>(
-        "WITH shifts AS (
-             SELECT a.work_center_id,
-                    w.weekday * 86400 + extract(epoch FROM w.start_time) AS start_s,
-                    coalesce(w.duration_s, extract(epoch FROM w.end_time - w.start_time)
-                             + (w.end_time <= w.start_time)::int * 86400) AS length_s
+    let rows = sqlx::query_as::<_, (Uuid, Decimal)>(concat!(
+        "WITH bindings AS (
+             SELECT a.work_center_id AS station, a.shift_calendar_id
              FROM work_center_shift_calendar a
              JOIN shift_calendar c ON c.id = a.shift_calendar_id AND c.active
-             LEFT JOIN shift_calendar_window w ON w.shift_calendar_id = c.id
              WHERE a.work_center_id = ANY($1)
-         ), hours AS (
-             SELECT work_center_id,
-                    range_agg(numrange(start_s - delta, start_s + length_s - delta)
-                              * numrange(0, 604800)) FILTER (WHERE start_s IS NOT NULL) AS spans
-             FROM shifts CROSS JOIN (VALUES (0), (604800)) weeks(delta)
-             GROUP BY work_center_id
-         )
-         SELECT work_center_id, coalesce(sum(upper(span) - lower(span)), 0)
-         FROM hours LEFT JOIN LATERAL unnest(spans) span ON true
-         GROUP BY work_center_id",
-    )
+         )",
+        include_str!("week_seconds.sql"),
+        "SELECT station, seconds FROM week_seconds"
+    ))
     .bind(centers.into_iter().collect::<Vec<_>>())
     .fetch_all(db)
     .await?;
