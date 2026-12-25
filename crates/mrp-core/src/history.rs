@@ -32,6 +32,12 @@ pub struct LotOrigin {
     pub priority: i32,
     /// Whether the parts of the lot rank as parts of a safety stock refill.
     pub refill_rank: bool,
+    /// Planned date on which the goods are usable, with the hours of other work.
+    ///
+    /// Limited hours can place a lot before its plan date. Only an order that comes even
+    /// earlier gives its free units to earlier needs. `None` means the plan date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_date: Option<NaiveDate>,
 }
 
 /// First day, end and trigger of a group of lots.
@@ -152,10 +158,14 @@ pub struct EarlyPart {
 }
 
 // Groups get their numbers in the order of their first lots.
-pub(crate) fn lot_origins(lots: &[LotPlan]) -> Vec<(LotOrigin, LotGroupId)> {
+pub(crate) fn lot_origins(
+    lots: &[LotPlan],
+    dates: impl Iterator<Item = NaiveDate>,
+) -> Vec<(LotOrigin, LotGroupId)> {
     let mut groups = BTreeMap::<(&PoolNodeKey, LotGroup), LotGroupId>::new();
     lots.iter()
-        .map(|lot| {
+        .zip(dates)
+        .map(|(lot, date)| {
             let group = LotGroup {
                 first_day: lot.place.first_day,
                 end: lot.end,
@@ -170,6 +180,7 @@ pub(crate) fn lot_origins(lots: &[LotPlan]) -> Vec<(LotOrigin, LotGroupId)> {
                 number: lot.place.number,
                 priority: lot.priority,
                 refill_rank: lot.refill_rank,
+                available_date: Some(date),
             };
             (origin, id)
         })

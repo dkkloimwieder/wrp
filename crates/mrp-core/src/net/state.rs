@@ -187,6 +187,8 @@ pub(super) struct PoolState<'a> {
     pub(super) beyond_horizon: VecDeque<SupplyRef>,
     /// Supplies that a second assignment gave back after they left their queue.
     pub(super) returned: Vec<SupplyRef>,
+    /// Orders behind the units that count from their expected date.
+    pub(super) free_parts: BTreeMap<SupplyRef, SupplyRef>,
     /// Groups for shortages with a real order, by first day.
     pub(super) groups: Vec<RealGroup>,
     /// Numbers of the lots in each group.
@@ -230,6 +232,8 @@ pub(super) struct SupplyBalance<'a> {
     pub(super) uncertain: bool,
     /// Group of a new lot or of a real order with a history.
     pub(super) place: Option<Place>,
+    /// Whether the order comes before its plan date and earlier than planned.
+    pub(super) ahead: bool,
     /// Units that are already in stock, but only count from their plan date on.
     pub(super) early: bool,
 }
@@ -475,6 +479,13 @@ fn receipt_balance<'a>(
         let wanted = add_gr_days(&site, wanted, receipt.gr_processing_days)?;
         netting_date = Some(wanted.min(expected));
     }
+    let ahead = past.is_some_and(|order| {
+        let planned = order.origin.available_date;
+        let planned = planned.map_or(order.origin.plan_date, |date| {
+            date.min(order.origin.plan_date)
+        });
+        expected.is_some_and(|date| date < planned)
+    });
     Ok(SupplyBalance {
         durable_key: &receipt.durable_key,
         receipt: Some(receipt),
@@ -484,6 +495,7 @@ fn receipt_balance<'a>(
         last_usable_date: None,
         uncertain: expected.is_none(),
         place: past.map(early::place),
+        ahead,
         early: false,
     })
 }
@@ -563,6 +575,7 @@ pub(super) fn group<'a>(
                     last_usable_date: None,
                     uncertain: true,
                     place: None,
+                    ahead: false,
                     early: false,
                 },
             );

@@ -111,7 +111,11 @@ fn plan_stages(
     capacity::by_date::run(snapshot, &calendars, &mut inputs, &mut result)?;
     finished("hours");
     if snapshot.history.is_some() {
-        result.lot_origins = Some(history::lot_origins(&inputs.lots));
+        let dates = result
+            .planned_orders
+            .iter()
+            .map(|order| order.available_date);
+        result.lot_origins = Some(history::lot_origins(&inputs.lots, dates));
     }
     // Steps 5–6 propagate delays, reconcile coverage and check conservation.
     propagate::run(snapshot, &calendars, inputs, &mut result)?;

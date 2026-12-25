@@ -1341,6 +1341,7 @@ impl Routes<'_> {
                 last_usable_date: None,
                 uncertain: false,
                 place: self.snapshot.capacity.is_some().then_some(place),
+                ahead: false,
                 early: false,
             };
             pool.add_lot(key, balance)?;
@@ -1784,6 +1785,7 @@ mod tests {
                     last_usable_date: None,
                     uncertain: false,
                     place: None,
+                    ahead: false,
                     early: false,
                 },
             )?;

@@ -266,13 +266,16 @@ fn early_need<'a>(
 ///
 /// Go back from the last date. Open orders take their needs before early units, and
 /// the safety stock is one more need. A refill keeps its units.
+///
+/// An open order can also come earlier than planned. Its units without a need then count
+/// from the expected date. [join_parts] gives them back to the order.
 pub(super) fn free_unused(
     plan: &PlanState<'_>,
     pool: &mut PoolState<'_>,
     node: &PoolNodeKey,
     safety_stock_qty: Decimal,
 ) -> Result<(), PlanError> {
-    if !pool.supplies.values().any(|balance| balance.early) {
+    if !pool.supplies.values().any(|row| row.early || row.ahead) {
         return Ok(());
     }
     let mut needs: Vec<_> = plan
@@ -300,10 +303,25 @@ pub(super) fn free_unused(
         };
         let used = wanted.min(balance.remaining_qty);
         wanted = qty::checked_sub(wanted, used)?;
-        if !open && !balance.is_refill(NaiveDate::MIN) {
-            free = qty::checked_add(free, qty::checked_sub(balance.remaining_qty, used)?)?;
-            balance.remaining_qty = used;
+        let rest = qty::checked_sub(balance.remaining_qty, used)?;
+        if !(balance.early || balance.ahead) || balance.is_refill(NaiveDate::MIN) || rest.is_zero()
+        {
+            continue;
         }
+        balance.remaining_qty = used;
+        if !open {
+            free = qty::checked_add(free, rest)?;
+            continue;
+        }
+        let part = SupplyBalance {
+            remaining_qty: rest,
+            netting_date: balance.expected_date(),
+            ..Default::default()
+        };
+        let part_key = early_key(&key);
+        pool.supplies.insert(part_key.clone(), part);
+        pool.queue.push_back(part_key.clone());
+        pool.free_parts.insert(part_key, key);
     }
     let stock = SupplyRef::AggregatedInventory(node.clone());
     if !free.is_zero() {
@@ -316,6 +334,38 @@ pub(super) fn free_unused(
     let supplies = &pool.supplies;
     pool.queue
         .retain(|key| !supplies[key].remaining_qty.is_zero());
+    pool.sort_queue(plan.calc_horizon_date);
+    Ok(())
+}
+
+/// Joins the free units of open orders with the rest of the orders.
+pub(super) fn join_parts(
+    plan: &mut PlanState<'_>,
+    pool: &mut PoolState<'_>,
+) -> Result<(), PlanError> {
+    let parts = std::mem::take(&mut pool.free_parts);
+    if parts.is_empty() {
+        return Ok(());
+    }
+    for peg in &mut plan.result.peggings {
+        if let Some(order) = parts.get(&peg.supply) {
+            peg.supply = order.clone();
+        }
+    }
+    merge_pegs(&mut plan.result.peggings)?;
+    pool.queue.retain(|key| !parts.contains_key(key));
+    for (part, order) in parts {
+        let rest = pool.supplies.remove(&part);
+        let rest = rest.map_or(Decimal::ZERO, |balance| balance.remaining_qty);
+        let Some(balance) = pool.supplies.get_mut(&order) else {
+            continue;
+        };
+        balance.remaining_qty = qty::checked_add(balance.remaining_qty, rest)?;
+        let known = pool.queue.contains(&order) || pool.beyond_horizon.contains(&order);
+        if !balance.remaining_qty.is_zero() && !known {
+            pool.returned.push(order);
+        }
+    }
     pool.sort_queue(plan.calc_horizon_date);
     Ok(())
 }

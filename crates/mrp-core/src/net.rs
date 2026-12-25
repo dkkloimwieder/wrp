@@ -358,10 +358,13 @@ fn net_pools<'a>(
                     floor,
                 )
                 .map_err(|e| e.at_lot_limit(node, plan.rows.limit, plan.rows.remaining))?;
+                if plan.with_capacity
+                    && let Some(routes) = &routes
+                {
+                    places::settle(routes, plan, &mut pool)?;
+                }
+                early::join_parts(plan, &mut pool)?;
                 if let Some(routes) = &routes {
-                    if plan.with_capacity {
-                        places::settle(routes, plan, &mut pool)?;
-                    }
                     places::record(plan, &pool, &pool_node, policy);
                     explode::run(plan, &pool, &catalog, &graph.nodes[node], routes)?;
                 }
