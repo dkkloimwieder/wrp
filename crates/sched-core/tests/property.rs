@@ -152,6 +152,7 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
             Just((Direction::Forward, Some(PriorityPolicy::DueDate))),
             Just((Direction::Forward, Some(PriorityPolicy::PriorityDueDate))),
             Just((Direction::Forward, Some(PriorityPolicy::CriticalRatio))),
+            Just((Direction::Forward, Some(PriorityPolicy::LatestStart))),
         ],
         prop_oneof![
             Just(MaterialConstraintMode::Off),
@@ -183,12 +184,14 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
                     b.finite(policy);
                 }
                 let mut members = Vec::new();
-                for (name, (windows, _)) in ["a", "b", "c"].into_iter().zip(resources) {
+                let weeks = [("a", 288_000), ("b", 604_800), ("c", 144_000)];
+                for ((name, week), (windows, _)) in weeks.into_iter().zip(resources) {
                     let (start, end, second, close, last) = windows;
                     let cal = b.calendar(
                         &format!("shift-{name}"),
                         &[(start, 6), (6, end), (second, close), (last, horizon)],
                     );
+                    b.normal_week(&cal, week);
                     members.push(b.resource(name, &cal));
                 }
                 // Group capacity comes from zero to three working members.
@@ -405,6 +408,7 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
                 PriorityPolicy::DueDate => "finite DueDate",
                 PriorityPolicy::PriorityDueDate => "finite PriorityDueDate",
                 PriorityPolicy::CriticalRatio => "finite CriticalRatio",
+                PriorityPolicy::LatestStart => "finite LatestStart",
                 PriorityPolicy::SetupAwareDueDate { .. } => {
                     unreachable!("unsupported policy generated")
                 }
@@ -510,6 +514,7 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
         "finite DueDate",
         "finite PriorityDueDate",
         "finite CriticalRatio",
+        "finite LatestStart",
         "capacity constrained",
         "parallel group bookings",
         "material",

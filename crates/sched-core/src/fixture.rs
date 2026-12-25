@@ -128,8 +128,22 @@ impl SnapshotBuilder {
                     end_at: SchedTime(end),
                 })
                 .collect(),
+            weekly_open_s: 0,
         });
         key(name)
+    }
+
+    /// Sets the open seconds of the normal week, which are zero in a new calendar.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the calendar does not exist.
+    pub fn normal_week(&mut self, calendar: &ExtKey, seconds: u32) {
+        let row = self.snapshot.calendars.iter_mut();
+        let Some(row) = row.rev().find(|c| c.calendar_id == *calendar) else {
+            unreachable!("add the calendar {} before its normal week", calendar.0);
+        };
+        row.weekly_open_s = seconds;
     }
 
     /// Repeats shift pairs given in seconds from midnight for fixed-length days.

@@ -81,6 +81,7 @@ codes!(PriorityPolicy {
     Self::DueDate => "due_date",
     Self::PriorityDueDate => "priority_due_date",
     Self::CriticalRatio => "critical_ratio",
+    Self::LatestStart => "latest_start",
     Self::SetupAwareDueDate { .. } => "setup_aware_due_date",
 });
 codes!(ExceptionType {
@@ -208,6 +209,7 @@ mod tests {
         assert_eq!(PriorityPolicy::DueDate.code(), "due_date");
         assert_eq!(PriorityPolicy::PriorityDueDate.code(), "priority_due_date");
         assert_eq!(PriorityPolicy::CriticalRatio.code(), "critical_ratio");
+        assert_eq!(PriorityPolicy::LatestStart.code(), "latest_start");
         assert_eq!(
             PriorityPolicy::SetupAwareDueDate { lookahead_s: 120 }.code(),
             "setup_aware_due_date"

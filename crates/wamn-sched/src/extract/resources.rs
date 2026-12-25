@@ -74,6 +74,7 @@ pub(super) async fn load(
         schedule.calendars.push(PreExpandedCalendar {
             calendar_id: ExtKey("inactive".into()),
             intervals: Vec::new(),
+            weekly_open_s: 0,
         });
     }
 

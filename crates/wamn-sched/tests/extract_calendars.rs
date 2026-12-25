@@ -140,3 +140,59 @@ async fn downtime_wins_and_fractional_gaps_coalesce(pool: PgPool) -> TestResult 
     assert!(calendars[1].intervals.is_empty());
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_normal_week_has_no_exceptions_and_no_clock_change(pool: PgPool) -> TestResult {
+    wamn_mrp::set_planning_timezone(&pool, "America/Chicago").await?;
+    let base = Fixture::new(pool).await?;
+    let f = SchedFixture { base: &base };
+    let two_shifts = f.calendar("two shifts").await?;
+    let overlap = f.calendar("overlap").await?;
+    let night = f.calendar("night").await?;
+    let always = f.calendar("always").await?;
+    let fraction = f.calendar("fraction").await?;
+    f.calendar("closed").await?;
+    let shifts = [
+        (two_shifts, 0..5, "06:00", "14:00"),
+        (two_shifts, 0..5, "14:00", "22:00"),
+        (overlap, 0..1, "06:00", "14:00"),
+        (overlap, 0..1, "10:00", "18:00"),
+        (night, 6..7, "22:00", "06:00"),
+        (always, 0..7, "03:00", "03:00"),
+        (fraction, 2..3, "08:00:00.5", "16:00"),
+    ];
+    for (calendar, weekdays, start, end) in shifts {
+        for weekday in weekdays {
+            f.window(calendar, weekday, start.parse()?, Some(end.parse()?), None)
+                .await?;
+        }
+    }
+    let expected = [288_000, 43_200, 28_800, 604_800, 28_799, 0];
+    // A usual week, 30 days later, and both clock changes.
+    let days = [
+        "2026-02-02T06:00:00Z",
+        "2026-03-04T06:00:00Z",
+        "2026-03-07T06:00:00Z",
+        "2026-10-31T05:00:00Z",
+    ];
+    for (exceptions, start) in [false, true].into_iter().flat_map(|e| days.map(|d| (e, d))) {
+        let start = start.parse()?;
+        if exceptions {
+            f.exception(two_shifts, start, start + TimeDelta::days(1), false)
+                .await?;
+            f.exception(night, start, start + TimeDelta::days(1), true)
+                .await?;
+        }
+        let calendars = f
+            .snapshot(start, start + TimeDelta::days(3))
+            .await?
+            .calendars;
+        // Calendar IDs follow the order of their creation.
+        let weeks: Vec<_> = calendars.iter().map(|c| c.weekly_open_s).collect();
+        assert_eq!(
+            weeks, expected,
+            "from {start} with exceptions: {exceptions}"
+        );
+    }
+    Ok(())
+}

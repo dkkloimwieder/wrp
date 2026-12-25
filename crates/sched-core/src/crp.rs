@@ -14,6 +14,9 @@ use crate::{
     transfer::{self, TransferRoute, Trip},
 };
 
+/// Seconds of one week on the wall clock.
+pub(crate) const WEEK_S: u32 = 7 * 24 * 3600;
+
 /// Projects the snapshot using the view validated for that same snapshot.
 ///
 /// Always compute forward windows, the material-free baseline and reverse
@@ -323,6 +326,51 @@ pub(crate) fn unscheduled_run_s(view: &Validated<'_>, key: &OpKey) -> Result<u64
     };
     let efficiency = resource.map_or(Decimal::ONE, |r| r.efficiency_factor);
     duration::run_s(order_sort_key(view, &key.order_ref), op, efficiency)
+}
+
+/// Returns the elapsed time that an operation needs in the normal week of its fastest station.
+///
+/// Setup and run get the same share of open hours and round up once. A station without
+/// open hours in the normal week does not count. A station that cannot hold the run does
+/// not count either, and [projections] refuses it if it is open. If no other station is
+/// left, return the work itself. The value never depends on the days in the snapshot.
+///
+/// # Errors
+///
+/// Returns an invalid duration if no station counts and [unscheduled_run_s] fails.
+pub(crate) fn elapsed_work_s(view: &Validated<'_>, key: &OpKey) -> Result<u64, SchedError> {
+    let op = view.operations[key];
+    let members = match &op.requirements[0].selector {
+        ResourceSelector::Specific(id) => std::slice::from_ref(id),
+        ResourceSelector::Group { group_id, .. } => {
+            &view.resource_groups[group_id].member_resource_ids
+        }
+    };
+    let order = order_sort_key(view, &key.order_ref);
+    let mut fastest: Option<u128> = None;
+    let mut previous = None;
+    for id in members {
+        let resource = view.resources[id];
+        let efficiency = resource.efficiency_factor;
+        let open_s = view.calendars[&resource.calendar_id].weekly_open_s;
+        // Neighbors in a group are often equal, and the division of the run is slow.
+        if open_s == 0 || previous.replace((efficiency, open_s)) == Some((efficiency, open_s)) {
+            continue;
+        }
+        let Ok(run_s) = duration::run_s(order, op, efficiency) else {
+            continue;
+        };
+        let work_s = u128::from(op.base_setup_s) + u128::from(run_s);
+        // The product of a 65-bit sum and a 20-bit week fits in u128.
+        let elapsed = (work_s * u128::from(WEEK_S)).div_ceil(u128::from(open_s));
+        fastest = Some(fastest.map_or(elapsed, |old| old.min(elapsed)));
+    }
+    Ok(match fastest {
+        Some(seconds) => u64::try_from(seconds).unwrap_or(u64::MAX),
+        None => op
+            .base_setup_s
+            .saturating_add(unscheduled_run_s(view, key)?),
+    })
 }
 
 /// Returns candidates in durable-key order, skipping closed group members (C1).

@@ -163,6 +163,7 @@ impl PlantBuilder {
         self.schedule.calendars.push(PreExpandedCalendar {
             calendar_id: key.clone(),
             intervals,
+            weekly_open_s: 0,
         });
         self.schedule.resources.push(Resource {
             id: key.clone(),

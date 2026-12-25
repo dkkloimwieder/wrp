@@ -270,6 +270,7 @@ impl Horizon {
         Ok(PreExpandedCalendar {
             calendar_id: calendar.calendar_id.clone(),
             intervals,
+            weekly_open_s: calendar.weekly_open_s,
         })
     }
 

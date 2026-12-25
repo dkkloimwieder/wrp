@@ -199,6 +199,7 @@ fn scenario_01_ignores_setup_families_matrix_and_priority_policy() -> Result<(),
     for policy in [
         PriorityPolicy::PriorityDueDate,
         PriorityPolicy::CriticalRatio,
+        PriorityPolicy::LatestStart,
         PriorityPolicy::SetupAwareDueDate { lookahead_s: 5 },
     ] {
         input.config.priority_policy = policy;

@@ -62,6 +62,7 @@ async fn priority_policy_values_match_help_and_stored_codes(pool: PgPool) -> Res
         "due_date",
         "priority_due_date",
         "critical_ratio",
+        "latest_start",
         "setup_aware_due_date",
     ];
     let help = success(&pool, &["run", "--help"])?;

@@ -30,6 +30,7 @@ enum Policy {
     DueDate,
     PriorityDueDate,
     CriticalRatio,
+    LatestStart,
     SetupAwareDueDate,
 }
 
@@ -88,6 +89,7 @@ fn options(args: RunArgs) -> Result<RunOptions> {
         (Policy::DueDate, None) => PriorityPolicy::DueDate,
         (Policy::PriorityDueDate, None) => PriorityPolicy::PriorityDueDate,
         (Policy::CriticalRatio, None) => PriorityPolicy::CriticalRatio,
+        (Policy::LatestStart, None) => PriorityPolicy::LatestStart,
         (Policy::SetupAwareDueDate, Some(lookahead_s)) => {
             PriorityPolicy::SetupAwareDueDate { lookahead_s }
         }

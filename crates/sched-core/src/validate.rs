@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rust_decimal::Decimal;
 
+use crate::crp::WEEK_S;
 use crate::{
     AssignmentPolicy, Capability, CapacityMode, Direction, EdgeLag, ExtKey, LoadBucketDef,
     LoadTarget, LocalDay, NodeKey, OpKey, OrderRef, PreExpandedCalendar, PrecedenceEdge,
@@ -239,6 +240,11 @@ fn check_times(view: &Validated<'_>, horizon: SchedTime) -> Result<(), SchedErro
             return Err(error::invalid_snapshot(
                 "calendar intervals must be positive, ordered, disjoint and within the horizon",
             ));
+        }
+        if calendar.weekly_open_s > WEEK_S {
+            return Err(error::invalid_snapshot(format!(
+                "a normal week has at most {WEEK_S} open seconds"
+            )));
         }
     }
     for table in view.site_day_tables.values() {
@@ -791,6 +797,16 @@ mod tests {
     }
 
     #[test]
+    fn normal_week_has_at_most_seven_days() {
+        let mut s = snapshot();
+        s.calendars[0].weekly_open_s = 604_800;
+        assert!(validate(&s).is_ok());
+        let error = reject(|s| s.calendars[0].weekly_open_s = 604_801);
+        assert!(error.is_invalid_snapshot());
+        assert!(message(&error).contains("a normal week has at most 604800 open seconds"));
+    }
+
+    #[test]
     fn unique_calendar_id() {
         assert!(reject(|s| s.calendars.push(s.calendars[0].clone())).is_duplicate_key());
     }
@@ -1207,6 +1223,7 @@ mod tests {
             PriorityPolicy::DueDate,
             PriorityPolicy::PriorityDueDate,
             PriorityPolicy::CriticalRatio,
+            PriorityPolicy::LatestStart,
         ] {
             s.config.priority_policy = policy;
             assert!(validate(&s).is_ok());

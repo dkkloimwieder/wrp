@@ -111,6 +111,7 @@ fn plant(rng: &mut TestRng) -> (SchedulingSnapshot, Hours) {
         }
         b.site_day_table(site, &days);
         let calendar = b.calendar(site, &shifts);
+        b.normal_week(&calendar, 5 * 8 * 3600);
         b.resource(site, &calendar);
     }
     let end = horizon / HOUR;
@@ -375,6 +376,7 @@ fn test_15_random_plants_follow_every_transfer_rule() -> Result<(), SchedError> 
             PriorityPolicy::DueDate,
             PriorityPolicy::PriorityDueDate,
             PriorityPolicy::CriticalRatio,
+            PriorityPolicy::LatestStart,
         ] {
             s.config.priority_policy = policy;
             let finite = check_shuffle_and_replacement(s.clone(), seed)?;

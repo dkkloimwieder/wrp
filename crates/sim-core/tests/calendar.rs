@@ -101,6 +101,7 @@ fn a_calendar_is_cut_to_the_horizon_and_starts_at_zero() {
     let calendar = PreExpandedCalendar {
         calendar_id: sched_core::ExtKey("day shift".into()),
         intervals: spans(&[(0, 10), (20, 30), (40, 50), (60, 70)]),
+        weekly_open_s: 40,
     };
     let cut = |now, seconds, closed: Option<i64>| {
         let horizon = Horizon::new(SchedTime(now), seconds).unwrap();
@@ -118,6 +119,12 @@ fn a_calendar_is_cut_to_the_horizon_and_starts_at_zero() {
     assert_eq!(cut(25, 20, Some(3)), cut(25, 20, None));
     assert_eq!(cut(25, 20, Some(45)), []);
     assert_eq!(cut(25, 20, Some(1_000)), []);
+    // The normal week does not change with the days or with a repair.
+    let horizon = Horizon::new(SchedTime(25), 20).unwrap();
+    for closed in [None, Some(SchedTime(1_000))] {
+        let cut = horizon.calendar(&calendar, closed).unwrap();
+        assert_eq!(cut.weekly_open_s, 40);
+    }
 }
 
 #[test]

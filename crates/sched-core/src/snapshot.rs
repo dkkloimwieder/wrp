@@ -46,6 +46,12 @@ pub enum PriorityPolicy {
     PriorityDueDate,
     /// Rank by critical ratio.
     CriticalRatio,
+    /// Earliest latest start first.
+    ///
+    /// The latest start is the due time minus the work of this and all later operations
+    /// of the order. [weekly_open_s](PreExpandedCalendar::weekly_open_s) turns the work
+    /// into elapsed time, so days that pass never change the order of waiting work.
+    LatestStart,
     /// Consider setup changes among imminent candidates.
     SetupAwareDueDate {
         /// Length of the candidate window in seconds.
@@ -75,6 +81,12 @@ pub struct PreExpandedCalendar {
     pub calendar_id: ExtKey,
     /// Sorted disjoint open intervals within the horizon.
     pub intervals: Vec<TimeInterval>,
+    /// Open seconds of the normal week, at most 604,800.
+    ///
+    /// Exceptions do not count, so this value never comes from the intervals.
+    /// Only [PriorityPolicy::LatestStart] reads it.
+    #[serde(default)]
+    pub weekly_open_s: u32,
 }
 
 /// One working day expressed in elapsed seconds.

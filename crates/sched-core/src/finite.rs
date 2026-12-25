@@ -90,7 +90,7 @@ pub(crate) fn schedule<'v>(
 struct Candidate<'v> {
     node: &'v NodeKey,
     has_work: bool,
-    // The priority, or the seconds of this and all later operations of the order.
+    // The priority, the latest start, or the work of this and all later operations.
     value: i128,
     due_at: SchedTime,
     sort_key: (&'v str, i32, &'v str),
@@ -124,6 +124,10 @@ fn pick_order<'v>(
             PriorityPolicy::CriticalRatio => {
                 let run = crp::unscheduled_run_s(view, key)?;
                 left(op.base_setup_s.saturating_add(run))
+            }
+            // An i64 due time minus a u64 total fits in i128.
+            PriorityPolicy::LatestStart => {
+                i128::from(order.due_at.0) - left(crp::elapsed_work_s(view, key)?)
             }
             PriorityPolicy::SetupAwareDueDate { .. } => {
                 unreachable!("validation rejects setup-aware selection")
@@ -311,6 +315,9 @@ fn avoid_collisions(
     }
     Some(window)
 }
+
+#[cfg(test)]
+mod latest_start;
 
 #[cfg(test)]
 mod tests {

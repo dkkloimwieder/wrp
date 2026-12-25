@@ -214,9 +214,9 @@ fn scenario_14_finite_ties_use_order_keys() -> Result<(), SchedError> {
     use sched_core::{
         BookingPhase::Run,
         OperationScheduleStatus::Scheduled,
-        PriorityPolicy::{CriticalRatio, DueDate, PriorityDueDate},
+        PriorityPolicy::{CriticalRatio, DueDate, LatestStart, PriorityDueDate},
     };
-    for policy in [DueDate, PriorityDueDate, CriticalRatio] {
+    for policy in [DueDate, PriorityDueDate, CriticalRatio, LatestStart] {
         let mut b = SnapshotBuilder::default();
         b.finite(policy);
         let cal = b.calendar("open", &[(2, 20)]);

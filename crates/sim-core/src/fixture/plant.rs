@@ -709,6 +709,9 @@ impl PlantSpec {
                         end_at: hour(day, self.shift.1),
                     })
                     .collect(),
+                weekly_open_s: self.workday_mask.count_ones()
+                    * (self.shift.1 - self.shift.0)
+                    * 3600,
             }],
             site_day_tables: (0..self.sites.len())
                 .map(|n| SiteDayTable {
