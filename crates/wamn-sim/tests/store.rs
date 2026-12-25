@@ -271,7 +271,7 @@ async fn the_table_has_one_line_for_each_policy(pool: PgPool) -> TestResult {
     assert_eq!(
         running,
         format!(
-            "Simulation run {}  status running  trials 0 of 4  replans 0 of 40\n",
+            "Simulation run {}  status running  trials 0 of 4  schedules 0 of 40\n",
             run.run_id()
         )
     );
