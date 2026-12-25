@@ -1,30 +1,55 @@
-//! Four small plants with all work on time: which orders change between two MRP runs.
+//! Small plants with all work on time: no plan may differ from the one before it.
 //!
-//! The plants run in the simulation with one MRP run and one schedule for each day.
-//! `crates/wamn-sim/tests/plan_changes.rs` runs cases A to C on a database.
-//!
-//! The plan must stay the same from day to day. Today it does not. The tests with the name
-//! `known_fault_*` expect the differences of the present code, so they fail as soon as a
-//! difference disappears. Part 4 of wrp-66c turns each of them into a check for zero.
+//! A new plan takes the released work as given, so it must find the same orders on the same
+//! days for the rest. `crates/wamn-sim/tests/plan_changes.rs` runs cases A to C on a database.
+//! The check itself is in `sim_core::fixture::changes`.
 
 use std::collections::BTreeMap;
 
-use mrp_core::{DemandOccurrence, DemandRef, ExtKey, OpeningStock, PlanningSnapshot, plan_compact};
-use rust_decimal::Decimal;
-use sim_core::fixture::changes::{
-    Change, Field, PlanView, Progress, Reason, all_changes, changes, table,
-};
+use mrp_core::{PlanHistory, PlanningSnapshot, plan_compact};
+use sim_core::fixture::changes::{Change, Field, PlanView, Progress, all_changes, changes, table};
 use sim_core::fixture::follow::{Followed, follow, view_alone};
-use sim_core::fixture::plant::{PlantSpec, Row, case_a, case_b, case_c, case_d, id};
-use sim_core::fixture::{date, midnight};
+use sim_core::fixture::plant::{PlantSpec, case_a, case_b, case_c, case_d};
+use sim_core::fixture::{DAY_S, date, midnight};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// Runs a plant with this many days between two plans.
-fn run_every(plant: &PlantSpec, replan_days: u32) -> TestResult<Followed> {
+/// Days between two plans and between two schedules, and the release window.
+#[derive(Debug, Clone, Copy)]
+struct Days {
+    replan: u32,
+    schedule: u32,
+    release: u32,
+}
+
+/// A plan and a schedule on each day.
+const fn daily(release: u32) -> Days {
+    Days {
+        replan: 1,
+        schedule: 1,
+        release,
+    }
+}
+
+fn run(plant: &PlantSpec, days: Days) -> TestResult<Followed> {
     let mut inputs = plant.inputs()?;
-    inputs.settings.policies[0].replan_days = replan_days;
+    let policy = &mut inputs.settings.policies[0];
+    policy.replan_days = days.replan;
+    policy.schedule_days = Some(days.schedule);
+    policy.release_days = Some(days.release);
     Ok(follow(&inputs, &plant.sale_names())?)
+}
+
+/// Runs a plant with one plan at the start that releases everything.
+fn run_once(plant: &PlantSpec) -> TestResult<Followed> {
+    run(
+        plant,
+        Days {
+            replan: plant.days,
+            schedule: 1,
+            release: plant.days,
+        },
+    )
 }
 
 /// Prints the differences and returns their number for each plan with differences.
@@ -37,12 +62,6 @@ fn differences(plant: &PlantSpec, run: &Followed) -> Vec<(String, usize)> {
         *counts.entry(change.date.to_string()).or_default() += 1;
     }
     counts.into_iter().collect()
-}
-
-fn counts(expected: &[(&str, usize)]) -> Vec<(String, usize)> {
-    let rows = expected.iter();
-    rows.map(|(date, count)| ((*date).to_owned(), *count))
-        .collect()
 }
 
 /// Days after the need date on which each late sale ships.
@@ -59,12 +78,11 @@ fn late_sales(plant: &PlantSpec, run: &Followed) -> Vec<(usize, i64)> {
     late
 }
 
-/// Percent of the open hours of each station, from the first work of the plant to the last sale.
-fn load(plant: &PlantSpec, plan: &PlanView) -> BTreeMap<String, i64> {
+/// Percent of the open hours of each station, from this day to the last sale.
+fn load(plant: &PlantSpec, plan: &PlanView, first: u32) -> BTreeMap<String, i64> {
     let slots = || plan.planned.iter().flat_map(|order| &order.hours);
-    let first = slots().map(|((_, day), _)| *day).min();
     let last = plant.sales.iter().map(|sale| sale.day).max().unwrap_or(0);
-    let days = (0..last).filter(|day| plant.works(*day) && Some(date(*day)) >= first);
+    let days = (0..last).filter(|day| plant.works(*day) && *day >= first);
     let days = i64::try_from(days.count()).unwrap_or(i64::MAX);
     let open = days * i64::from(plant.shift.1 - plant.shift.0) * 3_600;
     let mut work = BTreeMap::<_, i64>::new();
@@ -76,10 +94,38 @@ fn load(plant: &PlantSpec, plan: &PlanView) -> BTreeMap<String, i64> {
         .collect()
 }
 
+/// One group with two sales and one lot for each day.
+fn group() -> PlantSpec {
+    let mut plant = PlantSpec::new("group", 16);
+    plant.combine_days = 7;
+    plant.station("machine", "main");
+    plant.buy("wire", "main", 3);
+    plant.make("pump", "main", 1, &[("machine", 8)], &[("wire", 2, 0)]);
+    plant.sale("pump", 1, 10);
+    plant.sale("pump", 1, 13);
+    plant
+}
+
+/// Case C with a group for each day of a need.
+fn case_c_without_groups() -> PlantSpec {
+    let mut plant = case_c();
+    plant.name = "C without groups".to_owned();
+    plant.combine_days = 0;
+    plant
+}
+
+/// Days on which the sales ship.
+fn shipping_days(run: &Followed) -> Vec<Option<i64>> {
+    let sales = run.world.sales().iter();
+    sales
+        .map(|sale| Some(sale.shipped_at?.0.div_euclid(DAY_S)))
+        .collect()
+}
+
 #[test]
 fn one_plan_can_be_done_in_time() -> TestResult {
     for plant in [case_a(), case_b(), case_c(), case_d()] {
-        let run = run_every(&plant, plant.days)?;
+        let run = run_once(&plant)?;
         assert_eq!(run.days.len(), 1);
         // The goods are there at the first second of the need date.
         assert_eq!(late_sales(&plant, &run), [], "case {}", plant.name);
@@ -95,289 +141,122 @@ fn one_plan_can_be_done_in_time() -> TestResult {
 fn case_c_uses_about_70_percent_of_its_hours() -> TestResult {
     let plant = case_c();
     assert_eq!((plant.stations.len(), plant.sales.len()), (3, 10));
-    let run = run_every(&plant, plant.days)?;
-    let load = load(&plant, &run.days[0].view);
+    let run = run_once(&plant)?;
+    // The steel comes after ten working days, so no work can begin before day 14.
+    let load = load(&plant, &run.days[0].view, 14);
     assert_eq!(load.len(), 3);
-    assert!(load.values().all(|pct| (65..=75).contains(pct)), "{load:?}");
+    assert!(load.values().all(|pct| (60..=75).contains(pct)), "{load:?}");
     Ok(())
 }
 
-#[test]
-fn case_a_keeps_its_plan() -> TestResult {
-    let plant = case_a();
-    let run = run_every(&plant, 1)?;
-    assert_eq!(run.days.len(), 26);
-    assert_eq!(differences(&plant, &run), []);
-    assert_eq!(late_sales(&plant, &run), []);
-    Ok(())
-}
-
-/// The run after the start of the first pump on day 11.
-const JUMP: usize = 12;
-
-fn item_order(plan: &PlanView) -> Vec<&str> {
-    let made = ["pump", "motor", "gate", "ring"];
-    let order = plan.item_order.iter().map(|(item, _)| item.as_str());
-    order.filter(|item| made.contains(item)).collect()
-}
-
-#[test]
-fn known_fault_case_b_jumps_when_the_first_pump_starts() -> TestResult {
-    let plant = case_b();
-    let run = run_every(&plant, 1)?;
-    assert_eq!(differences(&plant, &run), counts(&[("2026-01-17", 27)]));
-    assert_eq!(run.days[JUMP].view.date, date(12));
-    let found = all_changes(&run.days);
-    assert!(found.iter().all(|row| row.root == Reason::ItemOrder));
-
-    // The motors for February had the last free days before the pumps. Now the gate and the
-    // ring have them, because MRP handles the motor last.
-    assert_eq!(
-        item_order(&run.days[JUMP - 1].view),
-        ["pump", "motor", "gate", "ring"]
-    );
-    assert_eq!(
-        item_order(&run.days[JUMP].view),
-        ["pump", "gate", "ring", "motor"]
-    );
-    let releases = |item: &str| -> Vec<_> {
-        let rows = found.iter();
-        rows.filter(|row| row.place.0 == item && row.field == Field::Release)
-            .map(|row| (row.old.as_str(), row.new.as_str()))
-            .collect()
+/// Runs a plant with several intervals and windows, and expects no difference.
+fn keeps_its_plan(plant: &PlantSpec) -> TestResult {
+    let once = shipping_days(&run_once(plant)?);
+    let weekly = |schedule, release| Days {
+        replan: 7,
+        schedule,
+        release,
     };
-    assert_eq!(
-        releases("motor"),
-        [
-            ("2026-02-06", "2026-02-02"),
-            ("2026-02-07", "2026-02-03"),
-            ("2026-02-08", "2026-02-04"),
-        ]
-    );
-    assert_eq!(
-        releases("gate"),
-        [("2026-02-04", "2026-02-07"), ("2026-02-05", "2026-02-08")]
-    );
-    Ok(())
-}
-
-/// Adds a sale of one motor for today and one motor in stock for it.
-///
-/// No order and no hour depends on it. It only gives the motor its old place in the order
-/// of the items, because `net/ready.rs` does not look at the stock.
-fn with_an_early_motor(input: &PlanningSnapshot, plant: &PlantSpec) -> PlanningSnapshot {
-    let mut input = input.clone();
-    let mut node = input.demands[0].node.clone();
-    node.item_id = ExtKey(id(Row::Item, plant.item("motor")));
-    input.opening_stock.push(OpeningStock {
-        node: node.clone(),
-        free_qty: Decimal::ONE,
-        expiring: BTreeMap::new(),
-        hard_inventory: BTreeMap::new(),
-    });
-    input.demands.push(DemandOccurrence {
-        durable_key: "sale:early".into(),
-        demand: DemandRef::SalesOrderLine(ExtKey("early".into())),
-        node,
-        need_date: input.snapshot_date,
-        quantity: Decimal::ONE,
-        fulfilled_qty: Decimal::ZERO,
-        priority: 0,
-        enables_supply: None,
-        parent: None,
-        bom_operation_line_id: None,
-    });
-    input
-}
-
-#[test]
-fn known_fault_only_the_item_order_makes_case_b_jump() -> TestResult {
-    let plant = case_b();
-    let run = run_every(&plant, 1)?;
-    let inputs = plant.inputs()?;
-    let mut sales = plant.sale_names();
-    sales.insert("early".into(), "early sale".into());
-    let (before, after) = (&run.days[JUMP - 1], &run.days[JUMP]);
-    let compare = |input: &PlanningSnapshot| -> TestResult<(PlanView, Vec<Change>)> {
-        let result = plan_compact(input)?;
-        let mut view = view_alone(&inputs, &sales, input.snapshot_date, &result)?;
-        view.released = after.view.released.clone();
-        let found = changes(&before.view, &view, &after.progress);
-        Ok((view, found))
-    };
-
-    // The same input as in the run gives the same jump. No schedule means no priority.
-    let input = &run.inputs[JUMP];
-    let (view, found) = compare(input)?;
-    assert_eq!(item_order(&view), ["pump", "gate", "ring", "motor"]);
-    assert_eq!(found.len(), 24);
-
-    // The only change of the input is an early need that stock covers. The jump is gone.
-    let (view, found) = compare(&with_an_early_motor(input, &plant))?;
-    assert_eq!(item_order(&view), ["pump", "motor", "gate", "ring"]);
-    assert_eq!(found, []);
-    Ok(())
-}
-
-/// Returns how many differences have each first reason.
-fn first_reasons(run: &Followed) -> BTreeMap<Reason, usize> {
-    let mut counts = BTreeMap::new();
-    for change in all_changes(&run.days) {
-        *counts.entry(change.root).or_default() += 1;
+    for days in [
+        daily(7),
+        daily(14),
+        weekly(7, 7),
+        weekly(1, 7),
+        weekly(1, 14),
+    ] {
+        let run = run(plant, days)?;
+        assert_eq!(differences(plant, &run), [], "{days:?}");
+        assert_eq!(late_sales(plant, &run), [], "{days:?}");
+        // The same days as with one plan at the start.
+        assert_eq!(shipping_days(&run), once, "{days:?}");
+        // The check had something to compare: orders that waited and orders that became real.
+        let released: usize = run.days.iter().map(|day| day.progress.released.len()).sum();
+        let kept = run.days.iter().skip(1).map(|day| day.view.planned.len());
+        assert!(released > 3 && kept.sum::<usize>() > 0, "{days:?}");
     }
-    counts
-}
-
-#[test]
-fn known_fault_case_c_changes_its_plan_on_most_days() -> TestResult {
-    let plant = case_c();
-    let run = run_every(&plant, 1)?;
-    let expected = [
-        ("2026-01-23", 38),
-        ("2026-01-24", 28),
-        ("2026-01-27", 57),
-        ("2026-01-28", 75),
-        ("2026-01-30", 74),
-        ("2026-01-31", 61),
-        ("2026-02-03", 26),
-        ("2026-02-04", 37),
-        ("2026-02-05", 39),
-        ("2026-02-06", 58),
-        ("2026-02-07", 105),
-        ("2026-02-10", 97),
-        ("2026-02-11", 18),
-        ("2026-02-13", 29),
-        ("2026-02-14", 62),
-        ("2026-02-17", 66),
-        ("2026-02-18", 44),
-        ("2026-02-19", 49),
-        ("2026-02-20", 34),
-        ("2026-02-24", 18),
-        ("2026-02-25", 6),
-        ("2026-02-27", 7),
-    ];
-    assert_eq!(differences(&plant, &run), counts(&expected));
-    // MRP starts with groups that lose their first need. The item order comes later.
-    let reasons = first_reasons(&run);
-    println!("{reasons:?}");
-    // One plan ships all sales in time.
-    assert_eq!(late_sales(&plant, &run), [(7, 10), (10, 10)]);
     Ok(())
 }
 
 #[test]
-fn known_fault_case_d_changes_its_plan_on_most_days() -> TestResult {
-    let plant = case_d();
-    let run = run_every(&plant, 1)?;
-    let expected = [
-        ("2026-01-21", 29),
-        ("2026-01-23", 26),
-        ("2026-01-24", 88),
-        ("2026-01-28", 93),
-        ("2026-01-29", 51),
-        ("2026-01-30", 123),
-        ("2026-01-31", 15),
-        ("2026-02-03", 27),
-        ("2026-02-04", 12),
-        ("2026-02-05", 59),
-        ("2026-02-06", 87),
-        ("2026-02-07", 91),
-        ("2026-02-10", 88),
-        ("2026-02-11", 30),
-        ("2026-02-12", 9),
-        ("2026-02-13", 26),
-        ("2026-02-14", 32),
-        ("2026-02-17", 50),
-        ("2026-02-18", 6),
-        ("2026-02-19", 18),
-        ("2026-02-20", 28),
-        ("2026-02-21", 18),
-        ("2026-02-24", 10),
-    ];
-    assert_eq!(differences(&plant, &run), counts(&expected));
-    println!("{:?}", first_reasons(&run));
-    assert_eq!(late_sales(&plant, &run), [(7, 10), (10, 10)]);
-    Ok(())
+fn row_01_case_a_keeps_its_plan() -> TestResult {
+    keeps_its_plan(&case_a())
 }
 
-/// One group with two sales and one lot for each day.
-fn group() -> PlantSpec {
-    let mut plant = PlantSpec::new("group", 16);
-    plant.combine_days = 7;
-    plant.station("machine", "main");
-    plant.buy("wire", "main", 3);
-    plant.make("pump", "main", 1, &[("machine", 8)], &[("wire", 2, 0)]);
-    plant.sale("pump", 1, 10);
-    plant.sale("pump", 1, 13);
-    plant
+#[test]
+fn row_01_case_b_keeps_its_plan() -> TestResult {
+    keeps_its_plan(&case_b())
 }
 
-/// Runs a plant with daily plans that release each lot this many days ahead.
-fn run_release(plant: &PlantSpec, release_days: u32) -> TestResult<Followed> {
-    let mut inputs = plant.inputs()?;
-    inputs.settings.policies[0].release_days = Some(release_days);
-    Ok(follow(&inputs, &plant.sale_names())?)
+#[test]
+fn row_01_case_c_keeps_its_plan() -> TestResult {
+    keeps_its_plan(&case_c())
+}
+
+#[test]
+fn row_01_case_c_without_groups_keeps_its_plan() -> TestResult {
+    keeps_its_plan(&case_c_without_groups())
+}
+
+#[test]
+fn row_01_case_d_keeps_its_plan() -> TestResult {
+    keeps_its_plan(&case_d())
 }
 
 /// The first lot is in the window and the second one is not. Both belong to one group, so
 /// both become jobs together, and the next plan has nothing to change.
 #[test]
-#[ignore = "needs the final planner of wrp-66c"]
 fn a_group_keeps_its_plan_with_a_release_seven_days_ahead() -> TestResult {
-    let plant = group();
-    let run = run_release(&plant, 7)?;
-    assert_eq!(differences(&plant, &run), []);
-    assert_eq!(late_sales(&plant, &run), []);
+    keeps_its_plan(&group())
+}
+
+/// The first pump starts on day 11. After that, the motor has its next need after the ring.
+#[test]
+fn row_02_the_motor_of_case_b_keeps_its_later_lots_on_the_same_days() -> TestResult {
+    let run = run(&case_b(), daily(7))?;
+    let motors = |day: usize| -> Vec<_> {
+        let orders = run.days[day].view.planned.iter();
+        let motors = orders.filter(|order| order.place.0 == "motor");
+        let motors = motors.filter(|order| order.release_date > date(20));
+        motors
+            .map(|order| (order.release_date, order.receipt_date))
+            .collect()
+    };
+    let before = motors(9);
+    assert_eq!(before.len(), 4);
+    for day in 10..=16 {
+        assert_eq!(motors(day), before, "day {day}");
+    }
     Ok(())
 }
 
-/// A smaller case of the second fault: the group of needs instead of the order of the items.
-///
-/// Two sales of one pump lie three days apart, and MRP joins the needs of seven days. So it
-/// plans both lots for the first sale. As soon as the first lot is done, the other one is
-/// alone, and MRP plans it for the second sale.
+/// Without the history, MRP forms other groups and lots. So the check can find a difference.
 #[test]
-fn known_fault_the_rest_of_a_group_gets_a_later_day() -> TestResult {
-    let mut plant = group();
-    let run = run_every(&plant, 1)?;
-    assert_eq!(differences(&plant, &run), counts(&[("2026-01-14", 2)]));
-    let found = all_changes(&run.days);
-    let release = &found[0];
-    assert_eq!(release.field, Field::Release);
-    assert_eq!(
-        (release.old.as_str(), release.new.as_str()),
-        ("2026-01-14", "2026-01-17")
-    );
-    assert_eq!(release.reason, Reason::Group);
-
-    // Without groups the plan stays the same.
-    plant.combine_days = 0;
-    let run = run_every(&plant, 1)?;
-    assert_eq!(differences(&plant, &run), []);
-    Ok(())
-}
-
-#[test]
-fn known_fault_case_c_without_groups_still_has_the_item_order() -> TestResult {
-    let mut plant = case_c();
-    plant.combine_days = 0;
-    let run = run_every(&plant, 1)?;
-    let expected = [
-        ("2026-02-06", 38),
-        ("2026-02-07", 41),
-        ("2026-02-10", 49),
-        ("2026-02-13", 14),
-        ("2026-02-17", 34),
-        ("2026-02-20", 29),
-        ("2026-02-21", 4),
-        ("2026-02-24", 22),
-    ];
-    assert_eq!(differences(&plant, &run), counts(&expected));
-    println!("{:?}", first_reasons(&run));
-    // Every later difference follows this first one.
-    let found = all_changes(&run.days);
-    let first = found.iter().find(|row| row.field == Field::Release);
-    assert_eq!(first.map(|row| row.root), Some(Reason::ItemOrder));
+fn the_plan_of_case_c_needs_its_history() -> TestResult {
+    let plant = case_c();
+    let run = run(&plant, daily(7))?;
+    let inputs = plant.inputs()?;
+    let sales = plant.sale_names();
+    let mut different = 0;
+    for ([before, after], input) in run.days.array_windows().zip(&run.inputs[1..]) {
+        let view = |input: &PlanningSnapshot| -> TestResult<PlanView> {
+            let result = plan_compact(input)?;
+            let mut view = view_alone(&inputs, &sales, input.snapshot_date, &result)?;
+            view.released = after.view.released.clone();
+            Ok(view)
+        };
+        let planned = |found: Vec<Change>| found.iter().any(|row| row.field != Field::Priority);
+        assert!(!planned(changes(
+            &before.view,
+            &view(input)?,
+            &after.progress
+        )));
+        let mut without = input.clone();
+        let mut empty = PlanHistory::default();
+        std::mem::swap(without.history.as_mut().ok_or("a history")?, &mut empty);
+        let found = changes(&before.view, &view(&without)?, &after.progress);
+        different += usize::from(planned(found));
+    }
+    assert!(different > 5, "{different}");
     Ok(())
 }
 
@@ -397,24 +276,36 @@ fn values(plan: &PlanView, gone: &BTreeMap<String, String>) -> BTreeMap<String, 
 fn the_check_agrees_with_a_plain_count_of_all_orders() -> TestResult {
     let mut different = 0;
     for plant in [case_c(), case_d()] {
-        let run = run_every(&plant, 1)?;
-        for [before, after] in run.days.array_windows() {
-            let found = changes(&before.view, &after.view, &after.progress);
-            let planned = found.iter().any(|row| row.field != Field::Priority);
-            let old = values(&before.view, &after.progress.released);
-            let new = values(&after.view, &BTreeMap::new());
-            assert_eq!(planned, old != new, "{}", after.view.date);
-            different += usize::from(planned);
+        // Without a release ahead, no job can use the hours of an earlier day, so a lot can
+        // miss its day and the plan changes.
+        for release in [0, 7] {
+            let run = run(&plant, daily(release))?;
+            for [before, after] in run.days.array_windows() {
+                let found = changes(&before.view, &after.view, &after.progress);
+                let planned = found.iter().any(|row| row.field != Field::Priority);
+                let old = values(&before.view, &after.progress.released);
+                let new = values(&after.view, &BTreeMap::new());
+                assert_eq!(planned, old != new, "{}", after.view.date);
+                assert!(!planned || release == 0, "{}", after.view.date);
+                different += usize::from(planned);
+            }
         }
     }
-    assert!(different > 20);
+    assert!(different > 20, "{different}");
     Ok(())
 }
 
 #[test]
 fn a_second_look_at_the_same_plan_finds_nothing() -> TestResult {
     let plant = case_d();
-    let run = run_every(&plant, 7)?;
+    let run = run(
+        &plant,
+        Days {
+            replan: 7,
+            schedule: 7,
+            release: 7,
+        },
+    )?;
     for day in &run.days {
         assert_eq!(changes(&day.view, &day.view, &Progress::default()), []);
     }

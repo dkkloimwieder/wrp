@@ -448,14 +448,13 @@ impl<'a> PlanInput<'a> {
             rows.push(row);
         }
         for (id, transfer) in world.ordered() {
-            // Late goods at the origin delay the departure. MRP must not order again.
-            let receipt_date = transfer.receipt_date.max(today);
+            // Late goods at the origin delay the departure. MRP then expects it today.
             let mut row = self.receipt(
                 SupplyKey::Transfer(*id),
                 id.durable_key(),
                 &transfer.node,
                 transfer.quantity,
-                receipt_date,
+                transfer.receipt_date,
                 self.processing_days(&transfer.node),
             )?;
             row.supply_type = SupplyType::TransferAwaitingDispatch;

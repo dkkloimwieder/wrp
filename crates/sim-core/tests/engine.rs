@@ -362,7 +362,10 @@ fn a_transfer_that_is_later_than_the_clock_does_not_stop_the_run() {
         }
         let sent = run.world.transfers().values().next().unwrap();
         assert_eq!(sent.arrival_at, hour(60, 0));
-        assert!(run.plan_of(3).ordered(&p) > units(0));
+        // The transfer still covers its need, so MRP orders nothing for it.
+        for day in 1..6 {
+            assert_eq!(run.plan_of(day).ordered(&p), units(0));
+        }
     }
 }
 

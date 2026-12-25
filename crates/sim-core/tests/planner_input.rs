@@ -148,9 +148,6 @@ fn a_daily_plan_does_not_make_the_same_goods_twice() {
         let run = plant.run(&Options {
             replan_days: 1,
             max_days_early: -1,
-            // The present MRP does not know that a job with a later expected date still
-            // covers its need. The final planner of wrp-66c does.
-            work_dates: ReleasedWorkDates::Planned,
             ..options
         });
         let finished = run.log.finished.iter().map(|(_, _, job, _)| job);
@@ -244,7 +241,7 @@ fn goods_in_processing_stay_a_supply_until_they_are_usable() {
 }
 
 #[test]
-fn only_an_open_job_of_a_random_plant_has_a_receipt_in_the_past() {
+fn only_a_job_or_an_ordered_transfer_of_a_random_plant_has_a_receipt_in_the_past() {
     let mut open = 0;
     for seed in 0..60 {
         let (plant, mut options) = plant(seed);
@@ -253,10 +250,11 @@ fn only_an_open_job_of_a_random_plant_has_a_receipt_in_the_past() {
         options.events = Some(&events);
         for plan in &plant.run(&options).plans {
             for row in &plan.input.supplies {
-                // MRP ignores any other receipt before its first day.
+                // Work and goods at the origin can be late without a new promise.
                 let job = row.supply_type == SupplyType::WorkOrder;
+                let waits = row.supply_type == SupplyType::TransferAwaitingDispatch;
                 assert!(
-                    job || row.fixed_receipt_date >= Some(plan.input.snapshot_date),
+                    job || waits || row.fixed_receipt_date >= Some(plan.input.snapshot_date),
                     "plant {seed}: {row:?}"
                 );
                 assert!(row.available_date >= row.fixed_receipt_date);

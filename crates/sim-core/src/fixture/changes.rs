@@ -747,6 +747,19 @@ impl<'a> Check<'a> {
                 .collect()
         };
         let (before, after) = (waiting(self.before), waiting(self.after));
+        // Only work that waits in both plans has a place. An equal order that left is no
+        // reason for a new place of another one.
+        let stays: Vec<_> = before
+            .iter()
+            .filter_map(|old| {
+                let partner = self.partners.get(old.id.as_str())?;
+                let new = after.iter().find(|order| order.id == *partner)?;
+                Some((*old, *new))
+            })
+            .collect();
+        let before: Vec<_> = stays.iter().map(|(old, _)| *old).collect();
+        let mut after = after;
+        after.retain(|order| stays.iter().any(|(_, new)| new.id == order.id));
         // The scheduler numbers equal orders of one item, so their place has no meaning.
         let place = |list: &[&OrderView], order: &OrderView| {
             let same = |other: &&OrderView| {
@@ -756,13 +769,9 @@ impl<'a> Check<'a> {
             };
             list.iter().position(same)
         };
-        let mut both: Vec<_> = before
+        let mut both: Vec<_> = stays
             .iter()
-            .filter_map(|old| {
-                let partner = self.partners.get(old.id.as_str())?;
-                let new = after.iter().find(|order| order.id == *partner)?;
-                Some((place(&before, old)?, place(&after, new)?, *old, *new))
-            })
+            .filter_map(|&(old, new)| Some((place(&before, old)?, place(&after, new)?, old, new)))
             .collect();
         both.sort_by_key(|(old, new, ..)| (*old, *new));
         let ranks: Vec<_> = both.iter().map(|(_, new, ..)| *new).collect();

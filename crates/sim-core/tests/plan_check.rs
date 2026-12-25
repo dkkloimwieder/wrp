@@ -434,6 +434,36 @@ fn equal_due_times_need_an_equal_order_too() {
 }
 
 #[test]
+fn an_equal_order_that_ended_changes_no_place() {
+    // Two equal pumps and a gate wait with one due time. The gate has its place between them.
+    let plan = |day: u32, ids: &[&str]| {
+        let mut plan = Plan::new(day);
+        for id in ids {
+            let (item, sale) = match *id {
+                "1" => ("pump", "sale 1"),
+                "2" => ("gate", "sale 2"),
+                _ => ("pump", "sale 3"),
+            };
+            plan.lot(id, item, sale, 5, 10);
+            plan.release();
+        }
+        let mut view = plan.view();
+        view.waiting = ids.iter().map(|id| (*id).to_owned()).collect();
+        view
+    };
+    let ended = Progress {
+        finished: BTreeSet::from(["1".to_owned()]),
+        ..Progress::default()
+    };
+    let before = plan(0, &["1", "2", "3"]);
+    assert_eq!(changes(&before, &plan(1, &["2", "3"]), &ended), []);
+    // The gate and the last pump really changed their places.
+    let found = changes(&before, &plan(1, &["3", "2"]), &ended);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].field, Field::Priority);
+}
+
+#[test]
 fn hours_name_the_order_that_took_them() {
     let sale = |name: &str| User::Sale(name.to_owned());
     // The pump comes first, then the gate. One of them gets the last day.
