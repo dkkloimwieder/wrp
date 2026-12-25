@@ -30,6 +30,7 @@ struct Facts {
     source: String,
     quantity: Decimal,
     dates: Vec<NaiveDate>,
+    due_at: Option<SchedTime>,
     work: String,
 }
 
@@ -68,6 +69,7 @@ fn facts(
         source: source.to_owned(),
         quantity: quantity.normalize(),
         dates: dates.to_vec(),
+        due_at: None,
         work,
     }
 }
@@ -77,20 +79,28 @@ fn of_lot(lot: &PlannedLot) -> Facts {
     let parts = parts.map(|row| (row.node.clone(), row.quantity.normalize(), row.need_date));
     let parts: BTreeSet<_> = parts.collect();
     let work = match lot.due_at {
-        Some(due_at) => format!("{due_at:?} {parts:?} {:?}", lot.booked),
+        Some(_) => format!("{parts:?} {:?}", lot.booked),
         None => String::new(),
     };
     let dates = [lot.release_date, lot.receipt_date];
-    facts(&lot.node, &lot.item_source_id.0, lot.quantity, &dates, work)
+    let row = facts(&lot.node, &lot.item_source_id.0, lot.quantity, &dates, work);
+    Facts {
+        due_at: lot.due_at,
+        ..row
+    }
 }
 
 fn of_job(job: &Job) -> Facts {
     let parts = job.lines.iter();
     let parts = parts.map(|row| (row.node.clone(), row.planned.normalize(), row.need_date));
     let parts: BTreeSet<_> = parts.collect();
-    let work = format!("{:?} {parts:?} {:?}", job.due_at, job.booked);
+    let work = format!("{parts:?} {:?}", job.booked);
     let dates = [job.release_date, job.receipt_date];
-    facts(&job.node, &job.item_source_id.0, job.quantity, &dates, work)
+    let row = facts(&job.node, &job.item_source_id.0, job.quantity, &dates, work);
+    Facts {
+        due_at: Some(job.due_at),
+        ..row
+    }
 }
 
 // Jobs, waiting transfers and purchases. A purchase can go out before its own release date.
@@ -278,8 +288,17 @@ fn two_plans(before: &Plan, after: &Plan, found: &mut Found) {
         .lots
         .iter()
         .filter(|(id, _)| !before.became.contains_key(id));
-    let mut kept: Vec<_> = kept.map(|(_, (_, facts))| facts).collect();
-    let mut new: Vec<_> = after.lots.values().map(|(_, facts)| facts).collect();
+    // A late lot is due at its first need. After the release of other late lots, MRP can give
+    // it another need, so this due time can change.
+    let row = |(_, facts): &(OrderType, Facts)| {
+        let mut facts = facts.clone();
+        if facts.work.contains("days: {}") {
+            facts.due_at = None;
+        }
+        facts
+    };
+    let mut kept: Vec<_> = kept.map(|(_, lot)| row(lot)).collect();
+    let mut new: Vec<_> = after.lots.values().map(row).collect();
     kept.sort();
     new.sort();
     found.compared += kept.len();
