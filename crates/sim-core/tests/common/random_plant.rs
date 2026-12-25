@@ -13,6 +13,16 @@ use super::{HOUR, Options, Plant, PlantBuilder, step, units};
 /// Days of each run.
 pub const DAYS: u32 = 12;
 
+/// Days of the clock. Every order must fit into the shifts until its end.
+///
+/// An order that is too long is an error of the run and not a case for the
+/// tests of the balances. No plan can need more than 4,300 units of one item:
+/// 18 units of sales for each item and site, at most 3.4 parts in a unit and 20 percent
+/// more parts by random use, through three levels. A unit takes at most
+/// 12,000 seconds and the shortest shift has 28,800 seconds, so 1,792 open days are enough.
+/// The rest is for closed days and for the days before the last plan.
+pub const CLOCK_DAYS: u32 = 1_900;
+
 struct Choices(Generator);
 
 impl Choices {
@@ -39,7 +49,7 @@ pub fn plant(seed: u64) -> (Plant, Options<'static>) {
     // The clock moves on some day in half of the cases.
     let change = [None, None, Some(1), Some(-1)][c.below(4) as usize];
     let change = change.map(|step| (1 + c.below(8), step));
-    let mut b = PlantBuilder::with_clock_change(80, change);
+    let mut b = PlantBuilder::with_clock_change(CLOCK_DAYS, change);
     let (closed, cutoff) = (c.some_days(), c.hours(20));
     b.first_site(&closed, cutoff);
     let west = b.item("A").site_location_id;

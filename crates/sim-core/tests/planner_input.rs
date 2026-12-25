@@ -486,6 +486,30 @@ fn work_that_must_not_pause_and_is_longer_than_every_shift_is_an_error() {
 }
 
 #[test]
+fn work_that_can_pause_and_is_longer_than_all_shifts_is_an_error() {
+    // 188 units need 2,256,000 seconds. These are 79 shifts of 28,800 seconds.
+    for (days, fails) in [(78, true), (79, false)] {
+        let mut b = PlantBuilder::new(days);
+        let a = b.item("A");
+        b.station("M1", &a.site_location_id, &[(6 * HOUR, 14 * HOUR)], &[]);
+        let mut long = step(10, "M1", 0, 0);
+        long.run_duration = RunDuration::RatePerHour(decimal("0.3"));
+        b.make(&a, 0, vec![long], &[]);
+        let plant = b.build(Opening {
+            sales: vec![sale("1", &a, 188, 0)],
+            ..Opening::default()
+        });
+        let text = failure(&plant, 1);
+        assert_eq!(text.is_some(), fails, "{days} days: {text:?}");
+        if let Some(text) = text {
+            for part in ["number A", "operation op 10", "2256000 seconds"] {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_job_whose_station_never_opens_again_is_an_error() {
     let mut b = PlantBuilder::new(60);
     let a = b.item("A");

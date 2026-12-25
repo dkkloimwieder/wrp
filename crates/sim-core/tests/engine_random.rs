@@ -6,7 +6,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::random_plant::{DAYS, all_events, plant};
+use common::random_plant::{CLOCK_DAYS, DAYS, all_events, plant};
 use common::{Options, Plant, Run, units};
 use mrp_core::{OrderType, PlannedOrderId, PoolNodeKey, SourceType};
 use proptest::test_runner::Config;
@@ -230,17 +230,33 @@ fn row_25_without_events_every_operation_follows_its_schedule() {
     assert!(operations > 2_000 && transfers > 200 && across > 100 && ships > 500);
 }
 
+fn check_random_events(seed: u64) {
+    let (plant, mut options) = plant(seed);
+    let events = events(seed);
+    options.events = Some(&events);
+    let run = plant.run(&options);
+    check_balances(&plant, &run);
+    check_work(&run);
+}
+
+/// These plants have an order or an open job with more work than 80 days of shifts.
+#[test]
+fn row_29_random_events_keep_the_balance_with_very_long_orders() {
+    for seed in [
+        5_579_031_812_311_897_217,
+        14_796_582_288_819_141_993,
+        685_251_639_490_393_795,
+    ] {
+        check_random_events(seed);
+    }
+}
+
 proptest! {
     #![proptest_config(Config::with_cases(150))]
 
     #[test]
     fn row_29_random_events_keep_the_balance_of_every_run(seed in any::<u64>()) {
-        let (plant, mut options) = plant(seed);
-        let events = events(seed);
-        options.events = Some(&events);
-        let run = plant.run(&options);
-        check_balances(&plant, &run);
-        check_work(&run);
+        check_random_events(seed);
     }
 }
 
@@ -308,9 +324,10 @@ fn delays_past_the_clock_do_not_stop_a_run() {
         likely: Decimal::ONE,
         high: units(high),
     };
-    // The clock has 80 days. The second case has the limits of the settings.
+    // About twice the days of the clock, and the limits of the settings.
+    let days = i64::from(CLOCK_DAYS);
     let mut endless = 0;
-    for (days, hours) in [(150, 4_000), (100_000, 100_000)] {
+    for (days, hours) in [(2 * days, 48 * days), (100_000, 100_000)] {
         let mut settings = all_events();
         for late in [&mut settings.late_purchases, &mut settings.late_transfers] {
             late.as_mut().unwrap().days = up_to(days);
