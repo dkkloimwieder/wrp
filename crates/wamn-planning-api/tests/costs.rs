@@ -357,10 +357,10 @@ async fn only_a_make_source_accepts_a_standard_lot(pool: PgPool) -> Result<()> {
         let path = format!("/api/catalog/item-source/{}", text(&source, "id"));
         assert_eq!(source["standard_lot_qty"], Value::Null);
         let mut row = source.clone();
-        row["standard_lot_qty"] = json!("12.5");
+        row["standard_lot_qty"] = json!("12");
         if source["source_type"] == "make" {
             let saved = put(&pool, &path, row.clone(), 200).await?;
-            assert_eq!(saved["standard_lot_qty"], "12.5");
+            assert_eq!(saved["standard_lot_qty"], "12");
             for value in [json!("0"), json!("-1"), json!("NaN"), json!(5)] {
                 row["standard_lot_qty"] = value;
                 names(

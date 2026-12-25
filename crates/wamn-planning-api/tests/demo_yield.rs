@@ -30,6 +30,8 @@ async fn the_default_values_do_not_change_the_catalog(pool: PgPool) -> Result<()
     assert!(!plain.contains("yield_pct"));
     assert!(!plain.contains("scrap_allowance_rate"));
     assert!(!plain.contains("order_multiple"));
+    let units = &serde_json::from_str::<Value>(&plain)?["unit_of_measure_type"];
+    assert_eq!(units[0]["whole_units"], true);
     for query in [
         "&yield_pct=100",
         "&scrap_allowance_pct=0",
@@ -42,7 +44,7 @@ async fn the_default_values_do_not_change_the_catalog(pool: PgPool) -> Result<()
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn each_parameter_changes_only_its_field_and_the_multiple(pool: PgPool) -> Result<()> {
+async fn each_parameter_changes_only_its_field(pool: PgPool) -> Result<()> {
     let plain = catalog(&pool, "?sites=2&max_order_factor=5").await?;
     for (query, percent, rate) in [
         ("&yield_pct=95", Some("95"), None),
@@ -58,7 +60,7 @@ async fn each_parameter_changes_only_its_field_and_the_multiple(pool: PgPool) ->
         for source in rows(&mut data, "item_source")? {
             let make = source["source_type"] == "make";
             let row = source.as_object_mut().context("source")?;
-            assert_eq!(row.remove("order_multiple"), Some(json!("1")), "{query}");
+            assert!(!row.contains_key("order_multiple"), "{query}");
             let expected = percent.filter(|_| make).map(|value| json!(value));
             assert_eq!(row.remove("yield_pct"), expected, "{query}");
             made += usize::from(make);
@@ -99,7 +101,7 @@ async fn a_wrong_percentage_is_refused(pool: PgPool) -> Result<()> {
     Ok(())
 }
 
-/// Percentages without whole lots would start parts of units.
+/// The unit type has whole units, so MRP rounds each start up and its good units down.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_plan_of_the_catalog_starts_whole_units(pool: PgPool) -> Result<()> {
     let post = async |path: &str, body: &str| {
@@ -123,16 +125,17 @@ async fn a_plan_of_the_catalog_starts_whole_units(pool: PgPool) -> Result<()> {
         r#"{"snapshot_at":"2026-01-05T00:00:00Z","horizon_days":200}"#,
     )
     .await?;
-    let (work, parts, scrapped): (i64, i64, i64) = sqlx::query_as(
+    let (work, fractions, covered, more): (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT count(*) FILTER (WHERE order_type = 'work'),
-                count(*) FILTER (WHERE start_qty <> trunc(start_qty)),
-                count(*) FILTER (WHERE order_type = 'work' AND quantity = start_qty * 0.95)
+                count(*) FILTER (WHERE start_qty <> trunc(start_qty) OR quantity <> trunc(quantity)),
+                count(*) FILTER (WHERE order_type = 'work' AND quantity = floor(start_qty * 0.95)),
+                (SELECT count(*) FROM mrp_requirement WHERE required_qty <> trunc(required_qty))
          FROM mrp_planned_order",
     )
     .fetch_one(&pool)
     .await?;
     assert!(work > 50, "{work}");
-    assert_eq!(parts, 0);
-    assert_eq!(scrapped, work);
+    assert_eq!((fractions, more), (0, 0));
+    assert_eq!(covered, work);
     Ok(())
 }

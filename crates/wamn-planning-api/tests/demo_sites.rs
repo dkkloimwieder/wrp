@@ -75,12 +75,13 @@ fn bought_at_second(made: &BTreeSet<String>) -> Result<BTreeSet<String>> {
 #[sqlx::test(migrations = "../../migrations")]
 async fn one_site_leaves_the_catalog_unchanged(pool: PgPool) -> Result<()> {
     let body = catalog(&pool, "").await?;
-    // The costs came later. Without them, the answer is still the same.
+    // The costs and the whole units came later. Without them, the answer is still the same.
     let mut data: Value = serde_json::from_str(&body)?;
     for (table, fields) in [
         ("item", &["unit_cost"][..]),
         ("item_source", &["standard_lot_qty"]),
         ("work_center", &["labor_rate", "overhead_rate"]),
+        ("unit_of_measure_type", &["whole_units"]),
     ] {
         for row in data[table].as_array_mut().context("rows")? {
             let row = row.as_object_mut().context("row")?;

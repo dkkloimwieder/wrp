@@ -38,12 +38,6 @@ struct Losses {
     scrap_allowance_rate: Option<Decimal>,
 }
 
-impl Losses {
-    fn used(&self) -> bool {
-        self.yield_pct.is_some() || self.scrap_allowance_rate.is_some()
-    }
-}
-
 #[derive(Deserialize)]
 struct Item {
     number: String,
@@ -119,11 +113,7 @@ fn document(max_order_factor: u32, two_sites: bool, losses: &Losses) -> Result<V
     };
 
     let mut tables = BTreeMap::<&str, Vec<Value>>::new();
-    let mut add = |table: &'static str, mut row: Value| {
-        // With losses, a lot could start a part of a unit.
-        if table == "item_source" && losses.used() {
-            row["order_multiple"] = json!("1");
-        }
+    let mut add = |table: &'static str, row: Value| {
         tables.entry(table).or_default().push(row);
     };
     add(
@@ -143,7 +133,7 @@ fn document(max_order_factor: u32, two_sites: bool, losses: &Losses) -> Result<V
     }
     add(
         "unit_of_measure_type",
-        json!({"code":FAMILY,"name":"Count"}),
+        json!({"code":FAMILY,"name":"Count","whole_units":true}),
     );
     add(
         "unit_of_measure",

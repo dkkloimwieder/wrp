@@ -54,7 +54,8 @@ BEGIN
     VALUES (buyer, 'DEMO-C', 'Pump Service', (SELECT id FROM customer_type WHERE code = 'standard'),
             (SELECT id FROM customer_status WHERE code = 'active'));
 
-    INSERT INTO unit_of_measure_type (id, code, name) VALUES (family, 'DEMO-COUNT', 'Count');
+    INSERT INTO unit_of_measure_type (id, code, name, whole_units)
+    VALUES (family, 'DEMO-COUNT', 'Count', true);
     INSERT INTO unit_of_measure (id, uom_type_id, code, name, base, conversion_rate)
     VALUES (each_unit, family, 'DEMO-EA', 'Each', true, 1);
     INSERT INTO item (id, number, name, uom_type_id, stock_uom_id, type_id, status_id)

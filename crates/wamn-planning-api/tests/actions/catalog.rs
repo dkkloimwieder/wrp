@@ -58,6 +58,10 @@ async fn inputs(pool: &PgPool) -> Result<(Value, Value, Value)> {
 #[sqlx::test(migrations = "../../migrations")]
 async fn complete_rows_create_replace_and_delete(pool: PgPool) -> Result<()> {
     let (mut p, _, mut buy) = inputs(&pool).await?;
+    // The test also checks how the answer writes a fraction.
+    sqlx::query("UPDATE unit_of_measure_type SET whole_units=false")
+        .execute(&pool)
+        .await?;
     p["item_id"] = buy["item_id"].clone();
     let path = policy(&p["item_id"], &p["site_location_id"])?;
     invalid(&pool, &path, &p, "planning_method").await?;

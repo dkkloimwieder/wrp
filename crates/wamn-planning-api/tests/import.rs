@@ -475,9 +475,9 @@ async fn old_work_order_documents_need_no_units_started(pool: PgPool) -> Result<
         assert_eq!(saved, pair(value, value));
     }
     // A lot with its own yield keeps the units started.
-    let both = json!({"quantity":"100.7","start_qty":"106"});
-    assert_eq!(job(&pool, both).await?, pair("100.7", "106"));
-    for value in ["100.7", "90"] {
+    let both = json!({"quantity":"100","start_qty":"106"});
+    assert_eq!(job(&pool, both).await?, pair("100", "106"));
+    for value in ["100", "90"] {
         let saved = job(&pool, json!({"quantity":value})).await?;
         assert_eq!(saved, pair(value, "106"));
     }

@@ -35,7 +35,8 @@ async fn upload(pool: &PgPool, file: &str, status: u16) -> Result<Value> {
 async fn uploading_the_export_leaves_every_forecast_unchanged(pool: PgPool) -> Result<()> {
     seed::load(&pool, "2026-01-05".parse()?).await?;
     sqlx::raw_sql(
-        "UPDATE demand_pool SET number='DEFAULT' WHERE is_default;
+        "UPDATE unit_of_measure_type SET whole_units=false;
+         UPDATE demand_pool SET number='DEFAULT' WHERE is_default;
          INSERT INTO demand_pool (number,name,type_id,status_id)
          SELECT 'OTHER','Other',type_id,status_id FROM demand_pool;
          INSERT INTO demand_forecast
@@ -159,6 +160,17 @@ async fn all_errors_name_the_file_lines_and_nothing_changes(pool: PgPool) -> Res
 async fn a_byte_order_mark_and_reordered_columns_are_accepted(pool: PgPool) -> Result<()> {
     seed::load(&pool, "2026-01-05".parse()?).await?;
     let file = "\u{feff}quantity,scenario,bucket_date,site_location,item,uom\r\n1.25, high ,2026-02-02,DC,PUMP,\r\n";
+    let refused = upload(&pool, file, 422).await?;
+    assert_eq!(
+        refused["errors"],
+        json!([{
+            "line":2,"field":"quantity",
+            "message":"Forecast PUMP at DC for 2026-02-02, scenario  high  has 1.25 DEMO-EA, but item PUMP has whole units."
+        }])
+    );
+    sqlx::query("UPDATE unit_of_measure_type SET whole_units=false")
+        .execute(&pool)
+        .await?;
     assert_eq!(
         upload(&pool, file, 200).await?,
         json!({"demand_forecast":{"inserted":1,"updated":0}})
