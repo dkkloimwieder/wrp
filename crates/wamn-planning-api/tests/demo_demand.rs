@@ -887,3 +887,44 @@ async fn an_unusable_make_source_still_hides_the_transfer(pool: PgPool) -> Resul
     assert_eq!(doc["sales_order_line"][0]["item"], "PUMP");
     Ok(())
 }
+
+/// The digests come from the answers before the generator moved to the simulation.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_demo_catalog_keeps_its_demand(pool: PgPool) -> Result<()> {
+    let catalog = common::request(&pool, "GET", "/api/demo/catalog?sites=2", "", b"").await?;
+    assert_eq!(catalog.status, 200);
+    import(&pool, &serde_json::from_str(&catalog.body)?).await?;
+    let mut found = Vec::new();
+    for body in [
+        json!({"site":"D10-SITE","start_date":"2026-01-05"}),
+        json!({"site":"D10-SITE","start_date":"2026-01-05","min_days":30,"days_per_level":2,
+            "sales_days":90,"orders":700,"lines_per_order":3,"items":400,"min_levels":2,
+            "min_qty":1,"max_qty":10,"forecast_percent":90,"seed":7,"prefix":"SIM"}),
+        json!({"site":"D10-SITE-2","start_date":"2026-01-05","sales_days":120,"orders":250,
+            "items":50,"min_qty":1,"max_qty":10,"forecast_weeks":0,"seed":3}),
+    ] {
+        let answer = post(&pool, "/api/demo/demand", &body, 200).await?;
+        let digest: String = sqlx::query_scalar("SELECT encode(sha256($1),'hex')")
+            .bind(answer.as_bytes())
+            .fetch_one(&pool)
+            .await?;
+        found.push((answer.len(), digest));
+    }
+    let expected = [
+        (
+            28_026,
+            "69d9cf7a774d065f8bc2453cd48fb6479491bf01c837cfb23e46fbe4a8ed4178",
+        ),
+        (
+            1_335_014,
+            "cf2f30107e896a4f70b2e8e198f5ed0e2f48e5ee5bfdbcd9a4304f59ef0a35bf",
+        ),
+        (
+            94_667,
+            "065b2dd852b96a23bb2b0442ad7fd0acee1076115b38a67788b1361fa24c2882",
+        ),
+    ];
+    let expected = expected.map(|(length, digest)| (length, digest.to_owned()));
+    assert_eq!(found, expected);
+    Ok(())
+}
