@@ -1,13 +1,15 @@
-//! Values of each day, week and sales line for charts.
+//! Values of each day, sales line and item for charts.
 //!
 //! A [ChartPlan] says before the first trial what every trial records. The
 //! rows have one value for each trial, in the order of the trials. So a reader
 //! can calculate each statistic from the trials and never from another
-//! statistic. Fixed limits keep the rows and the memory small.
+//! statistic. Fixed limits keep the rows and the memory small. Above most of them, the
+//! run has fewer charts. But every run has the stock of every item on every day, so a run
+//! with too much of it cannot start.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-use chrono::{Datelike, Days, NaiveDate};
+use chrono::NaiveDate;
 use mrp_core::ExtKey;
 use rust_decimal::Decimal;
 use sched_core::SchedTime;
@@ -17,6 +19,7 @@ use crate::basis::{CostBasis, Period, Place, per, plus, times};
 use crate::calendar::SimClock;
 use crate::input::Case;
 use crate::result::round_stored;
+use crate::settings::{FaultCode, SettingFault};
 use crate::stats::{Holdings, LineEnd};
 use crate::stock::add;
 use crate::world::OpenSale;
@@ -34,10 +37,12 @@ const MAX_SITE_VALUES: usize = 300_000;
 const MAX_LINE_ROWS: usize = 100_000;
 /// Most results of a sales line in all cases and trials.
 const MAX_LINE_VALUES: usize = 4_000_000;
-/// Most rows of [Charts::item_stock].
-const MAX_STOCK_ROWS: usize = 50_000;
-/// Most weeks of an item at a site in all cases and trials.
-const MAX_STOCK_VALUES: usize = 2_000_000;
+/// Most values of [Charts::item_stock]: item-sites * days * cases * trials.
+///
+/// One value needs 20 bytes of memory until the end of the run. So the largest run needs
+/// 800 MB for them. 10,000 items at one site with 90 days, 2 policies and 20 trials have
+/// 36 million values.
+pub const MAX_STOCK_VALUES: usize = 40_000_000;
 
 /// The order and the customer of a sales line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +65,7 @@ pub struct Charts {
     pub site_days: Vec<SiteDayRow>,
     /// One row for each case and sales line with a need date in the counted days.
     pub lines: Vec<LineRow>,
-    /// One row for each case, recorded item, site and calendar week.
+    /// One row for each case, item and site, also for an item without stock.
     pub item_stock: Vec<StockRow>,
 }
 
@@ -166,9 +171,10 @@ pub enum LineResult {
     },
 }
 
-/// Usable units of one item at one site in one week, with one element for each trial.
+/// Usable units of one item at one site on every counted day of one case.
 ///
-/// The field names are the column names of `sim_item_stock`.
+/// The lists of the values have the trials of the first day, then those of the second day.
+/// The field names are the column names of `sim_item_daily`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StockRow {
     /// The number of the policy, from 1.
@@ -179,15 +185,18 @@ pub struct StockRow {
     pub item_id: ExtKey,
     /// The site.
     pub site_location_id: ExtKey,
-    /// The Monday of the calendar week.
-    pub week: NaiveDate,
-    /// Counted seconds of the week.
-    pub seconds: u32,
+    /// The first counted day. The other days follow without a gap.
+    pub first_day: NaiveDate,
+    /// Counted length of each local day.
+    pub seconds: Vec<u32>,
     /// Standard cost of one unit, not rounded.
     pub standard_cost: Decimal,
-    /// Average units in all demand pools.
-    pub quantity: Vec<Decimal>,
-    /// Seconds of the week without a usable unit.
+    /// Units in all demand pools, each multiplied by its seconds in stock.
+    ///
+    /// The average of a day, of a week or of the run is the sum of its values divided by its
+    /// seconds. So a longer average has no error from rounded days.
+    pub unit_seconds: Vec<Decimal>,
+    /// Seconds without a usable unit.
     pub empty_seconds: Vec<u32>,
 }
 
@@ -200,7 +209,7 @@ pub struct TrialCharts {
     pub site_days: Vec<SiteDayValues>,
     /// One entry for each counted sales line.
     pub lines: Vec<LineResult>,
-    /// The weeks of one recorded item and site after those of the other.
+    /// The days of one item and site after those of the other.
     pub item_stock: Vec<StockValues>,
 }
 
@@ -229,11 +238,11 @@ pub struct SiteDayValues {
     pub shipped_value: Decimal,
 }
 
-/// Values of one item at one site in one week and trial. The names are those of [StockRow].
+/// Values of one item at one site on one day and trial. The names are those of [StockRow].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[expect(missing_docs, reason = "StockRow explains the same names")]
 pub struct StockValues {
-    pub quantity: Decimal,
+    pub unit_seconds: Decimal,
     pub empty_seconds: u32,
 }
 
@@ -246,19 +255,15 @@ pub struct ChartInput<'a> {
     pub basis: &'a CostBasis,
     /// Number of trials of each case.
     pub trials: u32,
-    /// Each case with its sales. The lines of a case come from its own sales, and
-    /// the choice of items from those of the first.
+    /// Each case with its sales.
     pub cases: Vec<(Case, &'a [OpenSale])>,
     /// Order and customer of each sales line.
     pub owners: &'a BTreeMap<ExtKey, SalesLineOwner>,
-    /// Items whose stock comes first, in this order.
-    pub stock_items: Vec<ExtKey>,
 }
 
-/// A part of the counted time.
+/// A counted day.
 #[derive(Debug, Clone, Copy)]
-struct Span {
-    /// The day, or the Monday of the week.
+struct Day {
     date: NaiveDate,
     seconds: u32,
 }
@@ -272,10 +277,10 @@ pub struct ChartPlan {
     trials: usize,
     // The factory can work on after these days. Only their values count.
     period: Period,
-    days: Vec<Span>,
+    days: Vec<Day>,
     day_ends: Vec<SchedTime>,
-    weeks: Vec<Span>,
-    week_ends: Vec<SchedTime>,
+    // Whether the trials record the days of the factory. False above the limits.
+    has_days: bool,
     // Recorded sites, and the number of the site of each place of the basis.
     sites: Vec<ExtKey>,
     site_of: Vec<usize>,
@@ -283,9 +288,6 @@ pub struct ChartPlan {
     has_lines: bool,
     // One list for each case, sorted by line, until the rows leave the plan.
     lines: Vec<Vec<LineRow>>,
-    // Recorded places of the basis, and the number of each place in this list.
-    places: Vec<usize>,
-    numbers: Vec<Option<usize>>,
     warnings: Vec<String>,
 }
 
@@ -293,27 +295,17 @@ fn seconds(from: SchedTime, until: SchedTime) -> Result<u32, SimError> {
     u32::try_from(until.0 - from.0).map_err(|_| error::invalid_clock("a day has no length"))
 }
 
-/// Returns the Monday of the week of a date.
-fn monday(date: NaiveDate) -> NaiveDate {
-    let days = date.weekday().num_days_from_monday();
-    // Only the first days of the calendar of chrono have no Monday.
-    date.checked_sub_days(Days::new(days.into()))
-        .unwrap_or(date)
-}
-
 impl ChartPlan {
-    /// Chooses the days, sites, sales lines and items within the limits.
+    /// Chooses the days, sites and sales lines within the limits, and every item.
     ///
-    /// Above a limit, the plan has only a warning and never builds the rows.
-    ///
-    /// An item is recorded at all its sites or not at all. The given items come
-    /// first. The items with counted sales follow, the highest sales value
-    /// first. The choice stops at the first item that does not fit.
+    /// Above a limit of the days, the sites or the sales lines, the plan has only a warning
+    /// and never builds the rows.
     ///
     /// # Errors
     ///
-    /// Returns invalid start data if a recorded sales line has no owner. Also
-    /// fails if the clock does not contain the counted days or if a sum is too
+    /// Returns invalid settings if the stock of all items has more than
+    /// [MAX_STOCK_VALUES] values, and invalid start data if a recorded sales line has no
+    /// owner. Also fails if the clock does not contain the counted days or if a sum is too
     /// large.
     pub fn new(input: &ChartInput<'_>) -> Result<Self, SimError> {
         let period = input.basis.period();
@@ -325,17 +317,15 @@ impl ChartPlan {
             period,
             days: Vec::new(),
             day_ends: Vec::new(),
-            weeks: Vec::new(),
-            week_ends: Vec::new(),
+            has_days: false,
             sites: Vec::new(),
             site_of: Vec::new(),
             has_lines: false,
             lines: vec![Vec::new(); cases],
-            places: Vec::new(),
-            numbers: Vec::new(),
             warnings: Vec::new(),
         };
-        plan.cut(input.clock, input.basis)?;
+        plan.cut(input.clock)?;
+        check_stock(input.basis.places().len(), plan.days.len(), cases, trials)?;
 
         // Count first. The rows of many cases need much memory.
         let rows = input.cases.iter().map(|(_, sales)| {
@@ -356,51 +346,31 @@ impl ChartPlan {
                 .collect::<Result<_, _>>()?;
         }
 
-        plan.choose_items(input)?;
-
         let rows = plan.days.len().saturating_mul(cases);
         let values = rows.saturating_mul(trials);
         if let Some(limit) = exceeded(rows, values, MAX_DAY_ROWS, MAX_DAY_VALUES) {
             plan.warnings.push(format!(
                 "The charts have no values by day or site, because the days of all policies need {limit}."
             ));
-            plan.days.clear();
-            plan.day_ends.clear();
         } else {
+            plan.has_days = true;
             plan.choose_sites(input.basis);
         }
         Ok(plan)
     }
 
-    // Fills the days and weeks. A week can begin before the counted time or end after it.
-    fn cut(&mut self, clock: &SimClock, basis: &CostBasis) -> Result<(), SimError> {
-        let period = basis.period();
-        let mut from = period.counted_from();
-        let mut date = period.first_date();
-        while date < period.end_date() {
+    fn cut(&mut self, clock: &SimClock) -> Result<(), SimError> {
+        let mut from = self.period.counted_from();
+        let mut date = self.period.first_date();
+        while date < self.period.end_date() {
             let next = date.succ_opt();
             let next = next.ok_or_else(|| error::outside_clock("the end of the run"))?;
             let until = clock.day(next)?.first_midnight_at;
-            let length = seconds(from, until)?;
-            self.days.push(Span {
+            self.days.push(Day {
                 date,
-                seconds: length,
+                seconds: seconds(from, until)?,
             });
             self.day_ends.push(until);
-            let week = monday(date);
-            match (self.weeks.last_mut(), self.week_ends.last_mut()) {
-                (Some(last), Some(end)) if last.date == week => {
-                    last.seconds += length;
-                    *end = until;
-                }
-                _ => {
-                    self.weeks.push(Span {
-                        date: week,
-                        seconds: length,
-                    });
-                    self.week_ends.push(until);
-                }
-            }
             (from, date) = (until, next);
         }
         Ok(())
@@ -428,90 +398,6 @@ impl ChartPlan {
         self.sites = sites;
     }
 
-    fn choose_items(&mut self, input: &ChartInput<'_>) -> Result<(), SimError> {
-        let basis = input.basis;
-        let period = basis.period();
-        // One choice for the run, from the sales of the first case.
-        let mut sold = BTreeMap::<&ExtKey, Vec<(usize, Decimal)>>::new();
-        let first = input.cases.first();
-        for sale in first.map_or(&[][..], |(_, sales)| sales) {
-            if !period.contains_date(sale.need_date) {
-                continue;
-            }
-            // An item without a cost never has stock.
-            if let Ok(place) = basis.position(&sale.node) {
-                let sales = sold.entry(&sale.node.item_id).or_default();
-                sales.push((place, sale.quantity));
-            }
-        }
-        let mut by_value = Vec::with_capacity(sold.len());
-        for (item, sales) in &mut sold {
-            // A sum can round its last digit. Sorted sales always round in the same way.
-            sales.sort_unstable();
-            let mut sum = Decimal::ZERO;
-            for (place, quantity) in sales {
-                let value = times(*quantity, basis.places()[*place].standard)?;
-                sum = plus(sum, value)?;
-            }
-            by_value.push((sum, *item));
-        }
-        by_value.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
-
-        let mut chosen = BTreeSet::new();
-        let mut limit = None;
-        let items = input.stock_items.iter();
-        for item in items.chain(by_value.iter().map(|(_, item)| *item)) {
-            let places = basis.places_of(item);
-            if places.len() == 0 || chosen.contains(item) {
-                continue;
-            }
-            let count = self.places.len() + places.len();
-            let rows = count
-                .saturating_mul(self.weeks.len())
-                .saturating_mul(self.cases.len());
-            let values = rows.saturating_mul(self.trials);
-            limit = exceeded(rows, values, MAX_STOCK_ROWS, MAX_STOCK_VALUES);
-            if limit.is_some() {
-                break;
-            }
-            self.places.extend(places);
-            chosen.insert(item);
-        }
-        if let Some(limit) = limit {
-            let count = |items: &mut dyn Iterator<Item = &ExtKey>| {
-                items.filter(|item| chosen.contains(item)).count()
-            };
-            let with_sales = format!(
-                "{} of {} items with sales",
-                count(&mut sold.keys().copied()),
-                sold.len()
-            );
-            let listed = input.stock_items.iter();
-            let listed: BTreeSet<_> = listed.filter(|id| basis.places_of(id).len() > 0).collect();
-            let found = count(&mut listed.iter().copied());
-            let listed = if found < listed.len() {
-                format!("{found} of {} chosen items and ", listed.len())
-            } else {
-                String::new()
-            };
-            self.warnings.push(format!(
-                "The stock history has {listed}{with_sales}, because the next item needs {limit}."
-            ));
-        }
-        // The order of the rows does not depend on the sales.
-        self.places.sort_unstable();
-        self.numbers = vec![None; basis.places().len()];
-        for (number, place) in self.places.iter().enumerate() {
-            self.numbers[*place] = Some(number);
-        }
-        Ok(())
-    }
-
-    /// Adds a sentence for the user.
-    pub(crate) fn warn(&mut self, warning: String) {
-        self.warnings.push(warning);
-    }
-
     /// Returns what the charts leave out, as sentences for the user.
     #[must_use]
     pub fn warnings(&self) -> &[String] {
@@ -529,8 +415,9 @@ impl ChartPlan {
             .collect()
     }
 
+    /// Returns the end of each day that the trials record for the factory.
     pub(crate) fn day_ends(&self) -> &[SchedTime] {
-        &self.day_ends
+        if self.has_days { &self.day_ends } else { &[] }
     }
 
     /// Returns the rows of each case with an empty value for each trial.
@@ -559,7 +446,8 @@ impl ChartPlan {
     fn rows(&self, basis: &CostBasis, case: Case, mut lines: Vec<LineRow>) -> Charts {
         let (policy_number, condition_number) = case.numbers();
         let empty = || vec![Decimal::ZERO; self.trials];
-        let days = self.days.iter().map(|day| DayRow {
+        let days = self.days.iter().filter(|_| self.has_days);
+        let days = days.map(|day| DayRow {
             policy_number,
             condition_number,
             day: day.date,
@@ -590,18 +478,18 @@ impl ChartPlan {
         for line in &mut lines {
             line.results = vec![LineResult::Shipped { days_late: 0 }; self.trials];
         }
-        let item_stock = self.places.iter().flat_map(|place| {
-            let place = &basis.places()[*place];
-            self.weeks.iter().map(move |week| StockRow {
+        let values = self.days.len() * self.trials;
+        let item_stock = self.days.first().into_iter().flat_map(|first| {
+            basis.places().iter().map(move |place| StockRow {
                 policy_number,
                 condition_number,
                 item_id: place.node.item_id.clone(),
                 site_location_id: place.node.site_location_id.clone(),
-                week: week.date,
-                seconds: week.seconds,
+                first_day: first.date,
+                seconds: self.days.iter().map(|day| day.seconds).collect(),
                 standard_cost: place.standard,
-                quantity: empty(),
-                empty_seconds: vec![0; self.trials],
+                unit_seconds: vec![Decimal::ZERO; values],
+                empty_seconds: vec![0; values],
             })
         });
         Charts {
@@ -611,6 +499,24 @@ impl ChartPlan {
             item_stock: item_stock.collect(),
         }
     }
+}
+
+/// Refuses a run whose stock of all items is too large to store.
+fn check_stock(places: usize, days: usize, cases: usize, trials: usize) -> Result<(), SimError> {
+    let factors = [places, days, cases, trials];
+    let values = factors.into_iter().fold(1, usize::saturating_mul);
+    if values <= MAX_STOCK_VALUES {
+        return Ok(());
+    }
+    // The path names the value that can correct the fault.
+    let field = if trials > 1 { "trials" } else { "days" };
+    Err(error::invalid_settings(vec![SettingFault {
+        code: FaultCode::TooManyValues,
+        field: field.to_owned(),
+        message: format!(
+            "gives {places} items at sites * {days} days * {cases} cases * {trials} trials = {values} values of the daily stock. The limit is {MAX_STOCK_VALUES}. Reduce the trials, the days, the policies or the conditions."
+        ),
+    }]))
 }
 
 // Describes the first limit that the numbers exceed.
@@ -682,7 +588,7 @@ impl Charts {
                 self.days.len(),
                 self.site_days.len(),
                 self.lines.len(),
-                self.item_stock.len()
+                self.item_stock.iter().map(|row| row.seconds.len()).sum()
             ),
             (
                 values.days.len(),
@@ -690,7 +596,7 @@ impl Charts {
                 values.lines.len(),
                 values.item_stock.len()
             ),
-            "trial {} recorded other days, sites, lines or weeks than the plan",
+            "trial {} recorded other days, sites, lines or items than the plan",
             trial + 1
         );
         for (row, day) in self.days.iter_mut().zip(values.days) {
@@ -713,9 +619,15 @@ impl Charts {
         for (row, result) in self.lines.iter_mut().zip(values.lines) {
             row.results[trial] = result;
         }
-        for (row, week) in self.item_stock.iter_mut().zip(values.item_stock) {
-            row.quantity[trial] = week.quantity;
-            row.empty_seconds[trial] = week.empty_seconds;
+        let mut values = values.item_stock.into_iter();
+        for row in &mut self.item_stock {
+            let days = row.seconds.len();
+            let trials = row.unit_seconds.len() / days;
+            for (day, values) in values.by_ref().take(days).enumerate() {
+                // The column has no fixed scale, so equal values must look equal there.
+                row.unit_seconds[day * trials + trial] = values.unit_seconds.normalize();
+                row.empty_seconds[day * trials + trial] = values.empty_seconds;
+            }
         }
     }
 
@@ -728,22 +640,22 @@ impl Charts {
     }
 }
 
-/// The last change of a value, and the day or week that contains it.
+/// The last change of a value, and the day that contains it.
 #[derive(Debug, Clone, Copy)]
 struct Cursor {
     since: SchedTime,
-    span: usize,
+    day: usize,
 }
 
 impl Cursor {
     const START: Self = Self {
         since: SchedTime(0),
-        span: 0,
+        day: 0,
     };
 
-    /// Cuts the counted time since the last change at the end of each span.
+    /// Cuts the counted time since the last change at the end of each day.
     ///
-    /// `add` gets the number of the span and the seconds.
+    /// `add` gets the number of the day and the seconds.
     fn move_to(
         &mut self,
         now: SchedTime,
@@ -754,25 +666,17 @@ impl Cursor {
         let mut from = self.since.max(counted_from);
         self.since = now;
         while from < now
-            && let Some(end) = ends.get(self.span)
+            && let Some(end) = ends.get(self.day)
         {
             let until = now.min(*end);
-            add(self.span, seconds(from, until)?)?;
+            add(self.day, seconds(from, until)?)?;
             if until == *end {
-                self.span += 1;
+                self.day += 1;
             }
             from = until;
         }
         Ok(())
     }
-}
-
-/// The weeks of one recorded item at one site.
-#[derive(Debug)]
-struct ItemTrack {
-    cursor: Cursor,
-    // Units times seconds until the end of the trial.
-    weeks: Vec<StockValues>,
 }
 
 /// The days of one recorded site.
@@ -792,16 +696,16 @@ struct SiteTrack {
 #[derive(Debug)]
 pub(crate) struct Recorder<'a> {
     plan: &'a ChartPlan,
-    items: Vec<ItemTrack>,
+    // One entry for each place of the basis.
+    items: Vec<Cursor>,
+    // The days of one place after those of the other.
+    stock: Vec<StockValues>,
     sites: Vec<SiteTrack>,
 }
 
 impl<'a> Recorder<'a> {
-    pub(crate) fn new(plan: &'a ChartPlan) -> Self {
-        let item = |_: &usize| ItemTrack {
-            cursor: Cursor::START,
-            weeks: vec![StockValues::default(); plan.weeks.len()],
-        };
+    /// Starts a trial with this number of places in the basis.
+    pub(crate) fn new(plan: &'a ChartPlan, places: usize) -> Self {
         let site = |_: &ExtKey| SiteTrack {
             cursor: Cursor::START,
             value: Decimal::ZERO,
@@ -809,7 +713,8 @@ impl<'a> Recorder<'a> {
         };
         Self {
             plan,
-            items: plan.places.iter().map(item).collect(),
+            items: vec![Cursor::START; places],
+            stock: vec![StockValues::default(); places * plan.days.len()],
             sites: plan.sites.iter().map(site).collect(),
         }
     }
@@ -824,9 +729,7 @@ impl<'a> Recorder<'a> {
         change: Decimal,
         now: SchedTime,
     ) -> Result<(), SimError> {
-        if let Some(number) = self.plan.numbers[place] {
-            self.count_item(number, units, now)?;
-        }
+        self.count_item(place, units, now)?;
         if let Some(site) = self.plan.site_of.get(place) {
             self.count_site(*site, now)?;
             let value = &mut self.sites[*site].value;
@@ -835,19 +738,16 @@ impl<'a> Recorder<'a> {
         Ok(())
     }
 
-    fn count_item(
-        &mut self,
-        number: usize,
-        units: Decimal,
-        now: SchedTime,
-    ) -> Result<(), SimError> {
-        let ItemTrack { cursor, weeks } = &mut self.items[number];
+    fn count_item(&mut self, place: usize, units: Decimal, now: SchedTime) -> Result<(), SimError> {
+        let days = self.plan.days.len();
+        let days = &mut self.stock[place * days..][..days];
         let from = self.plan.period.counted_from();
-        cursor.move_to(now, from, &self.plan.week_ends, |week, seconds| {
-            let week = &mut weeks[week];
-            week.quantity = plus(week.quantity, times(units, seconds.into())?)?;
+        self.items[place].move_to(now, from, &self.plan.day_ends, |day, seconds| {
+            let day = &mut days[day];
             if units.is_zero() {
-                week.empty_seconds += seconds;
+                day.empty_seconds += seconds;
+            } else {
+                day.unit_seconds = plus(day.unit_seconds, times(units, seconds.into())?)?;
             }
             Ok(())
         })
@@ -927,22 +827,13 @@ impl<'a> Recorder<'a> {
         end_at: SchedTime,
     ) -> Result<TrialCharts, SimError> {
         let plan = self.plan;
-        for (number, place) in plan.places.iter().enumerate() {
-            self.count_item(number, units(*place), end_at)?;
+        for place in 0..self.items.len() {
+            self.count_item(place, units(place), end_at)?;
         }
         for site in 0..plan.sites.len() {
             self.count_site(site, end_at)?;
         }
         let average = |area: Decimal, seconds: u32| per(area, seconds.into()).map(round_stored);
-        let mut item_stock = Vec::with_capacity(plan.places.len() * plan.weeks.len());
-        for track in &self.items {
-            for (values, week) in track.weeks.iter().zip(&plan.weeks) {
-                item_stock.push(StockValues {
-                    quantity: average(values.quantity, week.seconds)?,
-                    ..*values
-                });
-            }
-        }
         let mut site_days = Vec::with_capacity(plan.sites.len() * plan.days.len());
         for track in &self.sites {
             for (values, day) in track.days.iter().zip(&plan.days) {
@@ -979,7 +870,7 @@ impl<'a> Recorder<'a> {
             days,
             site_days,
             lines,
-            item_stock,
+            item_stock: self.stock,
         })
     }
 }

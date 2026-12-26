@@ -490,7 +490,7 @@ enum Source {
     Lines(Option<OfTrial>, fn(&Tally) -> Option<Decimal>),
     /// The work centers of `sim_result`. Without them, a column has the total.
     Centers(Option<OfTrial>, fn(&WorkCenterHours) -> Option<Decimal>),
-    /// `sim_item_stock`, as units or as value.
+    /// `sim_item_daily`, as units or as value. An old run has `sim_item_stock` in its place.
     Items { value: bool },
     /// `sim_item_cost`, which has only sums over all trials.
     Supply(fn(&SupplyCost) -> Option<Decimal>),
@@ -560,6 +560,16 @@ const CENTERS: &[Dimension] = &[
     Dimension::WorkCenter,
 ];
 const ITEMS: &[Dimension] = &[
+    Dimension::Policy,
+    Dimension::Condition,
+    Dimension::Trial,
+    Dimension::Day,
+    Dimension::Week,
+    Dimension::Item,
+    Dimension::Site,
+];
+/// The dimensions of the weekly stock of an old run.
+const ITEM_WEEKS: &[Dimension] = &[
     Dimension::Policy,
     Dimension::Condition,
     Dimension::Trial,
@@ -693,6 +703,7 @@ impl Metric {
             }
             // A run records the sites only together with the days.
             Source::Days(..) if tables.days && !tables.sites => return DAYS,
+            Source::Items { .. } if tables.item_weeks => return ITEM_WEEKS,
             Source::Days(total, _) => (tables.days, total),
             Source::Jobs(total, _) => (tables.sites, Some(total)),
             Source::Lines(total, _) => (tables.lines, total),
@@ -710,6 +721,9 @@ impl Metric {
         match self.source {
             Source::Jobs(..) => "This run has no values by day and site.",
             Source::Days(..) if tables.days => "This run has no values by site.",
+            Source::Items { .. } if tables.item_weeks => {
+                "This old run has the stock of some items for each week and not for each day."
+            }
             Source::Items { .. } => "This run has no stock history of items.",
             Source::Lines(..) => "This run has no single sales lines.",
             _ => "This run has no values by day.",
@@ -1137,7 +1151,7 @@ pub const METRICS: &[Metric] = &[
         MetricUnit::ItemUnit,
         None,
         Source::Items { value: false },
-        "Average usable units in all demand pools.",
+        "Average usable units in all demand pools. A run stores every item for every day.",
     ),
     metric(
         "item_stock_value",
@@ -1145,7 +1159,7 @@ pub const METRICS: &[Metric] = &[
         MetricUnit::Money,
         LOWER,
         Source::Items { value: true },
-        "Average value of the usable units in all demand pools at estimated cost.",
+        "Average value of the usable units in all demand pools at estimated cost. A run stores every item for every day.",
     ),
     supply(
         "item_supply_standard_cost",
@@ -1202,15 +1216,18 @@ struct Recorded {
     sites: bool,
     lines: bool,
     items: bool,
+    /// The stock of some items by week, from before migration 0024.
+    item_weeks: bool,
 }
 
 async fn recorded(db: &mut PgConnection, run: Uuid) -> sqlx::Result<Recorded> {
-    let (days, sites, lines, items) = sqlx::query_as(
+    let (days, sites, lines, items, item_weeks) = sqlx::query_as(
         // A run without due lines has no rows of lines, and zero lines are the right answer.
         "SELECT EXISTS (SELECT FROM sim_daily WHERE sim_run_id = $1),
                 EXISTS (SELECT FROM sim_site_daily WHERE sim_run_id = $1),
                 EXISTS (SELECT FROM sim_line_result WHERE sim_run_id = $1)
                     OR NOT EXISTS (SELECT FROM sim_result WHERE sim_run_id = $1 AND lines_due > 0),
+                EXISTS (SELECT FROM sim_item_daily WHERE sim_run_id = $1),
                 EXISTS (SELECT FROM sim_item_stock WHERE sim_run_id = $1)",
     )
     .bind(run)
@@ -1221,6 +1238,7 @@ async fn recorded(db: &mut PgConnection, run: Uuid) -> sqlx::Result<Recorded> {
         sites,
         lines,
         items,
+        item_weeks,
     })
 }
 
@@ -1430,6 +1448,14 @@ pub struct DateFilter {
     pub from: Option<NaiveDate>,
     /// Last date.
     pub to: Option<NaiveDate>,
+}
+
+impl DateFilter {
+    fn contains(&self, date: NaiveDate) -> bool {
+        self.list.as_ref().is_none_or(|list| list.contains(&date))
+            && self.from.is_none_or(|from| from <= date)
+            && self.to.is_none_or(|to| date <= to)
+    }
 }
 
 impl MetricFilters {
@@ -1947,7 +1973,7 @@ pub async fn read_metrics(
         conditions: conditions(&record.settings).len(),
     };
     let query = check(request, tables, sizes).map_err(crate::error::invalid_metric_request)?;
-    let answer = read::answer(&mut tx, &record, query).await?;
+    let answer = read::answer(&mut tx, &record, tables, query).await?;
     tx.commit().await?;
     Ok(answer)
 }

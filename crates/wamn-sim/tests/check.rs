@@ -1243,7 +1243,7 @@ async fn each_combination_of_the_event_variants_is_a_condition(pool: PgPool) -> 
         "sim_daily",
         "sim_site_daily",
         "sim_line_result",
-        "sim_item_stock",
+        "sim_item_daily",
     ] {
         let sql =
             format!("SELECT DISTINCT policy_number, condition_number FROM {table} ORDER BY 1, 2");
@@ -1274,5 +1274,51 @@ async fn each_combination_of_the_event_variants_is_a_condition(pool: PgPool) -> 
     let again = check_settings(&pool, &record.start_settings()).await?;
     assert_eq!(names(&again.conditions), expected);
     assert_eq!(names(&again.policies), policies);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_with_too_much_daily_stock_cannot_start(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut settings = document(90);
+    let policies =
+        (1..=50).map(|n| json!({"name": n.to_string(), "display_horizon_days": DISPLAY}));
+    settings["policies"] = policies.collect();
+    settings["trials"] = json!(1_000);
+    let places: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (SELECT DISTINCT item_id, site_location_id FROM item_source) s",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let message = format!(
+        "gives {places} items at sites * 90 days * 50 cases * 1000 trials = {} values of the \
+         daily stock. The limit is 40000000. Reduce the trials, the days, the policies or the \
+         conditions.",
+        places * 4_500_000
+    );
+    let answer = check_settings(&pool, &settings).await?;
+    assert!(!answer.can_start);
+    let expected = json!([{"code": "too_many_values", "field": "trials", "message": message}]);
+    assert_eq!(json!(answer.errors), expected);
+
+    // A start without a check fails before its first trial.
+    let run = start(&pool, &settings).await?;
+    let id = run.run_id();
+    let error = run.complete(|_| ()).await.expect_err("too many values");
+    assert!(error.is_run_failed(), "{error}");
+    let record = read_record(&pool, id).await?;
+    assert_eq!((record.status, record.replans_done), (RunStatus::Failed, 0));
+    let text = record.error_message.unwrap_or_default();
+    let line = text.lines().next().unwrap_or_default();
+    assert_eq!(
+        line,
+        format!("invalid simulation settings: trials {message}")
+    );
+
+    settings["trials"] = json!(10);
+    let answer = check_settings(&pool, &settings).await?;
+    assert_eq!(errors(&answer), Vec::<String>::new());
+    assert!(answer.can_start);
     Ok(())
 }

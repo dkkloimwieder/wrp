@@ -268,7 +268,7 @@ impl<'a> Ledger<'a> {
             source_received: Decimal::ZERO,
             scrapped_value: Decimal::ZERO,
             reduced_orders: 0,
-            recorder: charts.map(Recorder::new),
+            recorder: charts.map(|plan| Recorder::new(plan, basis.places().len())),
             closed: false,
             open_sales: BTreeSet::new(),
             ended_early_on: None,

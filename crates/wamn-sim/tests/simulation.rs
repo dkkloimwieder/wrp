@@ -3,7 +3,7 @@
 #[path = "common/factory.rs"]
 mod factory;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use factory::mrp::allocation::{Demand, Supply};
 use factory::{Factory, TestResult, decimal, prepare, settings};
@@ -148,6 +148,8 @@ async fn one_call_runs_and_stores_a_complete_simulation(pool: PgPool) -> TestRes
 }
 
 /// Reads all metrics that have a value by day, for each policy and trial.
+///
+/// The stock of an item needs an item, so [stock_of_items_agrees] compares it.
 async fn by_trial(
     pool: &PgPool,
     run: Uuid,
@@ -155,7 +157,8 @@ async fn by_trial(
 ) -> TestResult<Vec<(&'static str, KeyValue, KeyValue, Option<Decimal>)>> {
     let dated = METRICS
         .iter()
-        .filter(|row| row.dimensions().contains(&Dimension::Day));
+        .filter(|row| row.dimensions().contains(&Dimension::Day))
+        .filter(|row| !row.required(false).contains(&Dimension::Item));
     let mut values = Vec::new();
     for metric in dated {
         let request = MetricRequest {
@@ -201,6 +204,48 @@ async fn charts_agree(pool: &PgPool, run: Uuid) -> TestResult {
     Ok(())
 }
 
+/// Compares the stock value of all items at a site with the one of the site.
+async fn stock_of_items_agrees(pool: &PgPool, run: Uuid) -> TestResult {
+    // Of the first trial, for each date and site.
+    let values = async |metric: &str, by: &str| -> TestResult<BTreeMap<String, Vec<Decimal>>> {
+        let request = MetricRequest {
+            metrics: vec![metric.into()],
+            by: by.split(',').map(str::to_owned).collect(),
+            filters: MetricFilters {
+                policy: Some([1].into()),
+                trial: Some([1].into()),
+                ..MetricFilters::default()
+            },
+            limit: 10_000,
+            ..MetricRequest::default()
+        };
+        let mut found = BTreeMap::<_, Vec<_>>::new();
+        for row in read_metrics(pool, run, &request).await?.rows {
+            let Cell::Value(Some(value)) = row.values[metric]["mean"] else {
+                return Err("no value".into());
+            };
+            let date = row.by.get("day").or(row.by.get("week"));
+            let place = format!("{date:?} {:?}", row.by["site"]);
+            found.entry(place).or_default().push(value);
+        }
+        Ok(found)
+    };
+    for date in ["day", "week"] {
+        let sites = values("stock_value", &format!("{date},site")).await?;
+        let items = values("item_stock_value", &format!("item,{date},site")).await?;
+        assert!(sites.keys().eq(items.keys()));
+        for (place, items) in items {
+            // Each value of the answer is rounded to six places. The ledger also rounds each
+            // change of a stock value to ten places. There is no other difference.
+            let limit = decimal("0.000001") * Decimal::from(items.len());
+            let (items, site) = (items.iter().sum::<Decimal>(), sites[&place][0]);
+            assert!((items - site).abs() <= limit, "{place}: {items} {site}");
+            assert!(!site.is_zero());
+        }
+    }
+    Ok(())
+}
+
 /// Compares the cost differences of all items with those of the jobs and the received goods.
 async fn costs_of_items_agree(pool: &PgPool, run: Uuid) -> TestResult {
     let metrics = [
@@ -238,7 +283,6 @@ async fn the_charts_of_a_real_run_agree_with_its_report(pool: PgPool) -> TestRes
     f.demand().await?;
     let mut settings = two_policies();
     settings.event_variants = events();
-    settings.stock_items = vec!["test-wire".into()];
     let (run, warnings) = simulate(&pool, settings.clone()).await?;
     // The charts have no limit here. The only warning is about the short warm-up.
     assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -250,6 +294,8 @@ async fn the_charts_of_a_real_run_agree_with_its_report(pool: PgPool) -> TestRes
     settings.max_extra_days = 40;
     let (extra, _) = simulate(&pool, settings).await?;
     charts_agree(&pool, extra).await?;
+    stock_of_items_agrees(&pool, run).await?;
+    stock_of_items_agrees(&pool, extra).await?;
     costs_of_items_agree(&pool, run).await?;
     costs_of_items_agree(&pool, extra).await?;
     let late: i64 = sqlx::query_scalar(
@@ -261,16 +307,36 @@ async fn the_charts_of_a_real_run_agree_with_its_report(pool: PgPool) -> TestRes
     .await?;
     assert!(late > 0);
 
-    let items: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT number FROM sim_item_stock JOIN item ON item.id = item_id
-         WHERE sim_run_id = $1 ORDER BY 1",
+    // Every item at each site with a source, also those without sales or stock.
+    let odd: Vec<(i32, String)> = sqlx::query_as(
+        "WITH place AS (
+             SELECT p AS policy_number, s.item_id, s.site_location_id
+             FROM (SELECT DISTINCT item_id, site_location_id FROM item_source) s,
+                  generate_series(1, 2) p
+         ), stock AS (
+             SELECT * FROM sim_item_daily
+             WHERE sim_run_id = $1 AND first_day = '2026-01-08' AND cardinality(seconds) = 27
+               AND cardinality(unit_seconds) = 54
+         )
+         SELECT policy_number, number
+         FROM place FULL JOIN stock USING (policy_number, item_id, site_location_id)
+         JOIN item ON item.id = item_id
+         WHERE place.item_id IS NULL OR stock.item_id IS NULL",
     )
     .bind(run)
     .fetch_all(&pool)
     .await?;
-    // The five items with sales, and the one from the settings.
-    let expected = ["bolt", "cap", "motor", "pump", "valve", "wire"];
-    assert_eq!(items, expected.map(|name| format!("test-{name}")));
+    assert_eq!(odd, []);
+    let empty: Vec<String> = sqlx::query_scalar(
+        "SELECT number FROM sim_item_daily JOIN item ON item.id = item_id
+         WHERE sim_run_id = $1 AND policy_number = 1 AND 0 = ALL (unit_seconds) ORDER BY 1",
+    )
+    .bind(run)
+    .fetch_all(&pool)
+    .await?;
+    // Nobody stocks a phantom. The part of the valve comes after the run, and nobody orders
+    // the second gasket of the cap.
+    assert_eq!(empty, ["test-cap", "test-kit", "test-slow", "test-valve"]);
     Ok(())
 }
 

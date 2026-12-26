@@ -171,6 +171,15 @@ async fn the_charts_of_the_interface_have_their_documented_form(pool: PgPool) ->
                 "values": {"item_stock_quantity": {"mean": "13", "p10": "11", "p90": "15"}}}])
     );
     assert_eq!(answer["filters"][0]["members"][0]["label"], "test-gear");
+    // The first day has all units of its week.
+    let query = query.replace("week", "day");
+    let answer = read(&pool, run, &query).await?;
+    assert_eq!(answer["total"], 8);
+    assert_eq!(
+        answer["rows"],
+        json!([{"by": {"day": day(0), "policy": 1},
+                "values": {"item_stock_quantity": {"mean": "26", "p10": "22", "p90": "30"}}}])
+    );
 
     // 7. Cost difference of the completed jobs over time and by site.
     let answer = read(

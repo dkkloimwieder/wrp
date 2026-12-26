@@ -19,8 +19,8 @@ use uuid::Uuid;
 use super::compare::{Found, Part, Side, Values, blank, cell, cells, check_rows, width};
 use super::{
     Better, DateBasis, DateFilter, DayColumn, DifferenceType, Dimension, DimensionType, JobCosts,
-    LateClass, MAX_DIMENSIONS, Metric, MetricFilters, MetricStatistic, MetricUnit, Query, SortKey,
-    Source, SupplyCost, TRIALS, Tally, conditions, named, statistic_names,
+    LateClass, MAX_DIMENSIONS, Metric, MetricFilters, MetricStatistic, MetricUnit, Query, Recorded,
+    SortKey, Source, SupplyCost, TRIALS, Tally, conditions, named, statistic_names,
 };
 use crate::store::{CaseNumbers as Case, read_trials};
 use crate::{Error, RunRecord, cases, error};
@@ -405,12 +405,14 @@ enum Place {
     Lines,
     Centers,
     Items,
+    /// The weekly stock of an old run.
+    ItemWeeks,
     Supply,
 }
 
 /// Chooses the table for a request with another dimension than those of `sim_result`
 /// (`detailed`) and with a site.
-fn place(metric: &Metric, detailed: bool, by_site: bool) -> Place {
+fn place(metric: &Metric, tables: Recorded, detailed: bool, by_site: bool) -> Place {
     match metric.source {
         Source::Trial(_) => Place::Trials,
         Source::Days(Some(_), _) | Source::Lines(Some(_), _) | Source::Centers(Some(_), _)
@@ -424,6 +426,7 @@ fn place(metric: &Metric, detailed: bool, by_site: bool) -> Place {
         Source::Days(..) => Place::Days,
         Source::Lines(..) => Place::Lines,
         Source::Centers(..) => Place::Centers,
+        Source::Items { .. } if tables.item_weeks => Place::ItemWeeks,
         Source::Items { .. } => Place::Items,
         Source::Supply(_) => Place::Supply,
     }
@@ -432,6 +435,7 @@ fn place(metric: &Metric, detailed: bool, by_site: bool) -> Place {
 pub(super) async fn answer(
     db: &mut PgConnection,
     run: &RunRecord,
+    tables: Recorded,
     query: Query,
 ) -> Result<MetricAnswer, Error> {
     let filters = query.filters.used();
@@ -443,7 +447,7 @@ pub(super) async fn answer(
     let mut places = BTreeMap::<Place, Vec<&'static Metric>>::new();
     for metric in &query.metrics {
         places
-            .entry(place(metric, detailed, by_site))
+            .entry(place(metric, tables, detailed, by_site))
             .or_default()
             .push(metric);
     }
@@ -632,6 +636,10 @@ async fn load(
             let rows = stock_rows(db, run, case, filters).await?;
             calculate(table, case, rows, add_stock).await
         }
+        Place::ItemWeeks => {
+            let rows = weekly_stock_rows(db, run, case, filters).await?;
+            calculate(table, case, rows, add_stock).await
+        }
         Place::Supply => {
             let rows = supply_rows(db, run, case, filters).await?;
             calculate(table, case, rows, add_supply).await
@@ -673,7 +681,7 @@ async fn calculate<R: Send + 'static>(
     .await
 }
 
-// ---- The seven sources ----
+// ---- The sources ----
 
 /// The selected trials of a case by their position. A case without results has none.
 type Results = BTreeMap<usize, TrialValues>;
@@ -1033,49 +1041,76 @@ fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) {
     }
 }
 
+/// The stock of an item at a site.
 #[derive(Debug, sqlx::FromRow)]
 struct StockRow {
     item_id: Uuid,
     site_location_id: Uuid,
-    week: NaiveDate,
-    seconds: i32,
     standard_cost: Decimal,
-    quantity: Vec<Decimal>,
+    /// Each day, or the Monday of each week of an old run.
+    days: Vec<NaiveDate>,
+    seconds: Vec<i32>,
+    /// The trials of one day after those of the day before.
+    unit_seconds: Vec<Decimal>,
+}
+
+impl StockRow {
+    /// Returns the average units of some days in a trial.
+    ///
+    /// The database has units times seconds, so an average over many days has no rounded
+    /// part.
+    fn average(&self, days: &[usize], trial: usize, cost: Decimal) -> Option<Decimal> {
+        let trials = self.unit_seconds.len().checked_div(self.seconds.len())?;
+        let (mut area, mut seconds) = (Decimal::ZERO, Decimal::ZERO);
+        for day in days {
+            area = area.checked_add(*self.unit_seconds.get(day * trials + trial)?)?;
+            seconds += Decimal::from(*self.seconds.get(*day)?);
+        }
+        area.checked_mul(cost)?.checked_div(seconds)
+    }
 }
 
 fn add_stock(table: &mut Table, case: Case, rows: &[StockRow]) {
-    // The average of each item and site comes first, then the sum.
-    let mut groups = BTreeMap::<Group, BTreeMap<(Uuid, Uuid), Vec<&StockRow>>>::new();
+    let plan = Arc::clone(&table.plan);
+    let filters = &plan.query.filters;
+    // Each item and site with its days in the group. The average of each comes first, then
+    // the sum.
+    let mut groups = BTreeMap::<Group, Vec<(&StockRow, Vec<usize>)>>::new();
     for row in rows {
-        let group = table.plan.group(|dimension| match dimension {
-            Dimension::Policy => case.policy,
-            Dimension::Condition => case.condition,
-            Dimension::Week => date_number(row.week),
-            Dimension::Item => table.plan.record(dimension, row.item_id),
-            Dimension::Site => table.plan.record(dimension, row.site_location_id),
-            _ => 0,
-        });
-        let places = groups.entry(group).or_default();
-        let weeks = places.entry((row.item_id, row.site_location_id));
-        weeks.or_default().push(row);
+        let mut of_row = BTreeMap::<Group, Vec<usize>>::new();
+        for (index, day) in row.days.iter().enumerate() {
+            let monday = week(*day);
+            if !filters.day.contains(*day) || !filters.week.contains(monday) {
+                continue;
+            }
+            let group = plan.group(|dimension| match dimension {
+                Dimension::Policy => case.policy,
+                Dimension::Condition => case.condition,
+                Dimension::Day => date_number(*day),
+                Dimension::Week => date_number(monday),
+                Dimension::Item => plan.record(dimension, row.item_id),
+                Dimension::Site => plan.record(dimension, row.site_location_id),
+                _ => 0,
+            });
+            of_row.entry(group).or_default().push(index);
+        }
+        for (group, days) in of_row {
+            groups.entry(group).or_default().push((row, days));
+        }
     }
     for (group, places) in groups {
         let value = |metric: &Metric, trial: usize| {
             let Source::Items { value } = metric.source else {
                 return Found::Missing;
             };
-            let of_week = |row: &&StockRow| {
-                let quantity = row.quantity.get(trial).copied();
+            let mut averages = places.iter().map(|(row, days)| {
                 let cost = if value {
                     row.standard_cost
                 } else {
                     Decimal::ONE
                 };
-                (quantity.and_then(|n| n.checked_mul(cost)), row.seconds)
-            };
-            let mut averages = places
-                .values()
-                .map(|weeks| weighted(weeks.iter().map(of_week)));
+                row.average(days, trial, cost)
+            });
             let total = averages.try_fold(Decimal::ZERO, |sum, value| sum.checked_add(value?));
             total.map(round_stored).into()
         };
@@ -1140,11 +1175,11 @@ fn dates(sql: &mut QueryBuilder<Postgres>, column: &str, filter: &DateFilter) {
 
 /// Selects the rows of one table that the filters leave.
 ///
-/// The date is the column for the day, if the table has days.
+/// The date is the column for the day. Without one, the caller must apply the dates.
 fn select(
     columns: &str,
     table: &str,
-    date: &str,
+    date: Option<&str>,
     run: Uuid,
     case: Option<Case>,
     filters: &MetricFilters,
@@ -1157,11 +1192,12 @@ fn select(
         sql.push(" AND condition_number = ")
             .push_bind(i64::from(case.condition));
     }
-    // The table of the item stock has only weeks, and no request has a day for it.
-    dates(&mut sql, date, &filters.day);
-    // Monday is day 1 of the week.
-    let week = format!("({date} - extract(isodow FROM {date})::integer + 1)");
-    dates(&mut sql, &week, &filters.week);
+    if let Some(date) = date {
+        dates(&mut sql, date, &filters.day);
+        // Monday is day 1 of the week.
+        let week = format!("({date} - extract(isodow FROM {date})::integer + 1)");
+        dates(&mut sql, &week, &filters.week);
+    }
     for (dimension, column) in [
         (Dimension::Item, "item_id"),
         (Dimension::Site, "site_location_id"),
@@ -1208,7 +1244,7 @@ async fn day_rows(
             format!(", '{{}}'::{value_type}[] AS {name}")
         };
     }
-    select(&columns, "sim_daily", "day", run, Some(case), filters)
+    select(&columns, "sim_daily", Some("day"), run, Some(case), filters)
         .build_query_as()
         .fetch_all(db)
         .await
@@ -1238,10 +1274,17 @@ async fn site_rows(
             format!(", '{{}}'::numeric[] AS {name}")
         };
     }
-    select(&columns, "sim_site_daily", "day", run, Some(case), filters)
-        .build_query_as()
-        .fetch_all(db)
-        .await
+    select(
+        &columns,
+        "sim_site_daily",
+        Some("day"),
+        run,
+        Some(case),
+        filters,
+    )
+    .build_query_as()
+    .fetch_all(db)
+    .await
 }
 
 async fn line_rows(
@@ -1253,7 +1296,7 @@ async fn line_rows(
     let columns = "sales_order_line_id, sales_order_id, customer_id, item_id, site_location_id,
                    need_date, days_late, open_days";
     let table = "sim_line_result";
-    select(columns, table, "need_date", run, Some(case), filters)
+    select(columns, table, Some("need_date"), run, Some(case), filters)
         .build_query_as()
         .fetch_all(db)
         .await
@@ -1265,11 +1308,44 @@ async fn stock_rows(
     case: Case,
     filters: &MetricFilters,
 ) -> sqlx::Result<Vec<StockRow>> {
-    let columns = "item_id, site_location_id, week, seconds, standard_cost, quantity";
-    select(columns, "sim_item_stock", "week", run, Some(case), filters)
+    let columns = "item_id, site_location_id, standard_cost, seconds, unit_seconds,
+                   ARRAY(SELECT first_day + n FROM generate_series(0, cardinality(seconds) - 1) n)
+                       AS days";
+    // One row has all days, so add_stock applies the dates.
+    select(columns, "sim_item_daily", None, run, Some(case), filters)
         .build_query_as()
         .fetch_all(db)
         .await
+}
+
+/// Reads the weekly rows of an old run in the form of the daily ones.
+async fn weekly_stock_rows(
+    db: &mut PgConnection,
+    run: Uuid,
+    case: Case,
+    filters: &MetricFilters,
+) -> sqlx::Result<Vec<StockRow>> {
+    let columns = "item_id, site_location_id, standard_cost, ARRAY[week] AS days,
+                   ARRAY[seconds] AS seconds,
+                   ARRAY(SELECT units * seconds FROM unnest(quantity) WITH ORDINALITY u(units, n)
+                         ORDER BY n) AS unit_seconds";
+    let mut sql = select(columns, "sim_item_stock", None, run, Some(case), filters);
+    sql.push(" ORDER BY item_id, site_location_id, week");
+    let weeks: Vec<StockRow> = sql.build_query_as().fetch_all(db).await?;
+    let mut rows = Vec::<StockRow>::new();
+    for week in weeks {
+        match rows.last_mut() {
+            Some(row)
+                if (row.item_id, row.site_location_id) == (week.item_id, week.site_location_id) =>
+            {
+                row.days.extend(week.days);
+                row.seconds.extend(week.seconds);
+                row.unit_seconds.extend(week.unit_seconds);
+            }
+            _ => rows.push(week),
+        }
+    }
+    Ok(rows)
 }
 
 async fn supply_rows(
@@ -1283,7 +1359,7 @@ async fn supply_rows(
                    cause_lot_size + cause_run_time + cause_material + cause_scrap + cause_source
                        AS difference";
     // No request has a date for this table.
-    select(columns, "sim_item_cost", "", run, Some(case), filters)
+    select(columns, "sim_item_cost", None, run, Some(case), filters)
         .build_query_as()
         .fetch_all(db)
         .await
@@ -1329,10 +1405,12 @@ async fn present_ids(
     };
     let mut ids = BTreeSet::new();
     for (place, table, date) in [
-        (Place::Sites, "sim_site_daily", "day"),
-        (Place::Lines, "sim_line_result", "need_date"),
-        (Place::Items, "sim_item_stock", "week"),
-        (Place::Supply, "sim_item_cost", ""),
+        (Place::Sites, "sim_site_daily", Some("day")),
+        (Place::Lines, "sim_line_result", Some("need_date")),
+        // An answer names only the records of its rows, so records of other days do no harm.
+        (Place::Items, "sim_item_daily", None),
+        (Place::ItemWeeks, "sim_item_stock", None),
+        (Place::Supply, "sim_item_cost", None),
     ] {
         if places.contains_key(&place) {
             let columns = format!("DISTINCT {column}");

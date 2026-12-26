@@ -5,7 +5,7 @@ mod chart_run;
 
 use std::collections::BTreeSet;
 
-use chart_run::{TestResult, begin, store};
+use chart_run::{ChartRun, TestResult, begin, store};
 use mrp_core::ExtKey;
 use mrp_core::fixture::day;
 use serde_json::{Value, json};
@@ -430,6 +430,35 @@ async fn the_stock_of_an_item_adds_the_average_of_its_sites(pool: PgPool) -> Tes
             json!([{"week": day(7), "site": west}, {"mean": "1"}]),
         ]
     );
+    // The first day has all units of its week. A date filter leaves the other days out.
+    stock.by = words("day");
+    let answer = read(&pool, chart.run, &stock).await?;
+    let days = ["26", "0", "0", "0", "0", "0", "0", "5"]
+        .into_iter()
+        .zip(0..);
+    let days = days.map(|(mean, offset)| json!([{"day": day(offset)}, {"mean": mean}]));
+    let days: Vec<_> = days.collect();
+    assert_eq!(values(&answer, "item_stock_quantity"), days);
+    // 6 units of 2 and 20 units of 3.
+    assert_eq!(
+        answer["rows"][0]["values"]["item_stock_value"]["mean"],
+        "72"
+    );
+    let mut some = stock.clone();
+    some.filters.day.from = Some(day(6));
+    let answer = read(&pool, chart.run, &some).await?;
+    assert_eq!(values(&answer, "item_stock_quantity"), days[6..]);
+    some.filters.week.list = Some([day(0)].into());
+    let answer = read(&pool, chart.run, &some).await?;
+    assert_eq!(values(&answer, "item_stock_quantity"), days[6..7]);
+    // (100 * 26 + 50 * 0) / 150.
+    some = stock.clone();
+    some.by = words("policy");
+    some.filters.day.to = Some(day(1));
+    let answer = read(&pool, chart.run, &some).await?;
+    let mean = &answer["rows"][0]["values"]["item_stock_quantity"]["mean"];
+    assert_eq!(mean, "17.333333");
+    stock.by = words("week,site");
     // This item has no stock history.
     stock
         .filters
@@ -437,6 +466,88 @@ async fn the_stock_of_an_item_adds_the_average_of_its_sites(pool: PgPool) -> Tes
         .insert(Dimension::Item, [chart.items[1]].into());
     let answer = read(&pool, chart.run, &stock).await?;
     assert_eq!((&answer["total"], &answer["rows"]), (&json!(0), &json!([])));
+    Ok(())
+}
+
+/// Replaces the daily stock by the weekly rows that a run had before migration 0024.
+async fn keep_only_weeks(pool: &PgPool, chart: &ChartRun) -> TestResult {
+    // The run has ended, so the test turns the guards off.
+    let guards = |state: &str| {
+        format!(
+            "ALTER TABLE sim_item_stock {state} TRIGGER USER;
+             ALTER TABLE sim_item_daily {state} TRIGGER USER;"
+        )
+    };
+    let mut db = pool.acquire().await?;
+    let off = guards("DISABLE") + "DELETE FROM sim_item_daily;";
+    sqlx::raw_sql(sqlx::AssertSqlSafe(off))
+        .execute(&mut *db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO sim_item_stock
+         SELECT $1, 1, 1, $2, site, week, seconds, cost, quantity, '{0,0,0,0,0}'
+         FROM (VALUES ($3::uuid, $5::date, 200, 2, '{1,2,3,4,5}'::numeric[]),
+                      ($3, $6, 100, 2, '{4,4,4,4,4}'),
+                      ($4, $5, 200, 3, '{10,10,10,10,10}'),
+                      ($4, $6, 100, 3, '{1,1,1,1,1}')) v(site, week, seconds, cost, quantity)",
+    )
+    .bind(chart.run)
+    .bind(chart.items[0])
+    .bind(chart.sites[0])
+    .bind(chart.sites[1])
+    .bind(day(0))
+    .bind(day(7))
+    .execute(&mut *db)
+    .await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(guards("ENABLE")))
+        .execute(&mut *db)
+        .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_old_run_keeps_its_stock_by_week(pool: PgPool) -> TestResult {
+    let chart = store(&pool, true).await?;
+    let mut requests = Vec::new();
+    for by in ["week,site", "item,week", "item,trial", "item,site,policy"] {
+        let mut stock = first(request("item_stock_quantity,item_stock_value", by, ""));
+        let item = [chart.items[0]].into();
+        stock.filters.ids.insert(Dimension::Item, item);
+        requests.push(stock);
+    }
+    let mut last = requests[0].clone();
+    last.filters.week.from = Some(day(7));
+    requests.push(last);
+    let mut new = Vec::new();
+    for stock in &requests {
+        new.push(read(&pool, chart.run, stock).await?);
+    }
+    keep_only_weeks(&pool, &chart).await?;
+    for (stock, new) in requests.iter().zip(&new) {
+        let old = read(&pool, chart.run, stock).await?;
+        assert!(old["total"].as_u64() > Some(0));
+        assert_eq!(old, *new, "{:?}", stock.by);
+    }
+
+    let reason = "This old run has the stock of some items for each week and not for each day.";
+    let possible = json!(["policy", "condition", "trial", "week", "item", "site"]);
+    let list = json!(list_metrics(&pool, Some(chart.run)).await?);
+    let metrics = list["metrics"].as_array().ok_or("metrics")?;
+    let metric = metrics.iter().find(|row| row["key"] == "item_stock_value");
+    let metric = metric.ok_or("item_stock_value")?;
+    assert_eq!(
+        json!([metric["dimensions"], metric["available"], metric["reason"]]),
+        json!([possible, true, reason])
+    );
+    let days = first(request("item_stock_value", "item,day", ""));
+    assert_eq!(
+        json!(faults(&pool, chart.run, &days).await?),
+        json!([{"code": "not_recorded", "field": "by", "metric": "item_stock_value",
+                "message": format!(
+                    "{reason} Possible are policy, condition, trial, week, item, site."
+                ),
+                "allowed": possible}])
+    );
     Ok(())
 }
 
@@ -914,7 +1025,7 @@ async fn add_conditions(pool: &PgPool, run: Uuid) -> TestResult {
         "sim_daily",
         "sim_site_daily",
         "sim_line_result",
-        "sim_item_stock",
+        "sim_item_daily",
     ] {
         let columns: String = sqlx::query_scalar(
             "SELECT string_agg(attname, ', ') FROM pg_attribute

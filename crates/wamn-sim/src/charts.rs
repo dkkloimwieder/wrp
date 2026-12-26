@@ -19,7 +19,7 @@ const ROWS_PER_INSERT: usize = 5_000;
 const DAY_COLUMNS: usize = 8;
 /// The columns of a day of a site that have a value for each trial.
 const SITE_COLUMNS: usize = 5;
-/// The columns of a week of an item that have a value for each trial.
+/// The columns of an item that have a value for each day and trial.
 const STOCK_COLUMNS: usize = 2;
 
 // The keys of each row are the column names of its table.
@@ -142,9 +142,9 @@ pub(crate) async fn insert(
     let sql = "INSERT INTO sim_line_result
                SELECT * FROM jsonb_populate_recordset(NULL::sim_line_result, $1::text::jsonb)";
     insert_rows(db, run, sql, lines, values, Line::from).await?;
-    let values = |row: &StockRow| row.quantity.len() * STOCK_COLUMNS;
-    let sql = "INSERT INTO sim_item_stock
-               SELECT * FROM jsonb_populate_recordset(NULL::sim_item_stock, $1::text::jsonb)";
+    let values = |row: &StockRow| row.seconds.len() + row.unit_seconds.len() * STOCK_COLUMNS;
+    let sql = "INSERT INTO sim_item_daily
+               SELECT * FROM jsonb_populate_recordset(NULL::sim_item_daily, $1::text::jsonb)";
     insert_rows(db, run, sql, item_stock, values, |row| row).await
 }
 
@@ -156,7 +156,7 @@ async fn insert_rows<'a, T, R: Serialize>(
     values: impl Fn(&T) -> usize,
     stored: impl Fn(&'a T) -> R,
 ) -> sqlx::Result<()> {
-    // Every row of a table has the same number of trials.
+    // Every row of a table has the same number of days and trials.
     let values = rows.first().map_or(1, values).max(1);
     for rows in rows.chunks((VALUES_PER_INSERT / values).clamp(1, ROWS_PER_INSERT)) {
         let rows: Vec<_> = rows

@@ -85,7 +85,7 @@ impl StartedRun {
 /// # Errors
 ///
 /// Returns [invalid settings](Error::is_invalid_settings) for a forecast
-/// scenario without a forecast, for an unknown item number and for generated orders that the
+/// scenario without a forecast and for generated orders that the
 /// catalog cannot give, [unsupported data](Error::is_unsupported_data)
 /// and [a run in progress](Error::is_run_in_progress). None of them stores a run.
 pub async fn start_run(pool: &PgPool, settings: SimulationSettings) -> Result<StartedRun, Error> {
@@ -119,8 +119,8 @@ pub async fn start_run(pool: &PgPool, settings: SimulationSettings) -> Result<St
     })
 }
 
-/// Fills in the defaults, makes the entries of `vary` and checks the names of the forecasts,
-/// of the items and of the site.
+/// Fills in the defaults, makes the entries of `vary` and checks the names of the forecasts
+/// and of the site.
 ///
 /// The warm-up can still be open.
 pub(crate) async fn prepare(
@@ -128,8 +128,7 @@ pub(crate) async fn prepare(
     settings: SimulationSettings,
 ) -> Result<Prepared, Error> {
     let prepared = complete(db, settings).await?;
-    let mut faults = unknown_items(db, &prepared.settings.run).await?;
-    faults.extend(unknown_scenarios(db, &prepared.settings.run).await?);
+    let mut faults = unknown_scenarios(db, &prepared.settings.run).await?;
     faults.extend(given::site_fault(db, &prepared.settings.run).await?);
     if faults.is_empty() {
         Ok(prepared)
@@ -150,27 +149,6 @@ fn new_run(settings: &CompleteSettings, document: Value) -> NewRun {
         trials_total: cases.saturating_mul(run.trials),
         replans_total: replans.unwrap_or(u32::MAX),
     }
-}
-
-async fn unknown_items(
-    db: &mut PgConnection,
-    settings: &RunSettings,
-) -> Result<Vec<SettingFault>, Error> {
-    let positions: Vec<i64> = sqlx::query_scalar(
-        "SELECT n FROM unnest($1::text[]) WITH ORDINALITY AS p(number, n)
-         WHERE NOT EXISTS (SELECT 1 FROM item WHERE item.number = p.number)
-         ORDER BY n",
-    )
-    .bind(&settings.stock_items)
-    .fetch_all(db)
-    .await?;
-    let positions = positions.into_iter();
-    Ok(positions
-        .map(|position| {
-            let field = format!("stock_items[{}]", position - 1);
-            SettingFault::new(field, "is not the number of an item")
-        })
-        .collect())
 }
 
 // A name without a forecast is more likely a mistake. Only the default name may have none.

@@ -50,8 +50,6 @@ pub const DEFAULT_DAYS: u32 = 90;
 const MAX_EXTRA_DAYS: u32 = 366;
 /// Highest seed. A web page reads a JSON number exactly up to this value.
 const MAX_SEED: u64 = (1 << 53) - 1;
-/// Most items whose stock history a user can ask for.
-pub const MAX_STOCK_ITEMS: usize = 100;
 /// Most cases of a run. A case is one policy in one condition.
 pub const MAX_CASES: usize = 50;
 /// Release window of a new run that names none.
@@ -96,11 +94,6 @@ pub struct RunSettings {
     /// Worker threads. Absent means the number of processors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<u32>,
-    /// Numbers of items whose stock history comes first.
-    ///
-    /// The items with sales follow until the limit of the history.
-    #[serde(default)]
-    pub stock_items: Vec<String>,
     /// One choice that filled the omitted values of the generated orders and stock.
     #[serde(default)]
     pub start_preset: Option<StartPreset>,
@@ -345,16 +338,19 @@ pub enum FaultCode {
     MissingEvent,
     /// The run has more policies in conditions than the limit.
     TooManyCases,
+    /// The stock of all items on all days is too large to store.
+    TooManyValues,
 }
 
 impl FaultCode {
     /// All codes in the order of the documents.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::InvalidSetting,
         Self::UnsupportedMode,
         Self::ConflictingSettings,
         Self::MissingEvent,
         Self::TooManyCases,
+        Self::TooManyValues,
     ];
 }
 
@@ -476,7 +472,6 @@ impl RunSettings {
             trials: 1,
             seed: 0,
             threads: None,
-            stock_items: Vec::new(),
             start_preset: None,
             orders_from: OrdersFrom::default(),
             generated_orders: None,
@@ -535,19 +530,6 @@ impl RunSettings {
             "seed",
             format!("must be at most {MAX_SEED}"),
         );
-        faults.check(
-            self.stock_items.len() <= MAX_STOCK_ITEMS,
-            "stock_items",
-            format!("must have at most {MAX_STOCK_ITEMS} entries"),
-        );
-        let mut numbers = BTreeSet::new();
-        for (index, number) in self.stock_items.iter().enumerate() {
-            faults.check(
-                numbers.insert(number),
-                format!("stock_items[{index}]"),
-                "must differ from every other item",
-            );
-        }
         self.validate_start(&mut faults);
         // Too many days are a fault already, so the date checks use the limit.
         let days = self.simulated_days().min(MAX_DAYS.into());

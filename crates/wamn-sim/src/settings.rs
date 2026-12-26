@@ -15,8 +15,8 @@ use sim_core::matrix::matrix;
 use sim_core::registry::{self, Place, SETTINGS, ValueType};
 use sim_core::settings::{
     CombineDays, Condition, DEFAULT_SCHEDULE_DAYS, EQUAL_VARIANT, EventKey, FaultCode,
-    LOW_ABOVE_HIGH, MAX_POLICIES, MAX_STOCK_ITEMS, ReleasedWorkDates, RunSettings, SettingFault,
-    StartPreset, StockFrom, too_many_cases,
+    LOW_ABOVE_HIGH, MAX_POLICIES, ReleasedWorkDates, RunSettings, SettingFault, StartPreset,
+    StockFrom, too_many_cases,
 };
 use sqlx::{PgConnection, PgPool};
 
@@ -108,12 +108,12 @@ enum Shape {
     /// An object with these fields and every change of a place in the registry.
     Changes(Place, &'static [Field]),
     List(&'static Shape),
-    /// Item numbers.
-    Texts,
     /// A value with its own reader.
     Any,
     /// An old field with the text that names the new one.
     Replaced(&'static str),
+    /// An old field without an effect. A client can still send it, and old runs have it.
+    Ignored,
 }
 
 const fn required(name: &'static str, shape: Shape) -> Field {
@@ -178,6 +178,9 @@ const EVENT_VARIANTS: &[Field] = &[
 const DATA_SET: &str = "data_set";
 const NOT_BUILT: &str = "is not built yet";
 
+/// The old choice of the items with a stock history. Every run now has all items.
+const STOCK_ITEMS: &str = "stock_items";
+
 /// The old form of the random events. It has no equal form with two values.
 const OLD_EVENTS: Field = optional("events", Shape::Replaced("is replaced by event_variants"));
 
@@ -222,7 +225,7 @@ const RUN: &[Field] = &[
     optional("trials", Shape::Whole(1, DAYS)),
     optional("seed", Shape::Whole(0, EXACT)),
     optional("threads", Shape::Whole(1, DAYS)),
-    optional("stock_items", Shape::Texts),
+    optional(STOCK_ITEMS, Shape::Ignored),
     optional(
         "start_preset",
         Shape::OneOf(&["steady", "seasonal", "demo"]),
@@ -449,6 +452,7 @@ fn read_object(
     let mut read = Map::new();
     for field in fields {
         let value = match object.get(field.name) {
+            _ if matches!(field.shape, Shape::Ignored) => continue,
             None | Some(Value::Null) if !field.required => continue,
             None | Some(Value::Null) => {
                 found.replace(&place(field.name), "is required", &field.shape)
@@ -497,23 +501,13 @@ fn read_value(value: &Value, shape: &Shape, path: &str, found: &mut Found) -> Va
             }
             _ => "must be an object".to_owned(),
         },
-        Shape::Any | Shape::Replaced(_) => return value.clone(),
+        Shape::Any | Shape::Replaced(_) | Shape::Ignored => return value.clone(),
         Shape::List(shape) => match value {
             Value::Array(entries) => {
                 // One entry too many already breaks the rule for the number of cases.
                 let read = entries.iter().take(MAX_POLICIES + 1).enumerate();
                 let read = read.map(|(index, entry)| {
                     read_value(entry, shape, &format!("{path}[{index}]"), found)
-                });
-                return Value::Array(read.collect());
-            }
-            _ => "must be a list".to_owned(),
-        },
-        Shape::Texts => match value {
-            Value::Array(entries) => {
-                let read = entries.iter().take(MAX_STOCK_ITEMS + 1).enumerate();
-                let read = read.map(|(index, entry)| {
-                    read_value(entry, &Shape::Text, &format!("{path}[{index}]"), found)
                 });
                 return Value::Array(read.collect());
             }
@@ -610,8 +604,8 @@ fn placeholder(shape: &Shape) -> Value {
         Shape::CombineDays => json!("item"),
         Shape::OneOf(names) | Shape::From(names) => json!(names[0]),
         Shape::Settings(_) => json!({}),
-        Shape::List(_) | Shape::Texts => json!([]),
-        Shape::Any | Shape::Replaced(_) => Value::Null,
+        Shape::List(_) => json!([]),
+        Shape::Any | Shape::Replaced(_) | Shape::Ignored => Value::Null,
         Shape::Object(fields) | Shape::Changes(_, fields) => fields
             .iter()
             .filter(|field| field.required)
@@ -818,10 +812,12 @@ pub(crate) fn document(settings: &CompleteSettings) -> Result<Value, Error> {
 }
 
 /// Removes the fields that the start added, so that a new start accepts the settings.
+///
+/// It also removes the old setting that has no effect any more.
 pub(crate) fn without_added(stored: &Value) -> Value {
     let mut settings = stored.clone();
     if let Some(fields) = settings.as_object_mut() {
-        for name in ADDED {
+        for name in ADDED.into_iter().chain([STOCK_ITEMS]) {
             fields.remove(name);
         }
     }

@@ -13,7 +13,9 @@ use mrp_core::ExtKey;
 use rust_decimal::Decimal;
 use sched_core::SchedTime;
 use sim_core::calendar::SimClock;
-use sim_core::charts::{Charts, DayRow, LineResult, LineRow, SiteDayRow, StockRow};
+use sim_core::charts::{
+    Charts, DayRow, LineResult, LineRow, MAX_STOCK_VALUES, SiteDayRow, StockRow,
+};
 use sim_core::engine::RandomEvents;
 use sim_core::fixture::{date, sale, settings};
 use sim_core::input::{Case, CaseStart, StartData};
@@ -23,7 +25,7 @@ use sim_core::planner::NoWatch;
 use sim_core::random::Trial;
 use sim_core::result::{SimulationResult, TrialValues, round_stored, validate};
 use sim_core::runner::{NoRunWatch, run};
-use sim_core::settings::Condition;
+use sim_core::settings::{Condition, FaultCode};
 use sim_core::world::{OpenSale, Opening, Sale};
 
 const WARM_UP: u32 = 2;
@@ -32,7 +34,7 @@ fn decimal(text: &str) -> Decimal {
     text.parse().unwrap()
 }
 
-/// Two policies and four trials with all events, and the stock of every item.
+/// Two policies and four trials with all events.
 fn start(plant: &Plant) -> StartData {
     with_conditions(plant, &["today"])
 }
@@ -47,7 +49,6 @@ fn with_conditions(plant: &Plant, names: &[&str]) -> StartData {
     settings.conditions = names.iter().map(|name| Condition::new(*name)).collect();
     settings.conditions = matrix(&settings.conditions, &settings.event_variants);
     settings.policies[1].replan_days = 3;
-    settings.stock_items = plant.names.items.values().cloned().collect();
     let basis = plant.costs(&settings);
     plant.start(settings, basis)
 }
@@ -189,41 +190,33 @@ fn check_lines(lines: &[&LineRow], trial: usize, values: &TrialValues) {
     assert_eq!(average(&open), values.average_age_not_shipped);
 }
 
-/// Every item has a stock history, so its value explains the stock of each week.
-fn check_items(items: &[&StockRow], days: &[&DayRow], trial: usize) {
-    let mut weeks = BTreeMap::<_, (u32, Decimal, usize)>::new();
-    let mut small = 0;
+/// The items at a site explain its stock on each day.
+fn check_items(items: &[&StockRow], sites: &[&SiteDayRow], trials: usize, trial: usize) {
+    let mut days = BTreeMap::<_, (u32, Decimal)>::new();
     for row in items {
-        let week = weeks
-            .entry(row.week)
-            .or_insert((row.seconds, Decimal::ZERO, 0));
-        assert_eq!(week.0, row.seconds);
-        let empty = row.empty_seconds[trial];
-        assert!(empty <= row.seconds);
-        // A week without units is empty. The average of a very small rest can round to zero:
-        // the parts of a smaller job and of its replacement round separately.
-        assert!(empty < row.seconds || row.quantity[trial].is_zero());
-        if row.quantity[trial].is_zero() && empty < row.seconds {
-            small += 1;
+        assert_eq!(row.unit_seconds.len(), row.seconds.len() * trials);
+        let dates = row.first_day.iter_days().zip(&row.seconds).enumerate();
+        for (index, (date, seconds)) in dates {
+            let place = index * trials + trial;
+            let (units, empty) = (row.unit_seconds[place], row.empty_seconds[place]);
+            assert!(empty <= *seconds);
+            assert_eq!(units.is_zero(), empty == *seconds);
+            let day = (&row.site_location_id, date);
+            let day = days.entry(day).or_insert((*seconds, Decimal::ZERO));
+            assert_eq!(day.0, *seconds);
+            day.1 += units * row.standard_cost;
         }
-        week.1 += row.quantity[trial] * row.standard_cost;
-        week.2 += 1;
     }
-    assert!(small * 10 <= items.len(), "{small} of {}", items.len());
-    let mut count = 0;
-    for (monday, (seconds, value, rows)) in weeks {
-        let of_week = |day: &&&DayRow| (0..7).contains(&(day.day - monday).num_days());
-        let days: Vec<_> = days.iter().filter(of_week).collect();
-        count += days.len();
-        assert_eq!(days.iter().map(|day| day.seconds).sum::<u32>(), seconds);
-        let area = sum(days
-            .iter()
-            .map(|day| day.stock_value[trial] * Decimal::from(day.seconds)));
-        // Each quantity is rounded, and no item costs more than 5000.
-        let limit = decimal("0.0025") * Decimal::from(rows);
-        assert_close(value, area / Decimal::from(seconds), limit, "week");
+    assert_eq!(days.len(), sites.len());
+    for site in sites {
+        let (seconds, area) = days[&(&site.site_location_id, site.day)];
+        assert_eq!(seconds, site.seconds);
+        // Both sides have the same units. But the ledger rounds each change of a stock value
+        // to ten places, and the value of the site is rounded to six places.
+        let limit = decimal("0.00000051");
+        let value = area / Decimal::from(seconds);
+        assert_close(value, site.stock_value[trial], limit, "stock of the items");
     }
-    assert_eq!(count, days.len());
 }
 
 fn check(result: &SimulationResult) {
@@ -256,7 +249,7 @@ fn check(result: &SimulationResult) {
             check_days(&days, trial, values);
             check_sites(&sites, &days, trial, values);
             check_lines(&lines, trial, values);
-            check_items(&items, &days, trial);
+            check_items(&items, &sites, row.trials().len(), trial);
         }
     }
 }
@@ -301,7 +294,7 @@ fn the_shipped_value_of_a_day_has_the_shipments_with_its_date() {
         let world = plant.run_with(&options, &mut planner, &mut ledger).unwrap();
         let days = ledger.finish(&world, &plant.clock).unwrap().charts;
 
-        // Every item has a stock history, so its rows have all costs.
+        // The run has the stock of every item, so these rows have all costs.
         let costs = rows.item_stock.iter();
         let costs: BTreeMap<_, _> = costs
             .map(|row| ((&row.item_id, &row.site_location_id), row.standard_cost))
@@ -489,99 +482,52 @@ fn sold_items(values: &[i64]) -> StartData {
     plant.start(settings, basis)
 }
 
-fn items(data: &StartData) -> Vec<String> {
-    let rows = data.chart_plan().unwrap().take_rows(&data.basis);
-    let rows = rows.into_iter().flat_map(|policy| policy.item_stock);
-    rows.map(|row| row.item_id.0).collect()
-}
-
 #[test]
-fn the_items_with_the_highest_sales_have_a_stock_history() {
-    // One week, so 1000 trials leave room for 2000 items.
-    let values: Vec<_> = (0..2_002).map(|n| if n == 7 { 1 } else { 5 }).collect();
-    let mut data = sold_items(&values);
-    data.settings.trials = 999;
-    assert_eq!(items(&data).len(), 2_002);
-    assert_eq!(data.chart_plan().unwrap().warnings(), [] as [String; 0]);
-    data.settings.trials = 1_000;
-    let chosen = items(&data);
-    // The ID decides between equal values.
-    assert_eq!(chosen.len(), 2_000);
-    for absent in ["P0007", "P2001"] {
-        assert!(!chosen.contains(&absent.to_owned()), "{absent}");
-    }
-    assert_eq!(
-        data.chart_plan().unwrap().warnings(),
-        [
-            "The stock history has 2000 of 2002 items with sales, because the next item needs \
-          2001000 values for all trials and the limit is 2000000."
-        ]
-    );
-    data.settings.stock_items = vec!["number P0007".into(), "unknown".into()];
-    let chosen = items(&data);
-    assert_eq!(chosen.len(), 2_000);
-    assert!(chosen.contains(&"P0007".to_owned()));
-    assert!(!chosen.contains(&"P2000".to_owned()));
-    let plan = data.chart_plan().unwrap();
-    assert_eq!(
-        plan.warnings()[1],
-        "The stock history leaves out chosen items without a source: unknown."
-    );
-}
-
-/// Four sales of each item with these quantities. The last item has its own order.
-fn equal_sales(quantities: [Decimal; 4], last: [Decimal; 4]) -> StartData {
-    let mut data = sold_items(&vec![1; 2_001]);
-    data.settings.trials = 1_000;
-    let inputs = Arc::get_mut(&mut data.bases[0]).unwrap();
-    let sales = std::mem::take(&mut inputs.opening.sales).into_iter();
-    let sales = sales.flat_map(|sale| {
-        let of_item = if sale.line.0 == "2000" {
-            last
-        } else {
-            quantities
-        };
-        (0..).zip(of_item).map(move |(number, quantity)| {
-            let line = ExtKey(format!("{} {number}", sale.line.0));
-            OpenSale {
-                line,
-                quantity,
-                ..sale.clone()
-            }
-        })
+fn every_item_has_its_stock_on_every_day() {
+    let mut b = common::PlantBuilder::new(60);
+    let [sold, part, idle] = ["sold", "part", "idle"].map(|name| {
+        let node = b.item(name);
+        b.catalog.buy(&node, 1);
+        node
     });
-    inputs.opening.sales = sales.collect();
-    let owner = data.owners.values().next().unwrap().clone();
-    let lines = inputs.opening.sales.iter().map(|sale| sale.line.clone());
-    data.owners = lines.map(|line| (line, owner.clone())).collect();
-    data
+    let plant = b.build(Opening {
+        stock: vec![(part.clone(), units(7))],
+        sales: vec![sale("1", &sold, units(4), 3)],
+        ..Opening::default()
+    });
+    let mut settings = settings(5, &["base"]);
+    settings.warm_up_days = WARM_UP;
+    settings.trials = 2;
+    let basis = plant.costs(&settings);
+    let result = checked(&plant.start(settings, basis));
+    let rows = &result.charts.item_stock;
+    let found: Vec<_> = rows.iter().map(|row| row.item_id.clone()).collect();
+    let mut expected = [&sold, &part, &idle].map(|node| node.item_id.clone());
+    expected.sort_unstable();
+    assert_eq!(found, expected);
+    for row in rows {
+        assert_eq!(
+            (row.first_day, &*row.seconds),
+            (date(WARM_UP), &[86_400; 5][..])
+        );
+        assert_eq!((row.unit_seconds.len(), row.empty_seconds.len()), (10, 10));
+    }
+    let of = |item: &ExtKey| rows.iter().find(|row| row.item_id == *item).unwrap();
+    // Nobody sells or uses these two items.
+    let part = of(&part.item_id);
+    assert_eq!(part.unit_seconds, [units(7 * 86_400); 10]);
+    assert_eq!(part.empty_seconds, [0; 10]);
+    let idle = of(&idle.item_id);
+    assert_eq!(idle.unit_seconds, [Decimal::ZERO; 10]);
+    assert_eq!(idle.empty_seconds, [86_400; 10]);
 }
 
-#[test]
-fn the_order_of_the_sales_does_not_change_the_choice_of_items() {
-    // The sum of these values rounds in its last digit, and the order decides how.
-    let unit = decimal("0.1234567890123456789012345678");
-    let quantities = [1_837, 8_743, 5_842, 2_874].map(|n| unit * Decimal::from(n));
-    let mut reversed = quantities;
-    reversed.reverse();
-    let value = |rows: [Decimal; 4]| sum(rows.map(|quantity| quantity * units(3)).into_iter());
-    assert_ne!(value(quantities), value(reversed));
-    let chosen = items(&equal_sales(quantities, quantities));
-    // All sales are equal, so the ID decides.
-    assert_eq!(chosen.len(), 2_000);
-    assert!(!chosen.contains(&"P2000".to_owned()));
-    let other = items(&equal_sales(quantities, reversed));
-    assert!(other == chosen, "the choice depends on the order");
-}
-
-#[test]
-fn a_run_above_a_limit_keeps_the_other_charts() {
-    let mut data = sold_items(&[4, 5]);
+/// The start data of this many policies that are all equal.
+fn with_policies(mut data: StartData, count: usize) -> StartData {
     let base = data.settings.policies[0].clone();
-    data.settings.trials = 1_000;
-    data.settings.policies = vec![base; 60];
+    data.settings.policies = vec![base; count];
     let start = data.cases[0].clone();
-    let cases = (0..60).map(|policy| CaseStart {
+    let cases = (0..count).map(|policy| CaseStart {
         case: Case {
             policy,
             condition: 0,
@@ -589,6 +535,44 @@ fn a_run_above_a_limit_keeps_the_other_charts() {
         ..start.clone()
     });
     data.cases = cases.collect();
+    data
+}
+
+#[test]
+fn a_run_with_too_much_daily_stock_cannot_start() {
+    // A run of a normal size always fits: item-sites, days, policies and trials.
+    const { assert!(500 * 180 * 8 * 20 <= MAX_STOCK_VALUES) };
+    // One item has 7 days * 50 policies * 1000 trials = 350000 values.
+    let largest = MAX_STOCK_VALUES / 350_000;
+    let run = |items: usize| {
+        let mut data = with_policies(sold_items(&vec![1; items]), 50);
+        data.settings.trials = 1_000;
+        data
+    };
+    let plan = run(largest).chart_plan().unwrap();
+    assert!(plan.warnings()[0].starts_with("The charts have no single sales lines"));
+
+    let data = run(largest + 1);
+    let error = data.chart_plan().unwrap_err();
+    assert!(error.is_invalid_settings(), "{error}");
+    assert_eq!(error.setting_faults().len(), 1);
+    let fault = &error.setting_faults()[0];
+    assert_eq!(
+        (fault.code, &*fault.field),
+        (FaultCode::TooManyValues, "trials")
+    );
+    assert_eq!(
+        fault.message,
+        "gives 115 items at sites * 7 days * 50 cases * 1000 trials = 40250000 values of the \
+         daily stock. The limit is 40000000. Reduce the trials, the days, the policies or the \
+         conditions."
+    );
+}
+
+#[test]
+fn a_run_above_a_limit_keeps_the_other_charts() {
+    let mut data = with_policies(sold_items(&[4, 5]), 60);
+    data.settings.trials = 1_000;
     let mut plan = data.chart_plan().unwrap();
     assert_eq!(
         plan.warnings(),
@@ -602,14 +586,22 @@ fn a_run_above_a_limit_keeps_the_other_charts() {
     for (rows, number) in policies.iter().zip(1..) {
         assert_eq!((rows.days.len(), rows.lines.len()), (0, 2));
         assert!(rows.site_days.is_empty());
+        // The stock of the items has its own limit.
         assert_eq!(rows.item_stock.len(), 2);
+        assert_eq!(rows.item_stock[0].unit_seconds.len(), 7 * 1_000);
         assert!(rows.lines.iter().all(|row| row.policy_number == number));
         assert!(rows.lines.iter().all(|row| row.results.len() == 1_000));
     }
 
-    let lines: Vec<_> = (0..4_001).map(|_| 1).collect();
-    let mut data = sold_items(&lines);
+    let mut data = sold_items(&[1]);
     data.settings.trials = 1_000;
+    let sales = &mut Arc::get_mut(&mut data.bases[0]).unwrap().opening.sales;
+    let first = sales[0].clone();
+    let lines = (0..4_001).map(|line| OpenSale {
+        line: ExtKey(line.to_string()),
+        ..first.clone()
+    });
+    *sales = lines.collect();
     // The plan only counts these lines. A row needs the owner of its line.
     data.owners.clear();
     let mut plan = data.chart_plan().unwrap();

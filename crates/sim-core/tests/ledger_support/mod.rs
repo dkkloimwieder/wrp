@@ -203,12 +203,7 @@ impl Catalog {
 }
 
 /// Plans the charts of one policy with one trial.
-pub fn chart_plan(
-    basis: &CostBasis,
-    clock: &SimClock,
-    sales: &[OpenSale],
-    stock_items: &[&PoolNodeKey],
-) -> ChartPlan {
+pub fn chart_plan(basis: &CostBasis, clock: &SimClock, sales: &[OpenSale]) -> ChartPlan {
     let owners = sales.iter().map(|sale| {
         let owner = SalesLineOwner {
             sales_order_id: key("order"),
@@ -223,10 +218,6 @@ pub fn chart_plan(
         trials: 1,
         cases: vec![(Case::default(), sales)],
         owners: &owners.collect(),
-        stock_items: stock_items
-            .iter()
-            .map(|node| node.item_id.clone())
-            .collect(),
     })
     .unwrap()
 }

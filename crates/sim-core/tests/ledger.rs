@@ -574,7 +574,7 @@ fn costs_count_at_the_site_on_the_day_of_the_end() {
         sale("3", &example.a_west, 1, 2),
         sale("4", &example.a, 1, 3),
     ];
-    let mut plan = chart_plan(&example.basis, &example.clock, &sales, &[]);
+    let mut plan = chart_plan(&example.basis, &example.clock, &sales);
     let stock = [
         (&example.a, "10"),
         (&example.p, "150"),

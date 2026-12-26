@@ -1162,11 +1162,7 @@ fn each_condition_has_the_results_and_the_comparison_of_a_run_with_only_this_con
                     assert!(rows == one.charts.$rows, "plant {seed}, condition {number}: {name}");
                 )+};
             }
-            same_rows!(days, site_days, lines);
-            if number == 1 {
-                // The first condition chooses the items of the stock history.
-                same_rows!(item_stock);
-            }
+            same_rows!(days, site_days, lines, item_stock);
         }
         different += u32::from(all.cases[0].outcome != all.cases[1].outcome);
     }

@@ -121,16 +121,29 @@ pub async fn store(pool: &PgPool, with_charts: bool) -> TestResult<ChartRun> {
         quantity: Decimal::from(4 + place) * Decimal::from(if policy_number == 1 { 1 } else { 10 }),
         results: self::results(results),
     };
-    let stock = |policy_number, site: usize, week: i32, seconds, quantity: Trials| StockRow {
-        policy_number,
-        condition_number: 1,
-        item_id: key(items[0]),
-        site_location_id: key(sites[site]),
-        week: day(week),
-        seconds,
-        standard_cost: Decimal::from(2 + site),
-        quantity: decimals(quantity),
-        empty_seconds: vec![0; 5],
+    // The average units of the first week with 200 seconds, and of its next Monday. The first day
+    // has all units of its week, so its average is twice as high.
+    let stock = |site: usize, week: Trials, monday: Trials| {
+        let seconds = [100, 50, 10, 10, 10, 10, 10, 100];
+        let units = |average: Trials, seconds: i64| decimals(average.map(|n| n * seconds));
+        let empty = seconds.iter().zip(0..);
+        let empty = empty.map(|(seconds, day)| if (1..7).contains(&day) { *seconds } else { 0 });
+        StockRow {
+            policy_number: 1,
+            condition_number: 1,
+            item_id: key(items[0]),
+            site_location_id: key(sites[site]),
+            first_day: day(0),
+            seconds: seconds.to_vec(),
+            standard_cost: Decimal::from(2 + site),
+            unit_seconds: [
+                units(week, 200),
+                decimals([0; 5]).repeat(6),
+                units(monday, 100),
+            ]
+            .concat(),
+            empty_seconds: empty.flat_map(|seconds| [seconds; 5]).collect(),
+        }
     };
     // The stock, then the output, the cost and the scrap of the completed jobs.
     let site_day = |policy_number, site: usize, (offset, seconds), values: [Trials; 4]| {
@@ -198,12 +211,7 @@ pub async fn store(pool: &PgPool, with_charts: bool) -> TestResult<ChartRun> {
             line(2, 1, [0; 5]),
             line(2, 2, [0; 5]),
         ],
-        item_stock: vec![
-            stock(1, 0, 0, 200, [1, 2, 3, 4, 5]),
-            stock(1, 0, 7, 100, [4; 5]),
-            stock(1, 1, 0, 200, [10; 5]),
-            stock(1, 1, 7, 100, [1; 5]),
-        ],
+        item_stock: vec![stock(0, [1, 2, 3, 4, 5], [4; 5]), stock(1, [10; 5], [1; 5])],
     };
     let trial = |number: i64| TrialValues {
         lines_due: 3,

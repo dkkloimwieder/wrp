@@ -278,13 +278,11 @@ pub struct StartData {
 impl StartData {
     /// Decides what every trial records for the charts.
     ///
-    /// An item of the settings without a source records nothing and gives a warning.
-    ///
     /// # Errors
     ///
     /// Returns the errors of [ChartPlan::new].
     pub fn chart_plan(&self) -> Result<ChartPlan, SimError> {
-        // The names, the dates and the costs are the same in every condition.
+        // The dates and the costs are the same in every condition.
         let missing = || error::invalid_start("each run needs a condition and a policy");
         let factory = &self.conditions.first().ok_or_else(missing)?.factory;
         // A policy changes no sale, so each condition has one list.
@@ -302,32 +300,13 @@ impl StartData {
             let inputs = sales.get(start.case.condition).ok_or_else(missing)?;
             cases.push((start.case, inputs.opening.sales.as_slice()));
         }
-        let names = factory.names.items.iter();
-        let ids: BTreeMap<_, _> = names.map(|(id, number)| (number, id)).collect();
-        let listed = self.settings.stock_items.iter();
-        let mut plan = ChartPlan::new(&ChartInput {
+        ChartPlan::new(&ChartInput {
             clock: &factory.clock,
             basis: &self.basis,
             trials: self.settings.trials,
             cases,
             owners: &self.owners,
-            stock_items: listed
-                .clone()
-                .filter_map(|number| ids.get(number).copied().cloned())
-                .collect(),
-        })?;
-        let absent = listed.filter(|number| {
-            let id = ids.get(number);
-            id.is_none_or(|id| self.basis.places_of(id).len() == 0)
-        });
-        let absent: Vec<_> = absent.map(String::as_str).collect();
-        if !absent.is_empty() {
-            plan.warn(format!(
-                "The stock history leaves out chosen items without a source: {}.",
-                absent.join(", ")
-            ));
-        }
-        Ok(plan)
+        })
     }
 
     /// Returns the planning inputs of a case with the changes of its condition and policy.

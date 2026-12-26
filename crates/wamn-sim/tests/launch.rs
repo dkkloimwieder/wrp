@@ -61,7 +61,7 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
     let expected = json!({
         "note": "invented", "start_date": day(0), "warm_up_days": 5, "days": 10,
         "max_extra_days": 180, "trials": 2, "seed": 0, "threads": processors(),
-        "stock_items": [], "start_preset": null, "orders_from": "live", "stock_from": "live",
+        "start_preset": null, "orders_from": "live", "stock_from": "live",
         "generated_orders": null, "generated_stock": null, "orders_data_set": null,
         "stock_data_set": null,
         "policies": [{
@@ -133,24 +133,20 @@ async fn empty_system_settings_store_the_settings_of_the_items(pool: PgPool) -> 
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_unknown_item_of_the_stock_history_is_a_wrong_setting(pool: PgPool) -> TestResult {
-    let fixture = mrp::Fixture::new(pool.clone()).await?;
-    fixture.item("gear").await?;
+async fn a_copy_of_an_old_run_can_name_items_of_the_stock_history(pool: PgPool) -> TestResult {
+    // The item does not have to exist any more.
     let mut settings = document();
-    settings["stock_items"] = json!(["test-gear", "test-gears"]);
-    let error = begin(&pool, &settings).await.expect_err("no such item");
-    assert!(error.is_invalid_settings(), "{error}");
-    let [fault] = error.setting_faults() else {
-        return Err(format!("one fault, got {error}").into());
-    };
-    assert_eq!(fault.field, "stock_items[1]");
-    assert_eq!(fault.message, "is not the number of an item");
-    assert_eq!(runs(&pool).await?, 0);
-
     settings["stock_items"] = json!(["test-gear"]);
     let id = begin(&pool, &settings).await?;
-    let stored = read_record(&pool, id).await?.settings;
-    assert_eq!(stored["stock_items"], json!(["test-gear"]));
+    let mut old = read_record(&pool, id).await?;
+    assert_eq!(old.settings.get("stock_items"), None);
+    old.settings["stock_items"] = json!(["test-gear"]);
+    // The interface shows the settings of an old run without it.
+    assert_eq!(old.start_settings().get("stock_items"), None);
+    let copy = begin(&pool, &old.start_settings()).await?;
+    let copy = read_record(&pool, copy).await?;
+    assert_eq!(copy.settings.get("stock_items"), None);
+    assert_eq!(copy.settings["policies"], old.settings["policies"]);
     Ok(())
 }
 

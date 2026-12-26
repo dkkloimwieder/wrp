@@ -740,22 +740,26 @@ fn validate_charts(result: &SimulationResult) -> Result<(), String> {
     for row in item_stock {
         let (item, site) = (&row.item_id, &row.site_location_id);
         let numbers = (row.policy_number, row.condition_number);
-        let place = format!(
-            "{}, item {}, site {}, week {}",
-            case_text(numbers),
-            item.0,
-            site.0,
-            row.week
-        );
-        let counts = [row.quantity.len(), row.empty_seconds.len()];
-        check(&place, numbers, &counts)?;
-        if let Some(empty) = row.empty_seconds.iter().find(|n| **n > row.seconds) {
-            return Err(format!("{place}: {empty} empty seconds of {}", row.seconds));
+        let place = format!("{}, item {}, site {}", case_text(numbers), item.0, site.0);
+        let days = row.seconds.len();
+        if days == 0 {
+            return Err(format!("{place} has no days"));
         }
-        for value in &row.quantity {
-            check_range("quantity", *value).map_err(|text| format!("{place}: {text}"))?;
+        if row.unit_seconds.len() != row.empty_seconds.len() || row.unit_seconds.len() % days != 0 {
+            return Err(format!(
+                "{place} has {} and {} values for {days} days",
+                row.unit_seconds.len(),
+                row.empty_seconds.len()
+            ));
         }
-        if !keys.insert((numbers, item, site, row.week)) {
+        let of_day = row.unit_seconds.len() / days;
+        check(&place, numbers, &[of_day])?;
+        for (empty, seconds) in row.empty_seconds.chunks(of_day.max(1)).zip(&row.seconds) {
+            if let Some(empty) = empty.iter().find(|n| *n > seconds) {
+                return Err(format!("{place}: {empty} empty seconds of {seconds}"));
+            }
+        }
+        if !keys.insert((numbers, item, site)) {
             return Err(format!("{place} occurs twice"));
         }
     }

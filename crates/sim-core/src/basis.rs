@@ -478,12 +478,6 @@ impl CostBasis {
             })
     }
 
-    /// Returns the positions of an item at all its sites.
-    pub(crate) fn places_of(&self, item: &ExtKey) -> impl ExactSizeIterator<Item = usize> {
-        static NONE: BTreeMap<ExtKey, usize> = BTreeMap::new();
-        self.positions.get(item).unwrap_or(&NONE).values().copied()
-    }
-
     pub(crate) fn source(&self, id: &ExtKey) -> Result<&SourceBasis, SimError> {
         self.sources
             .get(id)

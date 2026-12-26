@@ -29,7 +29,7 @@ const TABLES: [&str; 6] = [
     "sim_daily",
     "sim_site_daily",
     "sim_line_result",
-    "sim_item_stock",
+    "sim_item_daily",
 ];
 
 fn key(id: Uuid) -> ExtKey {
@@ -102,11 +102,17 @@ fn with_charts(keys: Keys) -> SimulationResult {
         condition_number: 1,
         item_id: key(keys.item),
         site_location_id: key(keys.site),
-        week: date(0),
-        seconds: 500_000,
+        first_day: date(0),
+        // The second day has the change of the clock.
+        seconds: vec![86_400, 82_800],
         standard_cost: Decimal::ONE / Decimal::from(3),
-        quantity: vec![Decimal::new(25, 1), Decimal::ZERO],
-        empty_seconds: vec![0, 500_000],
+        unit_seconds: vec![
+            Decimal::new(25, 1),
+            Decimal::ZERO,
+            4.into(),
+            Decimal::new(1, 6),
+        ],
+        empty_seconds: vec![0, 86_400, 5, 0],
     };
     SimulationResult {
         charts: Charts {
@@ -185,14 +191,18 @@ async fn each_array_has_one_element_for_each_trial(pool: PgPool) -> TestResult {
             .await?;
     let third = Decimal::ONE / Decimal::from(3);
     assert_eq!(costs, [None, Some(third)]);
-    let (cost, quantity, empty): (Decimal, Vec<Decimal>, Vec<i32>) = sqlx::query_as(
-        "SELECT standard_cost, quantity, empty_seconds FROM sim_item_stock WHERE policy_number = 2",
+    type Stock = (NaiveDate, Vec<i32>, Decimal, Vec<Decimal>, Vec<i32>);
+    let stock: Stock = sqlx::query_as(
+        "SELECT first_day, seconds, standard_cost, unit_seconds, empty_seconds
+         FROM sim_item_daily WHERE policy_number = 2",
     )
     .fetch_one(&pool)
     .await?;
-    assert_eq!(cost, third);
-    assert_eq!(quantity, [Decimal::new(25, 1), Decimal::ZERO]);
-    assert_eq!(empty, [0, 500_000]);
+    assert_eq!((stock.0, stock.2), (date(0), third));
+    assert_eq!(stock.1, [86_400, 82_800]);
+    // Both trials of the first day come first. Nothing is rounded.
+    assert_eq!(stock.3, result.charts.item_stock[1].unit_seconds);
+    assert_eq!(stock.4, [0, 86_400, 5, 0]);
     Ok(())
 }
 
@@ -359,19 +369,22 @@ async fn many_rows_with_one_trial_need_several_inserts(pool: PgPool) -> TestResu
 async fn arrays_with_other_lengths_and_repeated_rows_are_refused(pool: PgPool) -> TestResult {
     let good = with_charts(keys(&pool).await?);
     let mut run = admit(&pool, &new_run()).await?;
-    let changes: [fn(&mut Charts); 12] = [
+    let changes: [fn(&mut Charts); 15] = [
         |charts| charts.days[0].open_late_lines.push(1),
         |charts| charts.days[1].day = charts.days[0].day.succ_opt().unwrap_or_default(),
         |charts| charts.days[0].policy_number = 3,
         |charts| charts.lines[0].results.truncate(1),
         |charts| charts.lines[0].sales_order_line_id = ExtKey("first".into()),
-        |charts| charts.item_stock[0].quantity.clear(),
+        |charts| charts.item_stock[0].unit_seconds.clear(),
+        |charts| charts.item_stock[0].seconds.clear(),
+        |charts| charts.item_stock[0].seconds.push(1),
+        |charts| charts.item_stock[0].seconds.truncate(1),
         |charts| charts.item_stock[0].policy_number = 2,
         |charts| charts.site_days[0].cause_scrap.push(Decimal::ONE),
         |charts| charts.site_days[0].site_location_id = ExtKey("here".into()),
         |charts| charts.site_days[0].policy_number = 2,
         |charts| charts.item_stock[0].empty_seconds.push(1),
-        |charts| charts.item_stock[0].empty_seconds[0] = 500_001,
+        |charts| charts.item_stock[0].empty_seconds[0] = 86_401,
     ];
     for (index, change) in changes.into_iter().enumerate() {
         let mut result = good.clone();
@@ -399,9 +412,10 @@ async fn arrays_with_other_lengths_and_repeated_rows_are_refused(pool: PgPool) -
         ("sim_site_daily SET shipped_value = '{1}'", "23514"),
         ("sim_site_daily SET stock_value = NULL", "23502"),
         ("sim_line_result SET open_days = '{1}'", "23514"),
-        ("sim_item_stock SET week = '2026-01-06'", "23514"),
-        ("sim_item_stock SET quantity = '{}'", "23514"),
-        ("sim_item_stock SET empty_seconds = '{1}'", "23514"),
+        ("sim_item_daily SET seconds = '{}'", "23514"),
+        ("sim_item_daily SET seconds = '{1,2,3}'", "23514"),
+        ("sim_item_daily SET unit_seconds = '{}'", "23514"),
+        ("sim_item_daily SET empty_seconds = '{1}'", "23514"),
     ] {
         let table = sql.split(' ').next().unwrap_or_default();
         let off = format!("ALTER TABLE {table} DISABLE TRIGGER {table}_write_guard");
