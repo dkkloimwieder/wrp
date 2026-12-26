@@ -16,8 +16,11 @@ use super::{DifferenceType, Dimension, Faults, Metric, MetricFaultCode, MetricSt
 use crate::store::CaseNumbers as Case;
 use crate::{Error, error};
 
-/// Most rows of an answer with a base, before it is cut into pages.
-pub(super) const MAX_COMPARED_ROWS: usize = 500_000;
+/// Most rows of an answer with a base or with daily values, before it is cut into pages.
+///
+/// The service keeps all rows in memory. A chart has a few thousand points, and even
+/// 1,000 items by day for 90 days in 5 policies have 450,000 rows.
+pub(super) const MAX_ROWS: usize = 500_000;
 
 /// The value of a metric in one group and trial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,7 +306,7 @@ impl Table {
                     add(group, index, index + 1);
                 }
             }
-            if self.groups.len() > MAX_COMPARED_ROWS {
+            if self.groups.len() > MAX_ROWS {
                 return;
             }
         }
@@ -312,18 +315,17 @@ impl Table {
 
 /// Refuses an answer with a base that has too many rows.
 pub(super) fn check_rows(query: &Query, rows: usize) -> Result<(), Error> {
-    if query.base.is_none() || rows <= MAX_COMPARED_ROWS {
+    if query.base.is_none() || rows <= MAX_ROWS {
         return Ok(());
     }
+    Err(too_many_rows(format!(
+        "The answer has more than {MAX_ROWS} rows. With a base this is the limit. Select one policy or fewer dimensions."
+    )))
+}
+
+/// Reports an answer whose rows need too much memory.
+pub(super) fn too_many_rows(message: String) -> Error {
     let mut faults = Faults(Vec::new());
-    faults.add(
-        MetricFaultCode::TooManyRows,
-        "by",
-        None,
-        format!(
-            "The answer has more than {MAX_COMPARED_ROWS} rows. With a base this is the limit. Select one policy or fewer dimensions."
-        ),
-        None,
-    );
-    Err(error::invalid_metric_request(faults.0))
+    faults.add(MetricFaultCode::TooManyRows, "by", None, message, None);
+    error::invalid_metric_request(faults.0)
 }

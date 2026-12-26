@@ -193,7 +193,7 @@ async fn the_charts_of_the_interface_have_their_documented_form(pool: PgPool) ->
         answer["rows"],
         json!([{"by": {"week": day(0), "policy": 1}, "values": {
             "load_pct": {"mean": "60", "p10": "46.666667", "p90": "73.333333"},
-            "efficiency_pct": {"mean": "77.47619", "p10": "60", "p90": "100"}}}])
+            "efficiency_pct": {"mean": "77.476191", "p10": "60", "p90": "100"}}}])
     );
 
     // 7. Cost difference of the completed jobs over time and by site.

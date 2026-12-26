@@ -17,7 +17,9 @@ use sim_core::result::{TrialValues, WorkCenterHours, round_stored, work_center_h
 use sqlx::{PgConnection, Postgres, QueryBuilder};
 use uuid::Uuid;
 
-use super::compare::{Found, Part, Side, Values, blank, cell, cells, check_rows, width};
+use super::compare::{
+    Found, MAX_ROWS, Part, Side, Values, blank, cell, cells, check_rows, too_many_rows, width,
+};
 use super::{
     Better, DateBasis, DateFilter, DayColumn, DifferenceType, Dimension, DimensionType, JobCosts,
     LateClass, MAX_DIMENSIONS, Metric, MetricFilters, MetricStatistic, MetricUnit, Query, Recorded,
@@ -527,6 +529,11 @@ pub(super) async fn answer(
             let ids = present_ids(db, run.id, filters, &places, dimension, &known).await?;
             let rows = read_records(db, run.id, [&plan.cases, &bases], dimension, ids).await?;
             plan.records.insert(dimension, Records::new(rows));
+        }
+    }
+    for (place, daily) in [(Place::Items, ITEM_DAYS), (Place::CenterDays, CENTER_DAYS)] {
+        if places.contains_key(&place) {
+            check_daily_rows(db, run.id, &plan, daily).await?;
         }
     }
     let plan = Arc::new(plan);
@@ -1438,13 +1445,155 @@ async fn line_rows(
         .await
 }
 
-/// Returns the column with the date of each day of a row that has all counted days.
+/// A table whose rows have lists with all counted days.
+#[derive(Debug, Clone, Copy)]
+struct Daily {
+    table: &'static str,
+    /// A list with one value for each day.
+    days: &'static str,
+    /// A list with one value for each day and trial.
+    values: &'static str,
+}
+
+const ITEM_DAYS: Daily = Daily {
+    table: "sim_item_daily",
+    days: "seconds",
+    values: "unit_seconds",
+};
+const CENTER_DAYS: Daily = Daily {
+    table: "sim_center_daily",
+    days: "open_seconds",
+    values: "run_seconds",
+};
+
+/// The part of the lists of a [Daily] table that a request needs.
 ///
-/// `list` is a column with one value for each day. The caller applies the date filters.
-fn days_of(list: &str) -> String {
-    format!(
-        "ARRAY(SELECT first_day + n FROM generate_series(0, cardinality({list}) - 1) n) AS days"
-    )
+/// Every row of a run has the same days. So PostgreSQL can cut the lists before it sends them.
+#[derive(Debug)]
+struct Cut {
+    /// The dates that the filters leave.
+    dates: Vec<NaiveDate>,
+    /// Positions of the first of these dates and of the day after the last one, from zero.
+    from: usize,
+    until: usize,
+    trials: usize,
+}
+
+impl Cut {
+    /// Returns nothing if the run has no rows or no day that the filters leave.
+    async fn read(
+        db: &mut PgConnection,
+        run: Uuid,
+        daily: Daily,
+        filters: &MetricFilters,
+    ) -> sqlx::Result<Option<Self>> {
+        let Daily {
+            table,
+            days,
+            values,
+        } = daily;
+        let lists: Option<(NaiveDate, i32, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT first_day, cardinality({days}), cardinality({values}) FROM {table}
+             WHERE sim_run_id = $1 LIMIT 1"
+        )))
+        .bind(run)
+        .fetch_optional(db)
+        .await?;
+        let Some((first_day, days, values)) = lists else {
+            return Ok(None);
+        };
+        let size = |count: i32| usize::try_from(count).unwrap_or_default();
+        let dates = first_day.iter_days().take(size(days)).enumerate();
+        let selected = dates
+            .filter(|(_, day)| filters.day.contains(*day) && filters.week.contains(week(*day)));
+        let (places, dates): (Vec<_>, Vec<_>) = selected.unzip();
+        let ends = places.first().zip(places.last());
+        Ok(ends.map(|(first, last)| Self {
+            from: *first,
+            until: last + 1,
+            trials: size(values).checked_div(size(days)).unwrap_or_default(),
+            dates,
+        }))
+    }
+
+    /// Returns the column with the date of each day.
+    fn dates(&self) -> String {
+        let (from, until) = (self.from, self.until);
+        format!("ARRAY(SELECT first_day + n FROM generate_series({from}, {until} - 1) n) AS days")
+    }
+
+    /// Returns a list with one value for each day.
+    fn days(&self, list: &str) -> String {
+        format!("{list}[{}:{}]", self.from + 1, self.until)
+    }
+
+    /// Returns a list with one value for each day and trial.
+    fn values(&self, list: &str) -> String {
+        let place = |day: usize| day * self.trials;
+        format!("{list}[{}:{}]", place(self.from) + 1, place(self.until))
+    }
+}
+
+/// Refuses an answer with too many rows before it reads them.
+///
+/// Every row of the table has all days and trials, so the number is exact.
+async fn check_daily_rows(
+    db: &mut PgConnection,
+    run: Uuid,
+    plan: &Plan,
+    daily: Daily,
+) -> Result<(), Error> {
+    let filters = &plan.query.filters;
+    let has = |dimension: Dimension| plan.query.by.contains(&dimension);
+    let (Some(case), Some(cut)) = (
+        plan.cases.first(),
+        Cut::read(db, run, daily, filters).await?,
+    ) else {
+        return Ok(());
+    };
+    let columns = [
+        (Dimension::Item, "item_id"),
+        (Dimension::Site, "site_location_id"),
+        (Dimension::WorkCenter, "work_center_id"),
+    ];
+    let columns: Vec<_> = columns
+        .iter()
+        .filter(|row| has(row.0))
+        .map(|r| r.1)
+        .collect();
+    let records = if columns.is_empty() {
+        1
+    } else {
+        let count = format!("count(DISTINCT ({}))", columns.join(", "));
+        let mut sql = select(&count, daily.table, None, run, Some(*case), filters);
+        let count: i64 = sql.build_query_scalar().fetch_one(db).await?;
+        usize::try_from(count).unwrap_or_default()
+    };
+    let dates = if has(Dimension::Day) {
+        cut.dates.len()
+    } else if has(Dimension::Week) {
+        cut.dates
+            .iter()
+            .copied()
+            .map(week)
+            .collect::<BTreeSet<_>>()
+            .len()
+    } else {
+        1
+    };
+    let trials = if has(Dimension::Trial) {
+        plan.trials.len()
+    } else {
+        1
+    };
+    let factors = [records, dates, trials, plan.cases.len()];
+    let rows = factors.into_iter().fold(1, usize::saturating_mul);
+    if rows <= MAX_ROWS {
+        return Ok(());
+    }
+    Err(too_many_rows(format!(
+        "The answer has {rows} rows. The limit is {MAX_ROWS}. Select one policy, fewer days, fewer records or fewer dimensions."
+    )))
 }
 
 async fn center_rows(
@@ -1454,19 +1603,28 @@ async fn center_rows(
     filters: &MetricFilters,
     by_center: bool,
 ) -> sqlx::Result<Vec<CenterRow>> {
+    let Some(cut) = Cut::read(db, run, CENTER_DAYS, filters).await? else {
+        return Ok(Vec::new());
+    };
     // Two work centers can share a station. The total of all of them counts each stop once. A
     // request for several of them has the work center in its rows, see single_value.
     let stops = if by_center {
         "stop_seconds"
     } else {
-        "stop_once_seconds AS stop_seconds"
+        "stop_once_seconds"
     };
-    let days = days_of("open_seconds");
     let columns = format!(
-        "work_center_id, {days}, open_seconds, setup_seconds, run_seconds, standard_seconds,
-         {stops}"
+        "work_center_id, {}, {} AS open_seconds, {} AS setup_seconds, {} AS run_seconds,
+         {} AS standard_seconds, {} AS stop_seconds",
+        cut.dates(),
+        cut.days("open_seconds"),
+        cut.values("setup_seconds"),
+        cut.values("run_seconds"),
+        cut.values("standard_seconds"),
+        cut.values(stops),
     );
-    select(&columns, "sim_center_daily", None, run, Some(case), filters)
+    let table = CENTER_DAYS.table;
+    select(&columns, table, None, run, Some(case), filters)
         .build_query_as()
         .fetch_all(db)
         .await
@@ -1478,10 +1636,17 @@ async fn stock_rows(
     case: Case,
     filters: &MetricFilters,
 ) -> sqlx::Result<Vec<StockRow>> {
-    let days = days_of("seconds");
-    let columns =
-        format!("item_id, site_location_id, standard_cost, seconds, unit_seconds, {days}");
-    select(&columns, "sim_item_daily", None, run, Some(case), filters)
+    let Some(cut) = Cut::read(db, run, ITEM_DAYS, filters).await? else {
+        return Ok(Vec::new());
+    };
+    let columns = format!(
+        "item_id, site_location_id, standard_cost, {}, {} AS seconds, {} AS unit_seconds",
+        cut.dates(),
+        cut.days("seconds"),
+        cut.values("unit_seconds"),
+    );
+    // The cut can contain days between two selected ones. add_stock leaves them out.
+    select(&columns, ITEM_DAYS.table, None, run, Some(case), filters)
         .build_query_as()
         .fetch_all(db)
         .await
@@ -1555,29 +1720,32 @@ async fn present_ids(
         Dimension::Customer => "customer_id",
         Dimension::Order => "sales_order_id",
         Dimension::Line => "sales_order_line_id",
-        _ => {
-            // Every trial has the same work centers, so one row is enough.
-            return sqlx::query_scalar(
-                "SELECT (center->>'work_center_id')::uuid
-                 FROM (SELECT work_centers FROM sim_result
-                       WHERE sim_run_id = $1 AND policy_number = ANY($2)
-                         AND condition_number = ANY($3)
-                       ORDER BY policy_number, condition_number, trial LIMIT 1) r,
-                      jsonb_array_elements(r.work_centers) center",
-            )
-            .bind(run)
-            .bind(numbers(cases, |case| case.policy))
-            .bind(numbers(cases, |case| case.condition))
-            .fetch_all(db)
-            .await;
-        }
+        _ => "work_center_id",
     };
     let mut ids = BTreeSet::new();
+    if places.contains_key(&Place::Centers) {
+        // Every trial has the same work centers, so one row is enough.
+        let centers: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT (center->>'work_center_id')::uuid
+             FROM (SELECT work_centers FROM sim_result
+                   WHERE sim_run_id = $1 AND policy_number = ANY($2)
+                     AND condition_number = ANY($3)
+                   ORDER BY policy_number, condition_number, trial LIMIT 1) r,
+                  jsonb_array_elements(r.work_centers) center",
+        )
+        .bind(run)
+        .bind(numbers(cases, |case| case.policy))
+        .bind(numbers(cases, |case| case.condition))
+        .fetch_all(&mut *db)
+        .await?;
+        ids.extend(centers);
+    }
     for (place, table, date) in [
         (Place::Sites, "sim_site_daily", Some("day")),
         (Place::Lines, "sim_line_result", Some("need_date")),
         // An answer names only the records of its rows, so records of other days do no harm.
         (Place::Items, "sim_item_daily", None),
+        (Place::CenterDays, "sim_center_daily", None),
         (Place::ItemWeeks, "sim_item_stock", None),
         (Place::Supply, "sim_item_cost", None),
     ] {

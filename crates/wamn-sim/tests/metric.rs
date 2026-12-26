@@ -451,6 +451,23 @@ async fn the_stock_of_an_item_adds_the_average_of_its_sites(pool: PgPool) -> Tes
     some.filters.week.list = Some([day(0)].into());
     let answer = read(&pool, chart.run, &some).await?;
     assert_eq!(values(&answer, "item_stock_quantity"), days[6..7]);
+    // Two single days. The days between them are not in the answer.
+    some = stock.clone();
+    some.filters.day.list = Some([day(0), day(7)].into());
+    let answer = read(&pool, chart.run, &some).await?;
+    let both = [days[0].clone(), days[7].clone()];
+    assert_eq!(values(&answer, "item_stock_quantity"), both);
+    some.by = words("site");
+    let answer = read(&pool, chart.run, &some).await?;
+    // (100 * 6 + 100 * 4) / 200 and (100 * 20 + 100 * 1) / 200.
+    let [site, west] = chart.sites.map(|id| id.to_string());
+    let sites = [(site, "5"), (west, "10.5")];
+    assert_eq!(
+        values(&answer, "item_stock_quantity"),
+        sites.map(|(site, mean)| json!([{"site": site}, {"mean": mean}]))
+    );
+    some.filters.day.list = Some([day(30)].into());
+    assert_eq!(read(&pool, chart.run, &some).await?["total"], 0);
     // (100 * 26 + 50 * 0) / 150.
     some = stock.clone();
     some.by = words("policy");
@@ -466,6 +483,66 @@ async fn the_stock_of_an_item_adds_the_average_of_its_sites(pool: PgPool) -> Tes
         .insert(Dimension::Item, [chart.items[1]].into());
     let answer = read(&pool, chart.run, &stock).await?;
     assert_eq!((&answer["total"], &answer["rows"]), (&json!(0), &json!([])));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_answer_with_too_many_daily_values_is_refused_before_the_read(
+    pool: PgPool,
+) -> TestResult {
+    let chart = store(&pool, true).await?;
+    let (run, items) = (chart.run, [chart.items[0]]);
+    // Invented days until the year 2162. Two sites with five trials have 500,000 rows.
+    let fill = async |days: i32| -> sqlx::Result<()> {
+        let sql = format!(
+            "ALTER TABLE sim_item_daily DISABLE TRIGGER USER;
+             ALTER TABLE sim_center_daily DISABLE TRIGGER USER;
+             UPDATE sim_item_daily SET seconds = array_fill(1, ARRAY[{days}]),
+                 unit_seconds = array_fill(1, ARRAY[5 * {days}]),
+                 empty_seconds = array_fill(0, ARRAY[5 * {days}]);
+             UPDATE sim_center_daily SET open_seconds = array_fill(1, ARRAY[{days}]),
+                 setup_seconds = array_fill(0, ARRAY[5 * {days}]),
+                 run_seconds = array_fill(1, ARRAY[5 * {days}]),
+                 standard_seconds = array_fill(1, ARRAY[5 * {days}]),
+                 stop_seconds = array_fill(0, ARRAY[5 * {days}]),
+                 stop_once_seconds = array_fill(0, ARRAY[5 * {days}])"
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await?;
+        Ok(())
+    };
+    let chart_of = |metric: &str, by: &str, item: bool| {
+        let mut request = first(request(metric, by, ""));
+        if item {
+            request.filters.ids.insert(Dimension::Item, items.into());
+        }
+        request.limit = 1;
+        request
+    };
+    fill(50_001).await?;
+    let refused = json!([{
+        "code": "too_many_rows", "field": "by", "metric": null, "allowed": null,
+        "message": "The answer has 500010 rows. The limit is 500000. Select one policy, fewer \
+                    days, fewer records or fewer dimensions."
+    }]);
+    let mut stock = chart_of("item_stock_quantity", "site,day,trial", true);
+    let mut load = chart_of("load_pct", "work_center,day,trial", false);
+    for request in [&mut stock, &mut load] {
+        assert_eq!(json!(faults(&pool, run, request).await?), refused);
+        request.base_policy = Some(1);
+        assert_eq!(json!(faults(&pool, run, request).await?), refused);
+        request.base_policy = None;
+    }
+    // Weeks, fewer days or one trial make the same request small enough.
+    stock.by = words("site,week,trial");
+    let weeks = read(&pool, run, &stock).await?;
+    assert_eq!(weeks["total"], 71_430);
+    load.filters.day.to = Some(day(49_999));
+    assert_eq!(read(&pool, run, &load).await?["total"], 500_000);
+    load.filters.day.to = None;
+    load.filters.trial = Some([3].into());
+    assert_eq!(read(&pool, run, &load).await?["total"], 100_002);
     Ok(())
 }
 
@@ -923,7 +1000,7 @@ async fn a_percent_comes_from_the_sums_of_the_hours(pool: PgPool) -> TestResult 
         json!([{"day": day(0)}, {"min": "50", "max": "90", "count": 5}]),
         json!([{"day": day(1)}, {"min": "40", "max": "40", "count": 5}]),
     ];
-    load.extend((2..7).map(|offset| json!([{"day": day(offset)}, null])));
+    load.extend((2..7).map(|offset| json!([{"day": day(offset)}, (null.clone())])));
     // This day is open without work. The days before it are closed.
     load.push(json!([{"day": day(7)}, {"min": "0", "max": "0", "count": 5}]));
     assert_eq!(values(&answer, "load_pct"), load);
@@ -1015,6 +1092,8 @@ async fn an_old_run_has_the_hours_of_its_work_centers_without_days(pool: PgPool)
              "message": format!("{reason} Possible are policy, condition, trial, work_center."),
              "allowed": ["policy", "condition", "trial", "work_center"]},
             {"code": "not_recorded", "field": "by", "metric": "standard_hours",
+             "message": reason, "allowed": []},
+            {"code": "not_recorded", "field": "policy", "metric": "standard_hours",
              "message": reason, "allowed": []},
         ])
     );
