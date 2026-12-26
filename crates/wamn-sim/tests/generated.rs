@@ -610,6 +610,11 @@ async fn a_catalog_that_cannot_give_the_orders_is_a_fault_of_the_settings(
             json!({"orders": 2_000, "items": 5, "load_percent": 1}),
             "generated_orders.load_percent cannot be 1. With 1 unit for each line, the work center ",
         ),
+        // The main part has only a Sunday.
+        (
+            json!({"min_qty": 1, "items": 5, "sales_days": 1}),
+            "generated_orders.sales_days gives no working day for the item ",
+        ),
         (
             json!({"load_percent": 50, "peak_percent": 500, "peak_day": 5, "peak_length_days": 40}),
             "generated_orders.peak_percent must be at most ",
@@ -624,6 +629,29 @@ async fn a_catalog_that_cannot_give_the_orders_is_a_fault_of_the_settings(
         };
         assert_eq!(error.setting_faults()[0].to_string(), found[0]);
     }
+    // These faults do not depend on a value of the settings.
+    let own = generated("none", small(json!({})));
+    sqlx::query(
+        "UPDATE customer SET status_id = (SELECT id FROM customer_status WHERE code <> 'active' LIMIT 1)",
+    )
+    .execute(&pool)
+    .await?;
+    let found = faults(&check_settings(&pool, &own).await?);
+    assert_eq!(
+        found,
+        ["generated_orders needs at least one active customer"]
+    );
+    sqlx::query("UPDATE item_planning_policy SET planning_method = 'none'")
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE item_source SET active = false WHERE source_type <> 'buy'")
+        .execute(&pool)
+        .await?;
+    let found = faults(&check_settings(&pool, &own).await?);
+    assert!(
+        found[0].starts_with("generated_orders.items finds no item for a sale. An item needs "),
+        "{found:?}"
+    );
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sim_run")
         .fetch_one(&pool)
         .await?;
@@ -979,5 +1007,80 @@ async fn a_copy_of_a_generated_run_has_the_same_results(pool: PgPool) -> TestRes
         "{:?}",
         answer.warnings
     );
+    Ok(())
+}
+
+/// Test 31: data of the catalog refuses every pair of choices.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_setup_matrix_and_a_missing_price_refuse_every_start(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    let load = json!({"orders": 14, "items": 5, "load_percent": 50});
+    let pairs = [
+        document(json!({})),
+        document(json!({"stock_from": "generated"})),
+        generated("live", small(json!({}))),
+        generated("generated", small(json!({}))),
+        // The hours need the costs before the first extraction.
+        generated("none", load),
+    ];
+    sqlx::query("UPDATE item SET unit_cost = NULL WHERE id = $1")
+        .bind(f.wire)
+        .execute(&pool)
+        .await?;
+    for pair in &pairs {
+        let answer = check_settings(&pool, pair).await?;
+        let found: Vec<_> = answer
+            .errors
+            .iter()
+            .map(|row| row["code"].clone())
+            .collect();
+        assert_eq!(found, ["cost"], "{:?}", answer.errors);
+        assert!(json!(answer)["stock"]["value"].is_null());
+    }
+    sqlx::raw_sql(
+        "INSERT INTO sched_setup_family (id, code, name) VALUES (uuidv7(), 'red', 'Red');
+         INSERT INTO sched_setup_matrix (id, resource_id, from_type, to_setup_family_id, setup_s)
+             SELECT uuidv7(), r.id, 'any', f.id, 60 FROM sched_resource r, sched_setup_family f",
+    )
+    .execute(&pool)
+    .await?;
+    for pair in &pairs {
+        let Err(error) = begin(&pool, pair).await else {
+            return Err("the setup matrix must refuse the start".into());
+        };
+        assert_eq!(codes(&error), ["setup_matrix"]);
+    }
+    Ok(())
+}
+
+/// A plan with fewer hours than the orders need gives a warning.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_low_capacity_limit_gives_a_warning(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?;
+    let mut own = generated(
+        "generated",
+        json!({"orders": 14, "items": 5, "load_percent": 60}),
+    );
+    own["policies"] = json!([
+        {"name": "low", "display_horizon_days": DISPLAY, "plan_capacity": true, "capacity_limit_pct": "50"},
+        {"name": "off", "display_horizon_days": DISPLAY, "plan_capacity": false, "capacity_limit_pct": "50"},
+        {"name": "high", "display_horizon_days": DISPLAY, "plan_capacity": true, "capacity_limit_pct": "60"}
+    ]);
+    let answer = check_settings(&pool, &own).await?;
+    let warnings = answer.warnings.iter();
+    let warnings: Vec<_> = warnings
+        .filter(|text| text.contains("open hours"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let load = &json!(answer)["orders"]["load"]["work_centers"][0];
+    let highest = load["load_pct"]
+        .as_str()
+        .and_then(|text| text.parse::<Decimal>().ok());
+    let expected = format!(
+        "Policy low plans only 50 percent of the open hours, but the orders need {} percent at {}.",
+        highest.ok_or("a load")?.normalize(),
+        load["work_center"].as_str().ok_or("a work center")?
+    );
+    assert_eq!(*warnings[0], expected);
     Ok(())
 }
