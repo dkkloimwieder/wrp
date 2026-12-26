@@ -6,6 +6,7 @@ use mrp_core::fixture::day;
 use mrp_core::{ExtKey, LotSizingRule, PlanningMethod, PoolNodeKey};
 use rust_decimal::Decimal;
 use sim_core::random::{EventType, Trial, draw};
+use wamn_sim::generate::load::{LoadLine, of_lines};
 use wamn_sim::generate::orders::{self, SalesDates};
 use wamn_sim::generate::profile::{DemandProfile, GivenSale};
 use wamn_sim::generate::stock::{Stock, generate};
@@ -449,4 +450,70 @@ fn no_generator_changes_the_numbers_of_another_one() {
         (digest(orders), digest(rows)),
         (18_206_518_608_125_458_418, 18_433_985_928_954_271_426)
     );
+}
+
+/// A pump of a motor of an axle of a bar. The third argument changes the motor.
+fn four_levels(
+    ids: [&str; 4],
+    change: impl FnOnce(&mut Shop, &PoolNodeKey),
+) -> (Shop, PoolNodeKey) {
+    let mut b = ShopBuilder::default();
+    let [pump, motor, axle, bar] = ids.map(|name| b.rows.item(name));
+    let steel = b.rows.item("STEEL");
+    b.center("A", &pump.site_location_id, 70);
+    b.center("C", &pump.site_location_id, 70);
+    b.make(&pump, &[("A", 0, 10)], &[(&motor, 1)]);
+    b.make(&motor, &[("A", 0, 10)], &[(&axle, 1)]);
+    b.make(&axle, &[("A", 0, 10)], &[(&bar, 1)]);
+    b.make(&bar, &[("C", 0, 10)], &[(&steel, 1)]);
+    b.rows.buy(&steel, 5);
+    let mut shop = b.build();
+    change(&mut shop, &motor);
+    (shop, pump)
+}
+
+// The graph of MRP has no edge below such an item, so its order depends on the keys.
+#[test]
+fn the_need_below_an_item_that_mrp_does_not_plan_does_not_depend_on_the_keys() {
+    let not_planned = |shop: &mut Shop, motor: &PoolNodeKey| {
+        shop.policy(motor).planning_method = PlanningMethod::None;
+    };
+    let on_hold = |shop: &mut Shop, motor: &PoolNodeKey| {
+        let policy = shop.policy(motor);
+        (policy.phantom, policy.requires_engineering_def) = (true, true);
+    };
+    let changes: [fn(&mut Shop, &PoolNodeKey); 2] = [not_planned, on_hold];
+    for change in changes {
+        for ids in [["P", "Q", "R", "S"], ["S", "R", "Q", "P"]] {
+            let (shop, pump) = four_levels(ids, change);
+            let sales = [sale(&pump, 0, "50"), sale(&pump, 9, "50")];
+            let found = units(&stock(&shop, &sales, &stock_settings(2)));
+            let [pump_id, motor, axle, bar] = ids.map(|id| format!("{id} site"));
+            let rows = [&pump_id, &axle, &bar].map(|name| found[name]);
+            assert_eq!(rows, [30, 30, 30].map(Decimal::from), "{ids:?}");
+            assert_eq!(found["STEEL site"], dec("70"));
+            assert!(!found.contains_key(&motor));
+            let line = LoadLine {
+                node: at(&pump),
+                day: 0,
+                quantity: 100.into(),
+            };
+            let load = of_lines(&shop.factory(), &[line], 10).unwrap();
+            let bar = load.iter().find(|row| row.work_center == "C").unwrap();
+            assert_eq!(bar.run_hours, Decimal::TEN, "{ids:?}");
+        }
+    }
+}
+
+#[test]
+fn a_sold_item_without_a_source_counts_as_not_planned() {
+    let mut b = ShopBuilder::default();
+    let item = b.rows.item("ITEM");
+    let mut shop = b.build();
+    shop.policy(&item).planning_method = PlanningMethod::None;
+    let found = stock(&shop, &[sale(&item, 0, "10")], &stock_settings(2));
+    assert_eq!((found.rows.len(), found.not_planned), (0, 1));
+    // Without a sale, nobody misses its stock.
+    let found = stock(&shop, &[], &stock_settings(2));
+    assert_eq!(found.not_planned, 0);
 }

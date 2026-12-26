@@ -98,8 +98,12 @@ pub fn generate(
     let needs = profile.all_needs(factory)?;
     let mut stock = Stock::default();
     for (node, policy) in policies {
-        // Nobody needs an item without a source and without a BOM that uses it.
+        // An item without a source that no BOM uses has only the need of its sales.
         let Some(position) = factory.paths.position(&node) else {
+            let need = profile.needs.get(&node);
+            let needed = need.is_some_and(|need| need.common > Decimal::ZERO);
+            let is_planned = policy.replenishes_stock() || policy.phantom;
+            stock.not_planned += usize::from(needed && !is_planned);
             continue;
         };
         let (need, good) = (&needs[position], &factory.goods[position]);

@@ -66,6 +66,49 @@ pub struct ItemContext {
     fractional: BTreeSet<ExtKey>,
 }
 
+/// Puts every item before its parts. An order that is right already stays the same.
+///
+/// The sourcing graph has no edge below an item that MRP does not plan, but the need of such
+/// an item goes on to its parts.
+fn parents_first(supplies: Vec<(NodeKey, Supply)>) -> Vec<(NodeKey, Supply)> {
+    let positions = supplies.iter().enumerate();
+    let positions: BTreeMap<_, _> = positions.map(|(at, row)| (&row.0, at)).collect();
+    let uses = supplies.iter().map(|(_, supply)| {
+        let nodes: Vec<&NodeKey> = match supply {
+            Supply::Buy => Vec::new(),
+            Supply::Transfer { origin } => vec![origin],
+            Supply::Make { parts, .. } => parts.iter().map(|(part, _)| part).collect(),
+        };
+        let found = nodes.into_iter().filter_map(|node| positions.get(node));
+        found.copied().collect::<BTreeSet<usize>>()
+    });
+    let uses: Vec<_> = uses.collect();
+    let mut parents = vec![0_usize; uses.len()];
+    for part in uses.iter().flatten() {
+        parents[*part] += 1;
+    }
+    let ready = parents.iter().enumerate().filter(|(_, count)| **count == 0);
+    let mut ready: BTreeSet<_> = ready.map(|(at, _)| at).collect();
+    let mut rows: Vec<_> = supplies.into_iter().map(Some).collect();
+    let mut sorted = Vec::with_capacity(rows.len());
+    // The first ready position keeps the order of the graph wherever it is right.
+    while let Some(at) = ready.pop_first() {
+        sorted.extend(rows[at].take());
+        for part in &uses[at] {
+            parents[*part] -= 1;
+            if parents[*part] == 0 {
+                ready.insert(*part);
+            }
+        }
+    }
+    assert_eq!(
+        sorted.len(),
+        rows.len(),
+        "the calculation of the costs must refuse a cycle of sources"
+    );
+    sorted
+}
+
 fn place(item: &ExtKey, site: &ExtKey) -> NodeKey {
     NodeKey {
         item_id: item.clone(),
@@ -137,6 +180,7 @@ impl ItemContext {
             };
             supplies.push((node, supply));
         }
+        let supplies = parents_first(supplies);
         let bought = supplies.iter().filter(|row| matches!(row.1, Supply::Buy));
         let bought = bought.map(|(node, _)| node.clone()).collect();
         let parts = costs.by_source.values().flat_map(|cost| &cost.parts);
