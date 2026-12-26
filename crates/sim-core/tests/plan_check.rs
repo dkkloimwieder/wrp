@@ -680,3 +680,49 @@ fn hours_name_the_order_that_took_them() {
     assert_eq!(of("pump"), Some((Reason::OpenHours, Reason::OpenHours)));
     assert_eq!(of("gate"), Some((Reason::OtherOrder, Reason::OpenHours)));
 }
+
+#[test]
+fn more_seconds_on_a_shared_day_explain_a_moved_order() {
+    let sale = |name: &str| User::Sale(name.to_owned());
+    let day = |day: u32| ("machine".to_owned(), date(day));
+    // Both orders work on day 19 in both plans. The gate gets less of it, so it starts earlier.
+    let mut before = Plan::new(0);
+    before.lot_of("1", "pump", sale("sale 1"), 5, (20, 20));
+    let gate = before.lot_of("2", "gate", sale("sale 2"), 5, (20, 20));
+    gate.hours = BTreeMap::from([(day(19), 7_200)]);
+    let mut after = Plan::new(1);
+    let pump = after.lot_of("1", "pump", sale("sale 1"), 6, (20, 20));
+    pump.hours = BTreeMap::from([(day(19), 4_200)]);
+    let gate = after.lot_of("2", "gate", sale("sale 2"), 5, (19, 20));
+    gate.hours = BTreeMap::from([(day(18), 600), (day(19), 6_600)]);
+    let of_gate = |found: &[Change]| {
+        let rows = found.iter().filter(|row| row.place.0 == "gate");
+        let rows = rows.filter(|row| row.field != Field::Priority);
+        rows.map(|row| (row.reason, row.detail.clone()))
+            .collect::<BTreeSet<_>>()
+    };
+    let text = "pump@main for sale 1, lot 1 has 70 minutes in place of 60 on machine on 2026-01-24";
+    let expected = BTreeSet::from([(Reason::OtherOrder, text.to_owned())]);
+    assert_eq!(of_gate(&check(&before, &after)), expected);
+
+    // The way back: the pump leaves a part of the day.
+    let text = "pump@main for sale 1, lot 1 has 60 minutes in place of 70 on machine on 2026-01-24";
+    let expected = BTreeSet::from([(Reason::OtherOrder, text.to_owned())]);
+    let mut again = before.clone();
+    again.day = 2;
+    assert_eq!(of_gate(&check(&after, &again)), expected);
+
+    // Without another order, released work can have the seconds.
+    for plan in [&mut before, &mut after] {
+        plan.planned.remove(0);
+        plan.needs.remove(0);
+        plan.pegs.remove(0);
+    }
+    before.open_hours.insert(day(19), 3_600);
+    after.open_hours.insert(day(19), 4_200);
+    let reasons = of_gate(&check(&before, &after));
+    assert!(
+        reasons.iter().all(|row| row.0 == Reason::OpenHours) && reasons.len() == 1,
+        "{reasons:?}"
+    );
+}

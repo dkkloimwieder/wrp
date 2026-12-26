@@ -888,7 +888,39 @@ impl<'a> Check<'a> {
                 ..Why::new(Reason::OtherOrder, text)
             };
         }
+        if let Some(why) = self.other_seconds(old, new) {
+            return why;
+        }
         Why::new(Reason::Unknown, "need, item order and hours are the same")
+    }
+
+    // The days of all orders can stay the same, but one order can take more seconds of a
+    // shared day. The other one then needs a day more or a day less.
+    fn other_seconds(&self, old: &OrderView, new: &'a OrderView) -> Option<Why<'a>> {
+        let seconds = |order: &OrderView, slot: &Slot| order.hours.get(slot).copied().unwrap_or(0);
+        let slots: BTreeSet<&Slot> = old.hours.keys().chain(new.hours.keys()).collect();
+        for slot in slots {
+            // The seconds that this order lost here went to somebody else, or the other way.
+            let own = seconds(new, slot) - seconds(old, slot);
+            let gave = |a: i64, b: i64| (own < 0 && b > a) || (own > 0 && b < a);
+            let open = |view: &PlanView| view.open_hours.get(slot).copied().unwrap_or(0);
+            let (a, b) = (open(self.before.view), open(self.after.view));
+            if gave(a, b) {
+                let text = minutes("released work", (a, b), slot);
+                return Some(Why::new(Reason::OpenHours, text));
+            }
+            for order in self.after.at(slot) {
+                let partner = self.old_partners.get(order.id.as_str());
+                let partner = partner.and_then(|id| self.before.planned.get(id));
+                let a = partner.map_or(0, |order| seconds(order, slot));
+                let b = seconds(order, slot);
+                if order.id != new.id && gave(a, b) {
+                    let text = minutes(order, (a, b), slot);
+                    return Some(Why::linked(Reason::OtherOrder, text, order));
+                }
+            }
+        }
+        None
     }
 
     fn sale_moved(&self, order: &OrderView) -> bool {
@@ -1086,6 +1118,16 @@ fn new_quantity<'a>(old: &OrderView, new: &OrderView, needed: (Decimal, Decimal)
 fn only<'b>(hours: &'b Hours, other: &Hours) -> Vec<&'b Slot> {
     let days = hours.keys();
     days.filter(|slot| !other.contains_key(*slot)).collect()
+}
+
+fn minutes(who: impl fmt::Display, (old, new): (i64, i64), slot: &Slot) -> String {
+    format!(
+        "{who} has {} minutes in place of {} on {} on {}",
+        new / 60,
+        old / 60,
+        slot.0,
+        slot.1
+    )
 }
 
 fn units(order: &OrderView) -> String {
