@@ -69,9 +69,9 @@ pub(crate) async fn readable(db: &mut PgConnection, text: &str) -> String {
     one_line(&with_numbers(message, &numbers.into_iter().collect())) + stack
 }
 
-/// Replaces the IDs of generated sales lines by their numbers.
+/// Replaces the IDs of sales lines by their numbers.
 ///
-/// The database does not know these lines, so [readable] cannot replace them.
+/// The database does not know a generated line, so [readable] cannot replace it.
 pub(crate) fn with_lines(text: &str, owners: &BTreeMap<ExtKey, SalesLineOwner>) -> String {
     let mut numbers = BTreeMap::new();
     for id in ids(text) {

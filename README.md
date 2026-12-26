@@ -1147,7 +1147,7 @@ curl -fsS "$api/simulation/$run_id/metric?metric=missed_lines&by=item&policy=2&b
 - A run can store 40,000,000 daily values: (items at sites + work centers) * counted days * cases * trials. Above the limit, the check gives the error `too_many_values`, and the run cannot start.
 - The old setting `stock_items` has no effect. A start still accepts it.
 - `item_supply_cost`, `item_supply_standard_cost` and `item_supply_cost_difference` have the mean cost of every item for the whole run. A base needs `difference=of_statistics` for them.
-- You can delete sales orders after a run. The metrics then show the ID in place of the number.
+- You can delete sales orders after a run. The run keeps their numbers. Only a run from before migration 0026 shows the ID, if its order was already deleted at the migration.
 - `scrapped_value` and `reduced_orders` answer only by policy, condition and trial. A run from before migration 0021 has no value for them, and this does not mean zero.
 
 ### Change the forecast
@@ -1249,6 +1249,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0023](migrations/0023_simulation_order_numbers.sql) adds the numbers of generated sales orders to `sim_line_result`.
 - [0024](migrations/0024_simulation_days.sql) creates `sim_item_daily` with the stock of every item at every site for each counted day of a simulation. New runs write it in place of the weekly `sim_item_stock`. It also creates `sim_center_daily` with the seconds of every work center for each counted day.
 - [0025](migrations/0025_clear_order_indexes.sql) adds indexes for the foreign keys to orders, operations and receipts, so that a deletion does not read complete tables.
+- [0026](migrations/0026_simulation_live_order_numbers.sql) fills the numbers of the sales orders of stored simulations. A run now stores these numbers for each order.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

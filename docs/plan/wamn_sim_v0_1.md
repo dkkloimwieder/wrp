@@ -901,7 +901,7 @@ Storage rounds each value half-up to six places. The sum of rounded values can d
 A condition is one entry of the world outside of a policy, for example a slower supplier. Each row of the result tables has the number of its condition. A run without conditions and without several variants of an event has one condition, with the number 1 and the name `stored data`.
 All result tables are empty until the run is completed. Then nobody can change their rows or the row of the run. The delete of the run also deletes them.
 `sim_line_result` has the IDs of the sales line, the order and the customer without a foreign key. So a planner can delete sales data after the run.
-For a generated order, it also has the numbers of the order and of the line, because no other table has them. For an order of the database they are null, because its number can change.
+It also has the numbers of the order and of the line at the start of the run. The metrics show the present number of an order in the database. For a deleted or a generated order they show the stored number, because no other table has it.
 A failed case has a row only in `sim_case`.
 A completed run without rows in `sim_case` is older than this table. It has one condition with the stored data, and all its cases are completed.
 

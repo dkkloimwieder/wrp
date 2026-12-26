@@ -706,16 +706,20 @@ async fn the_metrics_show_the_numbers_of_generated_orders(pool: PgPool) -> TestR
     };
     assert!(lines.iter().all(known), "{lines:?}");
 
-    // The number of a live order can change, so a run does not store it.
+    // A run also stores the numbers of live orders, because somebody can delete them.
     f.demand().await?;
     let (live, _) = simulate(&pool, &document(json!({}))).await?;
-    let stored: i64 = sqlx::query_scalar(
-        "SELECT count(sales_order_number) FROM sim_line_result WHERE sim_run_id = $1",
+    let (rows, equal): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (
+             WHERE r.sales_order_number = o.number AND r.sales_order_line_number = l.number)
+         FROM sim_line_result r LEFT JOIN sales_order_line l ON l.id = r.sales_order_line_id
+         LEFT JOIN sales_order o ON o.id = l.sales_order_id WHERE r.sim_run_id = $1",
     )
     .bind(live)
     .fetch_one(&pool)
     .await?;
-    assert_eq!(stored, 0);
+    assert!(rows > 0);
+    assert_eq!(equal, rows);
     Ok(())
 }
 

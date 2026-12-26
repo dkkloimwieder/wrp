@@ -253,9 +253,10 @@ The repository separates planning, database access, and migrations.
   Use `open_part_need` for each open need of a job line, not `open_need`. Give its argument `scrapped_before` as a plain column from a `LATERAL` part with `OFFSET 0`. Otherwise PostgreSQL calls it for each line.
   `start_qty` never changes. The units in work are `start_qty - scrapped_quantity`.
 - `migrations/0022_saved_stopped.sql` adds `saved_stopped` to `sched_run`. It is true if the limit of the explanation left some large holders without saved values.
-- `migrations/0023_simulation_order_numbers.sql` adds the numbers of the order and of the line to `sim_line_result`. They are null for an order of the database.
+- `migrations/0023_simulation_order_numbers.sql` adds the numbers of the order and of the line to `sim_line_result`.
 - `migrations/0024_simulation_days.sql` creates `sim_item_daily` with one row for each item, site and case. Its arrays have all counted days. `sim_center_daily` has the same form for the hours of a work center. Nobody writes `sim_item_stock` any more. It keeps the weekly rows of old runs, and the metrics still read them.
 - `migrations/0025_clear_order_indexes.sql` adds the indexes that a clear of orders needs for the foreign keys to orders, operations and receipt lines.
+- `migrations/0026_simulation_live_order_numbers.sql` fills the numbers of 0023 for stored runs. A run now stores them for each order, so that they stay after a clear of orders.
 
 ### Scheduling milestone 3
 

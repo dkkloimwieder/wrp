@@ -541,7 +541,7 @@ async fn read(
         Ok((data, chain, lines))
     };
     let (mut data, chain, lines) = progress.blocking(complete).await??;
-    let without_cost = lines_without_cost(db, &lines, &data.owners).await?;
+    let without_cost = lines_without_cost(&lines, &data.owners);
     data.warnings.extend(without_cost);
     let release = release_warnings(&data);
     data.warnings.extend(release);
@@ -1807,7 +1807,7 @@ pub(crate) async fn sales_details(db: &mut PgConnection) -> Result<SalesDetails,
     })
 }
 
-/// Reads the order and the customer of each open sales line of the snapshots.
+/// Reads the order, the customer and the numbers of each open sales line of the snapshots.
 ///
 /// A database can have many years of finished orders, so do not read all lines.
 async fn owners(
@@ -1826,50 +1826,41 @@ async fn owners(
         .filter_map(|line| Uuid::try_parse(&line.0).ok())
         .collect();
     let lines: Vec<_> = lines.into_iter().collect();
-    let rows: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
-        "SELECT l.id, h.id, h.customer_id
+    let rows: Vec<(Uuid, Uuid, Uuid, String, String)> = sqlx::query_as(
+        "SELECT l.id, h.id, h.customer_id, h.number, l.number
          FROM sales_order_line l JOIN sales_order h ON h.id = l.sales_order_id
          WHERE l.id = ANY($1)",
     )
     .bind(&lines)
     .fetch_all(db)
     .await?;
-    let rows = rows.into_iter().map(|(line, order, customer)| {
-        let owner = SalesLineOwner {
-            sales_order_id: ExtKey(order.to_string()),
-            customer_id: ExtKey(customer.to_string()),
-            numbers: None,
-        };
-        (ExtKey(line.to_string()), owner)
-    });
+    let rows = rows
+        .into_iter()
+        .map(|(line, order, customer, number, line_number)| {
+            let owner = SalesLineOwner {
+                sales_order_id: ExtKey(order.to_string()),
+                customer_id: ExtKey(customer.to_string()),
+                numbers: Some((number, line_number)),
+            };
+            (ExtKey(line.to_string()), owner)
+        });
     Ok(rows.collect())
 }
 
 /// Names the sales lines whose value nobody can calculate.
-async fn lines_without_cost(
-    db: &mut PgConnection,
+fn lines_without_cost(
     lines: &[ExtKey],
     owners: &BTreeMap<ExtKey, SalesLineOwner>,
-) -> Result<Option<String>, Error> {
-    if lines.is_empty() {
-        return Ok(None);
-    }
-    let ids = lines.iter().filter_map(|id| Uuid::try_parse(&id.0).ok());
-    let mut numbers: Vec<String> =
-        sqlx::query_scalar("SELECT number FROM sales_order_line WHERE id = ANY($1)")
-            .bind(ids.collect::<Vec<_>>())
-            .fetch_all(db)
-            .await?;
-    // The database does not know a generated line.
-    let generated = lines
+) -> Option<String> {
+    let numbers = lines
         .iter()
         .filter_map(|id| owners.get(id)?.numbers.clone());
-    numbers.extend(generated.map(|(_, line)| line));
+    let numbers = numbers.map(|(_, line)| line);
     let texts = (
         "sales line has no estimated cost, so the values of late sales leave it out",
         "sales lines have no estimated cost, so the values of late sales leave them out",
     );
-    Ok(problems::named(numbers, texts).map(|(_, sentence)| sentence))
+    problems::named(numbers, texts).map(|(_, sentence)| sentence)
 }
 
 async fn pools(db: &mut PgConnection) -> Result<BTreeMap<ExtKey, String>, Error> {

@@ -251,7 +251,7 @@ The [simulation document](plan/wamn_sim_v0_1.md) defines the loop and the result
 - Call `wamn_sim::fail_lost_runs` when a service starts. It marks runs without a lock as failed, or as canceled after a request to cancel them.
 - Stop and delete runs only with `wamn_sim::cancel_run` and `wamn_sim::delete_runs`. They lock the row of the run, so a cancel and the end of a run never contradict each other. The third way is a [clear](#run-cleanup-and-retention). It locks the complete table `sim_run` and then deletes all simulations.
 - `sim_item_cost`, `sim_line_result`, `sim_item_daily` and `sim_item_stock` refer to `item` and `location`. PostgreSQL refuses the delete of an item with simulation results. Every item with a source has a row in `sim_item_daily` for each run, also without sales and stock. Delete the run first, which also deletes its results. `sim_site_daily` refers only to `location`.
-- `sim_line_result` has the IDs of the sales line, the order and the customer without a foreign key. A planner can delete them after the run.
+- `sim_line_result` has the IDs of the sales line, the order and the customer without a foreign key. A planner can delete them after the run. It also has the numbers of the order and of the line. [Migration 0026](../migrations/0026_simulation_live_order_numbers.sql) fills them for older runs.
 - `sim_run.settings` contains the complete settings. `sim_result.work_centers` and `sim_center_daily` have the ID of each work center without a foreign key.
 - All values use one currency.
 
