@@ -15,12 +15,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use chrono::NaiveDate;
+use chrono::{Days, NaiveDate};
 use mrp_core::{ExtKey, PlannedOrderId, PoolNodeKey, ReqId};
 use rust_decimal::Decimal;
 
 use super::{Job, JobOperation, OperationStatus, World, found};
-use crate::assign::{Claim, NeedRow, PegRow};
+use crate::assign::{Claim, NeedRow, PartsArrival, PegRow};
 use crate::engine::PartUse;
 use crate::ids::{JobId, NeedKey, PegSupply, SupplyKey, TransferId, WorkRef};
 use crate::stock::{add, subtract};
@@ -896,7 +896,9 @@ impl World {
     ) -> Result<LossEffects, SimError> {
         let mut effects = LossEffects::default();
         let mut missing = Vec::new();
-        for key in self.parts_of(order) {
+        let parts = self.parts_of(order);
+        let before = self.assignments.arrival(&parts)?;
+        for key in parts {
             let units = self.lost_of(key).min(self.late_units(key)?);
             self.lost.remove(&key);
             if units.is_zero() {
@@ -914,8 +916,44 @@ impl World {
         }
         let mut fallen = Fallen::new();
         self.shorten(order, &missing, needs, &mut effects, &mut fallen)?;
+        if !effects.changed.is_empty() {
+            self.end_delay(order, before)?;
+        }
         self.spread(fallen, true, needs, &mut effects)?;
         Ok(effects)
+    }
+
+    // An order that does not wait for its late lost parts any more brings its units earlier
+    // than in the plan. The orders above it then see their lost units in time again, so the
+    // loss can go on to the next level.
+    //
+    // If other parts are still late, the units come earlier only by the days that the last
+    // part comes earlier. The real orders above follow in the same way.
+    fn end_delay(&mut self, order: SupplyKey, before: PartsArrival) -> Result<(), SimError> {
+        let mut orders = VecDeque::from([(order, before)]);
+        while let Some((order, before)) = orders.pop_front() {
+            let after = self.assignments.arrival(&self.parts_of(order))?;
+            let days = if !before.late {
+                continue;
+            } else if !after.late {
+                None
+            } else {
+                let dates = before.last.zip(after.last);
+                let days = dates.map_or(0, |(before, after)| (before - after).num_days());
+                match u64::try_from(days) {
+                    Ok(days) if days > 0 => Some(Days::new(days)),
+                    _ => continue,
+                }
+            };
+            let above = self.assignments.claims(order).iter();
+            let above: BTreeSet<_> = above.filter_map(|claim| owner(claim.need)).collect();
+            for order in above {
+                let before = self.assignments.arrival(&self.parts_of(order))?;
+                orders.push_back((order, before));
+            }
+            self.assignments.hasten(order, days);
+        }
+        Ok(())
     }
 }
 

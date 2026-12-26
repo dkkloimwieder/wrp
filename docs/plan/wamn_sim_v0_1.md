@@ -385,6 +385,7 @@ The other rules with true are:
 - **Transfers.** An ordered transfer follows the same rule until it leaves.
 - **Release.** If units are lost below a planned order, its release leaves out the units that come after its planned start because of the loss.
 - **Whose units are missing.** At each plan, the factory puts the lost units back in their old place in the line of the units. An order misses a unit because of the loss if two things are true. The unit comes after the need date, and it would come earlier in this line. Each lost unit counts once at each level, for the first of these needs. A sale or a forecast uses its part up without a further effect. If the new units come in time, no order misses the lost ones, and the factory forgets them.
+- **The next level.** The plan expects all units of an order late if one of its parts is late. If a released order runs without its late lost parts, its units lose this delay, but they do not come before the need date. If another part is still late, they come earlier only by the days that the last part comes earlier. So the orders above can also run without the lost units. If all units still come together, the order above keeps its quantity.
 - **Several lines with one part.** If an order needs one part at several operations, its lines share the units. The order can give units of one line to another one.
 - **No release ahead.** With `release_days` 0, the rule looks at each planned lot that starts before the next plan. If only lost units are late for it, the plan makes it real with fewer units.
 - **Use of parts.** If the real use of parts is higher than planned, the job starts the whole units that its parts allow. This also holds for an item in kilograms. At a later operation, the other units are scrap. If the parts allow no whole unit, the job waits.
@@ -776,6 +777,8 @@ Ctrl-C during `run` cancels the run. After a cancel, also from another process, 
 - No partial shipments.
 - One lost unit makes each level smaller once. MRP can then give units of a later order to the new small orders, because their need is earlier. So a later order can wait for two units with all its units.
 - If the new units come in time, but a later order for this item is late for its own reason, the rule of the release cannot always tell the two apart. It then leaves out at most the number of the lost units, once.
+- If a replacement loses units before the next plan, the next order above waits for them with all its units.
+- With `release_days` 0, a loss makes one level smaller at each plan. The next level follows at the next plan.
 - If a transfer leaves as the parts of a phantom, its need after a loss can be one part too high until the next plan.
 - If the parts of a running job are not enough, the units without parts are scrap at once. Their value has only the operations that are finished.
 - An allowance of a small order adds at least one unit. 4 motors with an allowance of 2 percent are 5. Without the event `part_use_pct`, the job uses all 5.

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use chrono::NaiveDate;
+use chrono::{Days, NaiveDate};
 use mrp_core::{
     CompactPlanningResult, DemandRef, ExtKey, LotGroupId, OrderType, PlannedOrderId,
     PlannedOrderView, PoolNodeKey, ReqId, RequirementView,
@@ -27,6 +27,7 @@ use crate::{SimError, error};
 pub struct Need {
     node: Arc<PoolNodeKey>,
     rank: ReqId,
+    need_date: NaiveDate,
     open: Decimal,
     reserved: Decimal,
     suppliers: Vec<SupplyKey>,
@@ -75,6 +76,15 @@ pub struct Claim {
     pub ready: Option<NaiveDate>,
     /// Whether MRP expects the units after the need date.
     pub late: bool,
+}
+
+/// When the parts of an order are complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PartsArrival {
+    /// Whether units come after their need date, or nobody knows when they come.
+    pub(crate) late: bool,
+    /// Date of the last units. Absent if nobody knows it.
+    pub(crate) last: Option<NaiveDate>,
 }
 
 /// Reservations in stock and claims on coming orders.
@@ -147,6 +157,7 @@ impl Assignments {
             let mut need = Need {
                 node: row.node,
                 rank: row.rank,
+                need_date: row.need_date,
                 open: row.quantity,
                 reserved: Decimal::ZERO,
                 suppliers: Vec::new(),
@@ -339,6 +350,47 @@ impl Assignments {
         Ok(())
     }
 
+    /// Returns when the last units of these needs come.
+    pub(crate) fn arrival(&self, needs: &[NeedKey]) -> Result<PartsArrival, SimError> {
+        let mut found = PartsArrival {
+            late: false,
+            last: Some(NaiveDate::MIN),
+        };
+        for key in needs {
+            if self.uncovered(*key)? > Decimal::ZERO {
+                found.last = None;
+            }
+            for (_, claim) in self.claims_of(*key) {
+                found.late |= claim.late;
+                found.last = found.last.zip(claim.ready).map(|(a, b)| a.max(b));
+            }
+        }
+        found.late |= found.last.is_none();
+        Ok(found)
+    }
+
+    /// Lets the units of an order come some days earlier for each need, but not before its
+    /// need date. Without a number of days, all of them come at the need date or before it.
+    pub(crate) fn hasten(&mut self, supply: SupplyKey, days: Option<Days>) {
+        for claim in self.coming.get_mut(&supply).into_iter().flatten() {
+            let Some(need) = self.needs.get(&claim.need) else {
+                missing(claim.need);
+            };
+            let date = match (days, claim.ready) {
+                (None, _) => need.need_date,
+                (Some(days), Some(ready)) => {
+                    let date = ready.checked_sub_days(days).unwrap_or(ready);
+                    date.max(need.need_date)
+                }
+                (Some(_), None) => continue,
+            };
+            if claim.ready.is_none_or(|ready| ready > date) {
+                claim.ready = Some(date);
+                claim.late = date > need.need_date;
+            }
+        }
+    }
+
     /// Takes late units from the claims of a need, so nobody brings them any more.
     pub(crate) fn drop_late(&mut self, key: NeedKey, quantity: Decimal) -> Result<(), SimError> {
         self.drop_claims(key, quantity, true)
@@ -363,7 +415,7 @@ impl Assignments {
         };
         assert_eq!(taker.node, node, "{from:?} and {to:?} need other parts");
         taker.reserved = add(taker.reserved, reserved)?;
-        let rank = taker.rank;
+        let (rank, need_date) = (taker.rank, taker.need_date);
         let mut rest = subtract(quantity, reserved)?;
         let claims = self.claims_of(from);
         let mut rows: Vec<_> = claims.map(|(supply, claim)| (supply, *claim)).collect();
@@ -385,7 +437,8 @@ impl Assignments {
                     need: to,
                     rank,
                     quantity: units,
-                    ..claim
+                    ready: claim.ready,
+                    late: claim.ready > Some(need_date),
                 });
                 claims.sort_unstable_by_key(|row| (row.rank, row.need));
                 if let Some(need) = self.needs.get_mut(&to) {

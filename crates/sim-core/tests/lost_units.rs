@@ -15,7 +15,7 @@ use mrp_core::PoolNodeKey;
 use rust_decimal::Decimal;
 use sched_core::SchedTime;
 use sim_core::engine::{Loss, RandomEvents};
-use sim_core::fixture::{DAY_S, sale, settings};
+use sim_core::fixture::{DAY_S, purchase, sale, settings};
 use sim_core::ledger::Ledger;
 use sim_core::planner::NoWatch;
 use sim_core::random::{Generator, Trial};
@@ -396,6 +396,175 @@ fn a_time_fence_starts_no_lot_too_early() {
     assert!(run.log.scrapped[0].0 < hour(33, 0));
     let pumps = run.work(&pump);
     assert_eq!(pumps, [], "the lot starts on day 34 or later");
+}
+
+// ---- Several levels above the loss ----
+
+/// One order covers the needs of a few days.
+fn combine(plant: &mut Plant) {
+    for row in &mut plant.catalog.policies {
+        row.combine_days = 5;
+    }
+}
+
+/// Steel and a chain of made items, each one with the item below it as its only part. The first
+/// job of the lowest item loses 2 of 100 units, and new steel needs 15 days.
+struct Tower {
+    plant: Plant,
+    items: Vec<PoolNodeKey>,
+}
+
+/// Give the first day of the two sales, of 98 units and of 2 units one day later. The second
+/// item also needs a seal if there is a day on which the seals come.
+fn tower(names: &[&str], day: u32, seals: Option<u32>) -> Tower {
+    let mut b = PlantBuilder::new(120);
+    let steel = b.item("steel");
+    let seal = b.item("seal");
+    let site = steel.site_location_id.clone();
+    b.catalog.buy(&steel, 15);
+    // A second purchase would come later than the first one, so MRP waits for it.
+    b.catalog.buy(&seal, 40);
+    let mut items: Vec<PoolNodeKey> = Vec::new();
+    for name in names {
+        let item = b.item(name);
+        b.station(name, &site, SHIFT, &[]);
+        let part = items.last().unwrap_or(&steel).clone();
+        let mut parts = vec![(&part, units(1), 0)];
+        if items.len() == 1 && seals.is_some() {
+            parts.push((&seal, units(1), 0));
+        }
+        b.make(&item, 1, vec![rate(10, name, 25)], &parts);
+        items.push(item);
+    }
+    let top = items.last().unwrap();
+    let seals = seals.map(|day| purchase("1", &seal, 100, day));
+    let mut plant = b.build(Opening {
+        stock: vec![(steel.clone(), units(100))],
+        purchases: seals.into_iter().collect(),
+        sales: vec![sale("1", top, 98, day), sale("2", top, 2, day + 1)],
+        ..Opening::default()
+    });
+    all_whole(&mut plant, &[&steel, &seal]);
+    all_whole(&mut plant, &items.iter().collect::<Vec<_>>());
+    combine(&mut plant);
+    Tower { plant, items }
+}
+
+impl Tower {
+    fn run(&self, release_days: u32) -> Run {
+        self.run_every(1, release_days)
+    }
+
+    fn run_every(&self, replan_days: u32, release_days: u32) -> Run {
+        let events = losing(&[(&self.items[0], 1, 0, 2)], &Events::default());
+        self.plant.run(&Options {
+            days: 60,
+            replan_days,
+            schedule_days: Some(1),
+            release_days,
+            short_production: true,
+            events: Some(&events),
+            ..Options::default()
+        })
+    }
+}
+
+/// Finding 1 of the third review. The pumps wait for the new motors, so MRP expects all of them
+/// late. The 98 pumps that run without these motors are in time, and so are 98 gates.
+#[test]
+fn a_loss_reaches_the_planned_lots_of_each_level() {
+    let tower = tower(&["motor", "pump", "gate"], 18, None);
+    let [_, pump, gate] = &tower.items[..] else {
+        unreachable!("three made items")
+    };
+    for (release_days, start) in [(7, 11), (10, 8), (0, 17)] {
+        let run = tower.run(release_days);
+        let gates = run.work(gate);
+        println!("release {release_days}: {gates:?} {:?}", run.shipped(0));
+        let name = format!("release {release_days}");
+        for item in [pump, gate] {
+            assert_eq!(jobs(&run, item), [98, 2].map(units), "{name} {item:?}");
+        }
+        assert_eq!(gates[0].1, hour(start, 0), "{name}");
+        assert_eq!(run.shipped(0), Some(hour(18, 0)), "{name}");
+        assert!(run.shipped(1).is_some() && canceled(&run) == 0, "{name}");
+    }
+}
+
+/// Real orders and planned lots stand above each other at the loss.
+#[test]
+fn a_loss_reaches_a_planned_lot_through_real_orders() {
+    let names = ["motor", "pump", "gate", "frame", "house", "tower"];
+    let tower = tower(&names, 22, None);
+    // With a plan each second to fourth day, several levels become real at one plan.
+    let daily = [0, 1, 2, 3, 5, 7, 9, 12, 14].map(|release_days| (1, release_days));
+    let others = [(2, 2), (2, 7), (2, 9), (3, 3), (3, 9), (4, 9), (7, 7)];
+    for (replan_days, release_days) in daily.into_iter().chain(others) {
+        let run = tower.run_every(replan_days, release_days);
+        let name = format!("plan each {replan_days}, release {release_days}");
+        for item in &tower.items[1..] {
+            assert_eq!(jobs(&run, item), [98, 2].map(units), "{name} {item:?}");
+        }
+        assert_eq!(run.shipped(0), Some(hour(22, 0)), "{name}");
+        assert_eq!(canceled(&run), 0, "{name}");
+    }
+}
+
+/// The other part of the pumps comes late too, for its own reason.
+#[test]
+fn an_order_above_keeps_its_units_if_all_its_parts_come_together() {
+    for (seals, gates) in [(22, &[98, 2][..]), (28, &[100]), (32, &[100])] {
+        let tower = tower(&["motor", "pump", "gate"], 18, Some(seals));
+        for release_days in [7, 10] {
+            let run = tower.run(release_days);
+            println!("{seals} {release_days}: {:?}", run.shipped(0));
+            let made = jobs(&run, &tower.items[2]);
+            let expected: Vec<_> = gates.iter().copied().map(units).collect();
+            assert_eq!(
+                made, expected,
+                "seals on day {seals}, release {release_days}"
+            );
+            assert!(run.shipped(0) >= Some(hour(seals, 0)));
+            assert!(run.shipped(1).is_some() && canceled(&run) == 0);
+        }
+    }
+}
+
+/// Goods between two sites have the same rule as a job.
+#[test]
+fn a_loss_reaches_the_planned_lot_behind_a_transfer() {
+    for (transit_days, release_days) in [(9, 7), (2, 0)] {
+        let mut b = PlantBuilder::new(120);
+        let [motor, pump] = ["motor", "pump"].map(|name| b.item(name));
+        let east = b.site(&[], 0);
+        let [steel, far] = ["steel", "motor"].map(|name| b.catalog.item_at(name, &east));
+        b.station("motors", &east, SHIFT, &[]);
+        b.station("pumps", &pump.site_location_id, SHIFT, &[]);
+        b.catalog.buy(&steel, 15);
+        let one = Decimal::ONE;
+        b.make(&far, 1, vec![rate(10, "motors", 25)], &[(&steel, one, 0)]);
+        b.catalog.transfer(&motor, &east, transit_days);
+        b.make(&pump, 1, vec![rate(10, "pumps", 25)], &[(&motor, one, 0)]);
+        let mut plant = b.build(Opening {
+            stock: vec![(steel.clone(), units(100))],
+            sales: vec![sale("1", &pump, 98, 24), sale("2", &pump, 2, 25)],
+            ..Opening::default()
+        });
+        all_whole(&mut plant, &[&steel, &motor, &pump]);
+        combine(&mut plant);
+        let events = losing(&[(&far, 1, 0, 2)], &Events::default());
+        let run = plant.run(&Options {
+            days: 70,
+            release_days,
+            short_production: true,
+            events: Some(&events),
+            ..Options::default()
+        });
+        let name = format!("transit {transit_days}, release {release_days}");
+        assert_eq!(jobs(&run, &pump), [98, 2].map(units), "{name}");
+        assert_eq!(run.shipped(0), Some(hour(24, 0)), "{name}");
+        assert!(run.shipped(1).is_some() && canceled(&run) == 0, "{name}");
+    }
 }
 
 // ---- Random plants with one part for each item ----
