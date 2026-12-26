@@ -7,7 +7,7 @@
 //! The number of lots comes from the periods whose needs share one order. MRP decides it in
 //! the same way, but with the values of the policy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mrp_core::NodeKey;
 use rust_decimal::{Decimal, RoundingStrategy};
@@ -21,8 +21,6 @@ const SECONDS_PER_HOUR: Decimal = Decimal::from_parts(3600, 0, 0, false, 0);
 const DAYS_PER_WEEK: u32 = 7;
 /// MRP refuses a need with more orders of the largest size.
 const MAX_LOTS: Decimal = Decimal::from_parts(10_000, 0, 0, false, 0);
-/// A sum of fractions can leave a rest in the last digits, which must not count as a line.
-const EXACT_SCALE: u32 = 9;
 
 fn in_range(value: Option<Decimal>) -> Result<Decimal, DemandFault> {
     value.ok_or(DemandFault::OutOfRange)
@@ -48,59 +46,100 @@ impl Hours {
     }
 }
 
-/// Returns the number of periods of an item in some days.
-fn periods(days: u32, period_days: u32) -> u32 {
-    days.div_ceil(period_days).max(1)
+/// The orders of one site in the main part.
+#[derive(Debug, Clone)]
+pub(super) struct SiteOrders {
+    /// Number of orders.
+    pub(super) orders: u32,
+    /// Lines of each order, at most the number of items.
+    pub(super) lines: usize,
+    /// Position in the paths of each chosen item. Absent for an item without a source.
+    pub(super) items: Vec<Option<usize>>,
+    /// Working days, counted from the first day of the main part.
+    pub(super) days: Vec<u32>,
 }
 
-/// Returns the average number of periods that have at least one of some lines.
+impl SiteOrders {
+    /// Returns the average number of orders that have at least one of some chosen items.
+    ///
+    /// Each line of an order has another item. All lines of an order have one date.
+    fn with_one_of(&self, wanted: usize) -> Decimal {
+        let mut without = Decimal::ONE;
+        for line in 0..self.lines {
+            let left = self.items.len() - line;
+            let others = left.saturating_sub(wanted);
+            without = without * Decimal::from(others) / Decimal::from(left);
+        }
+        Decimal::from(self.orders) * (Decimal::ONE - without)
+    }
+}
+
+/// Returns the average number of periods that have at least one of some orders.
 ///
-/// Each line is in one of the periods by chance: `P * (1 - (1 - 1 / P)^n)`.
-fn expected_periods(periods: u32, lines: u64) -> Decimal {
+/// Each order is in one of the periods by chance: `P * (1 - (1 - 1 / P)^n)`. The number of
+/// orders is an average. Its fraction is the chance of one more order.
+fn expected_periods(periods: u32, orders: Decimal) -> Decimal {
+    if periods == 0 {
+        return Decimal::ZERO;
+    }
     let all = Decimal::from(periods);
+    let mut empty = Decimal::ONE - orders.fract() / all;
     let mut base = Decimal::ONE - Decimal::ONE / all;
-    let (mut power, mut left) = (Decimal::ONE, lines);
+    let mut left = u64::try_from(orders.trunc()).unwrap_or(u64::MAX);
     while left > 0 {
         if left % 2 == 1 {
-            power *= base;
+            empty *= base;
         }
         base *= base;
         left /= 2;
     }
-    all * (Decimal::ONE - power)
+    all * (Decimal::ONE - empty)
 }
 
-/// Returns for each item how many periods of `days` have a need of it on average.
+/// Returns for each item how many periods of the main part have a need of it on average.
 ///
-/// `lines` are the expected lines of each sold item by its position in the paths. A part
-/// gets the lines of every sold item whose BOM contains it.
-pub(super) fn average_periods(
-    factory: &Factory,
-    lines: &[(usize, Decimal)],
-    days: u32,
-) -> Result<Vec<Decimal>, DemandFault> {
-    let mut sums = vec![Decimal::ZERO; factory.goods.len()];
+/// A part gets the orders of every sold item whose BOM contains it. Only the periods with a
+/// working day of a site that sells such an item can have an order.
+pub(super) fn average_periods(factory: &Factory, sites: &[SiteOrders]) -> Vec<Decimal> {
+    let mut orders = vec![Decimal::ZERO; factory.goods.len()];
+    let mut sellers = vec![Vec::new(); orders.len()];
     // The number of the last sold item that reached each position.
-    let mut reached = vec![0; sums.len()];
-    let mut open = Vec::new();
-    for (number, (sold, lines)) in (1..).zip(lines) {
-        open.push(*sold);
-        reached[*sold] = number;
-        while let Some(position) = open.pop() {
-            sums[position] = in_range(sums[position].checked_add(*lines))?;
-            for part in factory.paths.uses(position) {
-                if reached[part] != number {
-                    reached[part] = number;
-                    open.push(part);
+    let mut reached = vec![0_usize; orders.len()];
+    let mut number = 0;
+    for (at, site) in sites.iter().enumerate() {
+        let mut wanted = vec![0_usize; orders.len()];
+        for sold in site.items.iter().flatten() {
+            number += 1;
+            let mut open = vec![*sold];
+            reached[*sold] = number;
+            while let Some(position) = open.pop() {
+                wanted[position] += 1;
+                for part in factory.paths.uses(position) {
+                    if reached[part] != number {
+                        reached[part] = number;
+                        open.push(part);
+                    }
                 }
             }
         }
+        let mut known = BTreeMap::new();
+        for (position, wanted) in wanted.into_iter().enumerate().filter(|row| row.1 > 0) {
+            orders[position] += *known
+                .entry(wanted)
+                .or_insert_with(|| site.with_one_of(wanted));
+            sellers[position].push(at);
+        }
     }
-    let rows = sums.into_iter().zip(&factory.goods);
-    rows.map(|(lines, good)| {
-        let lines = lines.round_dp(EXACT_SCALE).ceil();
-        let lines = u64::try_from(lines).map_err(|_| DemandFault::OutOfRange)?;
-        Ok(expected_periods(periods(days, good.period_days), lines))
+    let mut known = BTreeMap::new();
+    let rows = orders.into_iter().zip(sellers).zip(&factory.goods);
+    rows.map(|((orders, sellers), good)| {
+        let days = sellers.clone();
+        let count = known.entry((sellers, good.period_days)).or_insert_with(|| {
+            let days = days.into_iter().flat_map(|at| &sites[at].days);
+            let periods: BTreeSet<_> = days.map(|day| day / good.period_days).collect();
+            u32::try_from(periods.len()).unwrap_or(u32::MAX)
+        });
+        expected_periods(*count, orders)
     })
     .collect()
 }

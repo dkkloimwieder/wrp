@@ -370,8 +370,9 @@ fn both(shop: &Shop, sold: &[&PoolNodeKey], seeds: (u64, u64)) -> (Vec<String>, 
     (load.variation_percent, load.top_items_percent) = (20, 60);
     let mut settings = order_settings(100, 5, load);
     settings.seed = seeds.0;
-    let profile = DemandProfile::from_settings(&catalog, Some(&factory), &settings, 210).unwrap();
     let dates = SalesDates::new(day(0), 0, day(120), 90, day(400)).unwrap();
+    let profile = DemandProfile::from_settings(&catalog, Some(&factory), &settings, &dates, 210);
+    let profile = profile.unwrap();
     let orders = orders::generate(&catalog, &profile, &settings, &dates).unwrap();
     let stock_settings = StockSettings {
         min_cover_days: 2,

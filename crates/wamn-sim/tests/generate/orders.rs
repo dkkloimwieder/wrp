@@ -55,7 +55,8 @@ fn dates(last: i32) -> SalesDates {
 
 fn draw(catalog: &Catalog, settings: &OrderSettings, dates: &SalesDates) -> Vec<SalesLine> {
     let (factory, _) = factory();
-    let profile = DemandProfile::from_settings(catalog, Some(&factory), settings, 210).unwrap();
+    let profile =
+        DemandProfile::from_settings(catalog, Some(&factory), settings, dates, 210).unwrap();
     generate(catalog, &profile, settings, dates).unwrap()
 }
 
@@ -173,8 +174,8 @@ fn a_closed_time_is_a_fault_only_in_the_main_part() {
     catalog.sites[0].working_days.retain(working);
     let draw = |counted: i32| {
         let dates = SalesDates::new(day(0), 0, day(counted), 1, day(40)).unwrap();
-        let profile = DemandProfile::from_settings(&catalog, Some(&factory), &settings, 41);
-        generate(&catalog, &profile.unwrap(), &settings, &dates)
+        let profile = DemandProfile::from_settings(&catalog, Some(&factory), &settings, &dates, 41);
+        generate(&catalog, &profile?, &settings, &dates)
     };
     let found = draw(21).unwrap();
     let dates: BTreeSet<_> = found.iter().map(|line| line.date).collect();
@@ -281,21 +282,25 @@ fn a_line_has_the_normal_quantity_of_its_item_and_the_variation() {
 }
 
 #[test]
-fn all_lines_of_an_item_have_its_units_together() {
+fn all_lines_of_the_top_items_have_their_units_together() {
     let (factory, catalog) = factory();
-    let settings = order_settings(400, 20, load_settings(80));
-    let profile = DemandProfile::from_settings(&catalog, Some(&factory), &settings, 210).unwrap();
+    let mut settings = order_settings(400, 20, load_settings(80));
+    if let Quantity::Load(load) = &mut settings.quantity {
+        load.top_items_percent = 60;
+    }
+    let profile =
+        DemandProfile::from_settings(&catalog, Some(&factory), &settings, &dates(300), 210)
+            .unwrap();
     let found = generate(&catalog, &profile, &settings, &dates(300)).unwrap();
-    for item in &profile.sites()[0].items {
+    for is_top in [true, false] {
+        let items = profile.sites()[0].items.iter();
+        let items: Vec<_> = items.filter(|item| item.is_top == is_top).collect();
+        let expected: u128 = items.iter().map(|item| item.units).sum();
         let lines = found
             .iter()
-            .filter(|line| in_main(line) && line.item == item.item);
+            .filter(|line| in_main(line) && items.iter().any(|item| line.item == item.item));
         let units = u128::from(lines.map(|line| line.quantity).sum::<u64>()) * 1_000_000;
-        assert!(
-            units.abs_diff(item.units) <= 500_000,
-            "{units} {}",
-            item.units
-        );
+        assert!(units.abs_diff(expected) <= 500_000, "{units} {expected}");
     }
 }
 
@@ -349,8 +354,9 @@ fn too_many_lines_and_no_customer_are_faults() {
     let mut settings = order_settings(25_001, 20, load_settings(80));
     settings.quantity = RANGE;
     let fault = |catalog: &Catalog, settings: &OrderSettings| {
-        let profile = DemandProfile::from_settings(catalog, Some(&factory), settings, 210).unwrap();
-        generate(catalog, &profile, settings, &dates(209)).unwrap_err()
+        let dates = &dates(209);
+        let profile = DemandProfile::from_settings(catalog, Some(&factory), settings, dates, 210);
+        generate(catalog, &profile.unwrap(), settings, dates).unwrap_err()
     };
     // Two earlier parts, the main part and one later part that begins on day 210.
     settings.orders = 33_334;
@@ -369,7 +375,9 @@ fn a_sales_unit_of_several_pieces_gives_whole_base_quantities() {
         item.rate = Some(12.into());
     }
     let settings = order_settings(100, 20, load_settings(80));
-    let profile = DemandProfile::from_settings(&catalog, Some(&factory), &settings, 210).unwrap();
+    let profile =
+        DemandProfile::from_settings(&catalog, Some(&factory), &settings, &dates(300), 210)
+            .unwrap();
     let found = generate(&catalog, &profile, &settings, &dates(300)).unwrap();
     for line in &found {
         assert_eq!(line.base_quantity, Decimal::from(line.quantity * 12));
@@ -401,8 +409,8 @@ fn the_orders_of_a_fixed_catalog_keep_their_digest() {
     let found = [RANGE, Quantity::Load(steady), Quantity::Load(seasonal())].map(digest);
     let expected = [
         9_139_727_076_539_902_007,
-        3_528_562_684_096_268_335,
-        6_227_612_716_206_541_845,
+        13_365_279_084_628_498_969,
+        4_476_885_191_963_268_029,
     ];
     assert_eq!(found, expected);
 }

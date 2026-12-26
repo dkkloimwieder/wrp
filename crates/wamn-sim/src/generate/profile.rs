@@ -12,7 +12,8 @@ use sim_core::demand::Need;
 
 use super::catalog::{Catalog, SaleItem};
 use super::factory::Factory;
-use super::load::{self, HoursFault};
+use super::load::{self, HoursFault, SiteOrders};
+use super::orders::{SalesDates, positions};
 use super::{DemandFault, LoadSettings, MAX_QUANTITY, OrderSettings, Peak, Quantity, orders};
 
 /// Millionths of a unit.
@@ -21,6 +22,8 @@ const UNIT: u128 = 1_000_000;
 const STEP: u128 = UNIT / 1_000;
 /// One percent of a [Curve].
 const PERCENT: u128 = 1_000_000;
+/// One percent inside a [Curve]. The products with it still fit into 128 bits.
+const FINE: u128 = PERCENT * 1_000_000;
 /// One of this many items of a site sells more than the others.
 const TOP_ITEMS: usize = 5;
 
@@ -36,11 +39,11 @@ pub struct Curve {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Top {
     day: i64,
-    percent: u128,
+    /// Demand on the top day in parts of [FINE].
+    high: u128,
     length: u128,
-    /// The low level is `low / rest` percent.
+    /// Demand of the other days in parts of [FINE].
     low: u128,
-    rest: u128,
 }
 
 /// Returns `(L^2 - 4 d^2)^2`, which is `L^4` at the top and 0 at both ends.
@@ -52,28 +55,38 @@ fn height(length: u128, distance: u64) -> u128 {
     (length * length - distance * distance).pow(2)
 }
 
-/// Returns the heights of all days of the main part, and the sum that they cannot reach.
-fn heights(day: u32, length_days: u32, days: u32) -> (u128, u128) {
+/// Returns the heights of all working days of the main part, and the most that they can have.
+///
+/// `sites` has the number of sites that work on each day.
+fn heights(day: u32, length_days: u32, sites: &[u32]) -> (u128, u128) {
     let length = u128::from(length_days);
-    let sum = (0..days).map(|at| height(length, u64::from(at.abs_diff(day))));
-    (sum.sum(), length.pow(4) * u128::from(days))
+    let days = (0_u32..).zip(sites);
+    let sum =
+        days.map(|(at, sites)| height(length, u64::from(at.abs_diff(day))) * u128::from(*sites));
+    let all: u128 = sites.iter().map(|sites| u128::from(*sites)).sum();
+    (sum.sum(), length.pow(4) * all)
 }
 
 /// Returns the highest possible percent of a top, because no day can have less than 0.
 ///
-/// The top is on `day` of the `days` of the main part and lasts `length_days`.
+/// The top is on `day` of the main part and lasts `length_days`. `sites` has one entry for
+/// each day of the main part: the number of sites that work on it. If nobody works while the
+/// top lasts, every percent is possible.
 ///
 /// # Panics
 ///
 /// Panics if the top is outside the days or has no length.
 #[must_use]
-pub fn highest_peak(day: u32, length_days: u32, days: u32) -> u32 {
+pub fn highest_peak(day: u32, length_days: u32, sites: &[u32]) -> u32 {
     assert!(
-        day < days && length_days > 0,
-        "the top on day {day} with {length_days} days must be in the {days} days"
+        usize::try_from(day).is_ok_and(|day| day < sites.len()) && length_days > 0,
+        "the top on day {day} with {length_days} days must be in the {} days",
+        sites.len()
     );
-    let (sum, all) = heights(day, length_days, days);
-    u32::try_from(100 * all / sum).unwrap_or(u32::MAX)
+    let (sum, all) = heights(day, length_days, sites);
+    let most = (100 * all).checked_div(sum);
+    most.and_then(|most| u32::try_from(most).ok())
+        .unwrap_or(u32::MAX)
 }
 
 impl Curve {
@@ -83,7 +96,11 @@ impl Curve {
         Self { top: None }
     }
 
-    /// Returns a curve with one top. The average over the `days` of the main part is 100.
+    /// Returns a curve with one top.
+    ///
+    /// `sites` has the number of sites that work on each day of the main part. The orders are
+    /// only on working days, so the average over these days is 100 percent. A day counts once
+    /// for each site that works on it.
     ///
     /// # Errors
     ///
@@ -91,9 +108,10 @@ impl Curve {
     ///
     /// # Panics
     ///
-    /// Panics if the top is outside the days, has no length or is below 100 percent.
-    pub fn new(peak: &Peak, days: u32) -> Result<Self, DemandFault> {
-        let most = highest_peak(peak.day, peak.length_days, days);
+    /// Panics if the top is outside the days, has no length or is below 100 percent, and if no
+    /// site works in the main part.
+    pub fn new(peak: &Peak, sites: &[u32]) -> Result<Self, DemandFault> {
+        let most = highest_peak(peak.day, peak.length_days, sites);
         assert!(peak.percent >= 100, "a top must be at least the average");
         if peak.percent > most {
             return Err(DemandFault::PeakTooHigh { most });
@@ -102,14 +120,14 @@ impl Curve {
             return Ok(Self::level());
         }
         let percent = u128::from(peak.percent);
-        let (sum, all) = heights(peak.day, peak.length_days, days);
+        let (sum, all) = heights(peak.day, peak.length_days, sites);
+        assert!(all > 0, "a site must work in the main part");
         Ok(Self {
             top: Some(Top {
                 day: peak.day.into(),
-                percent,
+                high: percent * FINE,
                 length: peak.length_days.into(),
-                low: 100 * all - percent * sum,
-                rest: all - sum,
+                low: (100 * all - percent * sum) * FINE / (all - sum),
             }),
         })
     }
@@ -124,11 +142,9 @@ impl Curve {
         };
         let full = top.length.pow(4);
         let height = height(top.length, day.abs_diff(top.day));
-        let value = top.low * (full - height) + top.percent * top.rest * height;
-        let whole = top.rest * full;
-        // Two divisions, because the product with a million is too large for one.
-        let rest = (value % whole * PERCENT + whole / 2) / whole;
-        narrow(value / whole * PERCENT + rest)
+        let value = top.low * (full - height) + top.high * height;
+        let whole = full * (FINE / PERCENT);
+        narrow((value + whole / 2) / whole)
     }
 }
 
@@ -206,12 +222,13 @@ fn quantity(units: u128) -> Result<Decimal, DemandFault> {
 impl DemandProfile {
     /// Chooses the items and sizes the demand of generated orders.
     ///
-    /// `selling_days` are the simulated days from the first sale on. A quantity from a load
-    /// needs the factory.
+    /// `dates` are those of the orders, and `selling_days` are the simulated days from the
+    /// first sale on. A quantity from a load needs the factory.
     ///
     /// # Errors
     ///
-    /// Returns the faults of the items, of the curve and of the load.
+    /// Returns the faults of the items, of the curve and of the load, and
+    /// [DemandFault::NoWorkingDay] for a site without a working day in the main part.
     ///
     /// # Panics
     ///
@@ -220,9 +237,20 @@ impl DemandProfile {
         catalog: &Catalog,
         factory: Option<&Factory>,
         settings: &OrderSettings,
+        dates: &SalesDates,
         selling_days: u32,
     ) -> Result<Self, DemandFault> {
         let choices = orders::choices(catalog, settings)?;
+        let mut working = Vec::with_capacity(choices.len());
+        for row in &choices {
+            let days = orders::main_days(catalog, row, dates)?;
+            let days = days.iter().map(|day| (*day - dates.main()).num_days());
+            // The main part has at most as many days as the settings.
+            working.push(
+                days.filter_map(|day| u32::try_from(day).ok())
+                    .collect::<Vec<_>>(),
+            );
+        }
         let all: usize = choices.iter().map(|row| row.choice.items().len()).sum();
         let mut sold = Vec::with_capacity(all);
         for (at, row) in choices.iter().enumerate() {
@@ -262,10 +290,31 @@ impl DemandProfile {
                 };
                 let days = settings.sales_days;
                 let curve = match &load.peak {
-                    Some(peak) => Curve::new(peak, days)?,
+                    Some(peak) => {
+                        let mut sites = vec![0; positions(days)];
+                        for day in working.iter().flatten() {
+                            sites[positions(*day)] += 1;
+                        }
+                        Curve::new(peak, &sites)?
+                    }
                     None => Curve::level(),
                 };
-                (curve, Search::new(factory, load, days, &sold)?.run()?)
+                let orders = choices.iter().zip(working).map(|(row, days)| {
+                    let site = &catalog.sites[row.site];
+                    let items = row.choice.items().iter();
+                    let items = items.map(|item| node(catalog, row.site, &site.items[*item]));
+                    SiteOrders {
+                        orders: settings.orders,
+                        lines: row.lines,
+                        items: items.map(|node| factory.paths.position(&node)).collect(),
+                        days,
+                    }
+                });
+                let orders: Vec<_> = orders.collect();
+                (
+                    curve,
+                    Search::new(factory, load, days, &orders, &sold).run()?,
+                )
             }
         };
         let mut profile = Self {
@@ -464,25 +513,20 @@ impl<'a> Search<'a> {
         factory: &'a Factory,
         load: &LoadSettings,
         days: u32,
+        orders: &[SiteOrders],
         sold: &'a [Candidate<'a>],
-    ) -> Result<Self, DemandFault> {
+    ) -> Self {
         let rows = sold.iter();
         let rows = rows.map(|row| (row, factory.paths.position(&row.node)));
-        let sold: Vec<_> = rows.collect();
-        let lines = sold.iter().filter_map(|(row, position)| {
-            let lines = Decimal::from(row.lines.0) / Decimal::from(row.lines.1);
-            Some(((*position)?, lines))
-        });
-        let lines: Vec<_> = lines.collect();
         let peak = load.peak.map_or(100, |peak| peak.percent);
-        Ok(Self {
+        Self {
             factory,
             target: load.load_percent.into(),
             days,
             largest_line: u128::from(100 + load.variation_percent) * u128::from(peak),
-            periods: load::average_periods(factory, &lines, days)?,
-            sold,
-        })
+            periods: load::average_periods(factory, orders),
+            sold: rows.collect(),
+        }
     }
 
     /// Returns the units of each item for a total demand in thousandths of a unit.
@@ -515,8 +559,9 @@ impl<'a> Search<'a> {
     fn fit(&self, total: u128) -> Result<Fit, DemandFault> {
         let units = self.units(total);
         for ((row, _), units) in self.sold.iter().zip(&units) {
-            // A line has at most all units of its item, times the variation and the top.
-            let line = (units * self.largest_line).div_ceil(10_000);
+            // A line has at most all units of its item, times the variation and the top, and
+            // one unit from the rounding of other lines.
+            let line = (units * self.largest_line).div_ceil(10_000) + UNIT;
             if row.check_quantity(line).is_err() {
                 let item = row.number.to_owned();
                 return Ok(Fit::Limit { item });

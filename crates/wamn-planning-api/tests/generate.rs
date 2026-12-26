@@ -99,24 +99,32 @@ async fn the_demo_catalog_gets_the_load_of_the_settings(pool: PgPool) -> Result<
     let all = catalog::read(&mut db, None, start, dates.range()).await?;
     let numbers: Vec<_> = all.sites.iter().map(|site| site.number.as_str()).collect();
     assert_eq!(numbers, ["D10-SITE", "D10-SITE-2"]);
-    let mut catalog = all.clone();
-    catalog.sites.truncate(1);
+    let mut one = all.clone();
+    one.sites.truncate(1);
     let factory = catalog::factory(&mut db, "UTC", start, start + Days::new(210)).await?;
     let options = ExtractOptions {
         plan_capacity: Some(false),
         ..ExtractOptions::new("2026-01-05T00:00:00Z".parse()?)
     };
     let snapshot = extract_on(&mut db, &options).await?.snapshot;
-    for (percent, peak) in [(80, None), (70, Some((160, 42)))] {
+    let top = Some((160, 42));
+    // The last row has the numbers of the preset for a top, and both sites sell.
+    for (catalog, count, items, percent, peak) in [
+        (&one, 500, 500, 80, None),
+        (&one, 500, 499, 80, None),
+        (&all, 500, 499, 80, None),
+        (&one, 500, 500, 70, top),
+        (&all, 250, 250, 70, top),
+    ] {
         let peak = peak.map(|(percent, length_days)| Peak {
             percent,
             day: 45,
             length_days,
         });
         let settings = OrderSettings {
-            orders: 500,
+            orders: count,
             lines_per_order: 1,
-            items: 500,
+            items,
             min_levels: 1,
             sales_days: 90,
             quantity: Quantity::Load(LoadSettings {
@@ -127,22 +135,14 @@ async fn the_demo_catalog_gets_the_load_of_the_settings(pool: PgPool) -> Result<
             }),
             seed: 1,
         };
-        let profile = DemandProfile::from_settings(&catalog, Some(&factory), &settings, 210);
+        let profile = DemandProfile::from_settings(catalog, Some(&factory), &settings, &dates, 210);
         let profile = profile.map_err(|fault| anyhow::anyhow!("{fault:?}"))?;
-        let lines = orders::generate(&catalog, &profile, &settings, &dates);
+        let lines = orders::generate(catalog, &profile, &settings, &dates);
         let lines = lines.map_err(|fault| anyhow::anyhow!("{fault:?}"))?;
-        let centers = load(&factory, &catalog, &lines, dates.main())?;
+        let centers = load(&factory, catalog, &lines, dates.main())?;
         assert_eq!(centers.len(), 20);
         let busiest = centers[0].load_pct.context("open hours")?;
-        assert!((busiest - Decimal::from(percent)).abs() <= Decimal::from(5));
-
-        // The first site makes the items of both. So one unit for each of the 1,000 lines
-        // loads its busiest work center with 71.1 percent.
-        let both = DemandProfile::from_settings(&all, Some(&factory), &settings, 210);
-        let fault = both.err();
-        let is_low =
-            matches!(&fault, Some(DemandFault::LoadTooLow { site, .. }) if site == "D10-SITE");
-        assert_eq!(is_low, percent == 70, "{fault:?}");
+        assert!((busiest - Decimal::from(percent)).abs() <= Decimal::from(3));
 
         let settings = StockSettings {
             cover_lead_time: true,
@@ -160,6 +160,44 @@ async fn the_demo_catalog_gets_the_load_of_the_settings(pool: PgPool) -> Result<
         // The purchases of the demo catalog take 10 to 60 working days.
         assert!(stock.longest_lead_days >= 60);
     }
+    Ok(())
+}
+
+/// The first site makes the items of both. So one unit for each of the 1,000 lines loads its
+/// busiest work center with 71.1 percent already.
+#[sqlx::test(migrations = "../../migrations")]
+async fn too_many_orders_for_a_low_load_name_the_work_center(pool: PgPool) -> Result<()> {
+    import(
+        &pool,
+        &call(&pool, "GET", "/api/demo/catalog?sites=2", "").await?,
+    )
+    .await?;
+    let dates = dates()?;
+    let start = date("2026-01-05")?;
+    let mut db = pool.acquire().await?;
+    let all = catalog::read(&mut db, None, start, dates.range()).await?;
+    let factory = catalog::factory(&mut db, "UTC", start, start + Days::new(210)).await?;
+    let settings = OrderSettings {
+        orders: 500,
+        lines_per_order: 1,
+        items: 500,
+        min_levels: 1,
+        sales_days: 90,
+        quantity: Quantity::Load(LoadSettings {
+            load_percent: 70,
+            peak: None,
+            variation_percent: 20,
+            top_items_percent: 60,
+        }),
+        seed: 1,
+    };
+    let fault = DemandProfile::from_settings(&all, Some(&factory), &settings, &dates, 210);
+    let expected = DemandFault::LoadTooLow {
+        work_center: "D10-W8".into(),
+        site: "D10-SITE".into(),
+        percent: "71.1".parse()?,
+    };
+    assert_eq!(fault.err(), Some(expected));
     Ok(())
 }
 
@@ -191,7 +229,7 @@ async fn a_range_of_quantities_gives_the_orders_of_the_demo_endpoint(pool: PgPoo
         quantity: Quantity::Range { min: 1, max: 10 },
         seed: 5,
     };
-    let profile = DemandProfile::from_settings(&catalog, None, &settings, 210);
+    let profile = DemandProfile::from_settings(&catalog, None, &settings, &dates, 210);
     let profile = profile.map_err(|fault| anyhow::anyhow!("{fault:?}"))?;
     let lines = orders::generate(&catalog, &profile, &settings, &dates);
     let lines = lines.map_err(|fault| anyhow::anyhow!("{fault:?}"))?;

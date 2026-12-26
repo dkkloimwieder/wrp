@@ -251,7 +251,23 @@ pub(super) fn choices(
     Ok(choices)
 }
 
-fn positions(count: u32) -> usize {
+/// Returns the working days of a site in the main part, or a fault if there is none.
+pub(super) fn main_days<'a>(
+    catalog: &'a Catalog,
+    row: &SiteChoice,
+    dates: &SalesDates,
+) -> Result<&'a [NaiveDate], DemandFault> {
+    let site = &catalog.sites[row.site];
+    let days = dates.days_of(0, &site.working_days);
+    match row.choice.items().first() {
+        Some(item) if days.is_empty() => Err(DemandFault::NoWorkingDay {
+            item: site.items[*item].number.clone(),
+        }),
+        _ => Ok(days),
+    }
+}
+
+pub(super) fn positions(count: u32) -> usize {
     usize::try_from(count).unwrap_or(usize::MAX)
 }
 
@@ -318,6 +334,13 @@ impl SalesDates {
 
     fn part_start(&self, part: i64) -> NaiveDate {
         self.main + TimeDelta::days(part * i64::from(self.days))
+    }
+
+    /// Returns those of the sorted days that are in a part.
+    fn days_of<'a>(&self, part: i64, days: &'a [NaiveDate]) -> &'a [NaiveDate] {
+        let start = self.part_start(part);
+        let end = self.part_start(part + 1);
+        &days[days.partition_point(|day| *day < start)..days.partition_point(|day| *day < end)]
     }
 
     /// Returns the first day of the first part and the number of days of all parts.
@@ -395,6 +418,7 @@ pub fn generate(
     }
     let mut found = Vec::new();
     for (row, demand) in choices.into_iter().zip(&profile.sites) {
+        main_days(catalog, &row, dates)?;
         let site = SiteDraw {
             catalog,
             profile,
@@ -435,19 +459,10 @@ impl SiteDraw<'_> {
     /// Draws the orders of one part and keeps those inside the dates.
     fn draw(&self, part: i64, rng: StdRng, found: &mut Vec<SalesLine>) -> Result<(), DemandFault> {
         let site = &self.catalog.sites[self.demand.site];
-        let start = self.dates.part_start(part);
-        let end = self.dates.part_start(part + 1);
-        let days = &site.working_days;
-        let days =
-            &days[days.partition_point(|day| *day < start)..days.partition_point(|day| *day < end)];
+        let days = self.dates.days_of(part, &site.working_days);
         if days.is_empty() {
             // A closed time before or after the main part is a real closure.
-            return match self.demand.items.first().filter(|_| part == 0) {
-                Some(item) => Err(DemandFault::NoWorkingDay {
-                    item: site.items[item.item].number.clone(),
-                }),
-                None => Ok(()),
-            };
+            return Ok(());
         }
         let shape = Shape {
             spans: vec![days.len(); self.demand.items.len()],
@@ -506,13 +521,18 @@ impl SiteDraw<'_> {
     }
 }
 
+/// One sales unit in the numbers of [Sizes]: millionths of a unit, percent of the variation and
+/// millionths of a percent of the curve.
+const WHOLE: i128 = 1_000_000 * 100 * 100_000_000;
+
 /// The quantities of the lines of one part.
 struct Sizes<'a> {
     site: &'a SiteDraw<'a>,
     /// Lines of each item in this part.
     lines: Vec<u32>,
-    /// What the rounding of the last line of each item left, in parts of [Self::whole].
-    rests: Vec<i128>,
+    /// What the rounding of the last line left, in parts of [WHOLE]. The items that sell more
+    /// and the others each have their own rest.
+    rests: [i128; 2],
 }
 
 impl<'a> Sizes<'a> {
@@ -523,21 +543,16 @@ impl<'a> Sizes<'a> {
         }
         Self {
             site,
-            rests: vec![0; lines.len()],
             lines,
+            rests: [0; 2],
         }
-    }
-
-    /// Returns one sales unit in the numbers of the sizes: millionths of a unit, percent of
-    /// the variation and millionths of a percent of the curve, for all lines of the item.
-    fn whole(lines: u32) -> i128 {
-        i128::from(lines) * 1_000_000 * 100 * 100_000_000
     }
 
     /// Returns the sales units of the next line of an item.
     ///
-    /// All lines of an item share its units. The rest of the rounding goes to its next line,
-    /// and each line has at least one unit.
+    /// All lines of an item share its units, and each line has at least one unit. The rest of
+    /// the rounding goes to the next line of an item with the same share. If each item has one
+    /// line, all items would else round in the same direction.
     fn next(&mut self, order: &str, line: u32, row: &DrawnLine, date: NaiveDate) -> u64 {
         let Quantity::Load(load) = &self.site.settings.quantity else {
             return row.quantity;
@@ -548,15 +563,16 @@ impl<'a> Sizes<'a> {
         let variation = whole(&mut random, 100 - spread, 100 + spread);
         let day = (date - self.site.dates.main).num_days();
         let curve = self.site.profile.curve.at(day);
-        let units = self.site.demand.items[row.item].units;
-        let Ok(units) = i128::try_from(units) else {
+        let item = &self.site.demand.items[row.item];
+        let Ok(units) = i128::try_from(item.units) else {
             unreachable!("the profile must keep the units of an item below the limit");
         };
-        let rest = &mut self.rests[row.item];
-        let share = units * i128::from(variation) * i128::from(curve) + *rest;
-        let one = Self::whole(self.lines[row.item]);
-        let quantity = (share + one / 2).div_euclid(one).max(1);
-        *rest = share - quantity * one;
+        let lines = i128::from(self.lines[row.item]);
+        let share = units * i128::from(variation) * i128::from(curve);
+        let rest = &mut self.rests[usize::from(item.is_top)];
+        let share = (share + lines / 2) / lines + *rest;
+        let quantity = (share + WHOLE / 2).div_euclid(WHOLE).max(1);
+        *rest = share - quantity * WHOLE;
         let Ok(quantity) = u64::try_from(quantity) else {
             unreachable!("the profile must keep each line below the limit");
         };

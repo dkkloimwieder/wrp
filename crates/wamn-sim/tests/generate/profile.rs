@@ -1,8 +1,15 @@
 //! The items, the shares and the size of the demand.
 
+use std::collections::BTreeSet;
+
+use chrono::NaiveDate;
+use mrp_core::fixture::day;
 use mrp_core::{ExtKey, PoolNodeKey};
 use rust_decimal::Decimal;
 use sim_core::random::Generator;
+use wamn_sim::generate::catalog::Catalog;
+use wamn_sim::generate::factory::Factory;
+use wamn_sim::generate::orders::SalesDates;
 use wamn_sim::generate::profile::DemandProfile;
 use wamn_sim::generate::{DemandFault, OrderSettings, Peak, Quantity};
 
@@ -26,6 +33,18 @@ fn settings(orders: u32, percent: u32) -> OrderSettings {
     }
 }
 
+/// The profile of a run that has only the main part.
+fn profile_of(
+    catalog: &Catalog,
+    factory: Option<&Factory>,
+    settings: &OrderSettings,
+) -> Result<DemandProfile, DemandFault> {
+    let days = settings.sales_days;
+    let last = day(i32::try_from(days).unwrap() - 1);
+    let dates = SalesDates::new(day(0), 0, day(0), days, last).unwrap();
+    DemandProfile::from_settings(catalog, factory, settings, &dates, days)
+}
+
 fn units(profile: &DemandProfile) -> Vec<u128> {
     let items = profile.sites().iter().flat_map(|site| &site.items);
     items.map(|item| item.units).collect()
@@ -37,8 +56,7 @@ fn the_size_fills_the_busiest_center_exactly_to_the_target() {
         let (b, pump) = one_pump(setup_s);
         let factory = b.build().factory();
         let settings = settings(orders, 50);
-        let profile =
-            DemandProfile::from_settings(&catalog(&[&pump]), Some(&factory), &settings, 7);
+        let profile = profile_of(&catalog(&[&pump]), Some(&factory), &settings);
         units(&profile.unwrap())[0]
     };
     // Half of 70 hours at one hour for each pump.
@@ -57,7 +75,7 @@ fn a_load_that_no_quantity_reaches_is_a_fault() {
     let fault = |shop: &crate::shop::Shop, orders: u32, percent: u32| {
         let settings = settings(orders, percent);
         let factory = shop.factory();
-        DemandProfile::from_settings(&catalog, Some(&factory), &settings, 7).unwrap_err()
+        profile_of(&catalog, Some(&factory), &settings).unwrap_err()
     };
     // 10 pumps need 10 hours, and their orders are on 7 * (1 - (6 / 7)^10) = 5.5 days.
     let expected = DemandFault::LoadTooLow {
@@ -88,16 +106,16 @@ fn a_quantity_between_two_limits_needs_no_factory() {
     let mut settings = settings(6, 50);
     settings.quantity = Quantity::Range { min: 1, max: 10 };
     let mut catalog = catalog(&[&pump]);
-    let profile = DemandProfile::from_settings(&catalog, None, &settings, 7).unwrap();
+    let profile = profile_of(&catalog, None, &settings).unwrap();
     // Six lines of 5.5 units on average.
     assert_eq!(units(&profile), [33 * UNIT]);
     settings.quantity = Quantity::Range {
         min: 1,
         max: 999_999_999_999,
     };
-    assert!(DemandProfile::from_settings(&catalog, None, &settings, 7).is_ok());
+    assert!(profile_of(&catalog, None, &settings).is_ok());
     catalog.sites[0].items[0].rate = Some(12.into());
-    let fault = DemandProfile::from_settings(&catalog, None, &settings, 7).unwrap_err();
+    let fault = profile_of(&catalog, None, &settings).unwrap_err();
     assert_eq!(
         fault,
         DemandFault::LargeQuantity {
@@ -114,10 +132,10 @@ fn a_catalog_without_a_fitting_item_is_a_fault() {
     let mut catalog = catalog(&[&pump]);
     catalog.sites[0].items[0].levels = 6;
     settings.min_levels = 7;
-    let fault = DemandProfile::from_settings(&catalog, None, &settings, 7).unwrap_err();
+    let fault = profile_of(&catalog, None, &settings).unwrap_err();
     assert_eq!(fault, DemandFault::TooFewLevels { deepest: 6 });
     catalog.sites[0].items.clear();
-    let fault = DemandProfile::from_settings(&catalog, None, &settings, 7).unwrap_err();
+    let fault = profile_of(&catalog, None, &settings).unwrap_err();
     assert_eq!(fault, DemandFault::NoItem);
 }
 
@@ -158,7 +176,7 @@ fn the_first_fifth_of_the_items_has_its_share_of_the_volume() {
         };
         load.top_items_percent = percent;
         let catalog = catalog(&items);
-        let profile = DemandProfile::from_settings(&catalog, Some(&factory), &settings, 7);
+        let profile = profile_of(&catalog, Some(&factory), &settings);
         let profile = profile.unwrap();
         let sold = &profile.sites()[0].items;
         let top = sold.iter().filter(|item| item.is_top);
@@ -187,7 +205,7 @@ fn a_top_changes_no_average() {
     let catalog = catalog(&[&pump]);
     let mut settings = settings(20, 70);
     settings.sales_days = 90;
-    let level = DemandProfile::from_settings(&catalog, Some(&factory), &settings, 90).unwrap();
+    let level = profile_of(&catalog, Some(&factory), &settings).unwrap();
     let Quantity::Load(load) = &mut settings.quantity else {
         unreachable!("the settings must have a load");
     };
@@ -197,7 +215,7 @@ fn a_top_changes_no_average() {
         length_days: 42,
     });
     load.variation_percent = 50;
-    let peak = DemandProfile::from_settings(&catalog, Some(&factory), &settings, 90).unwrap();
+    let peak = profile_of(&catalog, Some(&factory), &settings).unwrap();
     assert_eq!(peak.sites(), level.sites());
     assert_ne!(peak.curve(), level.curve());
 }
@@ -220,10 +238,19 @@ fn all_sites_share_one_total_and_only_the_busiest_center_reaches_the_target() {
     let catalog = catalog(&[&pump, &far_pump, &valve]);
     let mut settings = settings(3, 60);
     settings.items = 5;
-    let profile = DemandProfile::from_settings(&catalog, Some(&factory), &settings, 7).unwrap();
+    let profile = profile_of(&catalog, Some(&factory), &settings).unwrap();
     // The first site makes the pumps of both sites, so each item has 30 of its 60 hours.
     assert_eq!(profile.sites().len(), 2);
     assert_eq!(units(&profile), [30 * UNIT; 3]);
+}
+
+/// The orders of the main part in the numbers of the test.
+struct Orders {
+    count: u32,
+    lines: u32,
+    days: u32,
+    /// Working days of the main part.
+    working: Vec<u32>,
 }
 
 /// A random factory in the numbers of the test, to calculate its load a second time.
@@ -315,9 +342,12 @@ impl Plant {
     }
 
     /// The highest load in percent, from the definition and without the code of the module.
-    fn load(&self, sold: &[(usize, Decimal)], lines: Decimal, days: u32) -> Decimal {
+    ///
+    /// Each order has one or both of the two sold items.
+    fn load(&self, sold: &[(usize, Decimal)], orders: &Orders) -> Decimal {
+        let days = Decimal::from(orders.days);
         let mut need = vec![Decimal::ZERO; self.goods.len()];
-        let mut expected = vec![Decimal::ZERO; self.goods.len()];
+        let mut sellers = vec![0_u32; self.goods.len()];
         for (item, units) in sold {
             need[*item] += units;
             // Follow every path from the sold item, and count it once for each part.
@@ -325,7 +355,7 @@ impl Plant {
             let mut seen = vec![false; self.goods.len()];
             while let Some(at) = open.pop() {
                 if !std::mem::replace(&mut seen[at], true) {
-                    expected[at] += lines;
+                    sellers[at] += 1;
                     open.extend(self.goods[at].parts.iter().map(|part| part.0));
                 }
             }
@@ -339,9 +369,15 @@ impl Plant {
             if started.is_zero() {
                 continue;
             }
-            let periods = Decimal::from(days.div_ceil(good.period));
-            let mut empty = Decimal::ONE;
-            for _ in 0..u32::try_from(expected[at].round_dp(9).ceil()).unwrap() {
+            let periods = orders.working.iter().map(|day| day / good.period);
+            let periods = Decimal::from(periods.collect::<BTreeSet<_>>().len());
+            // Both items of an order have one date.
+            let with_item = match (orders.lines, sellers[at]) {
+                (1, 1) => Decimal::from(orders.count) / Decimal::TWO,
+                _ => orders.count.into(),
+            };
+            let mut empty = Decimal::ONE - with_item.fract() / periods;
+            for _ in 0..u32::try_from(with_item.floor()).unwrap() {
                 empty *= Decimal::ONE - Decimal::ONE / periods;
             }
             let mut lots = periods * (Decimal::ONE - empty);
@@ -357,9 +393,10 @@ impl Plant {
                 hours[*center] += lots * Decimal::from(*setup) / Decimal::from(3_600);
             }
         }
-        let loads = hours.iter().zip(&self.week_hours).map(|(hours, week)| {
-            hours * Decimal::from(700) / (Decimal::from(*week) * Decimal::from(days))
-        });
+        let loads = hours
+            .iter()
+            .zip(&self.week_hours)
+            .map(|(hours, week)| hours * Decimal::from(700) / (Decimal::from(*week) * days));
         loads.max().unwrap()
     }
 }
@@ -384,17 +421,28 @@ fn a_thousandth_of_a_unit_more_passes_the_target_in_150_random_plants() {
         let days = 20 + below(&mut random, 100);
         let settings = OrderSettings {
             sales_days: days,
-            items: 2,
+            lines_per_order: 1 + below(&mut random, 2),
             ..order_settings(2 + below(&mut random, 80), 2, load_settings(target))
         };
-        let catalog = catalog(&[&nodes[0], &nodes[1]]);
-        let lines = Decimal::from(settings.orders) / Decimal::TWO;
-        let load = |units: &dyn Fn(usize) -> Decimal| {
-            plant.load(&[(0, units(0)), (1, units(1))], lines, days)
+        let mut catalog = catalog(&[&nodes[0], &nodes[1]]);
+        let open_days = 3 + below(&mut random, 5);
+        let offset = |date: &NaiveDate| (*date - day(0)).num_days();
+        let working = &mut catalog.sites[0].working_days;
+        working.retain(|date| offset(date).rem_euclid(7) < open_days.into());
+        let main = working.iter().map(offset);
+        let main = main.filter(|day| (0..i64::from(days)).contains(day));
+        let orders = Orders {
+            count: settings.orders,
+            lines: settings.lines_per_order,
+            days,
+            working: main.map(|day| u32::try_from(day).unwrap()).collect(),
         };
+        let lines = Decimal::from(settings.orders * settings.lines_per_order) / Decimal::TWO;
+        let load =
+            |units: &dyn Fn(usize) -> Decimal| plant.load(&[(0, units(0)), (1, units(1))], &orders);
         // Two divisions of the same numbers can differ in the last digit.
         let limit = Decimal::from(target) + dec("0.000000000001");
-        let profile = DemandProfile::from_settings(&catalog, Some(&factory), &settings, days);
+        let profile = profile_of(&catalog, Some(&factory), &settings);
         match profile {
             Ok(profile) => {
                 let sold = &profile.sites()[0].items;
