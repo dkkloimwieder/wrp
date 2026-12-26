@@ -128,6 +128,9 @@ const PARTS: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// The tables with the reservations, which a run with generated orders leaves out.
+const RESERVATIONS: [&str; 2] = ["allocation", "allocation_line"];
+
 /// Calculates one checksum for each part of the data, as a JSON object.
 ///
 /// Call this at the end of a transaction. It changes the format of times for the
@@ -164,8 +167,12 @@ pub(crate) async fn fingerprint(
             parts.insert((*part).to_owned(), checksum.into());
             continue;
         }
+        // Without live orders, no reservation of the live stock counts.
+        let used = tables
+            .iter()
+            .filter(|table| orders.is_none() || !RESERVATIONS.contains(table));
         // The names are constants of this file.
-        let rows = tables.iter().map(|table| {
+        let rows = used.map(|table| {
             format!("SELECT md5('{table}' || t::text) COLLATE \"C\" AS row FROM {table} t")
         });
         let rows = rows.collect::<Vec<_>>().join(" UNION ALL ");

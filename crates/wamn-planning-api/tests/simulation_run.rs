@@ -112,6 +112,33 @@ async fn a_generated_start_is_in_every_answer(pool: PgPool) -> TestResult {
     Ok(())
 }
 
+/// MRP can refuse a catalog whose costs are complete. The user then reads the reason.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_catalog_that_mrp_refuses_gives_a_failed_run_with_the_reason(pool: PgPool) -> TestResult {
+    let factory = Factory::new(&pool, "UTC").await?;
+    sqlx::query(
+        "UPDATE item_source SET min_order_qty = 1, max_order_qty = 5, order_multiple = 7
+         WHERE item_id = $1",
+    )
+    .bind(factory.bolt)
+    .execute(&pool)
+    .await?;
+    let mut settings = settings(12, 1);
+    settings["orders_from"] = json!("generated");
+    settings["generated_orders"] = json!({"orders": 14, "load_percent": 50});
+    let started = call(&pool, "POST", RUN, &settings, 202).await?;
+    let id = started["run_id"].as_str().context("run_id")?;
+    wait_for_end(&pool, id.parse()?).await?;
+    let run = get(&pool, &format!("/api/simulation/{id}")).await?;
+    assert_eq!(run["status"], "failed");
+    let message = run["error_message"].as_str().context("message")?;
+    let reason = "no positive lot satisfies the constraints of source test-bolt at test-site";
+    assert!(message.contains(reason), "{message}");
+    let checked = call(&pool, "POST", "/api/simulation/check", &settings, 200).await?;
+    assert_eq!(checked["errors"][0]["message"], message);
+    Ok(())
+}
+
 /// Test 28: the list has the fields of the start, their limits and the presets.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_settings_list_has_the_choices_of_the_start(pool: PgPool) -> TestResult {

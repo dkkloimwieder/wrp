@@ -100,7 +100,14 @@ pub async fn start_run(pool: &PgPool, settings: SimulationSettings) -> Result<St
     }
     let known = prepared.fill_warm_up(&mut tx).await?;
     // The calculation draws the same orders again. A wrong setting then never gives a failed run.
-    given::orders(&mut tx, &prepared.settings.run, &timezone, known).await?;
+    let drawn = given::orders(&mut tx, &prepared.settings.run, &timezone, known).await;
+    if let Err(error) = drawn {
+        // The calculation repeats an error of MRP about the catalog, and its failed run has
+        // the text for the user, as with live orders.
+        if error.is_unsupported_data() || !error.is_of_data() {
+            return Err(error);
+        }
+    }
     tx.commit().await?;
     let settings = prepared.settings;
 
