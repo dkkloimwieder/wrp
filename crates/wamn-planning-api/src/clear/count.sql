@@ -17,3 +17,5 @@ UNION ALL SELECT 'stock_in_process', count(*) FROM clear_stock JOIN inventory US
     WHERE work_order_operation_id IS NOT NULL
 UNION ALL SELECT 'lots', count(*) FROM lot
     WHERE EXISTS (SELECT FROM clear_order WHERE type = 'stock')
+    OR item_id IN (SELECT id FROM clear_item)
+UNION ALL SELECT 'items', count(*) FROM clear_item

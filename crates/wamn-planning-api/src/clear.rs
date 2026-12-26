@@ -28,6 +28,8 @@ pub use tables::clear_groups;
 
 /// Most IDs of one selection. A filter has no limit.
 const MAX_IDS: usize = 1000;
+/// Most numbers of products in an answer.
+const SHOWN_ITEMS: usize = 100;
 
 /// Numbers of rows by the names of [COUNTS].
 type Counts = BTreeMap<String, i64>;
@@ -132,7 +134,12 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Opti
 /// What a clear deletes. Everything after the checks of a request works on this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Scope {
-    Orders { orders: Orders, simulations: bool },
+    Orders {
+        orders: Orders,
+        simulations: bool,
+    },
+    /// These items and all items that are made with them.
+    Items(Selection),
     AllItems,
     Everything,
 }
@@ -142,9 +149,15 @@ enum Scope {
 enum Orders {
     /// Every row of these types.
     Types(BTreeSet<Type>),
-    Ids(Type, Vec<Uuid>),
-    /// The rows that the page of the type shows with these filters.
-    Matching(Type, BTreeMap<String, Value>),
+    Selected(Type, Selection),
+}
+
+/// Some rows of one table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Selection {
+    Ids(Vec<Uuid>),
+    /// The rows that the page of the table shows with these filters.
+    Matching(BTreeMap<String, Value>),
 }
 
 impl Request {
@@ -157,7 +170,19 @@ impl Request {
         }
         match self.clear {
             Action::Orders => self.orders(),
-            Action::Items => Err(invalid("This clear is not available yet.")),
+            Action::Items => {
+                if self.types.is_some() || self.order_type.is_some() || self.simulations.is_some() {
+                    return Err(invalid("types, type and simulations are only for orders."));
+                }
+                match (self.ids, self.filters) {
+                    (Some(ids), None) => Ok(Scope::Items(Selection::Ids(unique(&ids)?))),
+                    (None, Some(filters)) => Ok(Scope::Items(filtered(
+                        filters,
+                        "Use at least one filter, or use all_items.",
+                    )?)),
+                    _ => Err(invalid("Name the item IDs or filters, or use all_items.")),
+                }
+            }
             Action::AllItems | Action::Everything
                 if self.types.is_some()
                     || self.order_type.is_some()
@@ -166,7 +191,7 @@ impl Request {
                     || self.simulations.is_some() =>
             {
                 Err(invalid(
-                    "types, type, ids, filters and simulations are only for orders.",
+                    "all_items and everything take no types, type, ids, filters or simulations.",
                 ))
             }
             Action::AllItems => Ok(Scope::AllItems),
@@ -187,16 +212,12 @@ impl Request {
                     "Stock has no selection. Name it in types to delete all of it.",
                 ));
             }
-            (None, Some(order_type), Some(ids), None) => Orders::Ids(order_type, unique(&ids)?),
+            (None, Some(order_type), Some(ids), None) => {
+                Orders::Selected(order_type, Selection::Ids(unique(&ids)?))
+            }
             (None, Some(order_type), None, Some(filters)) => {
-                let filters = filters.filters()?;
-                // The page of a table shows all rows without a filter.
-                if filters.is_empty() {
-                    return Err(invalid(
-                        "Use at least one filter, or name the type in types.",
-                    ));
-                }
-                Orders::Matching(order_type, filters)
+                let message = "Use at least one filter, or name the type in types.";
+                Orders::Selected(order_type, filtered(filters, message)?)
             }
             _ => {
                 return Err(invalid(
@@ -209,6 +230,15 @@ impl Request {
             simulations: self.simulations.unwrap_or(false),
         })
     }
+}
+
+/// Reads the filters of a selection. The page of a table shows all rows without a filter.
+fn filtered(filters: Members, message: &str) -> Result<Selection, Error> {
+    let filters = filters.filters()?;
+    if filters.is_empty() {
+        return Err(invalid(message));
+    }
+    Ok(Selection::Matching(filters))
 }
 
 /// Reads the IDs of a selection. A repeated ID counts once.
@@ -239,7 +269,7 @@ impl Scope {
     fn simulations(&self) -> bool {
         match self {
             Self::Orders { simulations, .. } => *simulations,
-            Self::AllItems | Self::Everything => true,
+            Self::Items(_) | Self::AllItems | Self::Everything => true,
         }
     }
 
@@ -258,11 +288,14 @@ impl Scope {
 struct Extent {
     goes: Counts,
     stays: Counts,
+    /// Items that go because they are made with a selected item. Only for selected items.
+    by_bom: Option<Vec<String>>,
 }
 
 impl Extent {
     async fn read(db: &mut PgConnection, scope: &Scope) -> Result<Self, Error> {
         let mut stays = totals(db).await?;
+        let mut by_bom = None;
         let mut goes = match scope {
             Scope::Orders {
                 orders,
@@ -270,6 +303,25 @@ impl Extent {
             } => {
                 let found = select(db, orders).await?;
                 order_counts(db, &stays, found, *simulations).await?
+            }
+            Scope::Items(selection) => {
+                let found = select_items(db, selection).await?;
+                by_bom = Some(
+                    sqlx::query_scalar(
+                        "SELECT i.number FROM item i JOIN clear_item c USING (id)
+                         WHERE NOT c.selected ORDER BY i.number",
+                    )
+                    .persistent(false)
+                    .fetch_all(&mut *db)
+                    .await?,
+                );
+                let mut goes = order_counts(db, &stays, found, true).await?;
+                let boms = sqlx::query_scalar("SELECT count(*) FROM clear_bom")
+                    .persistent(false)
+                    .fetch_one(db)
+                    .await?;
+                goes.insert("boms".into(), boms);
+                goes
             }
             Scope::AllItems | Scope::Everything => stays.clone(),
         };
@@ -281,12 +333,21 @@ impl Extent {
         for (name, count) in &mut stays {
             *count -= goes[name];
         }
-        Ok(Self { goes, stays })
+        Ok(Self {
+            goes,
+            stays,
+            by_bom,
+        })
     }
 
     fn answer(&self, done: bool, runs: &[Run]) -> Value {
-        json!({"done": done, "goes": self.goes, "stays": self.stays,
-               "runs": runs::describe(runs)})
+        let mut answer = json!({"done": done, "goes": self.goes, "stays": self.stays,
+               "runs": runs::describe(runs)});
+        if let Some(items) = &self.by_bom {
+            let shown = &items[..items.len().min(SHOWN_ITEMS)];
+            answer["items_by_bom"] = json!({"total": items.len(), "numbers": shown});
+        }
+        answer
     }
 }
 
@@ -298,35 +359,33 @@ async fn totals(db: &mut PgConnection) -> Result<Counts, Error> {
     Ok(counts.into_iter().collect())
 }
 
-/// Fills the temporary tables with everything that goes. They end with the transaction.
+/// Makes the empty selection. Its tables end with the transaction.
+async fn begin_selection(db: &mut PgConnection) -> sqlx::Result<()> {
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE clear_order (type text, id uuid, PRIMARY KEY (type, id)) ON COMMIT DROP;
+         CREATE TEMP TABLE clear_item (id uuid PRIMARY KEY, selected boolean) ON COMMIT DROP",
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Fills the temporary tables with everything that goes.
 ///
 /// Returns whether there is something to clear. A clear of complete types always has the plans.
 async fn select(db: &mut PgConnection, orders: &Orders) -> Result<bool, Error> {
-    sqlx::raw_sql(
-        "CREATE TEMP TABLE clear_order (type text, id uuid, PRIMARY KEY (type, id)) ON COMMIT DROP",
-    )
-    .execute(&mut *db)
-    .await?;
+    begin_selection(db).await?;
+    let into = |name: &str| format!("clear_order SELECT '{name}', id");
     let found = match orders {
         Orders::Types(types) => {
             for (name, rows) in types.iter().map(|order_type| order_type.rows()) {
-                insert(db, name, rows, PgArguments::default()).await?;
+                insert(db, &into(name), rows, PgArguments::default()).await?;
             }
             true
         }
-        Orders::Ids(order_type, ids) => {
+        Orders::Selected(order_type, selection) => {
             let (name, table) = order_type.rows();
-            let mut args = PgArguments::default();
-            args.add(ids).map_err(Error::from_source)?;
-            let rows = format!("{table} WHERE id = ANY($1)");
-            insert(db, name, &rows, args).await?;
-            refuse_unknown(db, ids).await?;
-            true
-        }
-        Orders::Matching(order_type, filters) => {
-            let (name, table) = order_type.rows();
-            let (rows, args) = matching(db, table, filters.clone()).await?;
-            insert(db, name, &rows, args).await? > 0
+            insert_selected(db, &into(name), table, selection).await?
         }
     };
     sqlx::raw_sql(include_str!("clear/select.sql"))
@@ -335,14 +394,46 @@ async fn select(db: &mut PgConnection, orders: &Orders) -> Result<bool, Error> {
     Ok(found)
 }
 
+/// Selects the items, the products made with them, their BOMs and every order with one of them.
+async fn select_items(db: &mut PgConnection, selection: &Selection) -> Result<bool, Error> {
+    begin_selection(db).await?;
+    let found = insert_selected(db, "clear_item SELECT id, true", "item", selection).await?;
+    for sql in [
+        include_str!("clear/select_items.sql"),
+        include_str!("clear/select.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&mut *db).await?;
+    }
+    Ok(found)
+}
+
+/// Adds the selected rows of a table and returns whether there is one.
+async fn insert_selected(
+    db: &mut PgConnection,
+    into: &str,
+    table: &str,
+    selection: &Selection,
+) -> Result<bool, Error> {
+    let (rows, args) = match selection {
+        Selection::Ids(ids) => {
+            refuse_unknown(db, table, ids).await?;
+            let mut args = PgArguments::default();
+            args.add(ids).map_err(Error::from_source)?;
+            (format!("{table} WHERE id = ANY($1)"), args)
+        }
+        Selection::Matching(filters) => matching(db, table, filters.clone()).await?,
+    };
+    Ok(insert(db, into, &rows, args).await? > 0)
+}
+
 /// Adds the IDs of these rows to the selection and returns their number.
 async fn insert(
     db: &mut PgConnection,
-    name: &str,
+    into: &str,
     rows: &str,
     args: PgArguments,
 ) -> sqlx::Result<u64> {
-    let sql = format!("INSERT INTO clear_order SELECT '{name}', id FROM {rows}");
+    let sql = format!("INSERT INTO {into} FROM {rows}");
     // The name of a temporary table means another table in the next request.
     let inserted = sqlx::query_with(AssertSqlSafe(sql), args)
         .persistent(false)
@@ -352,15 +443,15 @@ async fn insert(
 }
 
 /// Refuses a selection with an ID that no row has.
-async fn refuse_unknown(db: &mut PgConnection, ids: &[Uuid]) -> Result<(), Error> {
-    let unknown: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM unnest($1::uuid[]) id WHERE id NOT IN (SELECT id FROM clear_order)
-         ORDER BY id",
-    )
-    .persistent(false)
-    .bind(ids)
-    .fetch_all(db)
-    .await?;
+async fn refuse_unknown(db: &mut PgConnection, table: &str, ids: &[Uuid]) -> Result<(), Error> {
+    let sql = format!(
+        "SELECT id FROM unnest($1::uuid[]) id
+         WHERE NOT EXISTS (SELECT FROM {table} t WHERE t.id = id.id) ORDER BY id"
+    );
+    let unknown: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(ids)
+        .fetch_all(db)
+        .await?;
     if unknown.is_empty() {
         return Ok(());
     }
@@ -485,15 +576,17 @@ async fn clear(
         ));
     }
     // Filters without a match delete nothing. The plans then stay published.
-    if matches!(scope, Scope::Orders { .. }) && extent.goes.values().all(|count| *count == 0) {
+    if matches!(scope, Scope::Orders { .. } | Scope::Items(_))
+        && extent.goes.values().all(|count| *count == 0)
+    {
         tx.rollback().await?;
         return Ok(extent.answer(true, &runs));
     }
     delete(&mut tx, scope).await?;
     tx.commit().await?;
-    if matches!(scope, Scope::Orders { .. }) {
+    if matches!(scope, Scope::Orders { .. } | Scope::Items(_)) {
         // The deleted rows are still in the statistics of the next query.
-        if let Err(error) = sqlx::query(AssertSqlSafe(tables::analyze_orders()))
+        if let Err(error) = sqlx::query(AssertSqlSafe(tables::analyze_rows()))
             .execute(pool)
             .await
         {
@@ -546,7 +639,7 @@ async fn lock(db: &mut PgConnection, scope: &Scope) -> sqlx::Result<()> {
     match scope {
         Scope::Orders { .. } => {}
         // The calculation of the standard costs takes this table first.
-        Scope::AllItems | Scope::Everything => {
+        Scope::Items(_) | Scope::AllItems | Scope::Everything => {
             locks.push("LOCK TABLE item_source IN ACCESS EXCLUSIVE MODE");
         }
     }
@@ -563,7 +656,8 @@ async fn delete(db: &mut PgConnection, scope: &Scope) -> sqlx::Result<()> {
         } => tables::PLANS,
         Scope::Orders {
             simulations: true, ..
-        } => tables::WITH_SIMULATIONS,
+        }
+        | Scope::Items(_) => tables::WITH_SIMULATIONS,
         Scope::AllItems => tables::WITH_ITEMS,
         Scope::Everything => tables::EVERYTHING,
     };
@@ -576,6 +670,10 @@ async fn delete(db: &mut PgConnection, scope: &Scope) -> sqlx::Result<()> {
     }
     let rest = match scope {
         Scope::Orders { .. } => include_str!("clear/delete.sql"),
+        Scope::Items(_) => concat!(
+            include_str!("clear/delete.sql"),
+            include_str!("clear/delete_items.sql")
+        ),
         Scope::AllItems => return Ok(()),
         Scope::Everything => include_str!("clear/reset.sql"),
     };

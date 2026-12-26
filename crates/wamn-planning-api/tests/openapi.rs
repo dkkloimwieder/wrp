@@ -928,6 +928,8 @@ async fn clear_answers_match_the_document(pool: PgPool) -> Result<()> {
     let done = api.post(clear, &request.to_string()).await?;
     assert_eq!(done["runs"], refused["runs"]);
     api.call("POST", clear, r#"{"clear":"items"}"#, 422).await?;
+    let none = r#"{"clear":"items","filters":{"number":"NONE"}}"#;
+    assert_eq!(api.post(clear, none).await?["items_by_bom"]["total"], 0);
     api.call("POST", clear, r#"{"clear":"none"}"#, 400).await?;
     Ok(())
 }

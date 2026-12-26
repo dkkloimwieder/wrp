@@ -40,7 +40,8 @@ UPDATE inventory SET parent_inventory_id = NULL
     WHERE parent_inventory_id IN (SELECT id FROM clear_stock)
       AND NOT EXISTS (SELECT FROM clear_stock c WHERE c.id = inventory.id);
 DELETE FROM inventory USING clear_stock c WHERE inventory.id = c.id;
-DELETE FROM lot WHERE EXISTS (SELECT FROM clear_order WHERE type = 'stock');
+DELETE FROM lot WHERE EXISTS (SELECT FROM clear_order WHERE type = 'stock')
+    OR item_id IN (SELECT id FROM clear_item);
 
 DELETE FROM sched_work_order_operation_req_capability r
     USING sched_work_order_operation_resource_req q, clear_operation c

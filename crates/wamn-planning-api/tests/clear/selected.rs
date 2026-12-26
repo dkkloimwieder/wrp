@@ -233,7 +233,7 @@ async fn a_wrong_selection_deletes_nothing(pool: PgPool) -> Result<()> {
             json!({"clear": "everything", "type": "sales", "filters": filters}),
             422,
         ),
-        (json!({"clear": "items", "ids": [id]}), 422),
+        (json!({"clear": "items", "ids": [id]}), 404),
     ] {
         for confirm in [false, true] {
             let mut body = body.clone();

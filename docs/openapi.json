@@ -23619,9 +23619,10 @@
                 "additionalProperties": false,
                 "properties": {
                   "clear": {
-                    "description": "orders: the orders of the named types, or selected orders of one type. Send exactly one of these: types, type with ids, or type with filters. Items, stock on hand and simulations stay, if the request does not name them. all_items: all items with their BOMs, sources, policies and costs, all orders, stock, MRP runs, schedules and simulations. Sites, units, calendars, work centers, stations, customers, vendors and settings stay. everything: all data. The planning settings go back to their defaults. Only the time zone stays. The value items for selected items does not work yet and gives 422.",
+                    "description": "orders: the orders of the named types, or selected orders of one type. Send exactly one of these: types, type with ids, or type with filters. Items, stock on hand and simulations stay, if the request does not name them. all_items: all items with their BOMs, sources, policies and costs, all orders, stock, MRP runs, schedules and simulations. Sites, units, calendars, work centers, stations, customers, vendors and settings stay. everything: all data. The planning settings go back to their defaults. Only the time zone stays. items: the items of ids or filters, all items that are made with them, their BOMs, sources, policies and stock, each order with one of them, and all MRP runs, schedules and simulations.",
                     "enum": [
                       "orders",
+                      "items",
                       "all_items",
                       "everything"
                     ],
@@ -23769,12 +23770,12 @@
                   },
                   "filters": {
                     "additionalProperties": true,
-                    "description": "In place of ids, without a limit of rows. The filters of the page of this type, with search and search_in: /api/operations/table/ with sales_order, demand_forecast, purchase_order, work_order or transfer_order, and /api/mrp/table/mrp_firm_planned_order. If no row matches, nothing is deleted, also no MRP run and no schedule.",
+                    "description": "In place of ids, without a limit of rows. The filters of the page of this type, with search and search_in: /api/operations/table/ with sales_order, demand_forecast, purchase_order, work_order or transfer_order, and /api/mrp/table/mrp_firm_planned_order. For items: /api/catalog/table/item. If no row matches, nothing is deleted, also no MRP run and no schedule.",
                     "minProperties": 1,
                     "type": "object"
                   },
                   "ids": {
-                    "description": "IDs of the selected orders of type. At most 1,000 different IDs. A repeated ID counts once. If one of them does not exist, the answer is 404 and nothing is deleted.",
+                    "description": "IDs of the selected items, or of the selected orders of type. At most 1,000 different IDs. A repeated ID counts once. If one of them does not exist, the answer is 404 and nothing is deleted.",
                     "items": {
                       "format": "uuid",
                       "type": "string"
@@ -23974,6 +23975,27 @@
                         "vendors",
                         "work_centers",
                         "work_orders"
+                      ],
+                      "type": "object"
+                    },
+                    "items_by_bom": {
+                      "additionalProperties": false,
+                      "description": "Only for selected items. The items that go because they are made with a selected item, with the first 100 numbers.",
+                      "properties": {
+                        "numbers": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "total": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "numbers",
+                        "total"
                       ],
                       "type": "object"
                     },
@@ -24201,7 +24223,7 @@
                 }
               }
             },
-            "description": "At least one selected order does not exist. Nothing was deleted. ids has all unknown IDs."
+            "description": "At least one selected row does not exist. Nothing was deleted. ids has all unknown IDs."
           },
           "409": {
             "content": {
@@ -24573,7 +24595,7 @@
             "description": "Request failed."
           }
         },
-        "summary": "Delete orders, all items or everything, so that a user can start again."
+        "summary": "Delete orders, items or everything, so that a user can start again."
       }
     },
     "/api/cost/standard/run": {

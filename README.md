@@ -877,6 +877,7 @@ curl --fail-with-body -sS http://127.0.0.1:7820/api/clear \
 | `clear` | What goes | What stays |
 | --- | --- | --- |
 | `orders` | All orders of the named types, no matter who made them, also with receipts, shipments or production. Their receipts, production records, reservations and stock in process. | Items, stock on hand, simulations, all other orders and settings |
+| `items` | The items of `ids` or `filters`, all items that are made with them, their BOMs, sources, policies and stock. Each order with one of them. All MRP runs, schedules and simulations. | All other items, orders and stock, sites, work centers and settings |
 | `all_items` | All items with their BOMs, sources, policies and costs. All orders, stock, MRP runs, schedules and simulations. | Sites, units, calendars, work centers, stations, customers, vendors and settings |
 | `everything` | All data. The planning settings go back to their defaults. | The time zone and the fixed rows of the migrations |
 
@@ -913,6 +914,7 @@ These rules are the same for each clear.
 - If a run stores its result for more than 10 seconds, the answer is 409 also with `stop_runs`. Send the request again.
 - A check of a simulation gives way to a clear and ends with 409.
 - After a clear, an import and both demo generators work at once. Make each document after the clear. A document from before the clear can name rows that no longer exist.
+- For `items`, `items_by_bom` in the answer has the number of the products that go too, and the first 100 of them.
 - After `all_items`, the stations of the old catalog stay. Only `everything` removes them.
 - The command `wamn-mrp seed-demo` works again only after `everything`, because it makes its own sites and units.
 

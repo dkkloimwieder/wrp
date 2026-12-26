@@ -27,7 +27,9 @@ CREATE TEMP TABLE clear_stock (id text PRIMARY KEY) ON COMMIT DROP;
 INSERT INTO clear_stock
 SELECT id FROM inventory WHERE EXISTS (SELECT FROM clear_order WHERE type = 'stock')
 UNION
-SELECT i.id FROM clear_operation p JOIN inventory i ON i.work_order_operation_id = p.id;
+SELECT i.id FROM clear_operation p JOIN inventory i ON i.work_order_operation_id = p.id
+UNION
+SELECT i.id FROM clear_item c JOIN inventory i ON i.item_id = c.id;
 ANALYZE clear_stock;
 
 -- A line can name another order than its receipt.

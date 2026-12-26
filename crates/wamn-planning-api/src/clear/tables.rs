@@ -135,8 +135,8 @@ pub(super) fn truncate(groups: &[&[&str]]) -> String {
 }
 
 /// Returns the statement for new statistics after a delete by rows.
-pub(super) fn analyze_orders() -> String {
-    format!("ANALYZE {}", [ORDERS, STOCK].concat().join(", "))
+pub(super) fn analyze_rows() -> String {
+    format!("ANALYZE {}", [ORDERS, STOCK, ITEMS].concat().join(", "))
 }
 
 /// Returns the groups by name, for the test that no table is forgotten.
