@@ -82,7 +82,7 @@ fn row_26_a_sale_waits_for_its_own_receipt() {
                 stock: vec![(p.clone(), units(1))],
                 purchases: vec![purchase("1", &q, 1, 2), purchase("2", &p, 1, 3)],
                 sales: vec![sale("1", &a, 1, 0), sale("2", &p, 1, 1)],
-                stations: vec![],
+                ..Opening::default()
             });
             let run = plant.run(&Options {
                 days: 5,

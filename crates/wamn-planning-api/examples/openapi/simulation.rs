@@ -967,6 +967,8 @@ fn data_set() -> Value {
         "forecast_rows":count("Rows of forecasts."),
         "purchase_lines":count("Rows of purchase lines."),
         "stock_rows":count("Rows of stock."),
+        "transfer_lines":count("Rows of transfer lines."),
+        "work_orders":count("Rows of work orders."),
         "items":count("Different items."),
         "sites":count("Different sites."),
         "first_need_date":date("First date of an open sale."),
@@ -979,9 +981,9 @@ fn data_set() -> Value {
 fn upload() -> Value {
     let rows = json!({
         "type":"object",
-        "propertyNames":{"enum":["sales_order","sales_order_line","sales_order_line_release","demand_forecast","purchase_order","purchase_order_line","purchase_order_line_release","inventory"]},
+        "propertyNames":{"enum":["sales_order","sales_order_line","sales_order_line_release","demand_forecast","purchase_order","purchase_order_line","purchase_order_line_release","inventory","transfer_order","transfer_order_line","work_order","work_order_operation","work_order_operation_line"]},
         "additionalProperties":{"type":"array","items":{"type":"object","additionalProperties":true}},
-        "description":"Rows in the form of POST /api/import, with the numbers of the catalog. At most 50000 in all tables together. These fields can be omitted: type, status, subsidiary, demand_pool, the number of a line, and uom, which is then the stock unit of the item. A time can be a date such as 2026-02-03."
+        "description":"Rows in the form of POST /api/import, with the numbers of the catalog. The number of an operation is the one of its work order with its line number, for example W-7-10. At most 50000 in all tables together. These fields can be omitted: type, status, subsidiary, demand_pool, the number of a line, and uom, which is then the stock unit of the item. A time can be a date such as 2026-02-03."
     });
     let file = |columns: &str, example: &str| json!({"type":"string","description":columns,"examples":[example]});
     let csv = with_note(

@@ -108,24 +108,7 @@ impl SchedInput<'_, '_> {
 
     // A date before or after the clock keeps its order among these dates.
     fn midnight(&self, date: chrono::NaiveDate) -> Result<SchedTime, SimError> {
-        let clock = &self.factory.clock;
-        let days = clock.days();
-        let index = date.signed_duration_since(clock.start_date()).num_days();
-        let at = match usize::try_from(index).map(|index| days.get(index)) {
-            Ok(Some(day)) => day.local.start_at,
-            Ok(None) => {
-                let last = i64::try_from(days.len()).unwrap_or(i64::MAX);
-                let later = index.saturating_sub(last).saturating_mul(86_400);
-                SchedTime(clock.end_at().0.saturating_add(later))
-            }
-            // The due time of an old need keeps its order among other old needs.
-            // An earlier clock change moves it by one hour, but never past another date.
-            Err(_) => {
-                let start = days.first().map_or(0, |day| day.local.start_at.0);
-                SchedTime(start.saturating_add(index.saturating_mul(86_400)))
-            }
-        };
-        self.relative(at)
+        self.relative(self.factory.clock.midnight(date))
     }
 
     // A station with running work or a repair is closed until its known end.
@@ -200,7 +183,10 @@ impl SchedInput<'_, '_> {
             };
             let durable_key = id.work_key();
             let route = self.shop.route(&job.bom_revision_id)?;
-            let operations = operations(&route[first..], job.units());
+            let mut operations = operations(&route[first..], job.units());
+            for (step, own) in operations.iter_mut().zip(&job.operations[first..]) {
+                step.remaining_qty = own.open_units(job.units());
+            }
             let (node, date) = (&job.node, job.receipt_date);
             let shop = self.shop;
             let order = shop.order_text(&durable_key, "work order", node, job.quantity, date);

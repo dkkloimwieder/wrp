@@ -19,6 +19,7 @@ pub mod input;
 pub mod item_settings;
 pub mod ledger;
 pub mod matrix;
+pub mod open_orders;
 mod pegs;
 mod plan_input;
 pub mod planner;

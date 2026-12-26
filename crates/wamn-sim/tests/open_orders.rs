@@ -1,0 +1,274 @@
+//! Open work orders, transfers and firm planned orders at the start of a simulation.
+
+#[path = "common/factory.rs"]
+mod factory;
+
+use factory::mrp::allocation::{Demand, Supply};
+use factory::mrp::planning::Policy;
+use factory::{Factory, TestResult, prepare, settings};
+use mrp_core::{ExtKey, PoolNodeKey};
+use rust_decimal::Decimal;
+use sim_core::settings::RunSettings;
+use sim_core::world::{Job, OperationStatus};
+use sqlx::PgPool;
+use uuid::Uuid;
+use wamn_sim::{DataProblemCode, RunStatus, read_run, start_data, start_run};
+
+fn short() -> RunSettings {
+    let mut settings = settings(25, &["base"]);
+    settings.warm_up_days = 2;
+    settings
+}
+
+/// Plans the demand and returns the first planned orders of an item.
+async fn planned(pool: &PgPool, item: Uuid, count: usize) -> TestResult<Vec<Uuid>> {
+    let run = wamn_mrp::RunOptions {
+        extract: wamn_mrp::ExtractOptions::new(factory::mrp::snapshot_at()),
+        run_type: wamn_mrp::RunType::Authoritative,
+        snapshot_uri: None,
+    };
+    let run = wamn_mrp::run(pool, &run).await?.run_id;
+    let orders: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM mrp_planned_order
+         WHERE mrp_run_id = $1 AND item_id = $2 AND order_type <> 'purchase'
+           AND site_location_id = (SELECT id FROM location WHERE number = 'test-site')
+         ORDER BY receipt_date, id LIMIT $3",
+    )
+    .bind(run)
+    .bind(item)
+    .bind(i64::try_from(count)?)
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(orders.len(), count);
+    Ok(orders)
+}
+
+/// Makes a real work order with the operations and parts of the BOM, as a planner does.
+async fn converted(pool: &PgPool, order: Uuid, number: &str) -> TestResult<Uuid> {
+    let firm = wamn_mrp::firm_planned_order(pool, order).await?.id;
+    let order = wamn_mrp::convert_firm_planned_order(pool, firm).await?;
+    sqlx::query("UPDATE work_order SET number = $2 WHERE id = $1")
+        .bind(order.order_id)
+        .bind(number)
+        .execute(pool)
+        .await?;
+    Ok(order.order_id)
+}
+
+fn units_of(rows: impl Iterator<Item = (PoolNodeKey, Decimal)>, item: Uuid) -> Vec<Decimal> {
+    let rows = rows.filter(|(node, _)| node.item_id == ExtKey(item.to_string()));
+    rows.map(|(_, units)| units).collect()
+}
+
+// Four work orders in different states, transfers in different states, two firm orders and
+// a reservation. The test reads the state of the factory and then runs it. In a debug build,
+// the run compares the books with the units at each step.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_continues_the_open_orders(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let orders = planned(&pool, f.pump, 5).await?;
+    let mut work = Vec::new();
+    for (order, number) in orders[..4].iter().zip(["W1", "W2", "W3", "W4"]) {
+        work.push(converted(&pool, *order, number).await?);
+    }
+    let motor = planned(&pool, f.motor, 1).await?;
+    wamn_mrp::firm_planned_order(&pool, motor[0]).await?;
+    let pump = planned(&pool, f.pump, 1).await?;
+    wamn_mrp::firm_planned_order(&pool, pump[0]).await?;
+    sqlx::query(
+        "UPDATE work_order SET quantity = 4, start_qty = 5, required_completion_at = '2026-01-02',
+                planned_start_at = '2025-12-29', planned_end_at = '2026-01-02'",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::raw_sql(
+        "UPDATE work_order_operation SET quantity = 5;
+         UPDATE work_order_operation_line l SET expected_quantity = 5 * b.quantity_per_unit
+             FROM bom_operation_line b WHERE b.id = l.bom_operation_line_id;
+         UPDATE work_order_operation_line SET expected_quantity = 20
+             WHERE bom_operation_line_id IS NULL;
+         -- The second order finished its first operation.
+         UPDATE work_order_operation o SET status_id = s.id
+             FROM work_order_operation_status s, work_order w
+             WHERE s.code = 'closed' AND w.id = o.work_order_id AND w.number = 'W2'
+               AND o.line_number = 10;
+         UPDATE work_order_operation_line l SET consumed_quantity = 6
+             FROM work_order_operation o JOIN work_order w ON w.id = o.work_order_id
+             WHERE l.work_order_operation_id = o.id AND w.number = 'W2' AND o.line_number = 10;
+         -- The third one works on its first operation and has two of five units.
+         INSERT INTO production_execution (number, site_location_id, started_at)
+             SELECT 'E', id, '2026-01-02' FROM location WHERE number = 'test-site';
+         INSERT INTO production_execution_operation (production_execution_id, line_number, number,
+                 work_order_operation_id, work_center_id, started_at, completed_quantity, uom_id)
+             SELECT e.id, 1, 'E-1', o.id, o.work_center_id, e.started_at, 2, w.uom_id
+             FROM production_execution e, work_order_operation o
+             JOIN work_order w ON w.id = o.work_order_id
+             WHERE w.number = 'W3' AND o.line_number = 10;
+         -- The fourth one has only one of four good units left.
+         UPDATE work_order SET built_quantity = 3 WHERE number = 'W4';",
+    )
+    .execute(&pool)
+    .await?;
+    let trip = f
+        .west
+        .transfer_order("late", f.east.site.id, -6, -2)
+        .await?;
+    f.west.transfer_line(trip, 1, f.motor, 4, 3, 1).await?;
+    let trip = f.west.transfer_order("sent", f.east.site.id, -1, 2).await?;
+    f.west.transfer_line(trip, 1, f.motor, 2, 2, 0).await?;
+    let sale: Uuid = sqlx::query_scalar(
+        "SELECT id FROM sales_order_line WHERE item_id = $1 ORDER BY line_number LIMIT 1",
+    )
+    .bind(f.bolt)
+    .fetch_one(&pool)
+    .await?;
+    let lock = f.west.allocation("lock").await?;
+    let (supply, demand) = (Supply::Inventory("test-bolts"), Demand::Sales(sale, None));
+    f.west.lock(lock, 1, f.bolt, supply, demand, 2).await?;
+
+    let data = start_data(&pool, &prepare(&pool, short()).await?).await?;
+    let base = &data.bases[0];
+    let job = |id: Uuid| -> &Job {
+        let key = format!("order:{id}");
+        let found = base.opening.jobs.iter().find(|(known, _)| *known == key);
+        &found.expect("the job").1
+    };
+    assert_eq!(base.opening.jobs.len(), 5);
+    let states = |job: &Job| -> Vec<(bool, Decimal)> {
+        let rows = job.operations.iter();
+        rows.map(|row| (row.status == OperationStatus::Waiting, row.done_qty))
+            .collect()
+    };
+    let [first, second, third, fourth] = [work[0], work[1], work[2], work[3]].map(job);
+    for (job, good, units) in [
+        (first, 4, Decimal::from(5)),
+        (second, 4, 5.into()),
+        (third, 4, 5.into()),
+        (fourth, 1, Decimal::new(125, 2)),
+    ] {
+        assert_eq!((job.quantity, job.start_qty), (good.into(), units));
+        assert_eq!(job.lines.len(), 3);
+    }
+    let zero = Decimal::ZERO;
+    assert_eq!(states(first), [(true, zero), (true, zero)]);
+    assert_eq!(states(second), [(false, 5.into()), (true, zero)]);
+    assert_eq!(states(third), [(true, 2.into()), (true, zero)]);
+    // A conversion puts the parts of a phantom at the first operation.
+    let bolts = |job: &Job| {
+        let line = job
+            .lines
+            .iter()
+            .find(|line| line.node.item_id == ExtKey(f.bolt.to_string()));
+        line.map(|line| (line.operation, line.needed))
+    };
+    assert_eq!(bolts(first), Some((0, 20.into())));
+    assert!(first.lines.iter().all(|line| !line.taken));
+    let taken: Vec<_> = second.lines.iter().map(|line| line.taken).collect();
+    assert_eq!(taken, [true, true, false]);
+    assert!(second.lines[0].before > zero);
+
+    let nodes = base.opening.transfers.iter();
+    let mut moving: Vec<_> = nodes
+        .map(|(_, row)| (row.quantity, row.arrival_at.0 / 86_400))
+        .collect();
+    assert_eq!(moving.len(), 2);
+    // The late goods come on the start date.
+    // Time zero is the midnight of the start date.
+    moving.sort();
+    assert_eq!(moving, [(2.into(), 0), (2.into(), 2)]);
+    let waiting = base.opening.ordered.iter();
+    let waiting = waiting.map(|(_, row)| ((*row.node).clone(), row.quantity));
+    let waiting = units_of(waiting, f.motor);
+    assert_eq!(waiting.len(), 2, "{waiting:?}");
+    assert!(waiting.contains(&Decimal::ONE));
+
+    let run = start_run(&pool, short().into()).await?;
+    let id = run.run_id();
+    run.complete(|_| {}).await?;
+    let record = read_run(&pool, id).await?.record;
+    assert_eq!(record.status, RunStatus::Completed);
+    let warnings = record.warnings.ok_or("no warnings")?;
+    let expected = "The simulation starts 2 firm planned orders as released orders and does not \
+                    keep 1 reservation.";
+    assert!(warnings.iter().any(|text| text == expected), "{warnings:?}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_order_that_cannot_start_has_a_name_and_a_reason(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let orders = planned(&pool, f.pump, 4).await?;
+    for (order, number) in orders.iter().zip(["W1", "W2", "W3", "W4"]) {
+        converted(&pool, *order, number).await?;
+    }
+    sqlx::raw_sql(
+        "UPDATE work_order SET planned_end_at = NULL, required_completion_at = NULL
+             WHERE number = 'W1';
+         UPDATE work_order_operation o SET bom_operation_id = NULL
+             FROM work_order w WHERE w.id = o.work_order_id AND w.number = 'W2'
+               AND o.line_number = 20;
+         UPDATE work_order_operation o SET status_id = s.id
+             FROM work_order_operation_status s, work_order w
+             WHERE s.code = 'closed' AND w.id = o.work_order_id AND w.number = 'W3';
+         UPDATE work_order SET built_quantity = quantity WHERE number = 'W4';",
+    )
+    .execute(&pool)
+    .await?;
+    // The bolt has a source at both sites, but no transfer source.
+    f.east.policy(f.bolt, Policy::default()).await?;
+    f.east.buy(f.bolt, 1).await?;
+    let trip = f.west.transfer_order("trip", f.east.site.id, 0, 2).await?;
+    f.west.transfer_line(trip, 1, f.bolt, 3, 0, 0).await?;
+    f.west.transfer_line(trip, 2, f.motor, 3, 0, 0).await?;
+
+    let complete = prepare(&pool, short()).await?;
+    let error = start_data(&pool, &complete)
+        .await
+        .err()
+        .ok_or("it starts")?;
+    assert!(error.is_unsupported_data(), "{error}");
+    let found: Vec<_> = error
+        .data_problems()
+        .iter()
+        .map(|row| (row.code, row.count, row.message.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (
+                DataProblemCode::OpenWorkOrders,
+                3,
+                "3 open work orders cannot start the simulation: W1 (it has no completion date), \
+                 W2 (its operation 20 is not the one of the BOM), W3 (all operations are \
+                 finished. Post the units or close the order)."
+            ),
+            (
+                DataProblemCode::OpenTransferOrders,
+                1,
+                "1 open transfer order line cannot start the simulation: test-trip-1 (the item \
+                 has no transfer source from there)."
+            ),
+        ]
+    );
+    // W4 has all its units, so only a warning names it.
+    sqlx::raw_sql(
+        "UPDATE work_order SET status_id = (SELECT id FROM work_order_status WHERE code = 'closed')
+             WHERE number IN ('W1', 'W2', 'W3');
+         UPDATE transfer_order_line SET status_id =
+             (SELECT id FROM transfer_order_line_status WHERE code = 'closed') WHERE line_number = 1;",
+    )
+    .execute(&pool)
+    .await?;
+    let data = start_data(&pool, &complete).await?;
+    assert!(data.bases[0].opening.jobs.is_empty());
+    let run = start_run(&pool, short().into()).await?;
+    let mut warnings = Vec::new();
+    run.complete(|found| warnings = found.to_vec()).await?;
+    assert!(
+        warnings.iter().any(|text| text.contains("W4")),
+        "{warnings:?}"
+    );
+    Ok(())
+}

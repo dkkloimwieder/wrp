@@ -304,7 +304,7 @@ impl<'a> PlanInput<'a> {
             };
             let mut rows = Vec::with_capacity(route.len());
             for ((operation, step), booked) in job.operations.iter().zip(route).zip(booked) {
-                let open_s = open_s(operation, step, job.units(), now)?;
+                let open_s = open_s(operation, step, operation.open_units(job.units()), now)?;
                 let (open_s, days) = match self.work_dates {
                     ReleasedWorkDates::Planned => (open_s, Cow::Borrowed(&booked.days)),
                     ReleasedWorkDates::Schedule => {
@@ -581,6 +581,7 @@ impl<'a> PlanInput<'a> {
         )?;
         row.start_qty = Some(job.units()).filter(|units| *units != job.quantity);
         row.started = job.lines.iter().any(has_units);
+        row.wanted_date = job.wanted_date;
         row.start_date = Some(job.release_date);
         row.bom_id = self.source(&job.item_source_id)?.bom_id.clone();
         let calendar = self.calendars.site(&job.node.site_location_id)?;
@@ -662,7 +663,7 @@ fn transfer_goods(id: TransferId, transfer: &OrderedTransfer) -> DemandOccurrenc
 }
 
 fn has_units(line: &JobLine) -> bool {
-    line.taken && !line.needed.is_zero()
+    !line.before.is_zero() || line.taken && !line.needed.is_zero()
 }
 
 // Seconds that one operation of a job still needs for its units, at the rates of MRP.
@@ -721,7 +722,7 @@ fn existing_order(
 ) -> Result<ExistingOrder, SimError> {
     let mut operations = Vec::new();
     for (operation, step) in job.operations.iter().zip(route) {
-        let remaining_s = open_s(operation, step, job.units(), now)?;
+        let remaining_s = open_s(operation, step, operation.open_units(job.units()), now)?;
         if remaining_s > 0 {
             operations.push(RemainingOperation {
                 work_center_id: step.work_center_id.clone(),

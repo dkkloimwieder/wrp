@@ -64,13 +64,6 @@ async fn a_user_generates_plans_clears_and_generates_again(pool: PgPool) -> Resu
     post(&pool, IMPORT, orders.clone(), 200).await?;
     let (run, first) = plan(&pool).await?;
     firm_and_convert(&pool, &run, 20).await?;
-    // The converted orders prevent a simulation of the stored orders.
-    let refused = post(&pool, SIMULATE, simulation.clone(), 422).await?;
-    let codes = refused["errors"].as_array().context("errors")?;
-    assert!(
-        codes.iter().any(|row| row["code"] == "firm_planned_orders"),
-        "{refused}"
-    );
 
     let done = clear(&pool, json!({"clear": "orders", "types": ALL})).await?;
     assert_eq!(

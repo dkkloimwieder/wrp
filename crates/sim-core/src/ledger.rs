@@ -180,13 +180,17 @@ struct WorkCost {
 }
 
 impl WorkCost {
-    fn new(make: &MakeBasis, operation: usize, run: &OperationRun) -> Result<Self, SimError> {
+    fn new(
+        make: &MakeBasis,
+        operation: usize,
+        (setup_s, run_s): (u64, u64),
+    ) -> Result<Self, SimError> {
         let rates = make.operations.get(operation).ok_or_else(|| {
             error::invalid_plan(format!("the costs have no operation {}", operation + 1))
         })?;
         Ok(Self {
-            setup: rates.value(run.setup_s)?,
-            run: rates.value(run.run_s)?,
+            setup: rates.value(setup_s)?,
+            run: rates.value(run_s)?,
         })
     }
 
@@ -286,6 +290,15 @@ impl<'a> Ledger<'a> {
         for purchase in world.purchases().values() {
             basis.position(&purchase.node)?;
             basis.unit_cost(&purchase.node)?;
+        }
+        for transfer in world.transfers().values() {
+            ledger.hold(Holding::Transit, &transfer.node, transfer.quantity)?;
+            ledger.totals.opening = add(ledger.totals.opening, transfer.value)?;
+        }
+        for job in world.jobs().values() {
+            let (cost, held) = ledger.job_cost(job)?;
+            ledger.stats.held_mut().change(Holding::Wip, held)?;
+            ledger.totals.opening = add(ledger.totals.opening, cost.total()?)?;
         }
         Ok(ledger)
     }
@@ -541,7 +554,7 @@ impl<'a> Ledger<'a> {
             unreachable!("the world has just ended operation {operation} of {id:?}")
         };
         let (_, make) = self.basis.make(&job.item_source_id)?;
-        let cost = WorkCost::new(make, operation, run)?;
+        let cost = WorkCost::new(make, operation, (run.setup_s, run.run_s))?;
         self.totals.labor = add(self.totals.labor, add(cost.setup.0, cost.run.0)?)?;
         self.totals.overhead = add(self.totals.overhead, add(cost.setup.1, cost.run.1)?)?;
         self.stats.held_mut().change(Holding::Wip, cost.total()?)?;
@@ -562,8 +575,19 @@ impl<'a> Ledger<'a> {
         let (_, make) = self.basis.make(&job.item_source_id)?;
         let mut cost = JobCost::default();
         let mut held = Decimal::ZERO;
-        for line in job.lines.iter().filter(|line| line.taken) {
+        for line in &job.lines {
             let place = self.basis.position(&line.node)?;
+            // The parts from before the start are at standard cost.
+            if !line.before.is_zero() {
+                let value = self.at_standard(place, line.before)?;
+                let standard = times(line.before, self.standard(place))?;
+                cost.parts = add(cost.parts, value)?;
+                cost.parts_at_standard = plus(cost.parts_at_standard, standard)?;
+                held = add(held, value)?;
+            }
+            if !line.taken {
+                continue;
+            }
             cost.parts = add(cost.parts, line.value)?;
             cost.parts_at_standard = plus(
                 cost.parts_at_standard,
@@ -572,11 +596,17 @@ impl<'a> Ledger<'a> {
             held = add(held, self.at_standard(place, line.needed)?)?;
         }
         for (index, operation) in job.operations.iter().enumerate() {
-            if let OperationStatus::Done(run) = &operation.status {
-                let work = WorkCost::new(make, index, run)?;
-                cost.setup = add(cost.setup, work.setup()?)?;
-                cost.run = add(cost.run, work.run()?)?;
-                held = add(held, work.total()?)?;
+            let done = match &operation.status {
+                OperationStatus::Done(run) => (run.setup_s, run.run_s),
+                _ => (0, 0),
+            };
+            for seconds in [operation.before_s, done] {
+                if seconds != (0, 0) {
+                    let work = WorkCost::new(make, index, seconds)?;
+                    cost.setup = add(cost.setup, work.setup()?)?;
+                    cost.run = add(cost.run, work.run()?)?;
+                    held = add(held, work.total()?)?;
+                }
             }
         }
         Ok((cost, held))
@@ -613,14 +643,18 @@ impl<'a> Ledger<'a> {
         };
         for (index, operation) in job.operations.iter().enumerate() {
             if let OperationStatus::Done(run) = &operation.status {
-                let cost = WorkCost::new(make, index, run)?.total()?;
-                add_share(cost, job.units_at(index))?;
+                let seconds = [(run.setup_s, run.run_s), operation.before_s];
+                for seconds in seconds {
+                    let cost = WorkCost::new(make, index, seconds)?.total()?;
+                    add_share(cost, job.units_at(index))?;
+                }
             }
         }
         // A line without a need counts as taken, but no unit has a part of it.
         for line in job.lines.iter().filter(|line| !line.units.is_zero()) {
             let place = self.basis.position(&line.node)?;
-            add_share(times(line.needed, self.standard(place))?, line.units)?;
+            let units = add(line.needed, line.before)?;
+            add_share(times(units, self.standard(place))?, line.units)?;
         }
         self.scrapped_value = add(self.scrapped_value, round_value(value))?;
         Ok(())

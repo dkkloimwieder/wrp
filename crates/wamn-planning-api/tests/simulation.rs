@@ -286,9 +286,17 @@ async fn every_wrong_setting_is_named_by_its_field(pool: PgPool) -> TestResult {
 #[sqlx::test(migrations = "../../migrations")]
 async fn unsupported_start_data_is_refused_with_its_counts(pool: PgPool) -> TestResult {
     keys(&pool).await?;
-    sqlx::query(
-        "INSERT INTO production_execution (number, site_location_id, started_at)
-         SELECT 'E' || n, id, now() FROM location, generate_series(1, 2) n WHERE site",
+    sqlx::raw_sql(
+        "INSERT INTO lot (id, item_id, status_id, expiration_at)
+             SELECT 'L1', i.id, s.id, '2099-01-01' FROM item i, lot_status s
+             WHERE s.code = 'active' AND i.stock_uom_id IS NOT NULL LIMIT 1;
+         INSERT INTO inventory (id, item_id, location_id, demand_pool_id, quantity, uom_id,
+                                type_id, status_id, lot_id)
+             SELECT 'S' || n, i.id, p.id, default_demand_pool_id(), 5, i.stock_uom_id, t.id, s.id, l.id
+             FROM lot l JOIN item i ON i.id = l.item_id,
+                  (SELECT id FROM location WHERE site ORDER BY id LIMIT 1) p,
+                  inventory_type t, inventory_status s, generate_series(1, 2) n
+             WHERE t.code = 'stock' AND s.code = 'active'",
     )
     .execute(&pool)
     .await?;
@@ -299,8 +307,8 @@ async fn unsupported_start_data_is_refused_with_its_counts(pool: PgPool) -> Test
             "code": "invalid_data",
             "message": "The simulation cannot start. The data has 1 problem.",
             "errors": [{
-                "code": "running_executions", "count": 2,
-                "message": "The database has 2 running production executions. A simulation cannot start with this data."
+                "code": "expiring_stock", "count": 2,
+                "message": "The database has 2 inventory rows with an expiration date. A simulation cannot start with this data."
             }]
         })
     );

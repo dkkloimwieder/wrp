@@ -203,7 +203,7 @@ fn two_parts() -> (PlanningSnapshot, World) {
         stock: vec![(p.clone(), units(1))],
         purchases: vec![purchase("1", &q, 1, 2), purchase("2", &p, 1, 3)],
         sales: vec![sale("1", &a, 1, 0), sale("2", &p, 1, 1)],
-        stations: vec![],
+        ..Opening::default()
     })
     .unwrap();
     (catalog.build(), world)

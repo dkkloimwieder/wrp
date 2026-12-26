@@ -149,6 +149,7 @@ The repository separates planning, database access, and migrations.
   `profile.rs` has the average demand. `orders.rs` and `stock.rs` read the profile and never the rows of each other, and each one draws with its own seed and name.
   `POST /api/demo/demand` uses the same choice of items and the same draw. Do not change the order of the draws. Fixed digests in the tests show each change.
   `given.rs` turns the settings of a run into the rows of an extraction, and `start_choice.rs` fills the values of a preset. The start draws the orders before it stores the run, and the calculation draws them again.
+- `crates/sim-core/src/open_orders.rs` turns the open orders of the start into the records of the world. `crates/wamn-sim/src/open_orders.rs` reads the progress of work orders with the SQL files of `wamn-mrp`. Return a fault with a reason for an order that cannot start, and never leave one out silently.
 - `crates/wamn-sim/src/data_set.rs` stores uploaded orders and stock. `start_read.rs` begins the transaction that reads the start. With a data set, it hides the live tables of `ORDERS` or `STOCK` (`wamn-import/src/tables.rs`) behind temporary tables with the same names, so all queries of a live start work for the set.
   Run `DISCARD PLANS` after the last CREATE there. Without it, a cached statement reads the live rows in a later run. After it, the transaction is read-only, so no live row can change.
   A view or an SQL function never sees a temporary table. Do not read orders or stock through one in the start of a run.

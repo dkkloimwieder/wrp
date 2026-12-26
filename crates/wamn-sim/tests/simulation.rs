@@ -5,7 +5,6 @@ mod factory;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use factory::mrp::allocation::{Demand, Supply};
 use factory::{Factory, TestResult, decimal, prepare, settings};
 use mrp_core::fixture::day;
 use mrp_core::{DemandRef, ExtKey};
@@ -446,32 +445,10 @@ async fn refused(pool: &PgPool) -> TestResult<Error> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_start_check_counts_every_unsupported_order(pool: PgPool) -> TestResult {
+async fn the_start_check_finds_lots_and_undated_purchases(pool: PgPool) -> TestResult {
     let f = Factory::new(&pool, "UTC").await?;
     f.demand().await?;
-    // One planned order becomes firm before the other orders exist.
-    let run = wamn_mrp::RunOptions {
-        extract: wamn_mrp::ExtractOptions::new(factory::mrp::snapshot_at()),
-        run_type: wamn_mrp::RunType::Authoritative,
-        snapshot_uri: None,
-    };
-    let run = wamn_mrp::run(&pool, &run).await?.run_id;
-    let planned = sqlx::query_scalar(
-        "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 ORDER BY id LIMIT 1",
-    )
-    .bind(run)
-    .fetch_one(&pool)
-    .await?;
-    wamn_mrp::firm_planned_order(&pool, planned).await?;
     let west = &f.west;
-    for label in ["job-1", "job-2"] {
-        west.work_order(label, f.pump, 3, 0, 0, 4).await?;
-    }
-    let order = west.transfer_order("trip", f.east.site.id, 0, 2).await?;
-    west.transfer_line(order, 1, f.motor, 2, 0, 0).await?;
-    west.transfer_line(order, 2, f.motor, 2, 2, 1).await?;
-    // This line has nothing left to do.
-    west.transfer_line(order, 3, f.motor, 2, 2, 2).await?;
     west.lot_stock("lot-1", f.shell, 2, 9).await?;
     let order = west.purchase_order("open").await?;
     // Only the late one can arrive.
@@ -483,9 +460,6 @@ async fn the_start_check_counts_every_unsupported_order(pool: PgPool) -> TestRes
     assert_eq!(
         counts(&error),
         [
-            (DataProblemCode::OpenWorkOrders, 2),
-            (DataProblemCode::FirmPlannedOrders, 1),
-            (DataProblemCode::OpenTransferOrders, 2),
             (DataProblemCode::ExpiringStock, 1),
             (DataProblemCode::UndatedPurchases, 1),
         ]
@@ -550,21 +524,22 @@ async fn late_purchases_arrive_on_the_start_date_with_a_warning(pool: PgPool) ->
 
 // The data can change between the check before the answer and the calculation.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_order_after_the_start_gives_the_text_of_the_first_check(pool: PgPool) -> TestResult {
+async fn a_lot_after_the_start_gives_the_text_of_the_first_check(pool: PgPool) -> TestResult {
     let f = Factory::new(&pool, "UTC").await?;
     f.demand().await?;
     let run = begin(&pool, two_policies()).await?;
     let id = run.run_id();
-    f.west.work_order("job", f.pump, 3, 0, 0, 4).await?;
-    let error = run.complete(|_| {}).await.expect_err("an open job");
+    f.west.lot_stock("lot-1", f.shell, 2, 9).await?;
+    let error = run.complete(|_| {}).await.expect_err("a lot");
     assert!(error.is_run_failed(), "{error}");
     let record = read_run(&pool, id).await?.record;
     assert_eq!(record.status, RunStatus::Failed);
     assert_eq!(record.warnings, None);
     let message = record.error_message.ok_or("no message")?;
-    let error = begin(&pool, two_policies()).await.expect_err("an open job");
+    let error = begin(&pool, two_policies()).await.expect_err("a lot");
     assert!(error.is_unsupported_data(), "{error}");
-    let expected = "The database has 1 open work order. A simulation cannot start with this data.";
+    let expected = "The database has 1 inventory row with an expiration date. A simulation cannot \
+                    start with this data.";
     assert_eq!(error.data_problems()[0].message, expected);
     // A backtrace can follow in the next lines.
     assert_eq!(message.lines().next(), Some(expected));
@@ -572,18 +547,9 @@ async fn an_order_after_the_start_gives_the_text_of_the_first_check(pool: PgPool
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_start_check_finds_reservations_and_setup_times(pool: PgPool) -> TestResult {
+async fn the_start_check_finds_setup_times(pool: PgPool) -> TestResult {
     let f = Factory::new(&pool, "UTC").await?;
     f.demand().await?;
-    let line: uuid::Uuid = sqlx::query_scalar(
-        "SELECT id FROM sales_order_line WHERE item_id = $1 ORDER BY line_number LIMIT 1",
-    )
-    .bind(f.bolt)
-    .fetch_one(&pool)
-    .await?;
-    let lock = f.west.allocation("lock").await?;
-    let (supply, demand) = (Supply::Inventory("test-bolts"), Demand::Sales(line, None));
-    f.west.lock(lock, 1, f.bolt, supply, demand, 2).await?;
     sqlx::raw_sql(
         "INSERT INTO sched_setup_family (id, code, name) VALUES (uuidv7(), 'red', 'Red');
          INSERT INTO sched_setup_matrix (id, resource_id, from_type, to_setup_family_id, setup_s)
@@ -592,13 +558,7 @@ async fn the_start_check_finds_reservations_and_setup_times(pool: PgPool) -> Tes
     .execute(&pool)
     .await?;
     let error = refused(&pool).await?;
-    assert_eq!(
-        counts(&error),
-        [
-            (DataProblemCode::Reservations, 1),
-            (DataProblemCode::SetupMatrix, 4),
-        ]
-    );
+    assert_eq!(counts(&error), [(DataProblemCode::SetupMatrix, 4)]);
     Ok(())
 }
 

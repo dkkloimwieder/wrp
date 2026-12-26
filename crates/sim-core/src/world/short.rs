@@ -281,7 +281,8 @@ fn job_need(
         unreachable!("{key:?} is not a part of a job")
     };
     let line = &job.lines[line];
-    needs.need(&job.item_source_id, &line.path, &line.node, units)
+    let need = needs.need(&job.item_source_id, &line.path, &line.node, units)?;
+    Ok((need - line.before).max(Decimal::ZERO))
 }
 
 impl World {
@@ -724,6 +725,7 @@ impl World {
         let mut rows = Vec::new();
         for (index, line) in job.lines.iter().enumerate().filter(|(_, line)| !line.taken) {
             let need = needs.need(&job.item_source_id, &line.path, &line.node, units)?;
+            let need = (need - line.before).max(Decimal::ZERO);
             if need < line.needed {
                 rows.push((index, need));
             }

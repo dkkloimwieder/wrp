@@ -517,6 +517,16 @@ impl CostBasis {
             })
     }
 
+    /// Returns the value of some units at standard cost.
+    pub(crate) fn value_at_standard(
+        &self,
+        node: &PoolNodeKey,
+        units: Decimal,
+    ) -> Result<Decimal, SimError> {
+        let place = &self.places[self.position(node)?];
+        Ok(round_value(times(place.standard, units)?))
+    }
+
     /// Returns the purchase cost of one unit.
     pub(crate) fn unit_cost(&self, node: &PoolNodeKey) -> Result<Decimal, SimError> {
         self.unit_costs.get(&node.item_id).copied().ok_or_else(|| {

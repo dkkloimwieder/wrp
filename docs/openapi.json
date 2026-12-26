@@ -2261,12 +2261,7 @@
               "missing_event",
               "too_many_cases",
               "too_many_values",
-              "open_work_orders",
-              "firm_planned_orders",
-              "open_transfer_orders",
-              "reservations",
               "expiring_stock",
-              "running_executions",
               "setup_matrix"
             ],
             "type": "string"
@@ -35912,6 +35907,16 @@
                             "description": "Rows of stock.",
                             "minimum": 0,
                             "type": "integer"
+                          },
+                          "transfer_lines": {
+                            "description": "Rows of transfer lines.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "work_orders": {
+                            "description": "Rows of work orders.",
+                            "minimum": 0,
+                            "type": "integer"
                           }
                         },
                         "required": [
@@ -35932,7 +35937,9 @@
                           "scenarios",
                           "simulations",
                           "sites",
-                          "stock_rows"
+                          "stock_rows",
+                          "transfer_lines",
+                          "work_orders"
                         ],
                         "type": "object"
                       },
@@ -36036,7 +36043,7 @@
                       },
                       "type": "array"
                     },
-                    "description": "Rows in the form of POST /api/import, with the numbers of the catalog. At most 50000 in all tables together. These fields can be omitted: type, status, subsidiary, demand_pool, the number of a line, and uom, which is then the stock unit of the item. A time can be a date such as 2026-02-03.",
+                    "description": "Rows in the form of POST /api/import, with the numbers of the catalog. The number of an operation is the one of its work order with its line number, for example W-7-10. At most 50000 in all tables together. These fields can be omitted: type, status, subsidiary, demand_pool, the number of a line, and uom, which is then the stock unit of the item. A time can be a date such as 2026-02-03.",
                     "propertyNames": {
                       "enum": [
                         "sales_order",
@@ -36046,7 +36053,12 @@
                         "purchase_order",
                         "purchase_order_line",
                         "purchase_order_line_release",
-                        "inventory"
+                        "inventory",
+                        "transfer_order",
+                        "transfer_order_line",
+                        "work_order",
+                        "work_order_operation",
+                        "work_order_operation_line"
                       ]
                     },
                     "type": [
@@ -36165,6 +36177,16 @@
                       "description": "Rows of stock.",
                       "minimum": 0,
                       "type": "integer"
+                    },
+                    "transfer_lines": {
+                      "description": "Rows of transfer lines.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "work_orders": {
+                      "description": "Rows of work orders.",
+                      "minimum": 0,
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -36185,7 +36207,9 @@
                     "scenarios",
                     "simulations",
                     "sites",
-                    "stock_rows"
+                    "stock_rows",
+                    "transfer_lines",
+                    "work_orders"
                   ],
                   "type": "object"
                 }

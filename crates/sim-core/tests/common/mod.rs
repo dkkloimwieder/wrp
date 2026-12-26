@@ -434,6 +434,7 @@ impl Plant {
                 later_horizons: false,
                 vendor_calendars: BTreeMap::new(),
                 opening: self.opening.clone(),
+                open_orders: Vec::new(),
             },
             horizons: horizons.collect(),
             factory: FactoryData {

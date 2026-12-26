@@ -37,6 +37,12 @@ pub struct Opening {
     pub purchases: Vec<OpenPurchase>,
     /// Every sales line and release of the run.
     pub sales: Vec<OpenSale>,
+    /// Transfers on their way, with their unique keys. The world gives them their counts.
+    pub transfers: Vec<(String, Transfer)>,
+    /// Transfers that have not left.
+    pub ordered: Vec<(String, OrderedTransfer)>,
+    /// Work orders with open units.
+    pub jobs: Vec<(String, Job)>,
     /// Every station, by its resource identifier.
     pub stations: Vec<sched_core::ExtKey>,
 }
@@ -208,6 +214,9 @@ pub struct Job {
     pub release_date: NaiveDate,
     /// Planned receipt date, which never changes.
     pub receipt_date: NaiveDate,
+    /// Receipt date for which somebody wanted the units, if it is before the planned one. Only
+    /// an order from before the start has it.
+    pub wanted_date: Option<NaiveDate>,
     /// Hours that MRP booked for each operation, which never change. A late lot has no
     /// days. Absent if MRP planned the lot without hours.
     pub booked: Option<Vec<BookedOperation>>,
@@ -251,6 +260,17 @@ pub struct JobOperation {
     pub status: OperationStatus,
     /// Units that this operation lost.
     pub scrapped: Decimal,
+    /// Units of the job that this operation finished before the start of the run.
+    pub done_qty: Decimal,
+    /// Seconds of setup and run for these units at the rates of the route.
+    pub before_s: (u64, u64),
+}
+
+impl JobOperation {
+    /// Returns how many of these units of the job the operation still works on.
+    pub fn open_units(&self, units: Decimal) -> Decimal {
+        (units - self.done_qty).max(Decimal::ZERO)
+    }
 }
 
 /// Progress of an operation.
@@ -314,6 +334,8 @@ pub struct JobLine {
     pub planned: Decimal,
     /// Units that the job really needs.
     pub needed: Decimal,
+    /// Units that the job took before the start of the run. They are not in `needed`.
+    pub before: Decimal,
     /// Units of the job when it took the part. Zero before.
     pub units: Decimal,
     /// Whether the job has its parts or needs none. It takes all units of a line at once.
@@ -414,6 +436,9 @@ impl World {
             stock: mut rows,
             mut purchases,
             mut sales,
+            transfers,
+            ordered,
+            jobs,
             stations,
         } = opening;
         let mut stock = Stock::default();
@@ -456,6 +481,24 @@ impl World {
             );
         }
 
+        let mut moving = BTreeMap::new();
+        for mut row in by_key(transfers)? {
+            let lane = (item_site(&row.node), row.origin_site_location_id.clone());
+            row.count = count(&mut counters.transfers, lane);
+            moving.insert(TransferId(counters.next()), row);
+        }
+        let mut waiting = BTreeMap::new();
+        for mut row in by_key(ordered)? {
+            let lane = (item_site(&row.node), row.origin_site_location_id.clone());
+            row.count = count(&mut counters.transfers, lane);
+            waiting.insert(TransferId(counters.next()), row);
+        }
+        let mut work = BTreeMap::new();
+        for mut row in by_key(jobs)? {
+            row.count = count(&mut counters.jobs, item_site(&row.node));
+            work.insert(JobId(counters.next()), row);
+        }
+
         sales.sort_unstable_by(|a, b| a.durable_key.cmp(&b.durable_key));
         unique(sales.iter().map(|s| s.durable_key.as_str()))?;
         let mut sale_ids = BTreeMap::new();
@@ -478,9 +521,9 @@ impl World {
             assignments: Assignments::default(),
             lots: BTreeMap::new(),
             purchases: open,
-            ordered: BTreeMap::new(),
-            transfers: BTreeMap::new(),
-            jobs: BTreeMap::new(),
+            ordered: waiting,
+            transfers: moving,
+            jobs: work,
             processing: BTreeMap::new(),
             sales: sales
                 .into_iter()
@@ -1132,6 +1175,7 @@ impl World {
                 need_date: line.need_date,
                 planned: line.quantity,
                 needed: line.quantity,
+                before: Decimal::ZERO,
                 units: Decimal::ZERO,
                 taken: false,
                 value: Decimal::ZERO,
@@ -1163,6 +1207,7 @@ impl World {
                 reduced: false,
                 release_date: row.release_date,
                 receipt_date: row.receipt_date,
+                wanted_date: None,
                 booked: row.booked,
                 due_at: found(row.due_at, "due time of", lot),
                 operations,
@@ -1384,7 +1429,7 @@ impl World {
             let lot = ProcessingLot {
                 node: job.node.clone(),
                 quantity: good,
-                first_date: None,
+                first_date: job.wanted_date,
                 usable_at,
                 value,
             };
@@ -1488,6 +1533,13 @@ impl World {
             }
         }
     }
+}
+
+// The order of the keys gives the numbers, so the order of the rows has no meaning.
+fn by_key<T>(mut rows: Vec<(String, T)>) -> Result<impl Iterator<Item = T>, SimError> {
+    rows.sort_by(|(a, _), (b, _)| a.cmp(b));
+    unique(rows.iter().map(|(key, _)| key.as_str()))?;
+    Ok(rows.into_iter().map(|(_, row)| row))
 }
 
 fn unique<'a>(keys: impl Iterator<Item = &'a str>) -> Result<(), SimError> {

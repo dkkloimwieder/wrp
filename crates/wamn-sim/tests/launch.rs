@@ -200,8 +200,8 @@ async fn unsupported_start_data_is_counted_before_the_start(pool: PgPool) -> Tes
     begin(&pool, &document()).await?;
     assert_eq!(runs(&pool).await?, 1);
 
+    // The open orders can start, or the calculation names them.
     f.work_order("job", gear, 5, 0, 1, 2).await?;
-    f.work_order("job-2", gear, 5, 0, 1, 2).await?;
     let moving = f.transfer_order("moving", origin.id, 0, 4).await?;
     f.transfer_line(moving, 1, gear, 5, 5, 0).await?;
     let active = f.allocation("active").await?;
@@ -219,19 +219,10 @@ async fn unsupported_start_data_is_counted_before_the_start(pool: PgPool) -> Tes
         .iter()
         .map(|problem| (problem.code, problem.count))
         .collect();
-    assert_eq!(
-        found,
-        [
-            (DataProblemCode::OpenWorkOrders, 2),
-            (DataProblemCode::OpenTransferOrders, 1),
-            (DataProblemCode::Reservations, 1),
-            (DataProblemCode::ExpiringStock, 1),
-            (DataProblemCode::RunningExecutions, 1),
-        ]
-    );
+    assert_eq!(found, [(DataProblemCode::ExpiringStock, 1)]);
     assert_eq!(
         error.data_problems()[0].message,
-        "The database has 2 open work orders. A simulation cannot start with this data."
+        "The database has 1 inventory row with an expiration date. A simulation cannot start with this data."
     );
     // Nothing was stored, and the lock is free.
     assert_eq!(runs(&pool).await?, 1);
@@ -239,7 +230,7 @@ async fn unsupported_start_data_is_counted_before_the_start(pool: PgPool) -> Tes
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn firm_orders_and_the_setup_matrix_prevent_a_start(pool: PgPool) -> TestResult {
+async fn the_setup_matrix_prevents_a_start_and_a_firm_order_does_not(pool: PgPool) -> TestResult {
     let f = mrp::Fixture::new(pool.clone()).await?;
     let gear = f.item("gear").await?;
     f.buy(gear, 2).await?;
@@ -256,7 +247,8 @@ async fn firm_orders_and_the_setup_matrix_prevent_a_start(pool: PgPool) -> TestR
         .await?;
     // A plan that nobody confirmed does not matter.
     begin(&pool, &document()).await?;
-    let firm = wamn_mrp::firm_planned_order(&pool, order).await?;
+    wamn_mrp::firm_planned_order(&pool, order).await?;
+    begin(&pool, &document()).await?;
     sqlx::raw_sql(
         "INSERT INTO sched_setup_family (id, code, name) VALUES (uuidv7(), 'RED', 'Red');
          INSERT INTO sched_resource_group (id, site_location_id, code, name)
@@ -266,21 +258,9 @@ async fn firm_orders_and_the_setup_matrix_prevent_a_start(pool: PgPool) -> TestR
     )
     .execute(&pool)
     .await?;
-    let error = begin(&pool, &document()).await.expect_err("firm order");
+    let error = begin(&pool, &document()).await.expect_err("a setup matrix");
     let codes: Vec<_> = error.data_problems().iter().map(|p| p.code).collect();
-    assert_eq!(
-        codes,
-        [
-            DataProblemCode::FirmPlannedOrders,
-            DataProblemCode::SetupMatrix
-        ]
-    );
-    // The purchase order after the conversion is allowed.
-    wamn_mrp::convert_firm_planned_order(&pool, firm.id).await?;
-    sqlx::query("DELETE FROM sched_setup_matrix")
-        .execute(&pool)
-        .await?;
-    begin(&pool, &document()).await?;
+    assert_eq!(codes, [DataProblemCode::SetupMatrix]);
     Ok(())
 }
 

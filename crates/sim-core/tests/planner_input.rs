@@ -997,6 +997,15 @@ fn the_start_splits_master_data_and_the_state_of_the_factory() {
         .collect();
     assert_eq!(lines, [("line 1", units(5)), ("line 2", units(6))]);
 
+    // An open work order waits for the facts that the snapshot does not have.
+    let mut other = snapshot.clone();
+    other.supplies[0].supply_type = SupplyType::WorkOrder;
+    let other = new(other, &details).unwrap();
+    assert_eq!(
+        (other.open_orders.len(), other.opening.purchases.len()),
+        (1, 0)
+    );
+
     // Everything that the loop cannot treat is an error.
     let refused = |change: &dyn Fn(&mut mrp_core::PlanningSnapshot)| {
         let mut snapshot = snapshot.clone();
@@ -1005,7 +1014,6 @@ fn the_start_splits_master_data_and_the_state_of_the_factory() {
         assert!(error.is_invalid_start(), "{error}");
     };
     refused(&|s| s.supplies[0].fixed_receipt_date = None);
-    refused(&|s| s.supplies[0].supply_type = SupplyType::WorkOrder);
     refused(&|s| {
         s.opening_stock[0]
             .hard_inventory

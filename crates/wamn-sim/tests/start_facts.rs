@@ -18,11 +18,18 @@ use wamn_sim::test_util::fingerprint_tables;
 use wamn_sim::{SimulationSettings, StartedRun, read_record, start_data, start_run};
 
 /// Tables that do not change a simulation or that must be empty for a start.
-const LEFT_OUT: [&str; 19] = [
+const LEFT_OUT: [&str; 24] = [
     // Results and the settings of a run.
     "_sqlx_migrations",
     "item_standard_cost",
-    "mrp_",
+    "mrp_action_message",
+    "mrp_capacity_load",
+    "mrp_pegging",
+    "mrp_planned_order",
+    "mrp_planning_control",
+    "mrp_requirement",
+    "mrp_run",
+    "mrp_supply",
     "sched_capacity_load",
     "sched_center_day",
     "sched_exception_message",
@@ -37,12 +44,9 @@ const LEFT_OUT: [&str; 19] = [
     "sched_start_reason",
     "sim_",
     "system_setting",
-    // Open orders prevent a start.
-    "production_execution",
-    "transfer_order",
 ];
-/// Work orders have a second name in the tables of the scheduler.
-const WORK: [&str; 3] = ["work_order", "sched_work_order", "sched_transfer"];
+/// Values of the scheduler for real orders. The simulation uses those of the BOM.
+const WORK: [&str; 2] = ["sched_work_order", "sched_transfer"];
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn every_table_is_in_a_checksum_or_left_out_on_purpose(pool: PgPool) -> TestResult {
@@ -115,11 +119,16 @@ async fn a_change_of_the_data_changes_only_the_checksum_of_its_part(pool: PgPool
             "UPDATE sales_order_line SET ordered_quantity = ordered_quantity + 1",
             "sales",
         ),
+        (
+            "INSERT INTO production_execution (number, site_location_id, started_at)
+                 SELECT 'E', id, '2026-01-02' FROM location WHERE number = 'test-site'",
+            "open_orders",
+        ),
     ] {
         let changed = sqlx::query(AssertSqlSafe(sql)).execute(&pool).await?;
         assert!(changed.rows_affected() > 0, "{sql}");
         let next = checksums(&pool).await?;
-        for name in ["catalog", "stock", "purchases", "sales"] {
+        for name in ["catalog", "stock", "purchases", "sales", "open_orders"] {
             assert_eq!(next[name] != last[name], name == part, "{sql}: {name}");
         }
         last = next;

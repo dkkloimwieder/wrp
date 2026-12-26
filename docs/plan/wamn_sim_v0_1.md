@@ -114,12 +114,12 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 
 ### Data sets
 
-A data set has sales orders, forecasts, purchases and stock that a user uploaded. They are never live rows. The rows have the form of the import with business numbers, so a set stays valid after a new import of the catalog. Nobody can change a stored set.
+A data set has sales orders, forecasts, purchases, transfers, work orders and stock that a user uploaded. They are never live rows. The rows have the form of the import with business numbers, so a set stays valid after a new import of the catalog. Nobody can change a stored set.
 
 - A run reads the set with the queries of the live tables, so all rules for live orders and live stock are the same. With the orders of a set, the run leaves out all live orders, also reservations.
 - The upload stores all rows or none. The start checks the rows again and names those that do not fit the catalog any more.
 - An item of a purchase, a sale, a forecast or usable stock needs a source and a planning policy at its site.
-- A set has no lots, no work orders and no transfers.
+- A set has no lots and no production executions. A work order of a set has its built and lost units and the status of each operation.
 - The same row of a set has the same ID in each run. Between equal orders, the order of the rows decides.
 - With the orders of a set and its stock or live stock, an omitted `warm_up_days` is 0, because the start is the real state of a day.
 - After the delete of a set, the results of its simulations stay. A copy of such a simulation needs another set.
@@ -357,20 +357,14 @@ Data that is wrong only for the extra days does not prevent a run. The run then 
 
 The factory data has the list of items with whole units and the list of items that each site makes. Both are the same for all policies and conditions.
 
-The simulation accepts stock, open purchases, open sales, forecasts and the catalog.
+The simulation accepts stock, open purchases, transfers, work orders and sales, firm planned orders, forecasts and the catalog.
 If the database has one of these rows, the run does not start. The message gives the number of rows.
-Only the rows that the run uses count. `expiring_stock` counts only with live stock, and `setup_matrix` counts always. All other codes of this table count only with live orders.
-One warning gives the number of the rows of each type that the run leaves out.
+Only the rows that the run uses count. `expiring_stock` counts only with live stock, and `setup_matrix` counts always. One warning gives the number of the rows of each type that the run leaves out.
 The system setting `max_plan_rows` has no effect here, because a simulation writes no rows of a plan.
 
 | Code | Rows |
 | --- | --- |
-| `open_work_orders` | Open work orders |
-| `firm_planned_orders` | Firm planned orders that are not converted |
-| `open_transfer_orders` | Open lines of transfer orders |
-| `reservations` | Active reservations |
 | `expiring_stock` | Usable stock with an expiration date |
-| `running_executions` | Production executions without an end |
 | `setup_matrix` | Setup times that depend on the previous job. The finite scheduler refuses them. |
 
 `wamn-sim` counts these rows before it admits the run. The calculation counts them again in its own transaction, with the same function and the same text.
@@ -379,6 +373,7 @@ Other problems need the complete data. They end the admitted run as failed befor
 | Code | Problem |
 | --- | --- |
 | `undated_purchases` | Open purchases without a receipt date. They never arrive. |
+| `open_work_orders`, `open_transfer_orders`, `firm_planned_orders` | Orders that cannot start, with their numbers and reasons |
 | `missing_source` | Items that MRP plans, but without a valid source for one of the plans. Demand is not necessary for this problem. The message gives the date of the first such plan and the dates of the nearest sources. |
 | `bom_revision` | Make sources without exactly one active BOM revision for the whole range |
 | `closed_work_centers` | Work centers without an active station that has open time |
@@ -396,6 +391,22 @@ An open purchase past its receipt date is expected on the start date, as MRP exp
 
 `cost-core` calculates the standard cost once in memory, for every source on the start date.
 All policies and trials use it. The run does not read `item_standard_cost`.
+
+### Open orders
+
+The simulation starts with the open orders of the database or of the data set. They become the same records as the orders that the simulation releases itself.
+
+- A work order has only the units that are left: the good units without the built units, and the same part of the units started without the lost units. Its parts are the open needs that MRP calculates.
+- An operation without open units is finished. An operation in progress makes its setup again and then only its open units.
+- The parts that the order took and the work that it finished are in the opening value at standard cost.
+- Goods in transit arrive on the delivery date. Goods past this date arrive on the start date. The value is the standard cost.
+- The units of a transfer that did not leave yet are a released transfer with its dispatch date.
+- A firm planned order starts as a released order with all parts and operations of the BOM. An early start of it has no limit of days.
+- The simulation does not keep reservations. The reserved units are free. One warning gives the number of the firm planned orders and of the reservations.
+- A work order that has all its good units starts no job. A warning names it.
+
+An open order needs the same operations and the same parts as the BOM of the make source. A transfer needs an active transfer source of its item. The error names each other order with its reason.
+The extraction of MRP checks the orders first, so an error of MRP can come before these reasons.
 
 ### Generated orders
 
@@ -929,7 +940,7 @@ A completed run without rows in `sim_case` is older than this table. It has one 
 - `start_from_default` has the paths of the settings of the start that the user left out and whose default follows another setting, for example `generated_orders.min_days`.
 - `data_sets` is an empty list until data sets are built.
 
-`sim_run.start_data` has one checksum for each of four parts of the data: `catalog`, `stock`, `purchases` and `sales`. Two runs with equal checksums started with the same data. Any change of a row counts, also of a name.
+`sim_run.start_data` has one checksum for each of five parts of the data: `catalog`, `stock`, `purchases`, `sales` and `open_orders`. An older run has no `open_orders`. Two runs with equal checksums started with the same data. Any change of a row counts, also of a name.
 If the run made its orders or its stock, these rows count in place of those of the database. With generated orders, the reservations do not count either.
 `sim_run.calculation_started_at` is the time after the read of the start data. `sim_run.seconds_per_replan` is the time from there to the end of the calculation, divided by the replans that the run made. A run in progress has its speed until now. A failed or canceled run has none. `sim_run.open_replans` is the number of plans that a run in progress probably still makes.
 

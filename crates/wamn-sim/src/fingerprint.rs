@@ -126,6 +126,30 @@ const PARTS: &[(&str, &[&str])] = &[
             "sales_order_type",
         ],
     ),
+    (
+        "open_orders",
+        &[
+            "mrp_firm_planned_order",
+            "mrp_firm_planned_order_line",
+            "mrp_firm_planned_order_load",
+            "production_execution",
+            "production_execution_operation",
+            "transfer_order",
+            "transfer_order_line",
+            "transfer_order_line_status",
+            "transfer_order_status",
+            "transfer_order_type",
+            "work_order",
+            "work_order_operation",
+            "work_order_operation_line",
+            "work_order_operation_line_status",
+            "work_order_operation_line_type",
+            "work_order_operation_status",
+            "work_order_operation_type",
+            "work_order_status",
+            "work_order_type",
+        ],
+    ),
 ];
 
 /// The tables with the reservations, which a run with generated orders leaves out.
@@ -152,7 +176,7 @@ pub(crate) async fn fingerprint(
     for (part, tables) in PARTS {
         let given = match *part {
             "stock" => stock(data),
-            "purchases" => orders.map(|_| Vec::new()),
+            "purchases" | "open_orders" => orders.map(|_| Vec::new()),
             "sales" => orders.map(sales),
             _ => None,
         };

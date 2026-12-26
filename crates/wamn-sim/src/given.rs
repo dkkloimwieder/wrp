@@ -96,6 +96,8 @@ pub(crate) fn rows(run: &RunSettings, sales: Option<Arc<[GivenSale]>>) -> Rows {
             run.effective_stock_from(),
             StockFrom::Generated | StockFrom::None
         ),
+        // The simulation gives its units to the needs by date.
+        without_reservations: true,
     }
 }
 

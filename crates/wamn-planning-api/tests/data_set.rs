@@ -60,6 +60,49 @@ async fn document(pool: &PgPool) -> TestResult<Value> {
                     'promised_at', to_char(l.promised_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')) ORDER BY l.id)
                 FROM purchase_order_line l JOIN purchase_order h ON h.id = l.purchase_order_id
                 JOIN item i ON i.id = l.item_id),
+            'transfer_order', (SELECT json_agg(json_build_object('number', h.number,
+                    'src_site_location', a.number, 'dst_site_location', b.number,
+                    'dispatch_at', h.dispatch_at, 'delivery_at', h.delivery_at) ORDER BY h.id)
+                FROM transfer_order h JOIN location a ON a.id = h.src_site_location_id
+                JOIN location b ON b.id = h.dst_site_location_id),
+            'transfer_order_line', (SELECT json_agg(json_build_object('transfer_order', h.number,
+                    'line_number', l.line_number, 'item', i.number, 'quantity', l.quantity,
+                    'fulfilled_quantity', l.fulfilled_quantity,
+                    'received_quantity', l.received_quantity) ORDER BY l.id)
+                FROM transfer_order_line l JOIN transfer_order h ON h.id = l.transfer_order_id
+                JOIN item i ON i.id = l.item_id),
+            'work_order', (SELECT json_agg(json_build_object('number', w.number,
+                    'site_location', l.number, 'item', i.number, 'quantity', w.quantity,
+                    'start_qty', w.start_qty, 'built_quantity', w.built_quantity,
+                    'bom', b.number, 'bom_revision', r.number,
+                    'required_completion_at', w.required_completion_at,
+                    'planned_start_at', w.planned_start_at,
+                    'planned_end_at', w.planned_end_at) ORDER BY w.id)
+                FROM work_order w JOIN location l ON l.id = w.site_location_id
+                JOIN item i ON i.id = w.item_id LEFT JOIN bom b ON b.id = w.bom_id
+                LEFT JOIN bom_revision r ON r.id = w.bom_revision_id),
+            'work_order_operation', (SELECT json_agg(json_build_object('work_order', w.number,
+                    'line_number', o.line_number, 'status', s.code, 'quantity', o.quantity,
+                    'work_center', json_build_object('site_location', l.number, 'number', c.number),
+                    'bom_operation', b.number, 'planned_start_at', o.planned_start_at)
+                    ORDER BY o.id)
+                FROM work_order_operation o JOIN work_order w ON w.id = o.work_order_id
+                JOIN work_order_operation_status s ON s.id = o.status_id
+                JOIN work_center c ON c.id = o.work_center_id
+                JOIN location l ON l.id = c.site_location_id
+                LEFT JOIN bom_operation b ON b.id = o.bom_operation_id),
+            'work_order_operation_line', (SELECT json_agg(json_build_object(
+                    'work_order_operation', w.number || '-' || o.line_number,
+                    'line_number', p.line_number, 'item', i.number,
+                    'expected_quantity', p.expected_quantity,
+                    'consumed_quantity', p.consumed_quantity,
+                    'quantity_per_unit', p.quantity_per_unit,
+                    'scrap_allowance_rate', p.scrap_allowance_rate,
+                    'bom_operation_line', b.number) ORDER BY p.id)
+                FROM work_order_operation_line p
+                JOIN work_order_operation o ON o.id = p.work_order_operation_id
+                JOIN work_order w ON w.id = o.work_order_id JOIN item i ON i.id = p.item_id
+                LEFT JOIN bom_operation_line b ON b.id = p.bom_operation_line_id),
             'inventory', (SELECT json_agg(json_build_object('item', i.number, 'quantity', v.quantity,
                     'location', json_build_object('site_location', s.number, 'number', p.number))
                     ORDER BY v.id)
@@ -69,7 +112,12 @@ async fn document(pool: &PgPool) -> TestResult<Value> {
     )
     .fetch_one(pool)
     .await?;
-    Ok(serde_json::from_str(&text)?)
+    let mut rows: Value = serde_json::from_str(&text)?;
+    // A table without rows gives null.
+    rows.as_object_mut()
+        .context("rows")?
+        .retain(|_, rows| !rows.is_null());
+    Ok(rows)
 }
 
 /// Runs a simulation and returns its ID and its detail.
@@ -112,6 +160,37 @@ async fn a_set_gives_the_results_of_the_same_live_rows(pool: PgPool) -> TestResu
     // This purchase is late.
     let late = f.west.purchase_order("late").await?;
     f.west.purchase_line(late, 1, f.bolt, 30, 5, -2).await?;
+    // Three real work orders. One of them has finished its first operation.
+    let options = wamn_mrp::RunOptions {
+        extract: wamn_mrp::ExtractOptions::new(factory::mrp::snapshot_at()),
+        run_type: wamn_mrp::RunType::Authoritative,
+        snapshot_uri: None,
+    };
+    let plan = wamn_mrp::run(&pool, &options).await?.run_id;
+    let orders: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 AND item_id = $2
+         ORDER BY receipt_date, id LIMIT 3",
+    )
+    .bind(plan)
+    .bind(f.pump)
+    .fetch_all(&pool)
+    .await?;
+    for order in orders {
+        let firm = wamn_mrp::firm_planned_order(&pool, order).await?.id;
+        wamn_mrp::convert_firm_planned_order(&pool, firm).await?;
+    }
+    sqlx::raw_sql(
+        "UPDATE work_order_operation SET status_id =
+                (SELECT id FROM work_order_operation_status WHERE code = 'closed')
+             WHERE line_number = 10
+               AND work_order_id = (SELECT id FROM work_order ORDER BY id LIMIT 1);
+         UPDATE work_order SET built_quantity = 1
+             WHERE id = (SELECT id FROM work_order ORDER BY id DESC LIMIT 1);",
+    )
+    .execute(&pool)
+    .await?;
+    let trip = f.west.transfer_order("trip", f.east.site.id, -1, 2).await?;
+    f.west.transfer_line(trip, 1, f.motor, 4, 3, 1).await?;
     let set = json!({"name": "January", "rows": document(&pool).await?});
     let set = call(&pool, "POST", SET, &set, 201).await?;
     let live = run(&pool, &settings()).await?;
@@ -141,7 +220,7 @@ async fn a_set_gives_the_results_of_the_same_live_rows(pool: PgPool) -> TestResu
     let sets = first["data_sets"].as_array().context("data_sets")?;
     assert_eq!(sets.len(), 2);
     let warnings = first["warnings"].to_string();
-    assert!(warnings.contains("1 open work order"), "{warnings}");
+    assert!(warnings.contains("4 open work orders"), "{warnings}");
     assert!(warnings.contains("test-late-1 (2026-01-03)"), "{warnings}");
 
     // A copy gives the same rows, also the same IDs of the orders.
@@ -159,7 +238,7 @@ async fn a_set_gives_the_results_of_the_same_live_rows(pool: PgPool) -> TestResu
     }
     assert_eq!(ids[0], ids[1]);
     // The live orders are visible again.
-    let refused = call(&pool, "POST", RUN, &settings(), 422).await?;
+    let refused = call(&pool, "POST", CHECK, &settings(), 200).await?;
     assert_eq!(refused["errors"][0]["code"], "open_work_orders");
 
     let listed = get(&pool, SET).await?;
@@ -267,7 +346,9 @@ async fn each_wrong_row_has_its_place_and_nothing_is_stored(pool: PgPool) -> Tes
         rows["purchase_order_line"][0]["promised_at"] = Value::Null;
         rows["inventory"][0]["item"] = json!("test-old");
         rows["inventory"][1]["lot"] = json!("L1");
-        rows["work_order"] = json!([]);
+        rows["receipt"] = json!([]);
+        rows["work_order"] = json!([{"number": "W-1", "site_location": "test-site",
+            "item": "test-pump", "quantity": 3}]);
     })
     .await?;
     assert_eq!(
@@ -298,6 +379,14 @@ async fn each_wrong_row_has_its_place_and_nothing_is_stored(pool: PgPool) -> Tes
                 1,
                 "Give promised_at or requested_at."
             ]),
+            json!([
+                "receipt",
+                0,
+                "",
+                null,
+                1,
+                "A data set cannot have the table receipt yet."
+            ]),
             json!(["sales_order_line", 1, "item", "PUMP-9", 2, "Unknown item."]),
             json!([
                 "sales_order_line",
@@ -318,10 +407,10 @@ async fn each_wrong_row_has_its_place_and_nothing_is_stored(pool: PgPool) -> Tes
             json!([
                 "work_order",
                 0,
-                "",
+                "required_completion_at",
                 null,
                 1,
-                "A data set cannot have the table work_order yet."
+                "Give required_completion_at or planned_end_at."
             ]),
         ]
     );

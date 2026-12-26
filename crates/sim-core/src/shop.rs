@@ -412,7 +412,7 @@ impl<'a> Shop<'a> {
                         self.after(job, index, end)?.max(now)
                     };
                     let mut step = self.step(&job.bom_revision_id, index)?.clone();
-                    step.remaining_qty = job.units();
+                    step.remaining_qty = operation.open_units(job.units());
                     self.first_end(&step, start)?
                 }
             };

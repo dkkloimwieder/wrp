@@ -266,6 +266,7 @@ impl<'a> Factory<'a> {
             purchases,
             sales,
             stations: stations.iter().map(|name| station(name)).collect(),
+            ..Opening::default()
         })
         .unwrap();
         let ledger = match charts {

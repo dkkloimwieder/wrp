@@ -100,7 +100,7 @@ impl DataProblemCode {
     ///
     /// The calculation finds the other ones, because they need the complete data.
     pub fn before_start() -> impl Iterator<Item = Self> {
-        COUNTED.iter().map(|(code, ..)| *code)
+        [Self::ExpiringStock, Self::SetupMatrix].into_iter()
     }
 }
 
@@ -166,8 +166,7 @@ impl DataProblem {
 
 /// Whether a run with these choices uses the rows of a code.
 ///
-/// Rows that belong to orders count only with live orders. The setup matrix belongs to the
-/// catalog, so it always counts.
+/// The setup matrix belongs to the catalog, so it always counts.
 fn is_used(code: DataProblemCode, run: &RunSettings) -> bool {
     match code {
         DataProblemCode::SetupMatrix => true,
@@ -177,7 +176,8 @@ fn is_used(code: DataProblemCode, run: &RunSettings) -> bool {
                 StockFrom::Live | StockFrom::DataSet
             )
         }
-        _ => run.orders_from != OrdersFrom::Generated,
+        // The simulation starts with these orders. The ones that cannot start have names.
+        _ => false,
     }
 }
 
@@ -303,6 +303,37 @@ pub(crate) async fn left_out(
             names.join(", ")
         )
     }))
+}
+
+/// Tells how a run treats firm planned orders and reservations.
+pub(crate) async fn freed(
+    db: &mut PgConnection,
+    run: &RunSettings,
+    timezone: &str,
+) -> Result<Option<String>, Error> {
+    if run.orders_from == OrdersFrom::Generated {
+        return Ok(None);
+    }
+    let rows = rows(db, run.start_date, timezone).await?;
+    let count = |code| {
+        let place = COUNTED.iter().position(|(known, ..)| *known == code);
+        place
+            .and_then(|place| rows.get(place))
+            .copied()
+            .unwrap_or(0)
+    };
+    let mut texts = Vec::new();
+    match count(DataProblemCode::FirmPlannedOrders) {
+        0 => {}
+        1 => texts.push("starts 1 firm planned order as a released order".to_owned()),
+        n => texts.push(format!("starts {n} firm planned orders as released orders")),
+    }
+    match count(DataProblemCode::Reservations) {
+        0 => {}
+        1 => texts.push("does not keep 1 reservation".to_owned()),
+        n => texts.push(format!("does not keep {n} reservations")),
+    }
+    Ok((!texts.is_empty()).then(|| format!("The simulation {}.", texts.join(" and "))))
 }
 
 /// Counts the rows of each entry of [COUNTED].

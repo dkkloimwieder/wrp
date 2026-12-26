@@ -32,6 +32,7 @@ use sim_core::input::{
     changed_inputs, changes_inputs,
 };
 use sim_core::item_settings::{self, ItemChange, ItemContext};
+use sim_core::open_orders::OpenOrderFault;
 use sim_core::settings::{CombineDays, Condition, Policy, RunSettings};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -48,7 +49,7 @@ use crate::start_read::{self, StartRead};
 use crate::warm_up::StockDays;
 use crate::{
     CompleteSettings, DataProblem, DataProblemCode, Error, Progress, error, fingerprint, given,
-    message, problems, processors, warm_up,
+    message, open_orders, problems, processors, warm_up,
 };
 
 /// Days after the last extra day in which every site must have a working day.
@@ -327,6 +328,15 @@ async fn read(
     ))
     .await?;
     let mut facts = facts.to_vec();
+    facts.extend(problems::freed(db, &settings, &timezone).await?);
+    let work = match &orders {
+        Some(_) => BTreeMap::new(),
+        None => {
+            let work = open_orders::read(db, &timezone, settings.start_date).await?;
+            facts.extend(work.warnings);
+            work.progress
+        }
+    };
     facts.extend(late_purchases(db, &longs[0].snapshot).await?);
     let needs_stock = settings.generated_stock.is_some();
     let measured = if measure || needs_stock {
@@ -424,7 +434,8 @@ async fn read(
     };
     let need = settings.generated_stock.is_some().then(|| measured.clone());
 
-    let complete = move |_: &Progress| -> Result<(StartData, u32, Vec<ExtKey>), Error> {
+    type Complete = Result<(StartData, u32, Vec<ExtKey>), Vec<OpenOrderFault>>;
+    let complete = move |_: &Progress| -> Result<Complete, Error> {
         let ids: Vec<_> = schedule
             .resources
             .iter()
@@ -451,7 +462,7 @@ async fn read(
             horizons.push(long.horizons);
             let mut base = PlanningInputs::new(long.snapshot, &details, ids.clone())?;
             base.later_horizons = settings.max_extra_days > 0;
-            bases.push(Arc::new(base));
+            bases.push(base);
         }
         let period = Period::new(&clock, &settings)?;
         let basis = CostBasis::new(&costed, &costs.unit_costs, &standard, &stations, period)?;
@@ -487,6 +498,14 @@ async fn read(
                 .collect(),
             made_items,
         });
+        for base in &mut bases {
+            // Every extraction has the same orders.
+            let faults = base.load_open_orders(&factory, &basis, &work)?;
+            if !faults.is_empty() {
+                return Ok(Err(faults));
+            }
+        }
+        let bases: Vec<_> = bases.into_iter().map(Arc::new).collect();
         let mut conditions = Vec::with_capacity(settings.conditions.len());
         for (condition, demand) in settings.conditions.iter().zip(changes.demands) {
             conditions.push(ConditionStart {
@@ -547,9 +566,15 @@ async fn read(
         let charts = data.chart_plan()?;
         data.warnings.extend_from_slice(charts.warnings());
         let lines = charts.lines_without_cost().into_iter().cloned().collect();
-        Ok((data, chain, lines))
+        Ok(Ok((data, chain, lines)))
     };
-    let (mut data, chain, lines) = progress.blocking(complete).await??;
+    let (mut data, chain, lines) = match progress.blocking(complete).await?? {
+        Ok(complete) => complete,
+        Err(faults) => {
+            let problems = open_orders::problems(db, &faults).await?;
+            return Err(error::unsupported_data(problems));
+        }
+    };
     let without_cost = lines_without_cost(&lines, &data.owners);
     data.warnings.extend(without_cost);
     let release = release_warnings(&data);

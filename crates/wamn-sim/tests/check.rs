@@ -418,17 +418,12 @@ async fn problems_of_the_data_have_their_codes(pool: PgPool) -> TestResult {
     assert_eq!(answer.errors.len(), 1, "{:?}", answer.errors);
     assert_eq!(answer.errors[0]["code"], "cost");
     assert_eq!(names(&answer.policies), ["base"]);
-    sqlx::query(
-        "INSERT INTO production_execution (number, site_location_id, started_at)
-         SELECT 'E', id, now() FROM location WHERE number = 'test-site'",
-    )
-    .execute(&pool)
-    .await?;
+    f.west.lot_stock("lot-1", f.shell, 2, 9).await?;
     let answer = check_settings(&pool, &document(4)).await?;
-    assert_eq!(answer.errors[0]["code"], "running_executions");
+    assert_eq!(answer.errors[0]["code"], "expiring_stock");
     let text = format_check(&answer);
     let expected = "The simulation cannot start.\n\
-                    Error: The database has 1 running production execution. \
+                    Error: The database has 1 inventory row with an expiration date. \
                     A simulation cannot start with this data.\n";
     assert!(text.starts_with(expected), "{text}");
     Ok(())

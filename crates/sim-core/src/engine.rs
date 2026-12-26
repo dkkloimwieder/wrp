@@ -912,6 +912,10 @@ impl<'a, P: Planner> Engine<'a, P> {
             // The promises of the first day are still ahead.
             engine.expect_purchase(SchedTime(-1), id)?;
         }
+        let open: Vec<_> = engine.world.transfers().keys().copied().collect();
+        for id in open {
+            engine.expect_transfer(SchedTime(-1), id)?;
+        }
         Ok(engine)
     }
 
@@ -1363,7 +1367,16 @@ impl<'a, P: Planner> Engine<'a, P> {
             return Ok(());
         }
         self.observer.dispatch(&mut self.world, id, trip)?;
-        let mut arrival = trip.arrival_at;
+        self.expect_transfer(now, id)
+    }
+
+    // Draws the real arrival of a transfer on its way and waits for it. New promises up to
+    // `passed` have been made.
+    fn expect_transfer(&mut self, passed: SchedTime, id: TransferId) -> Result<(), SimError> {
+        let row = self.transfer(id);
+        let expected = row.promised_arrival_at;
+        let mut arrival = expected;
+        let dst_days = self.working_days(&row.node.site_location_id)?;
         if let Some(random) = self.random
             && let Some(late) = random.transfers
         {
@@ -1381,9 +1394,9 @@ impl<'a, P: Planner> Engine<'a, P> {
                 arrival = add_local_days(&self.schedule.local_days, arrival, days)
                     .and_then(|at| first_open(dst_days, at))
                     .unwrap_or(self.clock.end_at());
-                let date = self.clock.date_at(trip.arrival_at)?;
-                let known = !self.promise(now, date, SupplyKey::Transfer(id))?;
-                let promised = if known { arrival } else { trip.arrival_at };
+                let date = self.clock.date_at(expected)?;
+                let known = !self.promise(passed, date, SupplyKey::Transfer(id))?;
+                let promised = if known { arrival } else { expected };
                 self.world.set_transfer_times(id, promised, arrival);
             }
         }
@@ -1694,7 +1707,11 @@ impl<'a, P: Planner> Engine<'a, P> {
             }
         };
         let mut step = self.step(&revision, operation)?.clone();
-        step.remaining_qty = all;
+        let open = |jobs: &BTreeMap<JobId, Job>, units| match work {
+            WorkRef::Job(id) => jobs[&id].operations[operation].open_units(units),
+            WorkRef::Planned(_) => units,
+        };
+        step.remaining_qty = open(self.world.jobs(), all);
         let mut run = match place {
             Place::NoStation => None,
             Place::Station(index) => {
@@ -1719,7 +1736,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         if let (Some(planned), Place::Station(index)) = (&run, place) {
             let mut run_s = planned.run_s;
             if units < all {
-                step.remaining_qty = units;
+                step.remaining_qty = open(self.world.jobs(), units);
                 let name = format!("{id:?}");
                 run_s = sched_core::run_s(&name, &step, self.stations[index].efficiency)?;
             }
@@ -1952,7 +1969,8 @@ impl<'a, P: Planner> Engine<'a, P> {
                 });
                 used.ok_or_else(|| error::arithmetic_overflow("number of used parts"))?
             };
-            parts.push((index, used));
+            // The parts from before the start are in this number.
+            parts.push((index, (used - line.before).max(Decimal::ZERO)));
         }
         Ok(Some(parts))
     }

@@ -124,6 +124,26 @@ impl SimClock {
         Ok(&self.days[self.day_index(date)?])
     }
 
+    /// Returns the midnight of any date. A date before or after the clock keeps its order
+    /// among these dates.
+    pub(crate) fn midnight(&self, date: NaiveDate) -> SchedTime {
+        let index = date.signed_duration_since(self.start_date).num_days();
+        match usize::try_from(index).map(|index| self.days.get(index)) {
+            Ok(Some(day)) => day.local.start_at,
+            Ok(None) => {
+                let last = i64::try_from(self.days.len()).unwrap_or(i64::MAX);
+                let later = index.saturating_sub(last).saturating_mul(86_400);
+                SchedTime(self.end_at().0.saturating_add(later))
+            }
+            // The due time of an old need keeps its order among other old needs.
+            // An earlier clock change moves it by one hour, but never past another date.
+            Err(_) => {
+                let start = self.days.first().map_or(0, |day| day.local.start_at.0);
+                SchedTime(start.saturating_add(index.saturating_mul(86_400)))
+            }
+        }
+    }
+
     /// Returns the date that the local clock shows at an instant.
     ///
     /// # Errors

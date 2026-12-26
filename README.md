@@ -405,8 +405,10 @@ cargo run --release -p wamn-sim -- run --input crates/wamn-sim/examples/no-event
 ```
 
 A simulation needs a catalog with [costs and rates](#calculate-the-standard-cost).
-The run does not start with open work orders, firm planned orders, open transfer orders, reservations or usable stock with an expiration date, if it uses these rows. [Generated orders and stock](#generated-orders-and-stock) leave them out.
-It also refuses running production executions and a setup matrix. The message gives the number of each.
+The run does not start if the database has usable stock with an expiration date or a setup matrix, if it uses these rows. The message gives the number of each.
+Open work orders continue with the units, operations and parts that are left. Goods in transit arrive on their delivery date, and late goods arrive on the start date. Firm planned orders start as released orders, and the simulation does not keep reservations.
+[Generated orders and stock](#generated-orders-and-stock) leave out all these rows.
+The message names each order that cannot start with its reason, for example a work order without a completion date.
 Other problems need the complete data, for example a missing price or an open purchase without a receipt date. They end the run as `failed` before its first trial. The message names at most ten records for each type of problem and gives the number of the others.
 Each item that MRP plans needs a valid source for every plan of the counted days, even without demand. If its last source ends before the last of these plans, the run fails in the same way.
 An open purchase past its receipt date is expected on the start date, and a warning gives its number.
@@ -1181,7 +1183,7 @@ jq -n --arg name "ERP export 5 January" --rawfile sales sales.csv --rawfile fore
 - Optional columns: `uom` in each file, `fulfilled_quantity` and `status` in sales, `scenario` in forecasts, `received_quantity`, `requested_at` and `status` in purchases, and `status` in stock. Without `uom`, the quantity is in the stock unit of the item.
 - The status of an order line is `draft`, `open`, `closed` or `cancelled`. The status of stock is `active`, `inspection` or `defective`. An empty status means `open` or `active`. Only open lines and active stock change a plan.
 - The received units of a purchase are a part of the stock file.
-- In place of `csv`, the field `rows` takes the rows in the form of `POST /api/import`: `sales_order`, `sales_order_line`, `demand_forecast`, `purchase_order`, `purchase_order_line`, the releases of both order types and `inventory`. You can omit the type, the status, the subsidiary, the demand pool, the number of a line and the unit.
+- In place of `csv`, the field `rows` takes the rows in the form of `POST /api/import`: `sales_order`, `sales_order_line`, `demand_forecast`, `purchase_order`, `purchase_order_line`, the releases of both order types, `transfer_order`, `transfer_order_line`, `work_order`, `work_order_operation`, `work_order_operation_line` and `inventory`. The number of an operation is the one of its work order with its line number, for example `W-7-10`. The CSV files have no transfers and no work orders. You can omit the type, the status, the subsidiary, the demand pool, the number of a line and the unit.
 - The service stores all rows or none. The answer 422 names the file, the line, the field and the value of each error. Equal errors are one entry with their count.
 - Start a simulation with `"orders_from": "data_set", "orders_data_set": {"id": "..."}`. If the set has stock, the run uses it too. Otherwise the stock is generated. `stock_from` and `stock_data_set` choose another stock.
 - With the orders and the stock of a set, or with live stock, an omitted `warm_up_days` is 0.

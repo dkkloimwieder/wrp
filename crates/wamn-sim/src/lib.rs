@@ -18,6 +18,7 @@ mod launch;
 mod manage;
 mod message;
 pub mod metric;
+mod open_orders;
 mod problems;
 mod record;
 mod remaining;

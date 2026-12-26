@@ -19,7 +19,7 @@ use crate::Error;
 /// Tables that a data set can have.
 ///
 /// The position of a table is a part of the ID of its rows. Add a new one only at the end.
-pub(crate) const TABLES: [&str; 8] = [
+pub(crate) const TABLES: [&str; 13] = [
     "sales_order",
     "sales_order_line",
     "sales_order_line_release",
@@ -28,27 +28,43 @@ pub(crate) const TABLES: [&str; 8] = [
     "purchase_order_line",
     "purchase_order_line_release",
     "inventory",
+    "transfer_order",
+    "transfer_order_line",
+    "work_order",
+    "work_order_operation",
+    "work_order_operation_line",
 ];
 
 const NEGATIVE: &str = "The quantity is below 0.";
 const MISSING: &str = "Missing required field.";
 
 /// Fields with a quantity. The import finds a number below zero only by a slow search.
-const QUANTITIES: [&str; 4] = [
+const QUANTITIES: [&str; 10] = [
     "ordered_quantity",
     "fulfilled_quantity",
     "received_quantity",
     "quantity",
+    "start_qty",
+    "built_quantity",
+    "scrapped_quantity",
+    "expected_quantity",
+    "consumed_quantity",
+    "quantity_per_unit",
 ];
 
 /// Fields with a time. A date alone means the begin of this day in the planning time zone.
-const TIMES: [&str; 6] = [
+const TIMES: [&str; 11] = [
     "promised_at",
     "requested_at",
     "scheduled_at",
     "window_end_at",
     "issued_at",
     "closed_at",
+    "dispatch_at",
+    "delivery_at",
+    "required_completion_at",
+    "planned_start_at",
+    "planned_end_at",
 ];
 
 /// Fields of the stock that name records which a data set does not have.
@@ -75,6 +91,20 @@ const LINES: [(&str, &str, &str, &str); 2] = [
         "received_quantity",
     ),
 ];
+
+/// The other tables with lines, and the table that each line belongs to.
+const PARENTS: [(&str, &str); 3] = [
+    ("transfer_order", "transfer_order_line"),
+    ("work_order", "work_order_operation"),
+    ("work_order_operation", "work_order_operation_line"),
+];
+
+/// Returns the table of the header of a line.
+fn header_of(table: &str) -> Option<&'static str> {
+    let lines = LINES.into_iter().map(|(header, line, ..)| (header, line));
+    let mut pairs = lines.chain(PARENTS);
+    pairs.find_map(|(header, line)| (line == table).then_some(header))
+}
 
 /// A fault of the rows of a data set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -110,6 +140,12 @@ pub struct Summary {
     pub purchase_lines: usize,
     /// Rows of stock.
     pub stock_rows: usize,
+    /// Rows of transfer lines.
+    #[serde(default)]
+    pub transfer_lines: usize,
+    /// Rows of work orders.
+    #[serde(default)]
+    pub work_orders: usize,
     /// Different items.
     pub items: usize,
     /// Different sites.
@@ -304,9 +340,8 @@ fn line_number(row: &Row, header: &str) -> Option<String> {
 
 /// Names a row for a message.
 pub(super) fn describe(table: &str, row: &Row) -> String {
-    let line = LINES.iter().find(|(_, line, ..)| *line == table);
-    let number = match line {
-        Some((header, ..)) => line_number(row, header),
+    let number = match header_of(table) {
+        Some(header) => line_number(row, header),
         None => text(row, "number").map(str::to_owned),
     };
     let field = |name| text(row, name).unwrap_or_default();
@@ -361,6 +396,21 @@ impl<'a> Checker<'a> {
             let lines = rows(document, releases).filter_map(|row| text(row, table));
             checker.released.extend(lines.map(|line| (table, line)));
         }
+        for (header, place) in [
+            ("transfer_order", "dst_site_location"),
+            ("work_order", "site_location"),
+        ] {
+            for row in rows(document, header).filter(|row| is_open(row)) {
+                let site = text(row, "number").zip(text(row, place));
+                let site = site.map(|(order, site)| ((header, order), site));
+                checker.sites.extend(site);
+            }
+        }
+        for (header, table) in PARENTS {
+            let orders = rows(document, table).filter_map(|row| text(row, header));
+            let orders = orders.map(|order| (header, order));
+            checker.with_lines.extend(orders);
+        }
         let open = rows(document, "sales_order_line")
             .filter(|row| checker.is_open_line("sales_order", "fulfilled_quantity", row));
         checker.open_sales = open
@@ -380,9 +430,9 @@ impl<'a> Checker<'a> {
                 Value::String(site) => Some(site),
                 place => place.get("site_location")?.as_str(),
             },
-            "demand_forecast" => text(row, "site_location"),
+            "demand_forecast" | "work_order" => text(row, "site_location"),
             _ => {
-                let (header, ..) = LINES.into_iter().find(|(_, line, ..)| *line == table)?;
+                let header = header_of(table)?;
                 self.sites.get(&(header, text(row, header)?)).copied()
             }
         }
@@ -433,6 +483,19 @@ impl<'a> Checker<'a> {
                     && text(row, "status").is_none_or(|status| status == "active")
                     && closed != Some(true)
             }
+            "transfer_order_line" => {
+                let order = text(row, "transfer_order").unwrap_or_default();
+                let received = number(row, "received_quantity").unwrap_or_default();
+                is_open(row)
+                    && self.sites.contains_key(&("transfer_order", order))
+                    && number(row, "quantity").is_none_or(|units| units > received)
+            }
+            "work_order" => {
+                let built = number(row, "built_quantity").unwrap_or_default();
+                is_open(row) && number(row, "quantity").is_none_or(|units| units > built)
+            }
+            // A finished operation counts too, because the order goes on after it.
+            "work_order_operation" | "work_order_operation_line" => true,
             // A closed release takes a part of the shipped units.
             "sales_order_line_release" | "purchase_order_line_release" => {
                 is_open(row) || text(row, "status") == Some("closed")
@@ -490,6 +553,17 @@ impl<'a> Checker<'a> {
             if !is_given(row, "ordered_quantity") {
                 faults.push(("ordered_quantity", "Give ordered_quantity.".to_owned()));
             }
+        }
+        let dates: &[_] = match table {
+            "transfer_order" => &["delivery_at"],
+            "work_order" => &["required_completion_at", "planned_end_at"],
+            _ => &[],
+        };
+        if is_open(row)
+            && let Some(first) = dates.first()
+            && !dates.iter().any(|field| is_given(row, field))
+        {
+            faults.push((first, format!("Give {}.", dates.join(" or "))));
         }
         faults.extend(self.item_fault(table, row));
         faults
@@ -568,6 +642,7 @@ impl<'a> Checker<'a> {
             }
             let value = match *field {
                 "type" if table == "inventory" => Some("stock".to_owned()),
+                "type" if table == "work_order_operation_line" => Some("input".to_owned()),
                 "type" => Some("standard".to_owned()),
                 "status" if table == "inventory" => Some("active".to_owned()),
                 "status" => Some("open".to_owned()),
@@ -580,14 +655,14 @@ impl<'a> Checker<'a> {
                     let item = text(row, "item").and_then(|item| self.known.items.get(item));
                     item.and_then(|item| item.unit.clone())
                 }
-                "number" => LINES.iter().find_map(|(header, line, releases, _)| {
-                    if table == *line {
-                        return line_number(row, header);
-                    }
-                    let number = row.get("release_number")?.as_i64()?;
-                    let line = text(row, line).filter(|_| table == *releases)?;
-                    Some(format!("{line}-{number}"))
-                }),
+                "number" => match header_of(table) {
+                    Some(header) => line_number(row, header),
+                    None => LINES.iter().find_map(|(_, line, releases, _)| {
+                        let number = row.get("release_number")?.as_i64()?;
+                        let line = text(row, line).filter(|_| table == *releases)?;
+                        Some(format!("{line}-{number}"))
+                    }),
+                },
                 other => unreachable!("{other} is not a field that a data set can omit"),
             };
             filled.remove(*field);
@@ -601,7 +676,13 @@ impl<'a> Checker<'a> {
 fn filled_fields(table: &str) -> &'static [&'static str] {
     match table {
         "sales_order" | "purchase_order" => &["type", "status", "subsidiary"],
-        "sales_order_line" | "purchase_order_line" => &["status", "number", "uom", "demand_pool"],
+        "transfer_order" => &["type", "status"],
+        "work_order" => &["type", "status", "subsidiary", "uom", "demand_pool"],
+        "work_order_operation" => &["type", "status", "number"],
+        "work_order_operation_line" => &["type", "status", "number", "uom", "demand_pool"],
+        "sales_order_line" | "purchase_order_line" | "transfer_order_line" => {
+            &["status", "number", "uom", "demand_pool"]
+        }
         "sales_order_line_release" | "purchase_order_line_release" => &["type", "status", "number"],
         "demand_forecast" => &["uom", "demand_pool"],
         "inventory" => &["type", "status", "uom", "demand_pool"],
@@ -686,6 +767,8 @@ pub(super) fn complete(
     summary.forecast_rows = count("demand_forecast");
     summary.purchase_lines = count("purchase_order_line");
     summary.stock_rows = count("inventory");
+    summary.transfer_lines = count("transfer_order_line");
+    summary.work_orders = count("work_order");
     (summary.items, summary.sites) = (items.len(), sites.len());
     summary.first_need_date = days.first().copied();
     summary.last_need_date = days.last().copied();
@@ -778,23 +861,26 @@ fn readable(mut error: RowError, row: &Row, known: &Known) -> Option<RowError> {
         error.message = "This item has no stock unit. Give uom.".to_owned();
     }
     if error.message.starts_with("Unknown ") && error.message.ends_with("_status.") {
-        error.message = if error.table == "inventory" {
-            "Use active, inspection or defective.".to_owned()
-        } else {
-            "Use draft, open, closed or cancelled.".to_owned()
+        let codes = match error.table.as_str() {
+            "inventory" => "active, inspection or defective",
+            "work_order_operation" => "open, closed, cancelled or bypassed",
+            "work_order_operation_line" => "open, closed or cancelled",
+            _ => "draft, open, closed or cancelled",
         };
+        error.message = format!("Use {codes}.");
     }
-    if is_filled && error.field == "number" && error.message == "Duplicate row." {
-        let header = LINES.iter().find(|(_, line, ..)| *line == error.table);
-        if let Some((header, ..)) = header {
-            let line = row
-                .get("line_number")
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            let order = text(row, header).unwrap_or_default();
-            error.message = format!("Line {line} of {order} is there twice.");
-            error.field = "line_number".to_owned();
-        }
+    if is_filled
+        && error.field == "number"
+        && error.message == "Duplicate row."
+        && let Some(header) = header_of(&error.table)
+    {
+        let line = row
+            .get("line_number")
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let order = text(row, header).unwrap_or_default();
+        error.message = format!("Line {line} of {order} is there twice.");
+        error.field = "line_number".to_owned();
     }
     Some(error)
 }

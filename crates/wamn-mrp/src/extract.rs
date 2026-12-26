@@ -90,6 +90,8 @@ pub struct Rows {
     pub sales: Option<Arc<[GivenSale]>>,
     /// Whether the snapshot has no opening stock.
     pub without_stock: bool,
+    /// Whether all reservations are left out. The reserved units are then free.
+    pub without_reservations: bool,
 }
 
 /// An open sales line that is in no table. It belongs to the default demand pool.
@@ -515,7 +517,7 @@ async fn read_inputs(
         }
     }
     // A reservation connects stored units with stored needs. Without them, the units are free.
-    let reserved = if options.rows.sales.is_some() {
+    let reserved = if options.rows.sales.is_some() || options.rows.without_reservations {
         BTreeMap::new()
     } else {
         allocations::load(

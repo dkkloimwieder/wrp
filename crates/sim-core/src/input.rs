@@ -7,7 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::NaiveDate;
-use mrp_core::{DemandOccurrence, DemandRef, ExtKey, NodeKey, PlanningSnapshot, SupplyType};
+use mrp_core::{
+    DemandOccurrence, DemandRef, ExtKey, NodeKey, OrderType, PlanningSnapshot, SupplyOccurrence,
+    SupplyType,
+};
 use rust_decimal::Decimal;
 use sched_core::StaticSchedule;
 
@@ -79,8 +82,10 @@ pub struct PlanningInputs {
     pub later_horizons: bool,
     /// Calendar of each vendor that has one.
     pub vendor_calendars: BTreeMap<ExtKey, ExtKey>,
-    /// Stock, purchases, sales and stations of the factory on the start date.
+    /// Stock, orders, sales and stations of the factory on the start date.
     pub opening: Opening,
+    /// Open transfers and work orders. [Self::load_open_orders] puts them into the opening.
+    pub open_orders: Vec<SupplyOccurrence>,
 }
 
 /// Rows that a planning snapshot does not contain.
@@ -104,8 +109,8 @@ impl PlanningInputs {
     /// # Errors
     ///
     /// Returns invalid start data for everything that the simulation does not
-    /// support: open jobs and transfers, reservations, stock with an expiration
-    /// date and purchases without a receipt date.
+    /// support: reservations, stock with an expiration date and purchases without a
+    /// receipt date.
     pub fn new(
         mut snapshot: PlanningSnapshot,
         details: &SalesDetails,
@@ -146,14 +151,23 @@ impl PlanningInputs {
             .chain(orders)
             .filter_map(|(vendor, calendar)| Some((vendor.clone()?, calendar.clone()?)))
             .collect();
+        let mut open_orders = Vec::new();
         for row in std::mem::take(&mut snapshot.supplies) {
-            let known = matches!(
+            let bought = matches!(
                 row.supply_type,
                 SupplyType::PurchaseOrderLine | SupplyType::PurchaseOrderLineRelease
             );
-            let Some(date) = row.fixed_receipt_date.filter(|_| known) else {
+            // A firm planned order counts as released.
+            if !bought && row.firm_planned_order_type != Some(OrderType::Purchase) {
+                // An order without open units only waits for its parts.
+                if row.remaining_qty > Decimal::ZERO {
+                    open_orders.push(row);
+                }
+                continue;
+            }
+            let Some(date) = row.fixed_receipt_date else {
                 return Err(error::invalid_start(format!(
-                    "{} is not a purchase with a receipt date",
+                    "{} is a purchase without a receipt date",
                     row.durable_key
                 )));
             };
@@ -172,6 +186,8 @@ impl PlanningInputs {
 
         let (forecasts, sales): (Vec<_>, Vec<_>) = std::mem::take(&mut snapshot.demands)
             .into_iter()
+            // The factory gives the needs of its real orders to each plan.
+            .filter(|row| row.enables_supply.is_none())
             .partition(|row| matches!(row.demand, DemandRef::Forecast(_)));
         for row in &sales {
             let line = match &row.demand {
@@ -207,6 +223,7 @@ impl PlanningInputs {
             later_horizons: false,
             vendor_calendars,
             opening,
+            open_orders,
         })
     }
 }
