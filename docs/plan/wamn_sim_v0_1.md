@@ -820,6 +820,7 @@ So a reader can calculate a percentile of a day, a week, an item or a customer. 
 - The result of a shipped line is its days late. Zero means on time. The result of an open line is its days past the need date on the last extra day.
   The line also has the standard cost of one unit. An item without a source at the site has none, and the run then has a warning that names the lines.
 - Each run has the stock of every item at every site for every counted day, also of parts without sales and of items without stock. An item without a source at a site cannot have stock there, so it has no row.
+- Only usable stock counts, as in MRP. The run leaves out stock with an inactive status, for example in inspection, held or defective. It also leaves out expired lots, lots with an inactive status and stock at a location that is not nettable. `stock_value` has the same rule. Received goods in processing are in `processing_value`.
 - The run stores usable units * seconds in all pools for each day. It also counts the seconds without a usable unit. The average units of a day are its units * seconds divided by its seconds.
 - A week starts on Monday. The value of a week, of the run or of any other days is the sum of units * seconds of the counted days divided by their seconds. So it has no error from rounded days.
 - Each run also has the seconds of every work center for every counted day: open, setup, run, planned run and stops. An operation that crosses midnight gives each day its part of the setup and run time. The planned run time goes to the days in the same proportion as the run time.
@@ -865,6 +866,7 @@ A request can name a base: another policy, another condition or both. Each row t
 - If no line shipped late and a line did not ship, nobody knows the days late. The trial then has no difference, because 0 days make the worst trial look like the best one. The days past the need date also contain the open lines, so use them for this comparison.
 - If the base has no results, the rows keep their values and have no difference. The answer names the base.
 - An answer with a base has at most 500,000 rows on all pages, because the service keeps all of them in memory.
+  The same limit applies without a base to the daily values of items and work centers. The service counts these rows before it reads them. A larger request gets the error `too_many_rows`.
 - The costs of the supplied units have only a difference of the statistics.
 
 Example with 5 trials. Shown: 410, 420, 430, 440, 450. Base: 430, 410, 420, 420, 440. The means differ by 6 in both types. The value at 10 percent is -20 for the differences in each trial, and 0 for the difference of the two values.
@@ -931,7 +933,7 @@ If the run made its orders or its stock, these rows count in place of those of t
 - Anybody can cancel a running run, also from another process. The request is the time `sim_run.cancel_requested_at`.
   The session of the run reads it with each sign of life. Then each thread stops before its next plan, and the run ends as `canceled` without results and without an error message. Its counters stay.
   The lock stays until the last thread stops, so two runs never calculate at the same time. A run that still reads its start data gives up its queries at once and waits only for the calculation in work. The signs of life go on until the end.
-- A cancel and the end of a run lock the same row, so exactly one of them wins. A stored request always wins against later results or a later failure. If the results are already in the write, the cancel waits for them and then gets an error with the status.
+- A cancel and the end of a run lock the same row, so exactly one of them wins. A stored request always wins against later results or a later failure. If the results are already in the write, the cancel waits for its end and then gets an error with the status `completed`. The write takes a few seconds, and more than a minute for a very large run. During this time all schedules count as done.
 - If no session holds the lock, the cancel ends the run at once. The next start also marks a lost run with a request as `canceled` and not as `failed`.
 - A delete removes up to 100 completed, failed or canceled runs with all their results in one transaction, or none of them. It refuses a run with the state `running`, also one with a dead program. Cancel such a run first.
 - The run stores the warnings as soon as it has read its start data. Until then `sim_run.warnings` is null. The command prints them, the API service writes them to its log and the detail of the API shows them.

@@ -40,8 +40,9 @@ const MAX_LINE_VALUES: usize = 4_000_000;
 /// Most values of [Charts::item_stock] and [Charts::centers] together.
 ///
 /// This is (items at sites + work centers) * days * cases * trials. A value of an item needs
-/// 20 bytes of memory until the end of the run, so the largest run needs 800 MB. 10,000 items
-/// at one site with 90 days, 2 policies and 20 trials have 36 million values.
+/// 20 bytes of memory until the end of the run. So the largest run needs 800 MB, and up to the
+/// same again for the trials that run at the same time. 10,000 items at one site with 90 days,
+/// 2 policies and 20 trials have 36 million values.
 pub const MAX_DAILY_VALUES: usize = 40_000_000;
 
 /// The order and the customer of a sales line.

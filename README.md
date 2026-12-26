@@ -1066,6 +1066,7 @@ curl -fsS --json "{\"ids\":[\"$run_id\"]}" "$api/simulation/delete" | jq
 ```
 
 - The cancel answers with HTTP 202. The run always ends as `canceled` after that. This takes a few seconds, because each thread completes its present plan first.
+- If the run already stores its results, the cancel waits for the end of this write. This can take more than a minute for a very large run. The answer is then HTTP 409 with the status `completed`.
 - The run can belong to another process, for example the command `wamn-sim`. If this process is dead, the answer already has the status `canceled`.
 - A completed, failed or canceled run gives HTTP 409 with its status.
 - The delete accepts up to 100 different IDs of completed, failed and canceled runs. It deletes all of them with their results, or none.
@@ -1093,11 +1094,12 @@ curl -fsS "$api/simulation/$run_id/metric?metric=missed_lines&by=item&policy=2&b
 - For sales lines, day and week are those of the need date. For all other metrics they are calendar days. `date_basis` names the meaning.
 - The stock value and the costs of completed jobs can also have the dimension `site`. A job counts completely on the day of its end.
 - Two work centers can share a station, so `stop_hours` of several work centers have no sum. Then `work_center` must be in `by`. The list names such dimensions in `single_value`.
+- An answer has at most 500,000 rows on all pages if it has a base or daily values of items or work centers. A larger request gets the error `too_many_rows`.
 - If the stored values cannot answer a combination, the answer is HTTP 422. It lists all faults and the possible choices.
 - With several conditions, for example several variants of an event, select one `condition` or put it into `by`. A run without them has only number 1 with the name `stored data`.
 - `failed` lists the selected policies and conditions without results. A missing row of a count means 0 only for the others.
 - A run that is not completed gives HTTP 409. Runs from before migration 0017 answer only by policy, condition, trial and work center, and the costs of supplied units also by item and site.
-- `item_stock_quantity` and `item_stock_value` have the stock of every item at every site by day and week, also of parts without sales. Select one `item` or put it into `by`. Runs from before migration 0024 have only the items with the highest sales, and only by week.
+- `item_stock_quantity` and `item_stock_value` have the stock of every item at every site by day and week, also of parts without sales. Select one `item` or put it into `by`. Only usable stock counts. Stock in inspection, defective, held or expired stock and stock at a location that is not nettable are not in it, as in `stock_value`. Runs from before migration 0024 have only the items with the highest sales, and only by week.
 - `load_pct`, `efficiency_pct`, `setup_hours`, `run_hours`, `standard_hours` and `stop_hours` have the dimensions day, week and `work_center`. Without `work_center`, they are those of all work centers together. A percent of a week or of several work centers comes from the sums of the hours.
 - `efficiency_pct` is the planned run time in percent of the real one. It is 100 if the run has no random run times. `load_pct` is null on a day without open hours, and `efficiency_pct` without run hours. Runs from before migration 0024 have no days for these metrics and no efficiency.
 - A run can store 40,000,000 daily values: (items at sites + work centers) * counted days * cases * trials. Above the limit, the check gives the error `too_many_values`, and the run cannot start.

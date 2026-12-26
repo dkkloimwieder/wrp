@@ -1197,7 +1197,7 @@ pub const METRICS: &[Metric] = &[
         MetricUnit::ItemUnit,
         None,
         Source::Items { value: false },
-        "Average usable units in all demand pools. A run stores every item for every day.",
+        "Average usable units in all demand pools. A run stores every item for every day. Only usable stock counts, so stock in inspection, defective, held or expired stock and stock at a location that is not nettable are not in it.",
     ),
     metric(
         "item_stock_value",
@@ -1205,7 +1205,7 @@ pub const METRICS: &[Metric] = &[
         MetricUnit::Money,
         LOWER,
         Source::Items { value: true },
-        "Average value of the usable units in all demand pools at estimated cost. A run stores every item for every day.",
+        "Average value of the usable units in all demand pools at estimated cost. A run stores every item for every day. Only usable stock counts, so stock in inspection, defective, held or expired stock and stock at a location that is not nettable are not in it.",
     ),
     supply(
         "item_supply_standard_cost",
