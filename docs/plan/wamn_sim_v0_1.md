@@ -777,6 +777,7 @@ Ctrl-C during `run` cancels the run. After a cancel, also from another process, 
 - No partial shipments.
 - One lost unit makes each level smaller once. MRP can then give units of a later order to the new small orders, because their need is earlier. So a later order can wait for two units with all its units.
 - If the new units come in time, but a later order for this item is late for its own reason, the rule of the release cannot always tell the two apart. It then leaves out at most the number of the lost units, once.
+- If units are missing, MRP can order again for an early need, because an open order comes much later than a new one. The open units then stay in stock. This also happens without a loss.
 - If a replacement loses units before the next plan, the next order above waits for them with all its units.
 - With `release_days` 0, a loss makes one level smaller at each plan. The next level follows at the next plan.
 - If a transfer leaves as the parts of a phantom, its need after a loss can be one part too high until the next plan.

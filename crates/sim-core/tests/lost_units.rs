@@ -884,7 +884,7 @@ fn each_smaller_order_has_its_own_lost_unit_below_it() {
         }
         println!("{name}: {given} units given up, {ended} orders ended, {lost} losses");
         println!("{twice:?} runs in which MRP orders more than it needs");
-        assert!(twice.iter().sum::<usize>() <= 3, "{twice:?}");
+        assert!(twice.iter().sum::<usize>() <= 1, "{twice:?}");
         assert!(given > units(100) && ended > 5 && lost > 50);
     }
 }
@@ -915,4 +915,129 @@ fn late_goods_alone_change_no_order() {
     }
     println!("{several} times a second open order of one item");
     assert!(several > 500);
+}
+
+// ---- Orders for the missing units ----
+
+/// Raw material, a part with two operations and a pump, each with one unit of the next lower
+/// item, and two sales of the pump. All needs within seven days are one lot.
+fn chain(leads: [u32; 3], sales: [(i64, u32); 2]) -> (Plant, [PoolNodeKey; 3]) {
+    let mut b = PlantBuilder::new(120);
+    let items = ["raw", "part", "pump"].map(|name| b.item(name));
+    let [raw, part, pump] = &items;
+    for name in ["parts", "pumps"] {
+        b.station(name, &raw.site_location_id, SHIFT, &[]);
+    }
+    let steps = vec![rate(10, "parts", 5), rate(20, "parts", 5)];
+    b.catalog.buy(raw, leads[0]);
+    b.make(part, leads[1], steps, &[(raw, Decimal::ONE, 0)]);
+    let steps = vec![rate(10, "pumps", 5)];
+    b.make(pump, leads[2], steps, &[(part, Decimal::ONE, 0)]);
+    let [first, second] = sales;
+    let mut plant = b.build(Opening {
+        sales: vec![
+            sale("1", pump, first.0, first.1),
+            sale("2", pump, second.0, second.1),
+        ],
+        ..Opening::default()
+    });
+    all_whole(&mut plant, &[raw, part, pump]);
+    for row in &mut plant.catalog.policies {
+        row.combine_days = 7;
+    }
+    (plant, items)
+}
+
+/// The open order for the missing units belongs to the sale that misses them, also if it comes
+/// late. Each daily plan gave it to the second sale of the group and ordered these units again.
+#[test]
+fn an_open_order_for_missing_units_is_not_planned_again() {
+    // Lead times, sales, and the losses of the first two jobs at the last operation.
+    let of_pumps = ([3, 1, 3], [(2, 10), (4, 17)], 2, [3, 2]);
+    let of_parts = ([4, 1, 2], [(6, 24), (4, 31)], 1, [1, 1]);
+    for (leads, sales, item, lost) in [of_pumps, of_parts] {
+        let (plant, items) = chain(leads, sales);
+        let (node, operation) = (&items[item], 2 - item);
+        let lost = [(node, 1, operation, lost[0]), (node, 2, operation, lost[1])];
+        let events = losing(&lost, &Events::default());
+        let options = Options {
+            days: 90,
+            release_days: 7,
+            events: Some(&events),
+            ..Options::default()
+        };
+        for run in both(&plant, &options) {
+            let made: Decimal = jobs(&run, &items[2]).into_iter().sum();
+            assert_eq!(made, units(sales[0].0 + sales[1].0), "{lost:?}");
+            for item in &items {
+                assert_eq!(
+                    run.world.stock().balance(item).usable(),
+                    units(0),
+                    "{item:?}"
+                );
+            }
+        }
+    }
+}
+
+/// MRP orders more than the missing units only if a new order comes before an open one.
+#[test]
+fn the_plans_order_each_lost_unit_only_once() {
+    let mut lost = 0;
+    let mut early = 0;
+    for replan_days in [1, 7] {
+        for combine_days in [0, 1, 7, 30] {
+            for seed in 120..140 {
+                let kind = KINDS[usize::try_from(seed % 2).unwrap()];
+                let mut forest = forest(seed, kind);
+                for row in &mut forest.plant.catalog.policies {
+                    row.combine_days = combine_days;
+                }
+                let events = forest.events(true, &Events::default());
+                let options = Options {
+                    replan_days,
+                    events: Some(&events),
+                    ..forest.options
+                };
+                for run in both(&forest.plant, &options) {
+                    lost += run.log.scrapped.len();
+                    let name = format!("{replan_days} {combine_days} {seed}");
+                    early += check_new_orders(&run, &name);
+                }
+            }
+        }
+    }
+    println!("{lost} losses, {early} orders before an open one");
+    assert!(lost > 1_000 && early <= 3, "{lost} {early}");
+}
+
+/// Returns the number of plans that order units again, because the open ones come later.
+fn check_new_orders(run: &Run, name: &str) -> usize {
+    let mut found = 0;
+    for node in Forest::ordered_twice(run).keys() {
+        for planned in &run.plans {
+            let of_node = |row: &&mrp_core::SupplyOccurrence| row.node == *node;
+            let open = planned.input.supplies.iter().filter(of_node);
+            let needs = planned.plan.needs.iter().filter(|row| *row.node == *node);
+            let needed: Decimal = needs.map(|row| row.quantity).sum();
+            let stock = planned.input.opening_stock.iter();
+            let stock = stock
+                .filter(|row| row.node == *node)
+                .map(|row| row.free_qty);
+            let there: Decimal = stock.chain(open.clone().map(|row| row.remaining_qty)).sum();
+            if planned.ordered(node) <= (needed - there).max(units(0)) {
+                continue;
+            }
+            let date = |row: &mrp_core::SupplyOccurrence| {
+                let fixed = row.revised_eta_date.max(row.fixed_receipt_date);
+                fixed.max(row.available_date)
+            };
+            let last = open.map(date).max().flatten();
+            let lots = planned.plan.lots.iter().filter(|lot| *lot.node == *node);
+            let first = lots.map(|lot| lot.available_date).min();
+            assert!(first < last, "{name}: {node:?} {first:?} {last:?}");
+            found += 1;
+        }
+    }
+    found
 }

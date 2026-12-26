@@ -218,3 +218,54 @@ fn snapshot_json_contains_the_new_fields_only_if_they_have_a_value()
     assert_eq!(serde_json::from_str::<PlanningSnapshot>(&text)?, s);
     Ok(())
 }
+
+/// The first need misses a unit, and its order comes between the two needs of the group.
+#[test]
+fn a_late_order_of_a_group_stays_with_the_need_that_misses_it() -> Result<(), PlanError> {
+    // The plan expects the order on day 4. The purchase can also come earlier or later.
+    for date in 2..=7 {
+        let mut b = SnapshotBuilder::default();
+        let motor = b.item("motor");
+        b.buy(&motor, 4);
+        b.sale(&motor, 1, -3);
+        b.sale(&motor, 4, 6);
+        let missing = b.po(&motor, 1, date);
+        let second = b.po(&motor, 4, 6);
+        let mut s = b.build();
+        let mut open = std::mem::take(&mut s.supplies);
+        // The second need had an own order. Later, both needs are in one group.
+        let mut history = PlanHistory::default();
+        for (supply, combine_days, quantity) in [(second, 1, 4), (missing, 10, 1)] {
+            s.policies[0].combine_days = combine_days;
+            s.history = Some(history.clone());
+            let result = plan_compact(&s)?;
+            let lot = result
+                .planned_orders()
+                .find(|lot| lot.quantity == Decimal::from(quantity))
+                .expect("the plan makes this order");
+            let origin = result
+                .lot_origin(lot.id)
+                .expect("the snapshot has a history")
+                .clone();
+            drop(result);
+            history.groups.push(PastGroup {
+                node: motor.clone(),
+                group: origin.group,
+            });
+            history.orders.push(PastOrder {
+                supply,
+                node: motor.clone(),
+                release_date: origin.plan_release,
+                origin,
+                open_parts: Vec::new(),
+                early_units: Decimal::ZERO,
+                early_parts: Vec::new(),
+            });
+            s.supplies.extend(open.pop());
+        }
+        s.history = Some(history);
+        let new = plan_compact(&s)?.planned_orders().count();
+        assert_eq!(new, 0, "day {date}");
+    }
+    Ok(())
+}

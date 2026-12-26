@@ -515,6 +515,10 @@ pub(super) fn run(
 
 // Gives the real orders of a group to all needs of the group at once. The plan that
 // made the orders did this too, before any later check of the safety stock.
+//
+// An order can come after a need for which that plan made it. So each need can take
+// the units that come until the last order of the group. Without this, a later need of
+// the group takes them, and MRP orders the missing units again in each plan.
 fn serve_group(
     plan: &mut PlanState<'_>,
     pool: &mut PoolState<'_>,
@@ -528,6 +532,18 @@ fn serve_group(
     if served.replace(first_day) == Some(first_day) {
         return Ok(());
     }
+    let of_group = |key: &&SupplyRef| {
+        // An order that comes earlier than planned has its free units in an own part.
+        let order = &pool.supplies[pool.free_parts.get(*key).unwrap_or(*key)];
+        order.receipt.is_some()
+            && order.place.is_some_and(|place| {
+                place.trigger_type == TriggerType::MrpShortage && place.first_day == first_day
+            })
+    };
+    let orders = pool.queue.iter().filter(of_group);
+    let last = orders
+        .filter_map(|key| pool.supplies[key].netting_date)
+        .max();
     for requirement in &plan.result.requirements[rows] {
         let date = requirement.need_date.max(plan.snapshot_date);
         if date >= end {
@@ -540,7 +556,8 @@ fn serve_group(
             pegs: &mut plan.result.peggings,
             retained_orders: &mut plan.retained_orders,
         };
-        need.consume(pool, SupplyPass::Through(date))?;
+        let through = last.map_or(date, |last| last.max(date));
+        need.consume(pool, SupplyPass::Through(through))?;
         pool.open_qty.insert(requirement.id, need.open);
     }
     Ok(())
