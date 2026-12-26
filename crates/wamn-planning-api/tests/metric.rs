@@ -181,6 +181,21 @@ async fn the_charts_of_the_interface_have_their_documented_form(pool: PgPool) ->
                 "values": {"item_stock_quantity": {"mean": "26", "p10": "22", "p90": "30"}}}])
     );
 
+    // Load and efficiency of one work center for each week.
+    let query = format!(
+        "metric=load_pct,efficiency_pct&by=week,policy&work_center={}&stat=mean,p10,p90&limit=1",
+        chart.centers[0]
+    );
+    let answer = read(&pool, run, &query).await?;
+    assert_eq!(answer["total"], 2);
+    // (1 + 4 + 2) of 15 hours to (1 + 8 + 2) of them, and 6 of 6 hours to 6 of 10.
+    assert_eq!(
+        answer["rows"],
+        json!([{"by": {"week": day(0), "policy": 1}, "values": {
+            "load_pct": {"mean": "60", "p10": "46.666667", "p90": "73.333333"},
+            "efficiency_pct": {"mean": "77.47619", "p10": "60", "p90": "100"}}}])
+    );
+
     // 7. Cost difference of the completed jobs over time and by site.
     let answer = read(
         &pool,

@@ -355,6 +355,7 @@ impl<'a> Factory<'a> {
             end_at: SchedTime(end),
             setup_s,
             run_s,
+            standard_run_s: run_s,
             segments: segments.to_vec(),
         };
         self.world.start_operation(job, operation, run);

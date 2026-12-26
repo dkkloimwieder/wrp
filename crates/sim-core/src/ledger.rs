@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::NaiveDate;
 use mrp_core::PoolNodeKey;
 use rust_decimal::Decimal;
-use sched_core::{SchedTime, Trip, material::MaterialScope};
+use sched_core::{SchedTime, TimeInterval, Trip, material::MaterialScope};
 
 use crate::SimError;
 use crate::basis::{CostBasis, MakeBasis, minus, per, plus, round_value, times};
@@ -268,7 +268,7 @@ impl<'a> Ledger<'a> {
             source_received: Decimal::ZERO,
             scrapped_value: Decimal::ZERO,
             reduced_orders: 0,
-            recorder: charts.map(|plan| Recorder::new(plan, basis.places().len())),
+            recorder: charts.map(|plan| Recorder::new(plan, basis)),
             closed: false,
             open_sales: BTreeSet::new(),
             ended_early_on: None,
@@ -545,9 +545,16 @@ impl<'a> Ledger<'a> {
         self.totals.labor = add(self.totals.labor, add(cost.setup.0, cost.run.0)?)?;
         self.totals.overhead = add(self.totals.overhead, add(cost.setup.1, cost.run.1)?)?;
         self.stats.held_mut().change(Holding::Wip, cost.total()?)?;
-        self.stats
-            .work(make.operations[operation].work_center, &run.segments);
-        Ok(())
+        self.count_work(make.operations[operation].work_center, run)
+    }
+
+    // Counts the hours of an operation for the report and for the charts.
+    fn count_work(&mut self, center: usize, run: &OperationRun) -> Result<(), SimError> {
+        self.stats.work(center, &run.segments);
+        match &mut self.recorder {
+            Some(recorder) => recorder.work(center, run),
+            None => Ok(()),
+        }
     }
 
     // Everything that the job has used so far, and the value of its parts and work at standard.
@@ -764,7 +771,18 @@ impl<'a> Ledger<'a> {
         until: SchedTime,
     ) {
         world.set_down(station, Some(until));
-        self.stats.stop(self.basis.centers_of(station), until);
+        let centers = self.basis.centers_of(station);
+        if let Some(recorder) = &mut self.recorder {
+            let start_at = self.stats.now();
+            recorder.stop(
+                centers,
+                TimeInterval {
+                    start_at,
+                    end_at: until,
+                },
+            );
+        }
+        self.stats.stop(centers, until);
     }
 
     /// Returns the carried value of everything in the factory.
@@ -884,7 +902,7 @@ impl<'a> Ledger<'a> {
                 if let OperationStatus::Running(run) = &operation.status {
                     let (_, make) = self.basis.make(&job.item_source_id)?;
                     if let Some(rates) = make.operations.get(index) {
-                        self.stats.work(rates.work_center, &run.segments);
+                        self.count_work(rates.work_center, run)?;
                     }
                 }
             }

@@ -452,6 +452,15 @@ impl JobCosts {
     }
 }
 
+/// Production of some work centers on some days in one trial.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RunTime {
+    /// Seconds without random run times, for all units that the operations worked on.
+    standard: Decimal,
+    /// Real seconds.
+    real: Decimal,
+}
+
 /// The supplied units of some items in all trials of a case.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SupplyCost {
@@ -488,8 +497,11 @@ enum Source {
     Jobs(OfTrial, fn(&JobCosts) -> Option<Decimal>),
     /// `sim_line_result`. Without lines, a column of `sim_result` has the same value.
     Lines(Option<OfTrial>, fn(&Tally) -> Option<Decimal>),
-    /// The work centers of `sim_result`. Without them, a column has the total.
+    /// The work centers of `sim_result`, or with a date those of `sim_center_daily`. Without
+    /// both, a column of `sim_result` can have the total.
     Centers(Option<OfTrial>, fn(&WorkCenterHours) -> Option<Decimal>),
+    /// `sim_center_daily`, also without a date.
+    RunTimes(fn(&RunTime) -> Option<Decimal>),
     /// `sim_item_daily`, as units or as value. An old run has `sim_item_stock` in its place.
     Items { value: bool },
     /// `sim_item_cost`, which has only sums over all trials.
@@ -557,6 +569,15 @@ const CENTERS: &[Dimension] = &[
     Dimension::Policy,
     Dimension::Condition,
     Dimension::Trial,
+    Dimension::Day,
+    Dimension::Week,
+    Dimension::WorkCenter,
+];
+/// The dimensions of the hours of an old run.
+const CENTERS_ONLY: &[Dimension] = &[
+    Dimension::Policy,
+    Dimension::Condition,
+    Dimension::Trial,
     Dimension::WorkCenter,
 ];
 const ITEMS: &[Dimension] = &[
@@ -598,6 +619,8 @@ const NO_SUM: &[MetricStatistic] = &[
     MetricStatistic::Count,
 ];
 
+const SECONDS_PER_HOUR: Decimal = Decimal::from_parts(3600, 0, 0, false, 0);
+
 /// The key of the only average over time that a run stores by site.
 const STOCK_VALUE: &str = "stock_value";
 /// The key of the metric that also counts lines by class of days late.
@@ -617,7 +640,7 @@ impl Metric {
             // Any other count of lines already selects some classes.
             Source::Lines(..) if self.key == LINES_DUE => CLASSES,
             Source::Lines(..) => LINES,
-            Source::Centers(..) => CENTERS,
+            Source::Centers(..) | Source::RunTimes(_) => CENTERS,
             Source::Items { .. } => ITEMS,
             Source::Supply(_) => SUPPLY,
         }
@@ -633,10 +656,8 @@ impl Metric {
         if several_conditions {
             required.push(Dimension::Condition);
         }
-        match self.source {
-            Source::Items { .. } => required.push(Dimension::Item),
-            Source::Centers(None, _) => required.push(Dimension::WorkCenter),
-            _ => {}
+        if matches!(self.source, Source::Items { .. }) {
+            required.push(Dimension::Item);
         }
         required
     }
@@ -687,20 +708,22 @@ impl Metric {
     #[must_use]
     pub fn date_basis(&self) -> Option<DateBasis> {
         match self.source {
-            Source::Days(..) | Source::Jobs(..) | Source::Items { .. } => {
-                Some(DateBasis::CalendarDay)
-            }
+            Source::Days(..)
+            | Source::Jobs(..)
+            | Source::Items { .. }
+            | Source::Centers(..)
+            | Source::RunTimes(_) => Some(DateBasis::CalendarDay),
             Source::Lines(..) => Some(DateBasis::NeedDate),
-            Source::Trial(_) | Source::Centers(..) | Source::Supply(_) => None,
+            Source::Trial(_) | Source::Supply(_) => None,
         }
     }
 
     /// Returns the dimensions that a run with these tables can answer.
     fn recorded(&self, tables: Recorded) -> &'static [Dimension] {
         let (stored, total) = match self.source {
-            Source::Trial(_) | Source::Centers(..) | Source::Supply(_) => {
-                return self.dimensions();
-            }
+            Source::Trial(_) | Source::Supply(_) => return self.dimensions(),
+            Source::Centers(..) if !tables.centers => return CENTERS_ONLY,
+            Source::Centers(..) | Source::RunTimes(_) => (tables.centers, None),
             // A run records the sites only together with the days.
             Source::Days(..) if tables.days && !tables.sites => return DAYS,
             Source::Items { .. } if tables.item_weeks => return ITEM_WEEKS,
@@ -725,6 +748,9 @@ impl Metric {
                 "This old run has the stock of some items for each week and not for each day."
             }
             Source::Items { .. } => "This run has no stock history of items.",
+            Source::Centers(..) | Source::RunTimes(_) => {
+                "This run has no hours of work centers by day."
+            }
             Source::Lines(..) => "This run has no single sales lines.",
             _ => "This run has no values by day.",
         }
@@ -1054,7 +1080,27 @@ pub const METRICS: &[Metric] = &[
         MetricUnit::Percent,
         None,
         Source::Centers(None, |c| c.load_pct),
-        "Setup and run hours in percent of the open hours of a work center.",
+        "Setup and run hours in percent of the open hours of the same days. It comes from the sums of the hours, also for several days or work centers. A station of two work centers gives its open hours to both of them. A day without open hours has no value.",
+    ),
+    metric(
+        "standard_hours",
+        "Planned run hours",
+        MetricUnit::Hours,
+        None,
+        Source::RunTimes(|t| t.standard.checked_div(SECONDS_PER_HOUR)),
+        "Hours of production at the planned speed, for all units that the operations worked on, also for units that became scrap. Setup is not in it.",
+    ),
+    metric(
+        "efficiency_pct",
+        "Efficiency",
+        MetricUnit::Percent,
+        Some(Better::Higher),
+        Source::RunTimes(|t| {
+            t.standard
+                .checked_mul(Decimal::ONE_HUNDRED)?
+                .checked_div(t.real)
+        }),
+        "Planned run hours in percent of the real run hours. 100 is the planned speed. It comes from the sums of the hours. Without run hours there is no value.",
     ),
     job_cost(
         "output_standard_cost",
@@ -1218,17 +1264,19 @@ struct Recorded {
     items: bool,
     /// The stock of some items by week, from before migration 0024.
     item_weeks: bool,
+    centers: bool,
 }
 
 async fn recorded(db: &mut PgConnection, run: Uuid) -> sqlx::Result<Recorded> {
-    let (days, sites, lines, items, item_weeks) = sqlx::query_as(
+    let (days, sites, lines, items, item_weeks, centers) = sqlx::query_as(
         // A run without due lines has no rows of lines, and zero lines are the right answer.
         "SELECT EXISTS (SELECT FROM sim_daily WHERE sim_run_id = $1),
                 EXISTS (SELECT FROM sim_site_daily WHERE sim_run_id = $1),
                 EXISTS (SELECT FROM sim_line_result WHERE sim_run_id = $1)
                     OR NOT EXISTS (SELECT FROM sim_result WHERE sim_run_id = $1 AND lines_due > 0),
                 EXISTS (SELECT FROM sim_item_daily WHERE sim_run_id = $1),
-                EXISTS (SELECT FROM sim_item_stock WHERE sim_run_id = $1)",
+                EXISTS (SELECT FROM sim_item_stock WHERE sim_run_id = $1),
+                EXISTS (SELECT FROM sim_center_daily WHERE sim_run_id = $1)",
     )
     .bind(run)
     .fetch_one(db)
@@ -1239,6 +1287,7 @@ async fn recorded(db: &mut PgConnection, run: Uuid) -> sqlx::Result<Recorded> {
         lines,
         items,
         item_weeks,
+        centers,
     })
 }
 

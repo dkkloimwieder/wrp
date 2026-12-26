@@ -8,7 +8,9 @@ use chrono::NaiveDate;
 use common::{Keys, TestResult, keys, new_run, result, result_rows, trial};
 use mrp_core::ExtKey;
 use rust_decimal::Decimal;
-use sim_core::charts::{Charts, DayRow, LineResult, LineRow, SalesLineOwner, SiteDayRow, StockRow};
+use sim_core::charts::{
+    CenterRow, Charts, DayRow, LineResult, LineRow, SalesLineOwner, SiteDayRow, StockRow,
+};
 use sim_core::fixture::date;
 use sim_core::result::SimulationResult;
 use sqlx::{AssertSqlSafe, PgPool};
@@ -23,13 +25,14 @@ const DONE: Counters = Counters {
     open_replans: None,
 };
 
-const TABLES: [&str; 6] = [
+const TABLES: [&str; 7] = [
     "sim_result",
     "sim_item_cost",
     "sim_daily",
     "sim_site_daily",
     "sim_line_result",
     "sim_item_daily",
+    "sim_center_daily",
 ];
 
 fn key(id: Uuid) -> ExtKey {
@@ -114,8 +117,21 @@ fn with_charts(keys: Keys) -> SimulationResult {
         ],
         empty_seconds: vec![0, 86_400, 5, 0],
     };
+    let center = |policy_number| CenterRow {
+        policy_number,
+        condition_number: 1,
+        work_center_id: key(keys.work_center),
+        first_day: date(0),
+        open_seconds: vec![10, 20],
+        setup_seconds: vec![1, 2, 3, 4],
+        run_seconds: vec![5, 6, 7, 8],
+        standard_seconds: vec![Decimal::new(95, 1), 10.into(), 11.into(), 12.into()],
+        stop_seconds: vec![13, 14, 15, 16],
+        stop_once_seconds: vec![17, 18, 19, 20],
+    };
     SimulationResult {
         charts: Charts {
+            centers: vec![center(1), center(2)],
             days: vec![day(1), day(2)],
             site_days: vec![site_day(keys, 1), site_day(keys, 2)],
             lines: vec![line(keys, 1, results.clone()), line(keys, 2, results)],
@@ -200,6 +216,32 @@ async fn each_array_has_one_element_for_each_trial(pool: PgPool) -> TestResult {
     .await?;
     assert_eq!((stock.0, stock.2), (date(0), third));
     assert_eq!(stock.1, [86_400, 82_800]);
+    type Center = (
+        Vec<i64>,
+        Vec<i64>,
+        Vec<i64>,
+        Vec<Decimal>,
+        Vec<i64>,
+        Vec<i64>,
+    );
+    let center: Center = sqlx::query_as(
+        "SELECT open_seconds, setup_seconds, run_seconds, standard_seconds, stop_seconds,
+                stop_once_seconds
+         FROM sim_center_daily WHERE policy_number = 2",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let row = &result.charts.centers[1];
+    assert_eq!(center.3, row.standard_seconds);
+    let lists = [center.0, center.1, center.2, center.4, center.5];
+    let expected = [
+        vec![10, 20],
+        vec![1, 2, 3, 4],
+        vec![5, 6, 7, 8],
+        vec![13, 14, 15, 16],
+        vec![17, 18, 19, 20],
+    ];
+    assert_eq!(lists, expected);
     // Both trials of the first day come first. Nothing is rounded.
     assert_eq!(stock.3, result.charts.item_stock[1].unit_seconds);
     assert_eq!(stock.4, [0, 86_400, 5, 0]);
@@ -369,9 +411,13 @@ async fn many_rows_with_one_trial_need_several_inserts(pool: PgPool) -> TestResu
 async fn arrays_with_other_lengths_and_repeated_rows_are_refused(pool: PgPool) -> TestResult {
     let good = with_charts(keys(&pool).await?);
     let mut run = admit(&pool, &new_run()).await?;
-    let changes: [fn(&mut Charts); 15] = [
+    let changes: [fn(&mut Charts); 19] = [
         |charts| charts.days[0].open_late_lines.push(1),
         |charts| charts.days[1].day = charts.days[0].day.succ_opt().unwrap_or_default(),
+        |charts| charts.centers[0].policy_number = 2,
+        |charts| charts.centers[0].work_center_id = ExtKey("W".into()),
+        |charts| charts.centers[0].stop_seconds.push(1),
+        |charts| charts.centers[0].open_seconds.push(1),
         |charts| charts.days[0].policy_number = 3,
         |charts| charts.lines[0].results.truncate(1),
         |charts| charts.lines[0].sales_order_line_id = ExtKey("first".into()),
@@ -416,6 +462,9 @@ async fn arrays_with_other_lengths_and_repeated_rows_are_refused(pool: PgPool) -
         ("sim_item_daily SET seconds = '{1,2,3}'", "23514"),
         ("sim_item_daily SET unit_seconds = '{}'", "23514"),
         ("sim_item_daily SET empty_seconds = '{1}'", "23514"),
+        ("sim_center_daily SET open_seconds = '{1,2,3}'", "23514"),
+        ("sim_center_daily SET run_seconds = '{}'", "23514"),
+        ("sim_center_daily SET standard_seconds = '{1}'", "23514"),
     ] {
         let table = sql.split(' ').next().unwrap_or_default();
         let off = format!("ALTER TABLE {table} DISABLE TRIGGER {table}_write_guard");

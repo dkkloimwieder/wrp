@@ -670,6 +670,7 @@ fn validate_charts(result: &SimulationResult) -> Result<(), String> {
         site_days,
         lines,
         item_stock,
+        centers,
     } = &result.charts;
     let mut keys = BTreeSet::new();
     for row in days {
@@ -741,18 +742,11 @@ fn validate_charts(result: &SimulationResult) -> Result<(), String> {
         let (item, site) = (&row.item_id, &row.site_location_id);
         let numbers = (row.policy_number, row.condition_number);
         let place = format!("{}, item {}, site {}", case_text(numbers), item.0, site.0);
-        let days = row.seconds.len();
-        if days == 0 {
-            return Err(format!("{place} has no days"));
-        }
-        if row.unit_seconds.len() != row.empty_seconds.len() || row.unit_seconds.len() % days != 0 {
-            return Err(format!(
-                "{place} has {} and {} values for {days} days",
-                row.unit_seconds.len(),
-                row.empty_seconds.len()
-            ));
-        }
-        let of_day = row.unit_seconds.len() / days;
+        let of_day = values_of_day(
+            &place,
+            row.seconds.len(),
+            &[row.unit_seconds.len(), row.empty_seconds.len()],
+        )?;
         check(&place, numbers, &[of_day])?;
         for (empty, seconds) in row.empty_seconds.chunks(of_day.max(1)).zip(&row.seconds) {
             if let Some(empty) = empty.iter().find(|n| *n > seconds) {
@@ -763,7 +757,34 @@ fn validate_charts(result: &SimulationResult) -> Result<(), String> {
             return Err(format!("{place} occurs twice"));
         }
     }
+    let mut keys = BTreeSet::new();
+    for row in centers {
+        let id = &row.work_center_id;
+        let numbers = (row.policy_number, row.condition_number);
+        let place = format!("{}, work center {}", case_text(numbers), id.0);
+        let counts = [
+            row.setup_seconds.len(),
+            row.run_seconds.len(),
+            row.standard_seconds.len(),
+            row.stop_seconds.len(),
+            row.stop_once_seconds.len(),
+        ];
+        let of_day = values_of_day(&place, row.open_seconds.len(), &counts)?;
+        check(&place, numbers, &[of_day])?;
+        if !keys.insert((numbers, id)) {
+            return Err(format!("{place} occurs twice"));
+        }
+    }
     Ok(())
+}
+
+/// Returns the number of values of each day in lists with all days of a run.
+fn values_of_day(place: &str, days: usize, counts: &[usize]) -> Result<usize, String> {
+    let first = counts.first().copied().unwrap_or(0);
+    if days == 0 || first % days != 0 || counts.iter().any(|count| *count != first) {
+        return Err(format!("{place} has {counts:?} values for {days} days"));
+    }
+    Ok(first / days)
 }
 
 fn check_range(name: &str, value: Decimal) -> Result<(), String> {

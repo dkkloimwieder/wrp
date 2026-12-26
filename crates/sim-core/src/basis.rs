@@ -282,11 +282,14 @@ impl WorkCenters {
     }
 }
 
-/// A work center and its open time in the counted days.
+/// A work center and its open time.
 #[derive(Debug)]
 pub(crate) struct WorkCenter {
     pub(crate) id: ExtKey,
+    /// Open seconds of its stations in the counted days.
     pub(crate) open_s: u64,
+    /// Open intervals of its stations in the whole run, one station after the other.
+    pub(crate) open: Vec<TimeInterval>,
 }
 
 /// Standard costs, rates and open hours of one run.
@@ -427,15 +430,11 @@ impl CostBasis {
             sources.insert(id.clone(), SourceBasis { cost, make });
         }
 
-        let mut open_s = vec![0; centers.0.len()];
+        let mut open = vec![Vec::new(); centers.0.len()];
         let mut station_centers = BTreeMap::<_, Vec<_>>::new();
         for row in stations {
             let center = centers.position(&row.work_center_id);
-            open_s[center] += row
-                .open
-                .iter()
-                .map(|span| period.counted_s(*span))
-                .sum::<u64>();
+            open[center].extend_from_slice(&row.open);
             station_centers
                 .entry(row.station.clone())
                 .or_default()
@@ -450,8 +449,12 @@ impl CostBasis {
             work_centers: centers
                 .0
                 .into_keys()
-                .zip(open_s)
-                .map(|(id, open_s)| WorkCenter { id, open_s })
+                .zip(open)
+                .map(|(id, open)| WorkCenter {
+                    id,
+                    open_s: open.iter().map(|span| period.counted_s(*span)).sum(),
+                    open,
+                })
                 .collect(),
             stations: station_centers,
         })

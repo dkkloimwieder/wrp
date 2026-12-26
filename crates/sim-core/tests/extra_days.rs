@@ -92,6 +92,7 @@ fn one_line(lead_days: u32, closed: &[u32]) -> Plant {
 fn extra_days_change_only_the_shipments_of_the_due_lines() {
     let (mut used, mut shipped) = (0, 0);
     let (mut lost, mut reduced) = (Decimal::ZERO, 0);
+    let mut last_runs = 0;
     for seed in 0..16 {
         let (plant, _) = plant(seed);
         let mut settings = settings(DAYS - 2, &["daily", "every fifth day", "changed"]);
@@ -113,6 +114,13 @@ fn extra_days_change_only_the_shipments_of_the_due_lines() {
         settings.threads = Some(1);
         let with = simulate(&plant, &settings, 20);
         assert_eq!(counted(&with), counted(&without), "plant {seed}");
+        // Work of the last counted day can go on in the extra days.
+        for row in &with.charts.centers {
+            let last_day = row.run_seconds.iter().rev().take(3);
+            last_runs += last_day.filter(|seconds| **seconds > 0).count();
+            let days = u64::from(DAYS - 2);
+            assert_eq!(row.open_seconds.len(), usize::try_from(days).unwrap());
+        }
         settings.threads = Some(8);
         assert_eq!(simulate(&plant, &settings, 20), with, "plant {seed}");
 
@@ -140,6 +148,7 @@ fn extra_days_change_only_the_shipments_of_the_due_lines() {
         }
     }
     assert!(used > 20 && shipped > 20, "{used} trials, {shipped} lines");
+    assert!(last_runs > 20, "{last_runs}");
     // The scrap of the extra days would change these two values.
     assert!(
         lost > units(100) && reduced > 20,

@@ -284,6 +284,8 @@ pub struct OperationRun {
     pub setup_s: u64,
     /// Seconds of run.
     pub run_s: u64,
+    /// Seconds of run without a random run time, for the units that the operation works on.
+    pub standard_run_s: u64,
     /// Working time by phase, without breaks and stops.
     pub segments: Vec<WorkSegment>,
 }

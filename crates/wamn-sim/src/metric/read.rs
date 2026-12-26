@@ -9,10 +9,11 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 
 use chrono::{Datelike, NaiveDate};
+use mrp_core::ExtKey;
 use rust_decimal::Decimal;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
-use sim_core::result::{TrialValues, WorkCenterHours, round_stored};
+use sim_core::result::{TrialValues, WorkCenterHours, round_stored, work_center_hours};
 use sqlx::{PgConnection, Postgres, QueryBuilder};
 use uuid::Uuid;
 
@@ -20,7 +21,8 @@ use super::compare::{Found, Part, Side, Values, blank, cell, cells, check_rows, 
 use super::{
     Better, DateBasis, DateFilter, DayColumn, DifferenceType, Dimension, DimensionType, JobCosts,
     LateClass, MAX_DIMENSIONS, Metric, MetricFilters, MetricStatistic, MetricUnit, Query, Recorded,
-    SortKey, Source, SupplyCost, TRIALS, Tally, conditions, named, statistic_names,
+    RunTime, SECONDS_PER_HOUR, SortKey, Source, SupplyCost, TRIALS, Tally, conditions, named,
+    statistic_names,
 };
 use crate::store::{CaseNumbers as Case, read_trials};
 use crate::{Error, RunRecord, cases, error};
@@ -404,15 +406,18 @@ enum Place {
     Sites,
     Lines,
     Centers,
+    CenterDays,
     Items,
     /// The weekly stock of an old run.
     ItemWeeks,
     Supply,
 }
 
-/// Chooses the table for a request with another dimension than those of `sim_result`
-/// (`detailed`) and with a site.
-fn place(metric: &Metric, tables: Recorded, detailed: bool, by_site: bool) -> Place {
+/// Chooses the table for a request with these dimensions in its rows and filters.
+fn place(metric: &Metric, tables: Recorded, used: &BTreeSet<Dimension>) -> Place {
+    // Without another dimension, sim_result has the value.
+    let detailed = used.iter().any(|row| !TRIALS.contains(row));
+    let dated = used.contains(&Dimension::Day) || used.contains(&Dimension::Week);
     match metric.source {
         Source::Trial(_) => Place::Trials,
         Source::Days(Some(_), _) | Source::Lines(Some(_), _) | Source::Centers(Some(_), _)
@@ -422,10 +427,11 @@ fn place(metric: &Metric, tables: Recorded, detailed: bool, by_site: bool) -> Pl
         }
         Source::Jobs(..) if !detailed => Place::Trials,
         Source::Jobs(..) => Place::Sites,
-        Source::Days(..) if by_site => Place::Sites,
+        Source::Days(..) if used.contains(&Dimension::Site) => Place::Sites,
         Source::Days(..) => Place::Days,
         Source::Lines(..) => Place::Lines,
-        Source::Centers(..) => Place::Centers,
+        Source::Centers(..) if !dated => Place::Centers,
+        Source::Centers(..) | Source::RunTimes(_) => Place::CenterDays,
         Source::Items { .. } if tables.item_weeks => Place::ItemWeeks,
         Source::Items { .. } => Place::Items,
         Source::Supply(_) => Place::Supply,
@@ -441,13 +447,10 @@ pub(super) async fn answer(
     let filters = query.filters.used();
     let used = query.by.iter().chain(filters.iter().map(|(_, row, _)| row));
     let used: BTreeSet<_> = used.copied().collect();
-    // Without another dimension, sim_result has the value.
-    let detailed = used.iter().any(|row| !TRIALS.contains(row));
-    let by_site = used.contains(&Dimension::Site);
     let mut places = BTreeMap::<Place, Vec<&'static Metric>>::new();
     for metric in &query.metrics {
         places
-            .entry(place(metric, tables, detailed, by_site))
+            .entry(place(metric, tables, &used))
             .or_default()
             .push(metric);
     }
@@ -632,6 +635,12 @@ async fn load(
             let rows = line_rows(db, run, case, filters).await?;
             calculate(table, case, rows, add_lines).await
         }
+        Place::CenterDays => {
+            let selected = filters.ids.contains_key(&Dimension::WorkCenter);
+            let by_center = selected || plan.query.by.contains(&Dimension::WorkCenter);
+            let rows = center_rows(db, run, case, filters, by_center).await?;
+            calculate(table, case, rows, add_center_days).await
+        }
         Place::Items => {
             let rows = stock_rows(db, run, case, filters).await?;
             calculate(table, case, rows, add_stock).await
@@ -717,7 +726,7 @@ fn add_trials(table: &mut Table, case: Case, trials: &Results) {
         let read = match metric.source {
             Source::Trial(read) | Source::Jobs(read, _) => Some(read),
             Source::Days(read, _) | Source::Lines(read, _) | Source::Centers(read, _) => read,
-            Source::Items { .. } | Source::Supply(_) => None,
+            Source::RunTimes(_) | Source::Items { .. } | Source::Supply(_) => None,
         };
         let Some(values) = trials.get(&trial) else {
             return Found::Missing;
@@ -771,17 +780,157 @@ fn add_centers(table: &mut Table, case: Case, trials: &Results) {
             let (Source::Centers(_, read), Some(hours)) = (metric.source, rows.get(&trial)) else {
                 return Found::Missing;
             };
-            let values = ids.iter().filter_map(|id| hours.get(id).copied());
-            sum(values.filter_map(read)).map(round_stored).into()
+            let hours: Vec<_> = ids.iter().filter_map(|id| hours.get(id).copied()).collect();
+            let value = match hours[..] {
+                [] => None,
+                [only] => read(only),
+                // A percent of several work centers comes from the sums of their hours.
+                [first, ..] => {
+                    let sum =
+                        |of: fn(&WorkCenterHours) -> Decimal| hours.iter().map(|h| of(h)).sum();
+                    read(&work_center_hours(
+                        first.work_center_id.clone(),
+                        sum(|h| h.setup_hours),
+                        sum(|h| h.run_hours),
+                        sum(|h| h.stop_hours),
+                        sum(|h| h.open_hours),
+                    ))
+                }
+            };
+            value.map(round_stored).into()
         };
         table.add(group, |trial| trials.contains_key(&trial), value);
     }
 }
 
-/// Adds values. Without any value there is no sum.
-fn sum(mut values: impl Iterator<Item = Decimal>) -> Option<Decimal> {
-    let first = values.next()?;
-    values.try_fold(first, |sum, value| sum.checked_add(value))
+/// The seconds of a work center on each counted day.
+#[derive(Debug, sqlx::FromRow)]
+struct CenterRow {
+    work_center_id: Uuid,
+    days: Vec<NaiveDate>,
+    open_seconds: Vec<i64>,
+    /// The trials of one day after those of the day before, as in the next lists.
+    setup_seconds: Vec<i64>,
+    run_seconds: Vec<i64>,
+    standard_seconds: Vec<Decimal>,
+    stop_seconds: Vec<i64>,
+}
+
+/// Seconds of some work centers on some days in one trial.
+#[derive(Debug, Clone, Copy, Default)]
+struct CenterTime {
+    open: Decimal,
+    setup: Decimal,
+    run: Decimal,
+    standard: Decimal,
+    stop: Decimal,
+}
+
+impl CenterTime {
+    fn add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            open: self.open.checked_add(other.open)?,
+            setup: self.setup.checked_add(other.setup)?,
+            run: self.run.checked_add(other.run)?,
+            standard: self.standard.checked_add(other.standard)?,
+            stop: self.stop.checked_add(other.stop)?,
+        })
+    }
+}
+
+impl CenterRow {
+    fn time(&self, day: usize, trial: usize) -> Option<CenterTime> {
+        let trials = self
+            .run_seconds
+            .len()
+            .checked_div(self.open_seconds.len())?;
+        let place = day * trials + trial;
+        let of = |list: &[i64], place: usize| list.get(place).copied().map(Decimal::from);
+        Some(CenterTime {
+            open: of(&self.open_seconds, day)?,
+            setup: of(&self.setup_seconds, place)?,
+            run: of(&self.run_seconds, place)?,
+            standard: *self.standard_seconds.get(place)?,
+            stop: of(&self.stop_seconds, place)?,
+        })
+    }
+}
+
+fn add_center_days(table: &mut Table, case: Case, rows: &[CenterRow]) {
+    let plan = Arc::clone(&table.plan);
+    let groups = by_days(
+        &plan,
+        case,
+        rows,
+        |row| &row.days,
+        |row, dimension| match dimension {
+            Dimension::WorkCenter => plan.record(dimension, row.work_center_id),
+            _ => 0,
+        },
+    );
+    for (group, centers) in groups {
+        // Every percent comes from the sums of the seconds.
+        let time = |trial: usize| {
+            let mut times = centers
+                .iter()
+                .flat_map(|(row, days)| days.iter().map(move |day| row.time(*day, trial)));
+            times.try_fold(CenterTime::default(), |sum, time| sum.add(time?))
+        };
+        let value = |metric: &Metric, trial: usize| {
+            let value = time(trial).and_then(|time| match metric.source {
+                Source::Centers(_, read) => read(&work_center_hours(
+                    // The row belongs to the group and not to one work center.
+                    ExtKey(String::new()),
+                    time.setup / SECONDS_PER_HOUR,
+                    time.run / SECONDS_PER_HOUR,
+                    time.stop / SECONDS_PER_HOUR,
+                    time.open / SECONDS_PER_HOUR,
+                )),
+                Source::RunTimes(read) => read(&RunTime {
+                    standard: time.standard,
+                    real: time.run,
+                }),
+                _ => None,
+            });
+            value.map(round_stored).into()
+        };
+        table.add(group, |_| true, value);
+    }
+}
+
+/// Puts the days of each row into the groups of the request, if the date filters leave them.
+///
+/// `number` gives the number of a record in a dimension.
+fn by_days<'a, R>(
+    plan: &Plan,
+    case: Case,
+    rows: &'a [R],
+    days: fn(&R) -> &[NaiveDate],
+    number: impl Fn(&R, Dimension) -> u32,
+) -> BTreeMap<Group, Vec<(&'a R, Vec<usize>)>> {
+    let filters = &plan.query.filters;
+    let mut groups = BTreeMap::<Group, Vec<(&R, Vec<usize>)>>::new();
+    for row in rows {
+        let mut of_row = BTreeMap::<Group, Vec<usize>>::new();
+        for (index, day) in days(row).iter().copied().enumerate() {
+            let monday = week(day);
+            if !filters.day.contains(day) || !filters.week.contains(monday) {
+                continue;
+            }
+            let group = plan.group(|dimension| match dimension {
+                Dimension::Policy => case.policy,
+                Dimension::Condition => case.condition,
+                Dimension::Day => date_number(day),
+                Dimension::Week => date_number(monday),
+                other => number(row, other),
+            });
+            of_row.entry(group).or_default().push(index);
+        }
+        for (group, days) in of_row {
+            groups.entry(group).or_default().push((row, days));
+        }
+    }
+    groups
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -1072,32 +1221,18 @@ impl StockRow {
 
 fn add_stock(table: &mut Table, case: Case, rows: &[StockRow]) {
     let plan = Arc::clone(&table.plan);
-    let filters = &plan.query.filters;
-    // Each item and site with its days in the group. The average of each comes first, then
-    // the sum.
-    let mut groups = BTreeMap::<Group, Vec<(&StockRow, Vec<usize>)>>::new();
-    for row in rows {
-        let mut of_row = BTreeMap::<Group, Vec<usize>>::new();
-        for (index, day) in row.days.iter().enumerate() {
-            let monday = week(*day);
-            if !filters.day.contains(*day) || !filters.week.contains(monday) {
-                continue;
-            }
-            let group = plan.group(|dimension| match dimension {
-                Dimension::Policy => case.policy,
-                Dimension::Condition => case.condition,
-                Dimension::Day => date_number(*day),
-                Dimension::Week => date_number(monday),
-                Dimension::Item => plan.record(dimension, row.item_id),
-                Dimension::Site => plan.record(dimension, row.site_location_id),
-                _ => 0,
-            });
-            of_row.entry(group).or_default().push(index);
-        }
-        for (group, days) in of_row {
-            groups.entry(group).or_default().push((row, days));
-        }
-    }
+    // The average of each item and site comes first, then the sum.
+    let groups = by_days(
+        &plan,
+        case,
+        rows,
+        |row| &row.days,
+        |row, dimension| match dimension {
+            Dimension::Item => plan.record(dimension, row.item_id),
+            Dimension::Site => plan.record(dimension, row.site_location_id),
+            _ => 0,
+        },
+    );
     for (group, places) in groups {
         let value = |metric: &Metric, trial: usize| {
             let Source::Items { value } = metric.source else {
@@ -1204,6 +1339,7 @@ fn select(
         (Dimension::Customer, "customer_id"),
         (Dimension::Order, "sales_order_id"),
         (Dimension::Line, "sales_order_line_id"),
+        (Dimension::WorkCenter, "work_center_id"),
     ] {
         if let Some(ids) = filters.ids.get(&dimension) {
             let ids: Vec<_> = ids.iter().copied().collect();
@@ -1302,17 +1438,50 @@ async fn line_rows(
         .await
 }
 
+/// Returns the column with the date of each day of a row that has all counted days.
+///
+/// `list` is a column with one value for each day. The caller applies the date filters.
+fn days_of(list: &str) -> String {
+    format!(
+        "ARRAY(SELECT first_day + n FROM generate_series(0, cardinality({list}) - 1) n) AS days"
+    )
+}
+
+async fn center_rows(
+    db: &mut PgConnection,
+    run: Uuid,
+    case: Case,
+    filters: &MetricFilters,
+    by_center: bool,
+) -> sqlx::Result<Vec<CenterRow>> {
+    // Two work centers can share a station. The total of all of them counts each stop once. A
+    // request for several of them has the work center in its rows, see single_value.
+    let stops = if by_center {
+        "stop_seconds"
+    } else {
+        "stop_once_seconds AS stop_seconds"
+    };
+    let days = days_of("open_seconds");
+    let columns = format!(
+        "work_center_id, {days}, open_seconds, setup_seconds, run_seconds, standard_seconds,
+         {stops}"
+    );
+    select(&columns, "sim_center_daily", None, run, Some(case), filters)
+        .build_query_as()
+        .fetch_all(db)
+        .await
+}
+
 async fn stock_rows(
     db: &mut PgConnection,
     run: Uuid,
     case: Case,
     filters: &MetricFilters,
 ) -> sqlx::Result<Vec<StockRow>> {
-    let columns = "item_id, site_location_id, standard_cost, seconds, unit_seconds,
-                   ARRAY(SELECT first_day + n FROM generate_series(0, cardinality(seconds) - 1) n)
-                       AS days";
-    // One row has all days, so add_stock applies the dates.
-    select(columns, "sim_item_daily", None, run, Some(case), filters)
+    let days = days_of("seconds");
+    let columns =
+        format!("item_id, site_location_id, standard_cost, seconds, unit_seconds, {days}");
+    select(&columns, "sim_item_daily", None, run, Some(case), filters)
         .build_query_as()
         .fetch_all(db)
         .await

@@ -773,6 +773,8 @@ A job starts 20 units and gives 18. It uses 41 P, 0.55 h of setup and 1.1 h of r
 - Stock, transit and processing are at standard cost. Work in progress is parts at standard cost plus hours * rates.
 - An item that any make source uses is an assembly. This includes an item that is also sold. A purchased item stays a purchased item. All others are finished items. A transfer follows the item to its origin.
 - Load of a work center = (setup hours + run hours) / open hours. Stop hours are not load.
+- Planned run hours of an operation = its units * 3600 / (rate * efficiency factor of the station), in whole seconds. This is the time before the event `run_time_pct` changes it. The units are those with which the operation really worked, also units that became scrap.
+- Efficiency = planned run hours / real run hours. Setup is in neither of them. Without the event `run_time_pct` it is exactly 100 percent.
 
 ### Extra days
 
@@ -820,6 +822,11 @@ So a reader can calculate a percentile of a day, a week, an item or a customer. 
 - Each run has the stock of every item at every site for every counted day, also of parts without sales and of items without stock. An item without a source at a site cannot have stock there, so it has no row.
 - The run stores usable units * seconds in all pools for each day. It also counts the seconds without a usable unit. The average units of a day are its units * seconds divided by its seconds.
 - A week starts on Monday. The value of a week, of the run or of any other days is the sum of units * seconds of the counted days divided by their seconds. So it has no error from rounded days.
+- Each run also has the seconds of every work center for every counted day: open, setup, run, planned run and stops. An operation that crosses midnight gives each day its part of the setup and run time. The planned run time goes to the days in the same proportion as the run time.
+- The seconds of all days are those of the run. Only the time inside the counted days counts, also for an operation that starts before them or ends after them.
+- A percent of several days or work centers comes from the sums of the seconds and never from an average of percents. Example: a day with 7 of 10 hours and a day with 2 of 5 hours have a load of 9 / 15 = 60 percent, and not of 55 percent.
+- A day without open hours has no load, and a day without run hours has no efficiency. Both are unknown and not 0.
+- Work centers can share a station. Its stop counts for each of them, but only once in the total of all work centers. Its open hours count for each of them, also in the load of all work centers together. So this load is lower than the use of the shared station.
 - The stock values of all items at a site add up to the stock value of the site on each day. Two small differences stay: the ledger rounds each change of a value to ten places, and storage rounds the value of a site to six places.
 
 | Values | Most rows | Most values for all trials | If a run needs more |
@@ -827,10 +834,10 @@ So a reader can calculate a percentile of a day, a week, an item or a customer. 
 | Days | 50,000 | 400,000 | no days and no sites |
 | Days of sites | 25,000 | 300,000 | no sites |
 | Sales lines | 100,000 | 4,000,000 | no lines |
-| Stock of items | no limit | 40,000,000 | no start |
+| Stock of items and hours of work centers | no limit | 40,000,000 | no start |
 
 Above the first three limits, the run stores a warning and all other results.
-The stock of items has items at sites * counted days * cases * trials values. For example, 500 items at one site with 180 days, 8 policies and 20 trials have 14,400,000 values. Above its limit, the check gives the error `too_many_values` with these numbers. A start without a check fails before its first trial.
+These two have (items at sites + work centers) * counted days * cases * trials values. For example, 500 items at one site and 20 work centers with 180 days, 8 policies and 20 trials have 14,976,000 values. Above its limit, the check gives the error `too_many_values` with these numbers. A start without a check fails before its first trial.
 
 ### Metrics
 
@@ -838,6 +845,7 @@ A metric is one value that a chart can show, for example the stock value or the 
 Each metric has its dimensions, for example policy, trial, week and item. For each group, the reader first calculates one value for each trial. Then it calculates the statistics over these values.
 A station of two work centers stops only once. So stop hours of several work centers have no sum, and a request must separate them.
 The costs of completed jobs are sums over the days, so a day without a completed job has zero. The stock value and these costs also have the dimension site.
+The load, the efficiency and the setup, run, planned run and stop hours have the dimensions day, week and work center. Without the work center in the request, they are those of all work centers together. A run from before `sim_center_daily` has only the load and the setup, run and stop hours of the complete run. A request by day is then an error with this reason.
 The quantity and the value of the stock of an item have the dimensions day, week, item and site. A request for them must name one item or separate the rows by item. A run from before `sim_item_daily` has them only for some items and by week. A request by day is then an error with this reason.
 The costs of the supplied units of an item come from `sim_item_cost`, for all items and for the whole run. This table has only sums over all trials, so these metrics have only the mean. They leave out the difference of the parts, because it repeats those of lower levels. The differences of all items together are those of the jobs and of the received goods.
 Only by policy and trial, a value comes from `sim_result`, so it is equal to the report. With another dimension it comes from the tables for charts.
@@ -883,6 +891,7 @@ Example: 95 lines on time and 5 late is better than 90 on time and 10 not shippe
 | `sim_site_daily` | One for each policy, condition, site and counted day: average stock value, costs of the completed jobs and shipped value as arrays of the trials |
 | `sim_line_result` | One for each policy, condition and counted sales line: standard cost of one unit, arrays of the days late and of the days past the need date of an open line |
 | `sim_item_daily` | One for each policy, condition, item and site: first counted day, seconds of each day, standard cost of one unit, and units * seconds and seconds without a unit as arrays. The arrays have all trials of the first day, then those of the second day |
+| `sim_center_daily` | One for each policy, condition and work center: first counted day, open seconds of each day, and arrays of all days and trials as in `sim_item_daily` with the seconds of setup, run, planned run and stops |
 | `sim_item_stock` | Only for runs from before `sim_item_daily`: average units of some items for each week |
 
 The run cost of an item is its total cost, including the jobs without good units, divided by its good, bought and transferred units.

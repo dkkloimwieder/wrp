@@ -425,7 +425,7 @@ fn schemas(schemas: &mut Value) {
         .collect();
     schemas["SimulationError"] = object(
         json!({
-            "code":{"type":"string","enum":codes,"description":"The first six codes name a wrong setting: invalid_setting for a wrong type, value or name, unsupported_mode, conflicting_settings, missing_event, too_many_cases and too_many_values. too_many_values means that the stock of all items on all days is too large to store. Every other code names data that a simulation cannot start with."},
+            "code":{"type":"string","enum":codes,"description":"The first six codes name a wrong setting: invalid_setting for a wrong type, value or name, unsupported_mode, conflicting_settings, missing_event, too_many_cases and too_many_values. too_many_values means that the daily values of all items and work centers are too many to store. Every other code names data that a simulation cannot start with."},
             "field":field("Only for a wrong setting. Place of the value, for example policies[1].capacity_limit_pct or event_variants.late_purchases[0].days.high."),
             "message":field("For a wrong setting, the text continues a sentence that starts with the field."),
             "count":{"type":"integer","minimum":1,"description":"Number of rows with this data. Absent for a wrong setting."}

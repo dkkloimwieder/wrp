@@ -14,7 +14,7 @@ use rust_decimal::Decimal;
 use sched_core::SchedTime;
 use sim_core::calendar::SimClock;
 use sim_core::charts::{
-    Charts, DayRow, LineResult, LineRow, MAX_STOCK_VALUES, SiteDayRow, StockRow,
+    CenterRow, Charts, DayRow, LineResult, LineRow, MAX_DAILY_VALUES, SiteDayRow, StockRow,
 };
 use sim_core::engine::RandomEvents;
 use sim_core::fixture::{date, sale, settings};
@@ -23,7 +23,7 @@ use sim_core::ledger::Ledger;
 use sim_core::matrix::matrix;
 use sim_core::planner::NoWatch;
 use sim_core::random::Trial;
-use sim_core::result::{SimulationResult, TrialValues, round_stored, validate};
+use sim_core::result::{SimulationResult, TrialValues, round_stored, validate, work_center_hours};
 use sim_core::runner::{NoRunWatch, run};
 use sim_core::settings::{Condition, FaultCode};
 use sim_core::world::{OpenSale, Opening, Sale};
@@ -219,12 +219,40 @@ fn check_items(items: &[&StockRow], sites: &[&SiteDayRow], trials: usize, trial:
     }
 }
 
+/// The days of the work centers add up to the hours and the load of the report.
+fn check_centers(centers: &[&CenterRow], trials: usize, trial: usize, values: &TrialValues) {
+    assert_eq!(centers.len(), values.work_centers.len());
+    let hours = |seconds: u64| Decimal::from(seconds) / Decimal::from(3_600);
+    let of_trial = |list: &[u64]| hours(list.iter().skip(trial).step_by(trials).sum());
+    let mut stops = Decimal::ZERO;
+    for (row, stored) in centers.iter().zip(&values.work_centers) {
+        let sums = work_center_hours(
+            row.work_center_id.clone(),
+            of_trial(&row.setup_seconds),
+            of_trial(&row.run_seconds),
+            of_trial(&row.stop_seconds),
+            hours(row.open_seconds.iter().sum()),
+        );
+        assert_eq!(sums, *stored);
+        stops += of_trial(&row.stop_once_seconds);
+        for (standard, run) in row.standard_seconds.iter().zip(&row.run_seconds) {
+            assert_eq!(standard.is_zero(), *run == 0);
+        }
+    }
+    let run: Decimal = centers.iter().map(|row| of_trial(&row.run_seconds)).sum();
+    let limit = decimal("0.0000000001");
+    assert_close(run, values.run_hours, limit, "run hours");
+    // A station of two work centers stops only once.
+    assert_close(stops, values.stop_hours, limit, "stop hours");
+}
+
 fn check(result: &SimulationResult) {
     let Charts {
         days,
         site_days,
         lines,
         item_stock,
+        centers,
     } = &result.charts;
     for row in &result.cases {
         let case = row.case.numbers();
@@ -245,7 +273,12 @@ fn check(result: &SimulationResult) {
             .iter()
             .filter(|r| of_case(r.policy_number, r.condition_number));
         let sites: Vec<_> = sites.collect();
+        let centers = centers
+            .iter()
+            .filter(|r| of_case(r.policy_number, r.condition_number));
+        let centers: Vec<_> = centers.collect();
         for (trial, values) in row.trials().iter().enumerate() {
+            check_centers(&centers, row.trials().len(), trial, values);
             check_days(&days, trial, values);
             check_sites(&sites, &days, trial, values);
             check_lines(&lines, trial, values);
@@ -257,6 +290,8 @@ fn check(result: &SimulationResult) {
 #[test]
 fn days_lines_and_items_agree_with_the_report() {
     let (mut late, mut open, mut stock) = (0, 0, Decimal::ZERO);
+    let (mut setup, mut stops, mut slower, mut faster) = (Decimal::ZERO, Decimal::ZERO, 0, 0);
+    let mut scrap = Decimal::ZERO;
     let (mut output, mut shipped, mut most_sites) = (Decimal::ZERO, Decimal::ZERO, 0);
     for seed in 0..12 {
         let data = start(&plant(seed).0);
@@ -272,10 +307,43 @@ fn days_lines_and_items_agree_with_the_report() {
             open += trial.lines_not_shipped;
             stock += trial.stock_value_avg;
             output += trial.output_standard_cost;
+            setup += trial.setup_hours;
+            stops += trial.stop_hours;
+            scrap += trial.scrapped_value.unwrap();
+        }
+        for row in &result.charts.centers {
+            for (standard, run) in row.standard_seconds.iter().zip(&row.run_seconds) {
+                slower += u32::from(*standard < Decimal::from(*run));
+                faster += u32::from(*standard > Decimal::from(*run));
+            }
         }
     }
     assert!(most_sites > 1 && output > units(1_000) && shipped > units(1_000));
     assert!(late > 20 && open > 20 && stock > units(1_000));
+    assert!(setup > units(100) && stops > units(100) && scrap > units(100));
+    assert!(slower > 100 && faster > 100, "{slower} {faster}");
+}
+
+#[test]
+fn without_random_run_times_the_work_has_the_planned_speed() {
+    let mut runs = 0;
+    for seed in 0..6 {
+        let plant = plant(seed).0;
+        let mut data = start(&plant);
+        let settings = &mut data.settings;
+        // Stops, setup times, scrap and missing parts stay.
+        settings.event_variants.run_time_pct.clear();
+        settings.conditions = matrix(&[Condition::new("today")], &settings.event_variants);
+        let data = plant.start(settings.clone(), plant.costs(settings));
+        let result = checked(&data);
+        check(&result);
+        for row in &result.charts.centers {
+            let run = row.run_seconds.iter().copied().map(Decimal::from);
+            assert_eq!(row.standard_seconds, run.collect::<Vec<_>>());
+            runs += row.run_seconds.iter().filter(|run| **run > 0).count();
+        }
+    }
+    assert!(runs > 100, "{runs}");
 }
 
 #[test]
@@ -370,6 +438,7 @@ fn extra_days_change_only_the_results_of_the_lines() {
         assert_eq!(with.charts.days, without.charts.days, "plant {seed}");
         assert_eq!(with.charts.site_days, without.charts.site_days);
         assert_eq!(with.charts.item_stock, without.charts.item_stock);
+        assert_eq!(with.charts.centers, without.charts.centers);
 
         assert_eq!(with.charts.lines.len(), without.charts.lines.len());
         for (after, before) in with.charts.lines.iter().zip(&without.charts.lines) {
@@ -419,7 +488,11 @@ fn every_condition_has_its_own_rows() {
         for row in &mut charts.lines {
             row.condition_number = 1;
         }
+        charts.centers.retain(|row| row.condition_number == number);
         for row in &mut charts.item_stock {
+            row.condition_number = 1;
+        }
+        for row in &mut charts.centers {
             row.condition_number = 1;
         }
         assert!(charts == one.charts, "{name}");
@@ -539,11 +612,11 @@ fn with_policies(mut data: StartData, count: usize) -> StartData {
 }
 
 #[test]
-fn a_run_with_too_much_daily_stock_cannot_start() {
+fn a_run_with_too_many_daily_values_cannot_start() {
     // A run of a normal size always fits: item-sites, days, policies and trials.
-    const { assert!(500 * 180 * 8 * 20 <= MAX_STOCK_VALUES) };
+    const { assert!(500 * 180 * 8 * 20 <= MAX_DAILY_VALUES) };
     // One item has 7 days * 50 policies * 1000 trials = 350000 values.
-    let largest = MAX_STOCK_VALUES / 350_000;
+    let largest = MAX_DAILY_VALUES / 350_000;
     let run = |items: usize| {
         let mut data = with_policies(sold_items(&vec![1; items]), 50);
         data.settings.trials = 1_000;
@@ -563,8 +636,8 @@ fn a_run_with_too_much_daily_stock_cannot_start() {
     );
     assert_eq!(
         fault.message,
-        "gives 115 items at sites * 7 days * 50 cases * 1000 trials = 40250000 values of the \
-         daily stock. The limit is 40000000. Reduce the trials, the days, the policies or the \
+        "gives (115 items at sites + 0 work centers) * 7 days * 50 cases * 1000 trials = 40250000 \
+         daily values. The limit is 40000000. Reduce the trials, the days, the policies or the \
          conditions."
     );
 }

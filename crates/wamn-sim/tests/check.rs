@@ -1244,6 +1244,7 @@ async fn each_combination_of_the_event_variants_is_a_condition(pool: PgPool) -> 
         "sim_site_daily",
         "sim_line_result",
         "sim_item_daily",
+        "sim_center_daily",
     ] {
         let sql =
             format!("SELECT DISTINCT policy_number, condition_number FROM {table} ORDER BY 1, 2");
@@ -1278,7 +1279,7 @@ async fn each_combination_of_the_event_variants_is_a_condition(pool: PgPool) -> 
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_run_with_too_much_daily_stock_cannot_start(pool: PgPool) -> TestResult {
+async fn a_run_with_too_many_daily_values_cannot_start(pool: PgPool) -> TestResult {
     let f = Factory::new(&pool, "UTC").await?;
     f.demand().await?;
     let mut settings = document(90);
@@ -1291,11 +1292,14 @@ async fn a_run_with_too_much_daily_stock_cannot_start(pool: PgPool) -> TestResul
     )
     .fetch_one(&pool)
     .await?;
+    let centers: i64 = sqlx::query_scalar("SELECT count(*) FROM work_center")
+        .fetch_one(&pool)
+        .await?;
     let message = format!(
-        "gives {places} items at sites * 90 days * 50 cases * 1000 trials = {} values of the \
-         daily stock. The limit is 40000000. Reduce the trials, the days, the policies or the \
-         conditions.",
-        places * 4_500_000
+        "gives ({places} items at sites + {centers} work centers) * 90 days * 50 cases * 1000 \
+         trials = {} daily values. The limit is 40000000. Reduce the trials, the days, the \
+         policies or the conditions.",
+        (places + centers) * 4_500_000
     );
     let answer = check_settings(&pool, &settings).await?;
     assert!(!answer.can_start);

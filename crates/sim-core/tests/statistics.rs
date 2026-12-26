@@ -11,13 +11,15 @@ use rust_decimal::Decimal;
 use sched_core::{LocalDay, SchedTime, TimeInterval};
 use sim_core::basis::{CostBasis, Period};
 use sim_core::calendar::{ClockDay, SimClock};
-use sim_core::charts::{ChartInput, ChartPlan, Charts, DayValues, LineResult, StockValues};
+use sim_core::charts::{
+    CenterValues, ChartInput, ChartPlan, Charts, DayValues, LineResult, StockValues,
+};
 use sim_core::fixture::{DAY_S, clock, date, sale, settings};
-use sim_core::ids::SupplyKey;
+use sim_core::ids::{JobId, SupplyKey};
 use sim_core::input::Case;
 use sim_core::ledger::TrialResult;
 use sim_core::result::{CaseTrials, SimulationResult, TrialValues, validate, work_center_hours};
-use sim_core::world::OpenSale;
+use sim_core::world::{OpenSale, OperationRun, OperationStatus, World};
 
 /// A report accepts these values.
 #[track_caller]
@@ -262,6 +264,19 @@ fn row_33_a_pooled_lot_saves_a_setup_and_costs_stock() {
     }
 }
 
+/// Sets the seconds that a running operation needs at the planned speed.
+fn plan_run(world: &mut World, job: JobId, operation: usize, standard_run_s: u64) {
+    let status = &world.jobs()[&job].operations[operation].status;
+    let OperationStatus::Running(run) = status else {
+        unreachable!("operation {operation} runs")
+    };
+    let run = OperationRun {
+        standard_run_s,
+        ..run.clone()
+    };
+    world.change_run(job, operation, run);
+}
+
 #[test]
 fn hours_and_load_stop_at_both_ends() {
     let mut c = Catalog::new();
@@ -286,7 +301,16 @@ fn hours_and_load_stop_at_both_ends() {
     // Days 1 and 2 count.
     let (basis, clock) = c.basis(1, 2);
     let stations = ["Cut", "Cut 2", "Weld", "Idle"];
-    let mut factory = Factory::new(&basis, &[(&p, "9")], Vec::new(), Vec::new(), &stations);
+    let mut plan = chart_plan(&basis, &clock, &[]);
+    let stock = [(&p, "9")];
+    let mut factory = Factory::with_charts(
+        &basis,
+        Some(&plan),
+        &stock,
+        Vec::new(),
+        Vec::new(),
+        &stations,
+    );
     let work = |setup: u64, run: u64| [("Cut", setup, run), ("Weld", 0, 48 * 3600)];
     // Setup from 21 to 25 o'clock and run until 30 o'clock.
     factory.at(21 * HOUR);
@@ -300,11 +324,14 @@ fn hours_and_load_stop_at_both_ends() {
     };
     let id = factory.open_job(&job, "1");
     let end = factory.start(id, 0, first[0]);
+    // At the planned speed, the first operation needs 10 hours and the second one 24.
+    plan_run(&mut factory.world, id, 0, 10 * 3600);
     factory.at(end);
     factory.end(id, 0);
     // The second operation still runs at the end.
     factory.at(DAY_S + 12 * HOUR);
     factory.start(id, 1, first[1]);
+    plan_run(&mut factory.world, id, 1, 24 * 3600);
     // The repair ends after the run.
     factory.at(2 * DAY_S + 22 * HOUR);
     let until = SchedTime(3 * DAY_S + HOUR);
@@ -313,7 +340,29 @@ fn hours_and_load_stop_at_both_ends() {
         .stop_station(&mut factory.world, &station("Cut 2"), until);
     let down = factory.world.stations()[&station("Cut 2")].down_until;
     assert_eq!(down, Some(until));
-    let values = factory.finish(&clock).values;
+    let TrialResult { values, charts, .. } = factory.finish(&clock);
+    let day = |setup: u64, run: u64, standard: i64, stop: u64, once: u64| CenterValues {
+        setup_seconds: setup * 3600,
+        run_seconds: run * 3600,
+        standard_seconds: (standard * HOUR).into(),
+        stop_seconds: stop * 3600,
+        stop_once_seconds: once * 3600,
+    };
+    // Cut, Idle and Weld, two days each. The second operation has 12 hours of its 48 on the
+    // first day and 24 on the second one, so these days have 6 and 12 of its 24 planned hours.
+    let expected = [
+        day(1, 5, 10, 0, 0),
+        day(0, 0, 0, 2, 2),
+        day(0, 0, 0, 0, 0),
+        day(0, 0, 0, 0, 0),
+        day(0, 12, 6, 0, 0),
+        day(0, 24, 12, 2, 0),
+    ];
+    assert_eq!(charts.centers, expected);
+    let rows = plan.take_rows(&basis).remove(0).centers;
+    let open: Vec<_> = rows.iter().map(|row| &*row.open_seconds).collect();
+    assert_eq!(open, [[16 * 3600; 2], [0; 2], [32 * 3600; 2]]);
+    assert!(rows.iter().all(|row| row.first_day == date(1)));
     assert_eq!((values.setup_hours, values.run_hours), (d("1"), d("41")));
     // Both work centers of the station lose the time, but it stops only once.
     assert_eq!(values.stop_hours, d("2"));

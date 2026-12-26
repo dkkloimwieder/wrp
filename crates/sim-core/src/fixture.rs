@@ -222,6 +222,7 @@ pub fn run(station: Option<&str>, start_at: SchedTime, end_at: SchedTime) -> Ope
         end_at,
         setup_s: 0,
         run_s: end_at.0.abs_diff(start_at.0),
+        standard_run_s: end_at.0.abs_diff(start_at.0),
         segments: segments.into_iter().collect(),
     }
 }

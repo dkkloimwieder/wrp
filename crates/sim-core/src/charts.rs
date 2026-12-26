@@ -1,28 +1,28 @@
-//! Values of each day, sales line and item for charts.
+//! Values of each day, sales line, item and work center for charts.
 //!
 //! A [ChartPlan] says before the first trial what every trial records. The
 //! rows have one value for each trial, in the order of the trials. So a reader
 //! can calculate each statistic from the trials and never from another
 //! statistic. Fixed limits keep the rows and the memory small. Above most of them, the
-//! run has fewer charts. But every run has the stock of every item on every day, so a run
-//! with too much of it cannot start.
+//! run has fewer charts. But every run has the stock of every item and the hours of every
+//! work center on every day, so a run with too many of these values cannot start.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use chrono::NaiveDate;
 use mrp_core::ExtKey;
 use rust_decimal::Decimal;
-use sched_core::SchedTime;
+use sched_core::{BookingPhase, SchedTime, TimeInterval};
 use serde::Serialize;
 
-use crate::basis::{CostBasis, Period, Place, per, plus, times};
+use crate::basis::{CostBasis, Period, Place, WorkCenter, per, plus, times};
 use crate::calendar::SimClock;
 use crate::input::Case;
 use crate::result::round_stored;
 use crate::settings::{FaultCode, SettingFault};
 use crate::stats::{Holdings, LineEnd};
 use crate::stock::add;
-use crate::world::OpenSale;
+use crate::world::{OpenSale, OperationRun, WorkSegment};
 use crate::{SimError, error};
 
 /// Most rows of [Charts::days].
@@ -37,12 +37,12 @@ const MAX_SITE_VALUES: usize = 300_000;
 const MAX_LINE_ROWS: usize = 100_000;
 /// Most results of a sales line in all cases and trials.
 const MAX_LINE_VALUES: usize = 4_000_000;
-/// Most values of [Charts::item_stock]: item-sites * days * cases * trials.
+/// Most values of [Charts::item_stock] and [Charts::centers] together.
 ///
-/// One value needs 20 bytes of memory until the end of the run. So the largest run needs
-/// 800 MB for them. 10,000 items at one site with 90 days, 2 policies and 20 trials have
-/// 36 million values.
-pub const MAX_STOCK_VALUES: usize = 40_000_000;
+/// This is (items at sites + work centers) * days * cases * trials. A value of an item needs
+/// 20 bytes of memory until the end of the run, so the largest run needs 800 MB. 10,000 items
+/// at one site with 90 days, 2 policies and 20 trials have 36 million values.
+pub const MAX_DAILY_VALUES: usize = 40_000_000;
 
 /// The order and the customer of a sales line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +67,8 @@ pub struct Charts {
     pub lines: Vec<LineRow>,
     /// One row for each case, item and site, also for an item without stock.
     pub item_stock: Vec<StockRow>,
+    /// One row for each case and work center.
+    pub centers: Vec<CenterRow>,
 }
 
 /// Values of one day in one case, with one element for each trial.
@@ -200,6 +202,41 @@ pub struct StockRow {
     pub empty_seconds: Vec<u32>,
 }
 
+/// Seconds of work of one work center on every counted day of one case.
+///
+/// The lists have the order of [StockRow]. A reader calculates each percent from sums of
+/// seconds and never from other percents. The field names are the column names of
+/// `sim_center_daily`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CenterRow {
+    /// The number of the policy, from 1.
+    pub policy_number: u32,
+    /// The number of the condition, from 1.
+    pub condition_number: u32,
+    /// The work center.
+    pub work_center_id: ExtKey,
+    /// The first counted day. The other days follow without a gap.
+    pub first_day: NaiveDate,
+    /// Open seconds of all its stations on each day, the same in every trial.
+    pub open_seconds: Vec<u64>,
+    /// Setup.
+    pub setup_seconds: Vec<u64>,
+    /// Production.
+    pub run_seconds: Vec<u64>,
+    /// Production without random run times, for all units that the operations worked on.
+    ///
+    /// Units that became scrap also count. An operation on several days gives each of them the
+    /// same share of this time and of its run time.
+    pub standard_seconds: Vec<Decimal>,
+    /// Stops of its stations.
+    pub stop_seconds: Vec<u64>,
+    /// The part of the stops that no earlier work center has.
+    ///
+    /// Several work centers can share a station. The sum of this value over all work centers
+    /// counts each stop once.
+    pub stop_once_seconds: Vec<u64>,
+}
+
 /// What one trial recorded, in the order of the rows of its case.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrialCharts {
@@ -211,6 +248,8 @@ pub struct TrialCharts {
     pub lines: Vec<LineResult>,
     /// The days of one item and site after those of the other.
     pub item_stock: Vec<StockValues>,
+    /// The days of one work center after those of the other.
+    pub centers: Vec<CenterValues>,
 }
 
 /// Values of one day in one trial. The names are those of [DayRow].
@@ -244,6 +283,17 @@ pub struct SiteDayValues {
 pub struct StockValues {
     pub unit_seconds: Decimal,
     pub empty_seconds: u32,
+}
+
+/// Seconds of one work center on one day and trial. The names are those of [CenterRow].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(missing_docs, reason = "CenterRow explains the same names")]
+pub struct CenterValues {
+    pub setup_seconds: u64,
+    pub run_seconds: u64,
+    pub standard_seconds: Decimal,
+    pub stop_seconds: u64,
+    pub stop_once_seconds: u64,
 }
 
 /// Start data that decides what a run records.
@@ -296,15 +346,16 @@ fn seconds(from: SchedTime, until: SchedTime) -> Result<u32, SimError> {
 }
 
 impl ChartPlan {
-    /// Chooses the days, sites and sales lines within the limits, and every item.
+    /// Chooses the days, sites and sales lines within the limits, every item and every work
+    /// center.
     ///
     /// Above a limit of the days, the sites or the sales lines, the plan has only a warning
     /// and never builds the rows.
     ///
     /// # Errors
     ///
-    /// Returns invalid settings if the stock of all items has more than
-    /// [MAX_STOCK_VALUES] values, and invalid start data if a recorded sales line has no
+    /// Returns invalid settings if the items and the work centers have more than
+    /// [MAX_DAILY_VALUES] values, and invalid start data if a recorded sales line has no
     /// owner. Also fails if the clock does not contain the counted days or if a sum is too
     /// large.
     pub fn new(input: &ChartInput<'_>) -> Result<Self, SimError> {
@@ -325,7 +376,7 @@ impl ChartPlan {
             warnings: Vec::new(),
         };
         plan.cut(input.clock)?;
-        check_stock(input.basis.places().len(), plan.days.len(), cases, trials)?;
+        check_values(input.basis, plan.days.len(), cases, trials)?;
 
         // Count first. The rows of many cases need much memory.
         let rows = input.cases.iter().map(|(_, sales)| {
@@ -446,6 +497,7 @@ impl ChartPlan {
     fn rows(&self, basis: &CostBasis, case: Case, mut lines: Vec<LineRow>) -> Charts {
         let (policy_number, condition_number) = case.numbers();
         let empty = || vec![Decimal::ZERO; self.trials];
+        let values = self.days.len() * self.trials;
         let days = self.days.iter().filter(|_| self.has_days);
         let days = days.map(|day| DayRow {
             policy_number,
@@ -475,10 +527,24 @@ impl ChartPlan {
                 shipped_value: empty(),
             })
         });
+        let zero = || vec![0; values];
+        let centers = self.days.first().into_iter().flat_map(|first| {
+            basis.work_centers().iter().map(move |center| CenterRow {
+                policy_number,
+                condition_number,
+                work_center_id: center.id.clone(),
+                first_day: first.date,
+                open_seconds: self.open_seconds(center),
+                setup_seconds: zero(),
+                run_seconds: zero(),
+                standard_seconds: vec![Decimal::ZERO; values],
+                stop_seconds: zero(),
+                stop_once_seconds: zero(),
+            })
+        });
         for line in &mut lines {
             line.results = vec![LineResult::Shipped { days_late: 0 }; self.trials];
         }
-        let values = self.days.len() * self.trials;
         let item_stock = self.days.first().into_iter().flat_map(|first| {
             basis.places().iter().map(move |place| StockRow {
                 policy_number,
@@ -497,15 +563,47 @@ impl ChartPlan {
             site_days: site_days.collect(),
             lines,
             item_stock: item_stock.collect(),
+            centers: centers.collect(),
         }
+    }
+
+    fn open_seconds(&self, center: &WorkCenter) -> Vec<u64> {
+        let mut days = vec![0; self.days.len()];
+        for span in &center.open {
+            for (day, seconds) in self.by_day(*span) {
+                days[day] += seconds;
+            }
+        }
+        days
+    }
+
+    /// Cuts the counted part of an interval at each midnight.
+    ///
+    /// Returns the number of each day with its seconds.
+    fn by_day(&self, span: TimeInterval) -> impl Iterator<Item = (usize, u64)> {
+        let mut from = span.start_at.max(self.period.counted_from());
+        let first = self.day_ends.partition_point(|end| *end <= from);
+        let ends = self.day_ends.iter().enumerate().skip(first);
+        ends.map_while(move |(day, end)| {
+            let until = span.end_at.min(*end);
+            let seconds = (from < until).then(|| until.0.abs_diff(from.0))?;
+            from = until;
+            Some((day, seconds))
+        })
     }
 }
 
-/// Refuses a run whose stock of all items is too large to store.
-fn check_stock(places: usize, days: usize, cases: usize, trials: usize) -> Result<(), SimError> {
-    let factors = [places, days, cases, trials];
+/// Refuses a run whose daily values of items and work centers are too many to store.
+fn check_values(
+    basis: &CostBasis,
+    days: usize,
+    cases: usize,
+    trials: usize,
+) -> Result<(), SimError> {
+    let (items, centers) = (basis.places().len(), basis.work_centers().len());
+    let factors = [items + centers, days, cases, trials];
     let values = factors.into_iter().fold(1, usize::saturating_mul);
-    if values <= MAX_STOCK_VALUES {
+    if values <= MAX_DAILY_VALUES {
         return Ok(());
     }
     // The path names the value that can correct the fault.
@@ -514,7 +612,7 @@ fn check_stock(places: usize, days: usize, cases: usize, trials: usize) -> Resul
         code: FaultCode::TooManyValues,
         field: field.to_owned(),
         message: format!(
-            "gives {places} items at sites * {days} days * {cases} cases * {trials} trials = {values} values of the daily stock. The limit is {MAX_STOCK_VALUES}. Reduce the trials, the days, the policies or the conditions."
+            "gives ({items} items at sites + {centers} work centers) * {days} days * {cases} cases * {trials} trials = {values} daily values. The limit is {MAX_DAILY_VALUES}. Reduce the trials, the days, the policies or the conditions."
         ),
     }]))
 }
@@ -588,15 +686,17 @@ impl Charts {
                 self.days.len(),
                 self.site_days.len(),
                 self.lines.len(),
-                self.item_stock.iter().map(|row| row.seconds.len()).sum()
+                self.item_stock.iter().map(|row| row.seconds.len()).sum(),
+                self.centers.iter().map(|row| row.open_seconds.len()).sum()
             ),
             (
                 values.days.len(),
                 values.site_days.len(),
                 values.lines.len(),
-                values.item_stock.len()
+                values.item_stock.len(),
+                values.centers.len()
             ),
-            "trial {} recorded other days, sites, lines or items than the plan",
+            "trial {} recorded other days, sites, lines, items or work centers than the plan",
             trial + 1
         );
         for (row, day) in self.days.iter_mut().zip(values.days) {
@@ -619,6 +719,7 @@ impl Charts {
         for (row, result) in self.lines.iter_mut().zip(values.lines) {
             row.results[trial] = result;
         }
+        self.record_centers(trial, values.centers);
         let mut values = values.item_stock.into_iter();
         for row in &mut self.item_stock {
             let days = row.seconds.len();
@@ -631,12 +732,30 @@ impl Charts {
         }
     }
 
+    /// Writes the seconds of the work centers into the place of their trial.
+    fn record_centers(&mut self, trial: usize, values: Vec<CenterValues>) {
+        let mut values = values.into_iter();
+        for row in &mut self.centers {
+            let days = row.open_seconds.len();
+            let trials = row.run_seconds.len() / days;
+            for (day, values) in values.by_ref().take(days).enumerate() {
+                let place = day * trials + trial;
+                row.setup_seconds[place] = values.setup_seconds;
+                row.run_seconds[place] = values.run_seconds;
+                row.standard_seconds[place] = round_stored(values.standard_seconds).normalize();
+                row.stop_seconds[place] = values.stop_seconds;
+                row.stop_once_seconds[place] = values.stop_once_seconds;
+            }
+        }
+    }
+
     /// Adds the rows of the next case.
     pub(crate) fn append(&mut self, mut other: Self) {
         self.days.append(&mut other.days);
         self.site_days.append(&mut other.site_days);
         self.lines.append(&mut other.lines);
         self.item_stock.append(&mut other.item_stock);
+        self.centers.append(&mut other.centers);
     }
 }
 
@@ -700,12 +819,15 @@ pub(crate) struct Recorder<'a> {
     items: Vec<Cursor>,
     // The days of one place after those of the other.
     stock: Vec<StockValues>,
+    // The days of one work center of the basis after those of the other.
+    centers: Vec<CenterValues>,
     sites: Vec<SiteTrack>,
 }
 
 impl<'a> Recorder<'a> {
-    /// Starts a trial with this number of places in the basis.
-    pub(crate) fn new(plan: &'a ChartPlan, places: usize) -> Self {
+    pub(crate) fn new(plan: &'a ChartPlan, basis: &CostBasis) -> Self {
+        let places = basis.places().len();
+        let centers = basis.work_centers().len();
         let site = |_: &ExtKey| SiteTrack {
             cursor: Cursor::START,
             value: Decimal::ZERO,
@@ -715,6 +837,7 @@ impl<'a> Recorder<'a> {
             plan,
             items: vec![Cursor::START; places],
             stock: vec![StockValues::default(); places * plan.days.len()],
+            centers: vec![CenterValues::default(); centers * plan.days.len()],
             sites: plan.sites.iter().map(site).collect(),
         }
     }
@@ -771,6 +894,41 @@ impl<'a> Recorder<'a> {
     fn day_of(&mut self, place: usize, day: usize) -> Option<&mut SiteDayValues> {
         let site = *self.plan.site_of.get(place)?;
         self.sites[site].days.get_mut(day)
+    }
+
+    /// Adds the counted seconds of an operation to the days of its work center.
+    pub(crate) fn work(&mut self, center: usize, run: &OperationRun) -> Result<(), SimError> {
+        let first = center * self.plan.days.len();
+        for WorkSegment { phase, interval } in &run.segments {
+            for (day, seconds) in self.plan.by_day(*interval) {
+                let day = &mut self.centers[first + day];
+                match phase {
+                    BookingPhase::Setup => day.setup_seconds += seconds,
+                    BookingPhase::Run => {
+                        day.run_seconds += seconds;
+                        // Multiply first, so equal times give an exact number.
+                        let share = times(run.standard_run_s.into(), seconds.into())?;
+                        let share = per(share, run.run_s.into())?;
+                        day.standard_seconds = plus(day.standard_seconds, share)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds a repair to the days of all work centers that use the station.
+    pub(crate) fn stop(&mut self, centers: &[usize], repair: TimeInterval) {
+        let first = centers.iter().min();
+        for (day, seconds) in self.plan.by_day(repair) {
+            for center in centers {
+                let day = &mut self.centers[center * self.plan.days.len() + day];
+                day.stop_seconds += seconds;
+                if Some(center) == first {
+                    day.stop_once_seconds += seconds;
+                }
+            }
+        }
     }
 
     /// Adds a completed job: its output, its cost and its difference from the scrap.
@@ -871,6 +1029,7 @@ impl<'a> Recorder<'a> {
             site_days,
             lines,
             item_stock: self.stock,
+            centers: self.centers,
         })
     }
 }

@@ -339,6 +339,7 @@ fn whole_run(
         end_at: window.end_at,
         setup_s: op.base_setup_s,
         run_s,
+        standard_run_s: run_s,
         segments: segments(window.setup, window.run),
     }
 }

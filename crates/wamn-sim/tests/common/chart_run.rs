@@ -7,7 +7,9 @@ use mrp_core::ExtKey;
 use mrp_core::fixture::day;
 use rust_decimal::Decimal;
 use serde_json::json;
-use sim_core::charts::{Charts, DayRow, LineResult, LineRow, SalesLineOwner, SiteDayRow, StockRow};
+use sim_core::charts::{
+    CenterRow, Charts, DayRow, LineResult, LineRow, SalesLineOwner, SiteDayRow, StockRow,
+};
 use sim_core::input::Case;
 use sim_core::result::{CaseTrials, SimulationResult, TrialValues};
 use sim_core::settings::STORED_DATA;
@@ -29,6 +31,8 @@ pub struct ChartRun {
     pub lines: [Uuid; 3],
     pub orders: [Uuid; 2],
     pub customer: Uuid,
+    /// Two work centers that are not in the catalog. They share a station.
+    pub centers: [Uuid; 2],
 }
 
 type Trials = [i64; 5];
@@ -104,6 +108,7 @@ pub async fn store(pool: &PgPool, with_charts: bool) -> TestResult<ChartRun> {
         f.sales_line(orders[1], 1, items[1], 6, 0, 7).await?,
     ];
     let sites = [f.site.id, west.id];
+    let centers = [Uuid::from_u128(1), Uuid::from_u128(2)];
     let line = |policy_number, place: usize, results: [i16; 5]| LineRow {
         policy_number,
         condition_number: 1,
@@ -171,7 +176,42 @@ pub async fn store(pool: &PgPool, with_charts: bool) -> TestResult<ChartRun> {
             site_day(2, 1, date, [[40; 5], [0; 5], [0; 5], [0; 5]]),
         ]
     };
+    // Hours of the first two days. The other days have none, and only the last one is open.
+    let center = |id: Uuid, open: [u64; 3], setup: i64, run: [Trials; 2], standard: [i64; 2]| {
+        let of_days = |first: Trials, second: Trials| {
+            let hours = first.into_iter().chain(second).chain([0; 6 * 5]);
+            hours.map(|hours| u64::try_from(hours * 3_600).unwrap_or_default())
+        };
+        let stop = |first: i64| of_days([first; 5], [0; 5]).collect::<Vec<_>>();
+        let first = id == centers[0];
+        CenterRow {
+            policy_number: 1,
+            condition_number: 1,
+            work_center_id: key(id),
+            first_day: day(0),
+            open_seconds: [open[0], open[1], 0, 0, 0, 0, 0, open[2]]
+                .map(|h| h * 3_600)
+                .to_vec(),
+            setup_seconds: of_days([setup; 5], [0; 5]).collect(),
+            run_seconds: of_days(run[0], run[1]).collect(),
+            standard_seconds: of_days([standard[0]; 5], [standard[1]; 5])
+                .map(Decimal::from)
+                .collect(),
+            stop_seconds: stop(1),
+            stop_once_seconds: stop(i64::from(first)),
+        }
+    };
     let charts = Charts {
+        centers: vec![
+            center(
+                centers[0],
+                [10, 5, 10],
+                1,
+                [[4, 5, 6, 7, 8], [2; 5]],
+                [5, 1],
+            ),
+            center(centers[1], [20, 0, 0], 0, [[10; 5], [0; 5]], [10, 0]),
+        ],
         days: vec![
             day_row(1, 0, 86_400, [10, 20, 30, 40, 50]),
             day_row(1, 1, 43_200, [20; 5]),
@@ -250,5 +290,6 @@ pub async fn store(pool: &PgPool, with_charts: bool) -> TestResult<ChartRun> {
         lines,
         orders,
         customer: f.customer,
+        centers,
     })
 }

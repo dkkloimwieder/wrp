@@ -74,7 +74,7 @@ fn every_key_of_the_registry_is_different_and_can_be_sent() {
             assert!(!text.contains("standard"), "{text}");
         }
     }
-    assert_eq!(METRICS.len(), 45);
+    assert_eq!(METRICS.len(), 47);
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -777,8 +777,11 @@ async fn all_faults_of_a_request_are_in_one_answer(pool: PgPool) -> TestResult {
         (filtered, vec![("unsupported_dimension", "late_class")]),
         (several, vec![("missing_dimension", "policy")]),
         (
-            request("load_pct", "policy", ""),
-            vec![("missing_dimension", "work_center")],
+            request("load_pct", "site", ""),
+            vec![
+                ("unsupported_dimension", "by"),
+                ("missing_dimension", "policy"),
+            ],
         ),
         (
             first(request("item_stock_value", "week", "")),
@@ -899,6 +902,126 @@ async fn a_read_decodes_only_the_values_that_it_needs(pool: PgPool) -> TestResul
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn a_percent_comes_from_the_sums_of_the_hours(pool: PgPool) -> TestResult {
+    let chart = store(&pool, true).await?;
+    let run = chart.run;
+    let [first_center, second] = chart.centers.map(|id| id.to_string());
+    let with = |mut request: MetricRequest, ids: &[Uuid]| {
+        let ids = ids.iter().copied().collect();
+        request.filters.ids.insert(Dimension::WorkCenter, ids);
+        request
+    };
+
+    // The first day has 1 + 4 to 1 + 8 of 10 hours, and the second one 2 of 5.
+    let one = with(
+        first(request("load_pct,efficiency_pct", "day", "min,max,count")),
+        &chart.centers[..1],
+    );
+    let answer = read(&pool, run, &one).await?;
+    let null = json!({"min": null, "max": null, "count": 0});
+    let mut load = vec![
+        json!([{"day": day(0)}, {"min": "50", "max": "90", "count": 5}]),
+        json!([{"day": day(1)}, {"min": "40", "max": "40", "count": 5}]),
+    ];
+    load.extend((2..7).map(|offset| json!([{"day": day(offset)}, null])));
+    // This day is open without work. The days before it are closed.
+    load.push(json!([{"day": day(7)}, {"min": "0", "max": "0", "count": 5}]));
+    assert_eq!(values(&answer, "load_pct"), load);
+    let efficiency = values(&answer, "efficiency_pct");
+    // 5 of 4 hours is fast, and 1 of 2 hours is slow. Without run hours nobody knows.
+    assert_eq!(
+        efficiency[..2],
+        [
+            json!([{"day": day(0)}, {"min": "62.5", "max": "125", "count": 5}]),
+            json!([{"day": day(1)}, {"min": "50", "max": "50", "count": 5}]),
+        ]
+    );
+    assert!(efficiency[2..].iter().all(|row| row[1] == null));
+
+    // In the week, trial 1 has 1 + 4 + 2 of 15 hours. The average of both days is 45 percent.
+    // Its efficiency is 6 of 6 hours.
+    let metrics = "load_pct,efficiency_pct,standard_hours,stop_hours";
+    let weeks = with(
+        first(request(metrics, "week,trial", "")),
+        &chart.centers[..1],
+    );
+    let answer = read(&pool, run, &weeks).await?;
+    assert_eq!(
+        answer["rows"][0]["values"],
+        json!({"load_pct": {"value": "46.666667"}, "efficiency_pct": {"value": "100"},
+               "standard_hours": {"value": "6"}, "stop_hours": {"value": "1"}})
+    );
+
+    // Both work centers: 7 + 10 of 35 hours, 16 of 16 hours. Their shared station stops once.
+    let all = first(request(metrics, "week,trial", ""));
+    let answer = read(&pool, run, &all).await?;
+    assert_eq!(
+        answer["rows"][0]["values"],
+        json!({"load_pct": {"value": "48.571429"}, "efficiency_pct": {"value": "100"},
+               "standard_hours": {"value": "16"}, "stop_hours": {"value": "1"}})
+    );
+    let mut each = first(request("stop_hours,run_hours", "work_center,day", "max"));
+    each.filters.day.to = Some(day(0));
+    let answer = read(&pool, run, &each).await?;
+    let row = |center: &str, run: &str| {
+        json!({"by": {"work_center": center, "day": day(0)},
+               "values": {"stop_hours": {"max": "1"}, "run_hours": {"max": run}}})
+    };
+    assert_eq!(
+        answer["rows"],
+        json!([row(&first_center, "8"), row(&second, "10")])
+    );
+    // The new metrics always use the days, also for the complete run.
+    let total = first(request("standard_hours,efficiency_pct", "policy", "max"));
+    let answer = read(&pool, run, &total).await?;
+    assert_eq!(
+        answer["rows"][0]["values"],
+        json!({"standard_hours": {"max": "16"}, "efficiency_pct": {"max": "100"}})
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_old_run_has_the_hours_of_its_work_centers_without_days(pool: PgPool) -> TestResult {
+    let run = store(&pool, true).await?.run;
+    let centers = add_work_centers(&pool, run).await?;
+    let mut total = first(request("load_pct", "trial", ""));
+    let expected = |answer: &Value| {
+        // 11 hours of setup and 2 of run in 200 open hours for the first trial.
+        assert_eq!(answer["rows"][0]["values"]["load_pct"]["value"], "6.5");
+        assert_eq!(answer["total"], 5);
+    };
+    expected(&read(&pool, run, &total).await?);
+    sqlx::raw_sql(
+        "ALTER TABLE sim_center_daily DISABLE TRIGGER USER;
+         DELETE FROM sim_center_daily",
+    )
+    .execute(&pool)
+    .await?;
+    expected(&read(&pool, run, &total).await?);
+    total
+        .filters
+        .ids
+        .insert(Dimension::WorkCenter, [centers[1]].into());
+    let answer = read(&pool, run, &total).await?;
+    assert_eq!(answer["rows"][0]["values"]["load_pct"]["value"], "11");
+
+    let reason = "This run has no hours of work centers by day.";
+    let days = first(request("load_pct,standard_hours", "day", ""));
+    assert_eq!(
+        json!(faults(&pool, run, &days).await?),
+        json!([
+            {"code": "not_recorded", "field": "by", "metric": "load_pct",
+             "message": format!("{reason} Possible are policy, condition, trial, work_center."),
+             "allowed": ["policy", "condition", "trial", "work_center"]},
+            {"code": "not_recorded", "field": "by", "metric": "standard_hours",
+             "message": reason, "allowed": []},
+        ])
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn a_run_without_charts_answers_by_policy_and_trial(pool: PgPool) -> TestResult {
     let run = store(&pool, false).await?.run;
     let list = json!(list_metrics(&pool, Some(run)).await?);
@@ -943,7 +1066,15 @@ async fn a_run_without_charts_answers_by_policy_and_trial(pool: PgPool) -> TestR
         ),
         (
             "setup_hours",
-            json!([["policy", "condition", "trial", "work_center"], true, null]),
+            json!([
+                ["policy", "condition", "trial", "work_center"],
+                true,
+                "This run has no hours of work centers by day."
+            ]),
+        ),
+        (
+            "efficiency_pct",
+            json!([[], false, "This run has no hours of work centers by day."]),
         ),
         (
             "loss_value",
@@ -1026,6 +1157,7 @@ async fn add_conditions(pool: &PgPool, run: Uuid) -> TestResult {
         "sim_site_daily",
         "sim_line_result",
         "sim_item_daily",
+        "sim_center_daily",
     ] {
         let columns: String = sqlx::query_scalar(
             "SELECT string_agg(attname, ', ') FROM pg_attribute

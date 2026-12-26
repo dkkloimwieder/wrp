@@ -60,7 +60,8 @@ async fn all_tables_and_values(pool: PgPool) -> Result {
                                  'sched_sale', 'sched_holder', 'sched_holder_sale',
                                  'sim_run', 'sim_result', 'sim_item_cost',
                                  'sim_daily', 'sim_site_daily', 'sim_line_result',
-                                 'sim_item_stock', 'sim_item_daily', 'sim_case')
+                                 'sim_item_stock', 'sim_item_daily', 'sim_center_daily',
+                                 'sim_case')
          ORDER BY tablename COLLATE \"C\"",
     )
     .fetch_all(&pool)

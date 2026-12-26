@@ -1,9 +1,9 @@
-//! Rows of the four chart tables, written in small documents.
+//! Rows of the chart tables, written in small documents.
 
 use rust_decimal::Decimal;
 use serde::Serialize;
 use serde::ser::{SerializeSeq, Serializer};
-use sim_core::charts::{Charts, DayRow, LineResult, LineRow, SiteDayRow, StockRow};
+use sim_core::charts::{CenterRow, Charts, DayRow, LineResult, LineRow, SiteDayRow, StockRow};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -21,6 +21,8 @@ const DAY_COLUMNS: usize = 8;
 const SITE_COLUMNS: usize = 5;
 /// The columns of an item that have a value for each day and trial.
 const STOCK_COLUMNS: usize = 2;
+/// The columns of a work center that have a value for each day and trial.
+const CENTER_COLUMNS: usize = 5;
 
 // The keys of each row are the column names of its table.
 #[derive(Serialize)]
@@ -110,6 +112,9 @@ pub(crate) fn check_ids(charts: &Charts) -> Result<(), Error> {
         check_id("item_id", &row.item_id.0)?;
         check_id("site_location_id", &row.site_location_id.0)?;
     }
+    for row in &charts.centers {
+        check_id("work_center_id", &row.work_center_id.0)?;
+    }
     for row in &charts.item_stock {
         check_id("item_id", &row.item_id.0)?;
         check_id("site_location_id", &row.site_location_id.0)?;
@@ -129,6 +134,7 @@ pub(crate) async fn insert(
         site_days,
         lines,
         item_stock,
+        centers,
     } = charts;
     let values = |row: &DayRow| row.stock_value.len() * DAY_COLUMNS;
     let sql = "INSERT INTO sim_daily
@@ -145,7 +151,11 @@ pub(crate) async fn insert(
     let values = |row: &StockRow| row.seconds.len() + row.unit_seconds.len() * STOCK_COLUMNS;
     let sql = "INSERT INTO sim_item_daily
                SELECT * FROM jsonb_populate_recordset(NULL::sim_item_daily, $1::text::jsonb)";
-    insert_rows(db, run, sql, item_stock, values, |row| row).await
+    insert_rows(db, run, sql, item_stock, values, |row| row).await?;
+    let values = |row: &CenterRow| row.open_seconds.len() + row.run_seconds.len() * CENTER_COLUMNS;
+    let sql = "INSERT INTO sim_center_daily
+               SELECT * FROM jsonb_populate_recordset(NULL::sim_center_daily, $1::text::jsonb)";
+    insert_rows(db, run, sql, centers, values, |row| row).await
 }
 
 async fn insert_rows<'a, T, R: Serialize>(

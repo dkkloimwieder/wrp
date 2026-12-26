@@ -1752,6 +1752,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             end_at: now,
             setup_s: 0,
             run_s: 0,
+            standard_run_s: 0,
             segments: Vec::new(),
         });
         self.observer
@@ -1775,6 +1776,7 @@ impl<'a, P: Planner> Engine<'a, P> {
     ) -> Result<Option<OperationRun>, SimError> {
         let job = &self.world.jobs()[&id];
         let line = step.line_number;
+        let standard_run_s = run_s;
         let too_long = || error::arithmetic_overflow("number of seconds");
         if let Some(range) = random.setup {
             let key = self.order_key(&job.node, job.count)?;
@@ -1792,6 +1794,10 @@ impl<'a, P: Planner> Engine<'a, P> {
         let real = real.ok_or_else(|| {
             error::outside_clock(format!("the end of the work on station {}", station.key))
         })?;
+        let real = OperationRun {
+            standard_run_s,
+            ..real
+        };
         Ok(self.now_or_later(now, index, real))
     }
 
