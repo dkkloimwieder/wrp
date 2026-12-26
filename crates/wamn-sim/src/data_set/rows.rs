@@ -753,6 +753,13 @@ fn readable(mut error: RowError, row: &Row, known: &Known) -> Option<RowError> {
         known.items.get(item)?;
         error.message = "This item has no stock unit. Give uom.".to_owned();
     }
+    if error.message.starts_with("Unknown ") && error.message.ends_with("_status.") {
+        error.message = if error.table == "inventory" {
+            "Use active, inspection or defective.".to_owned()
+        } else {
+            "Use draft, open, closed or cancelled.".to_owned()
+        };
+    }
     if is_filled && error.field == "number" && error.message == "Duplicate row." {
         let header = LINES.iter().find(|(_, line, ..)| *line == error.table);
         if let Some((header, ..)) = header {

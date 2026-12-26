@@ -1133,24 +1133,56 @@ curl -fsS "$api/simulation/table/sim_item_cost?run=$run_id&sort=-cost_difference
 #### Simulate your own orders and stock
 
 A data set has orders and stock that exist only for simulations. It never changes the live tables, and MRP does not see it.
-Upload the rows with the numbers of your items, sites, customers and vendors:
+Upload CSV files with the numbers of your items, sites, customers and vendors. The examples in [examples/data-set](examples/data-set/) fit the [small demo](examples/demo.json). Copy them and replace the rows:
 
-```bash
-curl -s http://127.0.0.1:7820/api/simulation/data-set -H 'Content-Type: application/json' -d '{
-  "name": "ERP export 5 January",
-  "rows": {
-    "sales_order": [{"number": "SO-1001", "customer": "C-20", "site_location": "WEST"}],
-    "sales_order_line": [{"sales_order": "SO-1001", "line_number": 1, "item": "PUMP",
-                          "ordered_quantity": "12", "promised_at": "2026-02-03"}],
-    "purchase_order": [{"number": "PO-77", "vendor": "V-3", "site_location": "WEST"}],
-    "purchase_order_line": [{"purchase_order": "PO-77", "line_number": 1, "item": "SCREW",
-                             "ordered_quantity": "500", "received_quantity": "200", "promised_at": "2026-01-20"}],
-    "inventory": [{"item": "SCREW", "location": "WEST", "quantity": "740"}]
-  }}'
+`sales.csv`, one line for each order line:
+
+```csv
+sales_order,line_number,customer,site_location,item,ordered_quantity,fulfilled_quantity,promised_at,status
+SO-1001,1,DEMO-C,DC,PUMP,12,4,2026-01-20,open
+SO-1002,1,DEMO-C,DC,PUMP,5,0,2026-02-03,open
+SO-0990,1,DEMO-C,DC,PUMP,8,3,2025-12-15,cancelled
 ```
 
-- The rows have the form of `POST /api/import`. `demand_forecast` and the releases of both order types are possible too. You can omit the type, the status, the subsidiary, the demand pool, the number of a line and the unit.
-- The service stores all rows or none. The answer 422 names the table, the row, the field and the value of each error. Equal errors are one entry with their count.
+`forecasts.csv`, one line for each date:
+
+```csv
+item,site_location,bucket_date,quantity
+PUMP,DC,2026-02-02,10
+PUMP,DC,2026-02-09,10
+```
+
+`purchases.csv`, one line for each order line:
+
+```csv
+purchase_order,line_number,vendor,site_location,item,ordered_quantity,received_quantity,promised_at
+PO-77,1,DEMO-V,PLANT,BEARING,500,200,2026-01-12
+PO-77,2,DEMO-V,PLANT,SHAFT,40,0,2026-01-15
+```
+
+`stock.csv`, one line for each item and site:
+
+```csv
+item,site_location,quantity,status
+PUMP,DC,3,active
+SHAFT,PLANT,25,active
+SHAFT,PLANT,2,inspection
+```
+
+```bash
+cd examples/data-set
+jq -n --arg name "ERP export 5 January" --rawfile sales sales.csv --rawfile forecasts forecasts.csv \
+  --rawfile purchases purchases.csv --rawfile stock stock.csv \
+  '{$name, csv: {$sales, $forecasts, $purchases, $stock}}' |
+  curl -sS -H 'Content-Type: application/json' -d @- http://127.0.0.1:7820/api/simulation/data-set | jq
+```
+
+- You can leave out a file. The order of the columns is free. Use UTF-8, a comma between the columns, a point in decimal numbers and dates such as 2026-02-03.
+- Optional columns: `uom` in each file, `fulfilled_quantity` and `status` in sales, `scenario` in forecasts, `received_quantity`, `requested_at` and `status` in purchases, and `status` in stock. Without `uom`, the quantity is in the stock unit of the item.
+- The status of an order line is `draft`, `open`, `closed` or `cancelled`. The status of stock is `active`, `inspection` or `defective`. An empty status means `open` or `active`. Only open lines and active stock change a plan.
+- The received units of a purchase are a part of the stock file.
+- In place of `csv`, the field `rows` takes the rows in the form of `POST /api/import`: `sales_order`, `sales_order_line`, `demand_forecast`, `purchase_order`, `purchase_order_line`, the releases of both order types and `inventory`. You can omit the type, the status, the subsidiary, the demand pool, the number of a line and the unit.
+- The service stores all rows or none. The answer 422 names the file, the line, the field and the value of each error. Equal errors are one entry with their count.
 - Start a simulation with `"orders_from": "data_set", "orders_data_set": {"id": "..."}`. If the set has stock, the run uses it too. Otherwise the stock is generated. `stock_from` and `stock_data_set` choose another stock.
 - With the orders and the stock of a set, or with live stock, an omitted `warm_up_days` is 0.
 - `GET /api/simulation/data-set` lists the sets. `POST /api/simulation/data-set/delete` with `{"ids": [...]}` deletes them. The simulations keep their results, but a copy of them needs another set.

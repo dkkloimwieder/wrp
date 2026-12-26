@@ -1,5 +1,9 @@
 //! Upload, list and delete of the data sets of simulations.
 
+mod csv;
+
+use std::collections::BTreeMap;
+
 use axum::{
     Json,
     extract::{Query, State},
@@ -9,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_sim::{DataSet, RowFault};
+use wamn_sim::DataSet;
 
 use super::{DEFAULT_LIMIT, MAX_LIMIT, Selection, time};
 use crate::{
@@ -24,20 +28,57 @@ const FAULTS: usize = 500;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Upload {
     name: String,
-    rows: Map<String, Value>,
+    rows: Option<Map<String, Value>>,
+    /// Texts of CSV files by name, in place of the rows.
+    csv: Option<BTreeMap<String, String>>,
 }
 
 /// Stores all rows of a data set, or none if one is wrong.
 pub(crate) async fn post(
     State(pool): State<PgPool>,
-    JsonBody(Upload { name, rows }): JsonBody<Upload>,
+    JsonBody(Upload { name, rows, csv }): JsonBody<Upload>,
 ) -> Result<(StatusCode, Json<Value>), Error> {
-    let set = action(async move { wamn_sim::store_data_set(&pool, &name, rows).await }).await?;
+    let (rows, files) = match (rows, csv) {
+        (Some(rows), None) => (rows, None),
+        (None, Some(files)) => {
+            let mut files = csv::read(&files)?;
+            if !files.faults.is_empty() {
+                return Err(refused(&files.faults));
+            }
+            (std::mem::take(&mut files.document), Some(files))
+        }
+        _ => {
+            return Err(Error::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Send either rows or csv.",
+            ));
+        }
+    };
+    let set = action(async move {
+        let stored = wamn_sim::store_data_set(&pool, &name, rows).await;
+        stored.map_err(|error| {
+            let faults = error.data_set_faults();
+            if faults.is_empty() {
+                return Error::from(error);
+            }
+            let described = faults.iter().map(|fault| match &files {
+                Some(files) => files.describe(fault),
+                None => {
+                    let mut fault = json!(fault);
+                    fault["file"] = Value::Null;
+                    fault["line"] = Value::Null;
+                    fault
+                }
+            });
+            refused(&described.collect::<Vec<_>>())
+        })
+    })
+    .await?;
     Ok((StatusCode::CREATED, Json(answer(&set))))
 }
 
 /// Names each wrong row. Equal faults of several rows are one entry.
-pub(super) fn refused(faults: &[RowFault]) -> Error {
+fn refused(faults: &[Value]) -> Error {
     let noun = if faults.len() == 1 { "error" } else { "errors" };
     let shown = &faults[..faults.len().min(FAULTS)];
     Error::with_details(

@@ -983,20 +983,38 @@ fn upload() -> Value {
         "additionalProperties":{"type":"array","items":{"type":"object","additionalProperties":true}},
         "description":"Rows in the form of POST /api/import, with the numbers of the catalog. At most 50000 in all tables together. These fields can be omitted: type, status, subsidiary, demand_pool, the number of a line, and uom, which is then the stock unit of the item. A time can be a date such as 2026-02-03."
     });
+    let file = |columns: &str, example: &str| json!({"type":"string","description":columns,"examples":[example]});
+    let csv = with_note(
+        nullable(object(
+            json!({
+                "sales":file("Required columns: sales_order, line_number, customer, site_location, item, ordered_quantity, promised_at. Optional: uom, fulfilled_quantity, status. Each line is one order line and repeats the customer and the site of its order.", include_str!("../../../../examples/data-set/sales.csv")),
+                "forecasts":file("Required columns: item, site_location, bucket_date, quantity. Optional: uom, scenario.", include_str!("../../../../examples/data-set/forecasts.csv")),
+                "purchases":file("Required columns: purchase_order, line_number, vendor, site_location, item, ordered_quantity, promised_at. Optional: uom, received_quantity, requested_at, status. Each line is one order line and repeats the vendor and the site of its order.", include_str!("../../../../examples/data-set/purchases.csv")),
+                "stock":file("Required columns: item, site_location, quantity. Optional: uom, status. Several lines of one item and site add up.", include_str!("../../../../examples/data-set/stock.csv"))
+            }),
+            &[],
+        )),
+        "The texts of CSV files with the numbers of the catalog. Use UTF-8, a comma between the columns, a point in decimal numbers and dates such as 2026-02-03. The columns can have any order. The status of an order line is draft, open, closed or cancelled, and that of stock is active, inspection or defective. An empty status means open or active.",
+    );
     let mut post = write(
         "Store orders and stock for simulations.",
         object(
-            json!({"name":{"type":"string","minLength":1,"maxLength":200},"rows":rows}),
-            &["name", "rows"],
+            json!({
+                "name":{"type":"string","minLength":1,"maxLength":200},
+                "rows":nullable(rows),"csv":csv
+            }),
+            &["name"],
         ),
         json!({}),
     );
     post["description"] = json!(
-        "The set is not a part of the live data, and nobody can change it later. The service checks every row against the catalog and stores all of them or none. The body has at most 16 MiB."
+        "The set is not a part of the live data, and nobody can change it later. Send either rows or csv. The service checks every row against the catalog and stores all of them or none. The body has at most 16 MiB."
     );
     let fault = complete(json!({
-        "table":{"type":"string"},
-        "row":{"type":"integer","minimum":0,"description":"Position of the first row with this error in its table, from 0."},
+        "file":nullable(json!({"type":"string","description":"Name of the CSV file. Null for rows."})),
+        "line":nullable(json!({"type":"integer","minimum":1,"description":"Line of the first row with this error in the file, from 1 with the header."})),
+        "table":nullable(json!({"type":"string","description":"Null for an error of the file, for example a missing column."})),
+        "row":nullable(json!({"type":"integer","minimum":0,"description":"Position of the first row with this error in its table, from 0."})),
         "field":{"type":"string"},
         "value":nullable(json!({"type":"string","description":"The wrong value."})),
         "count":{"type":"integer","minimum":1,"description":"Rows with the same error."},

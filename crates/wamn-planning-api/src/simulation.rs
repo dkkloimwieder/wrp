@@ -99,8 +99,6 @@ impl From<wamn_sim::Error> for Error {
         } else if error.is_invalid_metric_request() {
             let faults = error.metric_faults();
             refused("The request has", faults.len(), "error", json!(faults))
-        } else if !error.data_set_faults().is_empty() {
-            data_set::refused(error.data_set_faults())
         } else if error.is_invalid_data_set() {
             let text = error.to_string();
             let text = text.lines().next().unwrap_or_default();

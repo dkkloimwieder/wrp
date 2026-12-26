@@ -1,0 +1,4 @@
+item,site_location,quantity,status
+PUMP,DC,3,active
+SHAFT,PLANT,25,active
+SHAFT,PLANT,2,inspection

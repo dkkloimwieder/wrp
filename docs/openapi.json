@@ -35977,13 +35977,52 @@
         "summary": "List the data sets, the newest first."
       },
       "post": {
-        "description": "The set is not a part of the live data, and nobody can change it later. The service checks every row against the catalog and stores all of them or none. The body has at most 16 MiB.",
+        "description": "The set is not a part of the live data, and nobody can change it later. Send either rows or csv. The service checks every row against the catalog and stores all of them or none. The body has at most 16 MiB.",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
                 "additionalProperties": false,
                 "properties": {
+                  "csv": {
+                    "additionalProperties": false,
+                    "description": "The texts of CSV files with the numbers of the catalog. Use UTF-8, a comma between the columns, a point in decimal numbers and dates such as 2026-02-03. The columns can have any order. The status of an order line is draft, open, closed or cancelled, and that of stock is active, inspection or defective. An empty status means open or active.",
+                    "properties": {
+                      "forecasts": {
+                        "description": "Required columns: item, site_location, bucket_date, quantity. Optional: uom, scenario.",
+                        "examples": [
+                          "item,site_location,bucket_date,quantity\nPUMP,DC,2026-02-02,10\nPUMP,DC,2026-02-09,10\n"
+                        ],
+                        "type": "string"
+                      },
+                      "purchases": {
+                        "description": "Required columns: purchase_order, line_number, vendor, site_location, item, ordered_quantity, promised_at. Optional: uom, received_quantity, requested_at, status. Each line is one order line and repeats the vendor and the site of its order.",
+                        "examples": [
+                          "purchase_order,line_number,vendor,site_location,item,ordered_quantity,received_quantity,promised_at\nPO-77,1,DEMO-V,PLANT,BEARING,500,200,2026-01-12\nPO-77,2,DEMO-V,PLANT,SHAFT,40,0,2026-01-15\n"
+                        ],
+                        "type": "string"
+                      },
+                      "sales": {
+                        "description": "Required columns: sales_order, line_number, customer, site_location, item, ordered_quantity, promised_at. Optional: uom, fulfilled_quantity, status. Each line is one order line and repeats the customer and the site of its order.",
+                        "examples": [
+                          "sales_order,line_number,customer,site_location,item,ordered_quantity,fulfilled_quantity,promised_at,status\nSO-1001,1,DEMO-C,DC,PUMP,12,4,2026-01-20,open\nSO-1002,1,DEMO-C,DC,PUMP,5,0,2026-02-03,open\nSO-0990,1,DEMO-C,DC,PUMP,8,3,2025-12-15,cancelled\n"
+                        ],
+                        "type": "string"
+                      },
+                      "stock": {
+                        "description": "Required columns: item, site_location, quantity. Optional: uom, status. Several lines of one item and site add up.",
+                        "examples": [
+                          "item,site_location,quantity,status\nPUMP,DC,3,active\nSHAFT,PLANT,25,active\nSHAFT,PLANT,2,inspection\n"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
                   "name": {
                     "maxLength": 200,
                     "minLength": 1,
@@ -36010,12 +36049,14 @@
                         "inventory"
                       ]
                     },
-                    "type": "object"
+                    "type": [
+                      "object",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
-                  "name",
-                  "rows"
+                  "name"
                 ],
                 "type": "object"
               }
@@ -36218,16 +36259,38 @@
                           "field": {
                             "type": "string"
                           },
+                          "file": {
+                            "description": "Name of the CSV file. Null for rows.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "line": {
+                            "description": "Line of the first row with this error in the file, from 1 with the header.",
+                            "minimum": 1,
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
                           "message": {
                             "type": "string"
                           },
                           "row": {
                             "description": "Position of the first row with this error in its table, from 0.",
                             "minimum": 0,
-                            "type": "integer"
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
                           },
                           "table": {
-                            "type": "string"
+                            "description": "Null for an error of the file, for example a missing column.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
                           },
                           "value": {
                             "description": "The wrong value.",
@@ -36240,6 +36303,8 @@
                         "required": [
                           "count",
                           "field",
+                          "file",
+                          "line",
                           "message",
                           "row",
                           "table",

@@ -113,16 +113,15 @@ struct Source {
     first: Option<usize>,
 }
 
-fn parse(input: &str) -> Result<(Vec<Value>, Vec<Source>), Error> {
+/// Splits a CSV text into its records with the line on which each one starts.
+pub(crate) fn records(input: &str) -> Result<Vec<(usize, StringRecord)>, Error> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
         .from_reader(input.as_bytes());
-    let mut header = StringRecord::new();
+    let mut records = Vec::new();
     let mut record = StringRecord::new();
-    let mut rows = Vec::new();
-    let mut sources = Vec::new();
     let mut start = 0;
     let mut line = 1;
     // The reader reports positions before blank lines and the LF in CRLF.
@@ -142,42 +141,48 @@ fn parse(input: &str) -> Result<(Vec<Value>, Vec<Source>), Error> {
             line += 1;
         }
         start = end;
-        if header.is_empty() {
-            check_header(&record, line)?;
-            header = record.clone();
-        } else {
-            if let Some(name) = header.get(record.len()) {
-                return Err(invalid(format!("Missing column '{name}' on line {line}.")));
-            }
-            if record.len() > header.len() {
-                return Err(invalid(format!(
-                    "Extra column after '{}' on line {line}.",
-                    &header[header.len() - 1]
-                )));
-            }
-            let mut row: Value = Value::Object(
-                header
-                    .iter()
-                    .zip(&record)
-                    .map(|(name, value)| (name.to_owned(), Value::from(value)))
-                    .collect(),
-            );
-            if row["scenario"].as_str().unwrap_or_default().is_empty() {
-                row["scenario"] = "baseline".into();
-            }
-            sources.push(Source {
-                line,
-                default_uom: row["uom"].as_str().unwrap_or_default().is_empty(),
-                unknown_item: false,
-                first: None,
-            });
-            rows.push(row);
-        }
+        records.push((line, record.clone()));
     }
-    if header.is_empty() {
+    Ok(records)
+}
+
+fn parse(input: &str) -> Result<(Vec<Value>, Vec<Source>), Error> {
+    let mut records = records(input)?.into_iter();
+    let Some((line, header)) = records.next() else {
         return Err(invalid(
             "Missing CSV header. Include item, site_location, bucket_date and quantity.",
         ));
+    };
+    check_header(&header, line)?;
+    let mut rows = Vec::new();
+    let mut sources = Vec::new();
+    for (line, record) in records {
+        if let Some(name) = header.get(record.len()) {
+            return Err(invalid(format!("Missing column '{name}' on line {line}.")));
+        }
+        if record.len() > header.len() {
+            return Err(invalid(format!(
+                "Extra column after '{}' on line {line}.",
+                &header[header.len() - 1]
+            )));
+        }
+        let mut row: Value = Value::Object(
+            header
+                .iter()
+                .zip(&record)
+                .map(|(name, value)| (name.to_owned(), Value::from(value)))
+                .collect(),
+        );
+        if row["scenario"].as_str().unwrap_or_default().is_empty() {
+            row["scenario"] = "baseline".into();
+        }
+        sources.push(Source {
+            line,
+            default_uom: row["uom"].as_str().unwrap_or_default().is_empty(),
+            unknown_item: false,
+            first: None,
+        });
+        rows.push(row);
     }
     Ok((rows, sources))
 }

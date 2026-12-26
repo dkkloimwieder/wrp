@@ -438,3 +438,234 @@ async fn a_set_has_only_business_numbers(pool: PgPool) -> TestResult {
     assert_eq!(get(&pool, SET).await?["total"], 0);
     Ok(())
 }
+
+const FILES: [(&str, &str); 4] = [
+    (
+        "sales",
+        include_str!("../../../examples/data-set/sales.csv"),
+    ),
+    (
+        "forecasts",
+        include_str!("../../../examples/data-set/forecasts.csv"),
+    ),
+    (
+        "purchases",
+        include_str!("../../../examples/data-set/purchases.csv"),
+    ),
+    (
+        "stock",
+        include_str!("../../../examples/data-set/stock.csv"),
+    ),
+];
+
+/// The example files of the README fit the small demo.
+#[sqlx::test(migrations = "../../migrations")]
+async fn files_give_the_rows_of_the_import(pool: PgPool) -> TestResult {
+    let demo: Value = serde_json::from_str(include_str!("../../../examples/demo.json"))?;
+    call(&pool, "POST", IMPORT, &demo, 200).await?;
+    let mut csv: Value = FILES.into_iter().collect();
+    let set = json!({"name": "files", "csv": csv});
+    let set = call(&pool, "POST", SET, &set, 201).await?;
+    assert_eq!(
+        json!([
+            set["sales_lines"],
+            set["forecast_rows"],
+            set["purchase_lines"],
+            set["stock_rows"]
+        ]),
+        json!([3, 2, 2, 3])
+    );
+    // The shipped units of the cancelled line use up a forecast, so only the units in
+    // inspection change nothing.
+    assert_eq!(set["rows_without_effect"], json!({"inventory": 1}));
+    let document = async |name: &str| -> TestResult<Value> {
+        let sql = "SELECT document::text FROM sim_data_set WHERE name = $1";
+        let text: String = sqlx::query_scalar(sql).bind(name).fetch_one(&pool).await?;
+        Ok(serde_json::from_str(&text)?)
+    };
+    let stored = document("files").await?;
+    assert_eq!(
+        (&stored["purchase_order"], &stored["purchase_order_line"][0]),
+        (
+            &json!([{"number": "PO-77", "vendor": "DEMO-V", "site_location": "PLANT"}]),
+            &json!({"purchase_order": "PO-77", "line_number": 1, "item": "BEARING",
+                    "ordered_quantity": "500", "received_quantity": "200",
+                    "promised_at": "2026-01-12"})
+        )
+    );
+    assert_eq!(
+        stored["inventory"][2],
+        json!({"item": "SHAFT", "location": "PLANT", "quantity": "2", "status": "inspection"})
+    );
+
+    // A file of a spreadsheet has other line ends, a mark at its begin, spaces and empty lines.
+    for text in csv.as_object_mut().context("csv")?.values_mut() {
+        let lines = text.as_str().context("text")?.replace(',', " , ");
+        *text = json!(format!("\u{feff}{},,\r\n", lines.replace('\n', "\r\n")));
+    }
+    let columns = |text: &str| {
+        text.lines()
+            .next()
+            .map_or(0, |line| line.split(',').count())
+    };
+    for (name, text) in FILES {
+        let end = ",".repeat(columns(text) - 1);
+        let own = csv[name]
+            .as_str()
+            .context("text")?
+            .replace("\n,,\r", &format!("\n{end}\r"));
+        csv[name] = json!(own);
+    }
+    let same = json!({"name": "spreadsheet", "csv": csv});
+    call(&pool, "POST", SET, &same, 201).await?;
+    assert_eq!(document("spreadsheet").await?, stored);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_wrong_line_of_a_file_has_its_place(pool: PgPool) -> TestResult {
+    let demo: Value = serde_json::from_str(include_str!("../../../examples/demo.json"))?;
+    call(&pool, "POST", IMPORT, &demo, 200).await?;
+    let faults = async |csv: Value| -> TestResult<Vec<Value>> {
+        let body = json!({"name": "wrong", "csv": csv});
+        let answer = call(&pool, "POST", SET, &body, 422).await?;
+        let faults = answer["errors"].as_array().context("errors")?;
+        Ok(faults
+            .iter()
+            .map(|row| {
+                json!([
+                    row["file"],
+                    row["line"],
+                    row["field"],
+                    row["value"],
+                    row["count"],
+                    row["message"]
+                ])
+            })
+            .collect())
+    };
+    let sales =
+        "sales_order,line_number,customer,site_location,item,ordered_quantity,promised_at,status\n";
+    let found = faults(json!({
+        "sales": format!("{sales}\nS1,1,C-9,DC,PUMP-9,1,2026-02-03,\nS1,2,C-9,DC,PUMP-9,-4,2026-02-03,\n\
+                          S1,2,C-9,DC,PUMP,x,2026-02-03,done\n,1,DEMO-C,DC,PUMP,1,,\n"),
+        "stock": "quantity,item,site_location\n1,PUMP,NOWHERE\n2,SHAFT,PLANT\n"
+    }))
+    .await?;
+    assert_eq!(
+        found,
+        [
+            json!([
+                "stock",
+                2,
+                "site_location",
+                "NOWHERE",
+                1,
+                "Unknown location."
+            ]),
+            json!(["sales", 3, "customer", "C-9", 1, "Unknown customer."]),
+            json!(["sales", 3, "item", "PUMP-9", 2, "Unknown item."]),
+            json!([
+                "sales",
+                4,
+                "ordered_quantity",
+                "-4",
+                1,
+                "The quantity is below 0."
+            ]),
+            json!([
+                "sales",
+                5,
+                "ordered_quantity",
+                "x",
+                1,
+                "Expected a finite number that fits numeric(18,6)."
+            ]),
+            json!([
+                "sales",
+                5,
+                "status",
+                "done",
+                1,
+                "Use draft, open, closed or cancelled."
+            ]),
+            json!([
+                "sales",
+                5,
+                "line_number",
+                "2",
+                1,
+                "Line 2 of S1 is there twice."
+            ]),
+            json!([
+                "sales",
+                6,
+                "promised_at",
+                null,
+                1,
+                "Give promised_at or requested_at."
+            ]),
+            json!(["sales", 6, "sales_order", null, 1, "Missing key field."]),
+        ]
+    );
+    let found = faults(json!({
+        "sales": format!("{sales}S1,1,DEMO-C,DC,PUMP,1,2026-02-03,\nS1,2,C-9,DC,PUMP,1,2026-02-03,\nS2,1\n"),
+        "forecasts": "item,site,bucket_date,quantity,item\n",
+        "purchases": "purchase_order;line_number\n",
+        "stock": "item,site_location,quantity\nPUMP\u{fffd},DC,1\n",
+        "orders": ""
+    }))
+    .await?;
+    assert_eq!(
+        found,
+        [
+            json!(["forecasts", 1, "site", null, 1, "Unknown column."]),
+            json!(["forecasts", 1, "item", null, 1, "Repeated column."]),
+            json!(["forecasts", 1, "site_location", null, 1, "Missing column."]),
+            json!([
+                "orders",
+                null,
+                "",
+                null,
+                1,
+                "Use sales, forecasts, purchases or stock."
+            ]),
+            json!([
+                "purchases",
+                1,
+                "",
+                null,
+                1,
+                "Use a comma between the columns."
+            ]),
+            json!([
+                "sales",
+                3,
+                "customer",
+                "C-9",
+                1,
+                "Differs from line 2 of the same order."
+            ]),
+            json!([
+                "sales",
+                4,
+                "",
+                null,
+                1,
+                "The line has 2 columns, but the header has 8."
+            ]),
+            json!([
+                "stock",
+                2,
+                "",
+                null,
+                1,
+                "This line is not UTF-8. Save the file as UTF-8."
+            ]),
+        ]
+    );
+    let both = json!({"name": "both", "rows": {}, "csv": {}});
+    let both = call(&pool, "POST", SET, &both, 422).await?;
+    assert_eq!(both["message"], "Send either rows or csv.");
+    Ok(())
+}

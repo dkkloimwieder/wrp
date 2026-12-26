@@ -1,0 +1,3 @@
+purchase_order,line_number,vendor,site_location,item,ordered_quantity,received_quantity,promised_at
+PO-77,1,DEMO-V,PLANT,BEARING,500,200,2026-01-12
+PO-77,2,DEMO-V,PLANT,SHAFT,40,0,2026-01-15
