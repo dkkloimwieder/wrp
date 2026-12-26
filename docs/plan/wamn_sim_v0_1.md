@@ -708,6 +708,30 @@ A second attempt uses the same value.
 The loss of a job is a percent of its started units. If short production starts fewer units, the number of lost units can differ between two policies.
 The generator uses whole numbers only, so each machine gives the same values.
 
+### What work waited for
+
+Each trial keeps when the conditions of each start became true. These records change no decision and no result. They end with the trial, and no answer of the service has them.
+
+| Condition of an operation | Time at which it became true |
+| --- | --- |
+| Previous operation | Its end with its move and wait time and the queue time of this operation |
+| Last missing part | The usable time of the last units that the operation takes |
+| Release date | The first time at which a plan allowed the start. For a released work order, this is the plan that released it. |
+| Station free and open | The start of the operation |
+
+- The latest condition is the reason. With equal times the order is part, previous operation, station, release date.
+- The first three times give the earliest possible start at an empty and open station. If the work began later, the reason is the station. So this wait also contains the time to a planned start. It does not contain a closed night before the earliest possible start.
+- For a part, the record has the item and the order that brought it. A transfer and a sale also have their last goods with the order.
+- A purchase has its order date, its first promised date and its real arrival. A transfer has the same times. An operation has its end without random events, its end without stops and its real end.
+- At the end of the trial, the records tell what each open job, each ordered transfer and each due sale waits for.
+
+Units in stock have no origin. For the records, the units of an item stay in the order in which they became usable. MRP gives the stock to the needs in a fixed order, and in the same order they own the oldest units. An operation waited for the order of its newest units.
+
+Limits of the records:
+
+- Units in stock can belong to another need. A later plan can give them to this one. The record then has the time at which they came, and the rest of the wait counts for the station.
+- Without a release ahead, each plan makes new lots. The first lot of an item that can start at once gets the time of the lot that waited longest in the plan before. So with several lots of one item, two of them can exchange their times.
+
 ## 9. Values and costs
 
 ### Run cost

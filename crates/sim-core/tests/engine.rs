@@ -1146,9 +1146,10 @@ fn group_of_two(order_type: OrderType, fence: u32) -> (Run, PoolNodeKey) {
         ..Options::default()
     };
     let mut log = common::Log::default();
-    let world = plant.run_with(&options, &mut planner, &mut log).unwrap();
+    let ended = plant.run_to_end(&options, &mut planner, &mut log).unwrap();
     let run = Run {
-        world,
+        world: ended.world,
+        waits: ended.waits,
         plans: Vec::new(),
         schedules: Vec::new(),
         log,

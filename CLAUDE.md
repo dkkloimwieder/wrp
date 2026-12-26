@@ -161,6 +161,8 @@ The repository separates planning, database access, and migrations.
   Do not repeat a rule of `wamn-mrp` or `wamn-sched` there. Move such a rule to `mrp-core` or `sched-core`. The `row_23` and `row_24` tests compare both paths.
   `crates/wamn-sim/src/problems.rs` has the texts for data that prevents a run. Keep each message on one line, because the API shows only the first line of `error_message`.
   `crates/wamn-sim/src/message.rs` replaces IDs by business numbers in the message of a failed run. If an error can name another table, add the table there.
+- `crates/sim-core/src/waits.rs` records what each operation, transfer and sale waited for. The main loop writes the records, and no decision may read them.
+  If a new event makes units usable, call `Waits::arrived`. If it takes units out of the stock, call `Waits::take` before the world does. A debug build compares the records with the stock after each pass.
 - `crates/sim-core/src/world/short.rs` has the rules for lost units. Only a lost unit can make a real order smaller, never a late date.
   Read the units of a job with `Job::units()` and never with `start_qty`.
   `FactoryData.whole_items` has the items with whole units and `FactoryData.made_items` the items that a site makes. A new calculation of a quantity must keep whole items whole. The `Log` of the sim-core tests checks it.

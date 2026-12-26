@@ -27,7 +27,8 @@ use sim_core::calendar::{ClockDay, SimClock};
 use sim_core::charts::SalesLineOwner;
 use sim_core::demand::AverageDemand;
 use sim_core::engine::{
-    Factory, Names, NoObserver, Observer, PartUse, Planner, RandomEvents, TrialPlan, simulate,
+    Ended, Factory, Names, NoObserver, Observer, PartUse, Planner, RandomEvents, TrialPlan,
+    simulate,
 };
 use sim_core::fixture::{DAY_S, date};
 use sim_core::ids::{JobId, PurchaseId, SaleId, SupplyKey, TransferId};
@@ -37,6 +38,7 @@ use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
 use sim_core::release::ReleaseRule;
 use sim_core::settings::{Policy, ReleasedWorkDates, RunSettings};
 use sim_core::stations::Schedule;
+use sim_core::waits::Waits;
 use sim_core::world::{
     Job, Opening, OperationRun, OperationStatus, ProcessingLot, Purchase, Transfer, World,
 };
@@ -371,6 +373,17 @@ impl Plant {
         planner: &mut impl Planner,
         observer: &mut impl Observer,
     ) -> Result<World, SimError> {
+        let ended = self.run_to_end(options, planner, observer);
+        ended.map(|ended| ended.world)
+    }
+
+    /// Runs the plant with any planner and keeps what each order waited for.
+    pub fn run_to_end(
+        &self,
+        options: &Options<'_>,
+        planner: &mut impl Planner,
+        observer: &mut impl Observer,
+    ) -> Result<Ended, SimError> {
         let step = usize::try_from(options.replan_days).unwrap();
         let replan_dates: Vec<_> = (0..options.days).step_by(step).map(date).collect();
         // The schedules count again from each plan.
@@ -405,7 +418,6 @@ impl Plant {
             planner,
             observer,
         )
-        .map(|ended| ended.world)
     }
 
     /// Returns the inputs of the planner for these options.
@@ -470,12 +482,14 @@ impl Plant {
             whole_items: self.whole_items(),
             ..Log::default()
         };
-        let world = self.run_with(options, &mut planner, &mut log).unwrap();
+        let ended = self.run_to_end(options, &mut planner, &mut log).unwrap();
+        let world = ended.world;
         world.check();
         let Keeper {
             plans, schedules, ..
         } = planner;
         Run {
+            waits: ended.waits,
             world,
             plans,
             schedules,
@@ -742,6 +756,7 @@ impl Planned {
 /// One finished run with its plans and events.
 pub struct Run {
     pub world: World,
+    pub waits: Waits,
     pub plans: Vec<Planned>,
     pub schedules: Vec<Scheduled>,
     pub log: Log,

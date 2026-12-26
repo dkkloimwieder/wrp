@@ -47,6 +47,10 @@ use crate::release::ReleaseRule;
 use crate::settings::{self, EventKey, Events, LateVariant, SettingFault, StopVariant};
 use crate::shop::{job_route, lag_s};
 use crate::stations::{Schedule, ScheduledDispatch, StationStopList, begin, begin_random, resume};
+use crate::waits::{
+    Goods, OpenWait, OperationRecord, PurchaseRecord, TransferRecord, WaitReason, Waiting, Waits,
+    missing_part,
+};
 use crate::world::{
     Job, LossEffects, OperationRun, OperationStatus, PartNeeds, ProcessingLot, Purchase,
     QueuedOperation, Transfer, World, largest_units,
@@ -621,6 +625,7 @@ pub fn simulate(
     engine.observer.close(&engine.world)?;
 
     let mut ended_early = None;
+    let mut end_at = counted_end;
     if engine.open_sales > 0 && counted_end < engine.end_at {
         engine.observer = &mut nobody;
         let mut now = counted_end;
@@ -636,6 +641,7 @@ pub fn simulate(
                 break engine.last_second(now);
             }
         };
+        end_at = now;
         if let Err(reason) = end {
             if reason.is_stopped() {
                 return Err(reason);
@@ -646,7 +652,9 @@ pub fn simulate(
             });
         }
     }
+    engine.record_open_work(end_at)?;
     Ok(Ended {
+        waits: engine.waits,
         world: engine.world,
         ended_early,
     })
@@ -657,6 +665,8 @@ pub fn simulate(
 pub struct Ended {
     /// The last state of the factory. After an early end only its shipments are complete.
     pub world: World,
+    /// What each order and each sale waited for, also in the extra days.
+    pub waits: Waits,
     /// Absent if the trial shipped every counted sale or used all extra days.
     pub ended_early: Option<EarlyEnd>,
 }
@@ -786,6 +796,8 @@ struct Engine<'a, P> {
     places: BTreeMap<(WorkRef, usize), Place>,
     earliest_starts: BTreeMap<PlannedOrderId, SchedTime>,
     dispatches: BTreeMap<TransferId, ScheduledDispatch>,
+    // No decision reads these records.
+    waits: Waits,
 }
 
 impl<'a, P: Planner> Engine<'a, P> {
@@ -892,6 +904,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             end_at,
             plan_events,
             schedules: schedules.into_iter().collect(),
+            waits: Waits::new(&world),
             world,
             planner,
             observer,
@@ -967,6 +980,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             }
             if cfg!(debug_assertions) {
                 self.world.check();
+                self.waits.check(&self.world);
                 self.observer.check(&self.world)?;
             }
             // Other events of this second can still make the due operation
@@ -1020,6 +1034,7 @@ impl<'a, P: Planner> Engine<'a, P> {
                 }
                 Event::GoodsUsable(supply) => {
                     let lot = self.observer.release(&mut self.world, supply)?;
+                    self.waits.arrived(supply, &lot, now);
                     self.more_units(&lot.node);
                 }
             }
@@ -1063,6 +1078,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         self.world.forget(date);
         let plan = self.planner.plan(date, now, &self.world)?;
         self.world.apply_plan(plan)?;
+        self.waits.planned();
         self.observer.planned(&self.world);
         self.plan_events
             .retain(|(_, event)| !matches!(event, PlanEvent::PlacePurchase(_)));
@@ -1073,11 +1089,14 @@ impl<'a, P: Planner> Engine<'a, P> {
     fn release_orders(&mut self, now: SchedTime, date: NaiveDate) -> Result<(), SimError> {
         let releases = self.release.releases(date, self.world.lots());
         for lot in releases.jobs {
-            self.create_job(lot)?;
+            self.create_job(now, lot)?;
         }
         for lot in releases.transfers {
             if self.world.can_order(lot) {
-                self.observer.order_transfer(&mut self.world, lot)?;
+                let id = self.observer.order_transfer(&mut self.world, lot)?;
+                let needs = self.world.assignments().of_transfer(id);
+                let keys = needs.iter().map(|(key, _)| *key);
+                self.waits.rename(keys, &self.world);
             }
         }
         for (day, lot) in releases.purchases {
@@ -1112,7 +1131,7 @@ impl<'a, P: Planner> Engine<'a, P> {
                     {
                         continue;
                     }
-                    SupplyKey::Job(self.create_job(id)?)
+                    SupplyKey::Job(self.create_job(now, id)?)
                 }
                 order => order,
             };
@@ -1204,6 +1223,8 @@ impl<'a, P: Planner> Engine<'a, P> {
         self.world.set_hours(hours);
         self.places = places;
         self.earliest_starts = earliest_starts;
+        self.waits
+            .scheduled(&self.world, &self.earliest_starts, now, self.until.0);
         self.dispatches = transfers
             .into_iter()
             .map(|row| (row.transfer, row))
@@ -1257,6 +1278,14 @@ impl<'a, P: Planner> Engine<'a, P> {
                 .checked_add_days(Days::new(days.into()))
                 .ok_or_else(|| error::outside_clock(format!("the arrival of {id:?}")))?;
         }
+        let record = PurchaseRecord {
+            node: purchase.node.clone(),
+            vendor_id: purchase.vendor_id.clone(),
+            ordered_on: purchase.issue_date,
+            promised_on: promised,
+            arrives_on: arrival,
+        };
+        self.waits.purchases.insert(id, record);
         if arrival > promised {
             let known = !self.promise(passed, promised, SupplyKey::Purchase(id))?;
             let promised = if known { arrival } else { promised };
@@ -1367,8 +1396,16 @@ impl<'a, P: Planner> Engine<'a, P> {
             self.wake(trip.dispatch_at, check);
             return Ok(());
         }
+        let planned_at = row.dispatch_at;
+        let needs = self.world.assignments().of_transfer(id);
+        let goods = self.waits.take(&self.world, &needs)?;
         self.observer.dispatch(&mut self.world, id, trip)?;
-        self.expect_transfer(now, id)
+        self.expect_transfer(now, id)?;
+        if let Some(record) = self.waits.transfers.get_mut(&id) {
+            record.planned_at = Some(planned_at);
+            record.goods = goods;
+        }
+        Ok(())
     }
 
     // Draws the real arrival of a transfer on its way and waits for it. New promises up to
@@ -1401,6 +1438,17 @@ impl<'a, P: Planner> Engine<'a, P> {
                 self.world.set_transfer_times(id, promised, arrival);
             }
         }
+        let row = self.transfer(id);
+        let record = TransferRecord {
+            node: row.node.clone(),
+            origin_site_location_id: row.origin_site_location_id.clone(),
+            planned_at: None,
+            goods: None,
+            departed_at: row.dispatched_at,
+            promised_at: expected,
+            arrives_at: arrival,
+        };
+        self.waits.transfers.insert(id, record);
         self.events.insert((arrival, Event::TransferArrives(id)));
         Ok(())
     }
@@ -1409,6 +1457,10 @@ impl<'a, P: Planner> Engine<'a, P> {
         while let Some(rank) = self.checks.sales.pop_first() {
             let id = self.sales[rank];
             if self.world.can_ship(id)? {
+                let needs = self.world.assignments().of_sale(id);
+                if let Some(goods) = self.waits.take(&self.world, &needs)? {
+                    self.waits.sales.insert(id, goods);
+                }
                 self.observer.ship(&mut self.world, id, now)?;
                 let need_date = self.world.sales()[id.0].order.need_date;
                 self.open_sales -= usize::from(self.counted.contains(&need_date));
@@ -1481,6 +1533,11 @@ impl<'a, P: Planner> Engine<'a, P> {
             .end_operation(&mut self.world, id, operation)?;
         let job = &self.world.jobs()[&id];
         let is_last = operation + 1 == job.operations.len();
+        let record = self.waits.jobs.get_mut(&id);
+        if let Some(record) = record.and_then(|job| job.operations.last_mut()) {
+            // An operation from before the start has no record.
+            record.ended_at = (record.operation == operation).then_some(now);
+        }
         // The present schedule does not contain this operation if it started before the plan.
         if let OperationStatus::Done(run) = &job.operations[operation].status
             && let Some(index) = run
@@ -1684,14 +1741,14 @@ impl<'a, P: Planner> Engine<'a, P> {
         {
             return Ok(false);
         }
-        match self.after_predecessor(work, operation)? {
+        let previous_at = match self.after_predecessor(work, operation)? {
             Some(at) if at > now => {
                 self.wake(at, check);
                 return Ok(false);
             }
-            Some(_) => {}
+            Some(at) => at,
             None => return Ok(false),
-        }
+        };
         if !self.has_parts(work, operation, check)? {
             return Ok(false);
         }
@@ -1735,11 +1792,12 @@ impl<'a, P: Planner> Engine<'a, P> {
         // The operation tries to start, so its order is real from now on.
         let id = match work {
             WorkRef::Job(id) => id,
-            WorkRef::Planned(lot) => self.create_job(lot)?,
+            WorkRef::Planned(lot) => self.create_job(now, lot)?,
         };
         let Some(units) = self.units_with_parts(id, operation, all, check)? else {
             return Ok(false);
         };
+        let mut normal_s = 0;
         if let (Some(planned), Place::Station(index)) = (&run, place) {
             let mut run_s = planned.run_s;
             if units < all {
@@ -1747,9 +1805,10 @@ impl<'a, P: Planner> Engine<'a, P> {
                 let name = format!("{id:?}");
                 run_s = sched_core::run_s(&name, &step, self.stations[index].efficiency)?;
             }
+            normal_s = run_s;
             // Without random times, the planned work stays.
             run = match self.random {
-                Some(random) => self.random_run(now, index, id, step, run_s, random)?,
+                Some(random) => self.random_run(now, index, id, step.clone(), run_s, random)?,
                 None if units < all => self.fit(now, index, &step, run_s),
                 None => run,
             };
@@ -1779,6 +1838,10 @@ impl<'a, P: Planner> Engine<'a, P> {
             standard_run_s: 0,
             segments: Vec::new(),
         });
+        let parts = self.world.parts(WorkRef::Job(id), operation, self.scope);
+        let part = self.waits.take(&self.world, &parts)?;
+        let previous_at = (operation > 0).then_some(previous_at);
+        self.record_start((id, operation), previous_at, part, (&step, normal_s), &run);
         self.observer
             .take_parts(&mut self.world, id, operation, self.scope)?;
         self.events
@@ -1786,6 +1849,93 @@ impl<'a, P: Planner> Engine<'a, P> {
         self.observer
             .start_operation(&mut self.world, id, operation, run)?;
         Ok(true)
+    }
+
+    // Records when each condition of a start became true.
+    fn record_start(
+        &mut self,
+        (id, operation): (JobId, usize),
+        previous_at: Option<SchedTime>,
+        part: Option<Goods>,
+        (step, normal_s): (&SchedOperation, u64),
+        run: &OperationRun,
+    ) {
+        let started_at = run.start_at;
+        let Some(job) = self.waits.jobs.get_mut(&id) else {
+            unreachable!("{id:?} has no record")
+        };
+        let part_at = part.as_ref().map(|part| part.usable_at);
+        let ready_at = Some(job.released_at).max(previous_at).max(part_at);
+        let ready_at = ready_at.map_or(started_at, |at| at.min(started_at));
+        let station = run.station.as_ref();
+        let station = station.and_then(|id| self.station_numbers.get(id));
+        let begin_at = |at| {
+            let station = &self.stations[*station?];
+            begin(station.id, station.calendar, step, normal_s, at)
+        };
+        job.operations.push(OperationRecord {
+            operation,
+            station: run.station.clone(),
+            previous_at,
+            part,
+            released_at: job.released_at,
+            open_at: begin_at(ready_at).map_or(ready_at, |run| run.start_at.min(started_at)),
+            started_at,
+            normal_end_at: begin_at(started_at).map_or(run.end_at, |run| run.end_at),
+            end_without_stop_at: run.end_at,
+            ended_at: None,
+        });
+    }
+
+    // Records what the open orders and the due sales wait for at the end of the trial.
+    fn record_open_work(&mut self, now: SchedTime) -> Result<(), SimError> {
+        let world = &self.world;
+        let assignments = world.assignments();
+        let wait = |reason| OpenWait {
+            reason,
+            part: None,
+            order: None,
+        };
+        let part = |needs: &[_]| {
+            missing_part(world, needs).map(|(node, order)| OpenWait {
+                reason: WaitReason::Part,
+                part: Some(node),
+                order,
+            })
+        };
+        let mut open = BTreeMap::new();
+        for (id, job) in world.jobs() {
+            let waits = |row: &crate::world::JobOperation| row.status == OperationStatus::Waiting;
+            let Some(next) = job.operations.iter().position(waits) else {
+                continue;
+            };
+            let work = WorkRef::Job(*id);
+            let found = match part(&world.parts(work, next, self.scope)) {
+                Some(found) => found,
+                None => match self.after_predecessor(work, next)? {
+                    Some(at) if at <= now => wait(WaitReason::Station),
+                    _ => wait(WaitReason::PreviousOperation),
+                },
+            };
+            open.insert(Waiting::Job(*id), found);
+        }
+        for id in world.ordered().keys() {
+            let found = part(&assignments.of_transfer(*id));
+            let found = found.unwrap_or_else(|| wait(WaitReason::ReleaseDate));
+            open.insert(Waiting::Transfer(*id), found);
+        }
+        let today = self.clock.date_at(now)?;
+        for (index, sale) in world.sales().iter().enumerate() {
+            if sale.shipped_at.is_none() && sale.order.need_date < today {
+                let id = SaleId(index);
+                // Without a missing part, no plan knows the sale.
+                let found = part(&assignments.of_sale(id));
+                let found = found.unwrap_or_else(|| wait(WaitReason::ReleaseDate));
+                open.insert(Waiting::Sale(id), found);
+            }
+        }
+        self.waits.open = open;
+        Ok(())
     }
 
     // The real work of an operation, if it can begin now.
@@ -1928,8 +2078,10 @@ impl<'a, P: Planner> Engine<'a, P> {
         Some(run)
     }
 
-    fn create_job(&mut self, lot: PlannedOrderId) -> Result<JobId, SimError> {
+    fn create_job(&mut self, now: SchedTime, lot: PlannedOrderId) -> Result<JobId, SimError> {
+        let released_at = self.waits.release(lot, now);
         let id = self.observer.create_job(&mut self.world, lot)?;
+        self.waits.add_job(&self.world, id, released_at);
         for operation in 0..self.world.jobs()[&id].operations.len() {
             if let Some(place) = self.places.remove(&(WorkRef::Planned(lot), operation)) {
                 self.places.insert((WorkRef::Job(id), operation), place);
