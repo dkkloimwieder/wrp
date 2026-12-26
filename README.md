@@ -1256,6 +1256,9 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   MRP waits for an order that never comes. Cancel such an order, so that MRP can replace it.
 - Late orders. An order that comes after its need keeps this need, also after its conversion. For a firm or converted order, the need comes from the pegs of the run that planned it.
   Another order keeps its first date: `requested_at` of a purchase line and `required_completion_at` of a work order.
+- Needs that hours moved. The hours of a station can move a released job to an earlier day. MRP then keeps the open orders for its parts, advises to expedite them and plans no second order.
+  If a later need uses such a purchase too, this need gets the new lot, but only if the lot comes in time. If nobody follows the advice, the job can start late.
+  A part with another source than a purchase stays with the later need. Goods in transit count like a work order in process. See section 4.3 of the MRP document.
 - Uncertain supply. A missing date prevents
   dependable coverage. A hard reservation still blocks replacement, and reserved inspection stock
   triggers `blocked_allocation`.
@@ -1740,7 +1743,7 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 - `reschedule_in` and `reschedule_out` show eligible outstanding supply in `scheduled_qty`. This
   excludes quantities reserved beyond the horizon and can differ from the full open receipt. Date advice
   leaves `suggested_qty` empty.
-- The engine omits rescheduling advice for uncertain, dispatched, frozen or entirely unassigned receipts. It also omits date advice without a working receipt date on or after Day 0.
+- The engine omits rescheduling advice for uncertain, dispatched, frozen or entirely unassigned receipts. Only a firm planned order that MRP keeps for a need that hours moved gets `reschedule_in`. The engine also omits date advice without a working receipt date on or after Day 0.
 - A planner can still firm a planned order after someone cancels the original demand. Run planning
   again to see operational changes before firming.
 - The stand-ins lack revised arrival estimates and a full inventory ledger. After conversion, a policy change can shift usable availability.
