@@ -358,6 +358,51 @@ fn vary_has_limits_for_its_entries_values_and_combinations() {
     );
 }
 
+/// Fields of the start in which this value keeps all other rules.
+fn start_with(place: Place, key: &str, value: Value) -> Value {
+    let mut orders = json!({
+        "orders": 100_000, "lines_per_order": 1, "items": 1, "min_levels": 1,
+        "sales_days": 4_382, "seed": 1
+    });
+    let mut stock = json!({
+        "cover_lead_time": true, "min_cover_days": 0, "max_cover_days": 3_650,
+        "min_stock_percent": 0, "max_stock_percent": 1_000, "empty_items_percent": 0, "seed": 1
+    });
+    if ["min_qty", "max_qty"].contains(&key) {
+        (orders["min_qty"], orders["max_qty"]) = (value.clone(), value.clone());
+    } else {
+        orders["load_percent"] = json!(80);
+    }
+    if ["peak_day", "peak_length_days"].contains(&key)
+        || key == "peak_percent" && value.as_i64() > Some(100)
+    {
+        orders["peak_percent"] = json!(160);
+        (orders["peak_day"], orders["peak_length_days"]) = (json!(0), json!(42));
+    }
+    let mut fields = json!({"orders_from": "generated", "stock_from": "generated"});
+    match place {
+        Place::GeneratedOrders => {
+            if key == "lines_per_order" {
+                orders["items"] = value.clone();
+            }
+            orders[key] = value;
+        }
+        Place::GeneratedStock => stock[key] = value,
+        _ => {
+            if key == "orders_from" && value == "live" {
+                orders = Value::Null;
+            }
+            if key == "stock_from" && value != "generated" {
+                stock = Value::Null;
+            }
+            fields[key] = value;
+        }
+    }
+    fields["generated_orders"] = orders;
+    fields["generated_stock"] = stock;
+    fields
+}
+
 /// The document with one value of a setting. All other rules are kept.
 fn document_with(place: Place, key: &str, value: Value) -> Value {
     let mut document = small();
@@ -373,6 +418,12 @@ fn document_with(place: Place, key: &str, value: Value) -> Value {
         Place::ItemSettings => document["policies"][0]["item_settings"] = json!({key: value}),
         Place::Conditions => document["conditions"] = json!([{"name": "today", key: value}]),
         Place::EventVariants => unreachable!("an event has its own list"),
+        Place::Run | Place::GeneratedOrders | Place::GeneratedStock => {
+            let fields = start_with(place, key, value);
+            for (name, value) in fields.as_object().into_iter().flatten() {
+                document[name] = value.clone();
+            }
+        }
     }
     document
 }
@@ -409,6 +460,10 @@ fn the_reader_has_the_limits_of_the_settings_list() {
                 let found = faults(&document_with(setting.place, setting.key, json(number)));
                 // A long horizon can pass the last date, which depends on the start.
                 let own = found.iter().all(|text| text.contains("goes past"));
+                // All policies have the same start.
+                if !setting.vary {
+                    return own;
+                }
                 // The same value in vary has the same rule.
                 let mut document = small();
                 document["vary"] = json!([{
@@ -450,7 +505,8 @@ fn the_reader_accepts_each_choice_of_the_settings_list() {
             document["vary"] = json!([{
                 "place": setting.place, "setting": setting.key, "values": [value]
             }]);
-            assert_eq!(faults(&document), [""; 0], "{} {value}", setting.key);
+            let found = faults(&document);
+            assert_eq!(found.is_empty(), setting.vary, "{} {value}", setting.key);
             accepted.push((setting.key, choice.value));
         }
     }

@@ -23,6 +23,7 @@ mod run;
 mod setting_list;
 mod settings;
 mod start;
+mod start_choice;
 mod store;
 mod table;
 mod vary;

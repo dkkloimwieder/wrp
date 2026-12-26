@@ -11,9 +11,9 @@ use sim_core::registry::{
     self, DefaultValue, EVENTS, Mode, Place, SETTINGS, Setting, ValueType, setting,
 };
 use sim_core::settings::{
-    ByGroup, Change, Condition, Distribution, EventKey, EventVariants, FaultCode, ItemGroup,
-    ItemSettings, LateVariant, PlanningChoice, Policy, Range, ReleasedWorkDates, RunSettings,
-    STORED_DATA, StopVariant,
+    ByGroup, Change, Condition, Distribution, EventKey, EventVariants, FaultCode, GeneratedOrders,
+    GeneratedStock, ItemGroup, ItemSettings, LateVariant, PlanningChoice, Policy, Range,
+    ReleasedWorkDates, RunSettings, STORED_DATA, StartPreset, StopVariant,
 };
 
 fn number(text: &str) -> Decimal {
@@ -370,6 +370,51 @@ fn change(setting: &Setting, mode: Mode, number: Decimal) -> Value {
     json!({mode.key(): value})
 }
 
+/// Fields of the start in which this value keeps all other rules.
+fn start_with(place: Place, key: &str, value: Value) -> Value {
+    let mut orders = json!({
+        "orders": 100_000, "lines_per_order": 1, "items": 1, "min_levels": 1,
+        "sales_days": 4_382, "seed": 1
+    });
+    let mut stock = json!({
+        "cover_lead_time": true, "min_cover_days": 0, "max_cover_days": 3_650,
+        "min_stock_percent": 0, "max_stock_percent": 1_000, "empty_items_percent": 0, "seed": 1
+    });
+    if ["min_qty", "max_qty"].contains(&key) {
+        (orders["min_qty"], orders["max_qty"]) = (value.clone(), value.clone());
+    } else {
+        orders["load_percent"] = json!(80);
+    }
+    if ["peak_day", "peak_length_days"].contains(&key)
+        || key == "peak_percent" && value.as_i64() > Some(100)
+    {
+        orders["peak_percent"] = json!(160);
+        (orders["peak_day"], orders["peak_length_days"]) = (json!(0), json!(42));
+    }
+    let mut fields = json!({"orders_from": "generated", "stock_from": "generated"});
+    match place {
+        Place::GeneratedOrders => {
+            if key == "lines_per_order" {
+                orders["items"] = value.clone();
+            }
+            orders[key] = value;
+        }
+        Place::GeneratedStock => stock[key] = value,
+        _ => {
+            if key == "orders_from" && value == "live" {
+                orders = Value::Null;
+            }
+            if key == "stock_from" && value != "generated" {
+                stock = Value::Null;
+            }
+            fields[key] = value;
+        }
+    }
+    fields["generated_orders"] = orders;
+    fields["generated_stock"] = stock;
+    fields
+}
+
 /// The run with one value of a setting. All other rules are kept.
 fn run_with(setting: &Setting, value: Value) -> Result<RunSettings, String> {
     let mut policy = json!({"name": "base"});
@@ -379,6 +424,9 @@ fn run_with(setting: &Setting, value: Value) -> Result<RunSettings, String> {
         Place::ItemSettings => policy["item_settings"] = json!({setting.key: value}),
         Place::Conditions => condition[setting.key] = value,
         Place::EventVariants => unreachable!("an event has its own list"),
+        Place::Run | Place::GeneratedOrders | Place::GeneratedStock => {
+            return read(policy, start_with(setting.place, setting.key, value));
+        }
     }
     if ["replan_days", "schedule_days"].contains(&setting.key) {
         let days = policy[setting.key].clone();
@@ -434,10 +482,15 @@ fn the_list_has_every_field_of_the_types_and_no_other_one() {
     let items = serde_json::to_value(&policy.item_settings).unwrap();
     let policy = serde_json::to_value(policy).unwrap();
     let condition = serde_json::to_value(condition).unwrap();
+    let orders = GeneratedOrders::new(StartPreset::Steady, 90);
+    let orders = serde_json::to_value(orders).unwrap();
+    let stock = serde_json::to_value(GeneratedStock::new(StartPreset::Steady)).unwrap();
     for (place, fields, count) in [
         (Place::Policy, keys(policy, &["name", "item_settings"]), 14),
         (Place::ItemSettings, keys(items, &[]), 11),
         (Place::Conditions, keys(condition, &["name"]), 5),
+        (Place::GeneratedOrders, keys(orders, &[]), 16),
+        (Place::GeneratedStock, keys(stock, &[]), 7),
     ] {
         let listed = SETTINGS.iter().filter(|setting| setting.place == place);
         let listed: Vec<_> = listed.map(|setting| setting.key.to_owned()).collect();
@@ -490,7 +543,9 @@ fn the_limits_of_the_list_pass_and_the_next_values_fail() {
                     tested += 1;
                 }
             }
-            assert_eq!(setting.number_fault(mode, Decimal::ONE), None, "{place}");
+            // One is a value of every setting except those with a higher limit.
+            let one = min.unwrap_or(Decimal::ONE).max(Decimal::ONE);
+            assert_eq!(setting.number_fault(mode, one), None, "{place}");
         }
         for mode in [Mode::Set, Mode::Percent] {
             if !setting.modes.is_empty() && !setting.modes.contains(&mode) {

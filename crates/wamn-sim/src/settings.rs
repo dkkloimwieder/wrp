@@ -12,16 +12,16 @@ use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use sim_core::matrix::matrix;
-use sim_core::registry::{self, Place, SETTINGS};
+use sim_core::registry::{self, Place, SETTINGS, ValueType};
 use sim_core::settings::{
     CombineDays, Condition, DEFAULT_SCHEDULE_DAYS, EQUAL_VARIANT, EventKey, FaultCode,
     LOW_ABOVE_HIGH, MAX_POLICIES, MAX_STOCK_ITEMS, ReleasedWorkDates, RunSettings, SettingFault,
-    too_many_cases,
+    StockFrom, too_many_cases,
 };
 use sqlx::{PgConnection, PgPool};
 
 use crate::change::{self, decimal, read_change};
-use crate::{Error, Vary, error, vary, warm_up};
+use crate::{Error, Vary, error, start_choice, vary, warm_up};
 
 /// Most characters of a note.
 const MAX_NOTE: usize = 500;
@@ -41,6 +41,8 @@ pub struct SimulationSettings {
     ///
     /// The number in `run` then has no meaning.
     pub warm_up_omitted: bool,
+    /// Fields of the start that the user left out and whose default depends on another value.
+    pub start_from_default: Vec<&'static str>,
 }
 
 impl From<RunSettings> for SimulationSettings {
@@ -52,6 +54,7 @@ impl From<RunSettings> for SimulationSettings {
             vary: Vec::new(),
             vary_combinations: false,
             warm_up_omitted: false,
+            start_from_default: Vec::new(),
         }
     }
 }
@@ -75,6 +78,8 @@ pub struct CompleteSettings {
     /// For each policy, the settings that its user left out and whose default depends on
     /// another setting.
     pub from_default: Vec<Vec<&'static str>>,
+    /// Fields of the start that the user left out and whose default depends on another value.
+    pub start_from_default: Vec<&'static str>,
     /// The planning time zone. The start data must have the same one.
     pub timezone: String,
 }
@@ -95,7 +100,11 @@ enum Shape {
     Flag,
     CombineDays,
     OneOf(&'static [&'static str]),
+    /// One of these names, or the name of a choice that is not built yet.
+    From(&'static [&'static str]),
     Object(&'static [Field]),
+    /// An object with every setting of a place in the registry.
+    Settings(Place),
     /// An object with these fields and every change of a place in the registry.
     Changes(Place, &'static [Field]),
     List(&'static Shape),
@@ -165,6 +174,10 @@ const EVENT_VARIANTS: &[Field] = &[
     optional("station_stops", STOPS),
 ];
 
+/// A choice of the orders and the stock that comes later.
+const DATA_SET: &str = "data_set";
+const NOT_BUILT: &str = "is not built yet";
+
 /// The old form of the random events. It has no equal form with two values.
 const OLD_EVENTS: Field = optional("events", Shape::Replaced("is replaced by event_variants"));
 
@@ -210,6 +223,16 @@ const RUN: &[Field] = &[
     optional("seed", Shape::Whole(0, EXACT)),
     optional("threads", Shape::Whole(1, DAYS)),
     optional("stock_items", Shape::Texts),
+    optional(
+        "start_preset",
+        Shape::OneOf(&["steady", "seasonal", "demo"]),
+    ),
+    optional("orders_from", Shape::From(&["live", "generated"])),
+    optional("generated_orders", Shape::Settings(Place::GeneratedOrders)),
+    optional("orders_data_set", Shape::Replaced(NOT_BUILT)),
+    optional("stock_from", Shape::From(&["live", "generated", "none"])),
+    optional("generated_stock", Shape::Settings(Place::GeneratedStock)),
+    optional("stock_data_set", Shape::Replaced(NOT_BUILT)),
     required("policies", Shape::List(&Shape::Object(POLICY))),
     optional(
         "conditions",
@@ -283,6 +306,12 @@ pub fn parse_settings(document: &Value) -> Result<SimulationSettings, Error> {
         vary_combinations,
         &mut faults,
     );
+    let start_from_default = start_choice::Request {
+        fields: &mut fields,
+        placeholders: &placeholders,
+        faults: &mut faults,
+    }
+    .fill();
     let warm_up_omitted = !fields.contains_key("warm_up_days");
     let run: RunSettings = serde_json::from_value(Value::Object(fields)).map_err(|source| {
         // The description of the fields accepts only values that this reader accepts.
@@ -317,6 +346,7 @@ pub fn parse_settings(document: &Value) -> Result<SimulationSettings, Error> {
             vary,
             vary_combinations,
             warm_up_omitted,
+            start_from_default,
         })
     } else {
         Err(error::invalid_settings(faults))
@@ -361,6 +391,17 @@ fn depends(rule: &SettingFault, placeholder: &str) -> bool {
             let list = format!("event_variants.{}", event.key());
             inside(&list, placeholder) || inside(placeholder, &list)
         });
+    }
+    // The rules compare the values of one object with each other.
+    let object = |path: &str| {
+        let places = [Place::GeneratedOrders, Place::GeneratedStock];
+        places.into_iter().find(|place| inside(path, place.key()))
+    };
+    if object(field).is_some() && object(field) == object(placeholder) {
+        return true;
+    }
+    if placeholder == "days" && field == "generated_orders.peak_day" {
+        return true;
     }
     // The distribution does not change the order of the two ends.
     if rule.message == LOW_ABOVE_HIGH {
@@ -450,6 +491,12 @@ fn read_value(value: &Value, shape: &Shape, path: &str, found: &mut Found) -> Va
             }
             _ => "must be an object".to_owned(),
         },
+        Shape::Settings(place) => match value {
+            Value::Object(object) => {
+                return Value::Object(read_settings(object, *place, path, found));
+            }
+            _ => "must be an object".to_owned(),
+        },
         Shape::Any | Shape::Replaced(_) => return value.clone(),
         Shape::List(shape) => match value {
             Value::Array(entries) => {
@@ -488,6 +535,11 @@ fn read_value(value: &Value, shape: &Shape, path: &str, found: &mut Found) -> Va
             return value.clone();
         }
         Shape::OneOf(names) => format!("must be one of: {}", names.join(", ")),
+        Shape::From(names) if text.is_some_and(|text| names.contains(&text)) => {
+            return value.clone();
+        }
+        Shape::From(_) if text == Some(DATA_SET) => format!("{DATA_SET} {NOT_BUILT}"),
+        Shape::From(names) => format!("must be one of: {}", names.join(", ")),
         Shape::CombineDays if text == Some("item") => return value.clone(),
         Shape::CombineDays if value.as_i64().is_some_and(|n| (0..=DAYS).contains(&n)) => {
             return value.clone();
@@ -505,6 +557,42 @@ fn read_value(value: &Value, shape: &Shape, path: &str, found: &mut Found) -> Va
     found.replace(path, message, shape)
 }
 
+/// Reads the present settings of a place with the types and the limits of the registry.
+fn read_settings(
+    object: &Map<String, Value>,
+    place: Place,
+    path: &str,
+    found: &mut Found,
+) -> Map<String, Value> {
+    for name in object.keys() {
+        if registry::setting(place, name).is_none() {
+            let field = format!("{path}.{name}");
+            let fault = SettingFault::new(field, "is not a known setting");
+            found.faults.push(fault);
+        }
+    }
+    let mut read = Map::new();
+    for setting in SETTINGS.iter().filter(|setting| setting.place == place) {
+        let Some(value) = object.get(setting.key).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let limit = |limit: Option<Decimal>, other| {
+            limit
+                .and_then(|limit| i64::try_from(limit).ok())
+                .unwrap_or(other)
+        };
+        let shape = match setting.value_type {
+            ValueType::Whole => Shape::Whole(limit(setting.min, 0), limit(setting.max, EXACT)),
+            ValueType::Flag => Shape::Flag,
+            ValueType::Decimal => Shape::Decimal,
+            ValueType::Text | ValueType::Choice => Shape::Text,
+        };
+        let value = read_value(value, &shape, &format!("{path}.{}", setting.key), found);
+        read.insert(setting.key.to_owned(), value);
+    }
+    read
+}
+
 // The reader of dates also accepts 2026-1-5 and years that PostgreSQL cannot store.
 fn is_date(text: &str) -> bool {
     text.parse::<NaiveDate>()
@@ -520,7 +608,8 @@ fn placeholder(shape: &Shape) -> Value {
         Shape::Whole(..) => json!(0),
         Shape::Flag => json!(false),
         Shape::CombineDays => json!("item"),
-        Shape::OneOf(names) => json!(names[0]),
+        Shape::OneOf(names) | Shape::From(names) => json!(names[0]),
+        Shape::Settings(_) => json!({}),
         Shape::List(_) | Shape::Texts => json!([]),
         Shape::Any | Shape::Replaced(_) => Value::Null,
         Shape::Object(fields) | Shape::Changes(_, fields) => fields
@@ -561,7 +650,7 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
-    /// Calculates the warm-up if the user did not name one.
+    /// Calculates the warm-up if the user did not name one, and the first day with a sale.
     ///
     /// # Errors
     ///
@@ -573,6 +662,15 @@ impl Prepared {
             self.settings.run.warm_up_days = warm_up::default_days(db, run).await?;
             self.settings.run.validate(processors())?;
             self.warm_up_omitted = false;
+        }
+        let run = &mut self.settings.run;
+        // Generated stock covers the first weeks. The run cannot know that of another stock.
+        let first_sale = match run.effective_stock_from() {
+            StockFrom::Generated => 0,
+            StockFrom::Live | StockFrom::None => run.warm_up_days,
+        };
+        if let Some(orders) = &mut run.generated_orders {
+            orders.min_days.get_or_insert(first_sale);
         }
         Ok(())
     }
@@ -602,12 +700,14 @@ pub(crate) async fn complete(
         vary,
         vary_combinations,
         warm_up_omitted,
+        start_from_default,
     } = settings;
     if warm_up_omitted {
         // Only the start data gives the number.
         run.warm_up_days = 0;
     }
     run.threads.get_or_insert_with(processors);
+    run.stock_from = Some(run.effective_stock_from());
     for policy in &mut run.policies {
         // The omitted release window depends on vary, so expand fills it.
         policy.schedule_days.get_or_insert(DEFAULT_SCHEDULE_DAYS);
@@ -643,6 +743,7 @@ pub(crate) async fn complete(
             entries,
             generated_from: expanded.generated_from,
             from_default: expanded.from_default,
+            start_from_default,
             run,
             timezone,
         },
@@ -653,13 +754,15 @@ pub(crate) async fn complete(
 }
 
 // These fields are results of the start. A new start does not accept them.
-const ADDED: [&str; 6] = [
+const ADDED: [&str; 8] = [
     "timezone",
     "counted_from",
     "end_date",
     "condition_matrix",
     "generated_from",
     "from_default",
+    "start_from_default",
+    "data_sets",
 ];
 
 /// Builds the stored settings. Every field is present, and an event that is off has an empty list.
@@ -687,6 +790,12 @@ pub(crate) fn document(settings: &CompleteSettings) -> Result<Value, Error> {
     document["conditions"] = serde_json::to_value(&settings.entries).map_err(encode)?;
     document["generated_from"] = json!(settings.generated_from);
     document["from_default"] = json!(settings.from_default);
+    document["start_from_default"] = json!(settings.start_from_default);
+    // Nobody can choose a data set yet. The document has the form that it keeps.
+    for name in ["orders_data_set", "stock_data_set"] {
+        document[name] = Value::Null;
+    }
+    document["data_sets"] = json!([]);
     document["note"] = json!(settings.note);
     document["timezone"] = json!(settings.timezone);
     document["counted_from"] = json!(run.counted_from());
@@ -726,6 +835,7 @@ mod tests {
             entries,
             generated_from: None,
             from_default: vec![Vec::new()],
+            start_from_default: Vec::new(),
             timezone: "UTC".into(),
         };
         let stored = document(&settings).unwrap();

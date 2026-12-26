@@ -1,4 +1,4 @@
-//! The list of all settings of a policy, of its items and of a condition.
+//! The list of all settings of a policy, of its items, of a condition and of the start.
 //!
 //! One list feeds the settings answer of the API, the rules for limits, modes,
 //! groups and events, and the labels in names and messages. A path in a fault
@@ -11,8 +11,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{
-    DEFAULT_PRIORITY_RULE, DEFAULT_RELEASE_DAYS, DEFAULT_SCHEDULE_DAYS, Distribution, EventKey,
-    ItemGroup,
+    DEFAULT_PEAK_DAYS, DEFAULT_PRIORITY_RULE, DEFAULT_RELEASE_DAYS, DEFAULT_SCHEDULE_DAYS,
+    Distribution, EventKey, ItemGroup, OrdersFrom, StartPreset, StockFrom,
 };
 
 /// The part of the input that has a setting.
@@ -27,15 +27,24 @@ pub enum Place {
     Conditions,
     /// An event of `event_variants`.
     EventVariants,
+    /// A field of the run that decides about the start.
+    Run,
+    /// A field of `generated_orders`.
+    GeneratedOrders,
+    /// A field of `generated_stock`.
+    GeneratedStock,
 }
 
 impl Place {
     /// All places in the order of the settings list.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 7] = [
         Self::Policy,
         Self::ItemSettings,
         Self::Conditions,
         Self::EventVariants,
+        Self::Run,
+        Self::GeneratedOrders,
+        Self::GeneratedStock,
     ];
 
     /// Returns the name of the place in JSON.
@@ -46,6 +55,9 @@ impl Place {
             Self::ItemSettings => "item_settings",
             Self::Conditions => "conditions",
             Self::EventVariants => "event_variants",
+            Self::Run => "run",
+            Self::GeneratedOrders => "generated_orders",
+            Self::GeneratedStock => "generated_stock",
         }
     }
 }
@@ -288,6 +300,10 @@ const fn smallest(places: u32) -> Option<Decimal> {
 /// Highest number of days that the database can store.
 const MAX_STORED: Option<Decimal> = whole(i32::MAX.cast_unsigned());
 const YEAR: Option<Decimal> = whole(366);
+/// Highest whole number that a web page reads exactly.
+const EXACT: Option<Decimal> = Some(Decimal::from_parts(u32::MAX, (1 << 21) - 1, 0, false, 0));
+/// Highest quantity of a sales line in the database.
+const MAX_QUANTITY: Option<Decimal> = Some(Decimal::from_parts(3_567_587_327, 232, 0, false, 0));
 const HUNDRED: Option<Decimal> = whole(100);
 const PERCENT_MAX: Option<Decimal> = whole(1_000);
 /// With this percent the result can be zero.
@@ -340,6 +356,48 @@ const fn items(key: &'static str, label: &'static str, help: &'static str) -> Se
 
 const fn condition(key: &'static str, label: &'static str, help: &'static str) -> Setting {
     plain(Place::Conditions, key, label, help)
+}
+
+/// A setting of the start. All policies and conditions of a run have the same start, so
+/// `vary` has none of them.
+const fn of_start(
+    place: Place,
+    key: &'static str,
+    label: &'static str,
+    help: &'static str,
+) -> Setting {
+    Setting {
+        vary: false,
+        ..plain(place, key, label, help)
+    }
+}
+
+const fn of_run(key: &'static str, label: &'static str, help: &'static str) -> Setting {
+    of_start(Place::Run, key, label, help)
+}
+
+const fn orders(key: &'static str, label: &'static str, help: &'static str) -> Setting {
+    of_start(Place::GeneratedOrders, key, label, help)
+}
+
+const fn stock(key: &'static str, label: &'static str, help: &'static str) -> Setting {
+    of_start(Place::GeneratedStock, key, label, help)
+}
+
+const fn number(
+    row: Setting,
+    unit: Option<SettingUnit>,
+    min: Option<Decimal>,
+    max: Option<Decimal>,
+) -> Setting {
+    Setting {
+        unit,
+        value_type: ValueType::Whole,
+        min,
+        max,
+        decimal_places: Some(0),
+        ..row
+    }
 }
 
 const fn days(row: Setting, min: Option<Decimal>, max: Option<Decimal>) -> Setting {
@@ -401,6 +459,10 @@ const fn choice(value: &'static str, label: &'static str) -> Choice {
         value: ChoiceValue::Text(value),
         label,
     }
+}
+
+const fn preset(preset: StartPreset) -> Choice {
+    choice(preset.name(), preset.label())
 }
 
 const fn flag(value: bool, label: &'static str) -> Choice {
@@ -784,6 +846,334 @@ pub const SETTINGS: &[Setting] = &[
         SET,
         None,
     ),
+    Setting {
+        value_type: ValueType::Choice,
+        choices: Some(&[
+            preset(StartPreset::Steady),
+            preset(StartPreset::Seasonal),
+            preset(StartPreset::Demo),
+        ]),
+        default: DefaultValue::Text(StartPreset::Steady.name()),
+        ..of_run(
+            "start_preset",
+            "Preset",
+            "One choice for the generated orders, the generated stock and the warm-up. It fills each value that you leave out. Only with generated orders.",
+        )
+    },
+    Setting {
+        value_type: ValueType::Choice,
+        choices: Some(&[
+            choice(OrdersFrom::Live.name(), "Orders of the database"),
+            choice(OrdersFrom::Generated.name(), "Generated orders"),
+        ]),
+        default: DefaultValue::Text(OrdersFrom::Live.name()),
+        ..of_run(
+            "orders_from",
+            "Source of the orders",
+            "Where all orders come from: sales, forecasts, purchases, work orders, transfers and firm orders. Generated orders exist only in the run, and the run leaves out all orders of the database.",
+        )
+    },
+    Setting {
+        value_type: ValueType::Choice,
+        choices: Some(&[
+            choice(StockFrom::Live.name(), "Stock of the database"),
+            choice(StockFrom::Generated.name(), "Generated stock"),
+            choice(StockFrom::None.name(), "No stock"),
+        ]),
+        ..of_run(
+            "stock_from",
+            "Opening stock",
+            "Where the units on hand at the start come from. Without a value, live orders have the stock of the database and generated orders have generated stock.",
+        )
+    },
+    orders(
+        "site",
+        "Site",
+        "Only this site gets orders. Without a value, every site with an item for a sale gets them.",
+    ),
+    Setting {
+        default: DefaultValue::Whole(500),
+        ..number(
+            orders(
+                "orders",
+                "Number of orders",
+                "Number of orders for each site in the sales days. By default all of them are due in the counted days.",
+            ),
+            None,
+            whole(1),
+            whole(100_000),
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(1),
+        ..number(
+            orders(
+                "lines_per_order",
+                "Lines of an order",
+                "Each line has another item.",
+            ),
+            None,
+            whole(1),
+            whole(1_000),
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(500),
+        ..number(
+            orders(
+                "items",
+                "Items",
+                "Number of items that each site sells. A site with fewer items sells all of them.",
+            ),
+            None,
+            whole(1),
+            whole(100_000),
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(1),
+        ..number(
+            orders(
+                "min_levels",
+                "Levels of the BOM",
+                "A sold item has at least so many levels of parts.",
+            ),
+            None,
+            whole(1),
+            whole(1_000),
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(80),
+        ..number(
+            orders(
+                "load_percent",
+                "Load",
+                "The demand is as large as possible, but on average it loads no work center with more than this percent of its normal open hours. Only the busiest work center of all sites reaches it. Not together with the smallest or the largest quantity.",
+            ),
+            Some(SettingUnit::Percent),
+            whole(1),
+            whole(200),
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(100),
+        ..number(
+            orders(
+                "peak_percent",
+                "Peak",
+                "Demand on the top day in percent of the average. 100 is a level demand. The load stays the average of the counted days, so the load at the top is higher.",
+            ),
+            Some(SettingUnit::Percent),
+            whole(100),
+            whole(500),
+        )
+    },
+    Setting {
+        default: DefaultValue::Stored,
+        ..number(
+            orders(
+                "peak_day",
+                "Day of the peak",
+                "Day of the top, counted from the first counted day. Without a value, the middle of the sales days. Only with a peak above 100.",
+            ),
+            Some(SettingUnit::Days),
+            whole(0),
+            whole(4_381),
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(DEFAULT_PEAK_DAYS as i64),
+        ..number(
+            orders(
+                "peak_length_days",
+                "Length of the peak",
+                "Days from the begin of the rise to the end of the fall. Only with a peak above 100.",
+            ),
+            Some(SettingUnit::Days),
+            whole(7),
+            whole(3_650),
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(20),
+        ..number(
+            orders(
+                "quantity_variation_percent",
+                "Variation of the quantities",
+                "Most difference of a line from the normal quantity of its item.",
+            ),
+            Some(SettingUnit::Percent),
+            whole(0),
+            HUNDRED,
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(60),
+        ..number(
+            orders(
+                "top_items_percent",
+                "Share of the top items",
+                "Share of one fifth of the items in the volume of a site, counted in sales units. 20 gives each item the same share.",
+            ),
+            Some(SettingUnit::Percent),
+            whole(20),
+            whole(95),
+        )
+    },
+    Setting {
+        default: DefaultValue::Stored,
+        ..number(
+            orders(
+                "min_qty",
+                "Smallest quantity",
+                "Smallest quantity of a line in sales units. It replaces the load.",
+            ),
+            None,
+            whole(1),
+            MAX_QUANTITY,
+        )
+    },
+    Setting {
+        default: DefaultValue::Stored,
+        ..number(
+            orders(
+                "max_qty",
+                "Largest quantity",
+                "Largest quantity of a line in sales units. It replaces the load.",
+            ),
+            None,
+            whole(1),
+            MAX_QUANTITY,
+        )
+    },
+    Setting {
+        default: DefaultValue::Stored,
+        ..number(
+            orders(
+                "min_days",
+                "Days before the first sale",
+                "Days from the start to the first sale. Without a value, the sales begin on the first day with generated stock, and after the warm-up with every other stock.",
+            ),
+            Some(SettingUnit::Days),
+            whole(0),
+            whole(3_650),
+        )
+    },
+    Setting {
+        default: DefaultValue::Stored,
+        ..number(
+            orders(
+                "sales_days",
+                "Sales days",
+                "Days over which the orders are spread. Without a value, the counted days. Before and after them, more orders come at the same rate.",
+            ),
+            Some(SettingUnit::Days),
+            whole(1),
+            whole(4_382),
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(1),
+        ..number(
+            orders(
+                "seed",
+                "Start value of the orders",
+                "Another value gives other orders with the same settings.",
+            ),
+            None,
+            whole(0),
+            EXACT,
+        )
+    },
+    Setting {
+        value_type: ValueType::Flag,
+        default: DefaultValue::Flag(true),
+        choices: Some(&[flag(true, "Yes"), flag(false, "No")]),
+        ..stock(
+            "cover_lead_time",
+            "Cover the lead time",
+            "Each item starts with enough units for its own lead time and for a few more days of its average need. Subassemblies and parts have stock too. No means only the days of demand below.",
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(2),
+        ..number(
+            stock(
+                "min_cover_days",
+                "Fewest days of demand",
+                "Each item gets its own number of days between the two values.",
+            ),
+            Some(SettingUnit::Days),
+            whole(0),
+            whole(3_650),
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(10),
+        ..number(
+            stock(
+                "max_cover_days",
+                "Most days of demand",
+                "Each item gets its own number of days between the two values.",
+            ),
+            Some(SettingUnit::Days),
+            whole(0),
+            whole(3_650),
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(100),
+        ..number(
+            stock(
+                "min_stock_percent",
+                "Smallest share of the stock",
+                "Each item gets a share of its calculated stock between the two values.",
+            ),
+            Some(SettingUnit::Percent),
+            whole(0),
+            PERCENT_MAX,
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(100),
+        ..number(
+            stock(
+                "max_stock_percent",
+                "Largest share of the stock",
+                "Each item gets a share of its calculated stock between the two values.",
+            ),
+            Some(SettingUnit::Percent),
+            whole(0),
+            PERCENT_MAX,
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(0),
+        ..number(
+            stock(
+                "empty_items_percent",
+                "Items without stock",
+                "Chance of each item to start without stock.",
+            ),
+            Some(SettingUnit::Percent),
+            whole(0),
+            HUNDRED,
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(1),
+        ..number(
+            stock(
+                "seed",
+                "Start value of the stock",
+                "Another value gives another stock with the same settings.",
+            ),
+            None,
+            whole(0),
+            EXACT,
+        )
+    },
 ];
 
 const fn value(

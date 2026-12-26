@@ -17,11 +17,16 @@ use crate::{SimError, error};
 
 mod conditions;
 mod items;
+mod start;
 mod variants;
 
 pub use crate::random::Distribution;
 pub use conditions::{Condition, STORED_DATA};
 pub use items::{ByGroup, Change, ItemChanges, ItemGroup, ItemSettings, PlanningChoice};
+pub use start::{
+    DEFAULT_PEAK_DAYS, DEFAULT_QUANTITY, GENERATORS, GeneratedOrders, GeneratedStock, Generator,
+    OrdersFrom, StartPreset, StockFrom,
+};
 pub use variants::{
     EQUAL_VARIANT, EventChoice, EventKey, EventVariants, Events, LOW_ABOVE_HIGH, LateVariant,
     Range, StopVariant,
@@ -96,6 +101,21 @@ pub struct RunSettings {
     /// The items with sales follow until the limit of the history.
     #[serde(default)]
     pub stock_items: Vec<String>,
+    /// One choice that filled the omitted values of the generated orders and stock.
+    #[serde(default)]
+    pub start_preset: Option<StartPreset>,
+    /// Where all orders come from. The choice is the same for all policies and conditions.
+    #[serde(default)]
+    pub orders_from: OrdersFrom,
+    /// Settings of the generated orders. Present only with generated orders.
+    #[serde(default)]
+    pub generated_orders: Option<GeneratedOrders>,
+    /// Where the opening stock comes from. Read it with [Self::effective_stock_from].
+    #[serde(default)]
+    pub stock_from: Option<StockFrom>,
+    /// Settings of the generated stock. Present only with generated stock.
+    #[serde(default)]
+    pub generated_stock: Option<GeneratedStock>,
     /// Policies to compare. The first one is the base of the comparison.
     pub policies: Vec<Policy>,
     /// Outside conditions. Each policy runs in each of them.
@@ -446,6 +466,28 @@ pub fn too_many_cases(
 }
 
 impl RunSettings {
+    /// Creates settings with the default of every other value.
+    pub fn new(start_date: NaiveDate, policies: Vec<Policy>) -> Self {
+        Self {
+            start_date,
+            warm_up_days: 0,
+            days: DEFAULT_DAYS,
+            max_extra_days: default_extra_days(),
+            trials: 1,
+            seed: 0,
+            threads: None,
+            stock_items: Vec::new(),
+            start_preset: None,
+            orders_from: OrdersFrom::default(),
+            generated_orders: None,
+            stock_from: None,
+            generated_stock: None,
+            policies,
+            conditions: conditions::stored_data(),
+            event_variants: EventVariants::default(),
+        }
+    }
+
     /// Checks every setting and reports all faults together.
     ///
     /// The caller gives the most threads that it allows.
@@ -506,6 +548,7 @@ impl RunSettings {
                 "must differ from every other item",
             );
         }
+        self.validate_start(&mut faults);
         // Too many days are a fault already, so the date checks use the limit.
         let days = self.simulated_days().min(MAX_DAYS.into());
         let days = days + u64::from(self.max_extra_days.min(MAX_EXTRA_DAYS));

@@ -14,7 +14,7 @@ use sched_core::{BookingPhase, LocalDay, SchedTime, TimeInterval};
 use crate::assign::{LotLine, NeedRow, PegRow, PlannedLot};
 use crate::calendar::{ClockDay, SimClock};
 use crate::ids::{NeedKey, PegSupply};
-use crate::settings::{Condition, EventVariants, Policy, RunSettings, STORED_DATA};
+use crate::settings::{Policy, RunSettings};
 use crate::world::{OpenPurchase, OpenSale, OperationRun, WorkSegment};
 
 pub mod changes;
@@ -80,18 +80,11 @@ pub fn clock(days: u32, sites: &[(&str, i64)]) -> SimClock {
 /// Builds settings with one default policy for each name, one
 /// condition without a change, no events and no extra days.
 pub fn settings(days: u32, policies: &[&str]) -> RunSettings {
+    let policies = policies.iter().map(|&name| Policy::new(name));
     RunSettings {
-        start_date: date(0),
-        warm_up_days: 0,
         days,
         max_extra_days: 0,
-        trials: 1,
-        seed: 0,
-        threads: None,
-        stock_items: Vec::new(),
-        policies: policies.iter().map(|&name| Policy::new(name)).collect(),
-        conditions: vec![Condition::new(STORED_DATA)],
-        event_variants: EventVariants::default(),
+        ..RunSettings::new(date(0), policies.collect())
     }
 }
 

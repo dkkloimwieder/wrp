@@ -61,7 +61,9 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
     let expected = json!({
         "note": "invented", "start_date": day(0), "warm_up_days": 5, "days": 10,
         "max_extra_days": 180, "trials": 2, "seed": 0, "threads": processors(),
-        "stock_items": [],
+        "stock_items": [], "start_preset": null, "orders_from": "live", "stock_from": "live",
+        "generated_orders": null, "generated_stock": null, "orders_data_set": null,
+        "stock_data_set": null,
         "policies": [{
             "name": "system", "replan_days": 1, "schedule_days": 1, "release_days": 7,
             "released_work_dates": "planned", "allow_short_production": true,
@@ -96,6 +98,8 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
     stored["condition_matrix"] = json!([
         {"name": "stored data", "condition": 1, "event_variants": {"part_use_pct": 1}}
     ]);
+    stored["start_from_default"] = json!(["stock_from"]);
+    stored["data_sets"] = json!([]);
     assert_eq!(record.settings, stored);
     // Two policies with two trials. 15 days and 180 extra days give 195 schedules. The
     // second policy has 27 complete weeks with 3 schedules and 6 days with 2 of them.

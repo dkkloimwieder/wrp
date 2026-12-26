@@ -124,9 +124,12 @@ fn read_setting(
         faults.push(SettingFault::new(format!("{path}.{name}"), message));
     };
     let place = field(entry, "place");
-    // The matrix already compares the variants of the events.
+    // The matrix already compares the variants of the events, and all policies have one start.
     let places = Place::ALL.into_iter();
-    let known = places.filter(|place| *place != Place::EventVariants);
+    let known = places.filter(|place| {
+        let mut settings = registry::SETTINGS.iter();
+        settings.any(|setting| setting.place == *place && setting.vary)
+    });
     let found = place
         .and_then(Value::as_str)
         .and_then(|text| known.clone().find(|place| place.key() == text));
