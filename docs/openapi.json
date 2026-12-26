@@ -4256,6 +4256,231 @@
               "null"
             ]
           },
+          "generated_orders": {
+            "additionalProperties": false,
+            "description": "Values of the generated orders. Possible only with orders_from generated. Each omitted field has the value of start_preset. The orders have either a load (load_percent) or the smallest and the largest quantity of a line (min_qty and max_qty).",
+            "properties": {
+              "items": {
+                "description": "Items. Number of items that each site sells. A site with fewer items sells all of them.",
+                "maximum": 100000,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "lines_per_order": {
+                "description": "Lines of an order. Each line has another item.",
+                "maximum": 1000,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "load_percent": {
+                "description": "Load. The demand is as large as possible, but on average it loads no work center with more than this percent of its normal open hours. Only the busiest work center of all sites reaches it. Not together with the smallest or the largest quantity.",
+                "maximum": 200,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_qty": {
+                "description": "Largest quantity. Largest quantity of a line in sales units. It replaces the load.",
+                "maximum": 999999999999,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min_days": {
+                "description": "Days before the first sale. Days from the start to the first sale. Without a value, the sales begin on the first day with generated stock, and after the warm-up with every other stock.",
+                "maximum": 3650,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min_levels": {
+                "description": "Levels of the BOM. A sold item has at least so many levels of parts.",
+                "maximum": 1000,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min_qty": {
+                "description": "Smallest quantity. Smallest quantity of a line in sales units. It replaces the load.",
+                "maximum": 999999999999,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "orders": {
+                "description": "Number of orders. Number of orders for each site in the sales days. By default all of them are due in the counted days.",
+                "maximum": 100000,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "peak_day": {
+                "description": "Day of the peak. Day of the top, counted from the first counted day. Without a value, the middle of the sales days. Only with a peak above 100.",
+                "maximum": 4381,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "peak_length_days": {
+                "description": "Length of the peak. Days from the begin of the rise to the end of the fall. Only with a peak above 100.",
+                "maximum": 3650,
+                "minimum": 7,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "peak_percent": {
+                "description": "Peak. Demand on the top day in percent of the average. 100 is a level demand. The load stays the average of the counted days, so the load at the top is higher.",
+                "maximum": 500,
+                "minimum": 100,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "quantity_variation_percent": {
+                "description": "Variation of the quantities. Most difference of a line from the normal quantity of its item.",
+                "maximum": 100,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "sales_days": {
+                "description": "Sales days. Days over which the orders are spread. Without a value, the counted days. Before and after them, more orders come at the same rate.",
+                "maximum": 4382,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "seed": {
+                "description": "Start value of the orders. Another value gives other orders with the same settings.",
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "site": {
+                "description": "Site. Only this site gets orders. Without a value, every site with an item for a sale gets them.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "top_items_percent": {
+                "description": "Share of the top items. Share of one fifth of the items in the volume of a site, counted in sales units. 20 gives each item the same share.",
+                "maximum": 95,
+                "minimum": 20,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "generated_stock": {
+            "additionalProperties": false,
+            "description": "Values of the generated opening stock. Possible only with stock_from generated. Each omitted field has the value of start_preset, or of steady without generated orders.",
+            "properties": {
+              "cover_lead_time": {
+                "description": "Cover the lead time. Each item starts with enough units for its own lead time and for a few more days of its average need. Subassemblies and parts have stock too. No means only the days of demand below.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "empty_items_percent": {
+                "description": "Items without stock. Chance of each item to start without stock.",
+                "maximum": 100,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_cover_days": {
+                "description": "Most days of demand. Each item gets its own number of days between the two values.",
+                "maximum": 3650,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_stock_percent": {
+                "description": "Largest share of the stock. Each item gets a share of its calculated stock between the two values.",
+                "maximum": 1000,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min_cover_days": {
+                "description": "Fewest days of demand. Each item gets its own number of days between the two values.",
+                "maximum": 3650,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min_stock_percent": {
+                "description": "Smallest share of the stock. Each item gets a share of its calculated stock between the two values.",
+                "maximum": 1000,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "seed": {
+                "description": "Start value of the stock. Another value gives another stock with the same settings.",
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "max_extra_days": {
             "description": "Most calendar days after the counted days in which a trial waits for its open lines. The factory works on with the same plans, events and later sales. A trial ends as soon as each due line is shipped. 0 ends each trial with the last counted day. One value for all policies. Default 180.",
             "maximum": 366,
@@ -4268,6 +4493,22 @@
           "note": {
             "description": "Free text for the list.",
             "maxLength": 500,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "orders_data_set": {
+            "description": "Data sets are not built yet, so only null is possible.",
+            "type": "null"
+          },
+          "orders_from": {
+            "description": "Source of the orders. Where all orders come from: sales, forecasts, purchases, work orders, transfers and firm orders. Generated orders exist only in the run, and the run leaves out all orders of the database.",
+            "enum": [
+              "live",
+              "generated",
+              null
+            ],
             "type": [
               "string",
               "null"
@@ -5049,6 +5290,36 @@
             "description": "First simulated date in the planning time zone.",
             "format": "date",
             "type": "string"
+          },
+          "start_preset": {
+            "description": "Preset. One choice for the generated orders, the generated stock and the warm-up. It fills each value that you leave out. Only with generated orders.",
+            "enum": [
+              "steady",
+              "seasonal",
+              "demo",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stock_data_set": {
+            "description": "Data sets are not built yet, so only null is possible.",
+            "type": "null"
+          },
+          "stock_from": {
+            "description": "Opening stock. Where the units on hand at the start come from. Without a value, live orders have the stock of the database and generated orders have generated stock.",
+            "enum": [
+              "live",
+              "generated",
+              "none",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "stock_items": {
             "description": "Numbers of items whose stock history comes first. The items with the highest sales value in the counted days follow, until the limit of 50000 rows or 2000000 values for all trials. One row is one policy, item, site and week. The run gets a warning if it leaves out an item with sales or a chosen item. Default empty.",
@@ -5898,6 +6169,231 @@
               "null"
             ]
           },
+          "generated_orders": {
+            "additionalProperties": false,
+            "description": "Values of the generated orders. Possible only with orders_from generated. Each omitted field has the value of start_preset. The orders have either a load (load_percent) or the smallest and the largest quantity of a line (min_qty and max_qty).",
+            "properties": {
+              "items": {
+                "description": "Items. Number of items that each site sells. A site with fewer items sells all of them.",
+                "maximum": 100000,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "lines_per_order": {
+                "description": "Lines of an order. Each line has another item.",
+                "maximum": 1000,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "load_percent": {
+                "description": "Load. The demand is as large as possible, but on average it loads no work center with more than this percent of its normal open hours. Only the busiest work center of all sites reaches it. Not together with the smallest or the largest quantity.",
+                "maximum": 200,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_qty": {
+                "description": "Largest quantity. Largest quantity of a line in sales units. It replaces the load.",
+                "maximum": 999999999999,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min_days": {
+                "description": "Days before the first sale. Days from the start to the first sale. Without a value, the sales begin on the first day with generated stock, and after the warm-up with every other stock.",
+                "maximum": 3650,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min_levels": {
+                "description": "Levels of the BOM. A sold item has at least so many levels of parts.",
+                "maximum": 1000,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min_qty": {
+                "description": "Smallest quantity. Smallest quantity of a line in sales units. It replaces the load.",
+                "maximum": 999999999999,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "orders": {
+                "description": "Number of orders. Number of orders for each site in the sales days. By default all of them are due in the counted days.",
+                "maximum": 100000,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "peak_day": {
+                "description": "Day of the peak. Day of the top, counted from the first counted day. Without a value, the middle of the sales days. Only with a peak above 100.",
+                "maximum": 4381,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "peak_length_days": {
+                "description": "Length of the peak. Days from the begin of the rise to the end of the fall. Only with a peak above 100.",
+                "maximum": 3650,
+                "minimum": 7,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "peak_percent": {
+                "description": "Peak. Demand on the top day in percent of the average. 100 is a level demand. The load stays the average of the counted days, so the load at the top is higher.",
+                "maximum": 500,
+                "minimum": 100,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "quantity_variation_percent": {
+                "description": "Variation of the quantities. Most difference of a line from the normal quantity of its item.",
+                "maximum": 100,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "sales_days": {
+                "description": "Sales days. Days over which the orders are spread. Without a value, the counted days. Before and after them, more orders come at the same rate.",
+                "maximum": 4382,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "seed": {
+                "description": "Start value of the orders. Another value gives other orders with the same settings.",
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "site": {
+                "description": "Site. Only this site gets orders. Without a value, every site with an item for a sale gets them.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "top_items_percent": {
+                "description": "Share of the top items. Share of one fifth of the items in the volume of a site, counted in sales units. 20 gives each item the same share.",
+                "maximum": 95,
+                "minimum": 20,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "generated_stock": {
+            "additionalProperties": false,
+            "description": "Values of the generated opening stock. Possible only with stock_from generated. Each omitted field has the value of start_preset, or of steady without generated orders.",
+            "properties": {
+              "cover_lead_time": {
+                "description": "Cover the lead time. Each item starts with enough units for its own lead time and for a few more days of its average need. Subassemblies and parts have stock too. No means only the days of demand below.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "empty_items_percent": {
+                "description": "Items without stock. Chance of each item to start without stock.",
+                "maximum": 100,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_cover_days": {
+                "description": "Most days of demand. Each item gets its own number of days between the two values.",
+                "maximum": 3650,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_stock_percent": {
+                "description": "Largest share of the stock. Each item gets a share of its calculated stock between the two values.",
+                "maximum": 1000,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min_cover_days": {
+                "description": "Fewest days of demand. Each item gets its own number of days between the two values.",
+                "maximum": 3650,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min_stock_percent": {
+                "description": "Smallest share of the stock. Each item gets a share of its calculated stock between the two values.",
+                "maximum": 1000,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "seed": {
+                "description": "Start value of the stock. Another value gives another stock with the same settings.",
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "max_extra_days": {
             "description": "Most calendar days after the counted days in which a trial waits for its open lines. The factory works on with the same plans, events and later sales. A trial ends as soon as each due line is shipped. 0 ends each trial with the last counted day. One value for all policies. Default 180.",
             "maximum": 366,
@@ -5910,6 +6406,22 @@
           "note": {
             "description": "Free text for the list.",
             "maxLength": 500,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "orders_data_set": {
+            "description": "Data sets are not built yet, so only null is possible.",
+            "type": "null"
+          },
+          "orders_from": {
+            "description": "Source of the orders. Where all orders come from: sales, forecasts, purchases, work orders, transfers and firm orders. Generated orders exist only in the run, and the run leaves out all orders of the database.",
+            "enum": [
+              "live",
+              "generated",
+              null
+            ],
             "type": [
               "string",
               "null"
@@ -6691,6 +7203,36 @@
             "description": "First simulated date in the planning time zone.",
             "format": "date",
             "type": "string"
+          },
+          "start_preset": {
+            "description": "Preset. One choice for the generated orders, the generated stock and the warm-up. It fills each value that you leave out. Only with generated orders.",
+            "enum": [
+              "steady",
+              "seasonal",
+              "demo",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stock_data_set": {
+            "description": "Data sets are not built yet, so only null is possible.",
+            "type": "null"
+          },
+          "stock_from": {
+            "description": "Opening stock. Where the units on hand at the start come from. Without a value, live orders have the stock of the database and generated orders have generated stock.",
+            "enum": [
+              "live",
+              "generated",
+              "none",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "stock_items": {
             "description": "Numbers of items whose stock history comes first. The items with the highest sales value in the counted days follow, until the limit of 50000 rows or 2000000 values for all trials. One row is one policy, item, site and week. The run gets a warning if it leaves out an item with sales or a chosen item. Default empty.",
@@ -31249,6 +31791,14 @@
                               "null"
                             ]
                           },
+                          "orders_from": {
+                            "description": "Source of the orders. live for a run from before this choice.",
+                            "enum": [
+                              "live",
+                              "generated"
+                            ],
+                            "type": "string"
+                          },
                           "policies": {
                             "description": "Names of the policies in their order.",
                             "items": {
@@ -31288,6 +31838,19 @@
                               "null"
                             ]
                           },
+                          "start_preset": {
+                            "description": "Preset of the generated orders. Null without them.",
+                            "enum": [
+                              "steady",
+                              "seasonal",
+                              "demo",
+                              null
+                            ],
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
                           "started_at": {
                             "description": "Start of the run.",
                             "format": "date-time",
@@ -31300,6 +31863,15 @@
                               "completed",
                               "failed",
                               "canceled"
+                            ],
+                            "type": "string"
+                          },
+                          "stock_from": {
+                            "description": "Source of the opening stock. live for a run from before this choice.",
+                            "enum": [
+                              "live",
+                              "generated",
+                              "none"
                             ],
                             "type": "string"
                           },
@@ -31347,14 +31919,17 @@
                           "id",
                           "max_extra_days",
                           "note",
+                          "orders_from",
                           "policies",
                           "remaining_seconds",
                           "replans_done",
                           "replans_total",
                           "seed",
                           "start_date",
+                          "start_preset",
                           "started_at",
                           "status",
+                          "stock_from",
                           "timezone",
                           "trials",
                           "trials_done",
@@ -31752,6 +32327,68 @@
                         }
                       ]
                     },
+                    "forecasts": {
+                      "description": "The forecasts of the run. Null with a wrong setting. The numbers are null while an error prevents them.",
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "data_set": {
+                              "description": "Data sets are not built yet.",
+                              "type": "null"
+                            },
+                            "first_date": {
+                              "description": "First date of these rows.",
+                              "format": "date",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "from": {
+                              "description": "Generated orders have no forecast.",
+                              "enum": [
+                                "live",
+                                "none"
+                              ],
+                              "type": "string"
+                            },
+                            "last_date": {
+                              "description": "Last date of these rows.",
+                              "format": "date",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "rows": {
+                              "description": "Forecast rows of the scenarios that the policies use.",
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "values": {
+                              "description": "No generator makes forecasts yet.",
+                              "type": "null"
+                            }
+                          },
+                          "required": [
+                            "data_set",
+                            "first_date",
+                            "from",
+                            "last_date",
+                            "rows",
+                            "values"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
                     "left_out": {
                       "description": "Entries of vary that are equal to an earlier one.",
                       "minimum": 0,
@@ -31765,12 +32402,417 @@
                         "null"
                       ]
                     },
+                    "longest_lead_time_days": {
+                      "description": "Longest lead time in calendar days of one item that the sales need. Null if the data was not read.",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
                     "mrp_runs": {
                       "description": "MRP runs of all trials until the last counted day. Null with a wrong setting.",
                       "minimum": 0,
                       "type": [
                         "integer",
                         "null"
+                      ]
+                    },
+                    "orders": {
+                      "description": "The orders of the run. Null with a wrong setting. The numbers are null while an error prevents them.",
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "data_set": {
+                              "description": "Data sets are not built yet.",
+                              "type": "null"
+                            },
+                            "first_need_date": {
+                              "description": "First need date.",
+                              "format": "date",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "from": {
+                              "enum": [
+                                "live",
+                                "generated"
+                              ],
+                              "type": "string"
+                            },
+                            "items": {
+                              "description": "Sold items. An item counts once for each site.",
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "last_need_date": {
+                              "description": "Last need date.",
+                              "format": "date",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "lines": {
+                              "description": "Sales lines, with the earlier and later ones.",
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "lines_after_run": {
+                              "description": "Sales lines with a need date after the last extra day.",
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "lines_before_start": {
+                              "description": "Sales lines with a need date before the start.",
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "lines_due_in_counted_days": {
+                              "description": "Sales lines with a need date in the counted days. This is lines_due of the run.",
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "load": {
+                              "description": "Hours that the sales need at the work centers. For live orders, it covers the sales that are due in the counted days, and for generated orders those of the sales_days. All numbers have one decimal place.",
+                              "oneOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "highest_pct": {
+                                      "description": "Load of the busiest work center.",
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ]
+                                    },
+                                    "work_centers": {
+                                      "description": "The highest load first.",
+                                      "items": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "load_pct": {
+                                            "description": "Run and setup hours in percent of the open hours. Null without open hours.",
+                                            "type": [
+                                              "string",
+                                              "null"
+                                            ]
+                                          },
+                                          "name": {
+                                            "type": "string"
+                                          },
+                                          "open_hours": {
+                                            "description": "Normal open hours of all stations.",
+                                            "type": [
+                                              "string",
+                                              "null"
+                                            ]
+                                          },
+                                          "run_hours": {
+                                            "description": "Hours of run time.",
+                                            "type": [
+                                              "string",
+                                              "null"
+                                            ]
+                                          },
+                                          "setup_hours": {
+                                            "description": "Hours of setup time, with one lot for each order period of an item.",
+                                            "type": [
+                                              "string",
+                                              "null"
+                                            ]
+                                          },
+                                          "site": {
+                                            "description": "Number of the site.",
+                                            "type": "string"
+                                          },
+                                          "top_2_weeks_pct": {
+                                            "description": "Highest average load of two weeks in a row.",
+                                            "type": [
+                                              "string",
+                                              "null"
+                                            ]
+                                          },
+                                          "top_6_weeks_pct": {
+                                            "description": "Highest average load of six weeks in a row.",
+                                            "type": [
+                                              "string",
+                                              "null"
+                                            ]
+                                          },
+                                          "work_center": {
+                                            "description": "Number of the work center.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [
+                                          "load_pct",
+                                          "name",
+                                          "open_hours",
+                                          "run_hours",
+                                          "setup_hours",
+                                          "site",
+                                          "top_2_weeks_pct",
+                                          "top_6_weeks_pct",
+                                          "work_center"
+                                        ],
+                                        "type": "object"
+                                      },
+                                      "type": "array"
+                                    }
+                                  },
+                                  "required": [
+                                    "highest_pct",
+                                    "work_centers"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "max_quantity": {
+                              "description": "Largest quantity of a line in the base unit of its item.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "min_quantity": {
+                              "description": "Smallest quantity of a line in the base unit of its item.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "orders": {
+                              "description": "Sales orders, with the earlier and later ones.",
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "rows": {
+                              "description": "Sales lines and releases that the run reads.",
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "sites": {
+                              "description": "Sites with a sale.",
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "top_items_pct": {
+                              "description": "Share of the largest fifth of the items in the volume, in percent. It covers the same days as load.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "values": {
+                              "additionalProperties": false,
+                              "description": "The values of the generator. Null for live orders.",
+                              "properties": {
+                                "items": {
+                                  "description": "Items. Number of items that each site sells. A site with fewer items sells all of them.",
+                                  "maximum": 100000,
+                                  "minimum": 1,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "lines_per_order": {
+                                  "description": "Lines of an order. Each line has another item.",
+                                  "maximum": 1000,
+                                  "minimum": 1,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "load_percent": {
+                                  "description": "Load. The demand is as large as possible, but on average it loads no work center with more than this percent of its normal open hours. Only the busiest work center of all sites reaches it. Not together with the smallest or the largest quantity.",
+                                  "maximum": 200,
+                                  "minimum": 1,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "max_qty": {
+                                  "description": "Largest quantity. Largest quantity of a line in sales units. It replaces the load.",
+                                  "maximum": 999999999999,
+                                  "minimum": 1,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "min_days": {
+                                  "description": "Days before the first sale. Days from the start to the first sale. Without a value, the sales begin on the first day with generated stock, and after the warm-up with every other stock.",
+                                  "maximum": 3650,
+                                  "minimum": 0,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "min_levels": {
+                                  "description": "Levels of the BOM. A sold item has at least so many levels of parts.",
+                                  "maximum": 1000,
+                                  "minimum": 1,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "min_qty": {
+                                  "description": "Smallest quantity. Smallest quantity of a line in sales units. It replaces the load.",
+                                  "maximum": 999999999999,
+                                  "minimum": 1,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "orders": {
+                                  "description": "Number of orders. Number of orders for each site in the sales days. By default all of them are due in the counted days.",
+                                  "maximum": 100000,
+                                  "minimum": 1,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "peak_day": {
+                                  "description": "Day of the peak. Day of the top, counted from the first counted day. Without a value, the middle of the sales days. Only with a peak above 100.",
+                                  "maximum": 4381,
+                                  "minimum": 0,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "peak_length_days": {
+                                  "description": "Length of the peak. Days from the begin of the rise to the end of the fall. Only with a peak above 100.",
+                                  "maximum": 3650,
+                                  "minimum": 7,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "peak_percent": {
+                                  "description": "Peak. Demand on the top day in percent of the average. 100 is a level demand. The load stays the average of the counted days, so the load at the top is higher.",
+                                  "maximum": 500,
+                                  "minimum": 100,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "quantity_variation_percent": {
+                                  "description": "Variation of the quantities. Most difference of a line from the normal quantity of its item.",
+                                  "maximum": 100,
+                                  "minimum": 0,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "sales_days": {
+                                  "description": "Sales days. Days over which the orders are spread. Without a value, the counted days. Before and after them, more orders come at the same rate.",
+                                  "maximum": 4382,
+                                  "minimum": 1,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "seed": {
+                                  "description": "Start value of the orders. Another value gives other orders with the same settings.",
+                                  "maximum": 9007199254740991,
+                                  "minimum": 0,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "site": {
+                                  "description": "Site. Only this site gets orders. Without a value, every site with an item for a sale gets them.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "top_items_percent": {
+                                  "description": "Share of the top items. Share of one fifth of the items in the volume of a site, counted in sales units. 20 gives each item the same share.",
+                                  "maximum": 95,
+                                  "minimum": 20,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                }
+                              },
+                              "required": [],
+                              "type": [
+                                "object",
+                                "null"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "data_set",
+                            "first_need_date",
+                            "from",
+                            "items",
+                            "last_need_date",
+                            "lines",
+                            "lines_after_run",
+                            "lines_before_start",
+                            "lines_due_in_counted_days",
+                            "load",
+                            "max_quantity",
+                            "min_quantity",
+                            "orders",
+                            "rows",
+                            "sites",
+                            "top_items_pct",
+                            "values"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "type": "null"
+                        }
                       ]
                     },
                     "policies": {
@@ -32550,6 +33592,144 @@
                         "null"
                       ]
                     },
+                    "stock": {
+                      "description": "The opening stock of the run. Null with a wrong setting. The numbers are null while an error prevents them.",
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "data_set": {
+                              "description": "Data sets are not built yet.",
+                              "type": "null"
+                            },
+                            "from": {
+                              "enum": [
+                                "live",
+                                "generated",
+                                "none"
+                              ],
+                              "type": "string"
+                            },
+                            "items": {
+                              "description": "Items with units. An item counts once for each site.",
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "items_without_stock": {
+                              "description": "Items that the sales need and MRP plans, but that have no unit. An item counts once for each site.",
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "rows": {
+                              "description": "Items at a site and in a demand pool with units.",
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "value": {
+                              "description": "Value at standard cost, as a decimal string.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "values": {
+                              "additionalProperties": false,
+                              "description": "The values of the generator. Null for another stock.",
+                              "properties": {
+                                "cover_lead_time": {
+                                  "description": "Cover the lead time. Each item starts with enough units for its own lead time and for a few more days of its average need. Subassemblies and parts have stock too. No means only the days of demand below.",
+                                  "type": [
+                                    "boolean",
+                                    "null"
+                                  ]
+                                },
+                                "empty_items_percent": {
+                                  "description": "Items without stock. Chance of each item to start without stock.",
+                                  "maximum": 100,
+                                  "minimum": 0,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "max_cover_days": {
+                                  "description": "Most days of demand. Each item gets its own number of days between the two values.",
+                                  "maximum": 3650,
+                                  "minimum": 0,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "max_stock_percent": {
+                                  "description": "Largest share of the stock. Each item gets a share of its calculated stock between the two values.",
+                                  "maximum": 1000,
+                                  "minimum": 0,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "min_cover_days": {
+                                  "description": "Fewest days of demand. Each item gets its own number of days between the two values.",
+                                  "maximum": 3650,
+                                  "minimum": 0,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "min_stock_percent": {
+                                  "description": "Smallest share of the stock. Each item gets a share of its calculated stock between the two values.",
+                                  "maximum": 1000,
+                                  "minimum": 0,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "seed": {
+                                  "description": "Start value of the stock. Another value gives another stock with the same settings.",
+                                  "maximum": 9007199254740991,
+                                  "minimum": 0,
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                }
+                              },
+                              "required": [],
+                              "type": [
+                                "object",
+                                "null"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "data_set",
+                            "from",
+                            "items",
+                            "items_without_stock",
+                            "rows",
+                            "value",
+                            "values"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
                     "trials": {
                       "description": "Trials of all policies and conditions. Null with a wrong setting.",
                       "minimum": 0,
@@ -32581,11 +33761,15 @@
                     "days",
                     "errors",
                     "estimate",
+                    "forecasts",
                     "left_out",
                     "longest_chain_days",
+                    "longest_lead_time_days",
                     "mrp_runs",
+                    "orders",
                     "policies",
                     "replans",
+                    "stock",
                     "trials",
                     "warm_up_days",
                     "warnings"
@@ -32873,7 +34057,7 @@
     },
     "/api/simulation/run": {
       "post": {
-        "description": "One simulation can run in a database at a time. The service checks the settings and counts unsupported data before it answers. If warm_up_days is omitted, it also reads the item data, which takes some seconds. Send the warm_up_days of the check to avoid this. Other problems of the data appear later as a failed run.",
+        "description": "One simulation can run in a database at a time. The service checks the settings and counts unsupported data before it answers. With generated orders it also draws them before the answer, so a catalog that cannot give these orders is a fault of the settings. If warm_up_days is omitted, it also reads the item data, which takes some seconds. Send the warm_up_days of the check to avoid this. Other problems of the data appear later as a failed run.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -32905,6 +34089,13 @@
                       "minimum": 0,
                       "type": "integer"
                     },
+                    "orders_from": {
+                      "enum": [
+                        "live",
+                        "generated"
+                      ],
+                      "type": "string"
+                    },
                     "policies": {
                       "description": "Policies of the run, also those from vary.",
                       "minimum": 1,
@@ -32914,9 +34105,30 @@
                       "format": "uuid",
                       "type": "string"
                     },
+                    "start_preset": {
+                      "description": "Preset of the generated orders. Null without them.",
+                      "enum": [
+                        "steady",
+                        "seasonal",
+                        "demo",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
                     "status": {
                       "enum": [
                         "running"
+                      ],
+                      "type": "string"
+                    },
+                    "stock_from": {
+                      "enum": [
+                        "live",
+                        "generated",
+                        "none"
                       ],
                       "type": "string"
                     },
@@ -32929,9 +34141,12 @@
                     "conditions",
                     "days",
                     "left_out",
+                    "orders_from",
                     "policies",
                     "run_id",
+                    "start_preset",
                     "status",
+                    "stock_from",
                     "warm_up_days"
                   ],
                   "type": "object"
@@ -33056,7 +34271,7 @@
     },
     "/api/simulation/setting": {
       "get": {
-        "description": "Labels, limits and defaults of the settings of a policy, of its items and of a condition, and the random events. The service uses the same list for its rules.",
+        "description": "Labels, limits and defaults of the settings of the start, of a policy, of its items and of a condition, and the random events. The service uses the same list for its rules.",
         "responses": {
           "200": {
             "content": {
@@ -33101,6 +34316,262 @@
                         "required": [
                           "label",
                           "value"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "presets": {
+                      "description": "Choices for the complete start. A null means that the value follows another setting, for example the counted days.",
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "generated_orders": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "items": {
+                                "description": "Items. Number of items that each site sells. A site with fewer items sells all of them.",
+                                "maximum": 100000,
+                                "minimum": 1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "lines_per_order": {
+                                "description": "Lines of an order. Each line has another item.",
+                                "maximum": 1000,
+                                "minimum": 1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "load_percent": {
+                                "description": "Load. The demand is as large as possible, but on average it loads no work center with more than this percent of its normal open hours. Only the busiest work center of all sites reaches it. Not together with the smallest or the largest quantity.",
+                                "maximum": 200,
+                                "minimum": 1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "max_qty": {
+                                "description": "Largest quantity. Largest quantity of a line in sales units. It replaces the load.",
+                                "maximum": 999999999999,
+                                "minimum": 1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "min_days": {
+                                "description": "Days before the first sale. Days from the start to the first sale. Without a value, the sales begin on the first day with generated stock, and after the warm-up with every other stock.",
+                                "maximum": 3650,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "min_levels": {
+                                "description": "Levels of the BOM. A sold item has at least so many levels of parts.",
+                                "maximum": 1000,
+                                "minimum": 1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "min_qty": {
+                                "description": "Smallest quantity. Smallest quantity of a line in sales units. It replaces the load.",
+                                "maximum": 999999999999,
+                                "minimum": 1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "orders": {
+                                "description": "Number of orders. Number of orders for each site in the sales days. By default all of them are due in the counted days.",
+                                "maximum": 100000,
+                                "minimum": 1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "peak_day": {
+                                "description": "Day of the peak. Day of the top, counted from the first counted day. Without a value, the middle of the sales days. Only with a peak above 100.",
+                                "maximum": 4381,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "peak_length_days": {
+                                "description": "Length of the peak. Days from the begin of the rise to the end of the fall. Only with a peak above 100.",
+                                "maximum": 3650,
+                                "minimum": 7,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "peak_percent": {
+                                "description": "Peak. Demand on the top day in percent of the average. 100 is a level demand. The load stays the average of the counted days, so the load at the top is higher.",
+                                "maximum": 500,
+                                "minimum": 100,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "quantity_variation_percent": {
+                                "description": "Variation of the quantities. Most difference of a line from the normal quantity of its item.",
+                                "maximum": 100,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "sales_days": {
+                                "description": "Sales days. Days over which the orders are spread. Without a value, the counted days. Before and after them, more orders come at the same rate.",
+                                "maximum": 4382,
+                                "minimum": 1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "seed": {
+                                "description": "Start value of the orders. Another value gives other orders with the same settings.",
+                                "maximum": 9007199254740991,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "site": {
+                                "description": "Site. Only this site gets orders. Without a value, every site with an item for a sale gets them.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "top_items_percent": {
+                                "description": "Share of the top items. Share of one fifth of the items in the volume of a site, counted in sales units. 20 gives each item the same share.",
+                                "maximum": 95,
+                                "minimum": 20,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [],
+                            "type": "object"
+                          },
+                          "generated_stock": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "cover_lead_time": {
+                                "description": "Cover the lead time. Each item starts with enough units for its own lead time and for a few more days of its average need. Subassemblies and parts have stock too. No means only the days of demand below.",
+                                "type": [
+                                  "boolean",
+                                  "null"
+                                ]
+                              },
+                              "empty_items_percent": {
+                                "description": "Items without stock. Chance of each item to start without stock.",
+                                "maximum": 100,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "max_cover_days": {
+                                "description": "Most days of demand. Each item gets its own number of days between the two values.",
+                                "maximum": 3650,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "max_stock_percent": {
+                                "description": "Largest share of the stock. Each item gets a share of its calculated stock between the two values.",
+                                "maximum": 1000,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "min_cover_days": {
+                                "description": "Fewest days of demand. Each item gets its own number of days between the two values.",
+                                "maximum": 3650,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "min_stock_percent": {
+                                "description": "Smallest share of the stock. Each item gets a share of its calculated stock between the two values.",
+                                "maximum": 1000,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "seed": {
+                                "description": "Start value of the stock. Another value gives another stock with the same settings.",
+                                "maximum": 9007199254740991,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [],
+                            "type": "object"
+                          },
+                          "help": {
+                            "type": "string"
+                          },
+                          "label": {
+                            "type": "string"
+                          },
+                          "value": {
+                            "enum": [
+                              "steady",
+                              "seasonal",
+                              "demo"
+                            ],
+                            "type": "string"
+                          },
+                          "warm_up_days": {
+                            "description": "Null if the preset does not set the warm-up.",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "generated_orders",
+                          "generated_stock",
+                          "help",
+                          "label",
+                          "value",
+                          "warm_up_days"
                         ],
                         "type": "object"
                       },
@@ -33223,10 +34694,14 @@
                                 ]
                               },
                               "place": {
+                                "description": "run is a field of the complete run. generated_orders and generated_stock are its objects with this name.",
                                 "enum": [
                                   "policy",
                                   "item_settings",
-                                  "conditions"
+                                  "conditions",
+                                  "run",
+                                  "generated_orders",
+                                  "generated_stock"
                                 ],
                                 "type": "string"
                               },
@@ -33351,6 +34826,7 @@
                   "required": [
                     "distributions",
                     "groups",
+                    "presets",
                     "settings"
                   ],
                   "type": "object"
@@ -33869,6 +35345,13 @@
                         "null"
                       ]
                     },
+                    "data_sets": {
+                      "description": "Always empty, because data sets are not built yet.",
+                      "items": {
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
                     "days": {
                       "type": [
                         "integer",
@@ -33932,6 +35415,14 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "orders_from": {
+                      "description": "Source of the orders. live for a run from before this choice.",
+                      "enum": [
+                        "live",
+                        "generated"
+                      ],
+                      "type": "string"
                     },
                     "policies": {
                       "items": {
@@ -35932,6 +37423,26 @@
                         "null"
                       ]
                     },
+                    "start_from_default": {
+                      "description": "Paths of the settings of the start that the user left out and whose default depends on another setting. Possible are stock_from, generated_orders.min_days, generated_orders.sales_days and generated_orders.peak_day. If a copy leaves them out too, they follow the other setting again. Empty for a run from before this information.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "start_preset": {
+                      "description": "Preset of the generated orders. Null without them.",
+                      "enum": [
+                        "steady",
+                        "seasonal",
+                        "demo",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
                     "started_at": {
                       "description": "Start of the run.",
                       "format": "date-time",
@@ -35944,6 +37455,15 @@
                         "completed",
                         "failed",
                         "canceled"
+                      ],
+                      "type": "string"
+                    },
+                    "stock_from": {
+                      "description": "Source of the opening stock. live for a run from before this choice.",
+                      "enum": [
+                        "live",
+                        "generated",
+                        "none"
                       ],
                       "type": "string"
                     },
@@ -36006,6 +37526,7 @@
                     "completed_at",
                     "conditions",
                     "counted_from",
+                    "data_sets",
                     "days",
                     "end_date",
                     "engine_version",
@@ -36017,6 +37538,7 @@
                     "left_out",
                     "max_extra_days",
                     "note",
+                    "orders_from",
                     "policies",
                     "release",
                     "remaining_seconds",
@@ -36026,8 +37548,11 @@
                     "settings",
                     "short_production",
                     "start_date",
+                    "start_from_default",
+                    "start_preset",
                     "started_at",
                     "status",
+                    "stock_from",
                     "timezone",
                     "trials",
                     "trials_done",

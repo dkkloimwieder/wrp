@@ -177,6 +177,7 @@ pub(crate) async fn settings(State(pool): State<PgPool>) -> Result<Json<Value>, 
 // The size of the run, because the start can make more entries than the request has.
 fn started(run: &wamn_sim::StartedRun) -> Value {
     let settings = run.settings();
+    let start = &settings.run;
     let left_out = settings.generated_from.as_ref();
     let left_out = left_out.and_then(|from| from["left_out"].as_u64());
     json!({
@@ -184,7 +185,9 @@ fn started(run: &wamn_sim::StartedRun) -> Value {
         "policies":settings.run.policies.len(),
         "conditions":settings.run.conditions.len(),
         "left_out":left_out.unwrap_or(0),
-        "days":settings.run.days,"warm_up_days":settings.run.warm_up_days
+        "days":settings.run.days,"warm_up_days":settings.run.warm_up_days,
+        "orders_from":start.orders_from,"stock_from":start.effective_stock_from(),
+        "start_preset":start.start_preset
     })
 }
 
@@ -343,8 +346,9 @@ fn summary(record: &RunRecord) -> Map<String, Value> {
         ("trials", settings["trials"].clone()),
         ("seed", settings["seed"].clone()),
     ]
-    .map(|(name, value)| (name.to_owned(), value))
     .into_iter()
+    .chain(record.start_choices())
+    .map(|(name, value)| (name.to_owned(), value))
     .collect()
 }
 
@@ -423,7 +427,20 @@ fn answer(
     centers: &BTreeMap<String, WorkCenter>,
 ) -> Value {
     let mut settings = record.start_settings();
-    // A run from before the item settings has none. Its answer has the same form as every other.
+    // A run from before a setting has none. Its answer has the same form as every other.
+    if let Some(fields) = settings.as_object_mut() {
+        for (name, value) in record.start_choices() {
+            fields.entry(name).or_insert(value);
+        }
+        for name in [
+            "generated_orders",
+            "generated_stock",
+            "orders_data_set",
+            "stock_data_set",
+        ] {
+            fields.entry(name).or_insert(Value::Null);
+        }
+    }
     let policies = settings.get_mut("policies").and_then(Value::as_array_mut);
     for policy in policies
         .into_iter()
@@ -473,6 +490,9 @@ fn answer(
         json!(record.varied_conditions()),
     );
     run.insert("generated_from".into(), record.generated_from().clone());
+    run.insert("start_from_default".into(), record.start_from_default());
+    // Nobody can choose a data set yet.
+    run.insert("data_sets".into(), json!([]));
     run.insert("release".into(), json!(record.has_release_settings()));
     run.insert(
         "short_production".into(),

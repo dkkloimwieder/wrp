@@ -1,11 +1,12 @@
 //! Requests of the factory simulation.
 
+use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Value, json};
 use sim_core::registry::{
     self, DISTRIBUTIONS, EVENTS, Mode, Place, SETTINGS, Setting, ValueType as SettingType,
 };
 use sim_core::result::{TRIAL_VALUES, Unit, ValueInfo, ValueType, WORK_CENTER_VALUES};
-use sim_core::settings::{DEFAULT_PRIORITY_RULE, FaultCode};
+use sim_core::settings::{DEFAULT_PRIORITY_RULE, FaultCode, StartPreset};
 use wamn_sim::{DataProblemCode, MAX_DELETED_RUNS};
 
 use super::calls::{JSON, error_schema, operation, response, table_read, write};
@@ -182,6 +183,41 @@ fn policy() -> Value {
     })
 }
 
+/// The settings of a place of the start, one property for each setting.
+fn start_fields(place: Place) -> Value {
+    let mut properties = json!({});
+    for setting in SETTINGS.iter().filter(|setting| setting.place == place) {
+        let mut schema = match setting.value_type {
+            SettingType::Whole => json!({"type":"integer"}),
+            SettingType::Flag => json!({"type":"boolean"}),
+            SettingType::Choice => {
+                let choices = setting.choices.unwrap_or_default().iter();
+                let choices: Vec<_> = choices.map(|choice| json!(choice.value)).collect();
+                json!({"type":"string","enum":choices})
+            }
+            _ => json!({"type":"string"}),
+        };
+        for (name, limit) in [("minimum", setting.min), ("maximum", setting.max)] {
+            if let Some(limit) = limit.and_then(|limit| limit.to_i64()) {
+                schema[name] = json!(limit);
+            }
+        }
+        schema["description"] = json!(format!("{}. {}", setting.label, setting.help));
+        properties[setting.key] = nullable(schema);
+    }
+    properties
+}
+
+/// The complete object of a generator, or null.
+fn generator(place: Place, text: &str) -> Value {
+    let mut schema = nullable(object(start_fields(place), &[]));
+    schema["description"] = json!(text);
+    schema
+}
+
+const GENERATED_ORDERS: &str = "Values of the generated orders. Possible only with orders_from generated. Each omitted field has the value of start_preset. The orders have either a load (load_percent) or the smallest and the largest quantity of a line (min_qty and max_qty).";
+const GENERATED_STOCK: &str = "Values of the generated opening stock. Possible only with stock_from generated. Each omitted field has the value of start_preset, or of steady without generated orders.";
+
 fn settings() -> Value {
     let mut named = policy();
     named["name"] = json!({"type":"string","minLength":1,"maxLength":200,"description":"Different for each policy."});
@@ -225,6 +261,16 @@ fn settings() -> Value {
         }),
         &["start_date", "policies"],
     );
+    let fields = &mut settings["properties"];
+    if let (Some(fields), Value::Object(start)) = (fields.as_object_mut(), start_fields(Place::Run))
+    {
+        fields.extend(start);
+    }
+    fields["generated_orders"] = generator(Place::GeneratedOrders, GENERATED_ORDERS);
+    fields["generated_stock"] = generator(Place::GeneratedStock, GENERATED_STOCK);
+    for name in ["orders_data_set", "stock_data_set"] {
+        fields[name] = json!({"type":"null","description":"Data sets are not built yet, so only null is possible."});
+    }
     settings["description"] = json!(
         "Null has the same meaning as an omitted field. Unknown fields are errors. The detail of a run returns the settings with a value for every default."
     );
@@ -395,6 +441,13 @@ fn schemas(schemas: &mut Value) {
     schemas["SimulationWorkCenterHours"] = complete(hours);
 }
 
+fn preset_name() -> Value {
+    let presets = StartPreset::ALL.map(StartPreset::name);
+    nullable(
+        json!({"type":"string","enum":presets,"description":"Preset of the generated orders. Null without them."}),
+    )
+}
+
 // The list and the detail share these fields.
 fn summary() -> Value {
     let time = |text: &str| json!({"type":"string","format":"date-time","description":text});
@@ -423,7 +476,10 @@ fn summary() -> Value {
         "timezone":{"type":["string","null"],"description":"Planning time zone of the run."},
         "warm_up_days":setting,"days":setting,
         "max_extra_days":{"type":["integer","null"],"description":"Null for a run from before the extra days. Such a run ended with its counted days."},
-        "trials":setting,"seed":setting
+        "trials":setting,"seed":setting,
+        "orders_from":{"type":"string","enum":["live","generated"],"description":"Source of the orders. live for a run from before this choice."},
+        "stock_from":{"type":"string","enum":["live","generated","none"],"description":"Source of the opening stock. live for a run from before this choice."},
+        "start_preset":preset_name()
     })
 }
 
@@ -517,6 +573,14 @@ fn detail() -> Value {
     );
     fields["left_out"] = json!({"type":"integer","minimum":0,"description":"Entries of vary that were equal to an earlier one."});
     fields["generated_from"] = json!({"type":["object","null"],"additionalProperties":true,"description":"What the user wrote before vary made more entries. Null without vary."});
+    fields["start_from_default"] = with_note(
+        array(json!({"type":"string"})),
+        "Paths of the settings of the start that the user left out and whose default depends on another setting. Possible are stock_from, generated_orders.min_days, generated_orders.sales_days and generated_orders.peak_day. If a copy leaves them out too, they follow the other setting again. Empty for a run from before this information.",
+    );
+    fields["data_sets"] = with_note(
+        array(json!({"type":"object"})),
+        "Always empty, because data sets are not built yet.",
+    );
     fields["release"] = json!({"type":"boolean","description":"False for a run from before the settings schedule_days, release_days and released_work_dates. Its settings do not have them, and it worked with schedule_days equal to replan_days, release_days 0 and released_work_dates planned. A copy without these values gets the present defaults."});
     fields["short_production"] = json!({"type":"boolean","description":"False for a run from before the setting allow_short_production. Its settings do not have it, and it worked with allow_short_production false. A copy without this value gets the present default true, so send false for the same rules."});
     fields["conditions"] = array(condition);
@@ -541,7 +605,7 @@ fn start() -> Value {
         json!({}),
     );
     post["description"] = json!(
-        "One simulation can run in a database at a time. The service checks the settings and counts unsupported data before it answers. If warm_up_days is omitted, it also reads the item data, which takes some seconds. Send the warm_up_days of the check to avoid this. Other problems of the data appear later as a failed run."
+        "One simulation can run in a database at a time. The service checks the settings and counts unsupported data before it answers. With generated orders it also draws them before the answer, so a catalog that cannot give these orders is a fault of the settings. If warm_up_days is omitted, it also reads the item data, which takes some seconds. Send the warm_up_days of the check to avoid this. Other problems of the data appear later as a failed run."
     );
     let responses = &mut post["responses"];
     if let Some(responses) = responses.as_object_mut() {
@@ -557,7 +621,10 @@ fn start() -> Value {
             "conditions":{"type":"integer","minimum":1,"description":"Conditions of the run with every combination of the event variants."},
             "left_out":{"type":"integer","minimum":0,"description":"Entries of vary that were equal to an earlier one."},
             "days":{"type":"integer","minimum":1},
-            "warm_up_days":{"type":"integer","minimum":0}
+            "warm_up_days":{"type":"integer","minimum":0},
+            "orders_from":{"type":"string","enum":["live","generated"]},
+            "stock_from":{"type":"string","enum":["live","generated","none"]},
+            "start_preset":preset_name()
         })),
     );
     let mut busy = error_schema(409, "");
@@ -572,6 +639,75 @@ fn start() -> Value {
         error_schema(422, "SimulationError"),
     );
     post
+}
+
+fn no_data_set() -> Value {
+    json!({"type":"null","description":"Data sets are not built yet."})
+}
+
+fn orders_of_check() -> Value {
+    let maybe = |text: &str| nullable(json!({"type":"integer","minimum":0,"description":text}));
+    let text = |text: &str| nullable(json!({"type":"string","description":text}));
+    let date = |text: &str| nullable(json!({"type":"string","format":"date","description":text}));
+    let center = complete(json!({
+        "work_center":{"type":"string","description":"Number of the work center."},
+        "name":{"type":"string"},
+        "site":{"type":"string","description":"Number of the site."},
+        "run_hours":text("Hours of run time."),
+        "setup_hours":text("Hours of setup time, with one lot for each order period of an item."),
+        "open_hours":text("Normal open hours of all stations."),
+        "load_pct":text("Run and setup hours in percent of the open hours. Null without open hours."),
+        "top_6_weeks_pct":text("Highest average load of six weeks in a row."),
+        "top_2_weeks_pct":text("Highest average load of two weeks in a row.")
+    }));
+    let load = complete(json!({
+        "highest_pct":text("Load of the busiest work center."),
+        "work_centers":with_note(array(center), "The highest load first.")
+    }));
+    complete(json!({
+        "from":{"type":"string","enum":["live","generated"]},
+        "values":generator(Place::GeneratedOrders, "The values of the generator. Null for live orders."),
+        "data_set":no_data_set(),
+        "rows":maybe("Sales lines and releases that the run reads."),
+        "sites":maybe("Sites with a sale."),
+        "orders":maybe("Sales orders, with the earlier and later ones."),
+        "lines":maybe("Sales lines, with the earlier and later ones."),
+        "lines_due_in_counted_days":maybe("Sales lines with a need date in the counted days. This is lines_due of the run."),
+        "lines_before_start":maybe("Sales lines with a need date before the start."),
+        "lines_after_run":maybe("Sales lines with a need date after the last extra day."),
+        "items":maybe("Sold items. An item counts once for each site."),
+        "first_need_date":date("First need date."),
+        "last_need_date":date("Last need date."),
+        "min_quantity":text("Smallest quantity of a line in the base unit of its item."),
+        "max_quantity":text("Largest quantity of a line in the base unit of its item."),
+        "top_items_pct":text("Share of the largest fifth of the items in the volume, in percent. It covers the same days as load."),
+        "load":with_note(or_null(load), "Hours that the sales need at the work centers. For live orders, it covers the sales that are due in the counted days, and for generated orders those of the sales_days. All numbers have one decimal place.")
+    }))
+}
+
+fn forecasts_of_check() -> Value {
+    let date = |text: &str| nullable(json!({"type":"string","format":"date","description":text}));
+    complete(json!({
+        "from":{"type":"string","enum":["live","none"],"description":"Generated orders have no forecast."},
+        "values":{"type":"null","description":"No generator makes forecasts yet."},
+        "data_set":no_data_set(),
+        "rows":nullable(json!({"type":"integer","minimum":0,"description":"Forecast rows of the scenarios that the policies use."})),
+        "first_date":date("First date of these rows."),
+        "last_date":date("Last date of these rows.")
+    }))
+}
+
+fn stock_of_check() -> Value {
+    let maybe = |text: &str| nullable(json!({"type":"integer","minimum":0,"description":text}));
+    complete(json!({
+        "from":{"type":"string","enum":["live","generated","none"]},
+        "values":generator(Place::GeneratedStock, "The values of the generator. Null for another stock."),
+        "data_set":no_data_set(),
+        "rows":maybe("Items at a site and in a demand pool with units."),
+        "items":maybe("Items with units. An item counts once for each site."),
+        "items_without_stock":maybe("Items that the sales need and MRP plans, but that have no unit. An item counts once for each site."),
+        "value":nullable(json!({"type":"string","description":"Value at standard cost, as a decimal string."}))
+    }))
 }
 
 fn check() -> Value {
@@ -618,6 +754,10 @@ fn check() -> Value {
             "days":maybe("Counted days of the run. Null for a wrong value."),
             "warm_up_days":maybe("Warm-up of the run. Null if the request omits it and has a wrong setting."),
             "longest_chain_days":maybe("Longest chain of lead times in calendar days. Null if the data was not read."),
+            "longest_lead_time_days":maybe("Longest lead time in calendar days of one item that the sales need. Null if the data was not read."),
+            "orders":with_note(or_null(orders_of_check()), "The orders of the run. Null with a wrong setting. The numbers are null while an error prevents them."),
+            "forecasts":with_note(or_null(forecasts_of_check()), "The forecasts of the run. Null with a wrong setting. The numbers are null while an error prevents them."),
+            "stock":with_note(or_null(stock_of_check()), "The opening stock of the run. Null with a wrong setting. The numbers are null while an error prevents them."),
             "policies":with_note(array(policy), "The policies of the run, also those from vary. Empty with a wrong setting."),
             "conditions":with_note(array(complete(condition)), "The conditions of the run. Empty with a wrong setting."),
             "left_out":count("Entries of vary that are equal to an earlier one."),
@@ -648,7 +788,7 @@ fn setting_list() -> Value {
     let groups = json!({"type":"string","enum":["purchased","assembly","finished"]});
     let setting = complete(json!({
         "key":text,
-        "place":{"type":"string","enum":["policy","item_settings","conditions"]},
+        "place":{"type":"string","enum":["policy","item_settings","conditions","run","generated_orders","generated_stock"],"description":"run is a field of the complete run. generated_orders and generated_stock are its objects with this name."},
         "label":with_note(text.clone(), "Name for a user. Generated names and messages use it."),
         "help":text,
         "unit":{"type":["string","null"],"description":"What a number counts: days, units or percent."},
@@ -669,6 +809,13 @@ fn setting_list() -> Value {
         "path":with_note(text.clone(), "Path inside of a variant, for example days.low."),
         "label":text,"unit":text,"min":text,"max":text,"decimal_places":{"type":"integer"}
     }));
+    let preset = complete(json!({
+        "value":{"type":"string","enum":StartPreset::ALL.map(StartPreset::name)},
+        "label":text,"help":text,
+        "warm_up_days":{"type":["integer","null"],"description":"Null if the preset does not set the warm-up."},
+        "generated_orders":object(start_fields(Place::GeneratedOrders), &[]),
+        "generated_stock":object(start_fields(Place::GeneratedStock), &[])
+    }));
     let event = complete(json!({
         "key":text,"place":{"type":"string","enum":["event_variants"]},"label":text,"help":text,
         "note":with_note(text.clone(), "What one value is for and which numbers are normal."),
@@ -679,12 +826,13 @@ fn setting_list() -> Value {
         complete(json!({
             "groups":array(complete(named)),
             "distributions":array(complete(distribution)),
+            "presets":with_note(array(preset), "Choices for the complete start. A null means that the value follows another setting, for example the counted days."),
             "settings":array(json!({"oneOf":[setting,event]}))
         })),
         &[500],
     );
     get["description"] = json!(
-        "Labels, limits and defaults of the settings of a policy, of its items and of a condition, and the random events. The service uses the same list for its rules."
+        "Labels, limits and defaults of the settings of the start, of a policy, of its items and of a condition, and the random events. The service uses the same list for its rules."
     );
     get
 }

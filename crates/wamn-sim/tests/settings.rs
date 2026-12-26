@@ -1,7 +1,10 @@
 //! The JSON document of a run and its faults.
 
 use serde_json::{Value, json};
-use sim_core::settings::{CombineDays, DEFAULT_PRIORITY_RULE, EventVariants, ItemSettings, Policy};
+use sim_core::settings::{
+    CombineDays, DEFAULT_PRIORITY_RULE, EventVariants, GeneratedOrders, GeneratedStock,
+    ItemSettings, OrdersFrom, Policy, StartPreset,
+};
 use wamn_sim::{SimulationSettings, parse_settings, processors};
 
 fn faults(document: &Value) -> Vec<String> {
@@ -82,6 +85,20 @@ fn both_example_files_are_valid_and_say_that_their_numbers_are_invented() {
 }
 
 #[test]
+fn the_generated_example_needs_only_a_catalog() {
+    let text = include_str!("../examples/generated.json");
+    let settings = parse_settings(&serde_json::from_str(text).unwrap()).unwrap();
+    let note = settings.note.as_deref().unwrap();
+    assert!(note.starts_with("The numbers are invented."), "{note}");
+    let run = settings.run;
+    assert_eq!(run.orders_from, OrdersFrom::Generated);
+    // Each written value is the one of the preset, so the file shows only the names.
+    let preset = StartPreset::Steady;
+    assert_eq!(run.generated_orders, Some(GeneratedOrders::new(preset, 90)));
+    assert_eq!(run.generated_stock, Some(GeneratedStock::new(preset)));
+}
+
+#[test]
 fn the_example_files_use_the_default_priority_rule() {
     for text in [
         include_str!("../examples/no-events.json"),
@@ -113,7 +130,9 @@ fn null_and_an_omitted_value_mean_the_default() {
             "capacity_buffer_days": null, "max_days_early": null, "material_scope": null,
             "priority_policy": null, "forecast_scenario": null, "item_settings": null
         }],
-        "conditions": null, "vary": null, "vary_combinations": null
+        "conditions": null, "vary": null, "vary_combinations": null, "start_preset": null,
+        "orders_from": null, "stock_from": null, "generated_orders": null,
+        "generated_stock": null, "orders_data_set": null, "stock_data_set": null
     });
     assert_eq!(parse_settings(&explicit).unwrap(), omitted);
     let run = omitted.run;

@@ -88,7 +88,8 @@ async fn row_45_one_of_two_starts_runs_and_the_other_gets_409(pool: PgPool) -> T
     assert_eq!(
         started,
         json!({"run_id": id, "status": "running", "policies": 2, "conditions": 1, "left_out": 0,
-               "days": 3, "warm_up_days": 0})
+               "days": 3, "warm_up_days": 0, "orders_from": "live", "stock_from": "live",
+               "start_preset": null})
     );
     let refused: Value = serde_json::from_str(&loser.body)?;
     assert_eq!(
@@ -351,7 +352,27 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
     for policy in again["policies"].as_array_mut().context("policies")? {
         policy["item_settings"] = json!({});
     }
+    // Nor has it the choices of the start. It used the rows of the database, and so does a copy.
+    for (name, value) in [
+        ("orders_from", json!("live")),
+        ("stock_from", json!("live")),
+        ("start_preset", Value::Null),
+        ("generated_orders", Value::Null),
+        ("generated_stock", Value::Null),
+        ("orders_data_set", Value::Null),
+        ("stock_data_set", Value::Null),
+    ] {
+        again[name] = value;
+    }
     assert_eq!(during["settings"], again);
+    assert_eq!(
+        (&during["orders_from"], &during["stock_from"]),
+        (&json!("live"), &json!("live"))
+    );
+    assert_eq!(
+        (&during["start_from_default"], &during["data_sets"]),
+        (&json!([]), &json!([]))
+    );
     // It is also older than the release settings, and nobody writes them into its answer.
     assert_eq!(during["release"], false);
     assert_eq!(during["short_production"], false);

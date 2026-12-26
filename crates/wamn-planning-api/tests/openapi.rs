@@ -1,4 +1,11 @@
+#![expect(
+    clippy::duplicate_mod,
+    reason = "both fixtures of wamn-sim use the one of wamn-mrp"
+)]
+
 mod common;
+#[path = "../../wamn-sim/tests/common/factory.rs"]
+mod factory;
 #[path = "../../wamn-sim/tests/common/mod.rs"]
 mod fake;
 #[path = "../../wamn-sim/tests/common/matrix.rs"]
@@ -767,6 +774,7 @@ async fn simulation_answers_match_the_document(pool: PgPool) -> fake::TestResult
     for example in [
         include_str!("../../wamn-sim/examples/no-events.json"),
         include_str!("../../wamn-sim/examples/events.json"),
+        include_str!("../../wamn-sim/examples/generated.json"),
     ] {
         // The document accepts both files. This data prevents the start.
         let schema = &api.doc["components"]["schemas"]["SimulationSettings"];
@@ -1029,5 +1037,39 @@ async fn the_check_and_the_settings_list_match_the_document(pool: PgPool) -> fak
         assert_eq!(answer["estimate"].is_object(), can_start);
     }
     api.call("POST", check, "[]", 400).await?;
+    Ok(())
+}
+
+/// The answers about generated orders have the form of the document, with all numbers.
+#[sqlx::test(migrations = "../../migrations")]
+async fn generated_orders_match_the_document(pool: PgPool) -> factory::TestResult {
+    factory::Factory::new(&pool, "UTC").await?;
+    let api = Api {
+        pool,
+        doc: serde_json::from_str(&std::fs::read_to_string(FILE)?)?,
+    };
+    let settings = json!({
+        "start_date": "2026-01-05", "warm_up_days": 3, "days": 14, "max_extra_days": 0,
+        "orders_from": "generated", "policies": [{"name": "a", "display_horizon_days": 40}],
+        "generated_orders": {"orders": 9, "items": 5, "load_percent": 60, "peak_percent": 120,
+                             "peak_length_days": 10}
+    });
+    let body = settings.to_string();
+    let answer = api
+        .call("POST", "/api/simulation/check", &body, 200)
+        .await?;
+    assert_eq!(answer["errors"], json!([]));
+    assert_eq!(
+        answer["orders"]["load"]["work_centers"]
+            .as_array()
+            .map(Vec::len),
+        Some(3)
+    );
+    assert!(answer["stock"]["value"].is_string());
+    let started = api.call("POST", "/api/simulation/run", &body, 202).await?;
+    let id = started["run_id"].as_str().context("run_id")?;
+    let detail = api.get(&format!("/api/simulation/{id}")).await?;
+    assert_eq!(detail["settings"]["generated_orders"]["peak_day"], 7);
+    api.get("/api/simulation").await?;
     Ok(())
 }

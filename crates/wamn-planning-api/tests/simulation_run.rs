@@ -50,8 +50,120 @@ async fn the_answer_of_a_start_has_the_size_of_the_run(pool: PgPool) -> TestResu
     assert_eq!(
         started,
         json!({"run_id": started["run_id"], "status": "running", "policies": 4, "conditions": 1,
-               "left_out": 2, "days": 2, "warm_up_days": 3})
+               "left_out": 2, "days": 2, "warm_up_days": 3, "orders_from": "live",
+               "stock_from": "live", "start_preset": null})
     );
+    Ok(())
+}
+
+/// The choices of the start are in every answer, and a copy gives the same start.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_generated_start_is_in_every_answer(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?;
+    let mut settings = settings(12, 1);
+    settings["start_preset"] = json!("demo");
+    settings["orders_from"] = json!("generated");
+    settings["generated_orders"] = json!({"orders": 9});
+    let checked = call(&pool, "POST", "/api/simulation/check", &settings, 200).await?;
+    assert_eq!(checked["errors"], json!([]));
+    assert_eq!(checked["orders"]["lines_due_in_counted_days"], 18);
+    assert_eq!(checked["stock"]["from"], "generated");
+    let started = call(&pool, "POST", RUN, &settings, 202).await?;
+    let choices = |row: &Value| json!([row["orders_from"], row["stock_from"], row["start_preset"]]);
+    let expected = json!(["generated", "generated", "demo"]);
+    assert_eq!(choices(&started), expected);
+    let id = started["run_id"].as_str().context("run_id")?;
+    wait_for_end(&pool, id.parse()?).await?;
+    let detail = get(&pool, &format!("/api/simulation/{id}")).await?;
+    assert_eq!(detail["status"], "completed", "{}", detail["error_message"]);
+    assert_eq!(choices(&detail), expected);
+    assert_eq!(choices(&detail["settings"]), expected);
+    assert_eq!(
+        detail["start_from_default"],
+        json!([
+            "stock_from",
+            "generated_orders.min_days",
+            "generated_orders.sales_days"
+        ])
+    );
+    assert_eq!(detail["settings"]["generated_orders"]["sales_days"], 12);
+    assert_eq!(detail["settings"]["generated_orders"]["min_days"], 0);
+    let list = get(&pool, "/api/simulation").await?;
+    assert_eq!(choices(&list["simulations"][0]), expected);
+    let copy = call(
+        &pool,
+        "POST",
+        "/api/simulation/check",
+        &detail["settings"],
+        200,
+    )
+    .await?;
+    assert_eq!(copy["orders"], checked["orders"]);
+    assert_eq!(copy["stock"], checked["stock"]);
+
+    let refused = json!({"start_date": "2026-01-05", "policies": [{"name": "a"}],
+        "orders_from": "generated", "generated_orders": {"site": "nowhere"}});
+    let refused = call(&pool, "POST", RUN, &refused, 422).await?;
+    assert_eq!(
+        refused["errors"],
+        json!([{"code": "invalid_setting", "field": "generated_orders.site",
+                "message": "is not the number of a site"}])
+    );
+    Ok(())
+}
+
+/// Test 28: the list has the fields of the start, their limits and the presets.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_settings_list_has_the_choices_of_the_start(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?;
+    let list = get(&pool, "/api/simulation/setting").await?;
+    let rows = list["settings"].as_array().context("settings")?;
+    let of = |place: &str| rows.iter().filter(|row| row["place"] == place).count();
+    let counts = ["run", "generated_orders", "generated_stock"].map(of);
+    assert_eq!(counts, [3, 16, 7]);
+    let site = rows
+        .iter()
+        .find(|row| row["key"] == "site")
+        .context("site")?;
+    assert_eq!(
+        site["choices"],
+        json!([{"value": "test-east", "label": "test-east"},
+               {"value": "test-site", "label": "test-site"}])
+    );
+    let presets = list["presets"].as_array().context("presets")?;
+    let shown = presets.iter().map(|row| {
+        json!([
+            row["value"],
+            row["warm_up_days"],
+            row["generated_orders"]["orders"],
+            row["generated_stock"]["max_stock_percent"]
+        ])
+    });
+    assert_eq!(
+        shown.collect::<Vec<_>>(),
+        [
+            json!(["steady", null, 500, 100]),
+            json!(["seasonal", 0, 250, 60]),
+            json!(["demo", null, 50, 100])
+        ]
+    );
+    // The values of a preset are a valid request, and a null follows the counted days.
+    for preset in presets {
+        let request = json!({"start_date": "2026-01-05", "days": 30, "warm_up_days": 0,
+            "policies": [{"name": "a"}], "orders_from": "generated",
+            "generated_orders": preset["generated_orders"],
+            "generated_stock": preset["generated_stock"]});
+        let read = wamn_sim::parse_settings(&request)?.run;
+        let orders = read.generated_orders.context("orders")?;
+        assert_eq!(orders.sales_days, 30);
+        let has_peak = preset["value"] == "seasonal";
+        assert_eq!(
+            orders.peak_day,
+            has_peak.then_some(15),
+            "{}",
+            preset["value"]
+        );
+    }
     Ok(())
 }
 

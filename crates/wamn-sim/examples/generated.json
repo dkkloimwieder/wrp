@@ -1,0 +1,16 @@
+{
+  "note": "The numbers are invented. The orders and the opening stock are generated, so the database needs only a catalog with costs.",
+  "start_date": "2026-01-05",
+  "days": 90,
+  "trials": 1,
+  "seed": 1,
+  "start_preset": "steady",
+  "orders_from": "generated",
+  "stock_from": "generated",
+  "generated_orders": { "load_percent": 80, "seed": 1 },
+  "generated_stock": { "min_cover_days": 2, "max_cover_days": 10, "seed": 1 },
+  "policies": [
+    { "name": "base", "combine_days": 7 },
+    { "name": "combine 30 days", "combine_days": 30 }
+  ]
+}
