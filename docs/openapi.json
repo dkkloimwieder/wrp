@@ -4261,7 +4261,7 @@
             "description": "Values of the generated orders. Possible only with orders_from generated. Each omitted field has the value of start_preset. The orders have either a load (load_percent) or the smallest and the largest quantity of a line (min_qty and max_qty).",
             "properties": {
               "items": {
-                "description": "Items. Number of items that each site sells. A site with fewer items sells all of them.",
+                "description": "Items. Most items that each site sells. A site with fewer items or fewer sales lines sells fewer.",
                 "maximum": 100000,
                 "minimum": 1,
                 "type": [
@@ -4270,7 +4270,7 @@
                 ]
               },
               "lines_per_order": {
-                "description": "Lines of an order. Each line has another item.",
+                "description": "Lines of an order. Each line has another item. Without a number of items, each site sells at least so many items.",
                 "maximum": 1000,
                 "minimum": 1,
                 "type": [
@@ -4288,7 +4288,7 @@
                 ]
               },
               "max_qty": {
-                "description": "Largest quantity. Largest quantity of a line in sales units. It replaces the load.",
+                "description": "Largest quantity. Largest quantity of a line in sales units. It replaces the load. Without a value it is 10, or the smallest quantity if that is higher.",
                 "maximum": 999999999999,
                 "minimum": 1,
                 "type": [
@@ -4315,7 +4315,7 @@
                 ]
               },
               "min_qty": {
-                "description": "Smallest quantity. Smallest quantity of a line in sales units. It replaces the load.",
+                "description": "Smallest quantity. Smallest quantity of a line in sales units. It replaces the load. Without a value it is 1.",
                 "maximum": 999999999999,
                 "minimum": 1,
                 "type": [
@@ -4333,7 +4333,7 @@
                 ]
               },
               "peak_day": {
-                "description": "Day of the peak. Day of the top, counted from the first counted day. Without a value, the middle of the sales days. Only with a peak above 100.",
+                "description": "Day of the peak. Day of the top, counted from the first counted day, or from the first sale if that is later. Without a value, the middle of the sales days. Only with a peak above 100.",
                 "maximum": 4381,
                 "minimum": 0,
                 "type": [
@@ -4394,7 +4394,7 @@
                 ]
               },
               "top_items_percent": {
-                "description": "Share of the top items. Share of one fifth of the items in the volume of a site, counted in sales units. 20 gives each item the same share.",
+                "description": "Share of the top items. Share of one fifth of the items in the volume of a site, counted in sales units. 20 gives each item the same share. Each line has at least one unit, so with few units for each line the real share is lower. The check shows it.",
                 "maximum": 95,
                 "minimum": 20,
                 "type": [
@@ -6174,7 +6174,7 @@
             "description": "Values of the generated orders. Possible only with orders_from generated. Each omitted field has the value of start_preset. The orders have either a load (load_percent) or the smallest and the largest quantity of a line (min_qty and max_qty).",
             "properties": {
               "items": {
-                "description": "Items. Number of items that each site sells. A site with fewer items sells all of them.",
+                "description": "Items. Most items that each site sells. A site with fewer items or fewer sales lines sells fewer.",
                 "maximum": 100000,
                 "minimum": 1,
                 "type": [
@@ -6183,7 +6183,7 @@
                 ]
               },
               "lines_per_order": {
-                "description": "Lines of an order. Each line has another item.",
+                "description": "Lines of an order. Each line has another item. Without a number of items, each site sells at least so many items.",
                 "maximum": 1000,
                 "minimum": 1,
                 "type": [
@@ -6201,7 +6201,7 @@
                 ]
               },
               "max_qty": {
-                "description": "Largest quantity. Largest quantity of a line in sales units. It replaces the load.",
+                "description": "Largest quantity. Largest quantity of a line in sales units. It replaces the load. Without a value it is 10, or the smallest quantity if that is higher.",
                 "maximum": 999999999999,
                 "minimum": 1,
                 "type": [
@@ -6228,7 +6228,7 @@
                 ]
               },
               "min_qty": {
-                "description": "Smallest quantity. Smallest quantity of a line in sales units. It replaces the load.",
+                "description": "Smallest quantity. Smallest quantity of a line in sales units. It replaces the load. Without a value it is 1.",
                 "maximum": 999999999999,
                 "minimum": 1,
                 "type": [
@@ -6246,7 +6246,7 @@
                 ]
               },
               "peak_day": {
-                "description": "Day of the peak. Day of the top, counted from the first counted day. Without a value, the middle of the sales days. Only with a peak above 100.",
+                "description": "Day of the peak. Day of the top, counted from the first counted day, or from the first sale if that is later. Without a value, the middle of the sales days. Only with a peak above 100.",
                 "maximum": 4381,
                 "minimum": 0,
                 "type": [
@@ -6307,7 +6307,7 @@
                 ]
               },
               "top_items_percent": {
-                "description": "Share of the top items. Share of one fifth of the items in the volume of a site, counted in sales units. 20 gives each item the same share.",
+                "description": "Share of the top items. Share of one fifth of the items in the volume of a site, counted in sales units. 20 gives each item the same share. Each line has at least one unit, so with few units for each line the real share is lower. The check shows it.",
                 "maximum": 95,
                 "minimum": 20,
                 "type": [
@@ -32097,7 +32097,7 @@
                       ]
                     },
                     "conditions": {
-                      "description": "The conditions of the run. Empty with a wrong setting.",
+                      "description": "The conditions of the run. Empty if a wrong setting stops the check before it knows the complete settings.",
                       "items": {
                         "additionalProperties": false,
                         "properties": {
@@ -32328,7 +32328,7 @@
                       ]
                     },
                     "forecasts": {
-                      "description": "The forecasts of the run. Null with a wrong setting. The numbers are null while an error prevents them.",
+                      "description": "The forecasts of the run. Null if a wrong setting stops the check before it knows the complete settings. The numbers are null while an error prevents them.",
                       "oneOf": [
                         {
                           "additionalProperties": false,
@@ -32411,7 +32411,7 @@
                       ]
                     },
                     "mrp_runs": {
-                      "description": "MRP runs of all trials until the last counted day. Null with a wrong setting.",
+                      "description": "MRP runs of all trials until the last counted day. Null if a wrong setting stops the check before it knows the complete settings.",
                       "minimum": 0,
                       "type": [
                         "integer",
@@ -32419,7 +32419,7 @@
                       ]
                     },
                     "orders": {
-                      "description": "The orders of the run. Null with a wrong setting. The numbers are null while an error prevents them.",
+                      "description": "The orders of the run. Null if a wrong setting stops the check before it knows the complete settings. The numbers are null while an error prevents them.",
                       "oneOf": [
                         {
                           "additionalProperties": false,
@@ -32468,7 +32468,7 @@
                               ]
                             },
                             "lines_after_run": {
-                              "description": "Sales lines with a need date after the last extra day.",
+                              "description": "Sales lines with a need date after the last extra day. With generated orders, a high number is normal, because the last plans need later sales.",
                               "minimum": 0,
                               "type": [
                                 "integer",
@@ -32629,7 +32629,7 @@
                               ]
                             },
                             "top_items_pct": {
-                              "description": "Share of the largest fifth of the items in the volume, in percent. It covers the same days as load.",
+                              "description": "Share of the largest fifth of the items in the volume, in percent. It covers the same days as load. With few units for each line it is below top_items_percent, because each line has at least one unit.",
                               "type": [
                                 "string",
                                 "null"
@@ -32640,7 +32640,7 @@
                               "description": "The values of the generator. Null for live orders.",
                               "properties": {
                                 "items": {
-                                  "description": "Items. Number of items that each site sells. A site with fewer items sells all of them.",
+                                  "description": "Items. Most items that each site sells. A site with fewer items or fewer sales lines sells fewer.",
                                   "maximum": 100000,
                                   "minimum": 1,
                                   "type": [
@@ -32649,7 +32649,7 @@
                                   ]
                                 },
                                 "lines_per_order": {
-                                  "description": "Lines of an order. Each line has another item.",
+                                  "description": "Lines of an order. Each line has another item. Without a number of items, each site sells at least so many items.",
                                   "maximum": 1000,
                                   "minimum": 1,
                                   "type": [
@@ -32667,7 +32667,7 @@
                                   ]
                                 },
                                 "max_qty": {
-                                  "description": "Largest quantity. Largest quantity of a line in sales units. It replaces the load.",
+                                  "description": "Largest quantity. Largest quantity of a line in sales units. It replaces the load. Without a value it is 10, or the smallest quantity if that is higher.",
                                   "maximum": 999999999999,
                                   "minimum": 1,
                                   "type": [
@@ -32694,7 +32694,7 @@
                                   ]
                                 },
                                 "min_qty": {
-                                  "description": "Smallest quantity. Smallest quantity of a line in sales units. It replaces the load.",
+                                  "description": "Smallest quantity. Smallest quantity of a line in sales units. It replaces the load. Without a value it is 1.",
                                   "maximum": 999999999999,
                                   "minimum": 1,
                                   "type": [
@@ -32712,7 +32712,7 @@
                                   ]
                                 },
                                 "peak_day": {
-                                  "description": "Day of the peak. Day of the top, counted from the first counted day. Without a value, the middle of the sales days. Only with a peak above 100.",
+                                  "description": "Day of the peak. Day of the top, counted from the first counted day, or from the first sale if that is later. Without a value, the middle of the sales days. Only with a peak above 100.",
                                   "maximum": 4381,
                                   "minimum": 0,
                                   "type": [
@@ -32773,7 +32773,7 @@
                                   ]
                                 },
                                 "top_items_percent": {
-                                  "description": "Share of the top items. Share of one fifth of the items in the volume of a site, counted in sales units. 20 gives each item the same share.",
+                                  "description": "Share of the top items. Share of one fifth of the items in the volume of a site, counted in sales units. 20 gives each item the same share. Each line has at least one unit, so with few units for each line the real share is lower. The check shows it.",
                                   "maximum": 95,
                                   "minimum": 20,
                                   "type": [
@@ -32816,7 +32816,7 @@
                       ]
                     },
                     "policies": {
-                      "description": "The policies of the run, also those from vary. Empty with a wrong setting.",
+                      "description": "The policies of the run, also those from vary. Empty if a wrong setting stops the check before it knows the complete settings.",
                       "items": {
                         "additionalProperties": false,
                         "properties": {
@@ -33585,7 +33585,7 @@
                       "type": "array"
                     },
                     "replans": {
-                      "description": "Schedules of all trials until the last counted day, with and without an MRP run. Null with a wrong setting.",
+                      "description": "Schedules of all trials until the last counted day, with and without an MRP run. Null if a wrong setting stops the check before it knows the complete settings.",
                       "minimum": 0,
                       "type": [
                         "integer",
@@ -33593,7 +33593,7 @@
                       ]
                     },
                     "stock": {
-                      "description": "The opening stock of the run. Null with a wrong setting. The numbers are null while an error prevents them.",
+                      "description": "The opening stock of the run. Null if a wrong setting stops the check before it knows the complete settings. The numbers are null while an error prevents them.",
                       "oneOf": [
                         {
                           "additionalProperties": false,
@@ -33619,7 +33619,7 @@
                               ]
                             },
                             "items_without_stock": {
-                              "description": "Items that the sales need and MRP plans, but that have no unit. An item counts once for each site.",
+                              "description": "Items that the sales need and MRP plans, but that have no unit. An item counts once for each site. With generated stock, a high number is normal, because an item with a very small need often starts without a unit.",
                               "minimum": 0,
                               "type": [
                                 "integer",
@@ -33731,7 +33731,7 @@
                       ]
                     },
                     "trials": {
-                      "description": "Trials of all policies and conditions. Null with a wrong setting.",
+                      "description": "Trials of all policies and conditions. Null if a wrong setting stops the check before it knows the complete settings.",
                       "minimum": 0,
                       "type": [
                         "integer",
@@ -34330,7 +34330,7 @@
                             "additionalProperties": false,
                             "properties": {
                               "items": {
-                                "description": "Items. Number of items that each site sells. A site with fewer items sells all of them.",
+                                "description": "Items. Most items that each site sells. A site with fewer items or fewer sales lines sells fewer.",
                                 "maximum": 100000,
                                 "minimum": 1,
                                 "type": [
@@ -34339,7 +34339,7 @@
                                 ]
                               },
                               "lines_per_order": {
-                                "description": "Lines of an order. Each line has another item.",
+                                "description": "Lines of an order. Each line has another item. Without a number of items, each site sells at least so many items.",
                                 "maximum": 1000,
                                 "minimum": 1,
                                 "type": [
@@ -34357,7 +34357,7 @@
                                 ]
                               },
                               "max_qty": {
-                                "description": "Largest quantity. Largest quantity of a line in sales units. It replaces the load.",
+                                "description": "Largest quantity. Largest quantity of a line in sales units. It replaces the load. Without a value it is 10, or the smallest quantity if that is higher.",
                                 "maximum": 999999999999,
                                 "minimum": 1,
                                 "type": [
@@ -34384,7 +34384,7 @@
                                 ]
                               },
                               "min_qty": {
-                                "description": "Smallest quantity. Smallest quantity of a line in sales units. It replaces the load.",
+                                "description": "Smallest quantity. Smallest quantity of a line in sales units. It replaces the load. Without a value it is 1.",
                                 "maximum": 999999999999,
                                 "minimum": 1,
                                 "type": [
@@ -34402,7 +34402,7 @@
                                 ]
                               },
                               "peak_day": {
-                                "description": "Day of the peak. Day of the top, counted from the first counted day. Without a value, the middle of the sales days. Only with a peak above 100.",
+                                "description": "Day of the peak. Day of the top, counted from the first counted day, or from the first sale if that is later. Without a value, the middle of the sales days. Only with a peak above 100.",
                                 "maximum": 4381,
                                 "minimum": 0,
                                 "type": [
@@ -34463,7 +34463,7 @@
                                 ]
                               },
                               "top_items_percent": {
-                                "description": "Share of the top items. Share of one fifth of the items in the volume of a site, counted in sales units. 20 gives each item the same share.",
+                                "description": "Share of the top items. Share of one fifth of the items in the volume of a site, counted in sales units. 20 gives each item the same share. Each line has at least one unit, so with few units for each line the real share is lower. The check shows it.",
                                 "maximum": 95,
                                 "minimum": 20,
                                 "type": [

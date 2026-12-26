@@ -272,12 +272,8 @@ fn the_rules_of_the_generated_orders_name_their_field() {
         "generated_orders.peak_day must be at most 89, because the top must be within sales_days (90)",
     );
     one(
-        json!({"min_qty": 11}),
+        json!({"min_qty": 11, "max_qty": 10}),
         "generated_orders.min_qty must be at most max_qty (10)",
-    );
-    one(
-        json!({"orders": 4, "items": 5}),
-        "generated_orders.orders gives 4 sales lines, but items asks for 5 items",
     );
     one(
         json!({"items": 5, "lines_per_order": 6}),
@@ -314,13 +310,63 @@ fn the_rules_of_the_generated_orders_name_their_field() {
     );
     assert_eq!(
         faults(json!({"stock_from": "generated", "generated_stock": {
-            "min_cover_days": 11, "min_stock_percent": 101
+            "min_cover_days": 11, "max_cover_days": 10,
+            "min_stock_percent": 101, "max_stock_percent": 100
         }})),
         [
             "generated_stock.min_cover_days must be at most max_cover_days (10)",
             "generated_stock.min_stock_percent must be at most max_stock_percent (100)",
         ]
     );
+}
+
+#[test]
+fn one_written_number_never_gives_a_fault_about_a_number_of_the_preset() {
+    // The items stay in the settings, so a copy with more orders sells more of them again.
+    let few = orders(json!({"orders": 20}));
+    assert_eq!((few.orders, few.items), (20, 500));
+    for (fields, low, high) in [
+        (json!({"min_qty": 20}), 20, 20),
+        (json!({"max_qty": 5}), 1, 5),
+        (json!({"min_qty": 5}), 5, 10),
+    ] {
+        let orders = orders(fields);
+        assert_eq!((orders.min_qty, orders.max_qty), (Some(low), Some(high)));
+    }
+    let long = json!({"start_preset": "demo", "orders_from": "generated",
+        "generated_orders": {"lines_per_order": 10}});
+    let long = read(long).run.generated_orders.unwrap();
+    assert_eq!((long.lines_per_order, long.items), (10, 10));
+    for (fields, cover, percent) in [
+        (json!({"max_cover_days": 1}), (1, 1), (100, 100)),
+        (json!({"min_cover_days": 20}), (20, 20), (100, 100)),
+        (json!({"max_stock_percent": 50}), (2, 10), (50, 50)),
+        (json!({"min_stock_percent": 150}), (2, 10), (150, 150)),
+    ] {
+        let fields = json!({"stock_from": "generated", "generated_stock": fields});
+        let stock = read(fields).run.generated_stock.unwrap();
+        assert_eq!((stock.min_cover_days, stock.max_cover_days), cover);
+        assert_eq!((stock.min_stock_percent, stock.max_stock_percent), percent);
+    }
+    // A run with too many days has only the fault of the days.
+    assert_eq!(
+        faults(json!({"orders_from": "generated", "days": 5_000, "warm_up_days": 0})),
+        ["days must be at most 3650 together with warm_up_days"]
+    );
+}
+
+#[test]
+fn a_wrong_source_of_the_orders_does_not_judge_the_stock() {
+    for (wrong, text) in [
+        ("data_set", "orders_from data_set is not built yet"),
+        ("generatd", "orders_from must be one of: live, generated"),
+    ] {
+        let mut fields = json!({"orders_from": wrong, "generated_stock": {"seed": 2}});
+        assert_eq!(faults(fields.clone()), [text]);
+        fields["stock_from"] = json!("none");
+        let own = "generated_stock is possible only with stock_from generated";
+        assert_eq!(faults(fields), [text, own]);
+    }
 }
 
 #[test]

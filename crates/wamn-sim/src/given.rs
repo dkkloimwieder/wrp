@@ -363,7 +363,7 @@ pub(crate) async fn orders(
     warnings.extend(small_sites(&settings, &catalog, &sold, run));
     if let Some(factory) = &factory {
         let loads = sales_load(factory, &sales, main).map_err(fault)?;
-        warnings.extend(above_capacity(run, &settings, &loads));
+        warnings.extend(above_capacity(run, &loads));
     }
     let counted = run.counted_from().zip(run.end_date());
     let is_due =
@@ -495,7 +495,8 @@ fn small_sites(
     if settings.items == preset.items {
         return Vec::new();
     }
-    let wanted = usize::try_from(settings.items).unwrap_or(usize::MAX);
+    let wanted = order_settings(settings).most_items();
+    let wanted = usize::try_from(wanted).unwrap_or(usize::MAX);
     let mut warnings = Vec::new();
     for site in &catalog.sites {
         let items = sold.iter().filter(|node| node.site_location_id == site.id);
@@ -511,14 +512,10 @@ fn small_sites(
     warnings
 }
 
-/// Names the policies that plan with fewer hours than the orders need.
-fn above_capacity(
-    run: &RunSettings,
-    settings: &GeneratedOrders,
-    loads: &[CenterLoad],
-) -> Vec<String> {
-    let load = Decimal::from(settings.load_percent.unwrap_or_default());
-    let Some(busiest) = loads.first() else {
+/// Names the policies that plan with fewer hours than the drawn orders need.
+fn above_capacity(run: &RunSettings, loads: &[CenterLoad]) -> Vec<String> {
+    let busiest = loads.first().and_then(|row| Some((row, row.load_pct?)));
+    let Some((busiest, load)) = busiest else {
         return Vec::new();
     };
     let policies = run.policies.iter();
@@ -531,7 +528,7 @@ fn above_capacity(
                  percent at {}.",
                 policy.name,
                 limit.normalize(),
-                busiest.load_pct.unwrap_or_default().normalize(),
+                load.normalize(),
                 busiest.work_center
             ))
         })

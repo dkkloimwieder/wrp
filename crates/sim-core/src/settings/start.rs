@@ -101,7 +101,7 @@ impl StartPreset {
     pub const fn help(self) -> &'static str {
         match self {
             Self::Steady => {
-                "The demand loads the busiest work center with 80 percent. Each item starts with stock for its lead time and for 2 to 10 more days."
+                "The demand loads the busiest work center with 80 percent. Each item starts with stock for its lead time and for 2 to 10 more days of its average need. Items with a very small need can start without a unit."
             }
             Self::Seasonal => {
                 "The demand loads the busiest work center with 70 percent on average and has one peak of 160 percent. The stock is low, and the results count from the first day."
@@ -137,7 +137,7 @@ pub struct GeneratedOrders {
     pub orders: u32,
     /// Lines of each order.
     pub lines_per_order: u32,
-    /// Items that each site sells. A site with fewer items sells all of them.
+    /// Most items that each site sells. A site with fewer items or fewer sales lines sells fewer.
     pub items: u32,
     /// Fewest levels of the BOM of a sold item.
     pub min_levels: u32,
@@ -145,7 +145,7 @@ pub struct GeneratedOrders {
     pub load_percent: Option<u32>,
     /// Demand on the top day in percent of the average. 100 is level.
     pub peak_percent: Option<u32>,
-    /// Day of the top, counted from the first counted day.
+    /// Day of the top, counted from the first counted day or from a later first sale.
     pub peak_day: Option<u32>,
     /// Days from the begin of the rise to the end of the fall.
     pub peak_length_days: Option<u32>,
@@ -250,15 +250,6 @@ impl GeneratedOrders {
             self.lines_per_order <= self.items,
             path("lines_per_order"),
             format!("must be at most items ({})", self.items),
-        );
-        let lines = u64::from(self.orders) * u64::from(self.lines_per_order);
-        faults.check(
-            lines >= self.items.into(),
-            path("orders"),
-            format!(
-                "gives {lines} sales lines, but items asks for {} items",
-                self.items
-            ),
         );
         let range = self.min_qty.is_some() || self.max_qty.is_some();
         if self.load_percent.is_some() {

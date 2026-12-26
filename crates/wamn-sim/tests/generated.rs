@@ -409,6 +409,16 @@ async fn a_generated_run_leaves_out_the_live_rows_and_names_them(pool: PgPool) -
         changed.map(|(name, _)| name).collect::<Vec<_>>(),
         ["inventory"]
     );
+
+    // The run leaves the reservation out, so it is no part of the checksum of the live stock.
+    let (reserved, _) = simulate(&pool, &with_stock).await?;
+    sqlx::raw_sql("DELETE FROM allocation_line; DELETE FROM allocation;")
+        .execute(&pool)
+        .await?;
+    let (free, _) = simulate(&pool, &with_stock).await?;
+    assert_eq!(results(&pool, free).await?, results(&pool, reserved).await?);
+    let reserved = read_record(&pool, reserved).await?.start_data;
+    assert_eq!(read_record(&pool, free).await?.start_data, reserved);
     Ok(())
 }
 
@@ -1010,6 +1020,43 @@ async fn a_copy_of_a_generated_run_has_the_same_results(pool: PgPool) -> TestRes
     Ok(())
 }
 
+/// Few orders limit the items of each site without a fault.
+#[sqlx::test(migrations = "../../migrations")]
+async fn fewer_lines_than_items_sell_fewer_items(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?;
+    let few = |items: Value| {
+        generated(
+            "generated",
+            json!({"orders": 2, "items": items, "min_qty": 1}),
+        )
+    };
+    // The user leaves the items of the preset out.
+    let (run, warnings) = simulate(&pool, &few(Value::Null)).await?;
+    assert!(
+        !warnings.iter().any(|text| text.contains("has only")),
+        "{warnings:?}"
+    );
+    let answer = check_settings(&pool, &few(Value::Null)).await?;
+    let orders = answer.orders.ok_or("orders")?;
+    assert_eq!(orders.values.ok_or("values")?.items, 500);
+    // The east site has only one item.
+    assert_eq!(
+        (orders.items, orders.lines_due_in_counted_days),
+        (Some(3), Some(4))
+    );
+    let (same, _) = simulate(&pool, &few(json!(2))).await?;
+    assert_eq!(results(&pool, same).await?, results(&pool, run).await?);
+    // A site that cannot fill its lines gives the warning with the number of the lines.
+    let wide = check_settings(&pool, &few(json!(9))).await?;
+    let text = "Site test-east has only 1 item for generated orders, not 2.";
+    let found = wide
+        .warnings
+        .iter()
+        .filter(|text| text.contains("has only"));
+    assert_eq!(found.collect::<Vec<_>>(), [text]);
+    Ok(())
+}
+
 /// Test 31: data of the catalog refuses every pair of choices.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_setup_matrix_and_a_missing_price_refuse_every_start(pool: PgPool) -> TestResult {
@@ -1061,10 +1108,22 @@ async fn a_low_capacity_limit_gives_a_warning(pool: PgPool) -> TestResult {
         "generated",
         json!({"orders": 14, "items": 5, "load_percent": 60}),
     );
+    // The load of the drawn lines decides, and it is not exactly the wanted one.
+    let answer = json!(check_settings(&pool, &own).await?);
+    let real = answer["orders"]["load"]["highest_pct"]
+        .as_str()
+        .ok_or("a load")?;
+    let real: Decimal = real.parse()?;
+    assert_ne!(real, decimal("60"));
+    let policy = |name: &str, plan: bool, limit: Decimal| {
+        json!({"name": name, "display_horizon_days": DISPLAY, "plan_capacity": plan,
+               "capacity_limit_pct": limit.to_string()})
+    };
+    let below = real - decimal("0.1");
     own["policies"] = json!([
-        {"name": "low", "display_horizon_days": DISPLAY, "plan_capacity": true, "capacity_limit_pct": "50"},
-        {"name": "off", "display_horizon_days": DISPLAY, "plan_capacity": false, "capacity_limit_pct": "50"},
-        {"name": "high", "display_horizon_days": DISPLAY, "plan_capacity": true, "capacity_limit_pct": "60"}
+        policy("low", true, below),
+        policy("off", false, below),
+        policy("equal", true, real)
     ]);
     let answer = check_settings(&pool, &own).await?;
     let warnings = answer.warnings.iter();
@@ -1077,7 +1136,8 @@ async fn a_low_capacity_limit_gives_a_warning(pool: PgPool) -> TestResult {
         .as_str()
         .and_then(|text| text.parse::<Decimal>().ok());
     let expected = format!(
-        "Policy low plans only 50 percent of the open hours, but the orders need {} percent at {}.",
+        "Policy low plans only {} percent of the open hours, but the orders need {} percent at {}.",
+        below.normalize(),
         highest.ok_or("a load")?.normalize(),
         load["work_center"].as_str().ok_or("a work center")?
     );

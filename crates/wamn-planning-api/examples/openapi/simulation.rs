@@ -674,13 +674,13 @@ fn orders_of_check() -> Value {
         "lines":maybe("Sales lines, with the earlier and later ones."),
         "lines_due_in_counted_days":maybe("Sales lines with a need date in the counted days. This is lines_due of the run."),
         "lines_before_start":maybe("Sales lines with a need date before the start."),
-        "lines_after_run":maybe("Sales lines with a need date after the last extra day."),
+        "lines_after_run":maybe("Sales lines with a need date after the last extra day. With generated orders, a high number is normal, because the last plans need later sales."),
         "items":maybe("Sold items. An item counts once for each site."),
         "first_need_date":date("First need date."),
         "last_need_date":date("Last need date."),
         "min_quantity":text("Smallest quantity of a line in the base unit of its item."),
         "max_quantity":text("Largest quantity of a line in the base unit of its item."),
-        "top_items_pct":text("Share of the largest fifth of the items in the volume, in percent. It covers the same days as load."),
+        "top_items_pct":text("Share of the largest fifth of the items in the volume, in percent. It covers the same days as load. With few units for each line it is below top_items_percent, because each line has at least one unit."),
         "load":with_note(or_null(load), "Hours that the sales need at the work centers. For live orders, it covers the sales that are due in the counted days, and for generated orders those of the sales_days. All numbers have one decimal place.")
     }))
 }
@@ -705,7 +705,7 @@ fn stock_of_check() -> Value {
         "data_set":no_data_set(),
         "rows":maybe("Items at a site and in a demand pool with units."),
         "items":maybe("Items with units. An item counts once for each site."),
-        "items_without_stock":maybe("Items that the sales need and MRP plans, but that have no unit. An item counts once for each site."),
+        "items_without_stock":maybe("Items that the sales need and MRP plans, but that have no unit. An item counts once for each site. With generated stock, a high number is normal, because an item with a very small need often starts without a unit."),
         "value":nullable(json!({"type":"string","description":"Value at standard cost, as a decimal string."}))
     }))
 }
@@ -755,16 +755,16 @@ fn check() -> Value {
             "warm_up_days":maybe("Warm-up of the run. Null if the request omits it and has a wrong setting."),
             "longest_chain_days":maybe("Longest chain of lead times in calendar days. Null if the data was not read."),
             "longest_lead_time_days":maybe("Longest lead time in calendar days of one item that the sales need. Null if the data was not read."),
-            "orders":with_note(or_null(orders_of_check()), "The orders of the run. Null with a wrong setting. The numbers are null while an error prevents them."),
-            "forecasts":with_note(or_null(forecasts_of_check()), "The forecasts of the run. Null with a wrong setting. The numbers are null while an error prevents them."),
-            "stock":with_note(or_null(stock_of_check()), "The opening stock of the run. Null with a wrong setting. The numbers are null while an error prevents them."),
-            "policies":with_note(array(policy), "The policies of the run, also those from vary. Empty with a wrong setting."),
-            "conditions":with_note(array(complete(condition)), "The conditions of the run. Empty with a wrong setting."),
+            "orders":with_note(or_null(orders_of_check()), "The orders of the run. Null if a wrong setting stops the check before it knows the complete settings. The numbers are null while an error prevents them."),
+            "forecasts":with_note(or_null(forecasts_of_check()), "The forecasts of the run. Null if a wrong setting stops the check before it knows the complete settings. The numbers are null while an error prevents them."),
+            "stock":with_note(or_null(stock_of_check()), "The opening stock of the run. Null if a wrong setting stops the check before it knows the complete settings. The numbers are null while an error prevents them."),
+            "policies":with_note(array(policy), "The policies of the run, also those from vary. Empty if a wrong setting stops the check before it knows the complete settings."),
+            "conditions":with_note(array(complete(condition)), "The conditions of the run. Empty if a wrong setting stops the check before it knows the complete settings."),
             "left_out":count("Entries of vary that are equal to an earlier one."),
             "cases":with_note(nullable(array(case)), "Each policy in each condition. Null if the data was not read."),
-            "trials":maybe("Trials of all policies and conditions. Null with a wrong setting."),
-            "replans":maybe("Schedules of all trials until the last counted day, with and without an MRP run. Null with a wrong setting."),
-            "mrp_runs":maybe("MRP runs of all trials until the last counted day. Null with a wrong setting."),
+            "trials":maybe("Trials of all policies and conditions. Null if a wrong setting stops the check before it knows the complete settings."),
+            "replans":maybe("Schedules of all trials until the last counted day, with and without an MRP run. Null if a wrong setting stops the check before it knows the complete settings."),
+            "mrp_runs":maybe("MRP runs of all trials until the last counted day. Null if a wrong setting stops the check before it knows the complete settings."),
             "estimate":or_null(estimate)
         })),
         &[400, 413, 415, 500],

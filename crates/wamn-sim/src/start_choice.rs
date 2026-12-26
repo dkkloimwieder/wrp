@@ -19,6 +19,37 @@ const SHAPE: [&str; 5] = [
     "top_items_percent",
 ];
 
+/// The most days of sales that a run can have.
+const MOST_SALES_DAYS: u32 = 4_382;
+
+/// Two values of one object. The first one is at most the second one.
+const PAIRS: [(&str, &str); 4] = [
+    ("lines_per_order", "items"),
+    ("min_qty", "max_qty"),
+    ("min_cover_days", "max_cover_days"),
+    ("min_stock_percent", "max_stock_percent"),
+];
+
+/// Moves the omitted value of a pair to the written one if the preset breaks their order.
+///
+/// So a user who writes one number never gets a fault about a number of the preset.
+fn move_partners(filled: &mut Map<String, Value>, is_own: impl Fn(&str) -> bool) {
+    for (low, high) in PAIRS {
+        let number = |name: &str| filled.get(name).and_then(Value::as_u64);
+        let (Some(least), Some(most)) = (number(low), number(high)) else {
+            continue;
+        };
+        if least > most && is_own(low) != is_own(high) {
+            let (omitted, value) = if is_own(low) {
+                (high, least)
+            } else {
+                (low, most)
+            };
+            filled.insert(omitted.into(), json!(value));
+        }
+    }
+}
+
 /// The fields of a request that the reader checked.
 pub(crate) struct Request<'a> {
     pub(crate) fields: &'a mut Map<String, Value>,
@@ -51,6 +82,8 @@ impl Request<'_> {
         let mut from_default = Vec::new();
         let generated = OrdersFrom::Generated.name();
         let orders = self.text("orders_from") == Some(generated);
+        // A wrong source of the orders does not tell which stock belongs to it.
+        let unknown_stock = self.fields.get("stock_from").is_none() && self.is_wrong("orders_from");
         if self.fields.get("stock_from").is_none() {
             let stock = if orders {
                 StockFrom::Generated
@@ -87,14 +120,16 @@ impl Request<'_> {
         if stock {
             // Without generated orders, the stock has the values of the first preset.
             let mut filled = object(&GeneratedStock::new(preset));
-            filled.extend(own_stock.unwrap_or_default());
+            let own = own_stock.unwrap_or_default();
+            filled.extend(own.clone());
+            move_partners(&mut filled, |name| own.contains_key(name));
             let key = Place::GeneratedStock.key();
             self.fields.insert(key.into(), Value::Object(filled));
             if let Some(days) = preset.warm_up_days().filter(|_| orders) {
                 let days = json!(days);
                 self.fields.entry("warm_up_days").or_insert(days);
             }
-        } else if own_stock.is_some() && !self.is_wrong("stock_from") {
+        } else if own_stock.is_some() && !unknown_stock && !self.is_wrong("stock_from") {
             let message = "is possible only with stock_from generated";
             let name = Place::GeneratedStock.key();
             self.faults.push(SettingFault::new(name, message));
@@ -111,7 +146,7 @@ impl Request<'_> {
         let days = self.fields.get("days").and_then(Value::as_u64);
         let days = days.and_then(|days| u32::try_from(days).ok());
         // A wrong number of days has its own fault.
-        let days = days.unwrap_or(DEFAULT_DAYS).max(1);
+        let days = days.unwrap_or(DEFAULT_DAYS).clamp(1, MOST_SALES_DAYS);
         let own_days = own.get("sales_days").and_then(Value::as_u64);
         let own_days = own_days.and_then(|days| u32::try_from(days).ok());
         let sales_days = own_days.unwrap_or(days);
@@ -167,7 +202,8 @@ impl Request<'_> {
                 });
             }
         }
-        filled.extend(own);
+        filled.extend(own.clone());
+        move_partners(&mut filled, |name| own.contains_key(name));
         if filled["peak_percent"].as_u64().is_some_and(|n| n > 100) {
             if !peak_day {
                 filled.insert("peak_day".into(), json!(sales_days / 2));

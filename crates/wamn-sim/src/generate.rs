@@ -30,7 +30,7 @@ pub struct OrderSettings {
     pub orders: u32,
     /// Lines of each order. A site with fewer items has fewer lines.
     pub lines_per_order: u32,
-    /// Items that each site sells. A site with fewer items sells all of them.
+    /// Most items that each site sells. A site with fewer items or fewer sales lines sells fewer.
     pub items: u32,
     /// Fewest levels of the BOM of a sold item.
     pub min_levels: u32,
@@ -40,6 +40,15 @@ pub struct OrderSettings {
     pub quantity: Quantity,
     /// Start value of the random numbers of the orders.
     pub seed: u64,
+}
+
+impl OrderSettings {
+    /// Returns the most items that a site can sell. Each sold item needs a line.
+    #[must_use]
+    pub fn most_items(&self) -> u32 {
+        let lines = self.orders.saturating_mul(self.lines_per_order);
+        self.items.min(lines)
+    }
 }
 
 /// How large the lines of generated orders are.

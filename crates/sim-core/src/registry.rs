@@ -910,7 +910,7 @@ pub const SETTINGS: &[Setting] = &[
             orders(
                 "lines_per_order",
                 "Lines of an order",
-                "Each line has another item.",
+                "Each line has another item. Without a number of items, each site sells at least so many items.",
             ),
             None,
             whole(1),
@@ -923,7 +923,7 @@ pub const SETTINGS: &[Setting] = &[
             orders(
                 "items",
                 "Items",
-                "Number of items that each site sells. A site with fewer items sells all of them.",
+                "Most items that each site sells. A site with fewer items or fewer sales lines sells fewer.",
             ),
             None,
             whole(1),
@@ -975,7 +975,7 @@ pub const SETTINGS: &[Setting] = &[
             orders(
                 "peak_day",
                 "Day of the peak",
-                "Day of the top, counted from the first counted day. Without a value, the middle of the sales days. Only with a peak above 100.",
+                "Day of the top, counted from the first counted day, or from the first sale if that is later. Without a value, the middle of the sales days. Only with a peak above 100.",
             ),
             Some(SettingUnit::Days),
             whole(0),
@@ -1014,7 +1014,7 @@ pub const SETTINGS: &[Setting] = &[
             orders(
                 "top_items_percent",
                 "Share of the top items",
-                "Share of one fifth of the items in the volume of a site, counted in sales units. 20 gives each item the same share.",
+                "Share of one fifth of the items in the volume of a site, counted in sales units. 20 gives each item the same share. Each line has at least one unit, so with few units for each line the real share is lower. The check shows it.",
             ),
             Some(SettingUnit::Percent),
             whole(20),
@@ -1027,7 +1027,7 @@ pub const SETTINGS: &[Setting] = &[
             orders(
                 "min_qty",
                 "Smallest quantity",
-                "Smallest quantity of a line in sales units. It replaces the load.",
+                "Smallest quantity of a line in sales units. It replaces the load. Without a value it is 1.",
             ),
             None,
             whole(1),
@@ -1040,7 +1040,7 @@ pub const SETTINGS: &[Setting] = &[
             orders(
                 "max_qty",
                 "Largest quantity",
-                "Largest quantity of a line in sales units. It replaces the load.",
+                "Largest quantity of a line in sales units. It replaces the load. Without a value it is 10, or the smallest quantity if that is higher.",
             ),
             None,
             whole(1),

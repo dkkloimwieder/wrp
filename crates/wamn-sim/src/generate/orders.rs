@@ -231,7 +231,7 @@ pub(super) fn choices(
     for site in sites {
         let items = &catalog.sites[site].items;
         let available = items.iter().filter(|item| item.levels >= levels).count();
-        let count = available.min(positions(settings.items));
+        let count = available.min(positions(settings.most_items()));
         if count == 0 {
             continue;
         }
