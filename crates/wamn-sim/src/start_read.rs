@@ -5,7 +5,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use wamn_import::tables::{ORDERS, STOCK};
 use wamn_mrp::extract::begin_read;
 
-use crate::data_set::{self, UsedDataSet};
+use crate::data_set::{self, FromBom, UsedDataSet};
 use crate::{Error, problems, processors};
 
 const INVENTORY: &str = "inventory";
@@ -16,6 +16,24 @@ pub(crate) struct StartRead {
     pub(crate) sets: Vec<UsedDataSet>,
     /// What the run leaves out, for its warnings.
     pub(crate) facts: Vec<String>,
+    /// Work orders of a data set that get the operations of the BOM.
+    pub(crate) from_bom: FromBom,
+}
+
+/// What the begin of a read knows about its rows.
+pub(crate) struct KnownStart {
+    pub(crate) facts: Vec<String>,
+    pub(crate) from_bom: FromBom,
+}
+
+impl StartRead {
+    /// Takes the facts and the work orders of a data set.
+    pub(crate) fn known(&mut self) -> KnownStart {
+        KnownStart {
+            facts: std::mem::take(&mut self.facts),
+            from_bom: std::mem::take(&mut self.from_bom),
+        }
+    }
 }
 
 /// Begins the read of the start. In it, the name of a table means the rows that the run uses.
@@ -37,6 +55,7 @@ pub(crate) async fn begin(pool: &PgPool, run: &mut RunSettings) -> Result<StartR
             tx,
             sets: Vec::new(),
             facts,
+            from_bom: FromBom::new(),
         });
     }
     // The large future stays on the heap, because most runs do not need it.
@@ -88,16 +107,17 @@ async fn begin_with_sets(pool: &PgPool, run: &mut RunSettings) -> Result<StartRe
         hidden.push(STOCK);
     }
     let tables = data_set::hide(&mut tx, &hidden).await?;
-    let mut sets = Vec::new();
+    let (mut sets, mut from_bom) = (Vec::new(), FromBom::new());
     for (used, summary, mut source) in orders.into_iter().chain(stock) {
         let is_orders = used.purpose == "orders";
         source
             .document
             .retain(|table, _| (table != INVENTORY) == is_orders);
-        let (_, faults) = data_set::fill(&mut tx, &tables, &source).await?;
+        let (_, own, faults) = data_set::fill(&mut tx, &tables, &source).await?;
         if !faults.is_empty() {
             return Err(data_set::misfit(used.purpose, &faults));
         }
+        from_bom.extend(own);
         let same = |choice: &Option<DataSetChoice>| {
             choice.as_ref().is_some_and(|choice| choice.id == used.id)
         };
@@ -120,5 +140,10 @@ async fn begin_with_sets(pool: &PgPool, run: &mut RunSettings) -> Result<StartRe
         }
         sets.push(used);
     }
-    Ok(StartRead { tx, sets, facts })
+    Ok(StartRead {
+        tx,
+        sets,
+        facts,
+        from_bom,
+    })
 }

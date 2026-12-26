@@ -37,8 +37,8 @@ mod warm_up;
 pub use check::{CheckAnswer, CheckedCase, Estimate, check_settings};
 pub use control::{Counters, NewRun, RunHandle, StartFacts, admit, fail_lost_runs};
 pub use data_set::{
-    DataSet, MAX_DELETED_DATA_SETS, MAX_ROWS, RowFault, Summary, UsedDataSet, delete_data_sets,
-    list_data_sets, store_data_set,
+    DataSet, MAX_DELETED_DATA_SETS, MAX_ROWS, OPERATIONS, RowFault, Summary, UsedDataSet,
+    delete_data_sets, list_data_sets, store_data_set,
 };
 pub use error::Error;
 pub use estimate::{Speed, last_speed};

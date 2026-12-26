@@ -532,7 +532,7 @@ async fn a_set_has_only_business_numbers(pool: PgPool) -> TestResult {
     Ok(())
 }
 
-const FILES: [(&str, &str); 4] = [
+const FILES: [(&str, &str); 6] = [
     (
         "sales",
         include_str!("../../../examples/data-set/sales.csv"),
@@ -549,6 +549,14 @@ const FILES: [(&str, &str); 4] = [
         "stock",
         include_str!("../../../examples/data-set/stock.csv"),
     ),
+    (
+        "transfers",
+        include_str!("../../../examples/data-set/transfers.csv"),
+    ),
+    (
+        "work_orders",
+        include_str!("../../../examples/data-set/work_orders.csv"),
+    ),
 ];
 
 /// The example files of the README fit the small demo.
@@ -564,9 +572,11 @@ async fn files_give_the_rows_of_the_import(pool: PgPool) -> TestResult {
             set["sales_lines"],
             set["forecast_rows"],
             set["purchase_lines"],
-            set["stock_rows"]
+            set["stock_rows"],
+            set["transfer_lines"],
+            set["work_orders"]
         ]),
-        json!([3, 2, 2, 3])
+        json!([3, 2, 2, 3, 2, 2])
     );
     // The shipped units of the cancelled line use up a forecast, so only the units in
     // inspection change nothing.
@@ -592,6 +602,20 @@ async fn files_give_the_rows_of_the_import(pool: PgPool) -> TestResult {
         stored["inventory"][2],
         json!({"item": "SHAFT", "location": "PLANT", "quantity": "2", "status": "inspection"})
     );
+
+    assert_eq!(
+        stored["transfer_order"][0],
+        json!({"number": "TO-31", "src_site_location": "PLANT", "dst_site_location": "DC",
+               "dispatch_at": "2026-01-02", "delivery_at": "2026-01-06"})
+    );
+    // The run makes the operations and the parts from the BOM of its start.
+    assert_eq!(
+        stored["work_order"][1],
+        json!({"number": "WO-502", "site_location": "PLANT", "item": "ROTOR", "quantity": "30",
+               "built_quantity": "0", "scrapped_quantity": "0", "planned_start_at": "2026-01-07",
+               "required_completion_at": "2026-01-12", "operations": "bom"})
+    );
+    assert_eq!(stored["work_order_operation"], Value::Null);
 
     // A file of a spreadsheet has other line ends, a mark at its begin, spaces and empty lines.
     for text in csv.as_object_mut().context("csv")?.values_mut() {
@@ -723,7 +747,7 @@ async fn each_wrong_line_of_a_file_has_its_place(pool: PgPool) -> TestResult {
                 "",
                 null,
                 1,
-                "Use sales, forecasts, purchases or stock."
+                "Use sales, forecasts, purchases, transfers, work_orders or stock."
             ]),
             json!([
                 "purchases",
@@ -757,6 +781,71 @@ async fn each_wrong_line_of_a_file_has_its_place(pool: PgPool) -> TestResult {
                 1,
                 "This line is not UTF-8. Save the file as UTF-8."
             ]),
+        ]
+    );
+    let found = faults(json!({
+        "transfers": "transfer_order,line_number,src_site_location,dst_site_location,item,quantity,\
+                      received_quantity,dispatch_at,delivery_at\n\
+                      T1,1,DC,PLANT,ROTOR,1,,2026-01-02,2026-01-06\n\
+                      T2,1,PLANT,DC,PUMP,3,2,2026-01-02,2026-01-06\n",
+        "work_orders": "work_order,site_location,item,quantity,scrapped_quantity,\
+                        required_completion_at\n\
+                        W1,DC,PUMP,5,0,2026-01-09\nW2,PLANT,SHAFT,5,0,2026-01-09\n\
+                        W3,PLANT,PUMP,5,x,\nW3,PLANT,PUMP,5,0,2026-01-09\n"
+    }))
+    .await?;
+    assert_eq!(
+        found,
+        [
+            json!([
+                "transfers",
+                2,
+                "item",
+                "ROTOR",
+                1,
+                "Item ROTOR has no transfer source from site DC to site PLANT."
+            ]),
+            json!([
+                "transfers",
+                3,
+                "received_quantity",
+                "2",
+                1,
+                "More units arrived than left. Give the units that left in fulfilled_quantity."
+            ]),
+            json!([
+                "work_orders",
+                2,
+                "item",
+                "PUMP",
+                1,
+                "Item PUMP has no make source with operations at site DC."
+            ]),
+            json!([
+                "work_orders",
+                3,
+                "item",
+                "SHAFT",
+                1,
+                "Item SHAFT has no make source with operations at site PLANT."
+            ]),
+            json!([
+                "work_orders",
+                4,
+                "scrapped_quantity",
+                "x",
+                1,
+                "Expected a finite number that fits numeric(18,6)."
+            ]),
+            json!([
+                "work_orders",
+                4,
+                "required_completion_at",
+                null,
+                1,
+                "Give required_completion_at or planned_end_at."
+            ]),
+            json!(["work_orders", 5, "work_order", "W3", 1, "Duplicate row."]),
         ]
     );
     let both = json!({"name": "both", "rows": {}, "csv": {}});
@@ -848,5 +937,91 @@ async fn an_order_with_a_wrong_status_is_an_error(pool: PgPool) -> TestResult {
     let status = faults.iter().find(|fault| fault["field"] == "status");
     let status = status.context("status")?;
     assert_eq!(status["message"], "Use draft, open, closed or cancelled.");
+    Ok(())
+}
+
+// A work order of a file has only its units. The run must give it the open operations and parts
+// that the same order has with all its rows.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_work_order_of_a_file_starts_with_the_units_that_are_left(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let options = wamn_mrp::RunOptions {
+        extract: wamn_mrp::ExtractOptions::new(factory::mrp::snapshot_at()),
+        run_type: wamn_mrp::RunType::Authoritative,
+        snapshot_uri: None,
+    };
+    let plan = wamn_mrp::run(&pool, &options).await?.run_id;
+    let order: uuid::Uuid = sqlx::query_scalar(
+        "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 AND item_id = $2
+           AND order_type = 'work' AND quantity > 2 ORDER BY receipt_date, id LIMIT 1",
+    )
+    .bind(plan)
+    .bind(f.motor)
+    .fetch_one(&pool)
+    .await?;
+    let firm = wamn_mrp::firm_planned_order(&pool, order).await?.id;
+    wamn_mrp::convert_firm_planned_order(&pool, firm).await?;
+    // One motor is built, and its parts are used.
+    sqlx::raw_sql(
+        "UPDATE work_order SET number = 'W-1', built_quantity = 1, planned_end_at = NULL;
+         UPDATE work_order_operation_line l SET consumed_quantity = l.expected_quantity / w.quantity
+             FROM work_order_operation o JOIN work_order w ON w.id = o.work_order_id
+             WHERE o.id = l.work_order_operation_id;",
+    )
+    .execute(&pool)
+    .await?;
+    let mut rows = document(&pool).await?;
+    let set = json!({"name": "rows", "rows": rows});
+    let set = call(&pool, "POST", SET, &set, 201).await?;
+    let expected = run(&pool, &with_set(&set["id"])).await?;
+    let expected = results(&pool, &expected).await?;
+
+    // The same order as a file, with its other rows as before.
+    let own = &rows["work_order"][0];
+    let text = |field: &str| {
+        own[field]
+            .as_str()
+            .map_or(own[field].to_string(), str::to_owned)
+    };
+    let line = [
+        "number",
+        "site_location",
+        "item",
+        "quantity",
+        "built_quantity",
+        "planned_start_at",
+        "required_completion_at",
+    ];
+    let line = line.map(text).join(",");
+    let file = format!(
+        "work_order,site_location,item,quantity,built_quantity,planned_start_at,\
+         required_completion_at\n{line}\n"
+    );
+    let set = json!({"name": "file", "csv": {"work_orders": file}});
+    call(&pool, "POST", SET, &set, 201).await?;
+    let stored: String =
+        sqlx::query_scalar("SELECT document::text FROM sim_data_set WHERE name = 'file'")
+            .fetch_one(&pool)
+            .await?;
+    let stored: Value = serde_json::from_str(&stored)?;
+    let all = rows.as_object_mut().context("rows")?;
+    all.retain(|table, _| !table.starts_with("work_order"));
+    all.insert("work_order".to_owned(), stored["work_order"].clone());
+    let refused = json!({"name": "field", "rows": all});
+    let refused = call(&pool, "POST", SET, &refused, 422).await?;
+    assert_eq!(refused["errors"][0]["message"], "Unknown field.");
+    let set = wamn_sim::store_data_set(&pool, "mixed", all.clone()).await?;
+    let done = run(&pool, &with_set(&json!(set.id.to_string()))).await?;
+    assert_eq!(results(&pool, &done).await?, expected);
+
+    // All units are built or lost, so nothing is left to make.
+    let left = all["work_order"][0].as_object_mut().context("order")?;
+    left.insert("scrapped_quantity".to_owned(), json!("1000"));
+    let set = wamn_sim::store_data_set(&pool, "lost", all.clone()).await?;
+    let done = run(&pool, &with_set(&json!(set.id.to_string()))).await?;
+    let warnings = done["warnings"].to_string();
+    assert!(warnings.contains("no unit left to make"), "{warnings}");
+    assert!(warnings.contains("W-1"), "{warnings}");
     Ok(())
 }

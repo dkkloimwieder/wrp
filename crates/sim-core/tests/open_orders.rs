@@ -78,12 +78,12 @@ impl Orders {
         prepared.inputs.open_orders.clone_from(&self.rows);
         let ids = self.rows.iter().map(|row| row.id.clone());
         let progress: BTreeMap<_, _> = ids.zip(self.progress.iter().cloned()).collect();
-        let faults = prepared
+        let left = prepared
             .inputs
             .load_open_orders(&prepared.factory, &basis, &progress)
             .unwrap();
         self.plant.opening = prepared.inputs.opening;
-        faults.into_iter().map(|fault| fault.reason).collect()
+        left.faults.into_iter().map(|fault| fault.reason).collect()
     }
 
     /// Loads both orders, which must be possible, and returns the pumps.
@@ -136,6 +136,7 @@ fn untouched(plant: &Plant, node: &PoolNodeKey) -> WorkProgress {
         bom_revision_id: None,
         due_date: None,
         start_qty: units(5),
+        from_bom: None,
         operations: operations.collect(),
         parts: parts.collect(),
     }
@@ -296,4 +297,39 @@ fn a_loss_of_all_open_units_leaves_no_setup() {
     assert_eq!((operation, to.0 - from.0), (1, 0));
     assert!(from > SchedTime(0));
     orders.check_books(&options);
+}
+
+/// The rule for a work order of a CSV file: the units that are neither built nor lost start at
+/// the first operation, with the yield of a new order.
+#[test]
+fn an_order_with_only_its_units_starts_the_rest_at_the_first_operation() {
+    // Good units, built, lost, yield, and the good units and the units that start.
+    for (total, built, lost, yield_pct, good, start) in [
+        (20, 8, 0, 100, 12, 12),
+        (20, 8, 1, 100, 11, 11),
+        // 25 units start for 20 good ones.
+        (20, 0, 0, 80, 20, 25),
+        (20, 10, 5, 80, 10, 10),
+        (20, 10, 1, 80, 10, 12),
+        (20, 10, 9, 80, 6, 6),
+    ] {
+        let mut orders = Orders::new();
+        for source in &mut orders.plant.catalog.sources {
+            if source.item_id == orders.pump.item_id {
+                source.yield_pct = units(yield_pct);
+            }
+        }
+        let row = &mut orders.rows[1];
+        (row.remaining_qty, row.received_qty) = (units(total - built), units(built));
+        orders.progress[1] = WorkProgress {
+            from_bom: Some(units(lost)),
+            ..WorkProgress::default()
+        };
+        let job = orders.pumps();
+        assert_eq!((job.quantity, job.start_qty), (units(good), units(start)));
+        for line in &job.lines {
+            assert_eq!((line.needed, line.before), (units(start), Decimal::ZERO));
+        }
+        assert!(job.operations.iter().all(|row| row.done_qty.is_zero()));
+    }
 }

@@ -36061,6 +36061,20 @@
                           "item,site_location,quantity,status\nPUMP,DC,3,active\nSHAFT,PLANT,25,active\nSHAFT,PLANT,2,inspection\n"
                         ],
                         "type": "string"
+                      },
+                      "transfers": {
+                        "description": "Required columns: transfer_order, line_number, src_site_location, dst_site_location, item, quantity, dispatch_at, delivery_at. Optional: uom, fulfilled_quantity, received_quantity, status. Each line is one order line and repeats the sites and the dates of its order. fulfilled_quantity has all units that left the origin, also those that arrived.",
+                        "examples": [
+                          "transfer_order,line_number,src_site_location,dst_site_location,item,quantity,fulfilled_quantity,received_quantity,dispatch_at,delivery_at\nTO-31,1,PLANT,DC,PUMP,6,6,0,2026-01-02,2026-01-06\nTO-32,1,PLANT,DC,PUMP,4,0,0,2026-01-12,2026-01-14\n"
+                        ],
+                        "type": "string"
+                      },
+                      "work_orders": {
+                        "description": "Required columns: work_order, site_location, item, quantity, required_completion_at. Optional: uom, built_quantity, scrapped_quantity, planned_start_at, status. Each line is one order, and quantity has its good units. A simulation takes the operations and the parts from the BOM of the make source at its start. The built units are finished. All other units start at the first operation and need all their parts.",
+                        "examples": [
+                          "work_order,site_location,item,quantity,built_quantity,scrapped_quantity,planned_start_at,required_completion_at\nWO-501,PLANT,PUMP,20,8,1,2026-01-02,2026-01-09\nWO-502,PLANT,ROTOR,30,0,0,2026-01-07,2026-01-12\n"
+                        ],
+                        "type": "string"
                       }
                     },
                     "required": [],

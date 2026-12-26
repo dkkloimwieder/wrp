@@ -1,0 +1,3 @@
+work_order,site_location,item,quantity,built_quantity,scrapped_quantity,planned_start_at,required_completion_at
+WO-501,PLANT,PUMP,20,8,1,2026-01-02,2026-01-09
+WO-502,PLANT,ROTOR,30,0,0,2026-01-07,2026-01-12

@@ -9,13 +9,31 @@ use sim_core::open_orders::{OpenOrderFault, OperationProgress, PartProgress, Wor
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::data_set::FromBom;
 use crate::{DataProblem, DataProblemCode, Error};
 
 /// The open work orders of a run by their key.
+#[derive(Default)]
 pub(crate) struct OpenWork {
     pub(crate) progress: BTreeMap<ExtKey, WorkProgress>,
-    /// Facts for the user that do not prevent the run.
-    pub(crate) warnings: Vec<String>,
+    /// Numbers of the orders without a unit to make.
+    complete: Vec<String>,
+    /// Numbers of the orders with the operations of the BOM.
+    numbers: BTreeMap<ExtKey, String>,
+}
+
+impl OpenWork {
+    /// Names the orders without a unit to make. `found` has those that the calculation found.
+    pub(crate) fn warning(self, found: &[ExtKey]) -> Option<String> {
+        let found = found.iter();
+        let found = found.map(|id| self.numbers.get(id).unwrap_or(&id.0).clone());
+        let texts = (
+            "open work order has no unit left to make, so the simulation leaves it out",
+            "open work orders have no unit left to make, so the simulation leaves them out",
+        );
+        let names = self.complete.iter().cloned().chain(found);
+        crate::problems::named(names, texts).map(|(_, text)| text)
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -25,6 +43,8 @@ struct Order {
     bom_revision_id: Option<Uuid>,
     due_date: Option<NaiveDate>,
     start_qty: Decimal,
+    /// Base units of one unit of the order.
+    rate: Decimal,
     /// Whether no unit is left to make.
     is_complete: bool,
 }
@@ -67,11 +87,12 @@ pub(crate) async fn read(
     db: &mut PgConnection,
     timezone: &str,
     start: NaiveDate,
+    from_bom: &FromBom,
 ) -> Result<OpenWork, Error> {
     let orders: Vec<Order> = sqlx::query_as(
         "SELECT w.id, w.number, w.bom_revision_id,
                 (w.required_completion_at AT TIME ZONE $1)::date AS due_date,
-                w.start_qty * u.conversion_rate AS start_qty,
+                w.start_qty * u.conversion_rate AS start_qty, u.conversion_rate AS rate,
                 w.quantity <= w.built_quantity AS is_complete
          FROM work_order w JOIN work_order_status s ON s.id = w.status_id
          JOIN unit_of_measure u ON u.id = w.uom_id WHERE s.open",
@@ -80,15 +101,24 @@ pub(crate) async fn read(
     .fetch_all(&mut *db)
     .await?;
     let (mut progress, mut complete) = (BTreeMap::new(), Vec::new());
+    let mut numbers = BTreeMap::new();
     for row in orders {
         if row.is_complete {
             complete.push(row.number);
             continue;
         }
+        // The stored quantities have at most 18 digits, so the product fits with a usual rate.
+        let lost = from_bom
+            .get(&row.id)
+            .map(|units| units.saturating_mul(row.rate));
+        if lost.is_some() {
+            numbers.insert(key(row.id), row.number);
+        }
         let order = WorkProgress {
             bom_revision_id: row.bom_revision_id.map(key),
             due_date: row.due_date,
             start_qty: row.start_qty,
+            from_bom: lost,
             ..WorkProgress::default()
         };
         progress.insert(key(row.id), order);
@@ -190,14 +220,10 @@ pub(crate) async fn read(
             });
         }
     }
-    let texts = (
-        "open work order has no unit left to make, so the simulation leaves it out",
-        "open work orders have no unit left to make, so the simulation leaves them out",
-    );
-    let complete = crate::problems::named(complete, texts);
     Ok(OpenWork {
         progress,
-        warnings: complete.into_iter().map(|(_, text)| text).collect(),
+        complete,
+        numbers,
     })
 }
 

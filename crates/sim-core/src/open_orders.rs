@@ -32,6 +32,9 @@ pub struct WorkProgress {
     pub due_date: Option<NaiveDate>,
     /// Base units started, also those that are built or lost.
     pub start_qty: Decimal,
+    /// Base units that the order lost, if it has the operations and the parts of the BOM and only
+    /// its built and lost units are known. The other units then start at the first operation.
+    pub from_bom: Option<Decimal>,
     /// Operations in route order.
     pub operations: Vec<OperationProgress>,
     /// Parts of all operations.
@@ -85,6 +88,15 @@ pub struct OpenOrderFault {
     pub reason: String,
 }
 
+/// The open orders that did not become a part of the factory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotLoaded {
+    /// Orders that cannot start. A run must not start with one of them.
+    pub faults: Vec<OpenOrderFault>,
+    /// Work orders without a unit to make, because the other units are built or lost.
+    pub complete: Vec<ExtKey>,
+}
+
 /// A part of a BOM with its path through the phantoms.
 struct Leaf<'a> {
     item: &'a ExtKey,
@@ -105,8 +117,8 @@ type Loaded<T> = Result<Result<T, String>, SimError>;
 impl PlanningInputs {
     /// Puts the open orders of the planning data into the state of the factory.
     ///
-    /// `progress` has the open work orders by their key. Returns each order that cannot
-    /// start, with its reason. A run must not start with one of them.
+    /// `progress` has the open work orders by their key. Returns the orders that are not in the
+    /// factory now.
     ///
     /// # Errors
     ///
@@ -116,10 +128,10 @@ impl PlanningInputs {
         factory: &FactoryData,
         basis: &CostBasis,
         progress: &BTreeMap<ExtKey, WorkProgress>,
-    ) -> Result<Vec<OpenOrderFault>, SimError> {
+    ) -> Result<NotLoaded, SimError> {
         let orders = std::mem::take(&mut self.open_orders);
         if orders.is_empty() {
-            return Ok(Vec::new());
+            return Ok(NotLoaded::default());
         }
         let policies = self.snapshot.policies.iter();
         let loader = Loader {
@@ -133,7 +145,7 @@ impl PlanningInputs {
                 .collect(),
         };
         let (mut transfers, mut ordered, mut jobs) = (Vec::new(), Vec::new(), Vec::new());
-        let mut faults = Vec::new();
+        let mut left = NotLoaded::default();
         for row in &orders {
             let key = row.durable_key.clone();
             let result = match (row.supply_type, row.firm_planned_order_type) {
@@ -148,17 +160,22 @@ impl PlanningInputs {
                 }
                 _ => {
                     let order = progress.get(&row.id);
-                    let known = order.is_some_and(|order| !order.operations.is_empty());
+                    let known = order.is_some_and(|order| {
+                        order.from_bom.is_some() || !order.operations.is_empty()
+                    });
                     let found = if row.supply_type == SupplyType::WorkOrder && !known {
                         Err("it has no operations".to_owned())
                     } else {
                         loader.job(row, order)?
                     };
-                    found.map(|order| jobs.push((key, order)))
+                    found.map(|order| match order {
+                        Some(order) => jobs.push((key, order)),
+                        None => left.complete.push(row.id.clone()),
+                    })
                 }
             };
             if let Err(reason) = result {
-                faults.push(OpenOrderFault {
+                left.faults.push(OpenOrderFault {
                     supply_type: row.supply_type,
                     id: row.id.clone(),
                     reason,
@@ -168,7 +185,7 @@ impl PlanningInputs {
         self.opening.transfers = transfers;
         self.opening.ordered = ordered;
         self.opening.jobs = jobs;
-        Ok(faults)
+        Ok(left)
     }
 }
 
@@ -253,7 +270,8 @@ impl<'a> Loader<'a> {
     }
 
     // A firm planned order has no progress. It gets the operations and the parts of the BOM.
-    fn job(&self, row: &SupplyOccurrence, order: Option<&WorkProgress>) -> Loaded<Job> {
+    // Returns nothing for an order without a unit to make.
+    fn job(&self, row: &SupplyOccurrence, order: Option<&WorkProgress>) -> Loaded<Option<Job>> {
         let firm = WorkProgress::default();
         let order = order.unwrap_or(&firm);
         let Some(receipt_date) = row.fixed_receipt_date else {
@@ -289,9 +307,19 @@ impl<'a> Loader<'a> {
         let whole = |item: &ExtKey| self.factory.whole_items.contains(item);
 
         // The good units that are left, and the units in work for them.
-        let good = row.remaining_qty;
-        let total = good + row.received_qty;
-        let started = row.start_qty.unwrap_or(total);
+        let mut good = row.remaining_qty;
+        let mut total = good + row.received_qty;
+        let mut started = row.start_qty.unwrap_or(total);
+        if let Some(lost) = order.from_bom {
+            // The order started the units of a new order of MRP. A loss above the expected one
+            // makes the order smaller, as in the factory.
+            started = source.starts_for(total)?.units() - lost;
+            total = total.min(started);
+            good = total - row.received_qty;
+            if good <= Decimal::ZERO {
+                return Ok(Ok(None));
+            }
+        }
         let exact = if started == total {
             good
         } else {
@@ -465,7 +493,7 @@ impl<'a> Loader<'a> {
                 ..JobOperation::default()
             });
         }
-        Ok(Ok(Job {
+        Ok(Ok(Some(Job {
             count: 0,
             node: Arc::new(node.clone()),
             item_source_id: source.id.clone(),
@@ -485,7 +513,7 @@ impl<'a> Loader<'a> {
                 .midnight(order.due_date.unwrap_or(receipt_date)),
             operations,
             lines,
-        }))
+        })))
     }
 
     fn line_key(&self, id: &ExtKey) -> Arc<str> {

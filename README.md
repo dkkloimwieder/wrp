@@ -1172,19 +1172,39 @@ SHAFT,PLANT,25,active
 SHAFT,PLANT,2,inspection
 ```
 
+`transfers.csv`, one line for each order line:
+
+```csv
+transfer_order,line_number,src_site_location,dst_site_location,item,quantity,fulfilled_quantity,received_quantity,dispatch_at,delivery_at
+TO-31,1,PLANT,DC,PUMP,6,6,0,2026-01-02,2026-01-06
+TO-32,1,PLANT,DC,PUMP,4,0,0,2026-01-12,2026-01-14
+```
+
+`work_orders.csv`, one line for each order:
+
+```csv
+work_order,site_location,item,quantity,built_quantity,scrapped_quantity,planned_start_at,required_completion_at
+WO-501,PLANT,PUMP,20,8,1,2026-01-02,2026-01-09
+WO-502,PLANT,ROTOR,30,0,0,2026-01-07,2026-01-12
+```
+
 ```bash
 cd examples/data-set
 jq -n --arg name "ERP export 5 January" --rawfile sales sales.csv --rawfile forecasts forecasts.csv \
   --rawfile purchases purchases.csv --rawfile stock stock.csv \
-  '{$name, csv: {$sales, $forecasts, $purchases, $stock}}' |
+  --rawfile transfers transfers.csv --rawfile work_orders work_orders.csv \
+  '{$name, csv: {$sales, $forecasts, $purchases, $stock, $transfers, $work_orders}}' |
   curl -sS -H 'Content-Type: application/json' -d @- http://127.0.0.1:7820/api/simulation/data-set | jq
 ```
 
 - You can leave out a file. The order of the columns is free. Use UTF-8, a comma between the columns, a point in decimal numbers and dates such as 2026-02-03.
-- Optional columns: `uom` in each file, `fulfilled_quantity` and `status` in sales, `scenario` in forecasts, `received_quantity`, `requested_at` and `status` in purchases, and `status` in stock. Without `uom`, the quantity is in the stock unit of the item.
+- Optional columns: `uom` in each file, `fulfilled_quantity` and `status` in sales, `fulfilled_quantity`, `received_quantity` and `status` in transfers, `built_quantity`, `scrapped_quantity`, `planned_start_at` and `status` in work orders, `scenario` in forecasts, `received_quantity`, `requested_at` and `status` in purchases, and `status` in stock. Without `uom`, the quantity is in the stock unit of the item.
 - The status of an order line is `draft`, `open`, `closed` or `cancelled`. The status of stock is `active`, `inspection` or `defective`. An empty status means `open` or `active`. Only open lines and active stock change a plan.
-- The received units of a purchase are a part of the stock file.
-- In place of `csv`, the field `rows` takes the rows in the form of `POST /api/import`: `sales_order`, `sales_order_line`, `demand_forecast`, `purchase_order`, `purchase_order_line`, the releases of both order types, `transfer_order`, `transfer_order_line`, `work_order`, `work_order_operation`, `work_order_operation_line` and `inventory`. The number of an operation is the one of its work order with its line number, for example `W-7-10`. The CSV files have no transfers and no work orders. You can omit the type, the status, the subsidiary, the demand pool, the number of a line and the unit.
+- The received units of a purchase or a transfer and the built units of a work order are a part of the stock file.
+- In a transfer, `fulfilled_quantity` has all units that left the origin, also those that arrived. The item needs a transfer source between the two sites.
+- A work order gets the operations and the parts from the BOM of the make source at the start of each simulation. The built units are finished, and their parts are used. All other units start again at the first operation, so the parts that they took must be in the stock file. To give the progress of each operation, use `rows`.
+- `quantity` has the good units. The simulation adds the units for the yield of the item, as MRP does. A loss makes the order smaller only if it is larger than the expected loss.
+- In place of `csv`, the field `rows` takes the rows in the form of `POST /api/import`: `sales_order`, `sales_order_line`, `demand_forecast`, `purchase_order`, `purchase_order_line`, the releases of both order types, `transfer_order`, `transfer_order_line`, `work_order`, `work_order_operation`, `work_order_operation_line` and `inventory`. The number of an operation is the one of its work order with its line number, for example `W-7-10`. You can omit the type, the status, the subsidiary, the demand pool, the number of a line and the unit.
 - The service stores all rows or none. The answer 422 names the file, the line, the field and the value of each error. Equal errors are one entry with their count.
 - Start a simulation with `"orders_from": "data_set", "orders_data_set": {"id": "..."}`. If the set has stock, the run uses it too. Otherwise the stock is generated. `stock_from` and `stock_data_set` choose another stock.
 - With the orders and the stock of a set, or with live stock, an omitted `warm_up_days` is 0.

@@ -18,8 +18,9 @@ use wamn_import::catalog::{self, Table};
 use wamn_import::tables::{ORDERS, STOCK};
 
 use crate::{Error, error};
+pub(crate) use rows::FromBom;
 use rows::Known;
-pub use rows::{RowFault, Summary};
+pub use rows::{OPERATIONS, RowFault, Summary};
 
 /// Most rows of one set in all tables together.
 pub const MAX_ROWS: usize = 50_000;
@@ -99,7 +100,7 @@ pub async fn store_data_set(
     };
     let mut tx = open(pool).await?;
     let tables = hide(&mut tx, &[ORDERS, STOCK]).await?;
-    let (summary, faults) = fill(&mut tx, &tables, &source).await?;
+    let (summary, _, faults) = fill(&mut tx, &tables, &source).await?;
     tx.rollback().await?;
     if !faults.is_empty() {
         return Err(error::wrong_rows(faults));
@@ -248,13 +249,13 @@ pub(crate) async fn hide(
 
 /// Writes the rows of a set into the temporary tables of [hide].
 ///
-/// Returns the numbers of the set and each wrong row. With a wrong row, the tables are not
-/// complete.
+/// Returns the numbers of the set, the work orders with the operations of the BOM and each wrong
+/// row. With a wrong row, the tables are not complete.
 pub(crate) async fn fill(
     db: &mut PgConnection,
     tables: &BTreeMap<String, Table>,
     source: &Source,
-) -> Result<(Summary, Vec<RowFault>), Error> {
+) -> Result<(Summary, FromBom, Vec<RowFault>), Error> {
     let known = Known::read(db).await?;
     let times = rows::times(db, &source.document, &known).await?;
     let mut done = rows::complete(source.id, &source.document, &known, &times);
@@ -267,7 +268,7 @@ pub(crate) async fn fill(
         let sql = format!("ANALYZE {}", filled.join(", "));
         sqlx::raw_sql(AssertSqlSafe(sql)).execute(db).await?;
     }
-    Ok((done.summary, faults))
+    Ok((done.summary, done.from_bom, faults))
 }
 
 /// Reads a stored set for a run, or returns the fault of its setting.

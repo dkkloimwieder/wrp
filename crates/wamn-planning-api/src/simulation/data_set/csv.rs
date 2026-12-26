@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use axum::http::StatusCode;
 use csv::StringRecord;
 use serde_json::{Map, Value, json};
-use wamn_sim::{MAX_ROWS, RowFault};
+use wamn_sim::{MAX_ROWS, OPERATIONS, RowFault};
 
 use super::FAULTS;
 use crate::{Error, forecast_csv::for_each_record};
@@ -19,10 +19,10 @@ struct File {
     optional: &'static [&'static str],
     table: &'static str,
     /// Table of the orders with the columns that each line of an order repeats.
-    header: Option<(&'static str, [&'static str; 2])>,
+    header: Option<(&'static str, &'static [&'static str])>,
 }
 
-const FILES: [File; 4] = [
+const FILES: [File; 6] = [
     File {
         name: "sales",
         required: &[
@@ -36,7 +36,7 @@ const FILES: [File; 4] = [
         ],
         optional: &["uom", "fulfilled_quantity", "status"],
         table: "sales_order_line",
-        header: Some(("sales_order", ["customer", "site_location"])),
+        header: Some(("sales_order", &["customer", "site_location"])),
     },
     File {
         name: "forecasts",
@@ -58,7 +58,50 @@ const FILES: [File; 4] = [
         ],
         optional: &["uom", "received_quantity", "requested_at", "status"],
         table: "purchase_order_line",
-        header: Some(("purchase_order", ["vendor", "site_location"])),
+        header: Some(("purchase_order", &["vendor", "site_location"])),
+    },
+    File {
+        name: "transfers",
+        required: &[
+            "transfer_order",
+            "line_number",
+            "src_site_location",
+            "dst_site_location",
+            "item",
+            "quantity",
+            "dispatch_at",
+            "delivery_at",
+        ],
+        optional: &["uom", "fulfilled_quantity", "received_quantity", "status"],
+        table: "transfer_order_line",
+        header: Some((
+            "transfer_order",
+            &[
+                "src_site_location",
+                "dst_site_location",
+                "dispatch_at",
+                "delivery_at",
+            ],
+        )),
+    },
+    File {
+        name: "work_orders",
+        required: &[
+            "work_order",
+            "site_location",
+            "item",
+            "quantity",
+            "required_completion_at",
+        ],
+        optional: &[
+            "uom",
+            "built_quantity",
+            "scrapped_quantity",
+            "planned_start_at",
+            "status",
+        ],
+        table: "work_order",
+        header: None,
     },
     File {
         name: "stock",
@@ -90,7 +133,7 @@ pub(super) fn read(files: &BTreeMap<String, String>) -> Result<Rows, Error> {
         match FILES.iter().find(|file| file.name == name) {
             Some(file) => rows.add(file, text)?,
             None => {
-                let message = "Use sales, forecasts, purchases or stock.";
+                let message = "Use sales, forecasts, purchases, transfers, work_orders or stock.";
                 rows.fault(name, None, "", None, message);
             }
         }
@@ -162,6 +205,12 @@ impl Rows {
                 if let Some(site) = row.remove("site_location") {
                     row.insert("location".to_owned(), site);
                 }
+            } else if file.table == "work_order" {
+                if let Some(number) = row.remove("work_order") {
+                    row.insert("number".to_owned(), number);
+                }
+                // A run takes them from the BOM of its start, so a later BOM is no problem.
+                row.insert(OPERATIONS.to_owned(), "bom".into());
             }
             self.push(file.table, line, row);
             Ok(())
@@ -201,7 +250,7 @@ impl Rows {
         &mut self,
         file: &File,
         line: usize,
-        (table, fields): (&'static str, [&str; 2]),
+        (table, fields): (&'static str, &[&str]),
         row: &mut Row,
         orders: &mut HashMap<String, (usize, Row)>,
     ) {
@@ -221,7 +270,7 @@ impl Rows {
             return;
         };
         let message = format!("Differs from line {first} of the same order.");
-        for field in fields {
+        for field in fields.iter().copied() {
             let value = order.get(field);
             if value != known.get(field) {
                 let value = value.and_then(Value::as_str);

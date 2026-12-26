@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_sim::DataSet;
+use wamn_sim::{DataSet, OPERATIONS};
 
 use super::{DEFAULT_LIMIT, MAX_LIMIT, Selection, time};
 use crate::{
@@ -39,7 +39,20 @@ pub(crate) async fn post(
     JsonBody(Upload { name, rows, csv }): JsonBody<Upload>,
 ) -> Result<(StatusCode, Json<Value>), Error> {
     let (rows, files) = match (rows, csv) {
-        (Some(rows), None) => (rows, None),
+        (Some(rows), None) => {
+            let orders = rows.get("work_order").and_then(Value::as_array);
+            let mut orders = orders.into_iter().flatten().enumerate();
+            // Only a file has this field, because its rows have no operations.
+            if let Some((row, order)) = orders.find(|(_, row)| row.get(OPERATIONS).is_some()) {
+                let fault = json!({
+                    "file": null, "line": null, "table": "work_order", "row": row,
+                    "field": OPERATIONS, "value": order[OPERATIONS], "count": 1,
+                    "message": "Unknown field."
+                });
+                return Err(refused(&[fault], 1));
+            }
+            (rows, None)
+        }
         (None, Some(files)) => {
             // A large file must not stop the other requests.
             let read = tokio::task::spawn_blocking(move || csv::read(&files));

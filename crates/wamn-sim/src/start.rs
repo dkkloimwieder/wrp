@@ -45,7 +45,8 @@ use crate::generate::factory::Factory;
 use crate::generate::profile::DemandProfile;
 use crate::generate::stock;
 use crate::given::GivenOrders;
-use crate::start_read::{self, StartRead};
+use crate::open_orders::OpenWork;
+use crate::start_read::{self, KnownStart, StartRead};
 use crate::warm_up::StockDays;
 use crate::{
     CompleteSettings, DataProblem, DataProblemCode, Error, Progress, error, fingerprint, given,
@@ -129,8 +130,10 @@ async fn read_in_transaction(
     progress: &Arc<Progress>,
     measure: bool,
 ) -> Result<ReadStart, Error> {
-    let StartRead { mut tx, facts, .. } = begin(pool, settings).await?;
-    let read = read_shorter(&mut tx, settings, &facts, progress, measure).await?;
+    let mut start = begin(pool, settings).await?;
+    let known = start.known();
+    let read = read_shorter(&mut start.tx, settings, &known, progress, measure).await?;
+    let tx = start.tx;
     tx.commit().await?;
     Ok(read)
 }
@@ -143,8 +146,10 @@ pub(crate) async fn start_data_of_run(
     settings: &CompleteSettings,
     progress: &Arc<Progress>,
 ) -> Result<(StartData, Value), Error> {
-    let StartRead { mut tx, facts, .. } = begin(pool, settings).await?;
-    let read = read_shorter(&mut tx, settings, &facts, progress, false).await?;
+    let mut start = begin(pool, settings).await?;
+    let known = start.known();
+    let read = read_shorter(&mut start.tx, settings, &known, progress, false).await?;
+    let mut tx = start.tx;
     let ReadStart { data, orders, .. } = read;
     let checksums = fingerprint::fingerprint(&mut tx, &data, orders.as_ref()).await?;
     tx.commit().await?;
@@ -161,17 +166,17 @@ pub(crate) async fn start_data_of_run(
 async fn read_shorter(
     db: &mut PgConnection,
     settings: &CompleteSettings,
-    facts: &[String],
+    known: &KnownStart,
     progress: &Arc<Progress>,
     measure: bool,
 ) -> Result<ReadStart, Error> {
     // The state of the read is large, so it lies on the heap and not in every caller.
-    match Box::pin(read(db, settings, facts, progress, measure)).await {
+    match Box::pin(read(db, settings, known, progress, measure)).await {
         // Another read takes long with many items, so this is only for the errors that need it.
         Err(error) if settings.run.max_extra_days > 0 && error.can_need_a_shorter_range() => {
             let mut settings = settings.clone();
             settings.run.max_extra_days = 0;
-            let mut read = Box::pin(read(db, &settings, facts, progress, measure)).await?;
+            let mut read = Box::pin(read(db, &settings, known, progress, measure)).await?;
             let warning = fewer_days(0, &error.to_string());
             read.data.warnings.insert(0, warning);
             Ok(read)
@@ -264,7 +269,7 @@ struct Given {
 async fn read(
     db: &mut PgConnection,
     complete: &CompleteSettings,
-    facts: &[String],
+    known: &KnownStart,
     progress: &Arc<Progress>,
     measure: bool,
 ) -> Result<ReadStart, Error> {
@@ -327,15 +332,11 @@ async fn read(
         progress,
     ))
     .await?;
-    let mut facts = facts.to_vec();
+    let mut facts = known.facts.clone();
     facts.extend(problems::freed(db, &settings, &timezone).await?);
     let work = match &orders {
-        Some(_) => BTreeMap::new(),
-        None => {
-            let work = open_orders::read(db, &timezone, settings.start_date).await?;
-            facts.extend(work.warnings);
-            work.progress
-        }
+        Some(_) => OpenWork::default(),
+        None => open_orders::read(db, &timezone, settings.start_date, &known.from_bom).await?,
     };
     facts.extend(late_purchases(db, &longs[0].snapshot).await?);
     let needs_stock = settings.generated_stock.is_some();
@@ -498,13 +499,16 @@ async fn read(
                 .collect(),
             made_items,
         });
+        let mut complete = Vec::new();
         for base in &mut bases {
             // Every extraction has the same orders.
-            let faults = base.load_open_orders(&factory, &basis, &work)?;
-            if !faults.is_empty() {
-                return Ok(Err(faults));
+            let left = base.load_open_orders(&factory, &basis, &work.progress)?;
+            if !left.faults.is_empty() {
+                return Ok(Err(left.faults));
             }
+            complete = left.complete;
         }
+        facts.extend(work.warning(&complete));
         let bases: Vec<_> = bases.into_iter().map(Arc::new).collect();
         let mut conditions = Vec::with_capacity(settings.conditions.len());
         for (condition, demand) in settings.conditions.iter().zip(changes.demands) {

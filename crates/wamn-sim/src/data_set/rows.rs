@@ -35,6 +35,9 @@ pub(crate) const TABLES: [&str; 13] = [
     "work_order_operation_line",
 ];
 
+/// Field of a work order from a CSV file. The import does not have it.
+pub const OPERATIONS: &str = "operations";
+
 const NEGATIVE: &str = "The quantity is below 0.";
 const MISSING: &str = "Missing required field.";
 
@@ -182,6 +185,7 @@ struct Item {
     unit: Option<String>,
     has_stock: bool,
     unit_type: Uuid,
+    whole_units: bool,
 }
 
 /// The records of the catalog that the rows name.
@@ -196,6 +200,10 @@ pub(super) struct Known {
     planned: HashSet<(String, String)>,
     /// Items and sites with an active source.
     sourced: HashSet<(String, String)>,
+    /// Items and sites with an active make source whose BOM has an operation.
+    made: HashSet<(String, String)>,
+    /// Item, origin and destination of each active transfer source.
+    lanes: HashSet<(String, String, String)>,
     /// Sites and places in them whose stock MRP does not count.
     closed_places: HashSet<(String, String)>,
 }
@@ -215,8 +223,9 @@ impl Known {
         .fetch_all(&mut *db)
         .await?;
         let items: Vec<Item> = sqlx::query_as(
-            "SELECT i.number, u.code AS unit, i.has_stock_uom AS has_stock, i.uom_type_id AS unit_type
-             FROM item i LEFT JOIN unit_of_measure u ON u.id = i.stock_uom_id",
+            "SELECT i.number, u.code AS unit, i.has_stock_uom AS has_stock, i.uom_type_id AS unit_type,
+                    y.whole_units
+             FROM item i JOIN unit_of_measure_type y ON y.id = i.uom_type_id LEFT JOIN unit_of_measure u ON u.id = i.stock_uom_id",
         )
         .fetch_all(&mut *db)
         .await?;
@@ -233,6 +242,25 @@ impl Known {
         let sourced: Vec<(String, String)> = sqlx::query_as(
             "SELECT DISTINCT i.number, l.number FROM item_source s JOIN item i ON i.id = s.item_id
              JOIN location l ON l.id = s.site_location_id WHERE s.active",
+        )
+        .fetch_all(&mut *db)
+        .await?;
+        let made: Vec<(String, String)> = sqlx::query_as(
+            "SELECT DISTINCT i.number, l.number FROM item_source s JOIN item i ON i.id = s.item_id
+             JOIN location l ON l.id = s.site_location_id
+             WHERE s.active AND s.source_type = 'make' AND EXISTS (
+                 SELECT FROM bom_revision r JOIN bom_operation o ON o.bom_revision_id = r.id
+                 JOIN bom_operation_status c ON c.id = o.status_id AND c.code = 'active'
+                 WHERE r.bom_id = s.bom_id AND r.site_location_id = s.site_location_id
+                   AND (s.bom_revision_id IS NULL OR r.id = s.bom_revision_id))",
+        )
+        .fetch_all(&mut *db)
+        .await?;
+        let lanes: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT DISTINCT i.number, o.number, l.number FROM item_source s
+             JOIN item i ON i.id = s.item_id JOIN location l ON l.id = s.site_location_id
+             JOIN location o ON o.id = s.src_site_location_id
+             WHERE s.active AND s.source_type = 'transfer'",
         )
         .fetch_all(&mut *db)
         .await?;
@@ -253,6 +281,8 @@ impl Known {
             unit_types: units.into_iter().collect(),
             planned: planned.into_iter().collect(),
             sourced: sourced.into_iter().collect(),
+            made: made.into_iter().collect(),
+            lanes: lanes.into_iter().collect(),
             closed_places: closed.into_iter().collect(),
         })
     }
@@ -288,10 +318,15 @@ pub(super) async fn times(
     Ok(rows.map(|(text, at, day)| (text, (at, day))).collect())
 }
 
+/// Lost units of work orders by their ID.
+pub(crate) type FromBom = BTreeMap<Uuid, Decimal>;
+
 /// A document in the form of the import, with the way back to its original rows.
 pub(super) struct Completed {
     pub(super) document: Map<String, Value>,
     pub(super) summary: Summary,
+    /// Lost units of each open work order with the operations of the BOM, in its own unit.
+    pub(super) from_bom: FromBom,
     set: Uuid,
     /// Position in the original table of each row that the import gets.
     origins: BTreeMap<String, Vec<usize>>,
@@ -313,6 +348,11 @@ fn number(row: &Row, field: &str) -> Option<Decimal> {
 
 fn is_given(row: &Row, field: &str) -> bool {
     row.get(field).is_some_and(|value| !value.is_null())
+}
+
+/// Whether a work order gets the operations and the parts of the BOM when a run reads it.
+fn is_from_bom(table: &str, row: &Row) -> bool {
+    table == "work_order" && text(row, OPERATIONS) == Some("bom")
 }
 
 fn is_open(row: &Row) -> bool {
@@ -362,6 +402,8 @@ struct Checker<'a> {
     times: &'a Times,
     /// Site of each open order, by table and number.
     sites: HashMap<(&'a str, &'a str), &'a str>,
+    /// Origin of each transfer order.
+    origins: HashMap<&'a str, &'a str>,
     /// Orders with a line, by table and number.
     with_lines: HashSet<(&'a str, &'a str)>,
     /// Lines with a release, by table and number.
@@ -377,6 +419,7 @@ impl<'a> Checker<'a> {
             known,
             times,
             sites: HashMap::new(),
+            origins: HashMap::new(),
             with_lines: HashSet::new(),
             released: HashSet::new(),
             open_sales: HashSet::new(),
@@ -406,6 +449,9 @@ impl<'a> Checker<'a> {
                 checker.sites.extend(site);
             }
         }
+        let trips = rows(document, "transfer_order");
+        let trips = trips.filter_map(|row| text(row, "number").zip(text(row, "src_site_location")));
+        checker.origins.extend(trips);
         for (header, table) in PARENTS {
             let orders = rows(document, table).filter_map(|row| text(row, header));
             let orders = orders.map(|order| (header, order));
@@ -554,6 +600,30 @@ impl<'a> Checker<'a> {
                 faults.push(("ordered_quantity", "Give ordered_quantity.".to_owned()));
             }
         }
+        if is_from_bom(table, row) && is_given(row, "scrapped_quantity") {
+            // The import does not see this field.
+            let item = text(row, "item").and_then(|item| self.known.items.get(item));
+            let is_whole = item.is_some_and(|item| {
+                let unit = text(row, "uom").or(item.unit.as_deref());
+                item.whole_units && unit == item.unit.as_deref()
+            });
+            let message = match number(row, "scrapped_quantity") {
+                None => Some("Expected a finite number that fits numeric(18,6)."),
+                Some(units) if is_whole && !units.fract().is_zero() => {
+                    Some("The item has whole units. Give a whole number.")
+                }
+                Some(_) => None,
+            };
+            faults.extend(message.map(|text| ("scrapped_quantity", text.to_owned())));
+        }
+        let received = number(row, "received_quantity").unwrap_or_default();
+        if table == "transfer_order_line"
+            && received > number(row, "fulfilled_quantity").unwrap_or_default()
+        {
+            let message = "More units arrived than left. Give the units that left in \
+                           fulfilled_quantity.";
+            faults.push(("received_quantity", message.to_owned()));
+        }
         let dates: &[_] = match table {
             "transfer_order" => &["delivery_at"],
             "work_order" => &["required_completion_at", "planned_end_at"],
@@ -600,10 +670,25 @@ impl<'a> Checker<'a> {
             format!("Item {name} has no source at site {site}. Add a source or remove the row.")
         } else if !self.known.planned.contains(&place) {
             format!("Item {name} has no planning policy at site {site}.")
+        } else if is_from_bom(table, row) && !self.known.made.contains(&place) {
+            format!("Item {name} has no make source with operations at site {site}.")
         } else {
-            return None;
+            let origin = self.missing_origin(table, row, &place)?;
+            format!("Item {name} has no transfer source from site {origin} to site {site}.")
         };
         Some(("item", message))
+    }
+
+    // The origin of a transfer line without a transfer source.
+    fn missing_origin(&self, table: &str, row: &Row, place: &(String, String)) -> Option<&str> {
+        if table != "transfer_order_line" {
+            return None;
+        }
+        let origin = *self.origins.get(text(row, "transfer_order")?)?;
+        // The import reports an unknown site.
+        self.known.sites.get(origin)?;
+        let lane = (place.0.clone(), origin.to_owned(), place.1.clone());
+        (!self.known.lanes.contains(&lane)).then_some(origin)
     }
 
     fn is_wrong_date(&self, row: &Row, field: &str) -> bool {
@@ -619,6 +704,17 @@ impl<'a> Checker<'a> {
         if table == "inventory" {
             for field in FOREIGN.iter().chain(&["lot"]) {
                 filled.remove(*field);
+            }
+        }
+        if is_from_bom(table, row) {
+            filled.remove(OPERATIONS);
+            filled.remove("scrapped_quantity");
+        }
+        if table == "transfer_order_line" {
+            // A larger number has a fault of its own.
+            let left = number(row, "fulfilled_quantity").unwrap_or_default();
+            if number(row, "received_quantity").is_some_and(|units| units > left) {
+                filled.remove("received_quantity");
             }
         }
         // A wrong value has a fault of its own. The import then checks all others.
@@ -701,6 +797,7 @@ pub(super) fn complete(
     let mut done = Completed {
         document: Map::new(),
         summary: Summary::default(),
+        from_bom: FromBom::new(),
         set,
         origins: BTreeMap::new(),
         faults: Vec::new(),
@@ -755,6 +852,12 @@ pub(super) fn complete(
             let faults = checker.faults(table, row).into_iter();
             done.faults
                 .extend(faults.map(|(field, message)| RowError::new(table, index, field, message)));
+            if is_from_bom(table, row)
+                && let Some(place) = TABLES.iter().position(|known| known == table)
+            {
+                let lost = number(row, "scrapped_quantity").unwrap_or_default();
+                done.from_bom.insert(row_id(set, place, index), lost);
+            }
             filled.push(Value::Object(checker.fill(table, row)));
             origins.push(index);
         }

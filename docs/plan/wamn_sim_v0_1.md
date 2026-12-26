@@ -120,6 +120,11 @@ A data set has sales orders, forecasts, purchases, transfers, work orders and st
 - The upload stores all rows or none. The start checks the rows again and names those that do not fit the catalog any more.
 - An item of a purchase, a sale, a forecast or usable stock needs a source and a planning policy at its site.
 - A set has no lots and no production executions. A work order of a set has its built and lost units and the status of each operation.
+- A work order from a CSV file has no operations. Each run gives it those and the parts of the BOM of the make source at the start of the run. The upload refuses an order if its item has no make source with operations at the site.
+  1. The units started are those of a new order of MRP for the good units of the order, with the yield of the source.
+  2. The good units are at most the units started without the lost units. Without a good unit left, the run leaves the order out with a warning.
+  3. The units left start in the same ratio as the good units to the units started. All of them begin at the first operation and need all their parts. The built units used their parts.
+- The upload refuses an open transfer line if its item has no transfer source between the two sites.
 - The same row of a set has the same ID in each run. Between equal orders, the order of the rows decides.
 - With the orders of a set and its stock or live stock, an omitted `warm_up_days` is 0, because the start is the real state of a day.
 - After the delete of a set, the results of its simulations stay. A copy of such a simulation needs another set.
