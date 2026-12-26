@@ -68,16 +68,15 @@ fn a_preset_fills_every_value_that_the_request_leaves_out() {
         let read = read(fields);
         let orders = GeneratedOrders::new(preset, 100);
         assert_eq!(read.run.generated_orders, Some(orders), "{preset:?}");
-        assert_eq!(read.run.generated_stock, Some(GeneratedStock::new(preset)));
+        assert_eq!(read.run.generated_stock, Some(GeneratedStock::default()));
         assert_eq!(read.run.start_preset, Some(preset));
-        assert_eq!(read.warm_up_omitted, preset != StartPreset::Seasonal);
+        assert!(read.warm_up_omitted, "{preset:?}");
         let mut expected = vec![
             "stock_from",
             "generated_orders.min_days",
             "generated_orders.sales_days",
         ];
         if preset == StartPreset::Seasonal {
-            assert_eq!(read.run.warm_up_days, 0);
             expected.push("generated_orders.peak_day");
         }
         assert_eq!(read.start_from_default, expected);
@@ -90,7 +89,7 @@ fn a_preset_fills_every_value_that_the_request_leaves_out() {
 fn the_presets_have_the_values_of_the_contract() {
     let row = |preset| {
         let row = GeneratedOrders::new(preset, 90);
-        let stock = GeneratedStock::new(preset);
+        let stock = GeneratedStock::default();
         json!([
             row.orders,
             row.items,
@@ -118,7 +117,7 @@ fn the_presets_have_the_values_of_the_contract() {
     assert_eq!(
         row(StartPreset::Seasonal),
         json!([
-            250, 250, 70, 160, 45, 42, 20, 60, null, null, 2, 10, 30, 60, 10
+            250, 250, 70, 160, 45, 42, 20, 60, null, null, 2, 10, 100, 100, 0
         ])
     );
     assert_eq!(
@@ -130,7 +129,7 @@ fn the_presets_have_the_values_of_the_contract() {
 }
 
 #[test]
-fn a_written_value_wins_and_the_warm_up_of_a_preset_needs_generated_stock() {
+fn a_written_value_wins_over_the_preset() {
     let read = read(json!({
         "start_preset": "seasonal", "orders_from": "generated", "stock_from": "none",
         "generated_orders": {"orders": 300, "sales_days": 60}
@@ -148,10 +147,10 @@ fn a_written_value_wins_and_the_warm_up_of_a_preset_needs_generated_stock() {
     }));
     assert_eq!(written.run.warm_up_days, 30);
     let stock = written.run.generated_stock.unwrap();
-    assert_eq!((stock.seed, stock.max_stock_percent), (9, 60));
-    // Live orders with generated stock have the values of the first preset.
+    assert_eq!((stock.seed, stock.max_stock_percent), (9, 100));
+    // Live orders have no preset, and their generated stock has the same values.
     let live = self::read(json!({"stock_from": "generated"}));
-    let expected = GeneratedStock::new(StartPreset::Steady);
+    let expected = GeneratedStock::default();
     assert_eq!(live.run.generated_stock, Some(expected));
     assert_eq!(live.run.start_preset, None);
 }

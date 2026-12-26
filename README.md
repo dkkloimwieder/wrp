@@ -429,7 +429,8 @@ A run can make its own sales orders and its own opening stock. It stores nothing
 | `start_preset` | `steady`, `seasonal`, `demo` | Values for the complete start. A value that you write wins. |
 
 - `steady` gives the busiest work center a load of 80 percent, and each item has stock for its lead time and 2 to 10 days of its average need. Items with a very small need can start without a unit.
-- `seasonal` has a load of 70 percent with one peak, a low stock and no warm-up.
+- `seasonal` has a load of 70 percent with one peak, and the same stock.
+- With generated orders, a policy without own values has `plan_capacity` true and `combine_days` 7. At a high load, this gives a better result.
 - `demo` has 50 orders of 1 to 10 units.
 
 `generated_orders` and `generated_stock` change single values, for example `{"load_percent": 95}`. The [simulation document](docs/plan/wamn_sim_v0_1.md#generated-orders-and-stock) lists all of them.

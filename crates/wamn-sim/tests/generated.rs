@@ -13,6 +13,7 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sim_core::input::StartData;
 use sim_core::ledger::Ledger;
+use sim_core::settings::DEFAULT_PRIORITY_RULE;
 use sim_core::world::World;
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
@@ -28,8 +29,10 @@ fn document(fields: Value) -> Value {
     let mut document = json!({
         "start_date": day(0), "warm_up_days": 20, "days": 25, "max_extra_days": 15, "trials": 2,
         "policies": [
-            {"name": "base", "display_horizon_days": DISPLAY},
-            {"name": "combine 20", "display_horizon_days": DISPLAY, "combine_days": 20}
+            {"name": "base", "display_horizon_days": DISPLAY, "plan_capacity": false,
+             "combine_days": "item"},
+            {"name": "combine 20", "display_horizon_days": DISPLAY, "plan_capacity": false,
+             "combine_days": 20}
         ],
         "event_variants": {
             "setup_time_pct": range("-20", "50"), "run_time_pct": range("-10", "25"),
@@ -568,7 +571,8 @@ async fn a_second_read_keeps_the_generated_stock(pool: PgPool) -> TestResult {
         .as_array_mut()
         .ok_or("policies")?
         .push(json!({
-            "name": "early", "display_horizon_days": DISPLAY,
+            "name": "early", "display_horizon_days": DISPLAY, "plan_capacity": false,
+            "combine_days": "item",
             "item_settings": {"order_early_days": {"set": 40}}
         }));
     let early = data(&pool, &early).await?;
@@ -878,7 +882,7 @@ async fn a_low_stock_and_the_warm_up_give_one_warning(pool: PgPool) -> TestResul
     assert!(slow.longest_lead_time_days > Some(lead));
     assert!(slow.longest_chain_days.map(u64::from) > Some(chain));
 
-    // With its defaults, a seasonal run has a short warm-up and only the first warning.
+    // With its defaults, a seasonal run has the usual warm-up and enough stock.
     f.west.stock("spare", f.bolt, 1).await?;
     let preset = json!({"start_date": day(0), "days": 60, "trials": 1, "max_extra_days": 0,
         "start_preset": "seasonal", "orders_from": "generated",
@@ -887,11 +891,15 @@ async fn a_low_stock_and_the_warm_up_give_one_warning(pool: PgPool) -> TestResul
     let answer = check_settings(&pool, &preset).await?;
     assert_eq!(
         (answer.warm_up_days, &answer.errors[..]),
-        (Some(0), &[][..])
+        (Some(120), &[][..])
     );
-    let found = about_the_warm_up(&answer.warnings);
-    assert_eq!(found.len(), 1);
-    assert!(found[0].starts_with("The counted days begin "), "{found:?}");
+    assert_eq!(about_the_warm_up(&answer.warnings), Vec::<&str>::new());
+    // The check shows the policy that the run uses.
+    let policy = &answer.policies[0]["settings"];
+    assert_eq!(
+        (&policy["plan_capacity"], &policy["combine_days"]),
+        (&json!(true), &json!(7))
+    );
     let left_out = "The run leaves out these rows of the database: 1 row of stock.";
     assert!(
         answer.warnings.contains(&left_out.to_owned()),
@@ -910,7 +918,8 @@ async fn conditions_change_generated_sales_as_live_ones(pool: PgPool) -> TestRes
         .await?;
     let mut own = generated("generated", small(json!({})));
     own["policies"][1] = json!({
-        "name": "waits", "display_horizon_days": DISPLAY, "allow_short_production": false
+        "name": "waits", "display_horizon_days": DISPLAY, "plan_capacity": false,
+        "combine_days": "item", "allow_short_production": false
     });
     own["conditions"] = json!([
         {"name": "today"},
@@ -960,6 +969,49 @@ async fn conditions_change_generated_sales_as_live_ones(pool: PgPool) -> TestRes
     Ok(())
 }
 
+/// The preset sets the omitted planning values of a policy. A run without one, also an old
+/// one, has the system settings.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_preset_gives_the_policies_their_planning_values(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?;
+    let policies = json!([
+        {"name": "omitted"},
+        {"name": "own", "plan_capacity": false, "combine_days": "item"},
+        {"name": "one", "combine_days": 0}
+    ]);
+    let values = async |fields: Value| -> TestResult<Vec<Value>> {
+        let mut document = json!({"start_date": day(0), "warm_up_days": 5, "policies": policies});
+        for (name, value) in fields.as_object().into_iter().flatten() {
+            document[name] = value.clone();
+        }
+        let run = complete_settings(&pool, parse_settings(&document)?)
+            .await?
+            .run;
+        assert!(
+            run.policies
+                .iter()
+                .all(|row| row.priority_policy == DEFAULT_PRIORITY_RULE)
+        );
+        let rows = run.policies.iter();
+        Ok(rows
+            .map(|row| json!([row.plan_capacity, row.combine_days]))
+            .collect())
+    };
+    let preset = [json!([true, 7]), json!([false, "item"]), json!([true, 0])];
+    let generated = json!({"orders_from": "generated"});
+    assert_eq!(values(generated.clone()).await?, preset);
+    let demo = json!({"orders_from": "generated", "start_preset": "demo"});
+    assert_eq!(values(demo).await?, preset);
+    let system = [
+        json!([false, "item"]),
+        json!([false, "item"]),
+        json!([false, 0]),
+    ];
+    assert_eq!(values(json!({})).await?, system);
+    assert_eq!(values(json!({"stock_from": "generated"})).await?, system);
+    Ok(())
+}
+
 /// Test 27: a copy of a run draws the same orders and the same stock.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_copy_of_a_generated_run_has_the_same_results(pool: PgPool) -> TestResult {
@@ -979,8 +1031,17 @@ async fn a_copy_of_a_generated_run_has_the_same_results(pool: PgPool) -> TestRes
     );
     assert_eq!(
         (&settings["start_preset"], &settings["warm_up_days"]),
-        (&json!("seasonal"), &json!(0))
+        (&json!("seasonal"), &json!(120))
     );
+    let policy = &settings["policies"][0];
+    assert_eq!(
+        (&policy["plan_capacity"], &policy["combine_days"]),
+        (&json!(true), &json!(7))
+    );
+    // The copy has these values, so another system setting changes nothing.
+    sqlx::query("UPDATE system_setting SET combine_days = 3, capacity_limit_pct = 50")
+        .execute(&pool)
+        .await?;
     let orders = &settings["generated_orders"];
     assert_eq!(
         (

@@ -21,9 +21,12 @@ fn preset(preset: StartPreset) -> Value {
         "value": preset,
         "label": preset.label(),
         "help": preset.help(),
-        "warm_up_days": preset.warm_up_days(),
+        "policy": {
+            "plan_capacity": StartPreset::PLAN_CAPACITY,
+            "combine_days": StartPreset::COMBINE_DAYS,
+        },
         "generated_orders": orders,
-        "generated_stock": GeneratedStock::new(preset),
+        "generated_stock": GeneratedStock::default(),
     })
 }
 

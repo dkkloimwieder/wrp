@@ -132,11 +132,16 @@ impl CheckAnswer {
         let stored = complete_document(settings)?;
         let names = store::policy_names(&stored).into_iter();
         let policies = names.zip(store::policy_changes(&stored));
-        let policies = policies.zip(record::from_default(&stored)).zip(1..);
+        let policies = policies.zip(record::from_default(&stored)).zip(1_u32..);
         self.policies = policies
             .map(|(((name, changes), from_default), number)| {
+                let index = usize::try_from(number - 1).unwrap_or(usize::MAX);
+                let mut own = stored["policies"][index].clone();
+                if let Some(fields) = own.as_object_mut() {
+                    fields.remove("name");
+                }
                 json!({
-                    "number": number, "name": name, "changes": changes,
+                    "number": number, "name": name, "settings": own, "changes": changes,
                     "from_default": from_default
                 })
             })

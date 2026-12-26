@@ -95,7 +95,7 @@ fn the_generated_example_needs_only_a_catalog() {
     // Each written value is the one of the preset, so the file shows only the names.
     let preset = StartPreset::Steady;
     assert_eq!(run.generated_orders, Some(GeneratedOrders::new(preset, 90)));
-    assert_eq!(run.generated_stock, Some(GeneratedStock::new(preset)));
+    assert_eq!(run.generated_stock, Some(GeneratedStock::default()));
 }
 
 #[test]

@@ -158,10 +158,11 @@ async fn the_settings_list_has_the_choices_of_the_start(pool: PgPool) -> TestRes
                {"value": "test-site", "label": "test-site"}])
     );
     let presets = list["presets"].as_array().context("presets")?;
+    let policy = json!({"plan_capacity": true, "combine_days": 7});
     let shown = presets.iter().map(|row| {
         json!([
             row["value"],
-            row["warm_up_days"],
+            row["policy"],
             row["generated_orders"]["orders"],
             row["generated_stock"]["max_stock_percent"]
         ])
@@ -169,9 +170,9 @@ async fn the_settings_list_has_the_choices_of_the_start(pool: PgPool) -> TestRes
     assert_eq!(
         shown.collect::<Vec<_>>(),
         [
-            json!(["steady", null, 500, 100]),
-            json!(["seasonal", 0, 250, 60]),
-            json!(["demo", null, 50, 100])
+            json!(["steady", policy, 500, 100]),
+            json!(["seasonal", policy, 250, 100]),
+            json!(["demo", policy, 50, 100])
         ]
     );
     // The values of a preset are a valid request, and a null follows the counted days.

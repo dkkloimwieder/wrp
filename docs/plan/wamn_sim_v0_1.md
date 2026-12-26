@@ -68,7 +68,7 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | `orders_from` | `live`, `generated` | `live` |
 | `stock_from` | `live`, `generated`, `none` | `generated` with generated orders, otherwise `live` |
 | `generated_orders` | object, only with `orders_from` `generated` | the values of the preset |
-| `generated_stock` | object, only with `stock_from` `generated` | the values of the preset, or of `steady` without generated orders |
+| `generated_stock` | object, only with `stock_from` `generated` | the values below |
 | `stock_items` | list of at most 100 different item numbers. Their stock history comes first, see section 10. | empty |
 | `policies` | 1 to 50 | required |
 | `conditions` | list of entries with a name, see below | one condition with the stored data |
@@ -123,7 +123,7 @@ All policies, conditions and trials have the same orders and the same stock. Not
 | Value | Meaning |
 | --- | --- |
 | `steady` | 500 orders for each site and up to 500 items. The busiest work center has a load of 80 percent. |
-| `seasonal` | 250 orders for each site and up to 250 items, a load of 70 percent and one peak of 160 percent. The stock is low, and the warm-up has 0 days. |
+| `seasonal` | 250 orders for each site and up to 250 items, a load of 70 percent and one peak of 160 percent |
 | `demo` | 50 orders for each site, 5 items and 1 to 10 units for each line |
 
 | Field of `generated_orders` | Values | `steady`, `seasonal`, `demo` |
@@ -144,15 +144,16 @@ All policies, conditions and trials have the same orders and the same stock. Not
 | `sales_days` | 1 to 4382 days for the orders | `days` |
 | `seed` | 0 to 9007199254740991 | 1 |
 
-| Field of `generated_stock` | Values | `steady`, `seasonal`, `demo` |
+| Field of `generated_stock` | Values | All presets |
 | --- | --- | --- |
 | `cover_lead_time` | true, false | true |
 | `min_cover_days`, `max_cover_days` | 0 to 3650 | 2 and 10 |
-| `min_stock_percent`, `max_stock_percent` | 0 to 1000 | 100 and 100, 30 and 60, 100 and 100 |
-| `empty_items_percent` | 0 to 100 | 0, 10, 0 |
+| `min_stock_percent`, `max_stock_percent` | 0 to 1000 | 100 and 100 |
+| `empty_items_percent` | 0 to 100 | 0 |
 | `seed` | 0 to 9007199254740991 | 1 |
 
 - If only one value of a pair such as `min_qty` and `max_qty` is written and the preset breaks their order, the other value moves to the written one.
+- With a preset, a policy without own values has `plan_capacity` true and `combine_days` 7 in place of the system settings. At a high load, this gives a better result. A run with live orders has no preset.
 - The three seeds are separate. The seed of the run changes only the events.
 - With generated orders, each policy must have the scenario `baseline`, because there is no forecast.
 - `vary` does not accept these fields.

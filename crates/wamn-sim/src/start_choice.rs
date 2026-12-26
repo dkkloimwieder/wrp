@@ -118,17 +118,12 @@ impl Request<'_> {
             self.fields.remove("start_preset");
         }
         if stock {
-            // Without generated orders, the stock has the values of the first preset.
-            let mut filled = object(&GeneratedStock::new(preset));
+            let mut filled = object(&GeneratedStock::default());
             let own = own_stock.unwrap_or_default();
             filled.extend(own.clone());
             move_partners(&mut filled, |name| own.contains_key(name));
             let key = Place::GeneratedStock.key();
             self.fields.insert(key.into(), Value::Object(filled));
-            if let Some(days) = preset.warm_up_days().filter(|_| orders) {
-                let days = json!(days);
-                self.fields.entry("warm_up_days").or_insert(days);
-            }
         } else if own_stock.is_some() && !unknown_stock && !self.is_wrong("stock_from") {
             let message = "is possible only with stock_from generated";
             let name = Place::GeneratedStock.key();

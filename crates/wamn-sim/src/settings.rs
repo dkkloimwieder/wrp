@@ -16,7 +16,7 @@ use sim_core::registry::{self, Place, SETTINGS, ValueType};
 use sim_core::settings::{
     CombineDays, Condition, DEFAULT_SCHEDULE_DAYS, EQUAL_VARIANT, EventKey, FaultCode,
     LOW_ABOVE_HIGH, MAX_POLICIES, MAX_STOCK_ITEMS, ReleasedWorkDates, RunSettings, SettingFault,
-    StockFrom, too_many_cases,
+    StartPreset, StockFrom, too_many_cases,
 };
 use sqlx::{PgConnection, PgPool};
 
@@ -722,6 +722,13 @@ pub(crate) async fn complete(
             .released_work_dates
             .get_or_insert(ReleasedWorkDates::Planned);
         policy.allow_short_production.get_or_insert(true);
+        // The values of a preset come before the system settings.
+        if run.start_preset.is_some() {
+            policy
+                .plan_capacity
+                .get_or_insert(StartPreset::PLAN_CAPACITY);
+            policy.combine_days.get_or_insert(StartPreset::COMBINE_DAYS);
+        }
         policy.plan_capacity.get_or_insert(plan_capacity);
         policy.capacity_limit_pct.get_or_insert(limit.normalize());
         policy

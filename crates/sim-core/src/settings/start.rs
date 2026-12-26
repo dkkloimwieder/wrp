@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Faults, RunSettings};
+use super::{CombineDays, Faults, RunSettings};
 use crate::registry::{self, Mode, Place};
 
 /// Days from the begin of the rise to the end of the fall of a peak that names none.
@@ -66,13 +66,18 @@ pub enum StartPreset {
     /// A level demand with enough stock.
     #[default]
     Steady,
-    /// One top of the demand with a low stock.
+    /// One top of the demand with enough stock.
     Seasonal,
     /// Small quantities between two limits.
     Demo,
 }
 
 impl StartPreset {
+    /// Whether a policy without an own value plans with capacity in a run with a preset.
+    pub const PLAN_CAPACITY: bool = true;
+    /// Days of combined needs of a policy without an own value in a run with a preset.
+    pub const COMBINE_DAYS: CombineDays = CombineDays::Days(7);
+
     /// All presets in the order of the settings list.
     pub const ALL: [Self; 3] = [Self::Steady, Self::Seasonal, Self::Demo];
 
@@ -91,7 +96,7 @@ impl StartPreset {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Steady => "Steady demand, enough stock",
-            Self::Seasonal => "Seasonal peak, low stock",
+            Self::Seasonal => "Seasonal peak, enough stock",
             Self::Demo => "Fixed small quantities",
         }
     }
@@ -101,25 +106,14 @@ impl StartPreset {
     pub const fn help(self) -> &'static str {
         match self {
             Self::Steady => {
-                "The demand loads the busiest work center with 80 percent. Each item starts with stock for its lead time and for 2 to 10 more days of its average need. Items with a very small need can start without a unit."
+                "The demand loads the busiest work center with 80 percent. Each item starts with stock for its lead time and for 2 to 10 more days of its average need. Items with a very small need can start without a unit. The policies plan with capacity and combine the needs of 7 days, unless they have own values. At a high load, this gives a better result."
             }
             Self::Seasonal => {
-                "The demand loads the busiest work center with 70 percent on average and has one peak of 160 percent. The stock is low, and the results count from the first day."
+                "The demand loads the busiest work center with 70 percent on average and has one peak of 160 percent. The stock is the same as with a steady demand. The policies plan with capacity and combine the needs of 7 days, unless they have own values. At a high load, this gives a better result."
             }
             Self::Demo => {
                 "50 orders for 5 items with 1 to 10 units each. The load of the factory can have any value."
             }
-        }
-    }
-
-    /// Returns the warm-up that the preset sets with generated stock, or none.
-    ///
-    /// The low stock of a seasonal start has its effect in the first weeks, so they count.
-    #[must_use]
-    pub const fn warm_up_days(self) -> Option<u32> {
-        match self {
-            Self::Seasonal => Some(0),
-            Self::Steady | Self::Demo => None,
         }
     }
 }
@@ -322,11 +316,10 @@ pub struct GeneratedStock {
     pub seed: u64,
 }
 
-impl GeneratedStock {
-    /// Returns the stock of a preset.
-    #[must_use]
-    pub fn new(preset: StartPreset) -> Self {
-        let stock = Self {
+/// Every preset has this stock.
+impl Default for GeneratedStock {
+    fn default() -> Self {
+        Self {
             cover_lead_time: true,
             min_cover_days: 2,
             max_cover_days: 10,
@@ -334,18 +327,11 @@ impl GeneratedStock {
             max_stock_percent: 100,
             empty_items_percent: 0,
             seed: 1,
-        };
-        match preset {
-            StartPreset::Steady | StartPreset::Demo => stock,
-            StartPreset::Seasonal => Self {
-                min_stock_percent: 30,
-                max_stock_percent: 60,
-                empty_items_percent: 10,
-                ..stock
-            },
         }
     }
+}
 
+impl GeneratedStock {
     /// Returns whether items can start with less than the calculated stock.
     #[must_use]
     pub fn is_low(&self) -> bool {

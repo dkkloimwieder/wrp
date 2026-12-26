@@ -216,7 +216,7 @@ fn generator(place: Place, text: &str) -> Value {
 }
 
 const GENERATED_ORDERS: &str = "Values of the generated orders. Possible only with orders_from generated. Each omitted field has the value of start_preset. The orders have either a load (load_percent) or the smallest and the largest quantity of a line (min_qty and max_qty).";
-const GENERATED_STOCK: &str = "Values of the generated opening stock. Possible only with stock_from generated. Each omitted field has the value of start_preset, or of steady without generated orders.";
+const GENERATED_STOCK: &str = "Values of the generated opening stock. Possible only with stock_from generated. Each omitted field has the value of start_preset.";
 
 fn settings() -> Value {
     let mut named = policy();
@@ -729,6 +729,10 @@ fn check() -> Value {
         "Only the settings that differ from the first policy.",
     ));
     policy["from_default"] = from_default();
+    policy["settings"] = with_note(
+        object(self::policy(), &[]),
+        "The values that the run would use.",
+    );
     let policy = complete(policy);
     let mut condition = entry(object(changes(Place::Conditions), &[]));
     condition["event_variants"] = event_numbers();
@@ -812,7 +816,7 @@ fn setting_list() -> Value {
     let preset = complete(json!({
         "value":{"type":"string","enum":StartPreset::ALL.map(StartPreset::name)},
         "label":text,"help":text,
-        "warm_up_days":{"type":["integer","null"],"description":"Null if the preset does not set the warm-up."},
+        "policy":with_note(complete(json!({"plan_capacity":{"type":"boolean"},"combine_days":{"type":"integer"}})), "The defaults of each policy in a run with generated orders, in place of the system settings."),
         "generated_orders":object(start_fields(Place::GeneratedOrders), &[]),
         "generated_stock":object(start_fields(Place::GeneratedStock), &[])
     }));

@@ -484,7 +484,7 @@ fn the_list_has_every_field_of_the_types_and_no_other_one() {
     let condition = serde_json::to_value(condition).unwrap();
     let orders = GeneratedOrders::new(StartPreset::Steady, 90);
     let orders = serde_json::to_value(orders).unwrap();
-    let stock = serde_json::to_value(GeneratedStock::new(StartPreset::Steady)).unwrap();
+    let stock = serde_json::to_value(GeneratedStock::default()).unwrap();
     for (place, fields, count) in [
         (Place::Policy, keys(policy, &["name", "item_settings"]), 14),
         (Place::ItemSettings, keys(items, &[]), 11),
