@@ -3465,7 +3465,7 @@
               "properties": {
                 "details": {
                   "additionalProperties": true,
-                  "description": "More facts. A policy and a condition have their settings with the names and types of the start request, but without name. An item has unit, and a work center has site. A sales line has order, item, item_name, site, customer, customer_name, need_date, quantity and unit.",
+                  "description": "More facts. A policy and a condition have their settings with the names and types of the start request, but without name. An item has unit, and a work center has site. A sales line has order, item, item_name, site, customer, customer_name, need_date, quantity and unit. Its quantity is null if the shown conditions have different quantities.",
                   "type": [
                     "object",
                     "null"

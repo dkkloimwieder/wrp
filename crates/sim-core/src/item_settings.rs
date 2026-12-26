@@ -12,8 +12,8 @@ use mrp_core::lot_sizing::{self, StartQty};
 use mrp_core::pooling::OnlyMade;
 use mrp_core::schedule::CalendarIndex;
 use mrp_core::{
-    ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, NodeKey, PlanningMethod,
-    PlanningSnapshot, SourceType, graph,
+    DemandOccurrence, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, NodeKey,
+    PlanningMethod, PlanningSnapshot, SourceType, graph,
 };
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -623,6 +623,21 @@ fn change_allowances(
         }
     }
     setting.finish(rows)
+}
+
+/// Returns the forecast of a bucket that the planner of a policy assumes.
+///
+/// A value outside the numbers of MRP fails the case, so the stored one stays here.
+pub(crate) fn planned_forecast(
+    bucket: &DemandOccurrence,
+    policy: &Policy,
+    context: &ItemContext,
+) -> Decimal {
+    let group = context.group(&place(&bucket.node.item_id, &bucket.node.site_location_id));
+    let changes = policy.item_settings.forecast_qty.as_ref().zip(group);
+    let change = changes.and_then(|(changes, group)| changes.get(group));
+    let changed = change.map(|change| quantity(bucket.quantity, *change));
+    changed.and_then(Result::ok).unwrap_or(bucket.quantity)
 }
 
 fn change_forecasts(

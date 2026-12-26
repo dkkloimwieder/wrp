@@ -5,9 +5,11 @@ mod factory;
 
 use factory::{Factory, TestResult, settings};
 use mrp_core::fixture::day;
+use serde_json::{Value, json};
 use sim_core::result::TrialValues;
 use sim_core::settings::{Change, Condition, RunSettings, STORED_DATA};
 use sqlx::PgPool;
+use wamn_sim::metric::{MetricFilters, MetricRequest, read_metrics};
 use wamn_sim::{Error, StoredRun, check_settings, read_run, start_run};
 
 fn percent<T>(percent: i64) -> Option<Change<T>> {
@@ -237,5 +239,55 @@ async fn a_much_longer_lead_time_reads_a_longer_range(pool: PgPool) -> TestResul
     assert_eq!(changes["supplier_lead_time_days"]["set"], 500);
     let varied: Vec<_> = run.record.varied_conditions().into_iter().collect();
     assert_eq!(varied, ["supplier_lead_time_days"]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sales_line_has_no_quantity_if_the_shown_conditions_differ(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let changed = |name: &str, sales| Condition {
+        sales_qty: sales,
+        ..Condition::new(name)
+    };
+    let slow = Condition {
+        supplier_lead_time_days: percent(50),
+        ..Condition::new("slow suppliers")
+    };
+    let conditions = vec![
+        Condition::new(STORED_DATA),
+        changed("double", percent(100)),
+        slow,
+    ];
+    let mut settings = short(conditions);
+    settings.max_extra_days = 0;
+    let run = simulate(&pool, settings).await?;
+    // The quantities of one line for the conditions of the request.
+    let quantity = async |conditions: &[u32]| -> TestResult<Value> {
+        let request = MetricRequest {
+            metrics: vec!["lines_due".into()],
+            by: vec!["line".into(), "condition".into()],
+            filters: MetricFilters {
+                policy: Some([1].into()),
+                condition: Some(conditions.iter().copied().collect()),
+                ..MetricFilters::default()
+            },
+            limit: 100,
+            ..MetricRequest::default()
+        };
+        let answer = json!(read_metrics(&pool, run.record.id, &request).await?);
+        let members = answer["dimensions"][0]["members"].as_array().cloned();
+        let members = members.ok_or("members")?;
+        let line = members.iter().find(|row| row["label"] == "test-motors-1");
+        let details = &line.ok_or("line")?["details"];
+        assert_eq!(details["item"], "test-motor");
+        assert!(details["need_date"].is_string());
+        Ok(details["quantity"].clone())
+    };
+    assert_eq!(quantity(&[1]).await?, "3");
+    assert_eq!(quantity(&[2]).await?, "6");
+    assert_eq!(quantity(&[1, 3]).await?, "3");
+    assert_eq!(quantity(&[1, 2]).await?, Value::Null);
+    assert_eq!(quantity(&[1, 2, 3]).await?, Value::Null);
     Ok(())
 }

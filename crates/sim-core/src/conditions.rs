@@ -2,14 +2,16 @@
 //!
 //! They are real, and the planner knows them.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mrp_core::SourceType;
 use rust_decimal::{Decimal, RoundingStrategy};
 
-use crate::input::{FactoryData, PlanningInputs};
+use crate::input::{CaseStart, FactoryData, PlanningInputs};
+use crate::item_settings::{ItemContext, planned_forecast};
 use crate::random::{EventType, Trial, draw};
-use crate::settings::{Change, Condition, RunSettings};
+use crate::settings::{Change, Condition, Policy, RunSettings};
 use crate::world::OpenSale;
 use crate::{SimError, error};
 
@@ -81,11 +83,13 @@ pub fn factory(
 
 /// Returns the warnings about conditions without the expected effect.
 ///
-/// `stored` is the factory without a change.
+/// The cases name the inputs of each policy, and `stored` is the factory without a change.
 #[must_use]
 pub fn warnings(
     settings: &RunSettings,
+    cases: &[CaseStart],
     bases: &[Arc<PlanningInputs>],
+    context: &ItemContext,
     stored: &FactoryData,
 ) -> Vec<String> {
     // Every extraction has the same sources and the same sales.
@@ -93,10 +97,9 @@ pub fn warnings(
         return Vec::new();
     };
     let mut warnings = Vec::new();
-    let mut no_effect = |label: &str, rows: &str| {
-        let text = format!(
-            "{label} changes nothing in at least one condition, because {rows} gets another value."
-        );
+    let mut hides_sales = false;
+    let mut no_effect = |label: &str, reason: &str| {
+        let text = format!("{label} changes nothing in at least one condition, because {reason}.");
         if !warnings.contains(&text) {
             warnings.push(text);
         }
@@ -113,16 +116,19 @@ pub fn warnings(
     };
     for condition in &settings.conditions {
         if !moves(SourceType::Buy, condition.supplier_lead_time_days) {
-            no_effect("Supplier lead time", "no purchase source");
+            no_effect(
+                "Supplier lead time",
+                "no purchase source gets another value",
+            );
         }
         if !moves(SourceType::Transfer, condition.transfer_days) {
-            no_effect("Transfer time", "no transfer source");
+            no_effect("Transfer time", "no transfer source gets another value");
         }
         if condition.setup_time.is_some_and(|change| !is_zero(&change)) {
             let mut steps = stored.schedule.operations.values().flatten();
             let changeovers = !stored.schedule.setup_matrix.is_empty();
             if !changeovers && steps.all(|step| step.base_setup_s == 0) {
-                no_effect("Setup time", "no operation");
+                no_effect("Setup time", "no operation gets another value");
             }
         }
         if let Some(factor) = factor(condition.sales_qty)
@@ -137,16 +143,26 @@ pub fn warnings(
                 !changed.is_ok_and(|changed| changed == row.quantity)
             };
             if !sales.any(differs) {
-                no_effect("Sales quantity", "no open sale");
+                no_effect("Sales quantity", "no open sale gets another value");
+            }
+        }
+        if let Some(days) = condition.known_days() {
+            let start = settings.start_date;
+            let mut sales = base.opening.sales.iter();
+            if sales.any(|row| (row.need_date - start).num_days() > i64::from(days)) {
+                hides_sales = true;
+            } else {
+                let reason = "every open sale is known from the start";
+                no_effect("Notice of sales", reason);
             }
         }
     }
-    let late = settings.conditions.iter();
-    let has_forecast = |base: &Arc<PlanningInputs>| {
-        let mut buckets = base.forecasts.iter();
-        buckets.any(|bucket| bucket.quantity > Decimal::ZERO)
+    let plans_forecast = |start: &CaseStart| {
+        let policy = settings.policies.get(start.case.policy);
+        let inputs = policy.zip(bases.get(start.base));
+        inputs.is_some_and(|(policy, base)| has_forecast(base, policy, context, settings))
     };
-    if late.filter_map(Condition::known_days).count() > 0 && !bases.iter().all(has_forecast) {
+    if hides_sales && !cases.iter().all(plans_forecast) {
         warnings.push(
             "At least one policy has no forecast. With Notice of sales, MRP then orders too \
              late for each lead time that is longer than the notice."
@@ -154,6 +170,31 @@ pub fn warnings(
         );
     }
     warnings
+}
+
+/// Returns whether a plan of the policy uses a forecast.
+///
+/// The change of the forecast in the item settings counts. As in MRP, a bucket is too old if it
+/// lies before the date of the plan minus the consumption days back of its item.
+fn has_forecast(
+    base: &PlanningInputs,
+    policy: &Policy,
+    context: &ItemContext,
+    settings: &RunSettings,
+) -> bool {
+    let rows = base.snapshot.policies.iter();
+    let back: BTreeMap<_, _> = rows
+        .map(|row| {
+            let node = (&row.item_id, &row.site_location_id);
+            (node, i64::from(row.forecast_consume_back_days))
+        })
+        .collect();
+    base.forecasts.iter().any(|bucket| {
+        let node = (&bucket.node.item_id, &bucket.node.site_location_id);
+        let back = back.get(&node).copied().unwrap_or(0);
+        (settings.start_date - bucket.need_date).num_days() <= back
+            && planned_forecast(bucket, policy, context) > Decimal::ZERO
+    })
 }
 
 fn is_zero<T>(change: &Change<T>) -> bool {

@@ -146,7 +146,7 @@ A policy contains only our own decisions. A condition is the world outside of th
 - A policy is compared only with the first policy in the same condition.
 - Policies * conditions * combinations of the event variants is at most 50.
 - If a change has no effect, the run has a warning. An example is a transfer time in a catalog without a transfer source.
-- If `sales_known_days` has a value and a policy has no forecast, the run has a warning too. MRP then orders too late for each lead time that is longer than the notice.
+- If `sales_known_days` hides a sale and a policy has no forecast that its plans can use, the run has a warning too. MRP then orders too late for each lead time that is longer than the notice.
 
 ### Several values of one setting
 
@@ -863,6 +863,9 @@ Ctrl-C during `run` cancels the run. After a cancel, also from another process, 
 - The due time of a late planned lot can change after the release of other late lots. MRP can then give the lot another need. This changes only the order of late work.
 - With `schedule_days` below `replan_days`, the schedule of the simulation knows running work and the present dates of the supplies. The scheduler of the database does not.
 - With `release_days` 0, the lots of a group become real one after the other. The plan of the others can change then.
+- With `release_days` 0, a late planned lot takes in each later need that becomes overdue, and it waits for all its parts. If each new sale is late, no sale ships while new sales come.
+  This happens if purchases always come late. It also happens without a forecast if the notice of sales is shorter than the purchase lead time. Use a release window, a forecast or `combine_days` 0.
+- The calculated reorder point and the safety stock in days use the average of all sales of the simulated days, also of sales that no plan knows yet.
 - With `replan_days` above 1, a sale cannot take units that the plan assigned to a forecast before the next replan.
 - Unfinished work at T has no labor for its running operation yet.
 - The stock history covers items with sales and up to 100 chosen items, not all items.
@@ -1009,7 +1012,7 @@ The order of the owner did not settle these points.
 
 88. After each plan, an unknown sale that is due before the next one becomes a need without a supply. It has the last place in the order of the needs. So the loop needs no own rule for it.
 89. A line that shipped in part follows the rule of its open units. While it is unknown, its shipped units consume no forecast either.
-90. The scheduler knows only whole seconds. It multiplies the stored whole seconds and rounds up. If the stored setup time has a fraction of a second, the result can be one second longer than with a changed catalog.
+90. The scheduler knows only whole seconds. It multiplies the stored whole seconds and rounds up. If the stored setup time has a fraction of a second, the result can be some seconds longer than with a changed catalog. The difference is less than the factor plus one. So it is at most 1 second up to +100 percent and at most 10 seconds at +1000 percent.
 91. `setup_time` also changes the setup part of the lead time that MRP calculates from the rates of a route. The fixed lead time of a made item stays.
 92. A percent of 0 gives no warning, because the user knows that it changes nothing.
 93. The warnings do not name the condition. The variants of an event can make several conditions from one entry.

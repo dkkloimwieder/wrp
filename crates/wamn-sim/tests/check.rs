@@ -697,7 +697,7 @@ async fn a_horizon_that_the_data_does_not_cover_fails_only_its_policy(pool: PgPo
     for case in &cases[2..5] {
         let message = case.error_message.as_deref().ok_or("message")?;
         assert!(
-            message.starts_with("The changed items need data until 2026-"),
+            message.starts_with("The changed data needs records until 2026-"),
             "{message}"
         );
         assert!(
@@ -721,6 +721,31 @@ async fn a_horizon_that_the_data_does_not_cover_fails_only_its_policy(pool: PgPo
     let run = start(&pool, &settings).await?;
     let error = run.complete(|_| ()).await.err().ok_or("failed")?;
     assert!(error.is_run_failed(), "{error}");
+    Ok(())
+}
+
+/// A slow condition needs later data too, and it changes no item.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_condition_that_the_data_does_not_cover_names_no_items(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    end_revisions(&pool, 130).await?;
+    let mut settings = document(6);
+    settings["conditions"] = json!([
+        {"name": "today"},
+        {"name": "slow suppliers", "supplier_lead_time_days": {"set": 200}}
+    ]);
+    let answer = check_settings(&pool, &settings).await?;
+    // The first policy is the base in each condition.
+    assert!(!answer.can_start);
+    let cases = answer.cases.as_ref().ok_or("cases")?;
+    assert_eq!(cases[0].error_message, None);
+    let message = cases[1].error_message.as_deref().ok_or("message")?;
+    assert!(
+        message.starts_with("The changed data needs records until 2026-"),
+        "{message}"
+    );
+    assert!(cases[1].item_changes.is_empty());
     Ok(())
 }
 

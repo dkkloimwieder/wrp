@@ -415,7 +415,8 @@ async fn read(
         let context = &changes.context;
         let items = item_settings::warnings(&settings, &cases, &bases, &conditions, context);
         warnings.extend(items);
-        warnings.extend(sim_core::conditions::warnings(&settings, &bases, &factory));
+        let outside = sim_core::conditions::warnings(&settings, &cases, &bases, context, &factory);
+        warnings.extend(outside);
         // Every extraction has the same sources. The base of the comparison is the first one.
         let chain = warm_up::chain(&bases[0], counted_through, &settings, &sold)?;
         warnings.extend(warm_up::warning(settings.warm_up_days, chain));
@@ -623,7 +624,7 @@ async fn change_and_read_farther(
         };
         if counted {
             changed.fault = Some(format!(
-                "The changed items need data until {date}. {reason}"
+                "The changed data needs records until {date}. {reason}"
             ));
             continue;
         }

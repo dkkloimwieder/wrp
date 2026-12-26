@@ -94,7 +94,7 @@ fn schemas(schemas: &mut Value) {
         "value":{"type":["integer","string"],"description":"The value in the rows."},
         "label":text("Number or name to show. A deleted record has its ID."),
         "name":{"type":["string","null"],"description":"Name of the record, if it has one apart from its number."},
-        "details":{"type":["object","null"],"additionalProperties":true,"description":"More facts. A policy and a condition have their settings with the names and types of the start request, but without name. An item has unit, and a work center has site. A sales line has order, item, item_name, site, customer, customer_name, need_date, quantity and unit."}
+        "details":{"type":["object","null"],"additionalProperties":true,"description":"More facts. A policy and a condition have their settings with the names and types of the start request, but without name. An item has unit, and a work center has site. A sales line has order, item, item_name, site, customer, customer_name, need_date, quantity and unit. Its quantity is null if the shown conditions have different quantities."}
     }));
     schemas["SimulationMetricDimension"] = complete(json!({
         "key":{"type":"string","enum":dimension_keys()},

@@ -1365,6 +1365,8 @@ fn facts<const N: usize>(rows: [(&str, Option<String>); N]) -> Map<String, Value
 }
 
 /// Reads the texts of sales lines with the facts of the first of these cases that has them.
+///
+/// A condition can change the quantity of a line. It is absent if these cases differ.
 async fn read_lines(
     db: &mut PgConnection,
     run: Uuid,
@@ -1376,7 +1378,13 @@ async fn read_lines(
                 coalesce(i.number, r.item_id::text) AS item, i.name AS item_name,
                 coalesce(s.number, r.site_location_id::text) AS site,
                 coalesce(c.number, r.customer_id::text) AS customer, c.name AS customer_name,
-                r.need_date, r.quantity, u.code AS unit
+                r.need_date, u.code AS unit,
+                CASE WHEN NOT EXISTS (
+                    SELECT FROM sim_line_result other
+                    WHERE other.sim_run_id = $2 AND other.policy_number = r.policy_number
+                      AND other.condition_number = ANY($4)
+                      AND other.sales_order_line_id = k.id AND other.quantity <> r.quantity
+                ) THEN r.quantity END AS quantity
          FROM unnest($1::uuid[]) k(id)
          -- The order of the primary key, so the search ends at the first case.
          LEFT JOIN LATERAL (

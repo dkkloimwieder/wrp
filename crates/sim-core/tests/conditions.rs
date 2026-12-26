@@ -30,7 +30,9 @@ use sim_core::random::Trial;
 use sim_core::report::report;
 use sim_core::result::{SimulationResult, validate};
 use sim_core::runner::{NoRunWatch, RunWatch, TrialId, run};
-use sim_core::settings::{Change, Condition, Events, Range, RunSettings, STORED_DATA};
+use sim_core::settings::{
+    Change, Condition, Events, ItemSettings, Range, RunSettings, STORED_DATA,
+};
 use sim_core::world::Opening;
 
 const ALL_DAY: &[(i64, i64)] = &[(0, DAY_S)];
@@ -1275,9 +1277,24 @@ fn a_plan_that_mrp_refuses_only_in_the_extra_days_does_not_fail_the_changed_case
 
 fn warned(plant: &Plant, condition: Condition) -> Vec<String> {
     let data = start(plant, settings(5, &["base"]), vec![stored(), condition]);
-    let stored = &data.conditions[0].factory;
-    warnings(&data.settings, &data.bases, stored)
+    warnings_of(&data)
 }
+
+fn warnings_of(data: &StartData) -> Vec<String> {
+    let stored = &data.conditions[0].factory;
+    warnings(
+        &data.settings,
+        &data.cases,
+        &data.bases,
+        &data.context,
+        stored,
+    )
+}
+
+const NO_FORECAST: &str = "At least one policy has no forecast. With Notice of sales, MRP then \
+                           orders too late for each lead time that is longer than the notice.";
+const ALL_KNOWN: &str = "Notice of sales changes nothing in at least one condition, because every \
+                         open sale is known from the start.";
 
 #[test]
 fn a_change_without_an_effect_gives_a_warning() {
@@ -1312,6 +1329,28 @@ fn a_change_without_an_effect_gives_a_warning() {
 }
 
 #[test]
+fn a_notice_that_hides_no_sale_gives_its_own_warning() {
+    let (mut b, p) = bought(3);
+    b.catalog.forecast(&p, 5, 4);
+    let mut plant = b.build(Opening {
+        sales: vec![sale("1", &p, 1, 2), sale("2", &p, 1, 9)],
+        ..Opening::default()
+    });
+    // The plan of day 0 sees a sale of day 9 with a notice of nine days.
+    assert_eq!(warned(&plant, known(9)), [ALL_KNOWN]);
+    assert_eq!(warned(&plant, known(8)), Vec::<String>::new());
+    // Without a forecast, only a notice that hides a sale makes MRP order too late.
+    plant.catalog.demands.clear();
+    assert_eq!(warned(&plant, known(3_650)), [ALL_KNOWN]);
+    assert_eq!(warned(&plant, known(8)), [NO_FORECAST]);
+    let both = vec![named("a", known(9)), named("b", known(8))];
+    let data = start(&plant, settings(5, &["base"]), both);
+    assert_eq!(warnings_of(&data), [ALL_KNOWN, NO_FORECAST]);
+    plant.opening.sales.clear();
+    assert_eq!(warned(&plant, known(0)), [ALL_KNOWN]);
+}
+
+#[test]
 fn late_known_sales_without_a_forecast_give_a_warning() {
     let (b, p) = bought(3);
     let opening = Opening {
@@ -1319,14 +1358,68 @@ fn late_known_sales_without_a_forecast_give_a_warning() {
         ..Opening::default()
     };
     let plant = b.build(opening.clone());
-    let text = "At least one policy has no forecast. With Notice of sales, MRP then orders too \
-                late for each lead time that is longer than the notice.";
-    assert_eq!(warned(&plant, known(2)), [text]);
+    assert_eq!(warned(&plant, known(2)), [NO_FORECAST]);
     assert_eq!(warned(&plant, stored()), Vec::<String>::new());
     for (quantity, expected) in [(0, 1), (5, 0)] {
         let (mut b, p) = bought(3);
         b.catalog.forecast(&p, quantity, 4);
         let plant = b.build(opening.clone());
         assert_eq!(warned(&plant, known(2)).len(), expected);
+    }
+}
+
+#[test]
+fn each_policy_counts_only_the_forecast_that_its_plans_use() {
+    // A is made from P. Only P has a forecast, or only A.
+    let plant = |forecast: &str| {
+        let mut b = PlantBuilder::new(120);
+        let [a, p] = ["A", "P"].map(|name| b.item(name));
+        b.station("M1", &a.site_location_id, ALL_DAY, &[]);
+        b.make(&a, 0, vec![step(10, "M1", 0, 60)], &[(&p, units(1), 0)]);
+        b.catalog.buy(&p, 3);
+        b.catalog
+            .forecast(if forecast == "A" { &a } else { &p }, 5, 4);
+        b.build(Opening {
+            sales: vec![sale("1", &a, 1, 4)],
+            ..Opening::default()
+        })
+    };
+    let less = |group: &str, text: &str| -> ItemSettings {
+        let change = serde_json::json!({"percent": text});
+        let change = if group.is_empty() {
+            change
+        } else {
+            serde_json::json!({group: change})
+        };
+        serde_json::from_value(serde_json::json!({"forecast_qty": change})).unwrap()
+    };
+    let found = |forecast: &str, group: &str, text: &str| {
+        let mut settings = settings(5, &["base", "less"]);
+        settings.conditions = vec![known(2)];
+        settings.policies[1].item_settings = less(group, text);
+        warnings_of(&plant(forecast).changed(settings))
+    };
+    let none = Vec::<String>::new();
+    assert_eq!(found("A", "", "-100"), [NO_FORECAST]);
+    assert_eq!(found("A", "finished", "-100"), [NO_FORECAST]);
+    assert_eq!(found("P", "purchased", "-100"), [NO_FORECAST]);
+    // Another group keeps its forecast, and one unit is left of a whole forecast.
+    assert_eq!(found("A", "purchased", "-100"), none);
+    assert_eq!(found("A", "", "-99"), none);
+}
+
+#[test]
+fn a_forecast_long_before_the_start_does_not_count() {
+    // MRP uses a bucket from the date of the plan minus the consumption days back.
+    for (day, back, expected) in [(-300, 0, 1), (-1, 0, 1), (-1, 1, 0), (-8, 7, 1), (-7, 7, 0)] {
+        let (mut b, p) = bought(3);
+        b.catalog.forecast(&p, 5, day);
+        let mut plant = b.build(Opening {
+            sales: vec![sale("1", &p, 1, 4)],
+            ..Opening::default()
+        });
+        plant.catalog.policies[0].forecast_consume_back_days = back;
+        let found = warned(&plant, known(2));
+        assert_eq!(found.len(), expected, "day {day} with {back} days back");
     }
 }
