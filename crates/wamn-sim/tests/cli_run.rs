@@ -144,7 +144,7 @@ async fn a_line_break_in_a_number_does_not_split_the_message(pool: PgPool) -> Te
     let message = message.context("message")?;
     let (first, stack) = message.split_once('\n').context("a stack")?;
     assert!(stack.starts_with("   0: "), "{stack}");
-    assert!(first.starts_with("the start data could not be read for the scheduler: "));
+    assert!(first.starts_with("the data setup could not be read for the scheduler: "));
     assert!(
         first.ends_with("operation a b: run rate must be positive after truncation"),
         "{first}"

@@ -108,7 +108,7 @@ pub fn run(data: &StartData, watch: &impl RunWatch) -> Result<SimulationResult, 
     });
     if !data.cases.iter().map(|start| start.case).eq(expected) {
         return Err(error::invalid_start(
-            "each policy needs its start data in every condition",
+            "each policy needs its data setup in every condition",
         ));
     }
     if data.conditions.len() != settings.conditions.len() {

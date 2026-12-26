@@ -713,12 +713,12 @@ fn an_error_of_a_change_names_the_setting_and_the_item() {
         error.to_string()
     };
     let rop = text(json!({"planning_method": {"set": "rop"}}));
-    let start = "invalid start data: Planning method cannot change item bolt at site: ";
+    let start = "invalid data setup: Planning method cannot change item bolt at site: ";
     assert!(rop.starts_with(start), "{rop}");
     assert!(rop.contains("limit of 10000 lots"), "{rop}");
     let huge = "50000000000000000000000000000";
     let stock = text(json!({"safety_stock_qty": {"purchased": {"set": huge}}}));
-    let start = "invalid start data: Safety stock cannot change item ";
+    let start = "invalid data setup: Safety stock cannot change item ";
     assert!(stock.starts_with(start), "{stock}");
     assert!(stock.contains("overflow"), "{stock}");
 }

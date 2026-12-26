@@ -23,7 +23,7 @@ enum ErrorType {
     InvalidClock(String),
     #[error("{0} is outside the days of the simulation")]
     OutsideClock(String),
-    #[error("invalid start data: {0}")]
+    #[error("invalid data setup: {0}")]
     InvalidStart(String),
     #[error("the plan does not fit the factory: {0}")]
     InvalidPlan(String),

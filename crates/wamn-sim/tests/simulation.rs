@@ -879,7 +879,7 @@ async fn an_error_of_the_extraction_names_the_calendar(pool: PgPool) -> TestResu
         .await?;
     let (_, message) = failed(&pool, settings(3, &["base"])).await?;
     assert_readable(&message);
-    assert!(message.starts_with("the start data could not be read for MRP: "));
+    assert!(message.starts_with("the data setup could not be read for MRP: "));
     assert!(
         message.ends_with(&format!(" for calendar {code}")),
         "{message}"

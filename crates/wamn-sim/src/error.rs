@@ -63,11 +63,11 @@ enum ErrorType {
     TimezoneChanged(String, String),
     #[error("{0} is outside the supported dates")]
     OutOfRange(&'static str),
-    #[error("the start data could not be read for MRP: {0}")]
+    #[error("the data setup could not be read for MRP: {0}")]
     Planning(Box<wamn_mrp::Error>),
-    #[error("the start data could not be read for the scheduler: {0}")]
+    #[error("the data setup could not be read for the scheduler: {0}")]
     Scheduling(Box<wamn_sched::Error>),
-    #[error("MRP refuses the start data for the plan of {0}: {1}")]
+    #[error("MRP refuses the data setup for the plan of {0}: {1}")]
     PlanRefused(NaiveDate, Box<PlanError>),
     #[error("{0}")]
     Simulation(Box<SimError>),

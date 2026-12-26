@@ -350,7 +350,7 @@ fn a_failed_policy_leaves_the_results_of_the_others() {
         validate(&result).unwrap();
         let message = result.cases[1].outcome.as_ref().unwrap_err();
         assert!(
-            message.starts_with("trial 1, plan of 2026-01-08: invalid start data: "),
+            message.starts_with("trial 1, plan of 2026-01-08: invalid data setup: "),
             "{message}"
         );
         for policy in [0, 2] {
@@ -853,7 +853,7 @@ fn a_fault_of_changed_data_fails_its_case_before_the_first_plan() {
     data.cases[1].fault = Some(fault.into());
     let count = Count::default();
     let text = run(&data, &count).unwrap_err().to_string();
-    let expected = "policy \"daily\", condition \"later\": invalid start data: \
+    let expected = "policy \"daily\", condition \"later\": invalid data setup: \
                     the maximum is below the reorder point";
     assert!(text.starts_with(expected), "{text}");
     assert_eq!(count.made.load(Ordering::Relaxed), 0);

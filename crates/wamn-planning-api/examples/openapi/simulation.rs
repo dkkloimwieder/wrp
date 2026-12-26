@@ -462,7 +462,7 @@ fn summary() -> Value {
         "heartbeat_at":time("Last sign of life, about every two seconds. It stands still while the results are written. If it is much older, the service of the run stopped."),
         "cancel_requested_at":nullable(time("First request to cancel the run, or null. A running run with this time still stops and can only end as canceled.")),
         "completed_at":nullable(time("End of the run. Null while it runs.")),
-        "error_message":{"type":["string","null"],"description":"Present for a failed run. One line of text. For problems of the start data it names at most ten records for each type of problem and gives the number of the others. Some problems appear only after the first ones are corrected. An error of MRP or of the scheduler while the run reads its start data appears alone. A failure of a trial names the policy, the trial and the date of the plan. Only a failure of the first policy or a program error ends the complete run."},
+        "error_message":{"type":["string","null"],"description":"Present for a failed run. One line of text. For problems of the data setup it names at most ten records for each type of problem and gives the number of the others. Some problems appear only after the first ones are corrected. An error of MRP or of the scheduler while the run reads its data setup appears alone. A failure of a trial names the policy, the trial and the date of the plan. Only a failure of the first policy or a program error ends the complete run."},
         "engine_version":{"type":"string"},
         "trials_total":count("Policies multiplied by conditions and trials."),
         "trials_done":count("Finished trials of all policies and conditions, and those that a failed result does not need."),
@@ -561,7 +561,7 @@ fn detail() -> Value {
     let mut fields = summary();
     fields["warnings"] = nullable(array(json!({"type":"string"})));
     fields["warnings"]["description"] = json!(
-        "Facts about the start data that did not prevent the run, for example a last source that ends after the last plan, but within its horizon, or extra days for which no plan is possible. A completed run also has a text for each policy with lines that are still open after the last extra day, and for each policy whose extra days an error ended. Null until the run has read its start data, and for a run whose start data has a problem."
+        "Facts about the data setup that did not prevent the run, for example a last source that ends after the last plan, but within its horizon, or extra days for which no plan is possible. A completed run also has a text for each policy with lines that are still open after the last extra day, and for each policy whose extra days an error ended. Null until the run has read its data setup, and for a run whose data setup has a problem."
     );
     fields["varied"] = with_note(
         array(json!({"type":"string"})),

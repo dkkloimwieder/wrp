@@ -509,7 +509,7 @@ fn missing_costs_stop_the_run_before_it_starts() {
     assert_eq!(
         error.map(|e| e.to_string().lines().next().map(str::to_owned)),
         Some(Some(
-            "invalid start data: the purchase of item A at site site needs a unit_cost".into()
+            "invalid data setup: the purchase of item A at site site needs a unit_cost".into()
         ))
     );
 }
