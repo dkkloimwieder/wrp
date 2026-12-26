@@ -7,12 +7,13 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Utc};
+use chrono::{Datelike, NaiveDate, SecondsFormat};
 use serde::Deserialize;
 use serde_json::{Number, Value, json};
 use sqlx::{PgConnection, PgPool};
 use wamn_sim::generate::{
-    DemandFault, catalog,
+    DemandFault,
+    catalog::{self, WorkingDay},
     orders::{self, Shape, add_days},
 };
 
@@ -65,6 +66,9 @@ impl From<DemandFault> for Error {
                 format!("The sales_days span for {item} has 0 working days.")
             }
             DemandFault::LateDate { field } => format!("{field} takes the date past year 9999."),
+            DemandFault::NoCustomer => "There are 0 active customers.".into(),
+            // Only a simulation asks for the other data.
+            other => return Self::from_source(format!("Unexpected fault: {other:?}")),
         })
     }
 }
@@ -95,7 +99,7 @@ fn integer(
 }
 
 struct Span {
-    working: Vec<DateTime<Utc>>,
+    working: Vec<WorkingDay>,
     mondays: BTreeSet<NaiveDate>,
 }
 
@@ -210,11 +214,10 @@ pub(crate) async fn post(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
-    let site = catalog::site(&mut tx, &req.site, req.start_date)
-        .await?
-        .ok_or_else(|| {
-            invalid("Unknown site. Found 0 sites with that number and a default demand pool.")
-        })?;
+    let sites = catalog::sites(&mut tx, Some(&req.site), req.start_date).await?;
+    let site = sites.into_iter().next().ok_or_else(|| {
+        invalid("Unknown site. Found 0 sites with that number and a default demand pool.")
+    })?;
     let last = NaiveDate::from_ymd_opt(9999, 12, 31)
         .ok_or_else(|| Error::from_source("Cannot represent the last date of year 9999."))?;
     let available = (last - site.start).num_days() + 1;
@@ -229,7 +232,7 @@ pub(crate) async fn post(
     let earliest = add_days(site.start, min_days, "min_days")?;
     let customers = catalog::customers(&mut tx).await?;
     if customers.is_empty() {
-        return Err(invalid("There are 0 active customers."));
+        return Err(DemandFault::NoCustomer.into());
     }
 
     let items = catalog::sale_items(&mut tx, &site.timezone, site.start)
@@ -296,14 +299,14 @@ pub(crate) async fn post(
             &mut body,
             json!({
                 "number": number, "type": "standard", "status": "open",
-                "customer": customers[order.customer],
+                "customer": customers[order.customer].number,
                 "site_location": req.site, "subsidiary": site.subsidiary
             }),
         )?;
         for (index, row) in order.lines.iter().enumerate() {
             let (item, first) = &selected[row.item];
             let span = &spans[first];
-            let date = span.working[row.day];
+            let date = span.working[row.day].at;
             if date.year() > 9999 {
                 return Err(invalid("sales_days takes the UTC date past year 9999."));
             }

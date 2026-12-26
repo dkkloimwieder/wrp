@@ -5,9 +5,46 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, NaiveDate, Utc};
+use cost_core::standard_costs;
+use mrp_core::ExtKey;
 use rust_decimal::Decimal;
 use sqlx::PgConnection;
 use uuid::Uuid;
+use wamn_mrp::extract::{cost_input, cost_snapshot, open_weeks};
+
+use super::factory::{Factory, WorkCenter};
+use crate::Error;
+
+/// What the generated orders need from the catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Catalog {
+    /// Active customers in a stable order.
+    pub customers: Vec<Customer>,
+    /// Sites that can get orders.
+    pub sites: Vec<SiteItems>,
+}
+
+/// An active customer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Customer {
+    /// Key of the customer.
+    pub id: ExtKey,
+    /// Business number.
+    pub number: String,
+}
+
+/// A site with the items that it can sell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteItems {
+    /// Key of the location.
+    pub id: ExtKey,
+    /// Business number.
+    pub number: String,
+    /// Items sorted by number.
+    pub items: Vec<SaleItem>,
+    /// Working days in the order of time.
+    pub working_days: Vec<NaiveDate>,
+}
 
 /// A site that can get orders.
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -29,11 +66,12 @@ pub struct Site {
 /// An item that a site can sell.
 ///
 /// It is active and planned, it is no phantom, and it has a make or transfer source with a
-/// complete BOM on the start date.
+/// complete BOM on the start date. If it has whole units, its sales unit is a whole number
+/// of base units.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaleItem {
-    /// ID of the item.
-    pub id: Uuid,
+    /// Key of the item.
+    pub id: ExtKey,
     /// Business number.
     pub number: String,
     /// Code of the sales unit, else of the stock unit.
@@ -46,44 +84,65 @@ pub struct SaleItem {
     pub is_part: bool,
 }
 
-/// Reads the site with this number, or nothing if it does not exist.
+/// Reads the site with this number, or all sites in the order of their numbers.
 ///
 /// # Errors
 ///
 /// Returns database failures.
-pub async fn site(
+pub async fn sites(
     db: &mut PgConnection,
-    number: &str,
+    number: Option<&str>,
     start: Option<NaiveDate>,
-) -> Result<Option<Site>, sqlx::Error> {
+) -> Result<Vec<Site>, sqlx::Error> {
     sqlx::query_as(
         "SELECT l.id, l.number, s.number AS subsidiary, p.number AS demand_pool, t.timezone,
                 coalesce($2::date,(current_timestamp AT TIME ZONE t.timezone)::date) AS start
          FROM location l JOIN subsidiary s ON s.id=l.subsidiary_id
          CROSS JOIN system_setting t CROSS JOIN demand_pool p
-         WHERE l.site AND l.number=$1 AND p.is_default",
+         WHERE l.site AND ($1::text IS NULL OR l.number=$1) AND p.is_default
+         ORDER BY l.number COLLATE \"C\"",
     )
     .bind(number)
     .bind(start)
-    .fetch_optional(db)
-    .await
-}
-
-/// Reads the numbers of all active customers in a stable order.
-///
-/// # Errors
-///
-/// Returns database failures.
-pub async fn customers(db: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT c.number FROM customer c JOIN customer_status s ON s.id=c.status_id
-         WHERE s.code='active' ORDER BY c.number",
-    )
     .fetch_all(db)
     .await
 }
 
-/// Reads the working days of a site from `start` on, each at 15:00 in the planning time zone.
+/// Reads all active customers in the order of their numbers.
+///
+/// # Errors
+///
+/// Returns database failures.
+pub async fn customers(db: &mut PgConnection) -> Result<Vec<Customer>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT c.id, c.number FROM customer c JOIN customer_status s ON s.id=c.status_id
+         WHERE s.code='active' ORDER BY c.number",
+    )
+    .fetch_all(db)
+    .await?;
+    let rows = rows.into_iter();
+    Ok(rows
+        .map(|(id, number)| Customer {
+            id: key(id),
+            number,
+        })
+        .collect())
+}
+
+fn key(id: Uuid) -> ExtKey {
+    ExtKey(id.to_string())
+}
+
+/// A day on which a site works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct WorkingDay {
+    /// The date.
+    pub day: NaiveDate,
+    /// 15:00 of this day in the planning time zone.
+    pub at: DateTime<Utc>,
+}
+
+/// Reads the working days of a site from `start` on.
 ///
 /// # Errors
 ///
@@ -93,9 +152,9 @@ pub async fn working_days(
     site: &Site,
     start: NaiveDate,
     days: i32,
-) -> Result<Vec<DateTime<Utc>>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT (d.day + time '15:00') AT TIME ZONE $4
+) -> Result<Vec<WorkingDay>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.day, (d.day + time '15:00') AT TIME ZONE $4 AS at
          FROM location_calendar lc JOIN calendar c ON c.id=lc.calendar_id AND c.active
          CROSS JOIN (SELECT $2::date + n AS day FROM generate_series(0,$3::int-1) n) d
          LEFT JOIN calendar_exception e ON e.calendar_id=c.id AND e.exception_date=d.day
@@ -154,6 +213,8 @@ pub async fn sale_items(
     // Read every site because a transferred item takes its levels from its origin.
     // Any make source in effect hides the transfers, even one without a usable
     // revision. MRP rejects such a route, so the item cannot qualify.
+    // The generated quantities are whole numbers of the sales unit. So an item with whole
+    // units cannot have half a unit as its sales unit.
     let rows = sqlx::query_as::<_, Route>(
         "WITH revisions AS (
             SELECT r.id, r.bom_id, r.site_location_id
@@ -199,6 +260,7 @@ pub async fn sale_items(
          )
          SELECT r.site_location_id AS site, i.id AS item, i.number,
                 CASE WHEN st.code='active' AND NOT p.phantom AND p.planning_method <> 'none'
+                      AND NOT (y.whole_units AND mod(u.conversion_rate, 1) <> 0)
                      THEN u.code END AS unit,
                 u.conversion_rate AS rate,
                 r.origin, inputs.number AS child,
@@ -206,6 +268,7 @@ pub async fn sale_items(
          FROM routes r
          JOIN item i ON i.id=r.item_id
          JOIN item_status st ON st.id=i.status_id
+         JOIN unit_of_measure_type y ON y.id=i.uom_type_id
          LEFT JOIN item_planning_policy p ON p.site_location_id=r.site_location_id AND p.item_id=i.id
          LEFT JOIN unit_of_measure u ON u.id=coalesce(i.sales_uom_id,i.stock_uom_id)
          LEFT JOIN inputs ON inputs.bom_revision_id=r.revision",
@@ -262,7 +325,7 @@ pub async fn sale_items(
             && let Some((id, unit, rate)) = part.sale
         {
             sites.entry(site).or_default().push(SaleItem {
-                id,
+                id: key(id),
                 number,
                 unit,
                 rate,
@@ -272,4 +335,94 @@ pub async fn sale_items(
         }
     }
     Ok(sites)
+}
+
+/// Reads the customers, the sites and their items for the orders of a run.
+///
+/// Give the number of a site or nothing for all sites, the start date of the run and the
+/// [days of all parts](super::orders::SalesDates::range). A site without an item for a sale
+/// is in the catalog without items. An unknown number gives a catalog without a site.
+///
+/// # Errors
+///
+/// Returns database failures.
+pub async fn read(
+    db: &mut PgConnection,
+    site: Option<&str>,
+    start: NaiveDate,
+    (first, days): (NaiveDate, u32),
+) -> Result<Catalog, sqlx::Error> {
+    let customers = customers(db).await?;
+    let sites = sites(db, site, Some(start)).await?;
+    let mut items = match sites.first() {
+        Some(site) => sale_items(db, &site.timezone, start).await?,
+        None => BTreeMap::new(),
+    };
+    let days = i32::try_from(days).unwrap_or(i32::MAX);
+    let mut found = Vec::with_capacity(sites.len());
+    for site in sites {
+        let items = items.remove(&site.id).unwrap_or_default();
+        let working = if items.is_empty() {
+            Vec::new()
+        } else {
+            working_days(db, &site, first, days).await?
+        };
+        found.push(SiteItems {
+            id: key(site.id),
+            number: site.number,
+            items,
+            working_days: working.into_iter().map(|row| row.day).collect(),
+        });
+    }
+    Ok(Catalog {
+        customers,
+        sites: found,
+    })
+}
+
+/// Reads the parts, the operations and the work centers of all items.
+///
+/// The sources and the BOMs are those of the days from `from` through `through`.
+///
+/// # Errors
+///
+/// Returns invalid cost data with all problems, the errors of the sourcing graph and
+/// database failures.
+pub async fn factory(
+    db: &mut PgConnection,
+    timezone: &str,
+    from: NaiveDate,
+    through: NaiveDate,
+) -> Result<Factory, Error> {
+    let snapshot = cost_snapshot(db, timezone, from, through).await?;
+    let input = cost_input(db, &snapshot).await?;
+    let costs = standard_costs(&snapshot, &input).map_err(wamn_mrp::Error::from)?;
+    let centers = work_centers(db).await?;
+    Ok(Factory::new(&snapshot, &costs, &input.names, centers)?)
+}
+
+/// Reads all work centers with their open time.
+///
+/// # Errors
+///
+/// Returns database failures.
+pub async fn work_centers(db: &mut PgConnection) -> Result<Vec<WorkCenter>, Error> {
+    let weeks = open_weeks(db).await?;
+    let rows = sqlx::query_as::<_, (Uuid, String, String, String)>(
+        "SELECT w.id, w.number, w.name, l.number FROM work_center w
+         JOIN location l ON l.id=w.site_location_id ORDER BY w.id",
+    )
+    .fetch_all(db)
+    .await?;
+    let rows = rows.into_iter().map(|(id, number, name, site)| {
+        let id = key(id);
+        WorkCenter {
+            week_s: weeks.get(&id).copied().unwrap_or(0),
+            id,
+            number,
+            name,
+            site,
+        }
+    });
+    Ok(rows.collect())
 }

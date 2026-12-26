@@ -2,6 +2,7 @@
 
 mod allocations;
 mod capacity;
+pub use capacity::open_weeks;
 mod catalog;
 pub use catalog::{Catalog, CatalogFault, CatalogFaults, catalog_faults};
 mod duration;

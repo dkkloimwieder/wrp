@@ -30,6 +30,7 @@
 SELECT work_center_id, number, unlimited, d.day,
        floor(coalesce(max(seconds), 0))::bigint AS station_s,
        floor(coalesce(sum(seconds * copies), 0) * limit_pct * 0.01)::bigint AS bucket_s,
+       floor(coalesce(sum(seconds * copies), 0))::bigint AS open_s,
        (SELECT count(*) FROM shared) AS shared_resources
 FROM station_counts s CROSS JOIN dates d
 LEFT JOIN station_days h ON h.station = s.station AND h.day = d.day

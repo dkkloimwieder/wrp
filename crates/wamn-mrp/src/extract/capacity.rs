@@ -19,6 +19,7 @@ struct Day {
     day: NaiveDate,
     station_s: i64,
     bucket_s: i64,
+    open_s: i64,
     shared_resources: i64,
 }
 
@@ -46,6 +47,34 @@ async fn days(
     .await?)
 }
 
+/// Reads the open seconds of every work center in a normal week.
+///
+/// All active stations count. Closures and the capacity limits do not count.
+///
+/// # Errors
+///
+/// Returns database failures.
+pub async fn open_weeks(db: &mut PgConnection) -> Result<BTreeMap<ExtKey, u64>, Error> {
+    let mut centers = BTreeMap::new();
+    for row in regular_days(db, None, None).await? {
+        let open_s = u64::try_from(row.open_s);
+        let open_s = open_s.map_err(|_| error::unknown("open seconds", row.open_s))?;
+        *centers.entry(key(row.work_center_id)).or_default() += open_s;
+    }
+    Ok(centers)
+}
+
+async fn regular_days(
+    db: &mut PgConnection,
+    centers: Option<&[Uuid]>,
+    limit_pct: Option<Decimal>,
+) -> Result<Vec<Day>, Error> {
+    // Any seven days in UTC give the regular wall-clock week without DST.
+    let start = DateTime::UNIX_EPOCH;
+    let end = start + TimeDelta::weeks(1);
+    days(db, start, end, "UTC", false, centers, limit_pct).await
+}
+
 /// Reads the regular hours of the selected centers, or of every center.
 /// The limit replaces the system limit, but not the limit of a work center.
 pub(super) async fn regular_week(
@@ -54,18 +83,7 @@ pub(super) async fn regular_week(
     limit_pct: Option<Decimal>,
     warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<ExtKey, WorkCenterCapacity>, Error> {
-    // Any seven days in UTC give the regular wall-clock week without DST.
-    let start = DateTime::UNIX_EPOCH;
-    let week = days(
-        db,
-        start,
-        start + TimeDelta::weeks(1),
-        "UTC",
-        false,
-        centers,
-        limit_pct,
-    )
-    .await?;
+    let week = regular_days(db, centers, limit_pct).await?;
     if let Some(first) = week.first()
         && first.shared_resources > 0
     {

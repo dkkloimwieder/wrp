@@ -208,6 +208,9 @@ The repository separates planning, database access, and migrations.
 - After the counted days, a trial of the simulation works on in extra days until each due line is shipped. `Ledger::close` ends the books at the last counted day.
   Only the shipments of the due lines can use the extra days. A test in `sim-core/tests/extra_days.rs` compares all other values, so add each new value of a trial there.
   Data that is wrong only in the extra days shortens them and gives a warning. It must not prevent the run.
+- `crates/wamn-sim/src/generate/` makes the generated orders and the generated opening stock of a simulation. Only `catalog.rs` reads the database. All other modules are pure.
+  `profile.rs` has the average demand. `orders.rs` and `stock.rs` read the profile and never the rows of each other, and each one draws with its own seed and name.
+  `POST /api/demo/demand` uses the same choice of items and the same draw. Do not change the order of the draws. Fixed digests in the tests show each change.
 - `crates/wamn-sim/src/start.rs` reads and checks the start data of a simulation. `crates/sim-core/src/planner.rs` gives both planners the state of the simulated factory.
   Do not repeat a rule of `wamn-mrp` or `wamn-sched` there. Move such a rule to `mrp-core` or `sched-core`. The `row_23` and `row_24` tests compare both paths.
   `crates/wamn-sim/src/problems.rs` has the texts for data that prevents a run. Keep each message on one line, because the API shows only the first line of `error_message`.
