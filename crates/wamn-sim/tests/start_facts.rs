@@ -7,12 +7,14 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use factory::{Factory, TestResult, prepare, settings};
+use mrp_core::ItemSource;
 use serde_json::Value;
+use sim_core::SimError;
 use sim_core::input::StartData;
 use sim_core::settings::{ByGroup, Change, Condition};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, PgPool};
-use wamn_sim::test_util::{fingerprint_tables, start_data_unrestricted};
+use wamn_sim::test_util::fingerprint_tables;
 use wamn_sim::{SimulationSettings, StartedRun, read_record, start_data, start_run};
 
 /// Tables that do not change a simulation or that must be empty for a start.
@@ -173,23 +175,39 @@ async fn a_changed_condition_leaves_the_case_of_the_stored_data_alone(pool: PgPo
     let expected = start_data(&pool, &plain).await?;
     let mut changed = plain.clone();
     let slow = Condition {
-        transfer_days: Some(Change::Set(9)),
+        transfer_days: Some(Change::Set(60)),
         sales_known_days: Some(Change::Set(3)),
         ..Condition::new("slow")
     };
     changed.run.conditions.push(slow);
-    // The public function refuses what has no effect yet.
-    let error = start_data(&pool, &changed).await.err().ok_or("refused")?;
-    assert!(error.to_string().contains("not built yet"), "{error}");
-    let data = start_data_unrestricted(&pool, &changed).await?;
+    let data = start_data(&pool, &changed).await?;
     assert_eq!((data.cases.len(), data.conditions.len()), (2, 2));
     assert_eq!(data.bases.len(), 1);
     let (stored, only) = (&data.cases[0], &expected.cases[0]);
     assert_eq!(stored.horizons, only.horizons);
     assert!(stored.item_changes.is_empty() && stored.fault.is_none());
+    let sources = |data: &StartData, case: usize| -> Result<Vec<ItemSource>, SimError> {
+        let inputs = data.inputs(&data.cases[case])?;
+        let mut sources = inputs.snapshot.sources.clone();
+        sources.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(sources)
+    };
+    assert_eq!(sources(&data, 0)?, sources(&expected, 0)?);
+
+    // The changed case is the stored case of a database with these transfer days.
+    let rows =
+        sqlx::query("UPDATE item_source SET lead_time_days = 60 WHERE source_type = 'transfer'")
+            .execute(&pool)
+            .await?;
+    assert!(rows.rows_affected() > 0);
+    let slow = start_data(&pool, &plain).await?;
+    assert_ne!(slow.cases[0].horizons, only.horizons);
+    assert_eq!(data.cases[1].horizons, slow.cases[0].horizons);
+    assert_eq!(sources(&data, 1)?, sources(&slow, 0)?);
+    // The snapshot of all cases covers the slow one.
     assert_eq!(
         data.bases[0].snapshot.calc_horizon_date,
-        expected.bases[0].snapshot.calc_horizon_date
+        slow.bases[0].snapshot.calc_horizon_date
     );
     Ok(())
 }

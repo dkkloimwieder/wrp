@@ -21,7 +21,7 @@ use sim_core::settings::{
 use sqlx::{PgConnection, PgPool};
 
 use crate::change::{self, decimal, read_change};
-use crate::{Error, Vary, error, unbuilt, vary, warm_up};
+use crate::{Error, Vary, error, vary, warm_up};
 
 /// Most characters of a note.
 const MAX_NOTE: usize = 500;
@@ -311,9 +311,6 @@ pub fn parse_settings(document: &Value) -> Result<SimulationSettings, Error> {
         }));
     }
     if faults.is_empty() {
-        faults = unbuilt::faults(&run, &vary);
-    }
-    if faults.is_empty() {
         Ok(SimulationSettings {
             note,
             run,
@@ -581,23 +578,12 @@ impl Prepared {
     }
 }
 
-/// Checks the rules of all settings and refuses every part that has no effect yet.
-pub(crate) fn check(run: &RunSettings, vary: &[Vary]) -> Result<(), Error> {
-    run.validate(processors())?;
-    let faults = unbuilt::faults(run, vary);
-    if faults.is_empty() {
-        Ok(())
-    } else {
-        Err(error::invalid_settings(faults))
-    }
-}
-
 pub(crate) async fn complete(
     db: &mut PgConnection,
     settings: SimulationSettings,
 ) -> Result<Prepared, Error> {
     // Not every caller gets its settings from parse_settings.
-    check(&settings.run, &settings.vary)?;
+    settings.run.validate(processors())?;
     let (timezone, plan_capacity, limit, buffer, combine_days): (
         String,
         bool,

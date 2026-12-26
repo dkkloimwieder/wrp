@@ -130,6 +130,9 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
             due.due_at(self.input.due_date(order, first_need)?)
         })?;
         self.input.complete(&result, &mut plan.lots)?;
+        let replan_days = self.policy.replan_days;
+        plan.needs
+            .extend(self.input.unknown_sales(date, replan_days, world));
         Ok(plan)
     }
 

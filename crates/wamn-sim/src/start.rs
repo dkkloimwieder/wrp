@@ -40,7 +40,6 @@ use wamn_mrp::{ExtractOptions, Extracted, extract_on};
 use wamn_sched::static_on;
 
 use crate::check::release_warnings;
-use crate::settings::check;
 use crate::{
     CompleteSettings, DataProblem, DataProblemCode, Error, Progress, error, fingerprint, message,
     problems, processors, warm_up,
@@ -78,21 +77,7 @@ const STATIONS: &str =
 /// Also fails if the planning time zone is not the one of the settings.
 pub async fn start_data(pool: &PgPool, settings: &CompleteSettings) -> Result<StartData, Error> {
     // Not every caller gets its settings from complete_settings.
-    check(&settings.run, &[])?;
-    let (data, _) = start_data_of_check(pool, settings, &Arc::default()).await?;
-    Ok(data)
-}
-
-/// Does the work of [start_data] also for settings that have no effect yet.
-///
-/// # Errors
-///
-/// Returns the errors of [start_data].
-#[cfg(feature = "test-util")]
-pub async fn start_data_unrestricted(
-    pool: &PgPool,
-    settings: &CompleteSettings,
-) -> Result<StartData, Error> {
+    settings.run.validate(processors())?;
     let (data, _) = start_data_of_check(pool, settings, &Arc::default()).await?;
     Ok(data)
 }
@@ -430,7 +415,7 @@ async fn read(
         let context = &changes.context;
         let items = item_settings::warnings(&settings, &cases, &bases, &conditions, context);
         warnings.extend(items);
-        warnings.extend(sim_core::conditions::warnings(&settings, &bases));
+        warnings.extend(sim_core::conditions::warnings(&settings, &bases, &factory));
         // Every extraction has the same sources. The base of the comparison is the first one.
         let chain = warm_up::chain(&bases[0], counted_through, &settings, &sold)?;
         warnings.extend(warm_up::warning(settings.warm_up_days, chain));

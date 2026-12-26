@@ -23,10 +23,10 @@ use mrp_core::{
 use rust_decimal::Decimal;
 use sched_core::{SchedTime, TimeInterval};
 
-use crate::assign::PlannedLot;
+use crate::assign::{NeedRow, PlannedLot, UNKNOWN_SALE};
 use crate::calendar::SimClock;
 use crate::history::{BookedOperation, LotMemory};
-use crate::ids::{JobId, SupplyKey, TransferId};
+use crate::ids::{JobId, NeedKey, SaleId, SupplyKey, TransferId};
 use crate::input::{FactoryData, PlanningInputs};
 use crate::settings::{Policy, ReleasedWorkDates};
 use crate::shop::Shop;
@@ -39,7 +39,6 @@ pub(crate) struct PlanInput<'a> {
     factory: &'a FactoryData,
     inputs: &'a PlanningInputs,
     horizons: &'a BTreeMap<NaiveDate, NaiveDate>,
-    #[expect(dead_code, reason = "sales that become known later are not built yet")]
     sales_known_days: Option<u32>,
     display_days: u64,
     calendars: CalendarIndex<'a>,
@@ -252,8 +251,13 @@ impl<'a> PlanInput<'a> {
         self.snapshot.supplies = self.supplies(shop, today, now, world)?;
 
         self.ship(world);
+        let sales = self.sales.iter();
+        let sales: Vec<_> = sales
+            // A line that shipped before the start only consumes its forecast.
+            .filter(|row| row.quantity.is_zero() || self.knows(row.need_date, today))
+            .collect();
         let mut demands = window::demands(
-            &self.sales,
+            &sales,
             &self.inputs.forecasts,
             &self.snapshot.policies,
             horizon,
@@ -335,6 +339,47 @@ impl<'a> PlanInput<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Returns whether a plan of this day sees a sale with this need date.
+    fn knows(&self, need_date: NaiveDate, today: NaiveDate) -> bool {
+        self.sales_known_days
+            .is_none_or(|days| (need_date - today).num_days() <= i64::from(days))
+    }
+
+    /// Returns the needs of sales that are due before the next plan, but that today's plan does not know.
+    ///
+    /// The plan gives them no units, so they can take only free ones. The parts of a
+    /// phantom are unknown without a plan, so its sale waits for the next one.
+    pub(crate) fn unknown_sales(
+        &self,
+        today: NaiveDate,
+        replan_days: u32,
+        world: &World,
+    ) -> Vec<NeedRow> {
+        if self.sales_known_days.is_none() {
+            return Vec::new();
+        }
+        let is_phantom = |node: &PoolNodeKey| {
+            let key = (node.item_id.0.as_str(), node.site_location_id.0.as_str());
+            self.policies.get(&key).is_some_and(|policy| policy.phantom)
+        };
+        let sales = world.sales().iter().enumerate();
+        let sales = sales.filter(|(_, sale)| {
+            let need_date = sale.order.need_date;
+            sale.shipped_at.is_none()
+                && !self.knows(need_date, today)
+                && (need_date - today).num_days() <= i64::from(replan_days)
+                && !is_phantom(&sale.order.node)
+        });
+        let rows = sales.map(|(index, sale)| NeedRow {
+            key: NeedKey::Sale(SaleId(index), 0),
+            node: Arc::new(sale.order.node.clone()),
+            rank: UNKNOWN_SALE,
+            need_date: sale.order.need_date,
+            quantity: sale.order.quantity,
+        });
+        rows.collect()
     }
 
     // Moves the units of new shipments from open to fulfilled.

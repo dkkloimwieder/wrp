@@ -6,13 +6,13 @@ use sim_core::registry::{DISTRIBUTIONS, DefaultValue, EVENTS, Place, SETTINGS, S
 use sim_core::settings::ItemGroup;
 use sqlx::PgPool;
 
-use crate::{Error, unbuilt};
+use crate::Error;
 
 /// Returns every setting of a policy, of its items, of a condition and every event.
 ///
 /// The defaults of a policy come from the present system settings, and the choices of
-/// the forecast are the scenarios with a forecast. `available` is false for a setting
-/// that a start refuses, because it is not built yet.
+/// the forecast are the scenarios with a forecast. `available` is true for each setting,
+/// because a start accepts all of them.
 ///
 /// # Errors
 ///
@@ -47,7 +47,7 @@ pub async fn setting_list(pool: &PgPool) -> Result<Value, Error> {
     for setting in SETTINGS {
         let mut row = json!(setting);
         row["default"] = default(setting);
-        row["available"] = json!(unbuilt::is_built(setting.place, setting.key));
+        row["available"] = json!(true);
         if setting.place == Place::Policy && setting.key == "forecast_scenario" {
             let choices = scenarios.iter();
             let choices = choices.map(|name| json!({"value": name, "label": name}));

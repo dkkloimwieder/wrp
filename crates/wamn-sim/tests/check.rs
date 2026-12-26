@@ -7,6 +7,7 @@ use factory::{DISPLAY, Factory, TestResult};
 use mrp_core::fixture::day;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use sim_core::result::CaseTrials;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 use wamn_sim::metric::{DifferenceType, MetricFilters, MetricRequest, read_metrics};
@@ -579,6 +580,60 @@ async fn the_check_and_the_start_show_the_same_changed_items(pool: PgPool) -> Te
     Ok(())
 }
 
+/// The example policies in three conditions. The run is much shorter than the example.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_example_policies_run_in_own_conditions(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    sqlx::query("UPDATE unit_of_measure_type SET whole_units = true")
+        .execute(&pool)
+        .await?;
+    let mut settings: Value = serde_json::from_str(include_str!("../examples/events.json"))?;
+    settings["conditions"] = json!([
+        {"name": "today"},
+        {"name": "slow suppliers", "supplier_lead_time_days": {"percent": "50"},
+         "setup_time": {"percent": "20"}}
+    ]);
+    settings["vary"] = json!([
+        {"place": "conditions", "setting": "sales_qty", "values": [{"percent": "30"}]}
+    ]);
+    let answer = check_settings(&pool, &settings).await?;
+    assert!(answer.can_start, "{:?}", answer.errors);
+    assert_eq!(answer.cases.as_ref().map(Vec::len), Some(9));
+
+    settings["conditions"][1]["sales_known_days"] = json!({"set": 6});
+    settings["warm_up_days"] = json!(2);
+    settings["days"] = json!(12);
+    settings["max_extra_days"] = json!(20);
+    settings["trials"] = json!(1);
+    for policy in settings["policies"].as_array_mut().ok_or("policies")? {
+        policy["display_horizon_days"] = json!(DISPLAY);
+    }
+    let id = complete(&pool, &settings).await?;
+    let run = read_run(&pool, id).await?;
+    assert_eq!(run.record.failed_cases, 0);
+    let results = run.results.ok_or("results")?;
+    assert_eq!(results.len(), 9);
+    for policy in results.chunks(3) {
+        let [today, slow, more] = policy else {
+            return Err("three conditions".into());
+        };
+        let due = |row: &CaseTrials| row.trials()[0].lines_due;
+        assert_eq!((due(slow), due(more)), (due(today), due(today)));
+        assert_ne!(slow.outcome, today.outcome);
+        assert_ne!(more.outcome, today.outcome);
+    }
+    // Each condition gives a policy the same changed items.
+    for policy in results.chunks(3) {
+        assert!(
+            policy
+                .iter()
+                .all(|row| row.item_changes == policy[0].item_changes)
+        );
+    }
+    Ok(())
+}
+
 /// Ends every BOM revision on this day. A longer range has no valid revision.
 async fn end_revisions(pool: &PgPool, end: i32) -> sqlx::Result<()> {
     sqlx::query("UPDATE bom_revision SET expiration_at = $1::date")
@@ -828,6 +883,47 @@ async fn a_change_that_breaks_whole_units_fails_its_policy_and_names_the_items(
     );
     assert!(half.contains("safety_stock_qty is 10.5"), "{half}");
     assert!(half.contains("has whole units"), "{half}");
+    Ok(())
+}
+
+// The slowest condition decides, because all cases have the same days.
+#[sqlx::test(migrations = "../../migrations")]
+async fn slower_suppliers_make_the_default_warm_up_longer(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut settings = document(4);
+    let fields = settings.as_object_mut().ok_or("object")?;
+    fields.remove("warm_up_days");
+    let warm_up = async |settings: &Value| -> TestResult<(Option<u32>, Option<u32>)> {
+        let answer = check_settings(&pool, settings).await?;
+        assert_eq!(errors(&answer), Vec::<String>::new());
+        Ok((answer.warm_up_days, answer.longest_chain_days))
+    };
+    assert_eq!(warm_up(&settings).await?, (Some(120), Some(72)));
+    let slow = json!({"name": "slow suppliers", "supplier_lead_time_days": {"set": 200}});
+    settings["conditions"] = json!([{"name": "today"}, slow]);
+    let (days, chain) = warm_up(&settings).await?;
+    assert_eq!(days, chain);
+    assert!(days > Some(200), "{days:?}");
+    // An entry of vary counts too, and other changes do not.
+    let mut varied = settings.clone();
+    varied["conditions"] = json!([{"name": "today", "sales_qty": {"percent": "50"}}]);
+    assert_eq!(warm_up(&varied).await?, (Some(120), Some(72)));
+    varied["vary"] = json!([{"place": "conditions", "setting": "supplier_lead_time_days",
+                             "values": [{"set": 200}]}]);
+    assert_eq!(warm_up(&varied).await?, (days, chain));
+    // The start stores the same number.
+    let run = start(&pool, &settings).await?;
+    let record = read_record(&pool, run.run_id()).await?;
+    assert_eq!(record.settings["warm_up_days"], json!(days));
+    drop(run);
+
+    // A database with these lead times has the same chain.
+    sqlx::query("UPDATE item_source SET lead_time_days = 200 WHERE source_type = 'buy'")
+        .execute(&pool)
+        .await?;
+    settings["conditions"] = json!(null);
+    assert_eq!(warm_up(&settings).await?, (days, chain));
     Ok(())
 }
 

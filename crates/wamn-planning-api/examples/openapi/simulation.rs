@@ -127,16 +127,12 @@ fn changes(place: Place) -> Value {
                 " A change has exactly one of set and percent. percent is a change of the stored value."
             }
         };
-        let missing = match place {
-            Place::Conditions => " Not possible yet.",
-            _ => "",
-        };
         let event = setting.needs_event.map(|event| {
             let label = registry::event(event).label;
             format!(" It needs at least one variant of the event {label}.")
         });
         schema["description"] = json!(format!(
-            "{}. {}{modes}{groups}{}{missing}",
+            "{}. {}{modes}{groups}{}",
             setting.label,
             setting.help,
             event.unwrap_or_default()
@@ -196,7 +192,7 @@ fn settings() -> Value {
         json!("The policies to compare. The first one is the base of the comparison.");
     let mut conditions = nullable(array(object(condition(), &["name"])));
     conditions["description"] = json!(
-        "The world outside of the policies. Each policy runs in each condition. Omitted, null or an empty list means one condition with the stored data. A start refuses every change of the stored data, because it is not built yet."
+        "The world outside of the policies. Each policy runs in each condition. Omitted, null or an empty list means one condition with the stored data. The planner knows every change except the sales that are not known yet. The estimated cost and all stock values use the stored data in each condition."
     );
     let mut vary = nullable(array(object(
         json!({
@@ -208,7 +204,7 @@ fn settings() -> Value {
         &["place", "setting", "values"],
     )));
     vary["description"] = json!(
-        "Settings to compare with several values, at most 20 entries. Each value gives one more policy or condition, a copy of the first one with this value and a name such as Early start: 14. An entry that is equal to an earlier one is left out. The place conditions is not possible yet."
+        "Settings to compare with several values, at most 20 entries. Each value gives one more policy or condition, a copy of the first one with this value and a name such as Early start: 14. An entry that is equal to an earlier one is left out."
     );
     let mut settings = object(
         json!({
@@ -667,7 +663,7 @@ fn setting_list() -> Value {
         "groups":with_note(array(groups), "Item groups that can have their own change."),
         "needs_event":with_note(maybe_text.clone(), "Key of the event that needs a variant for this setting."),
         "vary":{"type":"boolean","description":"Whether vary accepts the setting."},
-        "available":{"type":"boolean","description":"False if a start refuses the setting, because it is not built yet."}
+        "available":{"type":"boolean","description":"True for each setting, because a start accepts all of them."}
     }));
     let value = complete(json!({
         "path":with_note(text.clone(), "Path inside of a variant, for example days.low."),

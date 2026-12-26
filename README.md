@@ -443,6 +443,27 @@ Scrap can occur at each operation of a job. The planned loss is used first. Late
 The report has a group "Lost units" with the value of the scrapped units and the number of orders with fewer units.
 The use of parts and the calculated settings are whole for items with [whole units](#use-whole-units).
 
+The list `conditions` in the settings file compares the policies in several worlds, for example with slower suppliers or with more sales.
+Each entry has a name and changes of the stored data. Each policy runs in each of them, and the comparison stays inside one condition.
+
+```json
+"conditions": [
+  {"name": "today"},
+  {"name": "slow suppliers", "supplier_lead_time_days": {"percent": "20"}},
+  {"name": "more sales, late orders", "sales_qty": {"percent": "10"}, "sales_known_days": {"set": 30}}
+]
+```
+
+| Setting | Label | Change | Effect |
+|---|---|---|---|
+| `supplier_lead_time_days` | Supplier lead time | `set` or `percent` | Real and planned lead time of purchases. Open purchases keep their dates. |
+| `transfer_days` | Transfer time | `set` or `percent` | Real and planned days of a transfer. |
+| `setup_time` | Setup time | `percent` | Real and planned setup times. |
+| `sales_qty` | Sales quantity | `percent` | Open quantity of each sales line. The number of lines stays the same, and a whole quantity stays whole. |
+| `sales_known_days` | Notice of sales | `set` | A plan sees a sale only so many days before its need date. Use a forecast with it. Otherwise MRP orders too late for each longer lead time. |
+
+A condition changes nothing in the database. The estimated cost and all stock values use the stored data.
+
 If a line of the counted days is still open after the last one, the factory works on in extra days.
 A trial ends as soon as each due line is shipped, or after `max_extra_days`. The default is 180 and the highest value is 366. With 0 each trial stops after the last counted day.
 Only the shipment dates of the due lines use the extra days. Stock, hours and cost come from the counted days.

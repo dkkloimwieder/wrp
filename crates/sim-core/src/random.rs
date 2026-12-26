@@ -73,6 +73,8 @@ pub enum EventType {
     PartUse,
     /// Scrapped units of a lot.
     Scrap,
+    /// One more unit of a sales line, if a condition changes the sales.
+    SalesQuantity,
 }
 
 impl EventType {
@@ -86,6 +88,7 @@ impl EventType {
             Self::TransferDelay => 5,
             Self::PartUse => 6,
             Self::Scrap => 7,
+            Self::SalesQuantity => 8,
         }
     }
 }

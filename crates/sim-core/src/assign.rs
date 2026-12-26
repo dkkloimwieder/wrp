@@ -687,6 +687,12 @@ fn missing(key: NeedKey) -> ! {
     panic!("{key:?} is not an open need")
 }
 
+/// Place in the line of a sale that no plan knows.
+///
+/// All other needs come before it. So a schedule gives such a sale no units that another need
+/// lacks, and lost units never count for it before a need of the plan.
+pub const UNKNOWN_SALE: ReqId = ReqId(u64::MAX);
+
 /// One leaf requirement of a plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeedRow {

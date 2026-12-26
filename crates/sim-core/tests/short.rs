@@ -17,7 +17,7 @@ use mrp_core::{ExtKey, LotSizingRule, OrderType, PlannedOrderId, PlanningMethod,
 use rust_decimal::Decimal;
 use sched_core::SchedTime;
 use sim_core::SimError;
-use sim_core::assign::{NewPlan, PegRow};
+use sim_core::assign::{NeedRow, NewPlan, PegRow, UNKNOWN_SALE};
 use sim_core::engine::{Loss, PartUse, Planner, RandomEvents};
 use sim_core::fixture::changes::{Change, Field, Reason, all_changes};
 use sim_core::fixture::follow::{Followed, follow_short, follow_with};
@@ -93,7 +93,11 @@ impl Bench {
     ) -> Self {
         let mut world = World::new(Opening {
             stock: vec![(at("motor"), units(free))],
-            sales: vec![sale("1", &at("pump"), pumps.iter().sum::<i64>(), 9)],
+            sales: vec![
+                sale("1", &at("pump"), pumps.iter().sum::<i64>(), 9),
+                // Only one test has a need for it.
+                sale("2", &at("motor"), 3, 9),
+            ],
             stations: vec![sched_core::ExtKey("M".into())],
             ..Opening::default()
         })
@@ -380,6 +384,33 @@ fn row_24_each_lost_unit_is_used_up_once() {
     let made = jobs.map(|job| bench.world.jobs()[&job].quantity);
     assert_eq!(made, [units(38), units(40)]);
     assert!(!bench.world.lost().contains_key(&at("motor")));
+}
+
+/// A sale that becomes known later is a need without a supply. It did not lose its units.
+#[test]
+fn row_24_a_sale_that_no_plan_knows_uses_up_no_lost_unit() {
+    let (mut bench, mut plan) = lot_behind_a_loss(9);
+    let unknown = NeedKey::Sale(SaleId(1), 0);
+    plan.needs.push(NeedRow {
+        rank: UNKNOWN_SALE,
+        ..need(unknown, 0, &at("motor"), 3)
+    });
+    for _ in 0..2 {
+        bench.world.apply_plan(plan.clone()).unwrap();
+        assert_eq!(bench.world.lost()[&at("motor")], units(2));
+        let orders = bench.world.orders_behind_losses();
+        assert_eq!(orders, [SupplyKey::Planned(PlannedOrderId(2))]);
+    }
+    let job = bench.world.create_job(PlannedOrderId(2));
+    let effects = bench
+        .world
+        .leave_out_losses(SupplyKey::Job(job), &bench.ratios);
+    assert_eq!(effects.unwrap().reduced, [SupplyKey::Job(job)]);
+    bench.world.check();
+    assert_eq!(bench.world.jobs()[&job].quantity, units(38));
+    // The sale keeps its need and has no unit.
+    let need = bench.world.assignments().need(unknown).unwrap();
+    assert_eq!((need.open(), need.reserved()), (units(3), units(0)));
 }
 
 // ---- Complete runs of a chain ----

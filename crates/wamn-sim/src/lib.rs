@@ -24,7 +24,6 @@ mod settings;
 mod start;
 mod store;
 mod table;
-mod unbuilt;
 mod vary;
 mod warm_up;
 
@@ -56,5 +55,4 @@ pub use vary::Vary;
 pub mod test_util {
     pub use crate::fingerprint::tables as fingerprint_tables;
     pub use crate::run::execute_every;
-    pub use crate::start::start_data_unrestricted;
 }

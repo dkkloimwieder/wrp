@@ -28,13 +28,6 @@ fn faults(document: &Value) -> Vec<String> {
     .collect()
 }
 
-/// Returns the faults of the rules, without the parts that are not built yet.
-fn rules(document: &Value) -> Vec<String> {
-    let mut found = faults(document);
-    found.retain(|text| !text.ends_with("is not built yet"));
-    found
-}
-
 fn planner_events() -> Value {
     let range = json!([{"low": "1", "high": "2"}]);
     json!({"assembly_scrap_pct": range, "part_use_pct": range})
@@ -59,7 +52,7 @@ fn the_new_fields_with_nothing_set_are_the_same_run() {
 }
 
 #[test]
-fn a_part_that_is_not_built_yet_is_refused_and_not_ignored() {
+fn every_setting_of_a_condition_is_accepted_alone_and_in_vary() {
     let mut document = small();
     for setting in SETTINGS {
         if setting.place != Place::Conditions {
@@ -70,11 +63,8 @@ fn a_part_that_is_not_built_yet_is_refused_and_not_ignored() {
             Mode::Set => json!({"set": 1}),
         };
         document["conditions"] = json!([{"name": "today"}, {"name": "b", setting.key: change}]);
-        let expected = format!(
-            "invalid_setting conditions[1].{} is not built yet",
-            setting.key
-        );
-        assert_eq!(faults(&document), [expected]);
+        assert_eq!(faults(&document), Vec::<String>::new(), "{}", setting.key);
+        assert!(parse_settings(&document).unwrap().run.conditions[1].keys() == [setting.key]);
     }
     // A name changes nothing, and a policy setting can be in vary.
     document["conditions"] = json!([{"name": "today"}]);
@@ -86,10 +76,7 @@ fn a_part_that_is_not_built_yet_is_refused_and_not_ignored() {
         {"place": "policy", "setting": "max_days_early", "values": [14]},
         {"place": "conditions", "setting": "transfer_days", "values": [{"set": 5}]}
     ]);
-    assert_eq!(
-        faults(&document),
-        ["invalid_setting vary[2].setting is not built yet"]
-    );
+    assert_eq!(faults(&document), Vec::<String>::new());
     // A setting of the complete run has one value for all policies.
     document["vary"] = json!([{"place": "policy", "setting": "days", "values": [30]}]);
     assert_eq!(
@@ -216,17 +203,17 @@ fn a_missing_event_is_a_fault_and_a_wrong_event_is_not_a_missing_one() {
     document["policies"][0]["item_settings"] = json!({"planned_yield_pct": {"set": "90"}});
     let missing = "missing_event policies[0].item_settings.planned_yield_pct \
                    needs at least one variant of the event Scrap of assemblies";
-    assert_eq!(rules(&document), [missing]);
+    assert_eq!(faults(&document), [missing]);
     document["event_variants"] = planner_events();
-    assert_eq!(rules(&document), Vec::<String>::new());
+    assert_eq!(faults(&document), Vec::<String>::new());
     document["event_variants"]["assembly_scrap_pct"] = json!({"low": "1"});
     assert_eq!(
-        rules(&document),
+        faults(&document),
         ["invalid_setting event_variants.assembly_scrap_pct must be a list"]
     );
     document["event_variants"] = json!("many");
     assert_eq!(
-        rules(&document),
+        faults(&document),
         ["invalid_setting event_variants must be an object"]
     );
 }
@@ -263,17 +250,17 @@ fn the_number_of_cases_is_exact_for_a_long_list() {
             "too_many_cases {field} gives 12 policies * {text} cases. The limit is 50."
         )]
     };
-    assert_eq!(rules(&document), many("conditions", "5 conditions = 60"));
+    assert_eq!(faults(&document), many("conditions", "5 conditions = 60"));
     document["conditions"] = entries(20_000);
     assert_eq!(
-        rules(&document),
+        faults(&document),
         many("conditions", "20000 conditions = 240000")
     );
     let variants = (0..300).map(|n| json!({"low": n.to_string(), "high": "400"}));
     document["conditions"] = json!(null);
     document["event_variants"] = json!({"run_time_pct": variants.collect::<Vec<_>>()});
     assert_eq!(
-        rules(&document),
+        faults(&document),
         many(
             "event_variants",
             "1 condition * 300 event combinations = 3600"
@@ -297,7 +284,11 @@ fn vary_names_every_wrong_entry_and_value() {
          "values": []},
         {"place": "stock", "setting": "x", "values": [1]},
         {"values": 5, "value": 5},
-        3
+        3,
+        {"place": "conditions", "setting": "sales_qty",
+         "values": [{"set": "5"}, {"percent": "-100"}, {"percent": "20"}, null]},
+        {"place": "conditions", "setting": "sales_known_days",
+         "values": [{"set": 3651}, {"percent": "5"}, {"set": 30}]}
     ]);
     assert_eq!(
         faults(&document),
@@ -321,6 +312,10 @@ fn vary_names_every_wrong_entry_and_value() {
             "invalid_setting vary[8].place is required",
             "invalid_setting vary[8].setting is required",
             "invalid_setting vary[9] must be an object",
+            "unsupported_mode vary[10].values[0].set supports only percent",
+            "invalid_setting vary[10].values[1].percent must be from -99.9999 to 1000",
+            "invalid_setting vary[11].values[0].set must be from 0 to 3650",
+            "unsupported_mode vary[11].values[1].percent supports only set",
         ]
     );
 }
@@ -332,7 +327,7 @@ fn vary_has_limits_for_its_entries_values_and_combinations() {
         let mut document = small();
         document["vary"] = vary;
         document["vary_combinations"] = json!(combinations);
-        rules(&document)
+        faults(&document)
     };
     let one = || entry("replan_days", 49);
     let two = || json!([one(), entry("max_days_early", 1)]);
@@ -411,7 +406,7 @@ fn the_reader_has_the_limits_of_the_settings_list() {
                 }
             };
             let valid = |number: Decimal| {
-                let found = rules(&document_with(setting.place, setting.key, json(number)));
+                let found = faults(&document_with(setting.place, setting.key, json(number)));
                 // A long horizon can pass the last date, which depends on the start.
                 let own = found.iter().all(|text| text.contains("goes past"));
                 // The same value in vary has the same rule.
@@ -419,7 +414,12 @@ fn the_reader_has_the_limits_of_the_settings_list() {
                 document["vary"] = json!([{
                     "place": setting.place, "setting": setting.key, "values": [json(number)]
                 }]);
-                assert_eq!(rules(&document).is_empty(), own, "{} {number}", setting.key);
+                assert_eq!(
+                    faults(&document).is_empty(),
+                    own,
+                    "{} {number}",
+                    setting.key
+                );
                 own
             };
             let step = Decimal::new(1, places.unwrap_or(6));
@@ -445,12 +445,12 @@ fn the_reader_accepts_each_choice_of_the_settings_list() {
                 false => json!({"set": choice.value}),
             };
             let document = document_with(setting.place, setting.key, value.clone());
-            assert_eq!(rules(&document), [""; 0], "{} {value}", setting.key);
+            assert_eq!(faults(&document), [""; 0], "{} {value}", setting.key);
             let mut document = small();
             document["vary"] = json!([{
                 "place": setting.place, "setting": setting.key, "values": [value]
             }]);
-            assert_eq!(rules(&document), [""; 0], "{} {value}", setting.key);
+            assert_eq!(faults(&document), [""; 0], "{} {value}", setting.key);
             accepted.push((setting.key, choice.value));
         }
     }
@@ -470,14 +470,14 @@ fn a_wrong_value_hides_only_the_missing_event_of_its_own_list() {
         json!({}),
     ] {
         document["event_variants"] = json!({"run_time_pct": run_time});
-        let found = rules(&document);
+        let found = faults(&document);
         assert_eq!(found.len(), 2, "{found:?}");
         assert_eq!(found[1], missing);
     }
     // Nobody knows whether these lists have a variant.
     for events in [json!("many"), json!({"assembly_scrap_pct": "many"})] {
         document["event_variants"] = events;
-        assert_eq!(rules(&document).len(), 1);
+        assert_eq!(faults(&document).len(), 1);
     }
 }
 
@@ -493,7 +493,7 @@ fn a_wrong_distribution_does_not_hide_the_order_of_the_range() {
                            "distribution": "x"}]
     });
     let ending = |found: &[String], text: &str| found.iter().filter(|f| f.ends_with(text)).count();
-    let found = rules(&document);
+    let found = faults(&document);
     assert_eq!(ending(&found, "must be one of: normal, even, long_tail"), 7);
     assert_eq!(ending(&found, "low must not be above high"), 7);
     assert_eq!(found.len(), 14);
@@ -504,7 +504,7 @@ fn a_wrong_distribution_does_not_hide_the_order_of_the_range() {
     document["event_variants"] = json!({"run_time_pct": [{"low": 9, "high": "-5"}, one, other], "late_transfers": [
         {"percent": "1", "days": {"low": 9, "high": "-1"}}
     ]});
-    let found = rules(&document);
+    let found = faults(&document);
     assert_eq!(ending(&found, "low must not be above high"), 0, "{found:?}");
     assert_eq!(
         found.iter().filter(|f| f.contains("is equal to")).count(),

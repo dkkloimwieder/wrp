@@ -3824,7 +3824,7 @@
         "description": "Null has the same meaning as an omitted field. Unknown fields are errors. The detail of a run returns the settings with a value for every default.",
         "properties": {
           "conditions": {
-            "description": "The world outside of the policies. Each policy runs in each condition. Omitted, null or an empty list means one condition with the stored data. A start refuses every change of the stored data, because it is not built yet.",
+            "description": "The world outside of the policies. Each policy runs in each condition. Omitted, null or an empty list means one condition with the stored data. The planner knows every change except the sales that are not known yet. The estimated cost and all stock values use the stored data in each condition.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -3836,7 +3836,7 @@
                 },
                 "sales_known_days": {
                   "additionalProperties": false,
-                  "description": "Notice of sales. A plan sees a sale only so many days before its need date. Not possible yet.",
+                  "description": "Notice of sales. A plan sees a sale only so many days before its need date.",
                   "properties": {
                     "set": {
                       "description": "At least 0 and at most 3650.",
@@ -3851,7 +3851,7 @@
                 },
                 "sales_qty": {
                   "additionalProperties": false,
-                  "description": "Sales quantity. Open quantity of each sales line. The number of lines stays the same. percent is a change of the stored value. Not possible yet.",
+                  "description": "Sales quantity. Open quantity of each sales line. The number of lines stays the same. percent is a change of the stored value.",
                   "properties": {
                     "percent": {
                       "description": "Decimal string.",
@@ -3866,7 +3866,7 @@
                 },
                 "setup_time": {
                   "additionalProperties": false,
-                  "description": "Setup time. Real and planned setup times of all operations. percent is a change of the stored value. Not possible yet.",
+                  "description": "Setup time. Real and planned setup times of all operations. percent is a change of the stored value.",
                   "properties": {
                     "percent": {
                       "description": "Decimal string.",
@@ -3881,7 +3881,7 @@
                 },
                 "supplier_lead_time_days": {
                   "additionalProperties": false,
-                  "description": "Supplier lead time. Real and planned lead time of purchases. Open purchases keep their dates. A change has exactly one of set and percent. percent is a change of the stored value. Not possible yet.",
+                  "description": "Supplier lead time. Real and planned lead time of purchases. Open purchases keep their dates. A change has exactly one of set and percent. percent is a change of the stored value.",
                   "properties": {
                     "percent": {
                       "description": "Decimal string.",
@@ -3900,7 +3900,7 @@
                 },
                 "transfer_days": {
                   "additionalProperties": false,
-                  "description": "Transfer time. Real and planned days of a transfer between two sites. A change has exactly one of set and percent. percent is a change of the stored value. Not possible yet.",
+                  "description": "Transfer time. Real and planned days of a transfer between two sites. A change has exactly one of set and percent. percent is a change of the stored value.",
                   "properties": {
                     "percent": {
                       "description": "Decimal string.",
@@ -5079,7 +5079,7 @@
             ]
           },
           "vary": {
-            "description": "Settings to compare with several values, at most 20 entries. Each value gives one more policy or condition, a copy of the first one with this value and a name such as Early start: 14. An entry that is equal to an earlier one is left out. The place conditions is not possible yet.",
+            "description": "Settings to compare with several values, at most 20 entries. Each value gives one more policy or condition, a copy of the first one with this value and a name such as Early start: 14. An entry that is equal to an earlier one is left out.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -5231,7 +5231,7 @@
         "description": "The settings with a value for every default. Without events, a new start accepts them. The conditions are the entries before the matrix with the event variants.",
         "properties": {
           "conditions": {
-            "description": "The world outside of the policies. Each policy runs in each condition. Omitted, null or an empty list means one condition with the stored data. A start refuses every change of the stored data, because it is not built yet.",
+            "description": "The world outside of the policies. Each policy runs in each condition. Omitted, null or an empty list means one condition with the stored data. The planner knows every change except the sales that are not known yet. The estimated cost and all stock values use the stored data in each condition.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -5243,7 +5243,7 @@
                 },
                 "sales_known_days": {
                   "additionalProperties": false,
-                  "description": "Notice of sales. A plan sees a sale only so many days before its need date. Not possible yet.",
+                  "description": "Notice of sales. A plan sees a sale only so many days before its need date.",
                   "properties": {
                     "set": {
                       "description": "At least 0 and at most 3650.",
@@ -5258,7 +5258,7 @@
                 },
                 "sales_qty": {
                   "additionalProperties": false,
-                  "description": "Sales quantity. Open quantity of each sales line. The number of lines stays the same. percent is a change of the stored value. Not possible yet.",
+                  "description": "Sales quantity. Open quantity of each sales line. The number of lines stays the same. percent is a change of the stored value.",
                   "properties": {
                     "percent": {
                       "description": "Decimal string.",
@@ -5273,7 +5273,7 @@
                 },
                 "setup_time": {
                   "additionalProperties": false,
-                  "description": "Setup time. Real and planned setup times of all operations. percent is a change of the stored value. Not possible yet.",
+                  "description": "Setup time. Real and planned setup times of all operations. percent is a change of the stored value.",
                   "properties": {
                     "percent": {
                       "description": "Decimal string.",
@@ -5288,7 +5288,7 @@
                 },
                 "supplier_lead_time_days": {
                   "additionalProperties": false,
-                  "description": "Supplier lead time. Real and planned lead time of purchases. Open purchases keep their dates. A change has exactly one of set and percent. percent is a change of the stored value. Not possible yet.",
+                  "description": "Supplier lead time. Real and planned lead time of purchases. Open purchases keep their dates. A change has exactly one of set and percent. percent is a change of the stored value.",
                   "properties": {
                     "percent": {
                       "description": "Decimal string.",
@@ -5307,7 +5307,7 @@
                 },
                 "transfer_days": {
                   "additionalProperties": false,
-                  "description": "Transfer time. Real and planned days of a transfer between two sites. A change has exactly one of set and percent. percent is a change of the stored value. Not possible yet.",
+                  "description": "Transfer time. Real and planned days of a transfer between two sites. A change has exactly one of set and percent. percent is a change of the stored value.",
                   "properties": {
                     "percent": {
                       "description": "Decimal string.",
@@ -6721,7 +6721,7 @@
             ]
           },
           "vary": {
-            "description": "Settings to compare with several values, at most 20 entries. Each value gives one more policy or condition, a copy of the first one with this value and a name such as Early start: 14. An entry that is equal to an earlier one is left out. The place conditions is not possible yet.",
+            "description": "Settings to compare with several values, at most 20 entries. Each value gives one more policy or condition, a copy of the first one with this value and a name such as Early start: 14. An entry that is equal to an earlier one is left out.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -31531,7 +31531,7 @@
                             "properties": {
                               "sales_known_days": {
                                 "additionalProperties": false,
-                                "description": "Notice of sales. A plan sees a sale only so many days before its need date. Not possible yet.",
+                                "description": "Notice of sales. A plan sees a sale only so many days before its need date.",
                                 "properties": {
                                   "set": {
                                     "description": "At least 0 and at most 3650.",
@@ -31546,7 +31546,7 @@
                               },
                               "sales_qty": {
                                 "additionalProperties": false,
-                                "description": "Sales quantity. Open quantity of each sales line. The number of lines stays the same. percent is a change of the stored value. Not possible yet.",
+                                "description": "Sales quantity. Open quantity of each sales line. The number of lines stays the same. percent is a change of the stored value.",
                                 "properties": {
                                   "percent": {
                                     "description": "Decimal string.",
@@ -31561,7 +31561,7 @@
                               },
                               "setup_time": {
                                 "additionalProperties": false,
-                                "description": "Setup time. Real and planned setup times of all operations. percent is a change of the stored value. Not possible yet.",
+                                "description": "Setup time. Real and planned setup times of all operations. percent is a change of the stored value.",
                                 "properties": {
                                   "percent": {
                                     "description": "Decimal string.",
@@ -31576,7 +31576,7 @@
                               },
                               "supplier_lead_time_days": {
                                 "additionalProperties": false,
-                                "description": "Supplier lead time. Real and planned lead time of purchases. Open purchases keep their dates. A change has exactly one of set and percent. percent is a change of the stored value. Not possible yet.",
+                                "description": "Supplier lead time. Real and planned lead time of purchases. Open purchases keep their dates. A change has exactly one of set and percent. percent is a change of the stored value.",
                                 "properties": {
                                   "percent": {
                                     "description": "Decimal string.",
@@ -31595,7 +31595,7 @@
                               },
                               "transfer_days": {
                                 "additionalProperties": false,
-                                "description": "Transfer time. Real and planned days of a transfer between two sites. A change has exactly one of set and percent. percent is a change of the stored value. Not possible yet.",
+                                "description": "Transfer time. Real and planned days of a transfer between two sites. A change has exactly one of set and percent. percent is a change of the stored value.",
                                 "properties": {
                                   "percent": {
                                     "description": "Decimal string.",
@@ -33113,7 +33113,7 @@
                             "additionalProperties": false,
                             "properties": {
                               "available": {
-                                "description": "False if a start refuses the setting, because it is not built yet.",
+                                "description": "True for each setting, because a start accepts all of them.",
                                 "type": "boolean"
                               },
                               "choices": {
@@ -33630,7 +33630,7 @@
                             "properties": {
                               "sales_known_days": {
                                 "additionalProperties": false,
-                                "description": "Notice of sales. A plan sees a sale only so many days before its need date. Not possible yet.",
+                                "description": "Notice of sales. A plan sees a sale only so many days before its need date.",
                                 "properties": {
                                   "set": {
                                     "description": "At least 0 and at most 3650.",
@@ -33645,7 +33645,7 @@
                               },
                               "sales_qty": {
                                 "additionalProperties": false,
-                                "description": "Sales quantity. Open quantity of each sales line. The number of lines stays the same. percent is a change of the stored value. Not possible yet.",
+                                "description": "Sales quantity. Open quantity of each sales line. The number of lines stays the same. percent is a change of the stored value.",
                                 "properties": {
                                   "percent": {
                                     "description": "Decimal string.",
@@ -33660,7 +33660,7 @@
                               },
                               "setup_time": {
                                 "additionalProperties": false,
-                                "description": "Setup time. Real and planned setup times of all operations. percent is a change of the stored value. Not possible yet.",
+                                "description": "Setup time. Real and planned setup times of all operations. percent is a change of the stored value.",
                                 "properties": {
                                   "percent": {
                                     "description": "Decimal string.",
@@ -33675,7 +33675,7 @@
                               },
                               "supplier_lead_time_days": {
                                 "additionalProperties": false,
-                                "description": "Supplier lead time. Real and planned lead time of purchases. Open purchases keep their dates. A change has exactly one of set and percent. percent is a change of the stored value. Not possible yet.",
+                                "description": "Supplier lead time. Real and planned lead time of purchases. Open purchases keep their dates. A change has exactly one of set and percent. percent is a change of the stored value.",
                                 "properties": {
                                   "percent": {
                                     "description": "Decimal string.",
@@ -33694,7 +33694,7 @@
                               },
                               "transfer_days": {
                                 "additionalProperties": false,
-                                "description": "Transfer time. Real and planned days of a transfer between two sites. A change has exactly one of set and percent. percent is a change of the stored value. Not possible yet.",
+                                "description": "Transfer time. Real and planned days of a transfer between two sites. A change has exactly one of set and percent. percent is a change of the stored value.",
                                 "properties": {
                                   "percent": {
                                     "description": "Decimal string.",
@@ -33764,7 +33764,7 @@
                             "properties": {
                               "sales_known_days": {
                                 "additionalProperties": false,
-                                "description": "Notice of sales. A plan sees a sale only so many days before its need date. Not possible yet.",
+                                "description": "Notice of sales. A plan sees a sale only so many days before its need date.",
                                 "properties": {
                                   "set": {
                                     "description": "At least 0 and at most 3650.",
@@ -33779,7 +33779,7 @@
                               },
                               "sales_qty": {
                                 "additionalProperties": false,
-                                "description": "Sales quantity. Open quantity of each sales line. The number of lines stays the same. percent is a change of the stored value. Not possible yet.",
+                                "description": "Sales quantity. Open quantity of each sales line. The number of lines stays the same. percent is a change of the stored value.",
                                 "properties": {
                                   "percent": {
                                     "description": "Decimal string.",
@@ -33794,7 +33794,7 @@
                               },
                               "setup_time": {
                                 "additionalProperties": false,
-                                "description": "Setup time. Real and planned setup times of all operations. percent is a change of the stored value. Not possible yet.",
+                                "description": "Setup time. Real and planned setup times of all operations. percent is a change of the stored value.",
                                 "properties": {
                                   "percent": {
                                     "description": "Decimal string.",
@@ -33809,7 +33809,7 @@
                               },
                               "supplier_lead_time_days": {
                                 "additionalProperties": false,
-                                "description": "Supplier lead time. Real and planned lead time of purchases. Open purchases keep their dates. A change has exactly one of set and percent. percent is a change of the stored value. Not possible yet.",
+                                "description": "Supplier lead time. Real and planned lead time of purchases. Open purchases keep their dates. A change has exactly one of set and percent. percent is a change of the stored value.",
                                 "properties": {
                                   "percent": {
                                     "description": "Decimal string.",
@@ -33828,7 +33828,7 @@
                               },
                               "transfer_days": {
                                 "additionalProperties": false,
-                                "description": "Transfer time. Real and planned days of a transfer between two sites. A change has exactly one of set and percent. percent is a change of the stored value. Not possible yet.",
+                                "description": "Transfer time. Real and planned days of a transfer between two sites. A change has exactly one of set and percent. percent is a change of the stored value.",
                                 "properties": {
                                   "percent": {
                                     "description": "Decimal string.",

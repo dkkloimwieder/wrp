@@ -129,6 +129,59 @@ async fn changed_items_are_in_the_answers_of_a_run(pool: PgPool) -> TestResult {
     Ok(())
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_in_several_conditions_shows_their_changes_and_results(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?.demand().await?;
+    let mut settings = settings(12, 2);
+    settings["conditions"] = json!([
+        {"name": "today"},
+        {"name": "slow suppliers", "supplier_lead_time_days": {"percent": "50"},
+         "sales_known_days": {"set": 5}}
+    ]);
+    settings["vary"] = json!([
+        {"place": "conditions", "setting": "sales_qty", "values": [{"percent": "100"}, null]}
+    ]);
+    let started = call(&pool, "POST", RUN, &settings, 202).await?;
+    // Null is the stored value, so this entry is equal to the first one.
+    let size = ["policies", "conditions", "left_out"].map(|name| started[name].clone());
+    assert_eq!(size, [json!(2), json!(3), json!(1)]);
+    let id: Uuid = started["run_id"].as_str().context("run_id")?.parse()?;
+    assert_eq!(wait_for_end(&pool, id).await?, RunStatus::Completed);
+    let run = get(&pool, &format!("/api/simulation/{id}")).await?;
+    let conditions = run["conditions"].as_array().context("conditions")?;
+    let names: Vec<_> = conditions.iter().map(|row| row["name"].clone()).collect();
+    assert_eq!(names, ["today", "slow suppliers", "Sales quantity: +100 %"]);
+    assert_eq!(
+        conditions[1]["changes"],
+        json!({"supplier_lead_time_days": {"percent": "50"}, "sales_known_days": {"set": 5}})
+    );
+    assert_eq!(
+        run["varied_conditions"],
+        json!(["sales_known_days", "sales_qty", "supplier_lead_time_days"])
+    );
+    for policy in 0..2 {
+        let results = run["policies"][policy]["results"].as_array();
+        let results = results.context("results")?;
+        assert_eq!(results.len(), 3);
+        // Each condition has the same number of lines, but not the same results.
+        let of = |name: &str| -> Vec<Value> {
+            let rows = results.iter();
+            rows.map(|row| row["values"][name]["mean"].clone())
+                .collect()
+        };
+        let lines = of("lines_due");
+        assert!(lines.iter().all(|count| *count == lines[0]), "{lines:?}");
+        let hours: Vec<f64> = of("run_hours").iter().map(number).collect::<Result<_>>()?;
+        assert!(hours[2] > hours[0], "{hours:?}");
+    }
+    let warnings = run["warnings"].to_string();
+    assert!(
+        warnings.contains("At least one policy has no forecast."),
+        "{warnings}"
+    );
+    Ok(())
+}
+
 /// Starts a run and reads its detail until it ends.
 async fn complete(pool: &PgPool, settings: &Value) -> Result<Value> {
     let started = call(pool, "POST", RUN, settings, 202).await?;

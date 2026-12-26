@@ -29,7 +29,7 @@ fn policy<'a>(policies: &Policies<'a>, node: &PoolNodeKey) -> Option<&'a ItemPla
 /// Selects the sales and forecast buckets of a run with this horizon.
 ///
 /// Pass sales with their open and shipped quantities, and all known buckets of
-/// one scenario. Four rules apply.
+/// one scenario. The sales can be owned or borrowed. Four rules apply.
 ///
 /// - A sale through the horizon stays. A later sale stays only within the
 ///   consumption days back of an item that has a bucket through the horizon.
@@ -44,16 +44,16 @@ fn policy<'a>(policies: &Policies<'a>, node: &PoolNodeKey) -> Option<&'a ItemPla
 ///
 /// Returns the sales through the horizon, then the buckets, then the later
 /// sales. Each group keeps the input order.
-pub fn demands(
-    sales: &[DemandOccurrence],
+pub fn demands<S: Borrow<DemandOccurrence>>(
+    sales: &[S],
     forecasts: &[DemandOccurrence],
     policies: &[ItemPlanningPolicy],
     horizon: NaiveDate,
 ) -> Vec<DemandOccurrence> {
     let index = index(policies);
+    let sales = || sales.iter().map(Borrow::borrow);
     // Only items with a shipped sale need their bucket dates.
-    let mut buckets: BTreeMap<_, _> = sales
-        .iter()
+    let mut buckets: BTreeMap<_, _> = sales()
         .filter(|sale| !sale.fulfilled_qty.is_zero())
         .map(|sale| (&sale.node, Vec::new()))
         .collect();
@@ -71,12 +71,11 @@ pub fn demands(
                 .any(|&date| (-back..=forward).contains(&(date - sale.need_date).num_days()))
         })
     };
-    let expired: BTreeSet<_> = sales
-        .iter()
+    let expired: BTreeSet<_> = sales()
         .filter(|sale| !sale.fulfilled_qty.is_zero() && !consumes(sale))
         .map(|sale| &sale.demand)
         .collect();
-    let kept = sales.iter().filter(|sale| {
+    let kept = sales().filter(|sale| {
         !sale.quantity.is_zero() || !sale.fulfilled_qty.is_zero() && !expired.contains(&sale.demand)
     });
     within(kept, forecasts, policies, horizon)

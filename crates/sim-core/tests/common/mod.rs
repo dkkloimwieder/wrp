@@ -447,6 +447,7 @@ impl Plant {
                 made_items: self.made_items(),
             },
             policy: policy_of(options),
+            known_days: None,
         }
     }
 
@@ -623,6 +624,8 @@ pub struct Prepared {
     pub inputs: PlanningInputs,
     pub horizons: BTreeMap<NaiveDate, NaiveDate>,
     pub policy: Policy,
+    /// Days before its need date on which a plan sees a sale.
+    pub known_days: Option<u32>,
 }
 
 impl Prepared {
@@ -632,8 +635,9 @@ impl Prepared {
             inputs,
             horizons,
             policy,
+            known_days,
         } = self;
-        PolicyPlanner::new(factory, inputs, horizons, None, policy, watch).unwrap()
+        PolicyPlanner::new(factory, inputs, horizons, *known_days, policy, watch).unwrap()
     }
 }
 

@@ -18,15 +18,16 @@ use sched_core::{
     CapacityMode, Direction, LoadTarget, MaterialConstraintMode, PriorityPolicy, SchedTime,
     SchedulingResult, SchedulingSnapshot,
 };
+use sim_core::SimError;
 use sim_core::assign::NewPlan;
 use sim_core::engine::Planner;
 use sim_core::fixture;
 use sim_core::ids::{NeedKey, PegSupply, PurchaseId, SupplyKey, WorkRef};
-use sim_core::input::StartData;
+use sim_core::input::{Case, StartData};
 use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
 use sim_core::settings::{
-    ByGroup, Change, CombineDays, ItemSettings, PlanningChoice, Policy, PriorityRule, Range,
-    RunSettings,
+    ByGroup, Change, CombineDays, Condition, ItemSettings, PlanningChoice, Policy, PriorityRule,
+    Range, RunSettings,
 };
 use sim_core::world::{QueuedOperation, World};
 use sqlx::PgPool;
@@ -422,38 +423,9 @@ async fn compare_data(pool: &PgPool, data: &StartData, winter_due: bool) -> Test
     let mut seen = Rows::default();
     for (index, policy) in data.settings.policies.iter().enumerate() {
         let expected = stored(pool, policy, start).await?;
-        let collector = Collector::new(data, index);
-        let case = &data.cases[index];
-        let inputs = &data.inputs(case)?;
-        let factory = &data.conditions[0].factory;
-        let mut planner =
-            PolicyPlanner::new(factory, inputs, &case.horizons, None, policy, &collector)?;
-        let world = World::new(inputs.opening.clone())?;
-        let plan = planner.plan(start, SchedTime(0), &world)?;
-        let mut world = world;
-        world.apply_plan(plan)?;
-        planner.schedule(start, SchedTime(0), &world)?;
-        let rows = collector.rows();
-        let name = &policy.name;
-        assert_eq!(rows.orders, expected.orders, "{name}");
-        assert_eq!(rows.needs, expected.needs, "{name}");
-        assert_eq!(rows.pegs, expected.pegs, "{name}");
-        let [mine, stored] = [&rows.operations, &expected.operations].map(|rows| {
-            let rows = rows.iter();
-            rows.map(|row| {
-                if winter_due {
-                    late_or_not(row)
-                } else {
-                    row.clone()
-                }
-            })
-            .collect::<Vec<_>>()
-        });
-        assert_eq!(mine, stored, "{name}");
-        assert_eq!(rows.bookings, expected.bookings, "{name}");
-        assert_eq!(rows.transfers, expected.transfers, "{name}");
-        assert_eq!(rows.messages, expected.messages, "{name}");
-        assert!(!rows.messages.is_empty(), "{name}");
+        // One condition, so the cases have the positions of the policies.
+        let rows = first_plan(data, index)?;
+        same_rows(&rows, &expected, &policy.name, winter_due);
         seen.orders.extend(rows.orders);
         seen.needs.extend(rows.needs);
         seen.pegs.extend(rows.pegs);
@@ -461,6 +433,48 @@ async fn compare_data(pool: &PgPool, data: &StartData, winter_due: bool) -> Test
         seen.transfers.extend(rows.transfers);
     }
     Ok(seen)
+}
+
+/// Returns the first plan of a case in its condition.
+fn first_plan(data: &StartData, index: usize) -> Result<Rows, SimError> {
+    let collector = Collector::new(data, index);
+    let start = &data.cases[index];
+    let Case { policy, condition } = start.case;
+    let inputs = &data.inputs(start)?;
+    let factory = &data.conditions[condition].factory;
+    let known_days = data.settings.conditions[condition].known_days();
+    let policy = &data.settings.policies[policy];
+    let horizons = &start.horizons;
+    let mut planner =
+        PolicyPlanner::new(factory, inputs, horizons, known_days, policy, &collector)?;
+    let start = data.settings.start_date;
+    let mut world = World::new(inputs.opening.clone())?;
+    let plan = planner.plan(start, SchedTime(0), &world)?;
+    world.apply_plan(plan)?;
+    planner.schedule(start, SchedTime(0), &world)?;
+    Ok(collector.rows())
+}
+
+fn same_rows(rows: &Rows, expected: &Rows, name: &str, winter_due: bool) {
+    assert_eq!(rows.orders, expected.orders, "{name}");
+    assert_eq!(rows.needs, expected.needs, "{name}");
+    assert_eq!(rows.pegs, expected.pegs, "{name}");
+    let [mine, stored] = [&rows.operations, &expected.operations].map(|rows| {
+        let rows = rows.iter();
+        rows.map(|row| {
+            if winter_due {
+                late_or_not(row)
+            } else {
+                row.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+    });
+    assert_eq!(mine, stored, "{name}");
+    assert_eq!(rows.bookings, expected.bookings, "{name}");
+    assert_eq!(rows.transfers, expected.transfers, "{name}");
+    assert_eq!(rows.messages, expected.messages, "{name}");
+    assert!(!rows.messages.is_empty(), "{name}");
 }
 
 fn has(rows: &[String], text: &str) -> bool {
@@ -700,6 +714,64 @@ fn sorted<T: std::fmt::Debug>(rows: &[T], names: &[(String, String)]) -> Vec<Str
         .collect();
     rows.sort();
     rows
+}
+
+/// Every setting of a condition, with changes that a database can store.
+fn changed_world() -> Condition {
+    let percent = |percent: i64| Change::Percent(percent.into());
+    Condition {
+        supplier_lead_time_days: Some(Change::Percent(100.into())),
+        transfer_days: Some(Change::Set(4)),
+        setup_time: Some(percent(-50)),
+        sales_qty: Some(percent(100)),
+        sales_known_days: Some(Change::Set(14)),
+        ..Condition::new("changed")
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_condition_plans_as_the_runs_on_a_changed_database(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut settings = settings(20, &["base", "capacity"]);
+    settings.policies[1].plan_capacity = Some(true);
+    settings.policies[1].max_days_early = -1;
+    for policy in &mut settings.policies {
+        // The scheduler of the database places planned orders.
+        policy.release_days = Some(0);
+    }
+    let mut both = settings.clone();
+    both.conditions.push(changed_world());
+    let both = start_data(&pool, &factory::prepare(&pool, both).await?).await?;
+    // The first condition still plans with the stored data.
+    let plain = start_data(&pool, &factory::prepare(&pool, settings).await?).await?;
+    for policy in 0..2 {
+        let start = both.settings.start_date;
+        let expected = stored(&pool, &both.settings.policies[policy], start).await?;
+        let rows = first_plan(&both, policy * 2)?;
+        same_rows(&rows, &expected, "stored data", false);
+        assert_eq!(rows, first_plan(&plain, policy)?);
+    }
+
+    // The first plan does not know the sales after day 14.
+    sqlx::raw_sql(
+        "UPDATE item_source SET lead_time_days = lead_time_days * 2 WHERE source_type = 'buy';
+         UPDATE item_source SET lead_time_days = 4 WHERE source_type = 'transfer';
+         UPDATE bom_operation SET setup_time = setup_time / 2;
+         UPDATE sales_order_line SET ordered_quantity = ordered_quantity * 2;
+         UPDATE sales_order_line_release SET quantity = quantity * 2;
+         UPDATE sales_order_line SET ordered_quantity = 0
+             WHERE (coalesce(promised_at, requested_at) AT TIME ZONE 'UTC')::date > '2026-01-19'",
+    )
+    .execute(&pool)
+    .await?;
+    for (index, policy) in both.settings.policies.iter().enumerate() {
+        let expected = stored(&pool, policy, both.settings.start_date).await?;
+        let rows = first_plan(&both, index * 2 + 1)?;
+        same_rows(&rows, &expected, &policy.name, false);
+        assert_ne!(rows, first_plan(&plain, index)?);
+    }
+    Ok(())
 }
 
 // Row 24 of the order.

@@ -861,7 +861,7 @@ async fn the_settings_list_has_every_setting_and_the_present_defaults(pool: PgPo
     let scenario = json!([{"value": "baseline", "label": "baseline"}]);
     assert_eq!(find("forecast_scenario")?["choices"], scenario);
     assert_eq!(find("max_days_early")?["available"], true);
-    for row in rows.iter().filter(|row| row["place"] == "item_settings") {
+    for row in rows.iter().filter(|row| row["place"] != "event_variants") {
         assert_eq!(row["available"], true, "{}", row["key"]);
     }
     assert_eq!(

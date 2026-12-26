@@ -66,6 +66,7 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | `threads` | from 1 to the number of processors | number of processors |
 | `stock_items` | list of at most 100 different item numbers. Their stock history comes first, see section 10. | empty |
 | `policies` | 1 to 50 | required |
+| `conditions` | list of entries with a name, see below | one condition with the stored data |
 | `event_variants` | see section 8 | no events |
 | `vary` | at most 20 entries, see below | none |
 | `vary_combinations` | true, false. If true, `vary` has exactly two entries. | false |
@@ -105,6 +106,48 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
   A later change of the system settings has no effect on the run.
 - If the planning time zone changes between the start and the read of the start data, the run fails.
 
+### Conditions
+
+A policy contains only our own decisions. A condition is the world outside of them. Each policy runs in each condition.
+
+```json
+"conditions": [
+  {"name": "today"},
+  {"name": "slow suppliers", "supplier_lead_time_days": {"percent": "20"}, "transfer_days": {"set": 5}},
+  {"name": "short setups", "setup_time": {"percent": "-30"}},
+  {"name": "more sales, late orders", "sales_qty": {"percent": "10"}, "sales_known_days": {"set": 30}}
+]
+```
+
+| Mode | Example | Meaning |
+| --- | --- | --- |
+| stored | the setting is omitted or null | Each row keeps its stored value |
+| `set` | `"supplier_lead_time_days": {"set": 21}` | One value for all rows |
+| `percent` up | `"sales_qty": {"percent": "10"}` | Stored value plus 10 percent |
+| `percent` down | `"setup_time": {"percent": "-30"}` | Stored value minus 30 percent |
+
+| Setting | Modes and limits | Effect |
+| --- | --- | --- |
+| `name` | text, at most 200 characters, different for each condition | Required |
+| `supplier_lead_time_days` | `set` 0 to 3650, `percent` -100 to 1000 | Real and planned lead time of all purchase sources |
+| `transfer_days` | `set` 0 to 365, `percent` -100 to 1000 | Real and planned days of all transfer sources |
+| `setup_time` | `percent` -100 to 1000 | Setup times on the shop floor, in the scheduler and in the hours and lead times of MRP |
+| `sales_qty` | `percent` -99.9999 to 1000 | Open quantity of each sales line |
+| `sales_known_days` | `set` 0 to 3650 | A plan sees a sale only so many days before its need date |
+
+- `set` is a whole number. `percent` is decimal text with at most four decimal places.
+- The planner knows each change. The stored data does not change.
+- Days are rounded half up. An open purchase keeps its date.
+- MRP uses the exact changed setup time. The scheduler rounds it up to whole seconds.
+- The standard costs and all stock values use the stored data in each condition. So a shorter setup appears as a cost difference.
+- **Sales quantity.** The number of lines stays the same, and shipped units do not change. For an item with whole units, the new quantity is whole. A whole stored quantity also stays whole for each other item. The fraction is then the probability of one more unit, and a line keeps at least one unit. Another quantity is rounded half up to six places.
+  The random number depends on the seed and the line, and not on the trial, the policy or the condition. So a higher percent never gives a line less.
+- **Notice of sales.** With `sales_known_days` N, a plan sees only the sales with a need date up to N days after its own date. Section 7 has the rules.
+- A policy is compared only with the first policy in the same condition.
+- Policies * conditions * combinations of the event variants is at most 50.
+- If a change has no effect, the run has a warning. An example is a transfer time in a catalog without a transfer source.
+- If `sales_known_days` has a value and a policy has no forecast, the run has a warning too. MRP then orders too late for each lead time that is longer than the notice.
+
 ### Several values of one setting
 
 `vary` compares several values of a setting without a complete policy for each of them. For example:
@@ -116,10 +159,11 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 ]
 ```
 
-- `place` is `policy`, `item_settings` or `conditions`. The place `conditions` is not possible yet. A start refuses it with "is not built yet".
-- For `item_settings`, a value is a change such as `{"set": 5}`. Null means the stored value. The optional field `group` limits the value to one item group.
+- `place` is `policy`, `item_settings` or `conditions`.
+- For `item_settings` and `conditions`, a value is a change such as `{"set": 5}`. Null means the stored value. The optional field `group` limits a value of `item_settings` to one item group.
 - An entry has 1 to 49 values in the form of the setting.
 - Each value gives one more policy, a copy of the first one with this value. The new policies follow the given ones in the order of `vary`. The example gives five more policies.
+- With the place `conditions`, each value gives one more condition in the same way, for example `{"place": "conditions", "setting": "sales_qty", "values": [{"percent": "-20"}, {"percent": "20"}]}`. Null is the stored value.
 - If `vary_combinations` is true, each pair of values gives one policy. Without it, every new policy differs from the first one in one setting only.
 - The name has the label of the setting, for example "Early start: 14". If a policy has this name already, " (2)" follows.
 - A new policy that is equal to an earlier one is left out. The answers give the number of these entries. An omitted setting is equal to its system setting.
@@ -203,6 +247,7 @@ The factory starts with the stock and the open purchases of the database, but wi
 The longest chain is the number of calendar days from the start date until an order for a sold item gives usable units. The parts come first, then the lead time of the item itself. Each item uses the source that sets its standard cost.
 
 - If `warm_up_days` is omitted, the start reads the item data and uses the longest chain, but at least 120 days. The run stores the number and never changes it.
+- With several conditions, the slowest one decides, because all of them have the same days.
 - If `warm_up_days` is below the chain or below 120, the run has a warning.
 
 ### Check without a start
@@ -413,12 +458,14 @@ Example: a pump needs a motor, and a motor needs a wire. Each level has a job fo
 
 A sale ships from the first midnight of its need date on, as soon as the full open quantity is assigned and in stock.
 A line with releases has one sale for each release. If the item is a phantom, the sale waits for all its parts.
+If no plan knows a sale on its need date, the sale takes free units. See section 7.
 
 ## 7. What the planner knows
 
 | Subject | Planner |
 | --- | --- |
-| All sales and forecasts | Known from the start of the run |
+| Forecasts | Known from the start of the run |
+| Sales | Known from the start of the run. With `sales_known_days` N, known from N days before the need date. |
 | Item settings of the policy | They replace the stored values. The factory uses the real yield and the real part use of the random events. |
 | Shipped sale | Stays in the input as a fulfilled quantity, so it still consumes its forecast |
 | Running operation | Known end. MRP counts the remaining hours. The scheduler gets the station closed until then. |
@@ -440,6 +487,19 @@ A line with releases has one sale for each release. If the item is a phantom, th
 MRP uses the same rule for an overdue order of the database. See section 4.1 of the MRP document.
 Without it, MRP orders the same goods again at each replan.
 With `schedule`, the lots that are not released can take other days in each plan, but their quantities stay the same.
+
+### Sales that become known later
+
+- A sale that is not known yet is no demand, consumes no forecast and does not ship. This also holds in the extra days.
+- All sales count in the results. A trial also waits for a due line that no plan knows yet.
+- With `replan_days` above 1, a sale can be due before a plan knew it. On its need date it takes free units. It never takes units that belong to another need, also not those of a forecast. If they are not enough, it waits for new free units or for the next plan.
+- No schedule sees such a sale. The schedule gives free units first to the needs that the plan knows.
+- The parts of a phantom are unknown without a plan. So a sale of a phantom waits for the next plan.
+- A sale that becomes known changes no real order. MRP covers it with free units, with planned orders and with new orders.
+- Such a sale is no loss. With short production, it makes no released order smaller, and it uses up no lost unit.
+- A line that shipped completely before the start is always known, so it keeps its part of the forecast.
+
+Example: MRP runs each 7 days, and N is 3. The plan of day 0 sees the sales until day 3. A sale on day 5 gets free units on day 5, or it waits for the plan of day 7.
 
 ## 8. Random events
 
@@ -775,7 +835,8 @@ Ctrl-C during `run` cancels the run. After a cancel, also from another process, 
 
 ## 12. Limits
 
-- All sales are known from the start. No sale appears during the run.
+- No sale changes or disappears during the run. With `sales_known_days`, all sales have the same notice.
+- A condition changes all rows of the catalog in the same way. It cannot change one vendor or one item.
 - One person works at each station. There are no other limits on people.
 - No freight cost and no limit on trucks.
 - No partial shipments.
@@ -910,7 +971,7 @@ The order of the owner did not settle these points.
 61. If MRP refuses the item data, an omitted warm-up is 120 days. The run or the check then gives the complete list of problems.
 62. The check gives every other error of the data as one entry with the code `start_data`.
 63. If the first third of the simulated days has no sale, the check gives a warning.
-64. `GET /api/simulation/setting` has the field `available`. It is false for a setting that a start still refuses.
+64. `GET /api/simulation/setting` has the field `available`. It is true for each setting now. A later setting can be false until a start accepts it.
 65. If MRP refuses the plan of an extra day only for the changed data of a case, the case does not fail. The extra days of its trials end there, as in decision 50.
 66. The chain of lead times leaves out a source that starts after the range of the counted plans. So the extra days do not change its length.
 
@@ -943,3 +1004,13 @@ The order of the owner did not settle these points.
 85. A canceled order gives its booked hours back. A job that lost all its units after work keeps them, as each finished job.
 86. A job that starts with fewer units starts a whole number, also of an item in kilograms. In millionths, 100 kg with too few parts became 97.087379 kg, then 2.827787, 0.082363 and so on. Each of these orders needs a setup and a purchase.
 87. If nothing is left of a part, the order ends, also if its need for one millionth rounds to 0.
+
+### Conditions and sales that become known later
+
+88. After each plan, an unknown sale that is due before the next one becomes a need without a supply. It has the last place in the order of the needs. So the loop needs no own rule for it.
+89. A line that shipped in part follows the rule of its open units. While it is unknown, its shipped units consume no forecast either.
+90. The scheduler knows only whole seconds. It multiplies the stored whole seconds and rounds up. If the stored setup time has a fraction of a second, the result can be one second longer than with a changed catalog.
+91. `setup_time` also changes the setup part of the lead time that MRP calculates from the rates of a route. The fixed lead time of a made item stays.
+92. A percent of 0 gives no warning, because the user knows that it changes nothing.
+93. The warnings do not name the condition. The variants of an event can make several conditions from one entry.
+94. A sale of 5 kg stays a whole number of kilograms after a change of the sales quantity. The order says that a whole quantity stays whole. So the unit type decides only for quantities with a fraction, and an item with whole units has none.

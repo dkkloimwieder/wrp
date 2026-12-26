@@ -6,6 +6,9 @@ use std::collections::BTreeSet;
 
 use mrp_core::fixture::SnapshotBuilder;
 use mrp_core::{NodeKey, PlanningSnapshot, PoolNodeKey};
+use sim_core::conditions::apply;
+use sim_core::input::{PlanningInputs, SalesDetails};
+use sim_core::settings::{Change, Condition};
 use sim_core::warm_up::longest_chain;
 
 fn chain(snapshot: &PlanningSnapshot, sold: &[&PoolNodeKey]) -> u32 {
@@ -87,6 +90,29 @@ fn working_days_goods_processing_and_the_preferred_source_count() {
     assert_eq!(days(data, &chains.frame), 28 + 7);
     data.sources[frame.unwrap()].priority = 3;
     assert_eq!(days(data, &chains.frame), 28);
+}
+
+#[test]
+fn a_slow_condition_makes_the_chain_longer() {
+    let chains = pump(20);
+    let of = |condition: &Condition| {
+        let details = SalesDetails::default();
+        let mut inputs = PlanningInputs::new(chains.snapshot.clone(), &details, vec![]).unwrap();
+        apply(&mut inputs, condition, 1).unwrap();
+        chain(&inputs.snapshot, &[&chains.pump])
+    };
+    let stored = Condition::new("stored data");
+    assert_eq!(of(&stored), 20 + 3 + 5 + 2);
+    let suppliers = Condition {
+        supplier_lead_time_days: Some(Change::Percent(50.into())),
+        ..stored.clone()
+    };
+    assert_eq!(of(&suppliers), 30 + 3 + 5 + 2);
+    let transfers = Condition {
+        transfer_days: Some(Change::Set(14)),
+        ..suppliers
+    };
+    assert_eq!(of(&transfers), 30 + 14 + 5 + 2);
 }
 
 #[test]

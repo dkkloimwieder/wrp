@@ -91,6 +91,7 @@ fn every_event_type_keeps_its_own_value() {
         EventType::TransferDelay,
         EventType::PartUse,
         EventType::Scrap,
+        EventType::SalesQuantity,
     ]
     .map(|event| draw(TRIAL, event, &["PUMP", "EAST"], 1, 0).next_u64());
     assert_eq!(
@@ -102,9 +103,13 @@ fn every_event_type_keeps_its_own_value() {
             9_013_356_118_681_185_305,
             12_862_660_241_221_172_951,
             7_488_367_726_861_554_633,
-            14_069_082_758_041_621_768
+            14_069_082_758_041_621_768,
+            6_603_953_996_587_760_207
         ]
     );
+    // Two types with one number would repeat the values of each other.
+    let different: std::collections::BTreeSet<_> = values.iter().collect();
+    assert_eq!(different.len(), values.len());
 }
 
 #[test]
