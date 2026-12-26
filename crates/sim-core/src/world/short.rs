@@ -684,8 +684,12 @@ impl World {
             units >= Decimal::ZERO && lost >= Decimal::ZERO,
             "{id:?} has fewer than {units} units"
         );
-        let started = |row: &JobOperation| row.status != OperationStatus::Waiting;
-        let last = job.operations.iter().rposition(started);
+        let started =
+            |row: &JobOperation| row.status != OperationStatus::Waiting || row.before_s != (0, 0);
+        // The parts from before the start also stay in the job.
+        let taken = job.lines.iter().filter(|line| !line.before.is_zero());
+        let taken = taken.map(|line| line.operation).max();
+        let last = job.operations.iter().rposition(started).max(taken);
         if lost > Decimal::ZERO {
             if let Some(last) = last {
                 // These units already passed an operation.

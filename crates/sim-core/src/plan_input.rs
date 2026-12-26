@@ -580,7 +580,7 @@ impl<'a> PlanInput<'a> {
             self.processing_days(&job.node),
         )?;
         row.start_qty = Some(job.units()).filter(|units| *units != job.quantity);
-        row.started = job.lines.iter().any(has_units);
+        row.started = job.started_before || job.lines.iter().any(has_units);
         row.wanted_date = job.wanted_date;
         row.start_date = Some(job.release_date);
         row.bom_id = self.source(&job.item_source_id)?.bom_id.clone();

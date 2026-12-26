@@ -642,19 +642,28 @@ impl<'a> Ledger<'a> {
             Ok(())
         };
         for (index, operation) in job.operations.iter().enumerate() {
-            if let OperationStatus::Done(run) = &operation.status {
-                let seconds = [(run.setup_s, run.run_s), operation.before_s];
-                for seconds in seconds {
+            let done = match &operation.status {
+                OperationStatus::Done(run) => (run.setup_s, run.run_s),
+                _ => (0, 0),
+            };
+            for seconds in [done, operation.before_s] {
+                if seconds != (0, 0) {
                     let cost = WorkCost::new(make, index, seconds)?.total()?;
                     add_share(cost, job.units_at(index))?;
                 }
             }
         }
         // A line without a need counts as taken, but no unit has a part of it.
-        for line in job.lines.iter().filter(|line| !line.units.is_zero()) {
+        for line in &job.lines {
+            let (parts, units) = if !line.units.is_zero() {
+                (add(line.needed, line.before)?, line.units)
+            } else if !line.before.is_zero() {
+                (line.before, job.units_at(line.operation))
+            } else {
+                continue;
+            };
             let place = self.basis.position(&line.node)?;
-            let units = add(line.needed, line.before)?;
-            add_share(times(units, self.standard(place))?, line.units)?;
+            add_share(times(parts, self.standard(place))?, units)?;
         }
         self.scrapped_value = add(self.scrapped_value, round_value(value))?;
         Ok(())

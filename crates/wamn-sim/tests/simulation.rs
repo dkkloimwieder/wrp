@@ -113,7 +113,7 @@ async fn one_call_runs_and_stores_a_complete_simulation(pool: PgPool) -> TestRes
     assert!(record.calculation_started_at > Some(record.started_at));
     assert!(record.seconds_per_replan > Some(Decimal::ZERO));
     let parts = record.start_data.as_ref().and_then(|data| data.as_object());
-    assert_eq!(parts.map(serde_json::Map::len), Some(4));
+    assert_eq!(parts.map(serde_json::Map::len), Some(5));
     assert_eq!(record.settings["timezone"], "America/New_York");
     assert_eq!(record.settings["counted_from"], "2026-01-08");
     assert_eq!(record.settings["end_date"], "2026-02-04");

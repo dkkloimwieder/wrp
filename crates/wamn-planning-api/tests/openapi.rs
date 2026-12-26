@@ -765,9 +765,13 @@ async fn simulation_answers_match_the_document(pool: PgPool) -> fake::TestResult
     let wrong = r#"{"start_date":"2026-01-05","days":0,"policies":[]}"#;
     api.call("POST", start, wrong, 422).await?;
     let fake = fake::keys(&api.pool).await.context("fixture")?;
-    sqlx::query(
-        "INSERT INTO production_execution (number, site_location_id, started_at)
-         SELECT 'E', id, now() FROM location WHERE site",
+    sqlx::raw_sql(
+        "INSERT INTO sched_setup_family (id, code, name) VALUES (uuidv7(), 'RED', 'Red');
+         INSERT INTO sched_resource_group (id, site_location_id, code, name)
+             SELECT uuidv7(), id, 'RED', 'Red' FROM location WHERE site ORDER BY id LIMIT 1;
+         INSERT INTO sched_setup_matrix (id, group_id, from_type, to_setup_family_id, setup_s)
+             SELECT uuidv7(), g.id, 'any', f.id, 60
+             FROM sched_resource_group g, sched_setup_family f WHERE g.code = 'RED'",
     )
     .execute(&api.pool)
     .await?;
@@ -781,7 +785,7 @@ async fn simulation_answers_match_the_document(pool: PgPool) -> fake::TestResult
         check(&api.doc, schema, &serde_json::from_str(example)?)?;
         api.call("POST", start, example, 422).await?;
     }
-    sqlx::query("DELETE FROM production_execution")
+    sqlx::query("DELETE FROM sched_setup_matrix")
         .execute(&api.pool)
         .await?;
 

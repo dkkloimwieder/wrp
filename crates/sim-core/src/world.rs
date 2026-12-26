@@ -217,6 +217,8 @@ pub struct Job {
     /// Receipt date for which somebody wanted the units, if it is before the planned one. Only
     /// an order from before the start has it.
     pub wanted_date: Option<NaiveDate>,
+    /// Whether somebody worked on the order or took parts for it before the start of the run.
+    pub started_before: bool,
     /// Hours that MRP booked for each operation, which never change. A late lot has no
     /// days. Absent if MRP planned the lot without hours.
     pub booked: Option<Vec<BookedOperation>>,
@@ -260,9 +262,10 @@ pub struct JobOperation {
     pub status: OperationStatus,
     /// Units that this operation lost.
     pub scrapped: Decimal,
-    /// Units of the job that this operation finished before the start of the run.
+    /// Units of the job that need no work of this operation, because it finished or skipped
+    /// them before the start of the run.
     pub done_qty: Decimal,
-    /// Seconds of setup and run for these units at the rates of the route.
+    /// Seconds of setup and run that it worked before the start, at the rates of the route.
     pub before_s: (u64, u64),
 }
 
@@ -270,6 +273,19 @@ impl JobOperation {
     /// Returns how many of these units of the job the operation still works on.
     pub fn open_units(&self, units: Decimal) -> Decimal {
         (units - self.done_qty).max(Decimal::ZERO)
+    }
+
+    /// Whether these units of the job pass the operation without work.
+    ///
+    /// They finished it before the start, or somebody bypassed it.
+    pub(crate) fn is_passed(&self, units: Decimal) -> bool {
+        let worked = match &self.status {
+            OperationStatus::Waiting => false,
+            OperationStatus::Running(run) | OperationStatus::Done(run) => {
+                run.setup_s > 0 || run.run_s > 0
+            }
+        };
+        !worked && !self.done_qty.is_zero() && self.open_units(units).is_zero()
     }
 }
 
@@ -1208,6 +1224,7 @@ impl World {
                 release_date: row.release_date,
                 receipt_date: row.receipt_date,
                 wanted_date: None,
+                started_before: false,
                 booked: row.booked,
                 due_at: found(row.due_at, "due time of", lot),
                 operations,

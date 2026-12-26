@@ -84,7 +84,8 @@ async fn a_run_continues_the_open_orders(pool: PgPool) -> TestResult {
     .await?;
     sqlx::raw_sql(
         "UPDATE work_order_operation SET quantity = 5;
-         UPDATE work_order_operation_line l SET expected_quantity = 5 * b.quantity_per_unit
+         UPDATE work_order_operation_line l SET expected_quantity =
+                 5 * b.quantity_per_unit * (1 + b.scrap_allowance_rate)
              FROM bom_operation_line b WHERE b.id = l.bom_operation_line_id;
          UPDATE work_order_operation_line SET expected_quantity = 20
              WHERE bom_operation_line_id IS NULL;
@@ -166,7 +167,9 @@ async fn a_run_continues_the_open_orders(pool: PgPool) -> TestResult {
     assert!(first.lines.iter().all(|line| !line.taken));
     let taken: Vec<_> = second.lines.iter().map(|line| line.taken).collect();
     assert_eq!(taken, [true, true, false]);
-    assert!(second.lines[0].before > zero);
+    // The order took six units of both parts, but needs only 5.1 shells.
+    let before: Vec<_> = second.lines.iter().map(|line| line.before).collect();
+    assert_eq!(before, [Decimal::new(51, 1), 6.into(), zero]);
 
     let nodes = base.opening.transfers.iter();
     let mut moving: Vec<_> = nodes
@@ -241,8 +244,8 @@ async fn an_order_that_cannot_start_has_a_name_and_a_reason(pool: PgPool) -> Tes
                 DataProblemCode::OpenWorkOrders,
                 3,
                 "3 open work orders cannot start the simulation: W1 (it has no completion date), \
-                 W2 (its operation 20 is not the one of the BOM), W3 (all operations are \
-                 finished. Post the units or close the order)."
+                 W2 (its operation 20 is not the one of the BOM), W3 (no operation is \
+                 open. Post the units or close the order)."
             ),
             (
                 DataProblemCode::OpenTransferOrders,
@@ -270,5 +273,76 @@ async fn an_order_that_cannot_start_has_a_name_and_a_reason(pool: PgPool) -> Tes
         warnings.iter().any(|text| text.contains("W4")),
         "{warnings:?}"
     );
+    Ok(())
+}
+
+// The simulation makes a job with the values of the BOM, so it must see each other value.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_order_with_its_own_values_has_a_name_and_a_reason(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let orders = planned(&pool, f.pump, 6).await?;
+    for (order, number) in orders.iter().zip(["W1", "W2", "W3", "W4", "W5", "W6"]) {
+        converted(&pool, *order, number).await?;
+    }
+    sqlx::raw_sql(
+        "CREATE TEMPORARY TABLE steps AS
+             SELECT o.id, w.number, o.line_number FROM work_order_operation o
+             JOIN work_order w ON w.id = o.work_order_id;
+         UPDATE work_order_operation o SET run_rate = run_rate / 4 FROM steps s
+             WHERE s.id = o.id AND s.number = 'W1' AND s.line_number = 20;
+         UPDATE work_order_operation o SET setup_time = NULL FROM steps s
+             WHERE s.id = o.id AND s.number = 'W2' AND s.line_number = 10;
+         UPDATE work_order_operation o SET work_center_id =
+                 (SELECT id FROM work_center WHERE number = 'test-press')
+             FROM steps s WHERE s.id = o.id AND s.number = 'W3' AND s.line_number = 10;
+         UPDATE work_order_operation_line l SET expected_quantity = 1
+             FROM steps s, item i WHERE s.id = l.work_order_operation_id AND i.id = l.item_id
+               AND s.number = 'W4' AND i.number = 'test-motor';
+         DELETE FROM work_order_operation_line l USING steps s
+             WHERE s.id = l.work_order_operation_id AND s.number = 'W5';
+         DELETE FROM work_order_operation o USING steps s WHERE s.id = o.id AND s.number = 'W5';
+         -- This order can start. Its last operation is bypassed.
+         UPDATE work_order_operation o SET status_id = c.id
+             FROM steps s, work_order_operation_status c
+             WHERE s.id = o.id AND s.number = 'W6' AND s.line_number = 20 AND c.code = 'bypassed';
+         DROP TABLE steps;",
+    )
+    .execute(&pool)
+    .await?;
+    let complete = prepare(&pool, short()).await?;
+    let error = start_data(&pool, &complete).await;
+    let error = error.err().ok_or("it starts")?;
+    let messages: Vec<_> = error
+        .data_problems()
+        .iter()
+        .map(|row| &*row.message)
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "5 open work orders cannot start the simulation: W1 (its operation 20 has another run \
+             rate than the BOM), W2 (its operation 10 has another setup time than the BOM), W3 \
+             (its operation 10 has another work center than the BOM), W4 (its part test-motor has \
+             another need than in the BOM), W5 (it has no operations)."
+        ]
+    );
+    sqlx::query(
+        "UPDATE work_order SET status_id = (SELECT id FROM work_order_status WHERE code = 'closed')
+         WHERE number <> 'W6'",
+    )
+    .execute(&pool)
+    .await?;
+    let data = start_data(&pool, &complete).await?;
+    let jobs = &data.bases[0].opening.jobs;
+    let [(_, job)] = &jobs[..] else {
+        return Err("not one job".into());
+    };
+    assert!(job.operations.iter().all(|row| row.before_s == (0, 0)));
+    assert_eq!(job.operations[1].open_units(job.units()), Decimal::ZERO);
+    start_run(&pool, short().into())
+        .await?
+        .complete(|_| {})
+        .await?;
     Ok(())
 }

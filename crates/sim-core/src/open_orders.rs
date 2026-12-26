@@ -10,7 +10,7 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use mrp_core::{
     ExtKey, ItemSource, NodeKey, OrderType, PlanningSnapshot, PoolNodeKey, SourceType,
-    SupplyOccurrence, SupplyType, qty,
+    SupplyOccurrence, SupplyType, qty, sources_for,
 };
 use rust_decimal::Decimal;
 use sched_core::SchedTime;
@@ -30,7 +30,9 @@ pub struct WorkProgress {
     pub bom_revision_id: Option<ExtKey>,
     /// Date on which the order must be complete, if it has one.
     pub due_date: Option<NaiveDate>,
-    /// Operations in route order. Empty means the route and the parts of the BOM.
+    /// Base units started, also those that are built or lost.
+    pub start_qty: Decimal,
+    /// Operations in route order.
     pub operations: Vec<OperationProgress>,
     /// Parts of all operations.
     pub parts: Vec<PartProgress>,
@@ -43,8 +45,12 @@ pub struct OperationProgress {
     pub line_number: i32,
     /// Operation of the BOM, if known.
     pub bom_operation_id: Option<ExtKey>,
-    /// Base units that the operation still works on. Zero means that it is finished.
+    /// Base units that the operation still works on. Zero means that it is over.
     pub open_qty: Decimal,
+    /// Whether it is over without work, because somebody bypassed or canceled it.
+    pub skipped: bool,
+    /// What the order has in another way than the BOM, for example its run rate.
+    pub difference: Option<String>,
 }
 
 /// One part of an open work order.
@@ -60,8 +66,12 @@ pub struct PartProgress {
     pub bom_operation_line_id: Option<ExtKey>,
     /// Date on which the order needs the part.
     pub need_date: NaiveDate,
-    /// Base units that the order still takes. Zero means that it has the part.
+    /// Base units that the order still takes.
     pub open_qty: Decimal,
+    /// Base units that the order took.
+    pub used_qty: Decimal,
+    /// Base units for all units started.
+    pub total_qty: Decimal,
 }
 
 /// An order from before the start that the simulation cannot use.
@@ -125,7 +135,6 @@ impl PlanningInputs {
         let (mut transfers, mut ordered, mut jobs) = (Vec::new(), Vec::new(), Vec::new());
         let mut faults = Vec::new();
         for row in &orders {
-            let firm = WorkProgress::default();
             let key = row.durable_key.clone();
             let result = match (row.supply_type, row.firm_planned_order_type) {
                 (SupplyType::TransferInTransit, _) => {
@@ -138,7 +147,13 @@ impl PlanningInputs {
                     found.map(|order| ordered.push((key, order)))
                 }
                 _ => {
-                    let found = loader.job(row, progress.get(&row.id).unwrap_or(&firm))?;
+                    let order = progress.get(&row.id);
+                    let known = order.is_some_and(|order| !order.operations.is_empty());
+                    let found = if row.supply_type == SupplyType::WorkOrder && !known {
+                        Err("it has no operations".to_owned())
+                    } else {
+                        loader.job(row, order)?
+                    };
                     found.map(|order| jobs.push((key, order)))
                 }
             };
@@ -158,24 +173,27 @@ impl PlanningInputs {
 }
 
 impl<'a> Loader<'a> {
-    fn sources(&self, item: &ExtKey, site: &ExtKey) -> impl Iterator<Item = &'a ItemSource> {
-        let (item, site) = (item.clone(), site.clone());
-        let mut rows: Vec<_> = self
-            .snapshot
-            .sources
-            .iter()
-            .filter(|row| row.active && row.item_id == item && row.site_location_id == site)
+    // The preferred one of the sources that fit, with the rule of the planners for its dates.
+    fn source(
+        &self,
+        item: &ExtKey,
+        site: &ExtKey,
+        fits: impl Fn(&ItemSource) -> bool,
+    ) -> Option<&'a ItemSource> {
+        let rows = self.snapshot.sources.iter();
+        let rows: Vec<_> = rows
+            .filter(|row| row.item_id == *item && row.site_location_id == *site && fits(row))
             .collect();
-        rows.sort_by_key(|row| (row.priority, &row.id));
-        rows.into_iter()
+        let (_, valid) = sources_for(&rows, self.snapshot.snapshot_date, self.snapshot);
+        valid.into_iter().min_by_key(|row| (row.priority, &row.id))
     }
 
     // The source gives the cost of the goods and the origin.
     fn lane(&self, row: &SupplyOccurrence) -> Result<(ExtKey, ExtKey), String> {
         let origin = row.src_site_location_id.clone();
         let origin = origin.ok_or_else(|| "it has no origin site".to_owned())?;
-        let mut sources = self.sources(&row.node.item_id, &row.node.site_location_id);
-        let source = sources.find(|source| {
+        let (item, site) = (&row.node.item_id, &row.node.site_location_id);
+        let source = self.source(item, site, |source| {
             source.source_type == SourceType::Transfer
                 && source.src_site_location_id.as_ref() == Some(&origin)
         });
@@ -234,16 +252,21 @@ impl<'a> Loader<'a> {
             }))
     }
 
-    fn job(&self, row: &SupplyOccurrence, order: &WorkProgress) -> Loaded<Job> {
+    // A firm planned order has no progress. It gets the operations and the parts of the BOM.
+    fn job(&self, row: &SupplyOccurrence, order: Option<&WorkProgress>) -> Loaded<Job> {
+        let firm = WorkProgress::default();
+        let order = order.unwrap_or(&firm);
         let Some(receipt_date) = row.fixed_receipt_date else {
             return Ok(Err("it has no completion date".into()));
         };
         let node = &row.node;
-        let makes = self.sources(&node.item_id, &node.site_location_id);
-        let mut makes = makes.filter(|source| source.source_type == SourceType::Make);
-        let source = makes.find(|source| match &row.item_source_id {
-            Some(id) => source.id == *id,
-            None => row.bom_id.is_none() || source.bom_id == row.bom_id,
+        let source = self.source(&node.item_id, &node.site_location_id, |source| {
+            source.source_type == SourceType::Make
+                && source.bom_revision_id.is_some()
+                && match &row.item_source_id {
+                    Some(id) => source.id == *id,
+                    None => row.bom_id.is_none() || source.bom_id == row.bom_id,
+                }
         });
         let Some((source, revision)) = source.and_then(|s| Some((s, s.bom_revision_id.as_ref()?)))
         else {
@@ -269,38 +292,50 @@ impl<'a> Loader<'a> {
         let good = row.remaining_qty;
         let total = good + row.received_qty;
         let started = row.start_qty.unwrap_or(total);
-        let units = if started == total {
+        let exact = if started == total {
             good
         } else {
-            let units = qty::ceil_ratio(good, started, total)?;
-            if whole(&node.item_id) {
-                units.ceil()
-            } else {
-                units
-            }
+            qty::ceil_ratio(good, started, total)?
         };
+        let units = if whole(&node.item_id) {
+            exact.ceil()
+        } else {
+            exact
+        };
+        let is_firm = order.operations.is_empty();
         let done = |index: usize| {
             let row = order.operations.get(index);
             row.map_or(Decimal::ZERO, |row| {
                 (units - row.open_qty).max(Decimal::ZERO)
             })
         };
-        if !order.operations.is_empty() {
+        if !is_firm {
+            let mut last = None;
             for (index, step) in order.operations.iter().enumerate() {
+                let number = step.line_number;
                 let same = route.get(index).is_some_and(|known| {
                     let id = step.bom_operation_id.as_ref();
                     id.is_some_and(|id| known.op_id.0 == id.0)
                 });
                 if !same {
                     return Ok(Err(format!(
-                        "its operation {} is not the one of the BOM",
-                        step.line_number
+                        "its operation {number} is not the one of the BOM"
                     )));
                 }
-                if index > 0 && done(index) > done(index - 1) {
+                if step.skipped {
+                    continue;
+                }
+                if let Some(difference) = &step.difference {
                     return Ok(Err(format!(
-                        "its operation {} is ahead of the one before it",
-                        step.line_number
+                        "its operation {number} has {difference} than the BOM"
+                    )));
+                }
+                if last
+                    .replace(done(index))
+                    .is_some_and(|last| done(index) > last)
+                {
+                    return Ok(Err(format!(
+                        "its operation {number} is ahead of the one before it"
                     )));
                 }
             }
@@ -309,10 +344,13 @@ impl<'a> Loader<'a> {
             }
             if order.operations.iter().all(|row| row.open_qty.is_zero()) {
                 return Ok(Err(
-                    "all operations are finished. Post the units or close the order".into(),
+                    "no operation is open. Post the units or close the order".into(),
                 ));
             }
         }
+        // Earlier operations are over. The next one takes what they did not take.
+        let first = (0..order.operations.len()).find(|index| done(*index) < units);
+        let first = first.unwrap_or(0);
         let release_date = row
             .start_date
             .unwrap_or_else(|| self.factory.clock.start_date());
@@ -331,27 +369,48 @@ impl<'a> Loader<'a> {
                 )
             });
             let part = place.and_then(|place| parts.get_mut(place)?.take());
-            if part.is_none() && !order.operations.is_empty() {
-                let names = &self.factory.names.items;
-                let name = names.get(leaf.item).map_or(leaf.item.0.as_str(), |n| n);
+            let names = &self.factory.names.items;
+            let name = names.get(leaf.item).map_or(leaf.item.0.as_str(), |n| n);
+            if part.is_none() && !is_firm {
                 return Ok(Err(format!("it does not have the part {name} of the BOM")));
             }
             let path: Vec<Arc<str>> = leaf.lines.iter().map(|id| self.line_key(id)).collect();
             let part_use = self.shop.part_use(&source.id, &path)?;
             let planned = part_use.need(units, whole(leaf.item))?;
             let needed = part.map_or(planned, |part| part.open_qty);
+            let mut before = Decimal::ZERO;
+            if let Some(part) = part {
+                let total = part_use.need(order.start_qty, whole(leaf.item))?;
+                let own = if whole(leaf.item) {
+                    part.total_qty.ceil()
+                } else {
+                    part.total_qty
+                };
+                // The quantity of a line can have fewer decimal places than the BOM.
+                let limit = (total / Decimal::ONE_THOUSAND).max(Decimal::new(2, 6));
+                if !needed.is_zero() && (own - total).abs() > limit {
+                    return Ok(Err(format!(
+                        "its part {name} has another need than in the BOM"
+                    )));
+                }
+                // The built and the lost units used their parts first.
+                let left = part.used_qty - (total - planned).max(Decimal::ZERO);
+                before = left.min(planned - needed).max(Decimal::ZERO);
+            }
             let own = PoolNodeKey {
                 item_id: leaf.item.clone(),
                 ..node.clone()
             };
             lines.push(JobLine {
                 node: Arc::new(part.map_or(own, |part| part.node.clone())),
-                operation: part.map_or(leaf.operation, |part| part.operation),
+                operation: part
+                    .map_or(leaf.operation, |part| part.operation)
+                    .max(first),
                 path,
                 need_date: part.map_or(release_date, |part| part.need_date),
                 planned: planned.max(needed),
                 needed,
-                before: (planned - needed).max(Decimal::ZERO),
+                before,
                 units: if needed.is_zero() {
                     units
                 } else {
@@ -370,9 +429,16 @@ impl<'a> Loader<'a> {
         let mut operations = Vec::with_capacity(route.len());
         for (index, step) in route.iter().enumerate() {
             let done_qty = done(index);
+            // The rest of a unit that is rounded up is no work of the past.
             let mut before = step.clone();
-            before.remaining_qty = done_qty;
-            let status = if units > Decimal::ZERO && done_qty >= units {
+            before.remaining_qty = order
+                .operations
+                .get(index)
+                .filter(|row| !row.skipped)
+                .map_or(Decimal::ZERO, |row| {
+                    (exact - row.open_qty).max(Decimal::ZERO)
+                });
+            let status = if index < first {
                 OperationStatus::Done(OperationRun {
                     station: None,
                     start_at: SchedTime(0),
@@ -386,13 +452,13 @@ impl<'a> Loader<'a> {
                 OperationStatus::Waiting
             };
             operations.push(JobOperation {
-                before_s: if done_qty.is_zero() {
+                before_s: if before.remaining_qty.is_zero() {
                     (0, 0)
                 } else {
                     let run_s = sched_core::run_s(&row.durable_key, &before, Decimal::ONE)?;
                     // An operation in progress makes its setup again.
-                    let is_done = status != OperationStatus::Waiting;
-                    (if is_done { step.base_setup_s } else { 0 }, run_s)
+                    let is_over = done_qty >= units;
+                    (if is_over { step.base_setup_s } else { 0 }, run_s)
                 },
                 done_qty,
                 status,
@@ -411,6 +477,7 @@ impl<'a> Loader<'a> {
             release_date,
             receipt_date,
             wanted_date: row.wanted_date,
+            started_before: row.started,
             booked: None,
             due_at: self
                 .factory
@@ -449,8 +516,10 @@ impl<'a> Loader<'a> {
                     item_id: item.clone(),
                     site_location_id: bom.site_location_id.clone(),
                 };
-                let mut sources = self.sources(&node.item_id, &node.site_location_id);
-                let next = sources.find_map(|row| row.bom_revision_id.as_ref());
+                let next = self.source(&node.item_id, &node.site_location_id, |row| {
+                    row.source_type == SourceType::Make && row.bom_revision_id.is_some()
+                });
+                let next = next.and_then(|row| row.bom_revision_id.as_ref());
                 let next = next.ok_or_else(|| "a phantom of its BOM has no BOM".to_owned())?;
                 self.leaves(next, Some(operation), path, leaves)?;
             } else {

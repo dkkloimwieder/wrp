@@ -1,5 +1,6 @@
 //! Fast lookups of routes, stations and BOM lines for the planner inputs.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
@@ -9,8 +10,8 @@ use mrp_core::{ExtKey, PoolNodeKey, SourceType};
 use rust_decimal::Decimal;
 use sched_core::keys::quantity_text;
 use sched_core::{
-    Resource, ResourceSelector, SchedOperation, SchedTime, SiteWorkingDay, TimeInterval, project,
-    run_s,
+    Resource, ResourceSelector, RunDuration, SchedOperation, SchedTime, SiteWorkingDay,
+    TimeInterval, project, run_s,
 };
 
 use crate::engine::PartUse;
@@ -18,6 +19,56 @@ use crate::input::{FactoryData, PlanningInputs};
 use crate::stock::{add, multiply, subtract};
 use crate::world::{Job, OperationStatus};
 use crate::{SimError, error};
+
+/// Returns the operations of a job without the work of those that its units pass.
+///
+/// As in the scheduler of the database, the passive times are those of the operations with
+/// work: the time after one of them and the time before the next one.
+pub(crate) fn job_route<'a>(route: &'a [SchedOperation], job: &Job) -> Cow<'a, [SchedOperation]> {
+    let units = job.units();
+    if !job.operations.iter().any(|row| row.is_passed(units)) {
+        return Cow::Borrowed(route);
+    }
+    let mut route = route.to_vec();
+    let mut after = None;
+    for (step, row) in route.iter_mut().zip(&job.operations) {
+        if row.is_passed(units) {
+            step.base_setup_s = 0;
+            step.run_duration = RunDuration::FixedSeconds(0);
+            step.queue_s = 0;
+            (step.move_s, step.wait_s) = after.unwrap_or_default();
+        } else {
+            if after.is_none() {
+                step.queue_s = 0;
+            }
+            after = Some((step.move_s, step.wait_s));
+        }
+    }
+    // Only the last of these operations in a row keeps the passive time.
+    let passed: Vec<_> = job
+        .operations
+        .iter()
+        .map(|row| row.is_passed(units))
+        .collect();
+    for index in 1..route.len().min(passed.len()) {
+        if passed[index] {
+            (route[index - 1].move_s, route[index - 1].wait_s) = (0, 0);
+        }
+    }
+    Cow::Owned(route)
+}
+
+/// Returns the passive seconds before an operation. Absent if the sum is too large.
+pub(crate) fn lag_s(route: &[SchedOperation], operation: usize) -> Option<u64> {
+    let before = operation
+        .checked_sub(1)
+        .and_then(|before| route.get(before));
+    let (after, to) = (
+        before?.move_s.checked_add(before?.wait_s)?,
+        route.get(operation)?,
+    );
+    after.checked_add(to.queue_s)
+}
 
 // Seconds of a tenth of an hour.
 const TENTH_S: u64 = 360;
@@ -388,11 +439,9 @@ impl<'a> Shop<'a> {
 
     // Adds the passive time between two operations.
     fn after(&self, job: &Job, operation: usize, end: SchedTime) -> Result<SchedTime, SimError> {
-        let from = self.step(&job.bom_revision_id, operation - 1)?;
-        let to = self.step(&job.bom_revision_id, operation)?;
-        [from.move_s, from.wait_s, to.queue_s]
-            .into_iter()
-            .try_fold(end.0, i64::checked_add_unsigned)
+        let route = job_route(self.route(&job.bom_revision_id)?, job);
+        lag_s(&route, operation)
+            .and_then(|lag| end.0.checked_add_unsigned(lag))
             .map(SchedTime)
             .ok_or_else(|| error::outside_clock(format!("operation {operation} of a job")))
     }
@@ -402,6 +451,7 @@ impl<'a> Shop<'a> {
     /// Work that finds no open time ends with the clock.
     pub(crate) fn earliest_end(&self, job: &Job, now: SchedTime) -> Result<SchedTime, SimError> {
         let mut end = now;
+        let route = job_route(self.route(&job.bom_revision_id)?, job);
         for (index, operation) in job.operations.iter().enumerate() {
             end = match &operation.status {
                 OperationStatus::Running(run) | OperationStatus::Done(run) => run.end_at,
@@ -411,7 +461,11 @@ impl<'a> Shop<'a> {
                     } else {
                         self.after(job, index, end)?.max(now)
                     };
-                    let mut step = self.step(&job.bom_revision_id, index)?.clone();
+                    // The route has a step for each operation of the job.
+                    let mut step = match route.get(index) {
+                        Some(step) => step.clone(),
+                        None => self.step(&job.bom_revision_id, index)?.clone(),
+                    };
                     step.remaining_qty = operation.open_units(job.units());
                     self.first_end(&step, start)?
                 }

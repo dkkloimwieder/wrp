@@ -398,14 +398,21 @@ The simulation starts with the open orders of the database or of the data set. T
 
 - A work order has only the units that are left: the good units without the built units, and the same part of the units started without the lost units. Its parts are the open needs that MRP calculates.
 - An operation without open units is finished. An operation in progress makes its setup again and then only its open units.
-- The parts that the order took and the work that it finished are in the opening value at standard cost.
+- A bypassed or canceled operation needs no work and has no value. As in the finite scheduler, the order goes on without it and without its passive times.
+- If a loss leaves only units that an operation finished before the start, this operation needs no setup and no run.
+- The parts that the order took for the units that are left and the work on them are in the opening value at standard cost. If the order loses all its units, this value is a loss.
 - Goods in transit arrive on the delivery date. Goods past this date arrive on the start date. The value is the standard cost.
 - The units of a transfer that did not leave yet are a released transfer with its dispatch date.
 - A firm planned order starts as a released order with all parts and operations of the BOM. An early start of it has no limit of days.
 - The simulation does not keep reservations. The reserved units are free. One warning gives the number of the firm planned orders and of the reservations.
 - A work order that has all its good units starts no job. A warning names it.
 
-An open order needs the same operations and the same parts as the BOM of the make source. A transfer needs an active transfer source of its item. The error names each other order with its reason.
+An open work order needs an operation, and the simulation calculates with the values of the BOM. So these values of the order must be those of the BOM of the make source:
+
+- The operations with their work centers, setup times and run rates. An operation without a setup time and a run rate gets those of the BOM. The order must not have its own scheduling values.
+- The parts with their need for all units started. A difference of up to 0.1 percent is possible, because a line can be rounded.
+
+A transfer needs a transfer source of its item. As in MRP, a source counts only if it is valid on the start date. If none is, the first later one counts. The error names each other order with its reason.
 The extraction of MRP checks the orders first, so an error of MRP can come before these reasons.
 
 ### Generated orders

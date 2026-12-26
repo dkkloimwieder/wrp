@@ -86,9 +86,13 @@ async fn a_start_that_is_not_possible_names_the_reason(pool: PgPool) -> TestResu
     drop(running);
 
     keys(&pool).await?;
-    sqlx::query(
-        "INSERT INTO production_execution (number, site_location_id, started_at)
-         SELECT 'one', id, now() FROM location WHERE site",
+    sqlx::raw_sql(
+        "INSERT INTO sched_setup_family (id, code, name) VALUES (uuidv7(), 'RED', 'Red');
+         INSERT INTO sched_resource_group (id, site_location_id, code, name)
+             SELECT uuidv7(), id, 'RED', 'Red' FROM location WHERE site ORDER BY id LIMIT 1;
+         INSERT INTO sched_setup_matrix (id, group_id, from_type, to_setup_family_id, setup_s)
+             SELECT uuidv7(), g.id, 'any', f.id, 60
+             FROM sched_resource_group g, sched_setup_family f WHERE g.code = 'RED'",
     )
     .execute(&pool)
     .await?;
@@ -96,7 +100,7 @@ async fn a_start_that_is_not_possible_names_the_reason(pool: PgPool) -> TestResu
     assert_eq!(
         message,
         "Error: The simulation cannot start.
-  The database has 1 running production execution. A simulation cannot start with this data.
+  The database has 1 row in the setup matrix. A simulation cannot start with this data.
 "
     );
     Ok(())

@@ -19,7 +19,7 @@ use crate::input::FactoryData;
 use crate::pegs::{cutoff, known_end, material_rows, transfer_ref};
 use crate::plan_input::PlanInput;
 use crate::settings::Policy;
-use crate::shop::Shop;
+use crate::shop::{Shop, job_route};
 use crate::world::{Job, OperationStatus, World};
 use crate::{SimError, error};
 
@@ -182,7 +182,7 @@ impl SchedInput<'_, '_> {
                 Times::Dates => None,
             };
             let durable_key = id.work_key();
-            let route = self.shop.route(&job.bom_revision_id)?;
+            let route = job_route(self.shop.route(&job.bom_revision_id)?, job);
             let mut operations = operations(&route[first..], job.units());
             for (step, own) in operations.iter_mut().zip(&job.operations[first..]) {
                 step.remaining_qty = own.open_units(job.units());

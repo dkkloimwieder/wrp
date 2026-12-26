@@ -45,6 +45,7 @@ use crate::ids::{JobId, NeedKey, PurchaseId, SaleId, SupplyKey, TransferId, Work
 use crate::random::Trial;
 use crate::release::ReleaseRule;
 use crate::settings::{self, EventKey, Events, LateVariant, SettingFault, StopVariant};
+use crate::shop::{job_route, lag_s};
 use crate::stations::{Schedule, ScheduledDispatch, StationStopList, begin, begin_random, resume};
 use crate::world::{
     Job, LossEffects, OperationRun, OperationStatus, PartNeeds, ProcessingLot, Purchase,
@@ -1489,7 +1490,9 @@ impl<'a, P: Planner> Engine<'a, P> {
         {
             self.checks.add(Check::Start(Place::Station(*index)));
         }
-        if let Some(random) = self.random.filter(|random| random.has_scrap()) {
+        // Nobody worked on units that only pass the operation, so none of them is lost there.
+        let works = !job.operations[operation].is_passed(job.units());
+        if let Some(random) = self.random.filter(|random| works && random.has_scrap()) {
             let key = self.order_key(&job.node, job.count)?;
             let lost = random.scrapped_at(key, job, operation)?.min(job.units());
             if lost > Decimal::ZERO {
@@ -1707,6 +1710,10 @@ impl<'a, P: Planner> Engine<'a, P> {
             }
         };
         let mut step = self.step(&revision, operation)?.clone();
+        if let WorkRef::Job(id) = work {
+            let route = self.routes[revision.0.as_str()];
+            step.clone_from(&job_route(route, &self.world.jobs()[&id])[operation]);
+        }
         let open = |jobs: &BTreeMap<JobId, Job>, units| match work {
             WorkRef::Job(id) => jobs[&id].operations[operation].open_units(units),
             WorkRef::Planned(_) => units,
@@ -1873,11 +1880,10 @@ impl<'a, P: Planner> Engine<'a, P> {
         let OperationStatus::Done(run) = &job.operations[before].status else {
             return Ok(None);
         };
-        let from = self.step(&job.bom_revision_id, before)?;
-        let to = self.step(&job.bom_revision_id, operation)?;
-        [from.move_s, from.wait_s, to.queue_s]
-            .into_iter()
-            .try_fold(run.end_at.0, i64::checked_add_unsigned)
+        self.step(&job.bom_revision_id, operation)?;
+        let route = self.routes[job.bom_revision_id.0.as_str()];
+        lag_s(&job_route(route, job), operation)
+            .and_then(|lag| run.end_at.0.checked_add_unsigned(lag))
             .map(|at| Some(SchedTime(at)))
             .ok_or_else(|| error::outside_clock(format!("operation {operation} of {id:?}")))
     }

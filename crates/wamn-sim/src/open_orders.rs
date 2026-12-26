@@ -18,8 +18,16 @@ pub(crate) struct OpenWork {
     pub(crate) warnings: Vec<String>,
 }
 
-/// ID, number, BOM revision, due date and whether no unit is left to make.
-type Order = (Uuid, String, Option<Uuid>, Option<NaiveDate>, bool);
+#[derive(sqlx::FromRow)]
+struct Order {
+    id: Uuid,
+    number: String,
+    bom_revision_id: Option<Uuid>,
+    due_date: Option<NaiveDate>,
+    start_qty: Decimal,
+    /// Whether no unit is left to make.
+    is_complete: bool,
+}
 
 #[derive(sqlx::FromRow)]
 struct Operation {
@@ -27,6 +35,8 @@ struct Operation {
     line_number: i32,
     bom_operation_id: Option<Uuid>,
     remaining: Decimal,
+    skipped: bool,
+    difference: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -40,6 +50,8 @@ struct Part {
     bom_operation_line_id: Option<Uuid>,
     need_date: NaiveDate,
     open_qty: Decimal,
+    used_qty: Decimal,
+    total_qty: Decimal,
 }
 
 fn key(id: Uuid) -> ExtKey {
@@ -58,28 +70,48 @@ pub(crate) async fn read(
 ) -> Result<OpenWork, Error> {
     let orders: Vec<Order> = sqlx::query_as(
         "SELECT w.id, w.number, w.bom_revision_id,
-                (w.required_completion_at AT TIME ZONE $1)::date, w.quantity <= w.built_quantity
-         FROM work_order w JOIN work_order_status s ON s.id = w.status_id WHERE s.open",
+                (w.required_completion_at AT TIME ZONE $1)::date AS due_date,
+                w.start_qty * u.conversion_rate AS start_qty,
+                w.quantity <= w.built_quantity AS is_complete
+         FROM work_order w JOIN work_order_status s ON s.id = w.status_id
+         JOIN unit_of_measure u ON u.id = w.uom_id WHERE s.open",
     )
     .bind(timezone)
     .fetch_all(&mut *db)
     .await?;
     let (mut progress, mut complete) = (BTreeMap::new(), Vec::new());
-    for (id, number, revision, due_date, is_complete) in orders {
-        if is_complete {
-            complete.push(number);
+    for row in orders {
+        if row.is_complete {
+            complete.push(row.number);
             continue;
         }
         let order = WorkProgress {
-            bom_revision_id: revision.map(key),
-            due_date,
+            bom_revision_id: row.bom_revision_id.map(key),
+            due_date: row.due_date,
+            start_qty: row.start_qty,
             ..WorkProgress::default()
         };
-        progress.insert(key(id), order);
+        progress.insert(key(row.id), order);
     }
     let operations: Vec<Operation> = sqlx::query_as(concat!(
         "WITH steps AS (
              SELECT o.work_order_id, o.line_number, o.bom_operation_id, os.open,
+                    NOT os.open AND os.code <> 'closed' AS skipped,
+                    -- An operation with neither value has the ones of the BOM. The scheduler
+                    -- cuts and rounds them in this way.
+                    CASE WHEN NOT os.open THEN NULL
+                         WHEN o.work_center_id <> b.work_center_id THEN 'another work center'
+                         WHEN num_nonnulls(o.setup_time, o.run_rate) > 0
+                              AND ceil(coalesce(o.setup_time, 0)) <> ceil(coalesce(b.setup_time, 0))
+                             THEN 'another setup time'
+                         WHEN num_nonnulls(o.setup_time, o.run_rate) > 0
+                              AND trunc(o.run_rate, 6) IS DISTINCT FROM trunc(b.run_rate, 6)
+                             THEN 'another run rate'
+                         WHEN EXISTS (SELECT FROM sched_work_order_operation_policy p
+                                      WHERE p.work_order_operation_id = o.id)
+                              OR EXISTS (SELECT FROM sched_work_order_operation_resource_req r
+                                         WHERE r.work_order_operation_id = o.id)
+                             THEN 'other scheduling values' END AS difference,
                     o.id AS work_operation_id, w.quantity, w.start_qty, w.built_quantity,
                     w.uom_id AS order_unit, i.uom_type_id, o.quantity AS target,
                     coalesce(o.uom_id, w.uom_id) AS unit,
@@ -88,6 +120,7 @@ pub(crate) async fn read(
              JOIN item i ON i.id = w.item_id
              JOIN work_order_operation o ON o.work_order_id = w.id
              JOIN work_order_operation_status os ON os.id = o.status_id
+             LEFT JOIN bom_operation b ON b.id = o.bom_operation_id
              CROSS JOIN LATERAL (
                  SELECT coalesce(sum(b.scrapped_quantity), 0) AS scrapped_before
                  FROM work_order_operation b
@@ -96,7 +129,7 @@ pub(crate) async fn read(
              WHERE ws.open AND w.quantity > w.built_quantity
          )",
         include_str!("../../wamn-mrp/src/extract/operation_progress.sql"),
-        "SELECT s.work_order_id, s.line_number, s.bom_operation_id,
+        "SELECT s.work_order_id, s.line_number, s.bom_operation_id, s.skipped, s.difference,
                 CASE WHEN s.open THEN coalesce(p.remaining, 0) ELSE 0 END AS remaining
          FROM steps s JOIN progress p USING (work_operation_id)
          ORDER BY s.work_order_id, s.line_number"
@@ -109,6 +142,8 @@ pub(crate) async fn read(
                 line_number: row.line_number,
                 bom_operation_id: row.bom_operation_id.map(key),
                 open_qty: row.remaining,
+                skipped: row.skipped,
+                difference: row.difference,
             });
         }
     }
@@ -116,7 +151,10 @@ pub(crate) async fn read(
         include_str!("../../wamn-mrp/src/extract/open_inputs.sql"),
         "SELECT o.work_order_id, o.place - 1 AS operation, i.number AS item, l.item_id,
                 w.site_location_id, l.demand_pool_id, l.bom_operation_line_id,
-                coalesce(n.need_date, $2::date) AS need_date, coalesce(n.quantity, 0) AS open_qty
+                coalesce(n.need_date, $2::date) AS need_date, coalesce(n.quantity, 0) AS open_qty,
+                l.consumed_quantity * u.conversion_rate AS used_qty,
+                coalesce(l.expected_quantity * (1 + l.scrap_allowance_rate), l.consumed_quantity)
+                    * u.conversion_rate AS total_qty
          FROM (SELECT o.id, o.work_order_id,
                       row_number() OVER (PARTITION BY o.work_order_id ORDER BY o.line_number) AS place
                FROM work_order_operation o) o
@@ -125,6 +163,7 @@ pub(crate) async fn read(
          JOIN work_order_operation_line l ON l.work_order_operation_id = o.id
          JOIN work_order_operation_line_type t ON t.id = l.type_id
          JOIN item i ON i.id = l.item_id
+         JOIN unit_of_measure u ON u.id = coalesce(l.uom_id, i.stock_uom_id)
          LEFT JOIN open_inputs n ON n.id = l.id
          WHERE ws.open AND w.quantity > w.built_quantity AND t.code = 'input'
          ORDER BY o.work_order_id, o.place, l.line_number"
@@ -146,6 +185,8 @@ pub(crate) async fn read(
                 bom_operation_line_id: row.bom_operation_line_id.map(key),
                 need_date: row.need_date,
                 open_qty: row.open_qty,
+                used_qty: row.used_qty,
+                total_qty: row.total_qty,
             });
         }
     }
