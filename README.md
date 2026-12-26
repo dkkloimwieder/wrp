@@ -1082,6 +1082,7 @@ curl -fsS "$api/simulation/$run_id/metric?metric=stock_value&by=day,policy&stat=
 curl -fsS "$api/simulation/$run_id/metric?metric=stock_value,missed_lines&by=policy,trial" | jq '.rows'
 curl -fsS "$api/simulation/$run_id/metric?metric=lines_due&by=item,late_class&policy=1&stat=mean,sum" | jq '.rows[:4]'
 curl -fsS "$api/simulation/$run_id/metric?metric=job_cost_difference&by=week,site&policy=1&stat=mean,p25,p75" | jq '.rows[:4]'
+curl -fsS "$api/simulation/$run_id/metric?metric=item_stock_quantity,item_stock_value&by=item,day&policy=1&day_to=2026-05-31&limit=4" | jq '.rows'
 curl -fsS "$api/simulation/$run_id/metric?metric=missed_lines&by=item&policy=2&base_policy=1&sort=-difference.missed_lines.mean" | jq '.rows[:4]'
 ```
 
@@ -1095,7 +1096,9 @@ curl -fsS "$api/simulation/$run_id/metric?metric=missed_lines&by=item&policy=2&b
 - With several conditions, for example several variants of an event, select one `condition` or put it into `by`. A run without them has only number 1 with the name `stored data`.
 - `failed` lists the selected policies and conditions without results. A missing row of a count means 0 only for the others.
 - A run that is not completed gives HTTP 409. Runs from before migration 0017 answer only by policy, condition, trial and work center, and the costs of supplied units also by item and site.
-- The stock history covers the items with the highest sales. Name up to 100 other items in the setting `stock_items`.
+- `item_stock_quantity` and `item_stock_value` have the stock of every item at every site by day and week, also of parts without sales. Select one `item` or put it into `by`. Runs from before migration 0024 have only the items with the highest sales, and only by week.
+- A run can store 40,000,000 values of this stock: items at sites * counted days * cases * trials. Above the limit, the check gives the error `too_many_values`, and the run cannot start.
+- The old setting `stock_items` has no effect. A start still accepts it.
 - `item_supply_cost`, `item_supply_standard_cost` and `item_supply_cost_difference` have the mean cost of every item for the whole run. A base needs `difference=of_statistics` for them.
 - You can delete sales orders after a run. The metrics then show the ID in place of the number.
 - `scrapped_value` and `reduced_orders` answer only by policy, condition and trial. A run from before migration 0021 has no value for them, and this does not mean zero.
@@ -1197,6 +1200,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0021](migrations/0021_scrap.sql) adds `scrapped_quantity` to work orders and their operations and `scrapped_value` and `reduced_orders` to `sim_result`. The function `open_part_need` gives the open need of a job after a loss.
 - [0022](migrations/0022_saved_stopped.sql) adds `saved_stopped` to `sched_run`.
 - [0023](migrations/0023_simulation_order_numbers.sql) adds the numbers of generated sales orders to `sim_line_result`.
+- [0024](migrations/0024_simulation_item_days.sql) creates `sim_item_daily` with the stock of every item at every site for each counted day of a simulation. New runs write it in place of the weekly `sim_item_stock`.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

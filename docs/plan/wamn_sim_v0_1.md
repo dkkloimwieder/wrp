@@ -69,7 +69,6 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | `stock_from` | `live`, `generated`, `none` | `generated` with generated orders, otherwise `live` |
 | `generated_orders` | object, only with `orders_from` `generated` | the values of the preset |
 | `generated_stock` | object, only with `stock_from` `generated` | the values below |
-| `stock_items` | list of at most 100 different item numbers. Their stock history comes first, see section 10. | empty |
 | `policies` | 1 to 50 | required |
 | `conditions` | list of entries with a name, see below | one condition with the stored data |
 | `event_variants` | see section 8 | no events |
@@ -105,7 +104,7 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 - `latest_start` puts the work with the earliest latest start first. This is the due time minus the remaining work of the job, counted in the normal opening hours of the stations. See section 4.4 of the scheduling document. Days that pass and repairs do not change the order of two waiting jobs. With `critical_ratio`, days alone can change it.
 - A run stores its `priority_policy`. Another default changes only new settings that name no rule.
 - The first policy is the base of the comparison.
-- Each number in `stock_items` must be the number of an item.
+- The old setting `stock_items` has no effect. A start accepts it, so old clients and copies of old runs still work.
 - `forecast_scenario` must name a scenario with at least one forecast row. Only `baseline` can have none.
 - The run stores the settings with a value for every default. It also stores the planning time zone, the first counted date and the end date.
   A later change of the system settings has no effect on the run.
@@ -818,18 +817,20 @@ So a reader can calculate a percentile of a day, a week, an item or a customer. 
 - All values of days, sites and items end at T. Only the result of a sales line also uses its shipment in the extra days.
 - The result of a shipped line is its days late. Zero means on time. The result of an open line is its days past the need date on the last extra day.
   The line also has the standard cost of one unit. An item without a source at the site has none, and the run then has a warning that names the lines.
-- A week starts on Monday. The stock of an item in a week is the average of the usable units in all pools over the counted seconds. The run also counts the seconds without a usable unit.
-- An item has a stock history at all its sites or at none. First come the items of `stock_items`. The items with counted sales follow, the highest value at standard cost first.
-  The first policy decides, and the choice stops at the first item that does not fit.
+- Each run has the stock of every item at every site for every counted day, also of parts without sales and of items without stock. An item without a source at a site cannot have stock there, so it has no row.
+- The run stores usable units * seconds in all pools for each day. It also counts the seconds without a usable unit. The average units of a day are its units * seconds divided by its seconds.
+- A week starts on Monday. The value of a week, of the run or of any other days is the sum of units * seconds of the counted days divided by their seconds. So it has no error from rounded days.
+- The stock values of all items at a site add up to the stock value of the site on each day. Two small differences stay: the ledger rounds each change of a value to ten places, and storage rounds the value of a site to six places.
 
 | Values | Most rows | Most values for all trials | If a run needs more |
 | --- | ---: | ---: | --- |
 | Days | 50,000 | 400,000 | no days and no sites |
 | Days of sites | 25,000 | 300,000 | no sites |
 | Sales lines | 100,000 | 4,000,000 | no lines |
-| Stock of items | 50,000 | 2,000,000 | fewer items |
+| Stock of items | no limit | 40,000,000 | no start |
 
-The run then stores a warning and all other results.
+Above the first three limits, the run stores a warning and all other results.
+The stock of items has items at sites * counted days * cases * trials values. For example, 500 items at one site with 180 days, 8 policies and 20 trials have 14,400,000 values. Above its limit, the check gives the error `too_many_values` with these numbers. A start without a check fails before its first trial.
 
 ### Metrics
 
@@ -837,6 +838,7 @@ A metric is one value that a chart can show, for example the stock value or the 
 Each metric has its dimensions, for example policy, trial, week and item. For each group, the reader first calculates one value for each trial. Then it calculates the statistics over these values.
 A station of two work centers stops only once. So stop hours of several work centers have no sum, and a request must separate them.
 The costs of completed jobs are sums over the days, so a day without a completed job has zero. The stock value and these costs also have the dimension site.
+The quantity and the value of the stock of an item have the dimensions day, week, item and site. A request for them must name one item or separate the rows by item. A run from before `sim_item_daily` has them only for some items and by week. A request by day is then an error with this reason.
 The costs of the supplied units of an item come from `sim_item_cost`, for all items and for the whole run. This table has only sums over all trials, so these metrics have only the mean. They leave out the difference of the parts, because it repeats those of lower levels. The differences of all items together are those of the jobs and of the received goods.
 Only by policy and trial, a value comes from `sim_result`, so it is equal to the report. With another dimension it comes from the tables for charts.
 For sales lines, day and week are those of the need date. For all other values they are calendar days.
@@ -880,11 +882,12 @@ Example: 95 lines on time and 5 late is better than 90 on time and 10 not shippe
 | `sim_daily` | One for each policy, condition and counted day: length of the day, average values and open late lines. Each value is an array of the trials |
 | `sim_site_daily` | One for each policy, condition, site and counted day: average stock value, costs of the completed jobs and shipped value as arrays of the trials |
 | `sim_line_result` | One for each policy, condition and counted sales line: standard cost of one unit, arrays of the days late and of the days past the need date of an open line |
-| `sim_item_stock` | One for each policy, condition, recorded item, site and week: average units and seconds without a unit as arrays of the trials |
+| `sim_item_daily` | One for each policy, condition, item and site: first counted day, seconds of each day, standard cost of one unit, and units * seconds and seconds without a unit as arrays. The arrays have all trials of the first day, then those of the second day |
+| `sim_item_stock` | Only for runs from before `sim_item_daily`: average units of some items for each week |
 
 The run cost of an item is its total cost, including the jobs without good units, divided by its good, bought and transferred units.
 Storage rounds each value half-up to six places. The sum of rounded values can differ in the last place.
-A condition is one entry of the world outside of a policy, for example a slower supplier. Each row of the seven result tables has the number of its condition. A run without conditions and without several variants of an event has one condition, with the number 1 and the name `stored data`.
+A condition is one entry of the world outside of a policy, for example a slower supplier. Each row of the result tables has the number of its condition. A run without conditions and without several variants of an event has one condition, with the number 1 and the name `stored data`.
 All result tables are empty until the run is completed. Then nobody can change their rows or the row of the run. The delete of the run also deletes them.
 `sim_line_result` has the IDs of the sales line, the order and the customer without a foreign key. So a planner can delete sales data after the run.
 For a generated order, it also has the numbers of the order and of the line, because no other table has them. For an order of the database they are null, because its number can change.
@@ -972,7 +975,6 @@ Ctrl-C during `run` cancels the run. After a cancel, also from another process, 
 - The calculated reorder point and the safety stock in days use the average of all sales of the simulated days, also of sales that no plan knows yet.
 - With `replan_days` above 1, a sale cannot take units that the plan assigned to a forecast before the next replan.
 - Unfinished work at T has no labor for its running operation yet.
-- The stock history covers items with sales and up to 100 chosen items, not all items.
 - In the extra days, sales that a user enters later are missing. The order book of a real factory is thinner far in the future, so its open lines can ship earlier than in reality.
 - A warm-up that is shorter than the longest chain of lead times gives results that depend on the start.
 

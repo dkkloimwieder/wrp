@@ -133,6 +133,8 @@ The repository separates planning, database access, and migrations.
   A condition changes the data in `sim-core/src/conditions.rs`: `apply` for the planner and the sales, `factory` for the shop floor. Change both if a setting is real and planned. The costs must keep the stored data.
   Count the schedules of a policy only with `RunSettings::plans`, and its MRP runs with `RunSettings::mrp_runs`. The totals and the progress count schedules. A replan that nobody calculates goes to `Progress::skip_replans`, so that the speed leaves it out.
 - `crates/sim-core/src/charts.rs` records the values of days, sites, sales lines and items for charts, one value for each trial. Never store a statistic over trials there. Only the counted days change these values, also if the factory works on after them.
+  Each run stores the stock of every item for every counted day. `sim_item_daily` has units * seconds, so a reader calculates each average without a rounded part. Do not store a week or a total.
+  `MAX_STOCK_VALUES` there is the only limit of this stock. A run above it cannot start.
   `crates/wamn-sim/src/metric.rs` is the registry of the metrics. A new metric is one entry there. Do not add an endpoint for a chart. Rebuild `docs/openapi.json` after a change.
   `crates/wamn-sim/src/metric/compare.rs` compares each metric with a base. If a missing group of a new metric means 0, add the metric to `Metric::is_sum`. A metric from `sim_result` is never a sum there.
   A new result that old runs do not have is an `Option` in `TrialValues` and a column that can be null. Never read it as 0.
@@ -181,6 +183,7 @@ The repository separates planning, database access, and migrations.
   `start_qty` never changes. The units in work are `start_qty - scrapped_quantity`.
 - `migrations/0022_saved_stopped.sql` adds `saved_stopped` to `sched_run`. It is true if the limit of the explanation left some large holders without saved values.
 - `migrations/0023_simulation_order_numbers.sql` adds the numbers of the order and of the line to `sim_line_result`. They are null for an order of the database.
+- `migrations/0024_simulation_item_days.sql` creates `sim_item_daily` with one row for each item, site and case. Its arrays have all counted days. Nobody writes `sim_item_stock` any more. It keeps the weekly rows of old runs, and the metrics still read them.
 
 ### Scheduling milestone 3
 
