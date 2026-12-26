@@ -369,6 +369,60 @@ fn row_04_a_late_purchase_from_before_the_start_causes_no_second_one() {
 }
 
 #[test]
+fn row_04_a_purchase_past_its_date_arrives_from_the_start_on_and_causes_no_second_one() {
+    let before = |days| date(0).checked_sub_days(chrono::Days::new(days));
+    for (days_late, processing, wanted) in [
+        (0, 0, None),
+        // Another purchase is faster than these goods, but the need already has them.
+        (4, 2, None),
+        (0, 2, before(5)),
+        (4, 2, before(5)),
+    ] {
+        let buyer = || {
+            let mut b = PlantBuilder::new(60);
+            let p = b.item("P");
+            b.catalog.buy(&p, 1);
+            b.processing(&p, processing);
+            (b, p)
+        };
+        let (mut b, p) = buyer();
+        b.catalog.po(&p, 4, 0);
+        let mut snapshot = b.catalog.build();
+        let row = &mut snapshot.supplies[0];
+        (row.fixed_receipt_date, row.wanted_date) = (before(3), wanted);
+        let first = wanted.or(before(3)).unwrap();
+        let inputs = PlanningInputs::new(snapshot, &SalesDetails::default(), vec![]);
+        let mut opening = inputs.unwrap().opening;
+        let purchase = &opening.purchases[0];
+        let dates = (purchase.promised_date, purchase.wanted_date);
+        assert_eq!(dates, (date(0), Some(first)));
+
+        opening.sales = vec![sale("1", &p, 4, 0)];
+        let events = (days_late > 0).then(|| {
+            random(&Events {
+                late_purchases: Some(LateVariant {
+                    percent: Decimal::ONE_HUNDRED,
+                    days: Range::normal(units(days_late), units(days_late)),
+                }),
+                ..Events::default()
+            })
+        });
+        let run = buyer().0.build(opening).run(&Options {
+            days: 10,
+            events: events.as_ref(),
+            ..Options::default()
+        });
+        let name = format!("{days_late} {processing} {wanted:?}");
+        for plan in &run.plans {
+            assert_eq!(plan.ordered(&p), units(0), "{name} at {:?}", plan.at);
+        }
+        // The days of the event count from the start date and not from the old date.
+        let usable = u32::try_from(days_late).unwrap() + processing;
+        assert_eq!(run.shipped(0), Some(hour(usable, 0)), "{name}");
+    }
+}
+
+#[test]
 fn an_ordered_transfer_keeps_its_identifier_and_its_dates_until_its_goods_come() {
     let mut b = PlantBuilder::new(60);
     let west = b.item("P");
@@ -951,7 +1005,6 @@ fn the_start_splits_master_data_and_the_state_of_the_factory() {
         assert!(error.is_invalid_start(), "{error}");
     };
     refused(&|s| s.supplies[0].fixed_receipt_date = None);
-    refused(&|s| s.snapshot_date = date(3));
     refused(&|s| s.supplies[0].supply_type = SupplyType::WorkOrder);
     refused(&|s| {
         s.opening_stock[0]

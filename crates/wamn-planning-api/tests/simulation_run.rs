@@ -422,11 +422,17 @@ async fn a_started_simulation_completes_with_real_numbers(pool: PgPool) -> TestR
 async fn faults_of_the_start_data_end_the_run_with_a_readable_text(pool: PgPool) -> TestResult {
     let factory = Factory::new(&pool, "UTC").await?;
     factory.demand().await?;
-    let order = factory.west.purchase_order("late").await?;
-    factory
+    let order = factory.west.purchase_order("open").await?;
+    let line = factory
         .west
-        .purchase_line(order, 1, factory.bolt, 3, 0, -1)
+        .purchase_line(order, 1, factory.bolt, 3, 0, 1)
         .await?;
+    sqlx::query(
+        "UPDATE purchase_order_line SET promised_at = NULL, requested_at = NULL WHERE id = $1",
+    )
+    .bind(line)
+    .execute(&pool)
+    .await?;
     sqlx::query("UPDATE item SET unit_cost = NULL WHERE id = $1")
         .bind(factory.wire)
         .execute(&pool)
@@ -435,8 +441,7 @@ async fn faults_of_the_start_data_end_the_run_with_a_readable_text(pool: PgPool)
     assert_eq!(run["status"], "failed");
     assert_eq!(
         run["error_message"],
-        "1 open purchase has no receipt date from 2026-01-05 on and never arrives: \
-         test-late-1 (2026-01-04). \
+        "1 open purchase has no receipt date and never arrives: test-open-1. \
          Purchased item test-wire at site test-east needs unit_cost. Used by: test-motor."
     );
     assert!(run["completed_at"].is_string());

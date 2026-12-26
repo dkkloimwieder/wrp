@@ -473,15 +473,11 @@ async fn the_start_check_counts_every_unsupported_order(pool: PgPool) -> TestRes
     // This line has nothing left to do.
     west.transfer_line(order, 3, f.motor, 2, 2, 2).await?;
     west.lot_stock("lot-1", f.shell, 2, 9).await?;
-    let late = west.purchase_order("late").await?;
-    west.purchase_line(late, 1, f.bolt, 3, 0, -1).await?;
-    let undated = west.purchase_line(late, 2, f.bolt, 3, 0, 5).await?;
-    sqlx::query(
-        "UPDATE purchase_order_line SET promised_at = NULL, requested_at = NULL WHERE id = $1",
-    )
-    .bind(undated)
-    .execute(&pool)
-    .await?;
+    let order = west.purchase_order("open").await?;
+    // Only the late one can arrive.
+    west.purchase_line(order, 1, f.bolt, 3, 0, -1).await?;
+    let undated = west.purchase_line(order, 2, f.bolt, 3, 0, 5).await?;
+    without_date(&pool, undated).await?;
 
     let error = refused(&pool).await?;
     assert_eq!(
@@ -491,14 +487,63 @@ async fn the_start_check_counts_every_unsupported_order(pool: PgPool) -> TestRes
             (DataProblemCode::FirmPlannedOrders, 1),
             (DataProblemCode::OpenTransferOrders, 2),
             (DataProblemCode::ExpiringStock, 1),
-            (DataProblemCode::UndatedPurchases, 2),
+            (DataProblemCode::UndatedPurchases, 1),
         ]
     );
     let last = error.data_problems().last().ok_or("no problem")?;
     assert_eq!(
         last.message,
-        "2 open purchases have no receipt date from 2026-01-05 on and never arrive: \
-             test-late-1 (2026-01-04), test-late-2 (no date)."
+        "1 open purchase has no receipt date and never arrives: test-open-2."
+    );
+    Ok(())
+}
+
+async fn without_date(pool: &PgPool, line: Uuid) -> TestResult {
+    sqlx::query(
+        "UPDATE purchase_order_line SET promised_at = NULL, requested_at = NULL WHERE id = $1",
+    )
+    .bind(line)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn late_purchases_arrive_on_the_start_date_with_a_warning(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let settings = two_policies();
+    let (_, warnings) = simulate(&pool, settings.clone()).await?;
+    let is_late = |text: &&String| text.contains("receipt date");
+    assert_eq!(warnings.iter().find(is_late), None);
+
+    // One line is late. Of the other one, only the first release is late.
+    let order = f.west.purchase_order("late").await?;
+    f.west.purchase_line(order, 1, f.bolt, 3, 1, -1).await?;
+    let released = f.west.purchase_line(order, 2, f.bolt, 6, 0, -40).await?;
+    f.west.purchase_release(released, 1, 2, -20).await?;
+    f.west.purchase_release(released, 2, 4, 5).await?;
+    let (id, warnings) = simulate(&pool, settings.clone()).await?;
+    let expected = "2 open purchases are past their receipt date and are expected on the start \
+                    date 2026-01-05: test-late-1 (2026-01-04), test-late-2-1 (2025-12-16).";
+    assert_eq!(warnings.iter().find(is_late).map(|w| &**w), Some(expected));
+    assert_eq!(read_run(&pool, id).await?.record.warnings, Some(warnings));
+
+    // The run gives them to the factory, and the release of day five keeps its date.
+    let data = start_data(&pool, &prepare(&pool, settings).await?).await?;
+    let purchases = data.bases[0].opening.purchases.iter();
+    let bolts = purchases.filter(|row| row.node.item_id == ExtKey(f.bolt.to_string()));
+    let mut bolts: Vec<_> = bolts
+        .map(|row| (row.promised_date, row.wanted_date, row.quantity))
+        .collect();
+    bolts.sort();
+    assert_eq!(
+        bolts,
+        [
+            (day(0), Some(day(-20)), 2.into()),
+            (day(0), Some(day(-1)), 2.into()),
+            (day(5), None, 4.into()),
+        ]
     );
     Ok(())
 }

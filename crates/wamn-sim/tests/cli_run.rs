@@ -100,11 +100,17 @@ async fn run_calculates_a_small_factory_and_prints_its_table(pool: PgPool) -> Te
 async fn faults_of_the_start_data_are_one_line_and_leave_a_failed_run(pool: PgPool) -> TestResult {
     let factory = Factory::new(&pool, "UTC").await?;
     factory.demand().await?;
-    let order = factory.west.purchase_order("late").await?;
-    factory
+    let order = factory.west.purchase_order("open").await?;
+    let line = factory
         .west
-        .purchase_line(order, 1, factory.bolt, 3, 0, -1)
+        .purchase_line(order, 1, factory.bolt, 3, 0, 1)
         .await?;
+    sqlx::query(
+        "UPDATE purchase_order_line SET promised_at = NULL, requested_at = NULL WHERE id = $1",
+    )
+    .bind(line)
+    .execute(&pool)
+    .await?;
     sqlx::query("UPDATE work_center SET labor_rate = NULL WHERE id = $1")
         .bind(factory.east.site.work_center)
         .execute(&pool)
@@ -120,8 +126,7 @@ async fn faults_of_the_start_data_are_one_line_and_leave_a_failed_run(pool: PgPo
     assert!(stack.contains("0: "), "{stack}");
     assert_eq!(
         first,
-        "1 open purchase has no receipt date from 2026-01-05 on and never arrives: \
-         test-late-1 (2026-01-04). \
+        "1 open purchase has no receipt date and never arrives: test-open-1. \
          Work center test-east-center at site test-east needs labor_rate and overhead_rate. \
          For example, operation test-motor-test-east-A-10 uses it."
     );

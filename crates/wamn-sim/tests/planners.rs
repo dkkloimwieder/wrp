@@ -520,6 +520,41 @@ async fn row_23_the_first_plan_equals_the_runs_on_the_database(pool: PgPool) -> 
     Ok(())
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_23_a_late_purchase_gives_the_plan_of_the_database(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "America/New_York").await?;
+    // This purchase comes on the start date, and its key is before the key of the late one.
+    sqlx::query(
+        "UPDATE purchase_order_line SET requested_at = '2026-01-05T17:00Z',
+                promised_at = '2026-01-05T17:00Z' WHERE id = $1",
+    )
+    .bind(f.demand().await?)
+    .execute(&pool)
+    .await?;
+    let late = f.west.purchase_order("late").await?;
+    let line = f.west.purchase_line(late, 1, f.shell, 4, 0, -3).await?;
+    for (requested, promised) in [
+        ("2026-01-02T17:00Z", "2026-01-02T17:00Z"),
+        ("2025-12-23T17:00Z", "2026-01-02T17:00Z"),
+    ] {
+        sqlx::query(
+            "UPDATE purchase_order_line SET requested_at = $2::text::timestamptz,
+                    promised_at = $3::text::timestamptz WHERE id = $1",
+        )
+        .bind(line)
+        .bind(requested)
+        .bind(promised)
+        .execute(&pool)
+        .await?;
+        let mut settings = settings(20, &["base", "capacity"]);
+        settings.policies[1].plan_capacity = Some(true);
+        let seen = compare(&pool, settings, false).await?;
+        // MRP uses the late goods first.
+        assert!(has(&seen.pegs, &format!(" order:{late}")), "{requested}");
+    }
+    Ok(())
+}
+
 /// Writes the changed items of a case to the database, as a user could do it.
 async fn store_items(pool: &PgPool, changed: &PlanningSnapshot) -> TestResult {
     let id = |key: &mrp_core::ExtKey| Uuid::try_parse(&key.0);

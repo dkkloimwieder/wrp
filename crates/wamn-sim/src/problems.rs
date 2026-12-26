@@ -42,7 +42,7 @@ pub enum DataProblemCode {
     RunningExecutions,
     /// Setup times that depend on the previous job.
     SetupMatrix,
-    /// Open purchases without a receipt date, or with one before the start.
+    /// Open purchases without a receipt date.
     UndatedPurchases,
     /// Items that MRP plans, but without a valid source for one of the plans.
     MissingSource,

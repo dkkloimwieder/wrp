@@ -319,6 +319,7 @@ async fn read(
     .await?;
     let mut facts = Vec::new();
     facts.extend(problems::left_out(db, &settings, &timezone).await?);
+    facts.extend(late_purchases(db, &longs[0].snapshot).await?);
     let needs_stock = settings.generated_stock.is_some();
     let measured = if measure || needs_stock {
         let snapshot = &longs[0].snapshot;
@@ -1427,16 +1428,54 @@ async fn undated_purchases(
     db: &mut PgConnection,
     snapshot: &PlanningSnapshot,
 ) -> Result<Option<DataProblem>, Error> {
+    let rows = purchases(db, snapshot, |date| date.is_none()).await?;
+    let texts = (
+        "open purchase has no receipt date and never arrives",
+        "open purchases have no receipt date and never arrive",
+    );
+    Ok(DataProblem::named(
+        DataProblemCode::UndatedPurchases,
+        rows.into_iter().map(|(number, _)| number),
+        texts,
+    ))
+}
+
+/// Names the open purchases that [PlanningInputs::new] moves to the start date.
+async fn late_purchases(
+    db: &mut PgConnection,
+    snapshot: &PlanningSnapshot,
+) -> Result<Option<String>, Error> {
     let start = snapshot.snapshot_date;
-    let purchases = snapshot.supplies.iter().filter(|row| {
+    let rows = purchases(db, snapshot, |date| date.is_some_and(|date| date < start)).await?;
+    let names = rows
+        .into_iter()
+        .filter_map(|(number, date)| Some(format!("{number} ({})", date?)));
+    let one =
+        format!("open purchase is past its receipt date and is expected on the start date {start}");
+    let several = format!(
+        "open purchases are past their receipt date and are expected on the start date {start}"
+    );
+    Ok(problems::named(names, (&*one, &*several)).map(|(_, sentence)| sentence))
+}
+
+/// Returns the number and the receipt date of the open purchases with a chosen date.
+async fn purchases(
+    db: &mut PgConnection,
+    snapshot: &PlanningSnapshot,
+    is_chosen: impl Fn(Option<NaiveDate>) -> bool,
+) -> Result<Vec<(String, Option<NaiveDate>)>, Error> {
+    let rows = snapshot.supplies.iter().filter(|row| {
         matches!(
             row.supply_type,
             SupplyType::PurchaseOrderLine | SupplyType::PurchaseOrderLineRelease
-        ) && row.fixed_receipt_date.is_none_or(|date| date < start)
+        ) && is_chosen(row.fixed_receipt_date)
     });
-    let dates: BTreeMap<Uuid, Option<NaiveDate>> = purchases
+    let dates: BTreeMap<Uuid, Option<NaiveDate>> = rows
         .filter_map(|row| Some((Uuid::try_parse(&row.id.0).ok()?, row.fixed_receipt_date)))
         .collect();
+    if dates.is_empty() {
+        return Ok(Vec::new());
+    }
     let ids: Vec<_> = dates.keys().copied().collect();
     let numbers: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT id, number FROM purchase_order_line WHERE id = ANY($1)
@@ -1445,18 +1484,8 @@ async fn undated_purchases(
     .bind(ids)
     .fetch_all(db)
     .await?;
-    let names = numbers.into_iter().map(|(id, number)| match dates[&id] {
-        Some(date) => format!("{number} ({date})"),
-        None => format!("{number} (no date)"),
-    });
-    let one = format!("open purchase has no receipt date from {start} on and never arrives");
-    let several = format!("open purchases have no receipt date from {start} on and never arrive");
-    let texts = (&*one, &*several);
-    Ok(DataProblem::named(
-        DataProblemCode::UndatedPurchases,
-        names,
-        texts,
-    ))
+    let numbers = numbers.into_iter();
+    Ok(numbers.map(|(id, number)| (number, dates[&id])).collect())
 }
 
 /// Names the items that MRP plans, but without a valid source for one of the plans.

@@ -98,11 +98,14 @@ impl PlanningInputs {
     /// The snapshot covers all planning days. Its demand is the pool for all
     /// of them.
     ///
+    /// A purchase past its receipt date is expected on the start date, as in MRP. It keeps
+    /// its old date as the wanted one, so it still covers the need of that date.
+    ///
     /// # Errors
     ///
     /// Returns invalid start data for everything that the simulation does not
     /// support: open jobs and transfers, reservations, stock with an expiration
-    /// date and purchases without a date from the start date on.
+    /// date and purchases without a receipt date.
     pub fn new(
         mut snapshot: PlanningSnapshot,
         details: &SalesDetails,
@@ -148,21 +151,21 @@ impl PlanningInputs {
                 row.supply_type,
                 SupplyType::PurchaseOrderLine | SupplyType::PurchaseOrderLineRelease
             );
-            let date = row.fixed_receipt_date;
-            let Some(promised_date) = date.filter(|d| known && *d >= snapshot.snapshot_date) else {
+            let Some(date) = row.fixed_receipt_date.filter(|_| known) else {
                 return Err(error::invalid_start(format!(
-                    "{} is not a purchase with a date from the start date on",
+                    "{} is not a purchase with a receipt date",
                     row.durable_key
                 )));
             };
+            let start = snapshot.snapshot_date;
             opening.purchases.push(OpenPurchase {
                 durable_key: row.durable_key,
                 node: row.node,
                 quantity: row.remaining_qty,
                 received_qty: row.received_qty,
                 issue_date: row.start_date,
-                promised_date,
-                wanted_date: row.wanted_date,
+                promised_date: date.max(start),
+                wanted_date: row.wanted_date.or((date < start).then_some(date)),
                 vendor_id: row.vendor_id,
             });
         }
