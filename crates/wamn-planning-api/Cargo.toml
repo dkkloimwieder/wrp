@@ -14,7 +14,6 @@ clap.workspace = true
 csv.workspace = true
 futures-util = { version = "0.3", default-features = false }
 mrp-core.workspace = true
-rand.workspace = true
 rust_decimal.workspace = true
 sched-core.workspace = true
 serde.workspace = true

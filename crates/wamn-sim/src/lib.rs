@@ -11,6 +11,7 @@ mod engine;
 mod error;
 mod estimate;
 mod fingerprint;
+pub mod generate;
 mod launch;
 mod manage;
 mod message;

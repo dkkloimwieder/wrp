@@ -1,0 +1,275 @@
+//! Reads what the generators need from the catalog.
+//!
+//! Run all queries of one generation in one repeatable read transaction.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use rust_decimal::Decimal;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+/// A site that can get orders.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Site {
+    /// ID of the location.
+    pub id: Uuid,
+    /// Business number.
+    pub number: String,
+    /// Number of the owner.
+    pub subsidiary: String,
+    /// Number of the default demand pool.
+    pub demand_pool: String,
+    /// The planning time zone.
+    pub timezone: String,
+    /// Date that selects the BOMs, today without a request.
+    pub start: NaiveDate,
+}
+
+/// An item that a site can sell.
+///
+/// It is active and planned, it is no phantom, and it has a make or transfer source with a
+/// complete BOM on the start date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaleItem {
+    /// ID of the item.
+    pub id: Uuid,
+    /// Business number.
+    pub number: String,
+    /// Code of the sales unit, else of the stock unit.
+    pub unit: String,
+    /// Base units of one unit.
+    pub rate: Decimal,
+    /// Levels of its BOM, one for an item with purchased parts only.
+    pub levels: u64,
+    /// Whether a BOM of the site uses the item.
+    pub is_part: bool,
+}
+
+/// Reads the site with this number, or nothing if it does not exist.
+///
+/// # Errors
+///
+/// Returns database failures.
+pub async fn site(
+    db: &mut PgConnection,
+    number: &str,
+    start: Option<NaiveDate>,
+) -> Result<Option<Site>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT l.id, l.number, s.number AS subsidiary, p.number AS demand_pool, t.timezone,
+                coalesce($2::date,(current_timestamp AT TIME ZONE t.timezone)::date) AS start
+         FROM location l JOIN subsidiary s ON s.id=l.subsidiary_id
+         CROSS JOIN system_setting t CROSS JOIN demand_pool p
+         WHERE l.site AND l.number=$1 AND p.is_default",
+    )
+    .bind(number)
+    .bind(start)
+    .fetch_optional(db)
+    .await
+}
+
+/// Reads the numbers of all active customers in a stable order.
+///
+/// # Errors
+///
+/// Returns database failures.
+pub async fn customers(db: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT c.number FROM customer c JOIN customer_status s ON s.id=c.status_id
+         WHERE s.code='active' ORDER BY c.number",
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// Reads the working days of a site from `start` on, each at 15:00 in the planning time zone.
+///
+/// # Errors
+///
+/// Returns database failures.
+pub async fn working_days(
+    db: &mut PgConnection,
+    site: &Site,
+    start: NaiveDate,
+    days: i32,
+) -> Result<Vec<DateTime<Utc>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT (d.day + time '15:00') AT TIME ZONE $4
+         FROM location_calendar lc JOIN calendar c ON c.id=lc.calendar_id AND c.active
+         CROSS JOIN (SELECT $2::date + n AS day FROM generate_series(0,$3::int-1) n) d
+         LEFT JOIN calendar_exception e ON e.calendar_id=c.id AND e.exception_date=d.day
+         WHERE lc.site_location_id=$1
+           AND coalesce(e.working_day, c.workday_mask & (1 << (extract(isodow FROM d.day)::int-1)) <> 0)
+         ORDER BY d.day",
+    )
+    .bind(site.id)
+    .bind(start)
+    .bind(days)
+    .bind(&site.timezone)
+    .fetch_all(db)
+    .await
+}
+
+/// Names an item at a site.
+type Key = (Uuid, String);
+
+#[derive(Default)]
+struct Part {
+    // Each parent with the levels that it adds: one for a BOM, none for a transfer.
+    parents: Vec<(Key, u64)>,
+    is_input: bool,
+    remaining: usize,
+    levels: u64,
+    sale: Option<(Uuid, String, Decimal)>,
+}
+
+#[derive(sqlx::FromRow)]
+struct Route {
+    site: Uuid,
+    item: Uuid,
+    number: String,
+    // Absent for an item that nobody can sell.
+    unit: Option<String>,
+    rate: Option<Decimal>,
+    // The site that sends the item, or None when this site makes it.
+    origin: Option<Uuid>,
+    child: Option<String>,
+    is_input: bool,
+}
+
+/// Reads the items that each site can sell, by the ID of the site and sorted by number.
+///
+/// # Errors
+///
+/// Returns database failures.
+pub async fn sale_items(
+    db: &mut PgConnection,
+    timezone: &str,
+    start: NaiveDate,
+) -> Result<BTreeMap<Uuid, Vec<SaleItem>>, sqlx::Error> {
+    // As in MRP, a make source must resolve to exactly one revision.
+    // Check the BOM on start_date before applying any sales delays.
+    // A site BOM can use an item even when its parent has no active source.
+    // Read every site because a transferred item takes its levels from its origin.
+    // Any make source in effect hides the transfers, even one without a usable
+    // revision. MRP rejects such a route, so the item cannot qualify.
+    let rows = sqlx::query_as::<_, Route>(
+        "WITH revisions AS (
+            SELECT r.id, r.bom_id, r.site_location_id
+            FROM bom_revision r
+            JOIN bom_revision_status rs ON rs.id=r.status_id AND rs.code='active'
+            JOIN bom b ON b.id=r.bom_id
+            JOIN bom_status bs ON bs.id=b.status_id AND bs.code='active'
+            JOIN bom_site a ON a.bom_id=r.bom_id AND a.site_location_id=r.site_location_id
+            WHERE a.active
+              AND (r.effective_at IS NULL OR (r.effective_at AT TIME ZONE $1)::date <= $2)
+              AND (r.expiration_at IS NULL OR (r.expiration_at AT TIME ZONE $1)::date >= $2)
+         ), sources AS (
+            SELECT * FROM item_source
+            WHERE active
+              AND (effective_at IS NULL OR (effective_at AT TIME ZONE $1)::date <= $2)
+              AND (expiration_at IS NULL OR (expiration_at AT TIME ZONE $1)::date >= $2)
+         ), made AS (
+            SELECT s.site_location_id, s.item_id, r.id AS revision,
+                   count(*) OVER (PARTITION BY s.id) AS matches
+            FROM sources s
+            JOIN bom_item bi ON bi.bom_id=s.bom_id AND bi.item_id=s.item_id
+            JOIN revisions r ON r.bom_id=s.bom_id AND r.site_location_id=s.site_location_id
+            WHERE s.source_type='make'
+              AND (s.bom_revision_id IS NULL OR s.bom_revision_id=r.id)
+         ), routes AS (
+            SELECT site_location_id, item_id, revision, NULL::uuid AS origin
+            FROM made WHERE matches=1
+            UNION ALL
+            SELECT s.site_location_id, s.item_id, NULL, s.src_site_location_id
+            FROM sources s
+            WHERE s.source_type='transfer' AND NOT EXISTS (
+                SELECT FROM sources m WHERE m.source_type='make'
+                  AND (m.site_location_id,m.item_id)=(s.site_location_id,s.item_id))
+         ), inputs AS (
+            SELECT o.bom_revision_id, r.site_location_id, child.number
+            FROM bom_operation o
+            JOIN revisions r ON r.id=o.bom_revision_id
+            JOIN bom_operation_status os ON os.id=o.status_id AND os.code='active'
+            JOIN bom_operation_line l ON l.bom_operation_id=o.id
+            JOIN bom_operation_line_status ls ON ls.id=l.status_id AND ls.code='active'
+            JOIN bom_operation_line_type t ON t.id=l.type_id AND t.code='input'
+            JOIN item child ON child.id=l.item_id
+         )
+         SELECT r.site_location_id AS site, i.id AS item, i.number,
+                CASE WHEN st.code='active' AND NOT p.phantom AND p.planning_method <> 'none'
+                     THEN u.code END AS unit,
+                u.conversion_rate AS rate,
+                r.origin, inputs.number AS child,
+                (r.site_location_id,i.number) IN (SELECT site_location_id,number FROM inputs) AS is_input
+         FROM routes r
+         JOIN item i ON i.id=r.item_id
+         JOIN item_status st ON st.id=i.status_id
+         LEFT JOIN item_planning_policy p ON p.site_location_id=r.site_location_id AND p.item_id=i.id
+         LEFT JOIN unit_of_measure u ON u.id=coalesce(i.sales_uom_id,i.stock_uom_id)
+         LEFT JOIN inputs ON inputs.bom_revision_id=r.revision",
+    )
+    .bind(timezone)
+    .bind(start)
+    .fetch_all(db)
+    .await?;
+
+    // The map gives a stable order by item number.
+    let mut parts = BTreeMap::<Key, Part>::new();
+    for row in rows {
+        let key = (row.site, row.number);
+        let part = parts.entry(key.clone()).or_default();
+        part.sale = row
+            .unit
+            .zip(row.rate)
+            .map(|(unit, rate)| (row.item, unit, rate));
+        part.is_input = row.is_input;
+        // The item itself counts as a level where it is made.
+        let (step, input) = match row.origin {
+            Some(origin) => (0, Some((origin, key.1.clone()))),
+            None => (1, row.child.map(|child| (row.site, child))),
+        };
+        part.levels = step;
+        if let Some(input) = input {
+            part.remaining += 1;
+            parts.entry(input).or_default().parents.push((key, step));
+        }
+    }
+    // Resolve each item once, from leaves to parents. Cycles and their
+    // ancestors keep unresolved inputs and cannot qualify.
+    let mut ready: Vec<_> = parts
+        .iter()
+        .filter(|(_, p)| p.remaining == 0)
+        .map(|(key, _)| key.clone())
+        .collect();
+    while let Some(key) = ready.pop() {
+        let levels = parts[&key].levels;
+        for (parent, step) in parts[&key].parents.clone() {
+            let Some(part) = parts.get_mut(&parent) else {
+                unreachable!("Every parent has a source")
+            };
+            part.levels = part.levels.max(levels + step);
+            part.remaining -= 1;
+            if part.remaining == 0 {
+                ready.push(parent);
+            }
+        }
+    }
+    let mut sites = BTreeMap::<_, Vec<_>>::new();
+    for ((site, number), part) in parts {
+        if part.remaining == 0
+            && let Some((id, unit, rate)) = part.sale
+        {
+            sites.entry(site).or_default().push(SaleItem {
+                id,
+                number,
+                unit,
+                rate,
+                levels: part.levels,
+                is_part: part.is_input,
+            });
+        }
+    }
+    Ok(sites)
+}
