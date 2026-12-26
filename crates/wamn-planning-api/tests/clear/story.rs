@@ -53,7 +53,8 @@ async fn clear(pool: &PgPool, mut request: Value) -> Result<Value> {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_user_generates_plans_clears_and_generates_again(pool: PgPool) -> Result<()> {
-    let catalog = get(&pool, "/api/demo/catalog").await?;
+    let catalog = get(&pool, "/api/demo/catalog?items=300").await?;
+    let items = catalog["item"].as_array().context("item")?.len();
     let demand = json!({"site": "D10-SITE", "start_date": "2026-01-05", "orders": 50,
         "lines_per_order": 5, "items": 40, "sales_days": 60, "forecast_weeks": 4});
     let simulation = json!({"start_date": "2026-01-05", "warm_up_days": 0, "days": 1,
@@ -78,7 +79,7 @@ async fn a_user_generates_plans_clears_and_generates_again(pool: PgPool) -> Resu
     );
     assert_eq!(
         (&done["stays"]["items"], &done["stays"]["sales_orders"]),
-        (&json!(10_000), &json!(0))
+        (&json!(items), &json!(0))
     );
 
     // The same request gives the same orders, and they give the same plan.
