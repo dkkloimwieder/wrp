@@ -12928,6 +12928,13 @@
             "format": "uuid",
             "type": "string"
           },
+          "first_need_date": {
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -12966,6 +12973,13 @@
           "receipt_date": {
             "format": "date",
             "type": "string"
+          },
+          "refill_date": {
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "release_date": {
             "format": "date",
@@ -13010,6 +13024,7 @@
           "converted_transfer_order_id",
           "converted_work_order_id",
           "demand_pool_id",
+          "first_need_date",
           "id",
           "intercompany",
           "item_id",
@@ -13019,6 +13034,7 @@
           "origin_run_id",
           "quantity",
           "receipt_date",
+          "refill_date",
           "release_date",
           "site_location_id",
           "src_site_location_id",
@@ -26441,6 +26457,15 @@
                           "demand_pool_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
+                          "first_need_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "first_need_date_from": {
+                            "type": "string"
+                          },
+                          "first_need_date_to": {
+                            "type": "string"
+                          },
                           "id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
@@ -26484,6 +26509,15 @@
                             "type": "string"
                           },
                           "receipt_date_to": {
+                            "type": "string"
+                          },
+                          "refill_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "refill_date_from": {
+                            "type": "string"
+                          },
+                          "refill_date_to": {
                             "type": "string"
                           },
                           "release_date": {
@@ -26892,6 +26926,15 @@
                           "demand_pool_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
+                          "first_need_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "first_need_date_from": {
+                            "type": "string"
+                          },
+                          "first_need_date_to": {
+                            "type": "string"
+                          },
                           "id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
@@ -26935,6 +26978,15 @@
                             "type": "string"
                           },
                           "receipt_date_to": {
+                            "type": "string"
+                          },
+                          "refill_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "refill_date_from": {
+                            "type": "string"
+                          },
+                          "refill_date_to": {
                             "type": "string"
                           },
                           "release_date": {
@@ -32989,7 +33041,7 @@
     },
     "/api/simulation/check": {
       "post": {
-        "description": "Stores nothing, needs no lock and works also during a run. Wrong settings and problems of the data are a part of the answer 200. 400 means that the body is not a JSON object. The check reads the complete data, so it takes some seconds. It stops if the client leaves. It cannot find an error that only a later plan has. estimate is null without a completed run of this program version.",
+        "description": "Stores nothing, needs no lock and works also during a run. Wrong settings and problems of the data are a part of the answer 200. 400 means that the body is not a JSON object. The check reads the complete data, so it takes some seconds. It stops if the client leaves. A clear of the data ends it with 409, so send the check again after the clear. It cannot find an error that only a later plan has. estimate is null without a completed run of this program version.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -35543,6 +35595,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
                 }
               }
             },

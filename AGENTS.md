@@ -258,6 +258,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0024_simulation_days.sql` creates `sim_item_daily` with one row for each item, site and case. Its arrays have all counted days. `sim_center_daily` has the same form for the hours of a work center. Nobody writes `sim_item_stock` any more. It keeps the weekly rows of old runs, and the metrics still read them.
 - `migrations/0025_clear_order_indexes.sql` adds the indexes that a clear of orders needs for the foreign keys to orders, operations and receipt lines.
 - `migrations/0026_simulation_live_order_numbers.sql` fills the numbers of 0023 for stored runs. A run now stores them for each order, so that they stay after a clear of orders.
+- `migrations/0027_firm_order_first_dates.sql` adds `first_need_date` and `refill_date` to firm planned orders. A clear fills them from the run before it deletes the run. Read them where the run can be gone.
 
 ### Scheduling milestone 3
 

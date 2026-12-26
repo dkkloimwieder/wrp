@@ -770,13 +770,13 @@ fn check() -> Value {
             "mrp_runs":maybe("MRP runs of all trials until the last counted day. Null if a wrong setting stops the check before it knows the complete settings."),
             "estimate":or_null(estimate)
         })),
-        &[400, 413, 415, 500],
+        &[400, 409, 413, 415, 500],
     );
     post["requestBody"] = json!({
         "required":true,"content":{(JSON):{"schema":reference("SimulationSettings")}}
     });
     post["description"] = json!(
-        "Stores nothing, needs no lock and works also during a run. Wrong settings and problems of the data are a part of the answer 200. 400 means that the body is not a JSON object. The check reads the complete data, so it takes some seconds. It stops if the client leaves. It cannot find an error that only a later plan has. estimate is null without a completed run of this program version."
+        "Stores nothing, needs no lock and works also during a run. Wrong settings and problems of the data are a part of the answer 200. 400 means that the body is not a JSON object. The check reads the complete data, so it takes some seconds. It stops if the client leaves. A clear of the data ends it with 409, so send the check again after the clear. It cannot find an error that only a later plan has. estimate is null without a completed run of this program version."
     );
     post
 }

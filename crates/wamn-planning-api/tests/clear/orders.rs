@@ -37,7 +37,8 @@ const RECEIPTS: [&str; 2] = ["receipt", "receipt_line"];
 const EXECUTIONS: [&str; 2] = ["production_execution", "production_execution_operation"];
 const RESERVATIONS: [&str; 2] = ["allocation", "allocation_line"];
 
-/// Tables that each clear changes: the results and the control rows.
+/// Tables that each clear changes: the results, the control rows and the dates of the firm
+/// orders that stay.
 fn plans() -> BTreeSet<String> {
     let groups = wamn_planning_api::clear_groups();
     let plans = groups.into_iter().filter(|(group, _)| *group == "plans");
@@ -47,6 +48,7 @@ fn plans() -> BTreeSet<String> {
         "sched_run",
         "mrp_planning_control",
         "sched_planning_control",
+        "mrp_firm_planned_order",
     ];
     plans.chain(headers).map(str::to_owned).collect()
 }

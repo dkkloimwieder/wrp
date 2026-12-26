@@ -244,6 +244,11 @@ pub(crate) async fn finish(
         }
         RunType::Simulation => (RunStatus::Completed, None),
     };
+    // The second update of the run checks its key to the MRP run again. A clear locks mrp_run
+    // before sched_run, so take the same order.
+    sqlx::query("LOCK TABLE mrp_run IN ROW SHARE MODE")
+        .execute(&mut *tx)
+        .await?;
     lock_running(&mut tx, run).await?;
     sqlx::query("UPDATE sched_run SET planning_timezone = $2 WHERE id = $1")
         .bind(run.run_id)

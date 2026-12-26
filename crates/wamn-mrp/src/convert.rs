@@ -187,7 +187,7 @@ async fn receipt_details(db: &mut PgConnection, id: Uuid) -> Result<ReceiptDetai
         site_location_id: Uuid,
         receipt_date: NaiveDate,
         available_date: NaiveDate,
-        /// Earliest need with a peg to the planned order, if its run still exists.
+        /// Earliest need with a peg to the planned order, from its run or from the firm order.
         first_need: Option<NaiveDate>,
         gr_processing_days: i32,
         calendar_id: Option<Uuid>,
@@ -196,11 +196,12 @@ async fn receipt_details(db: &mut PgConnection, id: Uuid) -> Result<ReceiptDetai
     }
     let row: Receipt = sqlx::query_as(
         "SELECT u.id AS uom_id, c.site_location_id, c.receipt_date, c.available_date,
-                (SELECT min(r.need_date) FROM mrp_supply s
+                coalesce((SELECT min(r.need_date) FROM mrp_supply s
                  JOIN mrp_pegging g ON g.mrp_run_id = s.mrp_run_id AND g.supply_id = s.id
                  JOIN mrp_requirement r ON r.mrp_run_id = g.mrp_run_id AND r.id = g.requirement_id
                  WHERE s.mrp_run_id = c.origin_run_id
-                   AND s.planned_order_id = c.origin_planned_order_id) AS first_need,
+                   AND s.planned_order_id = c.origin_planned_order_id),
+                         c.first_need_date) AS first_need,
                 coalesce(p.gr_processing_days, 0) AS gr_processing_days,
                 cal.id AS calendar_id, cal.workday_mask,
                 ARRAY(SELECT (e.exception_date, e.working_day) FROM calendar_exception e

@@ -10,6 +10,8 @@ mod factory;
 #[path = "../../wamn-sim/tests/common/mod.rs"]
 #[expect(dead_code, reason = "these tests use the items of the demo")]
 mod fake;
+#[path = "clear/firm.rs"]
+mod firm;
 #[path = "clear/items.rs"]
 mod items;
 #[path = "clear/locks.rs"]

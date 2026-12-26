@@ -94,19 +94,20 @@ impl Late {
 /// [due dates](schedule::stored_due_date).
 ///
 /// The query has the condition of that function, so it reads no order in time.
-/// The receipt date is the due date of every other order. It also stays the due date if the
-/// run of a firm order no longer exists, or if the site has no usable calendar.
+/// The receipt date is the due date of every other order. A deleted run left
+/// the first need in its firm orders. The receipt date also stays if the site has no usable calendar.
 async fn late_orders(
     db: &mut PgConnection,
     mrp_run_id: Uuid,
 ) -> sqlx::Result<(Vec<Uuid>, Vec<NaiveDate>)> {
     let rows = sqlx::query_as::<_, Late>(
         "WITH work AS (
-             SELECT id, mrp_run_id, id AS origin, site_location_id, receipt_date, available_date
+             SELECT id, mrp_run_id, id AS origin, site_location_id, receipt_date, available_date,
+                    NULL::date AS stored_need
              FROM mrp_planned_order WHERE mrp_run_id = $1 AND order_type = 'work'
              UNION ALL
              SELECT id, origin_run_id, origin_planned_order_id, site_location_id,
-                    receipt_date, available_date
+                    receipt_date, available_date, first_need_date
              FROM mrp_firm_planned_order WHERE status = 'firmed' AND order_type = 'work'
          ), needs AS (
              SELECT w.id, min(r.need_date) AS first_need FROM work w
@@ -115,14 +116,16 @@ async fn late_orders(
              JOIN mrp_requirement r ON r.mrp_run_id = g.mrp_run_id AND r.id = g.requirement_id
              GROUP BY w.id
          )
-         SELECT w.id, w.receipt_date, w.available_date, n.first_need, cal.workday_mask,
+         SELECT w.id, w.receipt_date, w.available_date,
+                coalesce(n.first_need, w.stored_need) AS first_need, cal.workday_mask,
                 ARRAY(SELECT (e.exception_date, e.working_day) FROM calendar_exception e
                       WHERE e.calendar_id = cal.id) AS exceptions
-         FROM work w JOIN needs n ON n.id = w.id AND n.first_need < w.available_date
+         FROM work w LEFT JOIN needs n ON n.id = w.id
          JOIN location_calendar lc ON lc.site_location_id = w.site_location_id
          JOIN calendar cal ON cal.id = lc.calendar_id AND cal.active
          -- The header check reports other dates.
-         WHERE isfinite(w.receipt_date) AND isfinite(w.available_date)",
+         WHERE isfinite(w.receipt_date) AND isfinite(w.available_date)
+           AND coalesce(n.first_need, w.stored_need) < w.available_date",
     )
     .bind(mrp_run_id)
     .fetch_all(db)

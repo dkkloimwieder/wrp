@@ -1279,6 +1279,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0024](migrations/0024_simulation_days.sql) creates `sim_item_daily` with the stock of every item at every site for each counted day of a simulation. New runs write it in place of the weekly `sim_item_stock`. It also creates `sim_center_daily` with the seconds of every work center for each counted day.
 - [0025](migrations/0025_clear_order_indexes.sql) adds indexes for the foreign keys to orders, operations and receipts, so that a deletion does not read complete tables.
 - [0026](migrations/0026_simulation_live_order_numbers.sql) fills the numbers of the sales orders of stored simulations. A run now stores these numbers for each order.
+- [0027](migrations/0027_firm_order_first_dates.sql) adds `first_need_date` and `refill_date` to firm planned orders. A clear fills them before it deletes the runs, so that MRP does not order the same units again.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

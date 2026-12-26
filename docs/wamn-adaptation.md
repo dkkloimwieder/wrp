@@ -383,7 +383,7 @@ The planner cannot recover rows that the caller omits.
   The future supply rules below specify which receipts qualify.
 - First dates. `SupplyOccurrence.wanted_date` keeps a late order for its first need. No column stores it.
   Read `requested_at` of the purchase line and `required_completion_at` of the work order.
-  For a firm planned order and its converted order, also read the first need from the pegs of the run that planned it. Keep that run as long as the order is open.
+  For a firm planned order and its converted order, also read the first need from the pegs of the run that planned it. Keep that run as long as the order is open. If you delete it, first copy both dates to `first_need_date` and `refill_date` of the firm order, as a clear does.
   Without a first date, an order counts from its expected date, and MRP can order again for an earlier need.
   For a refill of the safety stock, also read `suggested_date` of its `capacity_delay` message into `SupplyOccurrence.refill_date`. Without it, MRP orders a late refill again on each day.
 - Overdue receipts. Every open order past its receipt date counts on Day 0. MRP waits for an order that never comes, so somebody must cancel it.

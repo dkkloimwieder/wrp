@@ -273,6 +273,11 @@ impl Scope {
         }
     }
 
+    /// Whether the clear deletes rows of a selection, which can be empty.
+    fn is_selection(&self) -> bool {
+        matches!(self, Self::Orders { .. } | Self::Items(_))
+    }
+
     /// The simulations that this clear must stop before it starts.
     fn stops(&self) -> Simulations {
         if self.simulations() {
@@ -338,6 +343,10 @@ impl Extent {
             stays,
             by_bom,
         })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.goes.values().all(|count| *count == 0)
     }
 
     fn answer(&self, done: bool, runs: &[Run]) -> Value {
@@ -530,6 +539,15 @@ async fn clear(
     if !stop_runs {
         refuse(&runs, scope)?;
     }
+    if !runs.is_empty() && scope.is_selection() {
+        // Unknown IDs and filters without a match must not stop a run.
+        let mut tx = pool.begin().await?;
+        let extent = Extent::read(&mut tx, scope).await?;
+        tx.rollback().await?;
+        if extent.is_empty() {
+            return Ok(extent.answer(true, &[]));
+        }
+    }
     runs::stop_simulations(pool, &runs).await?;
 
     let mut tx = pool
@@ -576,15 +594,13 @@ async fn clear(
         ));
     }
     // Filters without a match delete nothing. The plans then stay published.
-    if matches!(scope, Scope::Orders { .. } | Scope::Items(_))
-        && extent.goes.values().all(|count| *count == 0)
-    {
+    if scope.is_selection() && extent.is_empty() {
         tx.rollback().await?;
-        return Ok(extent.answer(true, &runs));
+        return Ok(extent.answer(true, &[]));
     }
     delete(&mut tx, scope).await?;
     tx.commit().await?;
-    if matches!(scope, Scope::Orders { .. } | Scope::Items(_)) {
+    if scope.is_selection() {
         // The deleted rows are still in the statistics of the next query.
         if let Err(error) = sqlx::query(AssertSqlSafe(tables::analyze_rows()))
             .execute(pool)
@@ -661,6 +677,12 @@ async fn delete(db: &mut PgConnection, scope: &Scope) -> sqlx::Result<()> {
         Scope::AllItems => tables::WITH_ITEMS,
         Scope::Everything => tables::EVERYTHING,
     };
+    if scope.is_selection() {
+        // The firm orders that stay need two dates of the runs.
+        sqlx::query(include_str!("clear/keep_dates.sql"))
+            .execute(&mut *db)
+            .await?;
+    }
     sqlx::query(AssertSqlSafe(tables::truncate(groups)))
         .execute(&mut *db)
         .await?;

@@ -87,6 +87,20 @@ async fn a_simulation_that_calculates_goes_on_during_a_clear_of_orders(pool: PgP
     let id = run.run_id();
     let work = simulate(run, false);
     calculates(&pool, id).await?;
+    // A filter without a match and an unknown ID stop nothing.
+    let mut none = json!({"clear": "orders", "type": "sales", "filters": {"number": "NONE"},
+                          "simulations": true, "stop_runs": true, "confirm": true});
+    let answer = post(&pool, CLEAR, none.clone(), 200).await?;
+    assert_eq!(answer["runs"], json!([]));
+    none.as_object_mut().context("request")?.remove("filters");
+    none["ids"] = json!([uuid::Uuid::nil().to_string()]);
+    post(&pool, CLEAR, none, 404).await?;
+    let canceled: bool =
+        sqlx::query_scalar("SELECT cancel_requested_at IS NOT NULL FROM sim_run WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(!canceled);
     let mut all = request(false);
     all["simulations"] = json!(true);
     let text = "1 run is in progress. Wait for its end, or send stop_runs. Nothing was deleted.";
