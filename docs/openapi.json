@@ -2253,13 +2253,14 @@
         "additionalProperties": false,
         "properties": {
           "code": {
-            "description": "The first five codes name a wrong setting: invalid_setting for a wrong type, value or name, unsupported_mode, conflicting_settings, missing_event and too_many_cases. Every other code names data that a simulation cannot start with.",
+            "description": "The first six codes name a wrong setting: invalid_setting for a wrong type, value or name, unsupported_mode, conflicting_settings, missing_event, too_many_cases and too_many_values. too_many_values means that the stock of all items on all days is too large to store. Every other code names data that a simulation cannot start with.",
             "enum": [
               "invalid_setting",
               "unsupported_mode",
               "conflicting_settings",
               "missing_event",
               "too_many_cases",
+              "too_many_values",
               "open_work_orders",
               "firm_planned_orders",
               "open_transfer_orders",
@@ -5321,17 +5322,6 @@
               "null"
             ]
           },
-          "stock_items": {
-            "description": "Numbers of items whose stock history comes first. The items with the highest sales value in the counted days follow, until the limit of 50000 rows or 2000000 values for all trials. One row is one policy, item, site and week. The run gets a warning if it leaves out an item with sales or a chosen item. Default empty.",
-            "items": {
-              "type": "string"
-            },
-            "maxItems": 100,
-            "type": [
-              "array",
-              "null"
-            ]
-          },
           "threads": {
             "description": "Threads of the calculation. At most and by default the number of processors of the service. The results do not depend on it.",
             "minimum": 1,
@@ -7231,17 +7221,6 @@
             ],
             "type": [
               "string",
-              "null"
-            ]
-          },
-          "stock_items": {
-            "description": "Numbers of items whose stock history comes first. The items with the highest sales value in the counted days follow, until the limit of 50000 rows or 2000000 values for all trials. One row is one policy, item, site and week. The run gets a warning if it leaves out an item with sales or a chosen item. Default empty.",
-            "items": {
-              "type": "string"
-            },
-            "maxItems": 100,
-            "type": [
-              "array",
               "null"
             ]
           },
