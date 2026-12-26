@@ -323,21 +323,15 @@ async fn read(
     .await?;
     let mut facts = Vec::new();
     facts.extend(problems::left_out(db, &settings, &timezone).await?);
-    let measured = if measure || settings.generated_stock.is_some() {
-        let factory = orders.as_ref().and_then(|orders| orders.factory.clone());
-        let factory = match factory {
-            Some(factory) => factory,
-            None => Arc::new(given::read_factory(db, &settings, &timezone).await?),
-        };
-        let sales;
-        let profile = if let Some(orders) = &orders {
-            Arc::clone(&orders.profile)
-        } else {
-            sales = given::simulated_sales(&longs[0].snapshot, &settings);
-            let profile = DemandProfile::from_sales(&sales);
-            Arc::new(profile.map_err(given::stock_fault)?)
-        };
-        Some(Measured { factory, profile })
+    let needs_stock = settings.generated_stock.is_some();
+    let measured = if measure || needs_stock {
+        let snapshot = &longs[0].snapshot;
+        match measured(db, &settings, &timezone, orders.as_ref(), snapshot).await {
+            Ok(measured) => Some(measured),
+            // Only the numbers of the check need it here, so the run can go on without it.
+            Err(error) if !needs_stock && !error.is_database_failure() => None,
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };
@@ -569,6 +563,27 @@ async fn read(
         orders,
         measured,
     })
+}
+
+/// Reads the factory and measures the need of the sales, without the parts that the orders have.
+async fn measured(
+    db: &mut PgConnection,
+    settings: &RunSettings,
+    timezone: &str,
+    orders: Option<&GivenOrders>,
+    snapshot: &PlanningSnapshot,
+) -> Result<Measured, Error> {
+    let factory = match orders.and_then(|orders| orders.factory.clone()) {
+        Some(factory) => factory,
+        None => Arc::new(given::read_factory(db, settings, timezone).await?),
+    };
+    let profile = if let Some(orders) = orders {
+        Arc::clone(&orders.profile)
+    } else {
+        let sales = given::simulated_sales(snapshot, settings);
+        Arc::new(DemandProfile::from_sales(&sales).map_err(given::stock_fault)?)
+    };
+    Ok(Measured { factory, profile })
 }
 
 /// Standard costs of the stored data for the range of the counted plans.
