@@ -17,7 +17,6 @@ use uuid::Uuid;
 use crate::{
     actions::action,
     error::{Error, JsonBody},
-    import,
     read::{Members, matching},
 };
 use runs::{Run, Simulations};
@@ -638,7 +637,7 @@ async fn lock(db: &mut PgConnection, scope: &Scope) -> sqlx::Result<()> {
         .execute(&mut *db)
         .await?;
     // No import and no edit of the catalog works at the same time.
-    import::lock(db).await?;
+    wamn_import::lock(db).await?;
     // A higher firming number makes a late run end as stale.
     let mut locks = vec![
         "UPDATE mrp_planning_control SET authoritative_run_id = NULL,

@@ -1,15 +1,36 @@
+//! Checks the values of a document and replaces its business numbers by IDs.
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use rust_decimal::Decimal;
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
-use super::{
+use crate::{
     Batch, Row, RowError, SETS,
     catalog::{Table, Unique, supplied_id},
 };
 
-pub(super) async fn prepare(
+/// Reads a decimal number without a sign for groups of digits.
+///
+/// Returns nothing for another text and for more digits than a [Decimal] has.
+#[must_use]
+pub fn decimal_string(text: &str) -> Option<Decimal> {
+    if text.contains('_') {
+        return None;
+    }
+    Decimal::from_str_exact(text).ok()
+}
+
+/// Renames the fields of the rows to columns and checks each value.
+///
+/// Set `by_id` for one complete row with column names and IDs in place of a document.
+///
+/// # Errors
+///
+/// Returns database failures. The faults of the rows go into `errors`.
+pub async fn prepare(
     db: &mut PgConnection,
     name: &str,
     table: &Table,
@@ -44,10 +65,7 @@ pub(super) async fn prepare(
                     ty => {
                         let numeric = ty.starts_with("numeric");
                         let accepted = if by_id && numeric {
-                            value
-                                .as_str()
-                                .and_then(crate::actions::decimal_string)
-                                .is_some()
+                            value.as_str().and_then(decimal_string).is_some()
                         } else {
                             value.is_string() && !text.contains('\0')
                                 || numeric && value.is_number()
@@ -148,7 +166,7 @@ fn expected(ty: &str) -> String {
 type Key = Vec<Value>;
 
 #[derive(Default)]
-pub(super) struct Index {
+pub(crate) struct Index {
     // The first key is the business key. The others allow partial updates.
     // A key with more than one match has no unique id.
     keys: Vec<HashMap<Key, Option<Value>>>,
@@ -156,7 +174,7 @@ pub(super) struct Index {
     group_sites: HashMap<Value, Value>,
 }
 
-pub(super) async fn index(db: &mut PgConnection, name: &str, table: &Table) -> sqlx::Result<Index> {
+pub(crate) async fn index(db: &mut PgConnection, name: &str, table: &Table) -> sqlx::Result<Index> {
     let mut index = Index {
         keys: vec![HashMap::new(); table.keys.len()],
         ..Index::default()
@@ -303,7 +321,7 @@ fn new_id() -> Value {
     Value::String(Uuid::now_v7().to_string())
 }
 
-pub(super) fn rows(
+pub(crate) fn rows(
     name: &str,
     table: &Table,
     batch: &mut Batch,

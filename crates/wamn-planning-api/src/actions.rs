@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
+pub(crate) use wamn_import::decimal_string;
 
 use crate::error::{Error, JsonBody};
 
@@ -151,13 +152,6 @@ fn combine_days(value: &Value, other: &str) -> Result<i32, Error> {
                 i32::MAX
             ))
         })
-}
-
-pub(crate) fn decimal_string(text: &str) -> Option<Decimal> {
-    if text.contains('_') {
-        return None;
-    }
-    Decimal::from_str_exact(text).ok()
 }
 
 pub(crate) async fn capacity(

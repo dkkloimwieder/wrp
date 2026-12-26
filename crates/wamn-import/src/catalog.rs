@@ -1,11 +1,13 @@
+//! The columns, keys and references of each table that an import can write.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use sqlx::{PgConnection, Row};
 
-use super::tables;
+use crate::tables;
 
 /// Each set names its table, parent table and parent field.
-pub(super) const SETS: [(&str, &str, &str); 4] = [
+pub const SETS: [(&str, &str, &str); 4] = [
     ("shift_calendar_window", "shift_calendar", "shift_calendar"),
     (
         "shift_calendar_exception",
@@ -20,30 +22,43 @@ pub(super) const SETS: [(&str, &str, &str); 4] = [
     ),
 ];
 
+/// One column of a table.
 #[derive(Debug)]
-pub(super) struct Column {
+pub struct Column {
+    /// PostgreSQL type with its precision.
     pub sql_type: String,
+    /// Whether NULL is not possible.
     pub required: bool,
+    /// SQL expression of the default.
     pub default: Option<String>,
+    /// Table that the value names.
     pub target: Option<String>,
 }
 
+/// A key that finds one row.
 #[derive(Debug)]
-pub(super) struct Unique {
+pub struct Unique {
+    /// Columns in the order of the key.
     pub columns: Vec<String>,
-    // Partial indexes apply only when this boolean is true.
+    /// A partial index applies only when this boolean is true.
     pub flag: Option<String>,
 }
 
+/// One table as an import sees it.
 #[derive(Default, Debug)]
-pub(super) struct Table {
+pub struct Table {
+    /// Columns by name.
     pub columns: BTreeMap<String, Column>,
+    /// Columns of the primary key.
     pub primary: Vec<String>,
+    /// Business keys. The best one comes first.
     pub keys: Vec<Unique>,
+    /// Tables that must come before this one.
     pub parents: BTreeSet<String>,
 }
 
-pub(super) fn writable(name: &str) -> bool {
+/// Returns whether an import can write a table.
+pub fn writable(name: &str) -> bool {
     (tables::CATALOG.contains(&name)
         // Only the calculation writes standard costs.
         && !matches!(name, "system_setting" | "item_standard_cost")
@@ -54,12 +69,14 @@ pub(super) fn writable(name: &str) -> bool {
             && !matches!(name, "sched_run" | "sched_planning_control"))
 }
 
-pub(super) fn supplied_id(name: &str) -> bool {
+/// Returns whether the document gives the ID of a new row.
+pub fn supplied_id(name: &str) -> bool {
     matches!(name, "lot" | "inventory")
 }
 
 impl Table {
-    pub(super) fn field<'a>(&self, column: &'a str) -> &'a str {
+    /// Returns the name of a column in a document. A reference has no `_id` there.
+    pub fn field<'a>(&self, column: &'a str) -> &'a str {
         if self.columns.get(column).is_some_and(|c| c.target.is_some()) {
             column.strip_suffix("_id").unwrap_or(column)
         } else {
@@ -68,7 +85,14 @@ impl Table {
     }
 }
 
-pub(super) async fn load(db: &mut PgConnection) -> sqlx::Result<BTreeMap<String, Table>> {
+/// Reads the description of all tables that an import can write or name.
+///
+/// Call it before a temporary table hides one of them.
+///
+/// # Errors
+///
+/// Returns database failures.
+pub async fn load(db: &mut PgConnection) -> sqlx::Result<BTreeMap<String, Table>> {
     let names: Vec<_> = tables::CATALOG
         .iter()
         .chain(tables::OPERATIONS)
@@ -78,8 +102,14 @@ pub(super) async fn load(db: &mut PgConnection) -> sqlx::Result<BTreeMap<String,
     load_tables(db, &names).await
 }
 
-// Reading defaults and index predicates takes a lock on each named table.
-pub(super) async fn load_tables(
+/// Reads the description of some tables.
+///
+/// Reading defaults and index predicates takes a lock on each named table.
+///
+/// # Errors
+///
+/// Returns database failures.
+pub async fn load_tables(
     db: &mut PgConnection,
     names: &[&str],
 ) -> sqlx::Result<BTreeMap<String, Table>> {

@@ -23,6 +23,7 @@ sqlx.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 uuid.workspace = true
+wamn-import.workspace = true
 wamn-mrp.workspace = true
 wamn-sched.workspace = true
 wamn-sim.workspace = true

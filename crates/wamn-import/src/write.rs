@@ -1,8 +1,10 @@
+//! Writes resolved rows and finds the row of a failed check.
+
 use std::collections::BTreeSet;
 
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
-use super::{Batch, Count, Row, RowError, SETS, catalog::Table};
+use crate::{Batch, Count, Row, RowError, SETS, catalog::Table};
 
 // The source type is part of the import key, so every row has it. Name the lot instead.
 const LOT_TYPE_CHECK: &str = "item_source_standard_lot_type_check";
@@ -73,13 +75,12 @@ fn json(value: &impl serde::Serialize) -> sqlx::Result<String> {
     serde_json::to_string(value).map_err(|e| sqlx::Error::Encode(Box::new(e)))
 }
 
-// A single complete row has already been checked and resolved by UUID.
-pub(super) async fn save(
-    db: &mut PgConnection,
-    name: &str,
-    table: &Table,
-    row: &Row,
-) -> sqlx::Result<()> {
+/// Writes one complete row that is already checked and has IDs.
+///
+/// # Errors
+///
+/// Returns database failures, also a failed check of the row.
+pub async fn save(db: &mut PgConnection, name: &str, table: &Table, row: &Row) -> sqlx::Result<()> {
     execute(
         db,
         &statement(name, table),
@@ -115,7 +116,8 @@ async fn execute(
 }
 
 /// Returns the reason for a failed check that has only the field `yield_pct` at fault.
-pub(super) fn yield_reason(check: &str) -> Option<&'static str> {
+#[must_use]
+pub fn yield_reason(check: &str) -> Option<&'static str> {
     match check {
         "item_source_yield_pct_check" => {
             Some("must be above 0 and at most 100, with up to six decimal places")
@@ -127,7 +129,7 @@ pub(super) fn yield_reason(check: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) async fn merge(
+pub(crate) async fn merge(
     db: &mut PgConnection,
     name: &str,
     table: &Table,
@@ -286,7 +288,12 @@ pub(super) async fn merge(
     })
 }
 
-pub(super) async fn constraint_columns(
+/// Returns the columns of a constraint.
+///
+/// # Errors
+///
+/// Returns database failures.
+pub async fn constraint_columns(
     db: &mut PgConnection,
     name: &str,
     check: &str,

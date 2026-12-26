@@ -7,8 +7,9 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::json;
+use wamn_import::RowError;
 
 #[derive(Debug)]
 pub(crate) struct JsonBody<T>(pub(crate) T);
@@ -58,14 +59,6 @@ pub(crate) async fn body<S: Send + Sync>(
             Error::bad_request()
         }
     })
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct RowError {
-    pub(crate) table: String,
-    pub(crate) row: usize,
-    pub(crate) field: String,
-    pub(crate) message: String,
 }
 
 // A catalog without any cost data can have one error for each item.
@@ -176,6 +169,12 @@ impl Error {
             reason: ErrorType::Rows(errors),
             ..Self::new(StatusCode::UNPROCESSABLE_ENTITY, "Check the import rows.")
         }
+    }
+}
+
+impl From<wamn_import::Error> for Error {
+    fn from(error: wamn_import::Error) -> Self {
+        Self::from_source(error)
     }
 }
 

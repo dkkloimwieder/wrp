@@ -1,8 +1,6 @@
 //! Build the document outside the service. Share the import and read table lists.
 
 mod calls;
-#[path = "../../../wamn-import/src/catalog.rs"]
-mod catalog;
 mod clear;
 mod metric;
 #[path = "../../src/readable.rs"]
@@ -18,6 +16,7 @@ use std::collections::BTreeMap;
 use anyhow::{Result, bail, ensure};
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, Row};
+use wamn_import::catalog;
 
 type Properties = Map<String, Value>;
 type ColumnTypes = BTreeMap<String, String>;

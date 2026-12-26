@@ -1,48 +1,69 @@
-mod catalog;
-#[path = "../../wamn-planning-api/src/import/edit.rs"]
-pub(crate) mod edit;
-#[path = "../../wamn-planning-api/src/import/records.rs"]
-mod records;
-mod resolve;
-#[path = "../../wamn-planning-api/src/import/single.rs"]
-pub(crate) mod single;
-mod write;
+//! Imports documents with business numbers into the tables of the catalog and the orders.
+//!
+//! The planning service imports into the live tables. A simulation fills temporary tables of
+//! the same names with [fill], so both have the same rules and the same texts.
+
+pub mod catalog;
+mod error;
+pub mod resolve;
+pub mod tables;
+pub mod write;
 
 use std::collections::{BTreeMap, HashMap};
 
-use axum::{Json, extract::State};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use wamn_mrp::whole_units::{self, Fraction};
 
-use crate::{
-    error::{Error, JsonBody, RowError},
-    tables,
-};
-use catalog::SETS;
+use catalog::{SETS, Table};
+pub use error::Error;
+pub use resolve::decimal_string;
 
-type Row = Map<String, Value>;
-type Counts = BTreeMap<String, Count>;
+/// One row by field name.
+pub type Row = Map<String, Value>;
+/// What an import changed, by table.
+pub type Counts = BTreeMap<String, Count>;
 
+/// Number of rows that an import changed in one table.
 #[derive(Debug, Default, Serialize)]
-pub(crate) struct Count {
-    inserted: i64,
-    updated: i64,
+pub struct Count {
+    /// New rows.
+    pub inserted: i64,
+    /// Rows with another value than before.
+    pub updated: i64,
+    /// Deleted members, only for a table whose rows belong to a set.
     #[serde(skip_serializing_if = "Option::is_none")]
-    deleted: Option<i64>,
+    pub deleted: Option<i64>,
 }
 
-#[derive(Default)]
-struct Batch {
-    rows: Vec<Row>,
-    parents: Vec<Value>,
-    // Parent row index and the rows of its nested set.
-    nested: Vec<(usize, std::ops::Range<usize>)>,
+/// The rows of one table.
+#[derive(Debug, Default)]
+pub struct Batch {
+    /// Rows in the order of the document.
+    pub rows: Vec<Row>,
+    /// IDs of the parents whose sets the rows replace.
+    pub parents: Vec<Value>,
+    /// Parent row index and the rows of its nested set.
+    pub nested: Vec<(usize, std::ops::Range<usize>)>,
+}
+
+/// A fault of one field of a document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RowError {
+    /// Table of the row.
+    pub table: String,
+    /// Position in the list of the table, from zero.
+    pub row: usize,
+    /// Field of the document. It is empty for a fault of the complete row.
+    pub field: String,
+    /// What is wrong.
+    pub message: String,
 }
 
 impl RowError {
-    fn new(table: &str, row: usize, field: &str, message: impl Into<String>) -> Self {
+    /// Creates the fault of one field.
+    pub fn new(table: &str, row: usize, field: &str, message: impl Into<String>) -> Self {
         Self {
             table: table.into(),
             row,
@@ -52,7 +73,12 @@ impl RowError {
     }
 }
 
-pub(crate) async fn lock(db: &mut sqlx::PgConnection) -> sqlx::Result<()> {
+/// Locks out all other imports and edits until the transaction ends.
+///
+/// # Errors
+///
+/// Returns database failures.
+pub async fn lock(db: &mut PgConnection) -> sqlx::Result<()> {
     // Serialize imports, including matches on keys without a unique index.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('wamn-planning-api/import',0))")
         .execute(&mut *db)
@@ -63,23 +89,51 @@ pub(crate) async fn lock(db: &mut sqlx::PgConnection) -> sqlx::Result<()> {
     Ok(())
 }
 
-pub(crate) async fn post(
-    State(pool): State<PgPool>,
-    JsonBody(document): JsonBody<Row>,
-) -> Result<Json<Counts>, Error> {
-    apply(&pool, document).await?.map(Json).map_err(Error::rows)
+/// Imports a parsed document and preserves the input row numbers for CSV callers.
+///
+/// The inner error has every fault of the rows. Nothing is stored then.
+///
+/// # Errors
+///
+/// Returns database failures.
+pub async fn apply(
+    pool: &PgPool,
+    document: Map<String, Value>,
+) -> Result<Result<Counts, Vec<RowError>>, Error> {
+    let mut tx = pool.begin().await?;
+    lock(&mut tx).await?;
+    let tables = catalog::load(&mut tx).await?;
+    let counts = match fill(&mut tx, &tables, document).await? {
+        Ok(counts) => counts,
+        Err(errors) => return Ok(Err(errors)),
+    };
+    tx.commit().await?;
+    for (name, count) in &counts {
+        if count.inserted + count.updated > 1_000 {
+            // unpack accepts only known table names.
+            let sql = format!("ANALYZE {name}");
+            if let Err(error) = sqlx::query(AssertSqlSafe(sql)).execute(pool).await {
+                eprintln!("ANALYZE failed for {name}: {error}");
+            }
+        }
+    }
+    Ok(Ok(counts))
 }
 
-/// Imports a parsed document and preserves the input row numbers for CSV callers.
-pub(crate) async fn apply(
-    pool: &PgPool,
+/// Writes the rows of a document on an open transaction, without a lock.
+///
+/// The caller rolls back after a fault, because some rows can be there already.
+///
+/// # Errors
+///
+/// Returns database failures.
+pub async fn fill(
+    db: &mut PgConnection,
+    tables: &BTreeMap<String, Table>,
     document: Map<String, Value>,
 ) -> Result<Result<Counts, Vec<RowError>>, Error> {
     let mut errors = Vec::new();
     let mut batches = unpack(document, &mut errors);
-    let mut tx = pool.begin().await?;
-    lock(&mut tx).await?;
-    let tables = catalog::load(&mut tx).await?;
     let mut order = Vec::new();
     let mut remaining: Vec<_> = batches.keys().map(String::as_str).collect();
     while !remaining.is_empty() {
@@ -89,7 +143,7 @@ pub(crate) async fn apply(
                 .iter()
                 .all(|p| !remaining.contains(&p.as_str()))
         }) else {
-            return Err(Error::from_source("Import tables have a reference cycle."));
+            return Err(error::reference_cycle());
         };
         order.push(remaining.remove(next).to_string());
     }
@@ -97,10 +151,10 @@ pub(crate) async fn apply(
     let mut indexes = HashMap::new();
     for name in &order {
         let table = &tables[name];
-        let mut batch = batches
-            .remove(name)
-            .ok_or_else(|| Error::from_source(format!("Missing import batch for {name}.")))?;
-        resolve::prepare(&mut tx, name, table, &mut batch, &mut errors, false).await?;
+        let Some(mut batch) = batches.remove(name) else {
+            unreachable!("the order has only names of batches, not {name}");
+        };
+        resolve::prepare(db, name, table, &mut batch, &mut errors, false).await?;
         let mut targets: Vec<_> = table
             .columns
             .values()
@@ -120,7 +174,7 @@ pub(crate) async fn apply(
                 }
                 indexes.insert(
                     target.clone(),
-                    resolve::index(&mut tx, target, &tables[target]).await?,
+                    resolve::index(db, target, &tables[target]).await?,
                 );
             }
         }
@@ -130,31 +184,22 @@ pub(crate) async fn apply(
     let mut counts = BTreeMap::new();
     for name in order {
         let batch = &batches[&name];
-        let count = write::merge(&mut tx, &name, &tables[&name], batch, &mut errors).await?;
+        let count = write::merge(db, &name, &tables[&name], batch, &mut errors).await?;
         counts.insert(name, count);
     }
     if errors.is_empty() {
-        errors = fractions(&mut tx, &batches).await?;
-        errors.extend(scrap_totals(&mut tx, &batches).await?);
+        errors = fractions(db, &batches).await?;
+        errors.extend(scrap_totals(db, &batches).await?);
     }
     if !errors.is_empty() {
         return Ok(Err(errors));
-    }
-    tx.commit().await?;
-    for (name, count) in &counts {
-        if count.inserted + count.updated > 1_000 {
-            // unpack accepts only known table names.
-            let sql = format!("ANALYZE {name}");
-            if let Err(error) = sqlx::query(AssertSqlSafe(sql)).execute(pool).await {
-                eprintln!("ANALYZE failed for {name}: {error}");
-            }
-        }
     }
     Ok(Ok(counts))
 }
 
 /// Returns the ID of a resolved row in the form of [`whole_units::Link`].
-fn row_id(name: &str, row: &Row) -> Option<String> {
+#[must_use]
+pub fn row_id(name: &str, row: &Row) -> Option<String> {
     let id = |field| row.get(field).and_then(Value::as_str);
     if name == "item_planning_policy" {
         Some(format!("{}/{}", id("item_id")?, id("site_location_id")?))

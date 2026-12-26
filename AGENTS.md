@@ -187,6 +187,7 @@ The repository separates planning, database access, and migrations.
   Set `without_due_time` if `due_at` is only the end of the horizon.
   `src/explain.rs` and its submodules explain a finite schedule. They read the finished result and never change a decision. The rules for sales there and in `wamn-sched/src/extract/sales.rs` are those of `wamn-planning-api/src/read/summary.sql`. Change both together.
 - `crates/wamn-sched/` reads scheduling inputs, stores results and provides the `wamn-sched` command.
+- `crates/wamn-import/` writes import documents with business numbers into the tables. `apply` is the live import with its lock. `fill` needs an open transaction, takes no lock and also works on temporary tables of the same names.
 - `crates/wamn-planning-api/` serves the planning data and actions as JSON over HTTP. It has no planning or scheduling logic.
   If a migration changes a table, rebuild `docs/openapi.json` with the `make_openapi` example.
   To make a catalog record editable, add it to `src/import/records.rs` and rebuild the document.
