@@ -105,13 +105,14 @@ impl Error {
         let reason = reason.into();
         let mut source: Option<&(dyn std::error::Error + 'static)> = Some(reason.as_ref());
         while let Some(error) = source {
+            // A deadlock, a serialization failure or the end of the wait for a lock.
             if matches!(
                 error
                     .downcast_ref::<sqlx::Error>()
                     .and_then(sqlx::Error::as_database_error)
                     .and_then(|e| e.code())
                     .as_deref(),
-                Some("40P01" | "40001")
+                Some("40P01" | "40001" | "55P03")
             ) {
                 return Self::new(
                     StatusCode::CONFLICT,

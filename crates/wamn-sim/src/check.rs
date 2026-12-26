@@ -12,6 +12,7 @@ use sim_core::input::StartData;
 use sim_core::item_settings::ItemChange;
 use sim_core::settings::DEFAULT_DAYS;
 use sqlx::PgPool;
+use wamn_mrp::extract::begin_read;
 
 use crate::run::StopOnDrop;
 use crate::settings::document as complete_document;
@@ -192,9 +193,7 @@ impl CheckAnswer {
 /// Returns an error for a database failure.
 pub async fn check_settings(pool: &PgPool, document: &Value) -> Result<CheckAnswer, Error> {
     let mut answer = CheckAnswer::new(document);
-    let mut tx = pool
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .await?;
+    let mut tx = begin_read(pool).await?;
     let prepared = match parse_settings(document) {
         Ok(settings) => launch::prepare(&mut tx, settings).await,
         Err(error) => Err(error),

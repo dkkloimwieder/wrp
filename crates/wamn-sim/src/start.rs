@@ -35,7 +35,7 @@ use sim_core::item_settings::{self, ItemChange, ItemContext};
 use sim_core::settings::{CombineDays, Condition, Policy, RunSettings};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
-use wamn_mrp::extract::{cost_input, cost_snapshot};
+use wamn_mrp::extract::{begin_read, cost_input, cost_snapshot};
 use wamn_mrp::{ExtractOptions, Extracted, Rows, extract_on};
 use wamn_sched::static_on;
 
@@ -122,9 +122,7 @@ async fn read_in_transaction(
     progress: &Arc<Progress>,
     measure: bool,
 ) -> Result<ReadStart, Error> {
-    let mut tx = pool
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .await?;
+    let mut tx = begin_read(pool).await?;
     let read = read_shorter(&mut tx, settings, progress, measure).await?;
     tx.commit().await?;
     Ok(read)
@@ -138,9 +136,7 @@ pub(crate) async fn start_data_of_run(
     settings: &CompleteSettings,
     progress: &Arc<Progress>,
 ) -> Result<(StartData, Value), Error> {
-    let mut tx = pool
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .await?;
+    let mut tx = begin_read(pool).await?;
     let ReadStart { data, orders, .. } = read_shorter(&mut tx, settings, progress, false).await?;
     let checksums = fingerprint::fingerprint(&mut tx, &data, orders.as_ref()).await?;
     tx.commit().await?;

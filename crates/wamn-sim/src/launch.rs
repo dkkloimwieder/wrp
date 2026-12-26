@@ -4,6 +4,7 @@ use serde_json::Value;
 use sim_core::settings::{RunSettings, SettingFault};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
+use wamn_mrp::extract::begin_read;
 
 use crate::control::end_lost_runs;
 use crate::settings::{Prepared, complete, document};
@@ -89,9 +90,7 @@ impl StartedRun {
 /// catalog cannot give, [unsupported data](Error::is_unsupported_data)
 /// and [a run in progress](Error::is_run_in_progress). None of them stores a run.
 pub async fn start_run(pool: &PgPool, settings: SimulationSettings) -> Result<StartedRun, Error> {
-    let mut tx = pool
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .await?;
+    let mut tx = begin_read(pool).await?;
     let mut prepared = prepare(&mut tx, settings).await?;
     let timezone = prepared.settings.timezone.clone();
     let problems = problems::counted(&mut tx, &prepared.settings.run, &timezone).await?;

@@ -4,6 +4,7 @@
 //! planning or scheduling logic.
 
 mod actions;
+mod clear;
 mod costs;
 mod demo_catalog;
 mod demo_demand;

@@ -22,6 +22,7 @@ use wamn_sim::{ListOptions, MAX_DELETED_RUNS, RunRecord, RunSort, RunStatus};
 
 use crate::{
     actions::action,
+    clear,
     error::{Error, JsonBody},
 };
 
@@ -158,7 +159,8 @@ pub(crate) async fn run(
 
 /// Tells what a start with these settings would do.
 ///
-/// The work ends if the client leaves, so this must not run as an action.
+/// The work ends if the client leaves, so this must not run as an action. It also ends if
+/// somebody deletes the data.
 pub(crate) async fn check(
     State(pool): State<PgPool>,
     JsonBody(document): JsonBody<Value>,
@@ -166,8 +168,13 @@ pub(crate) async fn check(
     if !document.is_object() {
         return Err(Error::bad_request());
     }
-    let answer = wamn_sim::check_settings(&pool, &document).await?;
-    Ok(Json(json!(answer)))
+    tokio::select! {
+        answer = wamn_sim::check_settings(&pool, &document) => Ok(Json(json!(answer?))),
+        () = clear::requested(&pool) => Err(Error::new(
+            StatusCode::CONFLICT,
+            "The data is being deleted. Check again in a moment.",
+        )),
+    }
 }
 
 pub(crate) async fn settings(State(pool): State<PgPool>) -> Result<Json<Value>, Error> {

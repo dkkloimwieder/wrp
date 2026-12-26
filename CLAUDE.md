@@ -185,6 +185,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0022_saved_stopped.sql` adds `saved_stopped` to `sched_run`. It is true if the limit of the explanation left some large holders without saved values.
 - `migrations/0023_simulation_order_numbers.sql` adds the numbers of the order and of the line to `sim_line_result`. They are null for an order of the database.
 - `migrations/0024_simulation_days.sql` creates `sim_item_daily` with one row for each item, site and case. Its arrays have all counted days. `sim_center_daily` has the same form for the hours of a work center. Nobody writes `sim_item_stock` any more. It keeps the weekly rows of old runs, and the metrics still read them.
+- `migrations/0025_clear_order_indexes.sql` adds the indexes that a clear of orders needs for the foreign keys to orders, operations and receipt lines.
 
 ### Scheduling milestone 3
 
@@ -248,6 +249,7 @@ The rule ids refer to the Pragmatic Rust Guidelines.
 - Take row locks in one fixed order. An MRP coordination transaction (admission, publication, firming, conversion) locks `mrp_planning_control` first. The operational stand-in transactions in `ops.rs` do not take that lock.
 - Unfirming (`undo.rs`) also locks `mrp_planning_control` first. The save of a run holds `FOR KEY SHARE` on the firm orders that it names, so lock them `FOR NO KEY UPDATE` there.
 - Lock `sched_planning_control` first for authoritative scheduling admission and publication.
+- Each read of start data begins with `LOCK TABLE mrp_run IN ACCESS SHARE MODE`, before its first query. A clear uses TRUNCATE and takes the exclusive lock on `mrp_run` first, so no read sees a mix of old and empty tables. Use `wamn_mrp::extract::begin_read`. `wamn-sched` repeats the statement.
 - Lock rows within each table in ascending UUID order.
 - A build and a loss lock their rows `FOR NO KEY UPDATE` in this order: work order, operations, input lines, unit types, items, reservations, inventory.
 - Convert each quantity to the family base unit during extraction, before aggregation.

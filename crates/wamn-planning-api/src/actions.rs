@@ -45,12 +45,22 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::new(StatusCode::UNPROCESSABLE_ENTITY, message)
 }
 
+// Only a request that made a run meets this error. Somebody deleted the row of the run.
+fn run_deleted() -> Error {
+    Error::new(
+        StatusCode::CONFLICT,
+        "The run was stopped, because its data was deleted.",
+    )
+}
+
 impl From<wamn_mrp::Error> for Error {
     fn from(error: wamn_mrp::Error) -> Self {
         if error.is_invalid_cost_data() {
             Error::costs(error.cost_faults().to_vec())
-        } else if error.is_unknown_order() || error.is_unknown_run() {
+        } else if error.is_unknown_order() {
             Error::new(StatusCode::NOT_FOUND, message(&error))
+        } else if error.is_unknown_run() {
+            run_deleted()
         } else if error.is_run_in_progress()
             || error.is_stale_planned_order()
             || error.is_cancelled_firm_planned_order()
@@ -85,6 +95,8 @@ impl From<wamn_sched::Error> for Error {
     fn from(error: wamn_sched::Error) -> Self {
         if error.is_unknown_mrp_run() {
             Error::new(StatusCode::NOT_FOUND, message(&error))
+        } else if error.is_unknown_run() {
+            run_deleted()
         } else if error.is_run_in_progress() || error.is_unusable_mrp_run() {
             Error::new(StatusCode::CONFLICT, message(&error))
         } else if error.is_invalid_horizon()

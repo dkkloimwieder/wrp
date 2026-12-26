@@ -26,7 +26,7 @@ use mrp_core::{
     SupplyType, schedule,
 };
 use rust_decimal::Decimal;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{Error, error};
@@ -277,7 +277,7 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
 /// Reads the planning inputs on an open connection.
 ///
 /// Several calls in one transaction see the same data if it is a repeatable
-/// read transaction. The caller begins and ends the transaction. This function
+/// read transaction. The caller begins it with [begin_read] and ends it. This function
 /// does not write.
 ///
 /// # Errors
@@ -290,14 +290,33 @@ pub async fn extract_on(
     Ok(read_inputs(db, options, &mut None, None).await?.0)
 }
 
+/// Opens a read-only, repeatable-read transaction for the inputs of a plan.
+///
+/// A deletion of the data empties whole tables, and a transaction with an older state then
+/// sees them as empty. So each read of start data holds a shared lock on `mrp_run` from
+/// its begin, and the deletion takes the exclusive lock first. The two wait for each other.
+/// Reads never wait for other reads or for a run. LOCK takes no snapshot, so a read that
+/// had to wait sees the complete new state.
+///
+/// # Errors
+///
+/// Returns an error for a database failure.
+pub async fn begin_read(pool: &PgPool) -> sqlx::Result<Transaction<'static, Postgres>> {
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    sqlx::query("LOCK TABLE mrp_run IN ACCESS SHARE MODE")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 pub(crate) async fn extract_snapshot(
     pool: &PgPool,
     options: &ExtractOptions,
     used: &mut Option<UsedSettings>,
 ) -> Result<(Extracted, Option<String>), Error> {
-    let mut tx = pool
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .await?;
+    let mut tx = begin_read(pool).await?;
     let result = read_inputs(&mut tx, options, used, None).await?;
     tx.commit().await?;
     Ok(result)

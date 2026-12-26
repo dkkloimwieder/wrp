@@ -524,6 +524,7 @@ If a peg quantity cannot fit exactly, persistence rejects the result before writ
 
 ## Coordinate planning and posting
 
+Each read of start data by MRP, the scheduler and the simulation begins with `LOCK TABLE mrp_run IN ACCESS SHARE MODE`. Reads and runs do not wait for each other because of it. A deletion with TRUNCATE takes the exclusive lock on `mrp_run` first, because TRUNCATE is not safe for a transaction with an older state.
 The session advisory lock admits one authoritative run at a time. Reserve its key and keep the session through publication.
 Lock `mrp_planning_control` first for authoritative admission, publication, firming, unfirming and conversion.
 For conversion and unfirming, lock the firm planned orders next.

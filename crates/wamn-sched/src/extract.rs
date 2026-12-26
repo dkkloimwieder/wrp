@@ -243,6 +243,10 @@ pub(crate) async fn extract_for_run(
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
+    // A deletion of the data waits for this lock. See wamn_mrp::extract::begin_read.
+    sqlx::query("LOCK TABLE mrp_run IN ACCESS SHARE MODE")
+        .execute(&mut *tx)
+        .await?;
     // Admission committed before this snapshot, so another MRP run may have published.
     if run_type == RunType::Authoritative
         && let Some(id) = options.mrp_run_id
