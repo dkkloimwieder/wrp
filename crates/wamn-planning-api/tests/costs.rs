@@ -388,6 +388,124 @@ async fn only_a_make_source_accepts_a_standard_lot(pool: PgPool) -> Result<()> {
     Ok(())
 }
 
+/// Sets the price and the four values of the reliability in a row.
+fn set_vendor(row: &mut Value, values: [Value; 5]) {
+    let fields = "unit_cost on_time_pct days_late_low days_late_likely days_late_high";
+    for (field, value) in fields.split(' ').zip(values) {
+        row[field] = value;
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_a_purchase_source_accepts_the_values_of_a_vendor(pool: PgPool) -> Result<()> {
+    let mut demo: Value = serde_json::from_str(include_str!("../../../examples/demo.json"))?;
+    call(&pool, "POST", "/api/import", &demo, 200).await?;
+    let some = || ["9.5", "90", "1", "3", "10"].map(|text| json!(text));
+    let none = || [(); 5].map(|()| Value::Null);
+    for source in rows(&pool, "item_source", "").await? {
+        let path = format!("/api/catalog/item-source/{}", text(&source, "id"));
+        let mut row = source.clone();
+        set_vendor(&mut row, some());
+        if source["source_type"] != "buy" {
+            let error = put(&pool, &path, row, 422).await?;
+            names(&error, "Only a purchase source");
+            continue;
+        }
+        let saved = put(&pool, &path, row.clone(), 200).await?;
+        assert_eq!(saved["unit_cost"], "9.5");
+        assert_eq!(saved["days_late_high"], "10");
+        for (field, value, message) in [
+            ("on_time_pct", Value::Null, "all four values or none"),
+            ("days_late_high", Value::Null, "all four values or none"),
+            ("on_time_pct", json!("100.5"), "from 0 to 100"),
+            ("days_late_low", json!("4"), "must ascend"),
+            ("days_late_high", json!("3651"), "from 0 to 3650"),
+            ("unit_cost", json!("-1"), "0 or more"),
+        ] {
+            let mut wrong = row.clone();
+            wrong[field] = value;
+            names(&put(&pool, &path, wrong, 422).await?, message);
+        }
+        let mut empty = row.clone();
+        set_vendor(&mut empty, none());
+        assert_eq!(
+            put(&pool, &path, empty, 200).await?["unit_cost"],
+            Value::Null
+        );
+    }
+    // An import follows the same rules and keeps the values that it leaves out.
+    let sources = demo["item_source"].as_array_mut().context("sources")?;
+    let buy = sources.iter().position(|s| s["source_type"] == "buy");
+    let buy = buy.context("buy")?;
+    set_vendor(&mut sources[buy], some());
+    call(
+        &pool,
+        "POST",
+        "/api/import",
+        &json!({"item_source":sources}),
+        200,
+    )
+    .await?;
+    set_vendor(&mut sources[buy], none());
+    let fields = sources[buy].as_object_mut().context("row")?;
+    fields.retain(|_, value| !value.is_null());
+    let one = json!({"item_source":[sources[buy]]});
+    call(&pool, "POST", "/api/import", &one, 200).await?;
+    let stored = rows(&pool, "item_source", "").await?;
+    let priced = stored.iter().filter(|row| row["unit_cost"] == "9.5");
+    assert_eq!(priced.count(), 1);
+    let one = one["item_source"][0].clone();
+    let mut wrong = one.clone();
+    wrong["days_late_low"] = Value::Null;
+    let error = call(
+        &pool,
+        "POST",
+        "/api/import",
+        &json!({"item_source":[wrong]}),
+        422,
+    )
+    .await?;
+    assert_eq!(
+        error["errors"][0]["message"],
+        "Give all four values or none."
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_reliability_of_a_vendor_is_one_record(pool: PgPool) -> Result<()> {
+    let demo = serde_json::from_str(include_str!("../../../examples/demo.json"))?;
+    call(&pool, "POST", "/api/import", &demo, 200).await?;
+    let vendor = rows(&pool, "vendor", "").await?[0].clone();
+    let path = format!("/api/catalog/vendor-performance/{}", text(&vendor, "id"));
+    let good = json!({"on_time_pct":"70","days_late_low":"3","days_late_likely":"7","days_late_high":"25"});
+    let saved = put(&pool, &path, good.clone(), 200).await?;
+    assert_eq!(saved["on_time_pct"], "70");
+    let table = rows(&pool, "vendor_performance", "&sort=vendor.number").await?;
+    assert_eq!(table[0]["vendor_id"], vendor["id"]);
+    for (field, value) in [
+        ("on_time_pct", json!("101")),
+        ("days_late_low", json!("8")),
+        ("days_late_high", Value::Null),
+    ] {
+        let mut wrong = good.clone();
+        wrong[field] = value;
+        names(&put(&pool, &path, wrong, 422).await?, field);
+    }
+    let unknown = format!("/api/catalog/vendor-performance/{}", Uuid::nil());
+    put(&pool, &unknown, good, 404).await?;
+    call(&pool, "DELETE", &path, &Value::Null, 200).await?;
+    assert!(rows(&pool, "vendor_performance", "").await?.is_empty());
+    let data = json!({"vendor_performance":[{"vendor":vendor["number"],"on_time_pct":"98",
+        "days_late_low":"1","days_late_likely":"1","days_late_high":"3"}]});
+    let counts = call(&pool, "POST", "/api/import", &data, 200).await?;
+    assert_eq!(
+        counts["vendor_performance"],
+        json!({"inserted":1,"updated":0})
+    );
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn import_names_the_standard_lot_of_a_buy_or_transfer_source(pool: PgPool) -> Result<()> {
     let mut data: Value = serde_json::from_str(include_str!("../../../examples/demo.json"))?;

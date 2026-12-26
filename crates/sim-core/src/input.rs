@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use mrp_core::{
-    DemandOccurrence, DemandRef, ExtKey, NodeKey, OrderType, PlanningSnapshot, SupplyOccurrence,
-    SupplyType,
+    DemandOccurrence, DemandRef, ExtKey, NodeKey, OrderType, PlanningSnapshot, SourceType,
+    SupplyOccurrence, SupplyType,
 };
 use rust_decimal::Decimal;
 use sched_core::StaticSchedule;
@@ -21,7 +21,8 @@ use crate::charts::{ChartInput, ChartPlan, SalesLineOwner};
 use crate::demand::AverageDemand;
 use crate::engine::{Factory, Names};
 use crate::item_settings::{ItemChange, ItemContext};
-use crate::settings::{Condition, Policy, RunSettings};
+use crate::settings::{Condition, Policy, RunSettings, VendorChoice};
+use crate::vendors::{self, VendorData};
 use crate::world::{OpenPurchase, OpenSale, Opening};
 use crate::{SimError, conditions, error, item_settings};
 
@@ -152,6 +153,15 @@ impl PlanningInputs {
             .filter_map(|(vendor, calendar)| Some((vendor.clone()?, calendar.clone()?)))
             .collect();
         let mut open_orders = Vec::new();
+        let mut own_sources = BTreeMap::new();
+        let bought = snapshot.sources.iter();
+        for row in bought.filter(|row| row.active && row.source_type == SourceType::Buy) {
+            let key = (&row.item_id, &row.site_location_id, &row.vendor_id);
+            let first = own_sources.entry(key).or_insert(row);
+            if (row.priority, &row.id) < (first.priority, &first.id) {
+                *first = row;
+            }
+        }
         for row in std::mem::take(&mut snapshot.supplies) {
             let bought = matches!(
                 row.supply_type,
@@ -172,6 +182,9 @@ impl PlanningInputs {
                 )));
             };
             let start = snapshot.snapshot_date;
+            let (item, site) = (&row.node.item_id, &row.node.site_location_id);
+            let source = own_sources.get(&(item, site, &row.vendor_id));
+            let item_source_id = source.map(|source| &source.id);
             opening.purchases.push(OpenPurchase {
                 durable_key: row.durable_key,
                 node: row.node,
@@ -180,6 +193,7 @@ impl PlanningInputs {
                 issue_date: row.start_date,
                 promised_date: date.max(start),
                 wanted_date: row.wanted_date.or((date < start).then_some(date)),
+                item_source_id: item_source_id.cloned(),
                 vendor_id: row.vendor_id,
             });
         }
@@ -283,6 +297,8 @@ pub struct StartData {
     pub basis: CostBasis,
     /// Facts about the stored items. It is empty if no policy has item settings.
     pub context: ItemContext,
+    /// Prices and reliability of the vendors.
+    pub vendors: Arc<VendorData>,
     /// Planning inputs with the stored data, one for each set of planning settings.
     pub bases: Vec<Arc<PlanningInputs>>,
     /// Data of each condition in the order of the settings.
@@ -350,8 +366,8 @@ impl StartData {
             return Ok(Arc::clone(base));
         }
         let seed = self.settings.seed;
-        let (inputs, _) =
-            changed_inputs(base, policy, condition, seed, &self.context, &data.demand)?;
+        let items = (&self.context, &data.demand);
+        let (inputs, _) = changed_inputs(base, policy, condition, seed, items, &self.vendors)?;
         Ok(Arc::new(inputs))
     }
 }
@@ -359,7 +375,9 @@ impl StartData {
 /// Returns whether a case has other planning inputs than the stored data.
 #[must_use]
 pub fn changes_inputs(policy: &Policy, condition: &Condition) -> bool {
-    condition.changes_data() || !policy.item_settings.is_empty()
+    condition.changes_data()
+        || !policy.item_settings.is_empty()
+        || policy.vendor_choice != VendorChoice::Stored
 }
 
 /// Copies the stored inputs and applies first the condition and then the policy.
@@ -374,11 +392,13 @@ pub fn changed_inputs(
     policy: &Policy,
     condition: &Condition,
     seed: u64,
-    context: &ItemContext,
-    demand: &AverageDemand,
+    (context, demand): (&ItemContext, &AverageDemand),
+    vendors: &VendorData,
 ) -> Result<(PlanningInputs, Vec<ItemChange>), SimError> {
     let mut inputs = base.clone();
     conditions::apply(&mut inputs, condition, seed)?;
+    // The lead times of the condition count, and the first source decides the horizon.
+    vendors::choose(&mut inputs, policy.vendor_choice, vendors);
     let changes = item_settings::apply(&mut inputs, policy, context, demand)?;
     Ok((inputs, changes))
 }

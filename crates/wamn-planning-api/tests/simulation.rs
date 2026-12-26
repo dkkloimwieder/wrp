@@ -853,7 +853,7 @@ async fn the_settings_list_has_every_setting_and_the_present_defaults(pool: PgPo
     let rows = list["settings"].as_array().context("settings")?;
     let count = |place: &str| rows.iter().filter(|row| row["place"] == place).count();
     let places = ["policy", "item_settings", "conditions", "event_variants"];
-    assert_eq!(places.map(count), [14, 11, 5, 7]);
+    assert_eq!(places.map(count), [15, 11, 5, 9]);
     let find = |key: &str| {
         let row = rows.iter().find(|row| row["key"] == key);
         row.with_context(|| format!("no {key}"))

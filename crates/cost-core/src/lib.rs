@@ -13,7 +13,7 @@ mod routes;
 
 use std::collections::BTreeMap;
 
-use mrp_core::{ExtKey, NodeKey};
+use mrp_core::{ExtKey, ItemSource, NodeKey};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +34,9 @@ pub use routes::preferred_sources;
 pub struct CostInput {
     /// Purchase cost of one base unit by item.
     pub unit_costs: BTreeMap<ExtKey, Decimal>,
+    /// Purchase cost of one base unit by purchase source. It wins over the one of the item.
+    #[serde(default)]
+    pub source_costs: BTreeMap<ExtKey, Decimal>,
     /// Cost of one hour of station time by work center.
     pub rates: BTreeMap<ExtKey, Rate>,
     /// Units started in a normal lot by source.
@@ -42,6 +45,16 @@ pub struct CostInput {
     pub operations: BTreeMap<ExtKey, Vec<RawOperation>>,
     /// Numbers and names for error messages.
     pub names: Names,
+}
+
+impl CostInput {
+    /// Returns the purchase cost of one base unit from a source.
+    #[must_use]
+    pub fn price(&self, source: &ItemSource) -> Option<Decimal> {
+        let own = self.source_costs.get(&source.id);
+        own.or_else(|| self.unit_costs.get(&source.item_id))
+            .copied()
+    }
 }
 
 /// Hourly rates of a work center, each absent until somebody enters it.

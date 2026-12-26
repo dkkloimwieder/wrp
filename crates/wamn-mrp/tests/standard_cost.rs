@@ -493,6 +493,20 @@ async fn calculations_at_the_same_time_wait_for_each_other(pool: PgPool) -> Resu
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn the_price_of_a_source_replaces_the_unit_cost_of_its_item(pool: PgPool) -> Result<()> {
+    let s = shop(&pool).await?;
+    price(&pool, s.part, None).await?;
+    sqlx::query("UPDATE item_source SET unit_cost = 18.4 WHERE item_id = $1")
+        .bind(s.part)
+        .execute(&pool)
+        .await?;
+    calculate_standard_costs(&pool, Some(day(0))).await?;
+    let row = stored(&pool, s.part, s.f.site.id).await?;
+    assert_eq!(row.map(|r| r.0), Some(dec("18.4")));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn columns_reject_invalid_values_and_a_deleted_source_drops_its_cost(
     pool: PgPool,
 ) -> Result<()> {
@@ -506,6 +520,17 @@ async fn columns_reject_invalid_values_and_a_deleted_source_drops_its_cost(
         "UPDATE item_source SET standard_lot_qty = 0 WHERE source_type = 'make'",
         "UPDATE item_source SET standard_lot_qty = 'NaN' WHERE source_type = 'make'",
         "UPDATE item_source SET standard_lot_qty = 5 WHERE source_type = 'buy'",
+        "UPDATE item_source SET unit_cost = 5 WHERE source_type = 'make'",
+        "UPDATE item_source SET unit_cost = 'NaN' WHERE source_type = 'buy'",
+        "UPDATE item_source SET on_time_pct = 90 WHERE source_type = 'buy'",
+        "UPDATE item_source SET (on_time_pct, days_late_low, days_late_likely, days_late_high)
+             = (90, 1, 3, 10) WHERE source_type = 'make'",
+        "UPDATE item_source SET (on_time_pct, days_late_low, days_late_likely, days_late_high)
+             = (101, 1, 3, 10) WHERE source_type = 'buy'",
+        "UPDATE item_source SET (on_time_pct, days_late_low, days_late_likely, days_late_high)
+             = (90, 4, 3, 10) WHERE source_type = 'buy'",
+        "UPDATE item_source SET (on_time_pct, days_late_low, days_late_likely, days_late_high)
+             = (90, 1, 3, 'NaN') WHERE source_type = 'buy'",
     ] {
         let error = sqlx::query(change)
             .execute(&pool)

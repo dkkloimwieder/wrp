@@ -52,7 +52,8 @@ fn both_example_files_are_valid_and_say_that_their_numbers_are_invented() {
             "station_stops": [{
                 "mean_open_hours": "200", "repair_hours": {"low": "1", "high": "24"},
                 "distribution": "long_tail"
-            }]
+            }],
+            "vendor_performance": [], "vendor_outages": []
         })
     );
     // The planned loss is the mean of the scrap and of the part use.

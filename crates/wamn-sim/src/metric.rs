@@ -64,11 +64,13 @@ pub enum Dimension {
     WorkCenter,
     /// A class of days late.
     LateClass,
+    /// A vendor.
+    Vendor,
 }
 
 impl Dimension {
     /// All dimensions in the order of the list.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Policy,
         Self::Condition,
         Self::Trial,
@@ -81,6 +83,7 @@ impl Dimension {
         Self::Line,
         Self::WorkCenter,
         Self::LateClass,
+        Self::Vendor,
     ];
 
     /// Returns the key in requests and answers.
@@ -99,6 +102,7 @@ impl Dimension {
             Self::Line => "line",
             Self::WorkCenter => "work_center",
             Self::LateClass => "late_class",
+            Self::Vendor => "vendor",
         }
     }
 
@@ -118,6 +122,7 @@ impl Dimension {
             Self::Line => "Sales line",
             Self::WorkCenter => "Work center",
             Self::LateClass => "Days late",
+            Self::Vendor => "Vendor",
         }
     }
 
@@ -148,6 +153,7 @@ impl Dimension {
             Self::Line => &["line"],
             Self::WorkCenter => &["work_center"],
             Self::LateClass => &["late_class"],
+            Self::Vendor => &["vendor"],
         }
     }
 
@@ -483,6 +489,20 @@ struct Tally {
     past_days: u32,
 }
 
+/// The purchases from some vendors in one trial.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Purchases {
+    orders: Decimal,
+    deliveries: Decimal,
+    on_time: Decimal,
+    /// Sum of the days late.
+    late_days: Decimal,
+    value: Decimal,
+    price_difference: Decimal,
+    stock_value: Decimal,
+    sold_items: Decimal,
+}
+
 type OfTrial = fn(&TrialValues) -> Option<Decimal>;
 
 /// The place of the values of a metric.
@@ -506,6 +526,8 @@ enum Source {
     Items { value: bool },
     /// `sim_item_cost`, which has only sums over all trials.
     Supply(fn(&SupplyCost) -> Option<Decimal>),
+    /// `sim_vendor_result`.
+    Vendors(fn(&Purchases) -> Option<Decimal>),
 }
 
 /// One metric that a user can read.
@@ -606,6 +628,13 @@ const SUPPLY: &[Dimension] = &[
     Dimension::Site,
 ];
 
+const VENDORS: &[Dimension] = &[
+    Dimension::Policy,
+    Dimension::Condition,
+    Dimension::Trial,
+    Dimension::Vendor,
+];
+
 const ONLY_MEAN: &[MetricStatistic] = &[MetricStatistic::Mean];
 const NO_SUM: &[MetricStatistic] = &[
     MetricStatistic::Mean,
@@ -628,6 +657,8 @@ const LINES_DUE: &str = "lines_due";
 /// The keys of the metrics that count a shared station for each of its work centers.
 const STOP_HOURS: &str = "stop_hours";
 const STOP_OPEN_HOURS: &str = "stop_open_hours";
+/// The metric whose values of two vendors have no sum.
+const VENDOR_SOLD_ITEMS: &str = "vendor_sold_items";
 
 impl Metric {
     /// Returns every dimension that a complete run can answer.
@@ -646,6 +677,7 @@ impl Metric {
             Source::Centers(..) | Source::RunTimes(_) => CENTERS,
             Source::Items { .. } => ITEMS,
             Source::Supply(_) => SUPPLY,
+            Source::Vendors(_) => VENDORS,
         }
     }
 
@@ -661,6 +693,10 @@ impl Metric {
         }
         if matches!(self.source, Source::Items { .. }) {
             required.push(Dimension::Item);
+        }
+        // Two vendors can share a sold item, so their numbers have no sum.
+        if self.key == VENDOR_SOLD_ITEMS {
+            required.push(Dimension::Vendor);
         }
         required
     }
@@ -682,7 +718,7 @@ impl Metric {
     fn is_sum(&self) -> bool {
         match self.source {
             // An old run does not have every column, and nobody knows its value.
-            Source::Trial(_) => false,
+            Source::Trial(_) | Source::Vendors(_) => false,
             Source::Jobs(..) | Source::Supply(_) => true,
             _ => self.unit == MetricUnit::Count,
         }
@@ -718,7 +754,7 @@ impl Metric {
             | Source::Centers(..)
             | Source::RunTimes(_) => Some(DateBasis::CalendarDay),
             Source::Lines(..) => Some(DateBasis::NeedDate),
-            Source::Trial(_) | Source::Supply(_) => None,
+            Source::Trial(_) | Source::Supply(_) | Source::Vendors(_) => None,
         }
     }
 
@@ -735,6 +771,7 @@ impl Metric {
             Source::Jobs(total, _) => (tables.sites, Some(total)),
             Source::Lines(total, _) => (tables.lines, total),
             Source::Items { .. } => (tables.items, None),
+            Source::Vendors(_) => (tables.vendors, None),
         };
         match (stored, total) {
             (true, _) => self.dimensions(),
@@ -756,6 +793,7 @@ impl Metric {
                 "This run has no hours of work centers by day."
             }
             Source::Lines(..) => "This run has no single sales lines.",
+            Source::Vendors(_) => "This run has no values of vendors.",
             _ => "This run has no values by day.",
         }
     }
@@ -862,6 +900,17 @@ const fn days_late(
 ) -> Metric {
     let source = Source::Lines(total, read);
     metric(key, label, MetricUnit::Days, LOWER, source, description)
+}
+
+const fn purchases(
+    key: &'static str,
+    label: &'static str,
+    unit: MetricUnit,
+    better: Option<Better>,
+    read: fn(&Purchases) -> Option<Decimal>,
+    description: &'static str,
+) -> Metric {
+    metric(key, label, unit, better, Source::Vendors(read), description)
 }
 
 fn ratio(sum: u32, count: u32) -> Option<Decimal> {
@@ -1247,6 +1296,62 @@ pub const METRICS: &[Metric] = &[
         |c| Some(c.difference),
         "Cost of the supplied units minus their estimated cost. It is the sum of the five differences of lot size, run time, material, scrap and source.",
     ),
+    purchases(
+        "vendor_orders",
+        "Purchases",
+        MetricUnit::Count,
+        None,
+        |p| Some(p.orders),
+        "Purchases that the run placed in the counted days.",
+    ),
+    purchases(
+        "vendor_on_time_pct",
+        "Purchases on time",
+        MetricUnit::Percent,
+        Some(Better::Higher),
+        |p| (p.on_time * Decimal::ONE_HUNDRED).checked_div(p.deliveries),
+        "Share of the purchases that arrived on their first receipt date. All purchases with this date in the counted days count, also those that did not arrive.",
+    ),
+    purchases(
+        "vendor_average_days_late",
+        "Average days late of the purchases",
+        MetricUnit::Days,
+        LOWER,
+        |p| p.late_days.checked_div(p.deliveries - p.on_time),
+        "Average calendar days late of the late purchases, without those on time. A purchase that did not arrive counts until the end of the counted days.",
+    ),
+    purchases(
+        "vendor_purchase_value",
+        "Value of the purchases",
+        MetricUnit::Money,
+        None,
+        |p| Some(p.value),
+        "Units received in the counted days at the price of their vendor.",
+    ),
+    purchases(
+        "vendor_price_difference",
+        "Price above the cheapest vendor",
+        MetricUnit::Money,
+        LOWER,
+        |p| Some(p.price_difference),
+        "Value of the received units minus the same units at the lowest price of a purchase source that is valid on their first receipt date.",
+    ),
+    purchases(
+        "vendor_stock_value",
+        "Stock value of the items from a vendor",
+        MetricUnit::Money,
+        LOWER,
+        |p| Some(p.stock_value),
+        "Average value of the usable stock at estimated cost, at the sites that buy the items. Several vendors of an item share it by the ordered units. Without an order, the first vendor of the policy has it.",
+    ),
+    purchases(
+        VENDOR_SOLD_ITEMS,
+        "Sold items that need a vendor",
+        MetricUnit::Count,
+        None,
+        |p| Some(p.sold_items),
+        "Sold items that contain an item from this vendor at any level. The first purchase source of each item in this policy decides. All trials have the same number.",
+    ),
 ];
 
 /// Returns the name and the settings of each condition of a run.
@@ -1284,10 +1389,11 @@ struct Recorded {
     /// The stock of some items by week, from before migration 0024.
     item_weeks: bool,
     centers: bool,
+    vendors: bool,
 }
 
 async fn recorded(db: &mut PgConnection, run: Uuid) -> sqlx::Result<Recorded> {
-    let (days, sites, lines, items, item_weeks, centers) = sqlx::query_as(
+    let (days, sites, lines, items, item_weeks, centers, vendors) = sqlx::query_as(
         // A run without due lines has no rows of lines, and zero lines are the right answer.
         "SELECT EXISTS (SELECT FROM sim_daily WHERE sim_run_id = $1),
                 EXISTS (SELECT FROM sim_site_daily WHERE sim_run_id = $1),
@@ -1295,7 +1401,8 @@ async fn recorded(db: &mut PgConnection, run: Uuid) -> sqlx::Result<Recorded> {
                     OR NOT EXISTS (SELECT FROM sim_result WHERE sim_run_id = $1 AND lines_due > 0),
                 EXISTS (SELECT FROM sim_item_daily WHERE sim_run_id = $1),
                 EXISTS (SELECT FROM sim_item_stock WHERE sim_run_id = $1),
-                EXISTS (SELECT FROM sim_center_daily WHERE sim_run_id = $1)",
+                EXISTS (SELECT FROM sim_center_daily WHERE sim_run_id = $1),
+                EXISTS (SELECT FROM sim_vendor_result WHERE sim_run_id = $1)",
     )
     .bind(run)
     .fetch_one(db)
@@ -1307,6 +1414,7 @@ async fn recorded(db: &mut PgConnection, run: Uuid) -> sqlx::Result<Recorded> {
         items,
         item_weeks,
         centers,
+        vendors,
     })
 }
 

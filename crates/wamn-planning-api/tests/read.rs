@@ -22,7 +22,8 @@ const CATALOG: &str = "
     operation_requirement item work_center shift_calendar shift_calendar_window
     shift_calendar_exception work_center_shift_calendar vendor customer bom bom_item
     bom_site bom_revision bom_operation bom_operation_line calendar calendar_exception
-    location_calendar vendor_calendar item_planning_policy item_source item_standard_cost employee";
+    location_calendar vendor_calendar item_planning_policy item_source item_standard_cost employee
+    vendor_performance";
 const OPERATIONS: &str = "
     purchase_order purchase_order_line purchase_order_line_release sales_order
     sales_order_line sales_order_line_release transfer_order transfer_order_line
@@ -61,7 +62,8 @@ async fn all_tables_and_values(pool: PgPool) -> Result {
                                  'sim_run', 'sim_result', 'sim_item_cost',
                                  'sim_daily', 'sim_site_daily', 'sim_line_result',
                                  'sim_item_stock', 'sim_item_daily', 'sim_center_daily',
-                                 'sim_case', 'sim_data_set', 'sim_late_reason', 'sim_late_line')
+                                 'sim_vendor_result', 'sim_case', 'sim_data_set',
+                                 'sim_late_reason', 'sim_late_line')
          ORDER BY tablename COLLATE \"C\"",
     )
     .fetch_all(&pool)

@@ -212,8 +212,7 @@ impl<'a> Check<'a> {
                 let origin = &source.src_site_location_id;
                 match (source.source_type, origin) {
                     (SourceType::Buy, _) => {
-                        let cost = self.input.unit_costs.get(&source.item_id);
-                        if nonnegative(cost.copied()).is_none() {
+                        if nonnegative(self.input.price(source)).is_none() {
                             self.unit_cost(item, dependencies);
                         }
                     }
@@ -503,9 +502,8 @@ impl Calculation<'_> {
     fn source(&self, item: &NodeKey, source: &ItemSource) -> Result<SourceCost, Stop> {
         let (cost, parts, operations) = match source.source_type {
             SourceType::Buy => {
-                let price = self.input.unit_costs.get(&source.item_id).copied();
                 let cost = Cost {
-                    material: nonnegative(price).ok_or(Stop::Missing)?,
+                    material: nonnegative(self.input.price(source)).ok_or(Stop::Missing)?,
                     ..Cost::default()
                 };
                 (cost, Vec::new(), Vec::new())

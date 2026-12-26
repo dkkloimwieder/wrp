@@ -34,6 +34,7 @@ use sim_core::input::{
 use sim_core::item_settings::{self, ItemChange, ItemContext};
 use sim_core::open_orders::OpenOrderFault;
 use sim_core::settings::{CombineDays, Condition, Policy, RunSettings};
+use sim_core::vendors::VendorData;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 use wamn_mrp::extract::{cost_input, cost_snapshot};
@@ -50,7 +51,7 @@ use crate::start_read::{self, KnownStart, StartRead};
 use crate::warm_up::StockDays;
 use crate::{
     CompleteSettings, DataProblem, DataProblemCode, Error, Progress, error, fingerprint, given,
-    message, open_orders, problems, processors, warm_up,
+    message, open_orders, problems, processors, vendors, warm_up,
 };
 
 /// Days after the last extra day in which every site must have a working day.
@@ -394,7 +395,9 @@ async fn read(
         standard,
         revisions,
         last: counted_through,
+        vendors,
     } = data;
+    facts.extend(vendors::warning(&settings, &vendors));
     if let Some(error) = late.and_then(|late| late.error(&costs.names)) {
         facts.push(fewer_days(settings.max_extra_days, &error.to_string()));
     }
@@ -564,6 +567,7 @@ async fn read(
             basis,
             owners,
             context: changes.context,
+            vendors,
             warnings: facts.into_iter().chain(warnings).collect(),
         };
         // The run makes the same plan again. The user learns now what it leaves out.
@@ -629,6 +633,7 @@ struct Costs {
     revisions: Vec<Uuid>,
     /// Last date of the costs.
     last: NaiveDate,
+    vendors: Arc<VendorData>,
 }
 
 /// Reads the costs and collects every problem of the stored data.
@@ -680,6 +685,7 @@ async fn read_costs(
         return Err(error::plan_refused(day, error));
     }
     Ok(Costs {
+        vendors: Arc::new(vendors::read(db, &costed, &costs).await?),
         costed,
         costs,
         standard,
@@ -1014,6 +1020,7 @@ fn change_cases(
                 other == group
                     && known.item_settings == policy.item_settings
                     && known.replan_days == policy.replan_days
+                    && known.vendor_choice == policy.vendor_choice
                     && data.has_same_data(condition)
             });
             if let Some((.., same)) = same {
@@ -1022,7 +1029,8 @@ fn change_cases(
             }
             let (base, long) = (&bases[group], &longs[*group]);
             let seed = settings.seed;
-            let inputs = changed_inputs(base, policy, condition, seed, &changes.context, demand);
+            let items = (&changes.context, demand);
+            let inputs = changed_inputs(base, policy, condition, seed, items, &data.vendors);
             let case = match inputs {
                 Ok((inputs, item_changes)) => {
                     let days = &long.days[..long.days.partition_point(|(day, _)| *day < last_date)];

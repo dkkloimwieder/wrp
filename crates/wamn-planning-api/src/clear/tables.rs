@@ -21,6 +21,7 @@ const SIMULATIONS: &[&str] = &[
     "sim_center_daily",
     "sim_late_reason",
     "sim_late_line",
+    "sim_vendor_result",
 ];
 
 /// Uploaded orders and stock. They have only business numbers, so a clear of items keeps them.
@@ -68,6 +69,7 @@ const BASE: &[&str] = &[
     "sched_resource_capability",
     "sched_setup_family",
     "sched_setup_matrix",
+    "vendor_performance",
 ];
 
 /// Results of all MRP runs and schedules.

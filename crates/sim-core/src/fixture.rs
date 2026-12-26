@@ -104,6 +104,7 @@ pub fn purchase(
         promised_date: date(day),
         wanted_date: None,
         vendor_id: Some(ExtKey("vendor".to_owned())),
+        item_source_id: None,
     }
 }
 

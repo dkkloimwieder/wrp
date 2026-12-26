@@ -45,7 +45,14 @@ impl Plant {
                 continue;
             }
             let seed = data.settings.seed;
-            let changed = changed_inputs(&base, policy, condition, seed, &data.context, &demand);
+            let changed = changed_inputs(
+                &base,
+                policy,
+                condition,
+                seed,
+                (&data.context, &demand),
+                &data.vendors,
+            );
             let (inputs, changes) = match changed {
                 Ok(changed) => changed,
                 Err(error) => {

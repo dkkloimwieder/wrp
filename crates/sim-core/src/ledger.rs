@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
-use mrp_core::PoolNodeKey;
+use mrp_core::{PlannedOrderId, PlanningSnapshot, PoolNodeKey};
 use rust_decimal::Decimal;
 use sched_core::{SchedTime, TimeInterval, Trip, material::MaterialScope};
 
@@ -27,6 +27,7 @@ use crate::input::Case;
 use crate::result::{ItemCost, TrialValues, run_cost};
 use crate::stats::{self, Holding, Holdings, Stats};
 use crate::stock::{add, subtract};
+use crate::vendors::VendorBook;
 use crate::world::{Job, OperationRun, OperationStatus, ProcessingLot, Purchase, Transfer, World};
 
 /// Units and carried value of one item at one site, in all pools.
@@ -222,6 +223,8 @@ pub struct Ledger<'a> {
     scrapped_value: Decimal,
     reduced_orders: u32,
     recorder: Option<Recorder<'a>>,
+    // Present with a recorder.
+    vendors: Option<VendorBook<'a>>,
     closed: bool,
     // Positions of the sales that were not shipped when the books closed.
     open_sales: BTreeSet<usize>,
@@ -273,6 +276,7 @@ impl<'a> Ledger<'a> {
             scrapped_value: Decimal::ZERO,
             reduced_orders: 0,
             recorder: charts.map(|plan| Recorder::new(plan, basis)),
+            vendors: charts.map(|_| VendorBook::new(basis)),
             closed: false,
             open_sales: BTreeSet::new(),
             ended_early_on: None,
@@ -289,7 +293,7 @@ impl<'a> Ledger<'a> {
         }
         for purchase in world.purchases().values() {
             basis.position(&purchase.node)?;
-            basis.unit_cost(&purchase.node)?;
+            basis.price(purchase)?;
         }
         for transfer in world.transfers().values() {
             ledger.hold(Holding::Transit, &transfer.node, transfer.quantity)?;
@@ -301,6 +305,13 @@ impl<'a> Ledger<'a> {
             ledger.totals.opening = add(ledger.totals.opening, cost.total()?)?;
         }
         Ok(ledger)
+    }
+
+    /// Uses the priorities of these planning inputs for the values of the vendors.
+    pub fn choose_vendors(&mut self, snapshot: &PlanningSnapshot) {
+        if let Some(vendors) = &mut self.vendors {
+            vendors.choose(snapshot);
+        }
     }
 
     /// Returns the carried values since the start.
@@ -409,7 +420,30 @@ impl<'a> Ledger<'a> {
         self.items.book(place, &totals)
     }
 
-    /// Receives a purchase at its unit cost.
+    /// Places a purchase and counts it for its vendor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the item has no cost or a sum is too large.
+    ///
+    /// # Panics
+    ///
+    /// Panics as [World::place_purchase] does.
+    pub fn place_purchase(
+        &mut self,
+        world: &mut World,
+        lot: PlannedOrderId,
+        issue_date: NaiveDate,
+    ) -> Result<PurchaseId, SimError> {
+        let id = world.place_purchase(lot, issue_date);
+        if let Some(vendors) = &mut self.vendors {
+            let counted = self.basis.period().contains_arrival(self.stats.now());
+            vendors.placed(&world.purchases()[&id], counted)?;
+        }
+        Ok(id)
+    }
+
+    /// Receives a purchase at the price of its source.
     ///
     /// # Errors
     ///
@@ -426,13 +460,17 @@ impl<'a> Ledger<'a> {
     ) -> Result<Purchase, SimError> {
         // For an unknown purchase, the world gives the message.
         let (cost, units) = match world.purchases().get(&id) {
-            Some(purchase) => (self.basis.unit_cost(&purchase.node)?, purchase.quantity),
+            Some(purchase) => (self.basis.price(purchase)?, purchase.quantity),
             None => Default::default(),
         };
         let value = round_value(times(units, cost)?);
         let purchase = world.receive_purchase(id, usable_at, value)?;
         self.totals.purchased = add(self.totals.purchased, value)?;
         self.receipt(&purchase.node, purchase.quantity, cost, value)?;
+        if let Some(vendors) = &mut self.vendors {
+            let counted = self.basis.period().contains_arrival(self.stats.now());
+            vendors.received(&purchase, (cost, value), counted)?;
+        }
         Ok(purchase)
     }
 
@@ -948,6 +986,9 @@ impl<'a> Ledger<'a> {
                 }
             }
         }
+        if let Some(vendors) = &mut self.vendors {
+            vendors.close(world.purchases().values())?;
+        }
         let sales = world.sales().iter().enumerate();
         let open = sales.filter(|(_, sale)| sale.shipped_at.is_none());
         self.open_sales = open.map(|(position, _)| position).collect();
@@ -1007,7 +1048,12 @@ impl<'a> Ledger<'a> {
         let charts = match self.recorder {
             Some(recorder) => {
                 let units = |place: usize| self.books[place].units;
-                recorder.finish(self.stats.days(), &lines, units, period.end_at())?
+                let mut charts =
+                    recorder.finish(self.stats.days(), &lines, units, period.end_at())?;
+                if let Some(vendors) = self.vendors {
+                    charts.vendors = vendors.finish(&charts.item_stock)?;
+                }
+                charts
             }
             None => TrialCharts::default(),
         };
@@ -1033,6 +1079,15 @@ impl Observer for Ledger<'_> {
 
     fn check(&self, world: &World) -> Result<(), SimError> {
         Ledger::check(self, world)
+    }
+
+    fn place_purchase(
+        &mut self,
+        world: &mut World,
+        lot: PlannedOrderId,
+        issue_date: NaiveDate,
+    ) -> Result<PurchaseId, SimError> {
+        Ledger::place_purchase(self, world, lot, issue_date)
     }
 
     fn receive_purchase(

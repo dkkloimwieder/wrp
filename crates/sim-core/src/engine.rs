@@ -41,15 +41,18 @@ use crate::assign::NewPlan;
 use crate::calendar::SimClock;
 use crate::events::{
     self, ChangeRange, EventError, LateOrders, MeanHours, OrderKey, Percent, PercentRange, Range,
-    StationStops, TransferKey,
+    StationStops, TransferKey, VendorDelay, VendorOutages,
 };
 use crate::ids::{JobId, NeedKey, PurchaseId, SaleId, SupplyKey, TransferId, WorkRef};
 use crate::late_days::LateLine;
 use crate::random::Trial;
 use crate::release::ReleaseRule;
-use crate::settings::{self, EventKey, Events, LateVariant, SettingFault, StopVariant};
+use crate::settings::{
+    self, EventKey, Events, LateVariant, OutageVariant, SettingFault, StopVariant,
+};
 use crate::shop::{job_route, lag_s};
 use crate::stations::{Schedule, ScheduledDispatch, StationStopList, begin, begin_random, resume};
+use crate::vendors::VendorData;
 use crate::waits::{
     Goods, OpenWait, OperationRecord, PurchaseRecord, TransferRecord, WaitReason, Waiting, Waits,
     missing_part,
@@ -459,6 +462,9 @@ pub struct RandomEvents {
     transfers: Option<LateOrders>,
     parts: Option<ChangeRange>,
     scrap: Option<PercentRange>,
+    vendor_performance: bool,
+    outages: Option<VendorOutages>,
+    vendors: Arc<VendorData>,
     // Replaces the random scrap.
     #[cfg(feature = "test-util")]
     losses: Option<Vec<Loss>>,
@@ -522,6 +528,20 @@ impl RandomEvents {
         let stops = events
             .station_stops
             .map(|row| stops(row).map_err(wrong(EventKey::StationStops)));
+        let outages = |row: OutageVariant| {
+            let settings::Range {
+                low,
+                high,
+                distribution,
+            } = row.days;
+            Ok(VendorOutages {
+                mean_days: row.mean_days_between.try_into()?,
+                days: Range::new(low, high, distribution)?,
+            })
+        };
+        let outages = events
+            .vendor_outages
+            .map(|row| outages(row).map_err(wrong(EventKey::VendorOutages)));
         let scrap = events.assembly_scrap_pct.map(|row| {
             PercentRange::new(row.low, row.high, row.distribution)
                 .map_err(wrong(EventKey::AssemblyScrapPct))
@@ -535,9 +555,62 @@ impl RandomEvents {
             transfers: late(EventKey::LateTransfers, events.late_transfers)?,
             parts: change(EventKey::PartUsePct, events.part_use_pct)?,
             scrap: scrap.transpose()?,
+            vendor_performance: events.vendor_performance,
+            outages: outages.transpose()?,
+            vendors: Arc::default(),
             #[cfg(feature = "test-util")]
             losses: None,
         })
+    }
+
+    /// Adds the numbers and the reliability of the vendors.
+    ///
+    /// Without them, no vendor has own values, and each uses its ID for its outages.
+    #[must_use]
+    pub fn with_vendors(mut self, vendors: &Arc<VendorData>) -> Self {
+        self.vendors = Arc::clone(vendors);
+        self
+    }
+
+    // Days from the promised date to the arrival without an outage.
+    fn purchase_days_late(&self, key: OrderKey<'_>, purchase: &Purchase) -> Result<u32, SimError> {
+        let (source, vendor) = (&purchase.item_source_id, &purchase.vendor_id);
+        let own = self.vendors.reliability(source.as_ref(), vendor.as_ref());
+        if let Some(own) = own.filter(|_| self.vendor_performance) {
+            let delay = VendorDelay::new(own).map_err(|error| {
+                error::invalid_start(format!("reliability of a vendor: {error}"))
+            })?;
+            return Ok(events::vendor_days_late(self.trial, key, delay));
+        }
+        let late = self.purchases;
+        Ok(late.map_or(0, |late| events::purchase_days_late(self.trial, key, late)))
+    }
+
+    // The first day from `arrival` on that is in no outage of the vendor.
+    fn after_outage(
+        &self,
+        start_date: NaiveDate,
+        vendor: Option<&ExtKey>,
+        arrival: NaiveDate,
+    ) -> Option<NaiveDate> {
+        let Some((outages, vendor)) = self.outages.zip(vendor) else {
+            return Some(arrival);
+        };
+        let number = self.vendors.numbers.get(vendor).unwrap_or(&vendor.0);
+        // The first day after the last outage.
+        let mut free = start_date;
+        for count in 1.. {
+            let outage = events::vendor_outage(self.trial, number, count, outages);
+            let first = free.checked_add_days(Days::new(outage.gap_days.into()))?;
+            if arrival < first {
+                return Some(arrival);
+            }
+            free = first.checked_add_days(Days::new(outage.days.into()))?;
+            if arrival < free {
+                return Some(free);
+            }
+        }
+        None
     }
 
     /// Turns the scrap on and loses exactly these units in place of the random ones.
@@ -1284,13 +1357,13 @@ impl<'a, P: Planner> Engine<'a, P> {
         let purchase = self.purchase(id);
         let promised = purchase.promised_date;
         let mut arrival = promised;
-        if let Some(random) = self.random
-            && let Some(late) = random.purchases
-        {
+        if let Some(random) = self.random {
             let key = self.order_key(&purchase.node, purchase.count)?;
-            let days = events::purchase_days_late(random.trial, key, late);
+            let days = random.purchase_days_late(key, purchase)?;
+            let vendor = purchase.vendor_id.as_ref();
             arrival = promised
                 .checked_add_days(Days::new(days.into()))
+                .and_then(|date| random.after_outage(self.clock.start_date(), vendor, date))
                 .ok_or_else(|| error::outside_clock(format!("the arrival of {id:?}")))?;
         }
         let record = PurchaseRecord {

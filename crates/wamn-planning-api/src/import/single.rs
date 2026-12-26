@@ -24,7 +24,7 @@ use super::{
     catalog::Table,
     edit::{KeyPath, import_key_taken, path_key, unknown},
     lock,
-    records::{COST_FIELDS, Insert, RECORDS, Record, UNIT_TYPE},
+    records::{COST_FIELDS, Insert, RECORDS, Record, UNIT_TYPE, VENDOR_PERFORMANCE},
     resolve, write,
 };
 use crate::{
@@ -97,8 +97,10 @@ async fn change(pool: &PgPool, record: &Record, key: Option<Row>, input: Option<
     };
 
     let names = changed(record, stored.as_ref(), row.as_ref());
-    // A deletion or a link gives the key here, which is no cost field.
-    let only_costs = names.split(", ").all(|field| COST_FIELDS.contains(&field));
+    // A deletion or a link gives the key here, which is no cost field. Only a simulation reads
+    // the reliability of a vendor.
+    let only_costs = record.table == VENDOR_PERFORMANCE
+        || names.split(", ").all(|field| COST_FIELDS.contains(&field));
 
     // Most edits leave no error at all. Compare with the earlier state only
     // if errors remain, because each check reads the whole catalog.
@@ -412,6 +414,9 @@ async fn write_error(
     let Some(check) = info.constraint() else {
         return Ok(error.into());
     };
+    if let Some((fields, reason)) = write::vendor_reason(check) {
+        return Ok(refuse(record.table, fields, reason));
+    }
     let columns = write::constraint_columns(db, record.table, check).await?;
     let fields = columns.join(", ");
     if info.is_foreign_key_violation() {

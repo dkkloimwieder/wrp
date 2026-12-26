@@ -119,6 +119,14 @@ pub async fn cost_input(
         let name = Some(name);
         input.names.work_centers.insert(id, Name { number, name });
     }
+    let prices = sqlx::query_as::<_, (Uuid, Decimal)>(
+        "SELECT id, trim_scale(round(unit_cost, 15)) FROM item_source
+         WHERE unit_cost IS NOT NULL",
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    let prices = prices.into_iter().map(|(id, price)| (key(id), price));
+    input.source_costs = prices.collect();
     let lots = sqlx::query_as::<_, (Uuid, Decimal)>(
         "SELECT id, standard_lot_qty FROM item_source WHERE standard_lot_qty IS NOT NULL",
     )

@@ -637,6 +637,21 @@ pub const SETTINGS: &[Setting] = &[
         default: DefaultValue::Text("baseline"),
         ..policy("forecast_scenario", "Forecast", "Forecast that MRP uses.")
     },
+    Setting {
+        value_type: ValueType::Choice,
+        default: DefaultValue::Text("stored"),
+        choices: Some(&[
+            choice("stored", "Stored priority"),
+            choice("cheapest", "Lowest price"),
+            choice("fastest", "Shortest lead time"),
+            choice("most_reliable", "Most reliable"),
+        ]),
+        ..policy(
+            "vendor_choice",
+            "Choice of the vendor",
+            "Vendor that MRP prefers for an item with several purchase sources. If it cannot deliver in time, MRP can still take another one. A vendor without values for its reliability comes last. The estimated cost keeps the stored priority.",
+        )
+    },
     modes(
         quantity(
             items(
@@ -1316,6 +1331,30 @@ pub const EVENTS: &[EventSetting] = &[
                 LONG,
                 6,
             ),
+        ],
+    ),
+    event_setting(
+        EventKey::VendorPerformance,
+        "Reliability of the vendors",
+        "Each purchase is late as often and as long as the values of its source or its vendor say.",
+        "On or off, so it has no values here. The only variant is true. A vendor without values uses the late purchases, or delivers on time without that event.",
+        &[],
+    ),
+    event_setting(
+        EventKey::VendorOutages,
+        "Outages of vendors",
+        "From time to time a vendor delivers nothing for some days. Goods that are due then arrive on the day after the outage.",
+        "One value for each outage, in calendar days. Each vendor has its own outages, which are the same for all policies. The days between two outages are a mean, so short times are common and long ones are rare. The type of the distribution decides which lengths are common.",
+        &[
+            value(
+                "mean_days_between",
+                "Mean days between outages",
+                SettingUnit::Days,
+                (Decimal::ONE, EVENT_MAX),
+                6,
+            ),
+            value("days.low", "Days from", SettingUnit::Days, LONG, 6),
+            value("days.high", "Days to", SettingUnit::Days, LONG, 6),
         ],
     ),
 ];

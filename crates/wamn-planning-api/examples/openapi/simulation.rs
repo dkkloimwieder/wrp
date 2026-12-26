@@ -45,6 +45,13 @@ fn event_variants() -> Value {
     }));
     let mut events = json!({});
     for event in EVENTS {
+        if event.values.is_empty() {
+            let mut list = nullable(array(json!({"type":"boolean","enum":[true]})));
+            list["maxItems"] = json!(1);
+            list["description"] = json!(format!("{} {}", event.help, event.note));
+            events[event.key.key()] = list;
+            continue;
+        }
         let mut variant = json!({});
         for value in event.values {
             let number = json!({
@@ -179,7 +186,8 @@ fn policy() -> Value {
         "material_scope":nullable(json!({"type":"string","enum":["operation","order"],"description":"Default operation."})),
         "priority_policy":nullable(json!({"type":"string","enum":["due_date","priority_due_date","critical_ratio","latest_start"],"description":format!("Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default {}.", DEFAULT_PRIORITY_RULE.name())})),
         "forecast_scenario":nullable(json!({"type":"string","description":"Default baseline. Every other scenario needs at least one forecast row."})),
-        "item_settings":with_note(nullable(object(changes(Place::ItemSettings), &[])), "Changes of the stored item settings that only the planner of this policy sees.")
+        "item_settings":with_note(nullable(object(changes(Place::ItemSettings), &[])), "Changes of the stored item settings that only the planner of this policy sees."),
+        "vendor_choice":nullable(json!({"type":"string","enum":["stored","cheapest","fastest","most_reliable"],"description":"Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored."}))
     })
 }
 

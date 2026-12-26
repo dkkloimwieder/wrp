@@ -13,7 +13,7 @@ use rust_decimal::Decimal;
 use sched_core::SchedTime;
 use serde_json::{Value, json};
 use sim_core::charts::{
-    CenterRow, Charts, DayRow, LineResult, LineRow, SalesLineOwner, SiteDayRow, StockRow,
+    CenterRow, Charts, DayRow, LineResult, LineRow, SalesLineOwner, SiteDayRow, StockRow, VendorRow,
 };
 use sim_core::fixture::date;
 use sim_core::ids::{JobId, SupplyKey};
@@ -34,7 +34,7 @@ const DONE: Counters = Counters {
     open_replans: None,
 };
 
-const TABLES: [&str; 9] = [
+const TABLES: [&str; 10] = [
     "sim_result",
     "sim_item_cost",
     "sim_daily",
@@ -44,6 +44,7 @@ const TABLES: [&str; 9] = [
     "sim_center_daily",
     "sim_late_reason",
     "sim_late_line",
+    "sim_vendor_result",
 ];
 
 fn key(id: Uuid) -> ExtKey {
@@ -176,7 +177,7 @@ async fn a_late_line_has_its_steps_with_real_times(pool: PgPool) -> TestResult {
     new.settings["start_date"] = json!("2026-01-05");
     new.settings["timezone"] = json!("America/New_York");
     let mut run = admit(&pool, &new).await?;
-    run.finish(&with_charts(keys), DONE).await?;
+    run.finish(&with_charts(&pool).await?, DONE).await?;
     let (trial, days, shipped_at, steps, rest): (i32, i32, String, Value, Value) = sqlx::query_as(
         "SELECT trial, late_days, to_json(shipped_at AT TIME ZONE 'UTC') #>> '{}', steps, rest
          FROM sim_late_line WHERE policy_number = 2",
@@ -216,7 +217,11 @@ async fn a_late_line_has_its_steps_with_real_times(pool: PgPool) -> TestResult {
     Ok(())
 }
 
-fn with_charts(keys: Keys) -> SimulationResult {
+async fn with_charts(pool: &PgPool) -> sqlx::Result<SimulationResult> {
+    let keys = keys(pool).await?;
+    let vendor_id: Uuid = sqlx::query_scalar("SELECT id FROM vendor LIMIT 1")
+        .fetch_one(pool)
+        .await?;
     let results = vec![
         LineResult::Shipped { days_late: 3 },
         LineResult::NotShipped { open_days: 0 },
@@ -250,7 +255,20 @@ fn with_charts(keys: Keys) -> SimulationResult {
         stop_seconds: vec![13, 14, 15, 16],
         stop_once_seconds: vec![17, 18, 19, 20],
     };
-    SimulationResult {
+    let vendor = |policy_number| VendorRow {
+        policy_number,
+        condition_number: 1,
+        vendor_id: key(vendor_id),
+        sold_items: 3,
+        orders: vec![4, 5],
+        deliveries: vec![3, 4],
+        on_time: vec![2, 4],
+        late_days: vec![7, 0],
+        purchase_value: vec![Decimal::new(12_345, 3), 6.into()],
+        price_difference: vec![Decimal::ZERO, 1.into()],
+        stock_value: vec![8.into(), 9.into()],
+    };
+    Ok(SimulationResult {
         charts: Charts {
             centers: vec![center(1), center(2)],
             days: vec![day(1), day(2)],
@@ -259,9 +277,10 @@ fn with_charts(keys: Keys) -> SimulationResult {
             item_stock: vec![stock(1), stock(2)],
             late_reasons: vec![late_reason(keys, 1), late_reason(keys, 2)],
             late_lines: vec![late_line(keys, 1), late_line(keys, 2)],
+            vendors: vec![vendor(1), vendor(2)],
         },
         ..result(keys)
-    }
+    })
 }
 
 async fn count(pool: &PgPool, table: &str) -> sqlx::Result<i64> {
@@ -280,7 +299,7 @@ async fn refused(pool: &PgPool, sql: &str) -> Option<String> {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn each_array_has_one_element_for_each_trial(pool: PgPool) -> TestResult {
-    let result = with_charts(keys(&pool).await?);
+    let result = with_charts(&pool).await?;
     let mut run = admit(&pool, &new_run()).await?;
     run.finish(&result, DONE).await?;
 
@@ -373,7 +392,7 @@ async fn each_array_has_one_element_for_each_trial(pool: PgPool) -> TestResult {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_finished_run_keeps_its_results_until_it_is_deleted(pool: PgPool) -> TestResult {
-    let result = with_charts(keys(&pool).await?);
+    let result = with_charts(&pool).await?;
     let mut run = admit(&pool, &new_run()).await?;
     run.finish(&result, DONE).await?;
     let write_once = Some("SM001".to_owned());
@@ -412,7 +431,7 @@ async fn a_finished_run_keeps_its_results_until_it_is_deleted(pool: PgPool) -> T
 // The settings have the names of the policies, and the state protects the results.
 #[sqlx::test(migrations = "../../migrations")]
 async fn nobody_can_change_a_finished_run(pool: PgPool) -> TestResult {
-    let result = with_charts(keys(&pool).await?);
+    let result = with_charts(&pool).await?;
     let mut run = admit(&pool, &new_run()).await?;
     let refuse = |change: &'static str| {
         let pool = pool.clone();
@@ -532,7 +551,7 @@ async fn many_rows_with_one_trial_need_several_inserts(pool: PgPool) -> TestResu
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn arrays_with_other_lengths_and_repeated_rows_are_refused(pool: PgPool) -> TestResult {
-    let good = with_charts(keys(&pool).await?);
+    let good = with_charts(&pool).await?;
     let mut run = admit(&pool, &new_run()).await?;
     let changes: [fn(&mut Charts); 19] = [
         |charts| charts.days[0].open_late_lines.push(1),
@@ -592,6 +611,7 @@ async fn arrays_with_other_lengths_and_repeated_rows_are_refused(pool: PgPool) -
         ("sim_late_reason SET item_id = NULL", "23514"),
         ("sim_late_reason SET late_lines = 1", "23514"),
         ("sim_late_line SET steps = '{}'", "23514"),
+        ("sim_vendor_result SET on_time = '{1}'", "23514"),
     ] {
         let table = sql.split(' ').next().unwrap_or_default();
         let off = format!("ALTER TABLE {table} DISABLE TRIGGER {table}_write_guard");

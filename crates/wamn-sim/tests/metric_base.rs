@@ -833,8 +833,8 @@ async fn the_mean_is_equal_in_both_types(pool: PgPool) -> TestResult {
         for dimension in metric.required(false) {
             if dimension == Dimension::Item {
                 one.filters.ids.insert(dimension, [chart.items[0]].into());
-            } else if dimension == Dimension::WorkCenter {
-                one.by = words("policy,work_center");
+            } else if matches!(dimension, Dimension::WorkCenter | Dimension::Vendor) {
+                one.by = words(&format!("policy,{}", dimension.key()));
             }
         }
         // A trial without a late line makes the two means different.

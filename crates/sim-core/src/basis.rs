@@ -14,6 +14,8 @@ use sched_core::{SchedTime, TimeInterval};
 
 use crate::calendar::SimClock;
 use crate::settings::{ItemGroup, RunSettings};
+use crate::vendors::VendorBasis;
+use crate::world::Purchase;
 use crate::{SimError, error};
 
 const VALUE_SCALE: u32 = 10;
@@ -301,6 +303,7 @@ pub struct CostBasis {
     positions: BTreeMap<ExtKey, BTreeMap<ExtKey, usize>>,
     sources: BTreeMap<ExtKey, SourceBasis>,
     unit_costs: BTreeMap<ExtKey, Decimal>,
+    vendors: VendorBasis,
     work_centers: Vec<WorkCenter>,
     stations: BTreeMap<sched_core::ExtKey, Station>,
 }
@@ -437,6 +440,15 @@ impl CostBasis {
             sources.insert(id.clone(), SourceBasis { cost, make });
         }
 
+        let bought = snapshot.sources.iter();
+        let bought = bought.filter(|source| source.source_type == SourceType::Buy);
+        let vendors = VendorBasis::new(
+            places
+                .iter()
+                .map(|place| (&place.node, place.group, &costs.preferred[&place.node])),
+            bought.filter_map(|source| Some((source, sources.get(&source.id)?.cost))),
+        );
+
         let mut open = vec![Vec::new(); centers.0.len()];
         let mut own = BTreeMap::<_, Station>::new();
         for row in stations {
@@ -452,6 +464,7 @@ impl CostBasis {
             positions,
             sources,
             unit_costs: unit_costs.clone(),
+            vendors,
             work_centers: centers
                 .0
                 .into_keys()
@@ -533,12 +546,22 @@ impl CostBasis {
         Ok(round_value(times(place.standard, units)?))
     }
 
-    /// Returns the purchase cost of one unit.
-    pub(crate) fn unit_cost(&self, node: &PoolNodeKey) -> Result<Decimal, SimError> {
+    /// Returns the cost of one unit of a purchase: the price of its source, or the unit cost
+    /// of the item for a purchase without a known source.
+    pub(crate) fn price(&self, purchase: &Purchase) -> Result<Decimal, SimError> {
+        let source = purchase.item_source_id.as_ref();
+        if let Some(source) = source.and_then(|id| self.sources.get(id)) {
+            return Ok(source.cost);
+        }
+        let node = &purchase.node;
         self.unit_costs.get(&node.item_id).copied().ok_or_else(|| {
             let item = text(&node.item_id, &node.site_location_id);
             error::invalid_start(format!("the purchase of {item} needs a unit_cost"))
         })
+    }
+
+    pub(crate) fn vendors(&self) -> &VendorBasis {
+        &self.vendors
     }
 
     pub(crate) fn work_centers(&self) -> &[WorkCenter] {

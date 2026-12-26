@@ -29,7 +29,7 @@ pub use start::{
 };
 pub use variants::{
     EQUAL_VARIANT, EventChoice, EventKey, EventVariants, Events, LOW_ABOVE_HIGH, LateVariant,
-    Range, StopVariant,
+    OutageVariant, Range, StopVariant,
 };
 
 /// Most trials of a run.
@@ -198,6 +198,9 @@ pub struct Policy {
     /// Changes of the stored item settings.
     #[serde(default, skip_serializing_if = "ItemSettings::is_empty")]
     pub item_settings: ItemSettings,
+    /// Which vendor MRP prefers for an item with several purchase sources.
+    #[serde(default)]
+    pub vendor_choice: VendorChoice,
 }
 
 fn one() -> u32 {
@@ -273,6 +276,21 @@ impl From<PriorityRule> for PriorityPolicy {
             PriorityRule::LatestStart => Self::LatestStart,
         }
     }
+}
+
+/// Order of the purchase sources of an item at a site.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VendorChoice {
+    /// The stored priority.
+    #[default]
+    Stored,
+    /// The lowest price first.
+    Cheapest,
+    /// The shortest lead time first.
+    Fastest,
+    /// The fewest days late on average first.
+    MostReliable,
 }
 
 /// Grouping of needs for items that can only be made.
@@ -789,6 +807,7 @@ impl Policy {
             priority_policy: PriorityRule::default(),
             forecast_scenario: default_scenario(),
             item_settings: ItemSettings::default(),
+            vendor_choice: VendorChoice::default(),
         }
     }
 

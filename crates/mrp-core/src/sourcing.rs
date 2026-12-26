@@ -5,7 +5,9 @@ use chrono::NaiveDate;
 use crate::{ItemSource, PlanningSnapshot, SourceType};
 
 impl ItemSource {
-    pub(crate) fn valid_on(&self, day: NaiveDate) -> bool {
+    /// Returns whether the source is active and valid on a day.
+    #[must_use]
+    pub fn valid_on(&self, day: NaiveDate) -> bool {
         self.active
             && self.effective_date.is_none_or(|start| start <= day)
             && self.expiration_date.is_none_or(|end| day <= end)

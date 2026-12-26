@@ -6,7 +6,9 @@ use sched_core::SchedTime;
 use serde::Serialize;
 use serde::ser::{SerializeSeq, Serializer};
 use serde_json::{Value, json};
-use sim_core::charts::{CenterRow, Charts, DayRow, LineResult, LineRow, SiteDayRow, StockRow};
+use sim_core::charts::{
+    CenterRow, Charts, DayRow, LineResult, LineRow, SiteDayRow, StockRow, VendorRow,
+};
 use sim_core::ids::SupplyKey;
 use sim_core::late_days::{
     LateKey, LateLineRow, LateReasonRow, LateStep, ReasonDays, days as late_days,
@@ -32,6 +34,8 @@ const STOCK_COLUMNS: usize = 2;
 const CENTER_COLUMNS: usize = 5;
 /// About the size of a late line with its steps, counted in values.
 const STEP_VALUES: usize = 400;
+/// The columns of a vendor that have a value for each trial.
+const VENDOR_COLUMNS: usize = 7;
 
 // The keys of each row are the column names of its table.
 #[derive(Serialize)]
@@ -233,6 +237,9 @@ pub(crate) fn check_ids(charts: &Charts) -> Result<(), Error> {
             id.as_ref().map_or(Ok(()), |id| check_id(name, &id.0))?;
         }
     }
+    for row in &charts.vendors {
+        check_id("vendor_id", &row.vendor_id.0)?;
+    }
     for row in &charts.item_stock {
         check_id("item_id", &row.item_id.0)?;
         check_id("site_location_id", &row.site_location_id.0)?;
@@ -255,6 +262,7 @@ pub(crate) async fn insert(
         centers,
         late_reasons,
         late_lines,
+        vendors,
     } = charts;
     let values = |row: &DayRow| row.stock_value.len() * DAY_COLUMNS;
     let sql = "INSERT INTO sim_daily
@@ -276,6 +284,10 @@ pub(crate) async fn insert(
     let sql = "INSERT INTO sim_center_daily
                SELECT * FROM jsonb_populate_recordset(NULL::sim_center_daily, $1::text::jsonb)";
     insert_rows(db, run, sql, centers, values, |row| row).await?;
+    let values = |row: &VendorRow| row.orders.len() * VENDOR_COLUMNS;
+    let sql = "INSERT INTO sim_vendor_result
+               SELECT * FROM jsonb_populate_recordset(NULL::sim_vendor_result, $1::text::jsonb)";
+    insert_rows(db, run, sql, vendors, values, |row| row).await?;
     let sql = "INSERT INTO sim_late_reason
                SELECT * FROM jsonb_populate_recordset(NULL::sim_late_reason, $1::text::jsonb)";
     insert_rows(db, run, sql, &reasons(late_reasons), |_| 1, |row| row).await?;

@@ -22,9 +22,9 @@ use super::compare::{
 };
 use super::{
     Better, DateBasis, DateFilter, DayColumn, DifferenceType, Dimension, DimensionType, JobCosts,
-    LateClass, MAX_DIMENSIONS, Metric, MetricFilters, MetricStatistic, MetricUnit, Query, Recorded,
-    RunTime, SECONDS_PER_HOUR, SortKey, Source, SupplyCost, TRIALS, Tally, conditions, named,
-    statistic_names,
+    LateClass, MAX_DIMENSIONS, Metric, MetricFilters, MetricStatistic, MetricUnit, Purchases,
+    Query, Recorded, RunTime, SECONDS_PER_HOUR, SortKey, Source, SupplyCost, TRIALS, Tally,
+    conditions, named, statistic_names,
 };
 use crate::store::{CaseNumbers as Case, read_trials};
 use crate::{Error, RunRecord, cases, error};
@@ -413,6 +413,7 @@ enum Place {
     /// The weekly stock of an old run.
     ItemWeeks,
     Supply,
+    Vendors,
 }
 
 /// Chooses the table for a request with these dimensions in its rows and filters.
@@ -437,6 +438,7 @@ fn place(metric: &Metric, tables: Recorded, used: &BTreeSet<Dimension>) -> Place
         Source::Items { .. } if tables.item_weeks => Place::ItemWeeks,
         Source::Items { .. } => Place::Items,
         Source::Supply(_) => Place::Supply,
+        Source::Vendors(_) => Place::Vendors,
     }
 }
 
@@ -660,6 +662,14 @@ async fn load(
             let rows = supply_rows(db, run, case, filters).await?;
             calculate(table, case, rows, add_supply).await
         }
+        Place::Vendors => {
+            let table_name = "sim_vendor_result";
+            let rows = select("*", table_name, None, run, Some(case), filters)
+                .build_query_as()
+                .fetch_all(db)
+                .await?;
+            calculate(table, case, rows, add_vendors).await
+        }
     }
 }
 
@@ -733,7 +743,9 @@ fn add_trials(table: &mut Table, case: Case, trials: &Results) {
         let read = match metric.source {
             Source::Trial(read) | Source::Jobs(read, _) => Some(read),
             Source::Days(read, _) | Source::Lines(read, _) | Source::Centers(read, _) => read,
-            Source::RunTimes(_) | Source::Items { .. } | Source::Supply(_) => None,
+            Source::RunTimes(_) | Source::Items { .. } | Source::Supply(_) | Source::Vendors(_) => {
+                None
+            }
         };
         let Some(values) = trials.get(&trial) else {
             return Found::Missing;
@@ -1299,6 +1311,62 @@ fn add_supply(table: &mut Table, case: Case, rows: &[SupplyRow]) {
     }
 }
 
+/// The purchases from a vendor, with one element for each trial.
+#[derive(Debug, sqlx::FromRow)]
+struct VendorRow {
+    vendor_id: Uuid,
+    sold_items: i32,
+    orders: Vec<i32>,
+    deliveries: Vec<i32>,
+    on_time: Vec<i32>,
+    late_days: Vec<i32>,
+    purchase_value: Vec<Decimal>,
+    price_difference: Vec<Decimal>,
+    stock_value: Vec<Decimal>,
+}
+
+impl VendorRow {
+    fn add_to(&self, sum: Purchases, trial: usize) -> Option<Purchases> {
+        let count = |list: &[i32]| list.get(trial).copied().map(Decimal::from);
+        Some(Purchases {
+            orders: sum.orders + count(&self.orders)?,
+            deliveries: sum.deliveries + count(&self.deliveries)?,
+            on_time: sum.on_time + count(&self.on_time)?,
+            late_days: sum.late_days + count(&self.late_days)?,
+            value: sum.value.checked_add(*self.purchase_value.get(trial)?)?,
+            price_difference: sum
+                .price_difference
+                .checked_add(*self.price_difference.get(trial)?)?,
+            stock_value: sum.stock_value.checked_add(*self.stock_value.get(trial)?)?,
+            sold_items: sum.sold_items + Decimal::from(self.sold_items),
+        })
+    }
+}
+
+fn add_vendors(table: &mut Table, case: Case, rows: &[VendorRow]) {
+    let mut groups = BTreeMap::<Group, Vec<&VendorRow>>::new();
+    for row in rows {
+        let group = table.plan.group(|dimension| match dimension {
+            Dimension::Policy => case.policy,
+            Dimension::Condition => case.condition,
+            Dimension::Vendor => table.plan.record(dimension, row.vendor_id),
+            _ => 0,
+        });
+        groups.entry(group).or_default().push(row);
+    }
+    for (group, rows) in groups {
+        let value = |metric: &Metric, trial: usize| {
+            let Source::Vendors(read) = metric.source else {
+                return Found::Missing;
+            };
+            let mut rows = rows.iter();
+            let sum = rows.try_fold(Purchases::default(), |sum, row| row.add_to(sum, trial));
+            sum.and_then(|sum| read(&sum)).map(round_stored).into()
+        };
+        table.add(group, |_| true, value);
+    }
+}
+
 // ---- Reads of the rows ----
 
 fn dates(sql: &mut QueryBuilder<Postgres>, column: &str, filter: &DateFilter) {
@@ -1347,6 +1415,7 @@ fn select(
         (Dimension::Order, "sales_order_id"),
         (Dimension::Line, "sales_order_line_id"),
         (Dimension::WorkCenter, "work_center_id"),
+        (Dimension::Vendor, "vendor_id"),
     ] {
         if let Some(ids) = filters.ids.get(&dimension) {
             let ids: Vec<_> = ids.iter().copied().collect();
@@ -1720,6 +1789,7 @@ async fn present_ids(
         Dimension::Customer => "customer_id",
         Dimension::Order => "sales_order_id",
         Dimension::Line => "sales_order_line_id",
+        Dimension::Vendor => "vendor_id",
         _ => "work_center_id",
     };
     let mut ids = BTreeSet::new();
@@ -1748,6 +1818,7 @@ async fn present_ids(
         (Place::CenterDays, "sim_center_daily", None),
         (Place::ItemWeeks, "sim_item_stock", None),
         (Place::Supply, "sim_item_cost", None),
+        (Place::Vendors, "sim_vendor_result", None),
     ] {
         if places.contains_key(&place) {
             let columns = format!("DISTINCT {column}");
@@ -1882,6 +1953,11 @@ async fn read_records(
         Dimension::Customer => (
             "SELECT k.id, c.number, c.name, NULL::text FROM unnest($1::uuid[]) k(id)
              LEFT JOIN customer c ON c.id = k.id",
+            None,
+        ),
+        Dimension::Vendor => (
+            "SELECT k.id, v.number, v.name, NULL::text FROM unnest($1::uuid[]) k(id)
+             LEFT JOIN vendor v ON v.id = k.id",
             None,
         ),
         Dimension::Order => (

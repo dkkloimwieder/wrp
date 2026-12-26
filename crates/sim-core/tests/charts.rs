@@ -265,6 +265,7 @@ fn check(result: &SimulationResult) {
         centers,
         late_reasons,
         late_lines,
+        vendors,
     } = &result.charts;
     for row in &result.cases {
         let case = row.case.numbers();
@@ -315,7 +316,17 @@ fn check(result: &SimulationResult) {
                 assert!(steps.all(|step| step.work_center_id.is_some()));
             }
         }
+        let vendors = vendors
+            .iter()
+            .filter(|r| of_case(r.policy_number, r.condition_number));
         for (trial, values) in row.trials().iter().enumerate() {
+            // Only stock that another site bought belongs to no vendor.
+            let stock = sum(vendors.clone().map(|row| row.stock_value[trial]));
+            assert!(stock <= values.purchased_value_avg + decimal("0.00001"));
+            for row in vendors.clone() {
+                assert!(row.on_time[trial] <= row.deliveries[trial]);
+                assert!(row.price_difference[trial] <= row.purchase_value[trial]);
+            }
             check_centers(&centers, row.trials().len(), trial, values);
             check_days(&days, trial, values);
             check_sites(&sites, &days, trial, values);
@@ -543,6 +554,10 @@ fn every_condition_has_its_own_rows() {
             row.condition_number = 1;
         }
         for row in &mut charts.centers {
+            row.condition_number = 1;
+        }
+        charts.vendors.retain(|row| row.condition_number == number);
+        for row in &mut charts.vendors {
             row.condition_number = 1;
         }
         assert!(charts == one.charts, "{name}");

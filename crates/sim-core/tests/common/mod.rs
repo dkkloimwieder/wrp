@@ -506,6 +506,19 @@ impl Plant {
         self.costs_from(settings, self.prices())
     }
 
+    /// Invented costs with these prices of the purchase sources.
+    pub fn costs_with_prices(
+        &self,
+        settings: &RunSettings,
+        source_costs: BTreeMap<ExtKey, Decimal>,
+    ) -> CostBasis {
+        let input = CostInput {
+            source_costs,
+            ..self.prices()
+        };
+        self.costs_from(settings, input)
+    }
+
     /// Invented prices, rates and standard lots.
     fn prices(&self) -> CostInput {
         let mut input = CostInput::default();
@@ -614,6 +627,7 @@ impl Plant {
             settings,
             basis,
             context: ItemContext::default(),
+            vendors: Arc::default(),
             warnings: Vec::new(),
         }
     }

@@ -12,8 +12,8 @@ use sim_core::registry::{
 };
 use sim_core::settings::{
     ByGroup, Change, Condition, Distribution, EventKey, EventVariants, FaultCode, GeneratedOrders,
-    GeneratedStock, ItemGroup, ItemSettings, LateVariant, PlanningChoice, Policy, Range,
-    ReleasedWorkDates, RunSettings, STORED_DATA, StartPreset, StopVariant,
+    GeneratedStock, ItemGroup, ItemSettings, LateVariant, OutageVariant, PlanningChoice, Policy,
+    Range, ReleasedWorkDates, RunSettings, STORED_DATA, StartPreset, StopVariant,
 };
 
 fn number(text: &str) -> Decimal {
@@ -489,7 +489,7 @@ fn the_list_has_every_field_of_the_types_and_no_other_one() {
     let orders = serde_json::to_value(orders).unwrap();
     let stock = serde_json::to_value(GeneratedStock::default()).unwrap();
     for (place, fields, count) in [
-        (Place::Policy, keys(policy, &["name", "item_settings"]), 14),
+        (Place::Policy, keys(policy, &["name", "item_settings"]), 15),
         (Place::ItemSettings, keys(items, &[]), 11),
         (Place::Conditions, keys(condition, &["name"]), 5),
         (Place::GeneratedOrders, keys(orders, &[]), 16),
@@ -662,6 +662,11 @@ fn one_variant_each() -> EventVariants {
             mean_open_hours: Decimal::ONE,
             repair_hours: range,
         }],
+        vendor_performance: vec![true],
+        vendor_outages: vec![OutageVariant {
+            mean_days_between: Decimal::ONE,
+            days: range,
+        }],
     }
 }
 
@@ -680,6 +685,18 @@ fn the_list_has_every_value_of_every_event_with_its_limits() {
         let key = event.key.key();
         assert_eq!(serde_json::to_value(event.key).unwrap(), json!(key));
         let variant = &complete[key][0];
+        if *variant == json!(true) {
+            assert!(event.values.is_empty(), "{key} is only on or off");
+            for wrong in [json!([false]), json!([true, true])] {
+                let run = read(
+                    json!({"name": "base"}),
+                    json!({"event_variants": {key: wrong}}),
+                );
+                let found = faults(&run.unwrap());
+                assert_eq!(found[0].1, format!("event_variants.{key}"));
+            }
+            continue;
+        }
         // Every number of the JSON is in the list.
         let numbers = |value: &Value| {
             let fields = value.as_object().unwrap().values();
@@ -735,7 +752,7 @@ fn the_list_has_every_value_of_every_event_with_its_limits() {
             tested += 1;
         }
     }
-    assert_eq!(tested, 17);
+    assert_eq!(tested, 20);
 }
 
 #[test]

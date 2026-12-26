@@ -171,6 +171,48 @@ impl From<StopVariant> for StopJson {
     }
 }
 
+/// Times in which nothing of a vendor arrives.
+///
+/// In JSON the distribution of the days is next to `mean_days_between`. The time between two
+/// outages is always exponential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "OutageJson", into = "OutageJson")]
+pub struct OutageVariant {
+    /// Mean calendar days from the end of an outage to the next one.
+    pub mean_days_between: Decimal,
+    /// Calendar days of an outage, rounded to whole days and at least one.
+    pub days: Range,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutageJson {
+    #[serde(with = "rust_decimal::serde::str")]
+    mean_days_between: Decimal,
+    days: Ends,
+    #[serde(default)]
+    distribution: Distribution,
+}
+
+impl From<OutageJson> for OutageVariant {
+    fn from(json: OutageJson) -> Self {
+        Self {
+            mean_days_between: json.mean_days_between,
+            days: json.days.with(json.distribution),
+        }
+    }
+}
+
+impl From<OutageVariant> for OutageJson {
+    fn from(variant: OutageVariant) -> Self {
+        Self {
+            mean_days_between: variant.mean_days_between,
+            days: variant.days.into(),
+            distribution: variant.days.distribution,
+        }
+    }
+}
+
 /// The variants of each random event. An event without a variant never happens.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -189,6 +231,11 @@ pub struct EventVariants {
     pub late_transfers: Vec<LateVariant>,
     /// Stations that stop and need a repair.
     pub station_stops: Vec<StopVariant>,
+    /// Purchases that are late as often as the values of their vendor say. The only variant
+    /// is `true`.
+    pub vendor_performance: Vec<bool>,
+    /// Vendors that deliver nothing for some days.
+    pub vendor_outages: Vec<OutageVariant>,
 }
 
 /// A random event. The order is the one of the matrix.
@@ -209,11 +256,15 @@ pub enum EventKey {
     LateTransfers,
     /// Stops of a station.
     StationStops,
+    /// Late purchases by vendor.
+    VendorPerformance,
+    /// Outages of vendors.
+    VendorOutages,
 }
 
 impl EventKey {
     /// All events in the order of the matrix.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::SetupTimePct,
         Self::RunTimePct,
         Self::PartUsePct,
@@ -221,6 +272,8 @@ impl EventKey {
         Self::LatePurchases,
         Self::LateTransfers,
         Self::StationStops,
+        Self::VendorPerformance,
+        Self::VendorOutages,
     ];
 
     /// Returns the name of the event in JSON.
@@ -234,6 +287,8 @@ impl EventKey {
             Self::LatePurchases => "late_purchases",
             Self::LateTransfers => "late_transfers",
             Self::StationStops => "station_stops",
+            Self::VendorPerformance => "vendor_performance",
+            Self::VendorOutages => "vendor_outages",
         }
     }
 }
@@ -260,6 +315,10 @@ pub struct Events {
     pub late_transfers: Option<LateVariant>,
     /// Stations that stop and need a repair.
     pub station_stops: Option<StopVariant>,
+    /// Whether the values of each vendor decide its late purchases.
+    pub vendor_performance: bool,
+    /// Vendors that deliver nothing for some days.
+    pub vendor_outages: Option<OutageVariant>,
 }
 
 impl EventVariants {
@@ -274,6 +333,8 @@ impl EventVariants {
             EventKey::LatePurchases => self.late_purchases.len(),
             EventKey::LateTransfers => self.late_transfers.len(),
             EventKey::StationStops => self.station_stops.len(),
+            EventKey::VendorPerformance => self.vendor_performance.len(),
+            EventKey::VendorOutages => self.vendor_outages.len(),
         }
     }
 
@@ -296,6 +357,8 @@ impl EventVariants {
             late_purchases: pick(&self.late_purchases, number(EventKey::LatePurchases)),
             late_transfers: pick(&self.late_transfers, number(EventKey::LateTransfers)),
             station_stops: pick(&self.station_stops, number(EventKey::StationStops)),
+            vendor_performance: number(EventKey::VendorPerformance).is_some(),
+            vendor_outages: pick(&self.vendor_outages, number(EventKey::VendorOutages)),
         }
     }
 
@@ -319,6 +382,8 @@ impl EventVariants {
             late_purchases,
             late_transfers,
             station_stops,
+            vendor_performance,
+            vendor_outages,
         } = self;
         check(EventKey::SetupTimePct, setup_time_pct, faults);
         check(EventKey::RunTimePct, run_time_pct, faults);
@@ -327,6 +392,12 @@ impl EventVariants {
         check(EventKey::LatePurchases, late_purchases, faults);
         check(EventKey::LateTransfers, late_transfers, faults);
         check(EventKey::StationStops, station_stops, faults);
+        faults.check(
+            matches!(vendor_performance[..], [] | [true]),
+            "event_variants.vendor_performance",
+            "must be [true] or empty",
+        );
+        check(EventKey::VendorOutages, vendor_outages, faults);
     }
 }
 
@@ -390,6 +461,23 @@ impl Variant for StopVariant {
 
     fn single(&self) -> Option<(&'static str, Decimal)> {
         Some(("mean_open_hours", self.mean_open_hours))
+    }
+}
+
+impl Variant for OutageVariant {
+    fn effective(self) -> Self {
+        Self {
+            days: self.days.effective(),
+            ..self
+        }
+    }
+
+    fn range(&self) -> (&'static str, Range) {
+        ("days", self.days)
+    }
+
+    fn single(&self) -> Option<(&'static str, Decimal)> {
+        Some(("mean_days_between", self.mean_days_between))
     }
 }
 

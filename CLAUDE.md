@@ -201,6 +201,8 @@ The repository separates planning, database access, and migrations.
 - `migrations/0026_simulation_live_order_numbers.sql` fills the numbers of 0023 for stored runs. A run now stores them for each order, so that they stay after a clear of orders.
 - `migrations/0027_firm_order_first_dates.sql` adds `first_need_date` and `refill_date` to firm planned orders. A clear fills them from the run before it deletes the run. Read them where the run can be gone.
 - `migrations/0028_simulation_data_set.sql` creates `sim_data_set` for uploaded orders and stock. It has the rows of a set as one JSON document with business numbers, and no foreign key.
+- `migrations/0030_vendors.sql` adds the price and the reliability of a vendor to `item_source`, and creates `vendor_performance` and `sim_vendor_result`.
+  Read the price of a purchase only with `CostInput::price` or `CostBasis::price`. `sim-core/src/vendors.rs` has the choice between vendors and their values in a run. The choice changes only the planning inputs of a policy, never the estimated cost.
 - `migrations/0031_simulation_late_days.sql` creates `sim_late_reason` with sums over all trials and `sim_late_line` with the steps of the worst trial of each line. A step has the ID of its work center without a foreign key.
 
 ### Scheduling milestone 3

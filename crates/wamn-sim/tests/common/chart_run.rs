@@ -8,7 +8,7 @@ use mrp_core::fixture::day;
 use rust_decimal::Decimal;
 use serde_json::json;
 use sim_core::charts::{
-    CenterRow, Charts, DayRow, LineResult, LineRow, SalesLineOwner, SiteDayRow, StockRow,
+    CenterRow, Charts, DayRow, LineResult, LineRow, SalesLineOwner, SiteDayRow, StockRow, VendorRow,
 };
 use sim_core::input::Case;
 use sim_core::result::{CaseTrials, SimulationResult, TrialValues};
@@ -201,7 +201,21 @@ pub async fn store(pool: &PgPool, with_charts: bool) -> TestResult<ChartRun> {
             stop_once_seconds: stop(i64::from(first)),
         }
     };
+    let vendor = |policy_number| VendorRow {
+        policy_number,
+        condition_number: 1,
+        vendor_id: key(f.vendor),
+        sold_items: 2,
+        orders: vec![4; 5],
+        deliveries: vec![4; 5],
+        on_time: vec![3; 5],
+        late_days: vec![6; 5],
+        purchase_value: decimals([10; 5]),
+        price_difference: decimals([1; 5]),
+        stock_value: decimals([5; 5]),
+    };
     let charts = Charts {
+        vendors: vec![vendor(1), vendor(2)],
         centers: vec![
             center(
                 centers[0],

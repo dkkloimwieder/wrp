@@ -10,8 +10,8 @@ use rust_decimal::Decimal;
 
 use crate::registry;
 use crate::settings::{
-    Condition, Distribution, EventChoice, EventKey, EventVariants, LateVariant, Range, STORED_DATA,
-    StopVariant,
+    Condition, Distribution, EventChoice, EventKey, EventVariants, LateVariant, OutageVariant,
+    Range, STORED_DATA, StopVariant,
 };
 
 /// Returns each entry with each combination of the variants.
@@ -98,6 +98,11 @@ fn describe(event: EventKey, variants: &EventVariants, number: u32) -> String {
         let repair = span(variant.repair_hours, plain, hours);
         format!("every {} open{}, repair {repair}", plain(mean), hours(mean))
     };
+    let outages = |variant: OutageVariant| {
+        let mean = variant.mean_days_between;
+        let length = span(variant.days, plain, days);
+        format!("every {}{}, {length}", plain(mean), days(mean))
+    };
     let text = match event {
         EventKey::SetupTimePct => events.setup_time_pct.map(change),
         EventKey::RunTimePct => events.run_time_pct.map(change),
@@ -106,6 +111,8 @@ fn describe(event: EventKey, variants: &EventVariants, number: u32) -> String {
         EventKey::LatePurchases => events.late_purchases.map(late),
         EventKey::LateTransfers => events.late_transfers.map(late),
         EventKey::StationStops => events.station_stops.map(stops),
+        EventKey::VendorPerformance => Some("on".to_owned()),
+        EventKey::VendorOutages => events.vendor_outages.map(outages),
     };
     let label = registry::event(event).label;
     format!("{label}: {}", text.unwrap_or_default())

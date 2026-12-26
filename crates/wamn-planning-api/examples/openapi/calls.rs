@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use super::{
     TableColumns, array, complete, nullable, object,
     readable::{FIRM_FIELDS, FIRM_STATUSES},
-    records::{COST_FIELDS, Insert, RECORDS},
+    records::{COST_FIELDS, Insert, RECORDS, VENDOR_PERFORMANCE},
     reference, tables,
 };
 
@@ -718,6 +718,11 @@ fn catalog_edits(paths: &mut Value, schemas: &Value, types: &TableColumns) {
     let write_source = || {
         let mut row = write_row("item_source");
         row["properties"]["standard_lot_qty"]["description"] = json!(STANDARD_LOT);
+        row["properties"]["unit_cost"]["description"] = json!(SOURCE_COST);
+        for (field, text) in RELIABILITY {
+            let text = format!("{text} {RELIABILITY_RULE}");
+            row["properties"][field]["description"] = json!(text);
+        }
         row
     };
     let policy = "/api/catalog/item-planning-policy/{item_id}/{site_location_id}";
@@ -732,7 +737,7 @@ fn catalog_edits(paths: &mut Value, schemas: &Value, types: &TableColumns) {
         complete(new_source),
         reference("item_source"),
     );
-    let source_rules = "Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Only a make source can have standard_lot_qty. Active lots must satisfy the minimum, maximum and multiple together. These limits count units started. Priority ties and overlapping dates are allowed. The import key must stay unique.";
+    let source_rules = "Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Only a make source can have standard_lot_qty. Only a purchase source can have unit_cost, on_time_pct, days_late_low, days_late_likely and days_late_high. Active lots must satisfy the minimum, maximum and multiple together. These limits count units started. Priority ties and overlapping dates are allowed. The import key must stay unique.";
     let checks = "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction.";
     post["description"] = json!(format!("{checks} {source_rules}"));
     paths[create]["post"] = post;
@@ -786,8 +791,35 @@ const UNIT_COST: &str = "Purchase cost of one base unit as a decimal string of 0
 const HOURLY_RATE: &str = "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The estimated cost needs both rates of every work center that an active make source uses.";
 const STANDARD_LOT: &str = "Units started in a normal lot, as a positive decimal string in base units with up to six fractional places, or null. Only a make source can have a value. Another source_type with a value returns 422. The estimated cost divides each setup by it and needs it for a source with setup time. Planning does not read it.";
 
+const SOURCE_COST: &str = "Price of this vendor for one base unit as a decimal string of 0 or more and below 1000000000000, or null for the unit_cost of the item. Only a purchase source can have a value.";
+/// The values of a source and of a vendor.
+const RELIABILITY: [(&str, &str); 4] = [
+    (
+        "on_time_pct",
+        "Percent of the orders that arrive on the promised date, from 0 to 100.",
+    ),
+    (
+        "days_late_low",
+        "Fewest calendar days late of a late order, from 0 to 3650.",
+    ),
+    (
+        "days_late_likely",
+        "Most common calendar days late, at least days_late_low.",
+    ),
+    (
+        "days_late_high",
+        "Most calendar days late, at least days_late_likely and at most 3650.",
+    ),
+];
+const RELIABILITY_RULE: &str = "Decimal string with up to six fractional places. Only a simulation reads it. A purchase source has all four values or none, and no other source type can have them. The values of a source win over those of its vendor.";
+
 fn record_rule(table: &str, field: &str) -> Value {
     match (table, field) {
+        ("vendor_performance", _) => {
+            let known = RELIABILITY.iter().find(|row| row.0 == field);
+            let text = known.map_or("", |row| row.1);
+            json!({"description":format!("{text} Decimal string with up to six fractional places.")})
+        }
         ("item", "unit_cost") => json!({"description":UNIT_COST}),
         ("unit_of_measure_type", "whole_units") => {
             json!({"description":"With true, each quantity of an item of this type is a whole number in the base unit. Half a dozen is 6 each and valid. The import, the edits and the postings then refuse fractions."})
@@ -864,12 +896,15 @@ fn record_edits(paths: &mut Value, schemas: &mut Value) {
             }
             schema
         };
-        let mut checks =
-            if record.fields.iter().all(|f| COST_FIELDS.contains(f)) && !record.fields.is_empty() {
-                "A cost changes no plan, so the service runs no planning check.".to_owned()
-            } else {
-                CHECK.to_owned()
-            };
+        let mut checks = if table == VENDOR_PERFORMANCE {
+            "Only a simulation reads these values, so the service runs no planning check."
+                .to_owned()
+        } else if record.fields.iter().all(|f| COST_FIELDS.contains(f)) && !record.fields.is_empty()
+        {
+            "A cost changes no plan, so the service runs no planning check.".to_owned()
+        } else {
+            CHECK.to_owned()
+        };
         if table == "unit_of_measure_type" {
             checks = format!(
                 "The value true returns 422 while stored quantities of this type have fractions. The message names the first ten and gives their number. Only records that a plan or an action still reads count, so closed and canceled orders do not. Shipped units of closed sales lines do. The value false is always possible. {checks}"

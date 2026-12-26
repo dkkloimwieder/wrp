@@ -66,6 +66,8 @@ pub struct OpenPurchase {
     pub wanted_date: Option<NaiveDate>,
     /// Vendor, if known.
     pub vendor_id: Option<ExtKey>,
+    /// Active purchase source of this vendor with the first stored priority, if there is one.
+    pub item_source_id: Option<ExtKey>,
 }
 
 /// A sales line or release to ship.
@@ -105,7 +107,7 @@ pub struct Purchase {
     pub count: u32,
     /// Item, site and pool that get the goods.
     pub node: Arc<PoolNodeKey>,
-    /// Source of the plan. Absent for a purchase from before the start.
+    /// Source of the plan. For a purchase from before the start, the source of its vendor.
     pub item_source_id: Option<ExtKey>,
     /// Vendor, if known.
     pub vendor_id: Option<ExtKey>,
@@ -491,7 +493,7 @@ impl World {
                 Purchase {
                     count: count(&mut counters.purchases, item_site(&row.node)),
                     node: Arc::new(row.node),
-                    item_source_id: None,
+                    item_source_id: row.item_source_id,
                     vendor_id: row.vendor_id,
                     quantity: row.quantity,
                     received_qty: row.received_qty,

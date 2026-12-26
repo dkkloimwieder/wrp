@@ -79,6 +79,7 @@ pub const CATALOG: &[&str] = &[
     "item_source",
     "employee",
     "item_standard_cost",
+    "vendor_performance",
 ];
 
 /// Orders, stock and their progress.

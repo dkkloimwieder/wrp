@@ -394,6 +394,12 @@
             },
             "type": "array"
           },
+          "vendor_performance": {
+            "items": {
+              "$ref": "#/components/schemas/vendor_performance"
+            },
+            "type": "array"
+          },
           "vendor_status": {
             "items": {
               "$ref": "#/components/schemas/vendor_status"
@@ -533,6 +539,7 @@
           "unit_of_measure_type",
           "vendor",
           "vendor_calendar",
+          "vendor_performance",
           "vendor_status",
           "vendor_type",
           "work_center",
@@ -1241,6 +1248,12 @@
             },
             "type": "array"
           },
+          "vendor_performance": {
+            "items": {
+              "$ref": "#/components/schemas/import_vendor_performance"
+            },
+            "type": "array"
+          },
           "work_center": {
             "items": {
               "$ref": "#/components/schemas/import_work_center"
@@ -1447,6 +1460,9 @@
             "$ref": "#/components/schemas/Count"
           },
           "vendor_calendar": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "vendor_performance": {
             "$ref": "#/components/schemas/Count"
           },
           "work_center": {
@@ -2349,7 +2365,8 @@
                 "order",
                 "line",
                 "work_center",
-                "late_class"
+                "late_class",
+                "vendor"
               ],
               "type": "string"
             },
@@ -2405,7 +2422,14 @@
               "item_stock_value",
               "item_supply_standard_cost",
               "item_supply_cost",
-              "item_supply_cost_difference"
+              "item_supply_cost_difference",
+              "vendor_orders",
+              "vendor_on_time_pct",
+              "vendor_average_days_late",
+              "vendor_purchase_value",
+              "vendor_price_difference",
+              "vendor_stock_value",
+              "vendor_sold_items"
             ],
             "type": "string"
           },
@@ -2434,7 +2458,8 @@
                 "order",
                 "line",
                 "work_center",
-                "late_class"
+                "late_class",
+                "vendor"
               ],
               "type": "string"
             },
@@ -2455,7 +2480,8 @@
                 "order",
                 "line",
                 "work_center",
-                "late_class"
+                "late_class",
+                "vendor"
               ],
               "type": "string"
             },
@@ -2725,7 +2751,14 @@
                     "item_stock_value",
                     "item_supply_standard_cost",
                     "item_supply_cost",
-                    "item_supply_cost_difference"
+                    "item_supply_cost_difference",
+                    "vendor_orders",
+                    "vendor_on_time_pct",
+                    "vendor_average_days_late",
+                    "vendor_purchase_value",
+                    "vendor_price_difference",
+                    "vendor_stock_value",
+                    "vendor_sold_items"
                   ],
                   "type": "string"
                 },
@@ -2906,6 +2939,27 @@
                     "transit_value_peak": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "vendor_average_days_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_on_time_pct": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_orders": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_price_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_purchase_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_sold_items": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "wip_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -2970,6 +3024,10 @@
                     "trial": {
                       "minimum": 1,
                       "type": "integer"
+                    },
+                    "vendor": {
+                      "format": "uuid",
+                      "type": "string"
                     },
                     "week": {
                       "format": "date",
@@ -3126,6 +3184,27 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "transit_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_average_days_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_on_time_pct": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_orders": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_price_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_purchase_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_sold_items": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_stock_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "wip_value": {
@@ -3286,6 +3365,27 @@
                     "transit_value_peak": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "vendor_average_days_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_on_time_pct": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_orders": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_price_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_purchase_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_sold_items": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "wip_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3443,6 +3543,27 @@
                     "transit_value_peak": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "vendor_average_days_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_on_time_pct": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_orders": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_price_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_purchase_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_sold_items": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "wip_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3503,7 +3624,8 @@
               "order",
               "line",
               "work_center",
-              "late_class"
+              "late_class",
+              "vendor"
             ],
             "type": "string"
           },
@@ -3683,7 +3805,8 @@
                     "order",
                     "line",
                     "work_center",
-                    "late_class"
+                    "late_class",
+                    "vendor"
                   ],
                   "type": "string"
                 },
@@ -4311,6 +4434,72 @@
                   ],
                   "type": "object"
                 },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "vendor_outages": {
+                "description": "From time to time a vendor delivers nothing for some days. Goods that are due then arrive on the day after the outage. One value for each outage, in calendar days. Each vendor has its own outages, which are the same for all policies. The days between two outages are a mean, so short times are common and long ones are rare. The type of the distribution decides which lengths are common. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "days": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "high": {
+                          "description": "Days to. Decimal string from 0 to 100000 with at most 6 decimal places.",
+                          "type": "string"
+                        },
+                        "low": {
+                          "description": "Days from. Decimal string from 0 to 100000 with at most 6 decimal places.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "high",
+                        "low"
+                      ],
+                      "type": "object"
+                    },
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "mean_days_between": {
+                      "description": "Mean days between outages. Decimal string from 1 to 100000 with at most 6 decimal places.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "days",
+                    "mean_days_between"
+                  ],
+                  "type": "object"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "vendor_performance": {
+                "description": "Each purchase is late as often and as long as the values of its source or its vendor say. On or off, so it has no values here. The only variant is true. A vendor without values uses the late purchases, or delivers on time without that event.",
+                "items": {
+                  "enum": [
+                    true
+                  ],
+                  "type": "boolean"
+                },
+                "maxItems": 1,
                 "type": [
                   "array",
                   "null"
@@ -5347,6 +5536,20 @@
                     "integer",
                     "null"
                   ]
+                },
+                "vendor_choice": {
+                  "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
+                  "enum": [
+                    "stored",
+                    "cheapest",
+                    "fastest",
+                    "most_reliable",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -6006,6 +6209,72 @@
                   ],
                   "type": "object"
                 },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "vendor_outages": {
+                "description": "From time to time a vendor delivers nothing for some days. Goods that are due then arrive on the day after the outage. One value for each outage, in calendar days. Each vendor has its own outages, which are the same for all policies. The days between two outages are a mean, so short times are common and long ones are rare. The type of the distribution decides which lengths are common. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "days": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "high": {
+                          "description": "Days to. Decimal string from 0 to 100000 with at most 6 decimal places.",
+                          "type": "string"
+                        },
+                        "low": {
+                          "description": "Days from. Decimal string from 0 to 100000 with at most 6 decimal places.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "high",
+                        "low"
+                      ],
+                      "type": "object"
+                    },
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "mean_days_between": {
+                      "description": "Mean days between outages. Decimal string from 1 to 100000 with at most 6 decimal places.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "days",
+                    "mean_days_between"
+                  ],
+                  "type": "object"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "vendor_performance": {
+                "description": "Each purchase is late as often and as long as the values of its source or its vendor say. On or off, so it has no values here. The only variant is true. A vendor without values uses the late purchases, or delivers on time without that event.",
+                "items": {
+                  "enum": [
+                    true
+                  ],
+                  "type": "boolean"
+                },
+                "maxItems": 1,
                 "type": [
                   "array",
                   "null"
@@ -7275,6 +7544,20 @@
                   "minimum": 1,
                   "type": [
                     "integer",
+                    "null"
+                  ]
+                },
+                "vendor_choice": {
+                  "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
+                  "enum": [
+                    "stored",
+                    "cheapest",
+                    "fastest",
+                    "most_reliable",
+                    null
+                  ],
+                  "type": [
+                    "string",
                     "null"
                   ]
                 }
@@ -9523,6 +9806,30 @@
               "null"
             ]
           },
+          "days_late_high": {
+            "description": "Use a decimal string to preserve precision.",
+            "type": [
+              "string",
+              "number",
+              "null"
+            ]
+          },
+          "days_late_likely": {
+            "description": "Use a decimal string to preserve precision.",
+            "type": [
+              "string",
+              "number",
+              "null"
+            ]
+          },
+          "days_late_low": {
+            "description": "Use a decimal string to preserve precision.",
+            "type": [
+              "string",
+              "number",
+              "null"
+            ]
+          },
           "effective_at": {
             "format": "date-time",
             "type": [
@@ -9559,6 +9866,14 @@
               "number"
             ]
           },
+          "on_time_pct": {
+            "description": "Use a decimal string to preserve precision.",
+            "type": [
+              "string",
+              "number",
+              "null"
+            ]
+          },
           "order_multiple": {
             "description": "Use a decimal string to preserve precision.",
             "type": [
@@ -9590,6 +9905,14 @@
             ]
           },
           "standard_lot_qty": {
+            "description": "Use a decimal string to preserve precision.",
+            "type": [
+              "string",
+              "number",
+              "null"
+            ]
+          },
+          "unit_cost": {
             "description": "Use a decimal string to preserve precision.",
             "type": [
               "string",
@@ -11598,6 +11921,47 @@
         ],
         "type": "object"
       },
+      "import_vendor_performance": {
+        "additionalProperties": false,
+        "properties": {
+          "days_late_high": {
+            "description": "Use a decimal string to preserve precision. Required for a new row.",
+            "type": [
+              "string",
+              "number"
+            ]
+          },
+          "days_late_likely": {
+            "description": "Use a decimal string to preserve precision. Required for a new row.",
+            "type": [
+              "string",
+              "number"
+            ]
+          },
+          "days_late_low": {
+            "description": "Use a decimal string to preserve precision. Required for a new row.",
+            "type": [
+              "string",
+              "number"
+            ]
+          },
+          "on_time_pct": {
+            "description": "Use a decimal string to preserve precision. Required for a new row.",
+            "type": [
+              "string",
+              "number"
+            ]
+          },
+          "vendor": {
+            "description": "Use vendor.number.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "vendor"
+        ],
+        "type": "object"
+      },
       "import_work_center": {
         "additionalProperties": false,
         "properties": {
@@ -12453,6 +12817,27 @@
               "null"
             ]
           },
+          "days_late_high": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "days_late_likely": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "days_late_low": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "effective_at": {
             "format": "date-time",
             "type": [
@@ -12488,6 +12873,13 @@
           "min_order_qty": {
             "description": "Decimal without trailing fractional zeros.",
             "type": "string"
+          },
+          "on_time_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "order_multiple": {
             "description": "Decimal without trailing fractional zeros.",
@@ -12525,6 +12917,13 @@
               "null"
             ]
           },
+          "unit_cost": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "vendor_id": {
             "format": "uuid",
             "type": [
@@ -12541,6 +12940,9 @@
           "active",
           "bom_id",
           "bom_revision_id",
+          "days_late_high",
+          "days_late_likely",
+          "days_late_low",
           "effective_at",
           "expiration_at",
           "id",
@@ -12548,12 +12950,14 @@
           "lead_time_days",
           "max_order_qty",
           "min_order_qty",
+          "on_time_pct",
           "order_multiple",
           "priority",
           "site_location_id",
           "source_type",
           "src_site_location_id",
           "standard_lot_qty",
+          "unit_cost",
           "vendor_id",
           "yield_pct"
         ],
@@ -18124,6 +18528,39 @@
         ],
         "type": "object"
       },
+      "vendor_performance": {
+        "additionalProperties": false,
+        "properties": {
+          "days_late_high": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "days_late_likely": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "days_late_low": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "on_time_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "vendor_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "days_late_high",
+          "days_late_likely",
+          "days_late_low",
+          "on_time_pct",
+          "vendor_id"
+        ],
+        "type": "object"
+      },
       "vendor_status": {
         "additionalProperties": false,
         "properties": {
@@ -20018,7 +20455,7 @@
     },
     "/api/catalog/item-source": {
       "post": {
-        "description": "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction. Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Only a make source can have standard_lot_qty. Active lots must satisfy the minimum, maximum and multiple together. These limits count units started. Priority ties and overlapping dates are allowed. The import key must stay unique.",
+        "description": "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction. Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Only a make source can have standard_lot_qty. Only a purchase source can have unit_cost, on_time_pct, days_late_low, days_late_likely and days_late_high. Active lots must satisfy the minimum, maximum and multiple together. These limits count units started. Priority ties and overlapping dates are allowed. The import key must stay unique.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -20037,6 +20474,27 @@
                   },
                   "bom_revision_id": {
                     "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "days_late_high": {
+                    "description": "Most calendar days late, at least days_late_likely and at most 3650. Decimal string with up to six fractional places. Only a simulation reads it. A purchase source has all four values or none, and no other source type can have them. The values of a source win over those of its vendor.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "days_late_likely": {
+                    "description": "Most common calendar days late, at least days_late_low. Decimal string with up to six fractional places. Only a simulation reads it. A purchase source has all four values or none, and no other source type can have them. The values of a source win over those of its vendor.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "days_late_low": {
+                    "description": "Fewest calendar days late of a late order, from 0 to 3650. Decimal string with up to six fractional places. Only a simulation reads it. A purchase source has all four values or none, and no other source type can have them. The values of a source win over those of its vendor.",
                     "type": [
                       "string",
                       "null"
@@ -20074,6 +20532,13 @@
                     "description": "Decimal string in the item family base unit. Up to six fractional places, including trailing zeros (for example 12.250000).",
                     "type": "string"
                   },
+                  "on_time_pct": {
+                    "description": "Percent of the orders that arrive on the promised date, from 0 to 100. Decimal string with up to six fractional places. Only a simulation reads it. A purchase source has all four values or none, and no other source type can have them. The values of a source win over those of its vendor.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "order_multiple": {
                     "description": "Decimal string in the item family base unit. Up to six fractional places, including trailing zeros (for example 12.250000).",
                     "type": [
@@ -20110,6 +20575,13 @@
                       "null"
                     ]
                   },
+                  "unit_cost": {
+                    "description": "Price of this vendor for one base unit as a decimal string of 0 or more and below 1000000000000, or null for the unit_cost of the item. Only a purchase source can have a value.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "vendor_id": {
                     "format": "uuid",
                     "type": [
@@ -20126,18 +20598,23 @@
                   "active",
                   "bom_id",
                   "bom_revision_id",
+                  "days_late_high",
+                  "days_late_likely",
+                  "days_late_low",
                   "effective_at",
                   "expiration_at",
                   "item_id",
                   "lead_time_days",
                   "max_order_qty",
                   "min_order_qty",
+                  "on_time_pct",
                   "order_multiple",
                   "priority",
                   "site_location_id",
                   "source_type",
                   "src_site_location_id",
                   "standard_lot_qty",
+                  "unit_cost",
                   "vendor_id",
                   "yield_pct"
                 ],
@@ -20301,7 +20778,7 @@
         }
       ],
       "put": {
-        "description": "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction. Omit keys or send their existing values. There is no version check. The last write wins, so a stale row can overwrite another edit. Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Only a make source can have standard_lot_qty. Active lots must satisfy the minimum, maximum and multiple together. These limits count units started. Priority ties and overlapping dates are allowed. The import key must stay unique.",
+        "description": "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction. Omit keys or send their existing values. There is no version check. The last write wins, so a stale row can overwrite another edit. Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Only a make source can have standard_lot_qty. Only a purchase source can have unit_cost, on_time_pct, days_late_low, days_late_likely and days_late_high. Active lots must satisfy the minimum, maximum and multiple together. These limits count units started. Priority ties and overlapping dates are allowed. The import key must stay unique.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -20320,6 +20797,27 @@
                   },
                   "bom_revision_id": {
                     "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "days_late_high": {
+                    "description": "Most calendar days late, at least days_late_likely and at most 3650. Decimal string with up to six fractional places. Only a simulation reads it. A purchase source has all four values or none, and no other source type can have them. The values of a source win over those of its vendor.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "days_late_likely": {
+                    "description": "Most common calendar days late, at least days_late_low. Decimal string with up to six fractional places. Only a simulation reads it. A purchase source has all four values or none, and no other source type can have them. The values of a source win over those of its vendor.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "days_late_low": {
+                    "description": "Fewest calendar days late of a late order, from 0 to 3650. Decimal string with up to six fractional places. Only a simulation reads it. A purchase source has all four values or none, and no other source type can have them. The values of a source win over those of its vendor.",
                     "type": [
                       "string",
                       "null"
@@ -20361,6 +20859,13 @@
                     "description": "Decimal string in the item family base unit. Up to six fractional places, including trailing zeros (for example 12.250000).",
                     "type": "string"
                   },
+                  "on_time_pct": {
+                    "description": "Percent of the orders that arrive on the promised date, from 0 to 100. Decimal string with up to six fractional places. Only a simulation reads it. A purchase source has all four values or none, and no other source type can have them. The values of a source win over those of its vendor.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "order_multiple": {
                     "description": "Decimal string in the item family base unit. Up to six fractional places, including trailing zeros (for example 12.250000).",
                     "type": [
@@ -20397,6 +20902,13 @@
                       "null"
                     ]
                   },
+                  "unit_cost": {
+                    "description": "Price of this vendor for one base unit as a decimal string of 0 or more and below 1000000000000, or null for the unit_cost of the item. Only a purchase source can have a value.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "vendor_id": {
                     "format": "uuid",
                     "type": [
@@ -20413,16 +20925,21 @@
                   "active",
                   "bom_id",
                   "bom_revision_id",
+                  "days_late_high",
+                  "days_late_likely",
+                  "days_late_low",
                   "effective_at",
                   "expiration_at",
                   "lead_time_days",
                   "max_order_qty",
                   "min_order_qty",
+                  "on_time_pct",
                   "order_multiple",
                   "priority",
                   "source_type",
                   "src_site_location_id",
                   "standard_lot_qty",
+                  "unit_cost",
                   "vendor_id",
                   "yield_pct"
                 ],
@@ -22171,7 +22688,8 @@
                 "item_planning_policy",
                 "item_source",
                 "employee",
-                "item_standard_cost"
+                "item_standard_cost",
+                "vendor_performance"
               ],
               "type": "string"
             }
@@ -22485,6 +23003,9 @@
                             "$ref": "#/components/schemas/item_standard_cost"
                           },
                           {
+                            "$ref": "#/components/schemas/vendor_performance"
+                          },
+                          {
                             "additionalProperties": true,
                             "description": "Each group includes its keys and count. Other numeric and integer columns give sum_COLUMN as a decimal string without trailing fractional zeros. Other dates and timestamps give min_COLUMN and max_COLUMN in the original format. An aggregate is null when no values are present.",
                             "properties": {
@@ -22743,6 +23264,10 @@
         "vendor_calendar": [
           "calendar.code",
           "calendar.name",
+          "vendor.number",
+          "vendor.name"
+        ],
+        "vendor_performance": [
           "vendor.number",
           "vendor.name"
         ],
@@ -23147,6 +23672,10 @@
           "vendor.number",
           "vendor.name"
         ],
+        "vendor_performance": [
+          "vendor.number",
+          "vendor.name"
+        ],
         "vendor_status": [
           "code",
           "name"
@@ -23525,6 +24054,211 @@
           }
         },
         "summary": "Create or replace a vendor_calendar row."
+      }
+    },
+    "/api/catalog/vendor-performance/{vendor_id}": {
+      "delete": {
+        "description": "HTTP 409 names each table with rows that refer to this row. Only a simulation reads these values, so the service runs no planning check.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/vendor_performance"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Delete a vendor_performance row and return its previous values."
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "vendor_id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "description": "Send on_time_pct, days_late_low, days_late_likely, days_late_high, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. Only a simulation reads these values, so the service runs no planning check.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "days_late_high": {
+                    "description": "Most calendar days late, at least days_late_likely and at most 3650. Decimal string with up to six fractional places.",
+                    "type": "string"
+                  },
+                  "days_late_likely": {
+                    "description": "Most common calendar days late, at least days_late_low. Decimal string with up to six fractional places.",
+                    "type": "string"
+                  },
+                  "days_late_low": {
+                    "description": "Fewest calendar days late of a late order, from 0 to 3650. Decimal string with up to six fractional places.",
+                    "type": "string"
+                  },
+                  "on_time_pct": {
+                    "description": "Percent of the orders that arrive on the promised date, from 0 to 100. Decimal string with up to six fractional places.",
+                    "type": "string"
+                  },
+                  "vendor_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "on_time_pct",
+                  "days_late_low",
+                  "days_late_likely",
+                  "days_late_high"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/vendor_performance"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Create or replace a vendor_performance row."
       }
     },
     "/api/catalog/work-center-shift-calendar/{work_center_id}/{shift_calendar_id}": {
@@ -33618,6 +34352,14 @@
                               "station_stops": {
                                 "minimum": 1,
                                 "type": "integer"
+                              },
+                              "vendor_outages": {
+                                "minimum": 1,
+                                "type": "integer"
+                              },
+                              "vendor_performance": {
+                                "minimum": 1,
+                                "type": "integer"
                               }
                             },
                             "required": [],
@@ -34987,6 +35729,20 @@
                                   "integer",
                                   "null"
                                 ]
+                              },
+                              "vendor_choice": {
+                                "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
+                                "enum": [
+                                  "stored",
+                                  "cheapest",
+                                  "fastest",
+                                  "most_reliable",
+                                  null
+                                ],
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
                               }
                             },
                             "required": [],
@@ -35749,6 +36505,20 @@
                                 "minimum": 1,
                                 "type": [
                                   "integer",
+                                  "null"
+                                ]
+                              },
+                              "vendor_choice": {
+                                "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
+                                "enum": [
+                                  "stored",
+                                  "cheapest",
+                                  "fastest",
+                                  "most_reliable",
+                                  null
+                                ],
+                                "type": [
+                                  "string",
                                   "null"
                                 ]
                               }
@@ -38228,6 +38998,14 @@
                               "station_stops": {
                                 "minimum": 1,
                                 "type": "integer"
+                              },
+                              "vendor_outages": {
+                                "minimum": 1,
+                                "type": "integer"
+                              },
+                              "vendor_performance": {
+                                "minimum": 1,
+                                "type": "integer"
                               }
                             },
                             "required": [],
@@ -39189,6 +39967,20 @@
                                 "minimum": 1,
                                 "type": [
                                   "integer",
+                                  "null"
+                                ]
+                              },
+                              "vendor_choice": {
+                                "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
+                                "enum": [
+                                  "stored",
+                                  "cheapest",
+                                  "fastest",
+                                  "most_reliable",
+                                  null
+                                ],
+                                "type": [
+                                  "string",
                                   "null"
                                 ]
                               }
@@ -40418,6 +41210,20 @@
                                   "integer",
                                   "null"
                                 ]
+                              },
+                              "vendor_choice": {
+                                "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
+                                "enum": [
+                                  "stored",
+                                  "cheapest",
+                                  "fastest",
+                                  "most_reliable",
+                                  null
+                                ],
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
                               }
                             },
                             "required": [],
@@ -40845,7 +41651,14 @@
                   "item_stock_value",
                   "item_supply_standard_cost",
                   "item_supply_cost",
-                  "item_supply_cost_difference"
+                  "item_supply_cost_difference",
+                  "vendor_orders",
+                  "vendor_on_time_pct",
+                  "vendor_average_days_late",
+                  "vendor_purchase_value",
+                  "vendor_price_difference",
+                  "vendor_stock_value",
+                  "vendor_sold_items"
                 ],
                 "type": "string"
               },
@@ -40873,7 +41686,8 @@
                   "order",
                   "line",
                   "work_center",
-                  "late_class"
+                  "late_class",
+                  "vendor"
                 ],
                 "type": "string"
               },
@@ -41114,6 +41928,20 @@
                   "over_30",
                   "not_shipped"
                 ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "vendor",
+            "schema": {
+              "items": {
+                "format": "uuid",
                 "type": "string"
               },
               "type": "array"

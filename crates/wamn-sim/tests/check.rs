@@ -1240,6 +1240,7 @@ async fn each_combination_of_the_event_variants_is_a_condition(pool: PgPool) -> 
         "sim_line_result",
         "sim_item_daily",
         "sim_center_daily",
+        "sim_vendor_result",
     ] {
         let sql =
             format!("SELECT DISTINCT policy_number, condition_number FROM {table} ORDER BY 1, 2");

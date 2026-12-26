@@ -310,6 +310,9 @@ async fn write_error(
     if let Some(reason) = write::yield_reason(check) {
         return Ok(invalid(format!("yield_pct: {reason}.")));
     }
+    if let Some((fields, reason)) = write::vendor_reason(check) {
+        return Ok(invalid(format!("{fields}: {reason}")));
+    }
     let fields = write::constraint_columns(db, name, check).await?.join(", ");
     if info.is_foreign_key_violation() {
         return Ok(

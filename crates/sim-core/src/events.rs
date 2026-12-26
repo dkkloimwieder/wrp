@@ -21,7 +21,8 @@ use std::fmt;
 
 use rust_decimal::Decimal;
 
-use crate::random::{Distribution, EventType, Generator, Trial, draw};
+use crate::random::{Distribution, EventType, Generator, Trial, draw, rounded_days};
+use crate::vendors::Reliability;
 
 /// Millionths in one unit.
 const MICROS: u64 = 1_000_000;
@@ -258,6 +259,62 @@ impl MeanHours {
     }
 }
 
+/// The mean of days between two outages of a vendor, above 0 and at most 100,000.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeanDays(u64);
+
+impl TryFrom<Decimal> for MeanDays {
+    type Error = EventError;
+
+    fn try_from(value: Decimal) -> Result<Self, EventError> {
+        micros(value, Decimal::new(1, PLACES), MAX_SETTING.into()).map(Self)
+    }
+}
+
+/// The settings for the outages of vendors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VendorOutages {
+    /// Mean calendar days from the end of an outage to the next one.
+    pub mean_days: MeanDays,
+    /// Calendar days of an outage.
+    pub days: Range,
+}
+
+/// The chance and the days of a late order of one vendor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VendorDelay {
+    late: u64,
+    low: u64,
+    likely: u64,
+    high: u64,
+}
+
+impl VendorDelay {
+    /// Checks the reliability of a vendor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [EventError] if a value is outside its limits or has more than six decimal
+    /// places, or if the days do not ascend.
+    pub fn new(reliability: &Reliability) -> Result<Self, EventError> {
+        let Reliability {
+            on_time_pct,
+            days_late_low: low,
+            days_late_likely: likely,
+            days_late_high: high,
+        } = *reliability;
+        in_order(low, likely)?;
+        in_order(likely, high)?;
+        let days = |value| micros(value, Decimal::ZERO, MAX_SETTING.into());
+        Ok(Self {
+            late: ALL_MICROS - micros(on_time_pct, Decimal::ZERO, Decimal::ONE_HUNDRED)?,
+            low: days(low)?,
+            likely: days(likely)?,
+            high: days(high)?,
+        })
+    }
+}
+
 /// The settings for the stops of stations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StationStops {
@@ -339,6 +396,54 @@ fn round_micros(micros: u64) -> u64 {
 pub fn purchase_days_late(trial: Trial, key: OrderKey<'_>, late: LateOrders) -> u32 {
     let texts = [key.item, key.site];
     days_late(trial, EventType::PurchaseDelay, &texts, key.number, late)
+}
+
+/// Returns the whole days that a purchase from a vendor with own values is late.
+///
+/// The random position is the one of [purchase_days_late], so the same order from another
+/// vendor has the same luck.
+#[must_use]
+pub fn vendor_days_late(trial: Trial, key: OrderKey<'_>, delay: VendorDelay) -> u32 {
+    let texts = [key.item, key.site];
+    let mut generator = draw(trial, EventType::PurchaseDelay, &texts, key.number, 0);
+    if !generator.chance(delay.late, ALL_MICROS) {
+        return 0;
+    }
+    rounded_days(generator.triangular(delay.low, delay.likely, delay.high))
+}
+
+/// One time in which nothing of a vendor arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VendorOutage {
+    /// Days between the last outage, or the start of the run, and this one.
+    pub gap_days: u32,
+    /// Days of the outage.
+    pub days: u32,
+}
+
+/// Returns one outage of a vendor.
+///
+/// Both numbers are at least one day, so a list of outages always moves forward and two
+/// outages never touch.
+#[must_use]
+pub fn vendor_outage(
+    trial: Trial,
+    vendor: &str,
+    number: u32,
+    outages: VendorOutages,
+) -> VendorOutage {
+    let mut generator = draw(trial, EventType::VendorOutage, &[vendor], number, 0);
+    // Always draw in this order. The gap must not change with the length.
+    let gap = generator.exponential(outages.mean_days.0);
+    let Range {
+        low,
+        high,
+        distribution,
+    } = outages.days;
+    VendorOutage {
+        gap_days: rounded_days(gap),
+        days: generator.whole_days(distribution, low, high),
+    }
 }
 
 /// Returns the whole days that a transfer is late. The value 0 means on time.

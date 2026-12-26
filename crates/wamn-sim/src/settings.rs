@@ -164,6 +164,12 @@ const STOPS: Shape = Shape::List(&Shape::Object(&[
     DISTRIBUTION,
 ]));
 
+const OUTAGES: Shape = Shape::List(&Shape::Object(&[
+    required("mean_days_between", Shape::Decimal),
+    required("days", ENDS),
+    DISTRIBUTION,
+]));
+
 const EVENT_VARIANTS: &[Field] = &[
     optional("setup_time_pct", RANGES),
     optional("run_time_pct", RANGES),
@@ -172,6 +178,8 @@ const EVENT_VARIANTS: &[Field] = &[
     optional("late_purchases", LATE),
     optional("late_transfers", LATE),
     optional("station_stops", STOPS),
+    optional("vendor_performance", Shape::List(&Shape::Flag)),
+    optional("vendor_outages", OUTAGES),
 ];
 
 const DATA_SET: Shape = Shape::Object(&[required("id", Shape::Text)]);
@@ -210,6 +218,10 @@ const POLICY: &[Field] = &[
     ),
     optional("forecast_scenario", Shape::Text),
     optional("item_settings", Shape::Changes(Place::ItemSettings, &[])),
+    optional(
+        "vendor_choice",
+        Shape::OneOf(&["stored", "cheapest", "fastest", "most_reliable"]),
+    ),
 ];
 
 const CONDITION: &[Field] = &[required("name", Shape::Text), OLD_EVENTS];

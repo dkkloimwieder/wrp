@@ -95,6 +95,7 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | `priority_policy` | `due_date`, `priority_due_date`, `critical_ratio`, `latest_start` | `due_date` |
 | `forecast_scenario` | text | `baseline` |
 | `item_settings` | see below | the stored value of each item |
+| `vendor_choice` | `stored`, `cheapest`, `fastest`, `most_reliable`. See below. | `stored` |
 
 - `max_extra_days` is one value for all policies. It is not part of the 3650 days. The highest value is one complete year, so each yearly closure is in it. A line that is still open after a year waits for something that does not come.
 - A limit on a work center wins over `capacity_limit_pct` of the policy.
@@ -313,6 +314,25 @@ order quantity = average daily demand * the longer of the order period and 2 * r
 - If an item has no demand, its own demand pool or a sale in another pool, it stays with planning by need. `not_possible` gives the number of these items.
 
 **Changed items.** The check, the detail and the command show one row for each policy, condition, setting and group: the items to which the setting can apply, the changed items, and the average before and after. A setting that changes no item gives a warning.
+
+### Choice of the vendor
+
+`vendor_choice` decides which purchase source of an item and site MRP prefers.
+
+| Choice | First source |
+| --- | --- |
+| `stored` | the lowest stored priority |
+| `cheapest` | the lowest price |
+| `fastest` | the shortest lead time in this condition |
+| `most_reliable` | the lowest (100 - `on_time_pct`) / 100 * (`days_late_low` + `days_late_likely` + `days_late_high`) / 3 |
+
+- The choice orders only the purchase sources of an item and site among themselves. Make and transfer sources keep their place. Sources with equal values keep the stored order.
+- A source without a value comes last, because an unknown vendor must not win as a perfect one. If no vendor has values for its reliability, `most_reliable` keeps the stored order, and the run has a warning.
+- The change exists only in the memory of the run. It is not in the item settings, and the stored data does not change.
+- The choice is a preference. If the first source cannot deliver in time, MRP still takes the source with the earliest date. So `cheapest` can buy from an expensive vendor.
+- `cheapest` compares only the prices. It ignores the smallest quantity and the multiple of a source.
+- The estimated cost keeps the stored priority. So the stock values of all policies can be compared.
+- The new order also holds for sources that start or end during the run. For each need, MRP looks only at the sources that are valid on its day. A make source can lie between two purchase sources. If one of these two ends, MRP can prefer the other one to the make source.
 
 ### Length of the warm-up
 
@@ -669,6 +689,9 @@ All numbers are decimal text, and `low` is at most `high`. Equal numbers are a f
 | `late_purchases`, `late_transfers` | `percent` 0 to 100, `days` 0 to 100000 | 6 | Share of late orders and their calendar days late, at least 1 |
 | `station_stops` | `mean_open_hours` 0.000001 to 100000 | 6 | Mean open time from the end of a repair to the next stop, exponential distribution |
 | | `repair_hours` 0 to 100000 | 6 | Elapsed hours of the repair |
+| `vendor_performance` | `[true]` | | Each purchase uses the reliability of its source or its vendor |
+| `vendor_outages` | `mean_days_between` 1 to 100000 | 6 | Mean calendar days from the end of an outage to the next one, exponential distribution |
+| | `days` 0 to 100000 | 6 | Calendar days of an outage, at least 1 |
 
 The value 0 means the planned time for `setup_time_pct` and `run_time_pct`.
 For `part_use_pct`, 0 is the BOM quantity without its allowance. For `assembly_scrap_pct`, 0 means no loss. It replaces the loss that the plan expects.
@@ -696,6 +719,30 @@ With `long_tail`, the first days are the most common ones and the last day is ra
 - If the started units have a fraction, the scrapped units round half up to three decimal places. So a small rest loses nothing, and the orders for lost units end. A loss of 100 percent is always the complete lot.
 - A job without good units is possible. Its cost is a loss, and the next plan covers its needs again.
 - Purchases that are open at the start can be late too.
+
+### Vendors
+
+`vendor_performance` is on or off. Then each purchase has the values of its source. If the source has none, the values of its vendor count.
+The chance of a late order is 100 - `on_time_pct`. The days late have a triangular distribution with the three values of the vendor, rounded half up to whole days and at least 1.
+A purchase without values uses `late_purchases`, or arrives on time without that event.
+A purchase from before the start uses the active source of its vendor with the lowest stored priority.
+
+`vendor_outages` gives each vendor times in which nothing arrives from it.
+
+```text
+gap n                 = exponential(mean_days_between), rounded half up, at least 1 day
+first day of outage n = last day of outage n - 1 + 1 + gap n      (n = 1: start date + gap 1)
+last day of outage n  = first day + days - 1
+```
+
+- Goods that are due in an outage arrive on its last day plus one. The days late of a purchase come first. Example: an outage goes from March 10 to 16. A purchase that is due on March 12 arrives on March 17. One that is due on March 8 and 3 days late also arrives on March 17.
+- An outage does not delay a purchase that arrives after it.
+- The planner learns the new date on the promised date, as for each late purchase.
+- The outages depend only on the seed, the trial and the number of the vendor. So all policies have the same ones, also for a vendor without a purchase.
+- The gap is drawn before the length, so another length keeps the first gap.
+- The third real purchase of X at Y has the same luck with each vendor. Only the chance and the days are those of the vendor.
+
+The values of a vendor are inputs. The simulation cannot calculate them from real history, because a purchase line has a promised date but no real receipt date. This is a later step.
 
 ### The same events for every policy
 
@@ -738,7 +785,8 @@ Limits of the records:
 
 "Run cost" is the cost in the simulation. The word "actual" is reserved for data from the shop floor.
 
-- Opening stock has the standard cost. Purchases have `item.unit_cost`.
+- Opening stock has the standard cost. A purchase has the price of its source: `item_source.unit_cost`, or `item.unit_cost` if this is empty. A purchase from before the start has the price of the active source of its vendor.
+  `purchase_order_line.unit_price` has no effect. The difference to the estimated cost is in `cause_source_received`.
 - Each item and site has a total value and a quantity. A withdrawal takes the average cost. The last units take the whole remaining value.
 - A transfer carries its value unchanged.
 - A job collects the average cost of its parts and (setup hours + run hours) * the rates of the work center.
@@ -935,6 +983,24 @@ This shows only the last thing that blocked. After its correction another one ca
 `sim_late_reason` has the sum for each reason and place. `sim_late_line` has the steps of each late line in its worst trial. That is the trial with the most late days. With equal days it is one in which the line was not shipped, and then the first one.
 If the charts have no single sales lines because of their limit, `sim_late_line` is empty too. The sums stay complete.
 
+### Values of a vendor
+
+Each run has one row for each policy, condition and vendor with a purchase source of the catalog. Purchases from any other vendor are in no row.
+
+| Value | Definition |
+| --- | --- |
+| Purchases | Purchases placed on a counted day |
+| On time | Purchases that arrived on their first receipt date, in percent of all purchases with this date in the counted days |
+| Average days late | Mean calendar days of the late ones. It has no value without a late one. A purchase that did not arrive counts until the first day after the counted days. |
+| Value of the purchases | Units received on counted days * price |
+| Price above the cheapest vendor | Sum of units * (price - lowest price of a source of this item and site that is valid on the first receipt date). The own source always counts, so the value is never negative. |
+| Stock value | Average stock value of the bought items at estimated cost. If the run ordered an item from several vendors, they share it by the ordered units. Without an order, the first source of the policy has it. |
+| Sold items | Sold items that contain, at any level, an item whose first source in this policy is this vendor. One number for the case. |
+
+Example: 100 units cost 10.50 for each, and the lowest valid price is 9.80. The price difference is 70.
+The stock of an item at a site that gets it by transfer belongs to no vendor.
+The holding cost of this stock and the late days that a vendor caused are later steps.
+
 ### Metrics
 
 A metric is one value that a chart can show, for example the stock value or the missed lines. One registry in `wamn-sim` has all of them.
@@ -945,6 +1011,7 @@ The load, the efficiency and the setup, run, planned run and stop hours have the
 The quantity and the value of the stock of an item have the dimensions day, week, item and site. A request for them must name one item or separate the rows by item. A run from before `sim_item_daily` has them only for some items and by week. A request by day is then an error with this reason.
 The costs of the supplied units of an item come from `sim_item_cost`, for all items and for the whole run. This table has only sums over all trials, so these metrics have only the mean. They leave out the difference of the parts, because it repeats those of lower levels. The differences of all items together are those of the jobs and of the received goods.
 Only by policy and trial, a value comes from `sim_result`, so it is equal to the report. With another dimension it comes from the tables for charts.
+The values of the vendors have only the dimensions policy, condition, trial and vendor. Percent and averages come from the sums of the purchases. Two vendors can share a sold item, so a request for the sold items must name one vendor or separate the rows by vendor. A run from before `sim_vendor_result` does not have these metrics.
 For sales lines, day and week are those of the need date. For all other values they are calendar days.
 A request that the stored values cannot answer is an error that names the possible choices.
 With several conditions, a request must choose one of them or separate the rows by them.
@@ -994,6 +1061,7 @@ Example: 95 lines on time and 5 late is better than 90 on time and 10 not shippe
 | `sim_center_daily` | One for each policy, condition and work center: first counted day, open seconds of each day, and arrays of all days and trials as in `sim_item_daily` with the seconds of setup, run, planned run and stops |
 | `sim_late_reason` | One for each policy, condition, reason and place: late days, late lines and trials, as sums over all trials |
 | `sim_late_line` | One for each policy, condition and sales line that was late or open in a trial: worst trial, late days, time of the shipment, steps and rest |
+| `sim_vendor_result` | One for each policy, condition and vendor: sold items, and arrays of the trials with the purchases, the deliveries, those on time, the sum of the days late, the value, the price difference and the stock value |
 | `sim_item_stock` | Only for runs from before `sim_item_daily`: average units of some items for each week |
 
 The run cost of an item is its total cost, including the jobs without good units, divided by its good, bought and transferred units.
@@ -1067,7 +1135,7 @@ Ctrl-C during `run` cancels the run. After a cancel, also from another process, 
 - If a transfer leaves as the parts of a phantom, its need after a loss can be one part too high until the next plan.
 - If the parts of a running job are not enough, the units without parts are scrap at once. Their value has only the operations that are finished.
 - An allowance of a small order adds at least one unit. 4 motors with an allowance of 2 percent are 5. Without the event `part_use_pct`, the job uses all 5.
-- A vendor has no price of its own. Every purchase of an item costs `item.unit_cost`.
+- A vendor has one price for an item and site. There are no price breaks and no prices by date, except with several sources.
 - One currency.
 - The start data of section 3 is not supported.
 - The scheduler must be finite, forward and with material checks.

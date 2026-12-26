@@ -32,6 +32,7 @@ mod start_read;
 mod store;
 mod table;
 mod vary;
+mod vendors;
 mod warm_up;
 
 pub use check::{CheckAnswer, CheckedCase, Estimate, check_settings};

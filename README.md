@@ -1004,6 +1004,9 @@ Use these paths to change one record without an import. Other rows of the same s
 | PUT, DELETE | `/calendar-exception/{calendar_id}/{exception_date}` | `working_day`, `reason` |
 | PUT, DELETE | `/location-calendar/{site_location_id}` | `calendar_id` |
 | PUT, DELETE | `/vendor-calendar/{vendor_id}` | `calendar_id` |
+| PUT, DELETE | `/vendor-performance/{vendor_id}` | `on_time_pct`, `days_late_low`, `days_late_likely`, `days_late_high` |
+
+A purchase source has the same four values and its own `unit_cost`. They win over those of the vendor and the item. Give all four or none. `PUT /api/catalog/item-source/{id}` needs these five fields too, and null for another source type. Only the costs and the [simulation](#the-wamn-sim-command) read them.
 
 POST uses the path without `{id}`. Send every editable field, including `null` for empty optional values.
 You can also send a complete stored row. The other fields must then keep their stored values.
@@ -1059,6 +1062,7 @@ Enter these inputs through the import or the [record edits](#edit-one-catalog-re
 | `item.unit_cost` | Purchase cost of one base unit | Every item with an active buy source on the cost date, at any site, even if another source has a better priority |
 | `work_center.labor_rate`, `work_center.overhead_rate` | Cost of one hour of station time, for setup and for run time | Every work center in an active route on the cost date |
 | `item_source.standard_lot_qty` | Units started in a normal lot | Every make source with setup time. Other source types cannot have a value. |
+| `item_source.unit_cost` | Purchase cost of one base unit from this vendor | Optional. It wins over `item.unit_cost`, which an item then needs only for its other buy sources. |
 
 This call sets the rates of all work centers at one site. With `site_location_id` set to null, it changes every site.
 Send all three fields. Null clears a rate.
@@ -1079,7 +1083,7 @@ curl -fsS "$api/catalog/table/item_standard_cost?sort=-total_cost&limit=5" | jq 
 
 The calculation starts at the lowest level.
 
-- Buy: the material cost is `unit_cost`. Labor and overhead are zero.
+- Buy: the material cost is `unit_cost` of the source, or that of the item if it is empty. Labor and overhead are zero.
 - Transfer: the cost at the sending site. Freight is not included.
 - Make: the parts with their scrap allowance, plus `setup hours / standard_lot_qty + 1 / run_rate` hours at the rates of the work center for each operation. The planned yield of the source divides the sum. Labor and overhead of the parts stay in their own values.
 - Phantom: only its parts, from its make source. Its operations add nothing.
@@ -1114,6 +1118,7 @@ curl -fsS "$api/simulation?status=completed&limit=10" | jq '.simulations'
 - `warnings` in the detail lists facts about the data that do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. The list is null until the run has read its data. The service also writes the warnings to its log.
 - If another simulation runs in the database, the answer is HTTP 409 with its `run_id`.
 - `replans_total` has the schedules of all extra days, with and without an MRP run. If a trial ends earlier, `replans_done` also counts the schedules that it did not need. So the quotient never falls, and it reaches 1 only with the last trial.
+- `vendor_choice` of a policy prefers the cheapest, the fastest or the most reliable vendor of each item. The events `vendor_performance` and `vendor_outages` give each vendor its own late orders and outages.
 - If an event of `event_variants` has several variants, each policy runs with each of them. The detail has one condition for each combination.
 - `policies[].from_default` in the detail and in the check has the settings that the user left out and whose default depends on another setting, for example `release_days`. Leave them out of a copy too, so that they follow the other setting again.
 - `short_production` in the detail is false for a run from before the setting `allow_short_production`. Such a run made its orders wait for lost units. To start the same run again, set `allow_short_production` to `false` in each policy.
@@ -1372,6 +1377,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0027](migrations/0027_firm_order_first_dates.sql) adds `first_need_date` and `refill_date` to firm planned orders. A clear fills them before it deletes the runs, so that MRP does not order the same units again.
 - [0028](migrations/0028_simulation_data_set.sql) creates `sim_data_set` for uploaded orders and stock of simulations.
 - [0029](migrations/0029_simulation_stop_open_hours.sql) adds the nullable `stop_open_hours` to `sim_result`.
+- [0030](migrations/0030_vendors.sql) adds a price and four values of the reliability to `item_source`, and creates `vendor_performance` with the same four values for each vendor. It creates `sim_vendor_result` with the purchases of a simulation by vendor.
 - [0031](migrations/0031_simulation_late_days.sql) creates `sim_late_reason` with the late days of a simulation by reason and `sim_late_line` with the steps of each late sales line in its worst trial.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.

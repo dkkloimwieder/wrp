@@ -33,6 +33,7 @@ mod shop;
 pub mod stations;
 mod stats;
 pub mod stock;
+pub mod vendors;
 pub mod waits;
 pub mod warm_up;
 pub mod world;

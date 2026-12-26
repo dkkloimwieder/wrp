@@ -706,6 +706,7 @@ fn validate_charts(result: &SimulationResult) -> Result<(), String> {
         // The runner makes them from the lines of the completed cases.
         late_reasons: _,
         late_lines: _,
+        vendors,
     } = &result.charts;
     let mut keys = BTreeSet::new();
     for row in days {
@@ -806,6 +807,35 @@ fn validate_charts(result: &SimulationResult) -> Result<(), String> {
         ];
         let of_day = values_of_day(&place, row.open_seconds.len(), &counts)?;
         check(&place, numbers, &[of_day])?;
+        if !keys.insert((numbers, id)) {
+            return Err(format!("{place} occurs twice"));
+        }
+    }
+    let mut keys = BTreeSet::new();
+    for row in vendors {
+        let id = &row.vendor_id;
+        let numbers = (row.policy_number, row.condition_number);
+        let place = format!("{}, vendor {}", case_text(numbers), id.0);
+        let counts = [&row.orders, &row.deliveries, &row.on_time, &row.late_days];
+        check(&place, numbers, &counts.map(Vec::len))?;
+        let money = [
+            ("purchase_value", &row.purchase_value),
+            ("price_difference", &row.price_difference),
+            ("stock_value", &row.stock_value),
+        ];
+        check(&place, numbers, &money.map(|(_, values)| values.len()))?;
+        for (name, values) in money {
+            for value in values {
+                check_range(name, *value).map_err(|text| format!("{place}: {text}"))?;
+            }
+        }
+        if counts
+            .into_iter()
+            .flatten()
+            .any(|count| i32::try_from(*count).is_err())
+        {
+            return Err(format!("{place} has a number that is too large"));
+        }
         if !keys.insert((numbers, id)) {
             return Err(format!("{place} occurs twice"));
         }

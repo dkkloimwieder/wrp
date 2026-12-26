@@ -75,6 +75,8 @@ pub struct Charts {
     pub late_reasons: Vec<LateReasonRow>,
     /// The worst trial of each case and late sales line. Empty if the charts have no lines.
     pub late_lines: Vec<LateLineRow>,
+    /// One row for each case and vendor with a purchase source.
+    pub vendors: Vec<VendorRow>,
 }
 
 /// Values of one day in one case, with one element for each trial.
@@ -243,6 +245,38 @@ pub struct CenterRow {
     pub stop_once_seconds: Vec<u64>,
 }
 
+/// Purchases from one vendor in one case, with one element for each trial.
+///
+/// The field names are the column names of `sim_vendor_result`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VendorRow {
+    /// The number of the policy, from 1.
+    pub policy_number: u32,
+    /// The number of the condition, from 1.
+    pub condition_number: u32,
+    /// The vendor.
+    pub vendor_id: ExtKey,
+    /// Sold items that contain an item from this vendor, at any level. The first purchase
+    /// source of the policy decides.
+    pub sold_items: u32,
+    /// Purchases placed on a counted day.
+    pub orders: Vec<u32>,
+    /// Purchases with a first receipt date on a counted day, also those that did not arrive.
+    pub deliveries: Vec<u32>,
+    /// Those of them that arrived by this date.
+    pub on_time: Vec<u32>,
+    /// Sum of the calendar days late. A missing delivery counts until the end of the counted
+    /// days.
+    pub late_days: Vec<u32>,
+    /// Units received on counted days at the price of their source.
+    pub purchase_value: Vec<Decimal>,
+    /// This value minus the same units at the lowest price of a valid source.
+    pub price_difference: Vec<Decimal>,
+    /// Average stock of the bought items at standard cost. Several vendors of an item share
+    /// it by the ordered units. Without an order, the first source of the policy has it.
+    pub stock_value: Vec<Decimal>,
+}
+
 /// What one trial recorded, in the order of the rows of its case.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrialCharts {
@@ -256,6 +290,21 @@ pub struct TrialCharts {
     pub item_stock: Vec<StockValues>,
     /// The days of one work center after those of the other.
     pub centers: Vec<CenterValues>,
+    /// One entry for each vendor.
+    pub vendors: Vec<VendorValues>,
+}
+
+/// Purchases from one vendor in one trial. The names are those of [VendorRow].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(missing_docs, reason = "VendorRow explains the same names")]
+pub struct VendorValues {
+    pub orders: u32,
+    pub deliveries: u32,
+    pub on_time: u32,
+    pub late_days: u32,
+    pub purchase_value: Decimal,
+    pub price_difference: Decimal,
+    pub stock_value: Decimal,
 }
 
 /// Values of one day in one trial. The names are those of [DayRow].
@@ -548,6 +597,20 @@ impl ChartPlan {
                 stop_once_seconds: zero(),
             })
         });
+        let counts = || vec![0; self.trials];
+        let vendors = basis.vendors().vendors().iter().map(|id| VendorRow {
+            policy_number,
+            condition_number,
+            vendor_id: id.clone(),
+            sold_items: 0,
+            orders: counts(),
+            deliveries: counts(),
+            on_time: counts(),
+            late_days: counts(),
+            purchase_value: empty(),
+            price_difference: empty(),
+            stock_value: empty(),
+        });
         for line in &mut lines {
             line.results = vec![LineResult::Shipped { days_late: 0 }; self.trials];
         }
@@ -572,6 +635,7 @@ impl ChartPlan {
             centers: centers.collect(),
             late_reasons: Vec::new(),
             late_lines: Vec::new(),
+            vendors: vendors.collect(),
         }
     }
 
@@ -695,16 +759,18 @@ impl Charts {
                 self.site_days.len(),
                 self.lines.len(),
                 self.item_stock.iter().map(|row| row.seconds.len()).sum(),
-                self.centers.iter().map(|row| row.open_seconds.len()).sum()
+                self.centers.iter().map(|row| row.open_seconds.len()).sum(),
+                self.vendors.len()
             ),
             (
                 values.days.len(),
                 values.site_days.len(),
                 values.lines.len(),
                 values.item_stock.len(),
-                values.centers.len()
+                values.centers.len(),
+                values.vendors.len()
             ),
-            "trial {} recorded other days, sites, lines, items or work centers than the plan",
+            "trial {} recorded other days, sites, lines, items, work centers or vendors than the plan",
             trial + 1
         );
         for (row, day) in self.days.iter_mut().zip(values.days) {
@@ -726,6 +792,15 @@ impl Charts {
         }
         for (row, result) in self.lines.iter_mut().zip(values.lines) {
             row.results[trial] = result;
+        }
+        for (row, values) in self.vendors.iter_mut().zip(values.vendors) {
+            row.orders[trial] = values.orders;
+            row.deliveries[trial] = values.deliveries;
+            row.on_time[trial] = values.on_time;
+            row.late_days[trial] = values.late_days;
+            row.purchase_value[trial] = values.purchase_value;
+            row.price_difference[trial] = values.price_difference;
+            row.stock_value[trial] = values.stock_value;
         }
         self.record_centers(trial, values.centers);
         let mut values = values.item_stock.into_iter();
@@ -766,6 +841,7 @@ impl Charts {
         self.centers.append(&mut other.centers);
         self.late_reasons.append(&mut other.late_reasons);
         self.late_lines.append(&mut other.late_lines);
+        self.vendors.append(&mut other.vendors);
     }
 }
 
@@ -1040,6 +1116,7 @@ impl<'a> Recorder<'a> {
             lines,
             item_stock: self.stock,
             centers: self.centers,
+            vendors: Vec::new(),
         })
     }
 }

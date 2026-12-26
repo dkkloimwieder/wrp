@@ -71,6 +71,7 @@ const PARTS: &[(&str, &[&str])] = &[
             "unit_of_measure_type",
             "vendor",
             "vendor_calendar",
+            "vendor_performance",
             "vendor_status",
             "vendor_type",
             "work_center",

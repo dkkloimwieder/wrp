@@ -123,6 +123,33 @@ pub fn yield_reason(check: &str) -> Option<&'static str> {
     }
 }
 
+/// Returns the fields and the reason for a failed check of the vendor values.
+#[must_use]
+pub fn vendor_reason(check: &str) -> Option<(&'static str, &'static str)> {
+    const DAYS: &str = "days_late_low, days_late_likely, days_late_high";
+    let (_, rule) = check.split_once("item_source_").or_else(|| {
+        // Both tables have the same checks.
+        check.split_once("vendor_performance_")
+    })?;
+    match rule {
+        "vendor_type_check" => Some((
+            "source_type, unit_cost, on_time_pct, days_late_low, days_late_likely, days_late_high",
+            "Only a purchase source can have a price and the values of a vendor. Send null for them.",
+        )),
+        "reliability_complete_check" => Some((
+            "on_time_pct, days_late_low, days_late_likely, days_late_high",
+            "Give all four values or none.",
+        )),
+        "on_time_pct_check" => Some(("on_time_pct", "The value must be from 0 to 100.")),
+        "days_late_check" => Some((DAYS, "The three values must ascend and be from 0 to 3650.")),
+        "unit_cost_check" => Some((
+            "unit_cost",
+            "The price must be 0 or more and below 1000000000000.",
+        )),
+        _ => None,
+    }
+}
+
 pub(crate) async fn merge(
     db: &mut PgConnection,
     name: &str,
@@ -232,6 +259,8 @@ pub(crate) async fn merge(
             table.field(column).to_string()
         } else if yield_reason.is_some() {
             "yield_pct".into()
+        } else if let Some((fields, _)) = constraint.and_then(vendor_reason) {
+            fields.into()
         } else if oversized {
             table
                 .keys
@@ -265,6 +294,8 @@ pub(crate) async fn merge(
             |c| {
                 if let Some(reason) = yield_reason {
                     format!("The yield {reason}.")
+                } else if let Some((_, reason)) = vendor_reason(c) {
+                    reason.into()
                 } else if c == LOT_TYPE_CHECK {
                     "Only a make source can have a normal lot size.".into()
                 } else {

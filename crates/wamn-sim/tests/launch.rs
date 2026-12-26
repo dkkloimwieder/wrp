@@ -70,21 +70,21 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
             "display_horizon_days": 180, "combine_days": 14, "plan_capacity": true,
             "capacity_limit_pct": "92.5", "capacity_buffer_days": 3,
             "max_days_early": 0, "material_scope": "operation", "priority_policy": "due_date",
-            "forecast_scenario": "baseline", "item_settings": {}
+            "forecast_scenario": "baseline", "item_settings": {}, "vendor_choice": "stored"
         }, {
             "name": "own", "replan_days": 7, "schedule_days": 3, "release_days": 0,
             "released_work_dates": "schedule", "allow_short_production": false,
             "display_horizon_days": 60, "combine_days": "item",
             "plan_capacity": false, "capacity_limit_pct": "85.50", "capacity_buffer_days": 0,
             "max_days_early": -1, "material_scope": "order", "priority_policy": "critical_ratio",
-            "forecast_scenario": "baseline", "item_settings": {}
+            "forecast_scenario": "baseline", "item_settings": {}, "vendor_choice": "stored"
         }],
         "conditions": [{"name": "stored data"}],
         "event_variants": {
             "setup_time_pct": [], "run_time_pct": [],
             "part_use_pct": [{"low": "0", "high": "5", "distribution": "normal"}],
             "assembly_scrap_pct": [], "late_purchases": [], "late_transfers": [],
-            "station_stops": []
+            "station_stops": [], "vendor_performance": [], "vendor_outages": []
         }
     });
     assert_eq!(record.start_settings(), expected);
@@ -127,7 +127,7 @@ async fn empty_system_settings_store_the_settings_of_the_items(pool: PgPool) -> 
     assert_eq!(settings["policies"][0]["combine_days"], "item");
     assert_eq!(settings["policies"][0]["capacity_limit_pct"], "90");
     let events = settings["event_variants"].as_object().ok_or("events")?;
-    assert_eq!(events.len(), 7);
+    assert_eq!(events.len(), 9);
     assert!(events.values().all(|variants| *variants == json!([])));
     Ok(())
 }

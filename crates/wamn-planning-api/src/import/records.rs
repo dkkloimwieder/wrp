@@ -43,6 +43,9 @@ pub(crate) const COST_FIELDS: &[&str] = &["unit_cost", "labor_rate", "overhead_r
 /// Table with the field `whole_units`. A change of it checks the stored quantities.
 pub(crate) const UNIT_TYPE: &str = "unit_of_measure_type";
 
+/// Table with the reliability of the vendors. No plan reads it.
+pub(crate) const VENDOR_PERFORMANCE: &str = "vendor_performance";
+
 pub(crate) const RECORDS: &[Record] = &[
     Record {
         table: UNIT_TYPE,
@@ -145,6 +148,18 @@ pub(crate) const RECORDS: &[Record] = &[
         key: &["vendor_id"],
         fixed: &[],
         fields: &["calendar_id"],
+        insert: Insert::Put,
+    },
+    Record {
+        table: VENDOR_PERFORMANCE,
+        key: &["vendor_id"],
+        fixed: &[],
+        fields: &[
+            "on_time_pct",
+            "days_late_low",
+            "days_late_likely",
+            "days_late_high",
+        ],
         insert: Insert::Put,
     },
 ];

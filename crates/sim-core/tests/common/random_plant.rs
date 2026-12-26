@@ -9,7 +9,7 @@ use sched_core::{ResourceSelector, RunDuration};
 use sim_core::fixture::{DAY_S, date, purchase, sale};
 use sim_core::random::Generator;
 use sim_core::settings::{
-    EventVariants, Events, LateVariant, Range, ReleasedWorkDates, StopVariant,
+    EventVariants, Events, LateVariant, OutageVariant, Range, ReleasedWorkDates, StopVariant,
 };
 use sim_core::world::Opening;
 
@@ -290,10 +290,13 @@ pub fn all_events() -> Events {
             mean_open_hours: units(12),
             repair_hours: Range::normal(Decimal::new(5, 1), units(20)),
         }),
+        // The stored digests are older than the events of the vendors.
+        vendor_performance: false,
+        vendor_outages: None,
     }
 }
 
-/// The same events as one variant for each.
+/// One variant for each event: the events above and those of the vendors.
 pub fn all_variants() -> EventVariants {
     let events = all_events();
     EventVariants {
@@ -304,5 +307,11 @@ pub fn all_variants() -> EventVariants {
         late_purchases: events.late_purchases.into_iter().collect(),
         late_transfers: events.late_transfers.into_iter().collect(),
         station_stops: events.station_stops.into_iter().collect(),
+        // No vendor of these plants has own values.
+        vendor_performance: vec![true],
+        vendor_outages: vec![OutageVariant {
+            mean_days_between: units(8),
+            days: Range::normal(units(1), units(3)),
+        }],
     }
 }

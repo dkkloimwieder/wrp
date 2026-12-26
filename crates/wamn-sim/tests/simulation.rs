@@ -44,6 +44,7 @@ fn events() -> EventVariants {
             mean_open_hours: 40.into(),
             repair_hours: range("1", "24"),
         }],
+        ..EventVariants::default()
     }
 }
 
@@ -105,7 +106,8 @@ async fn one_call_runs_and_stores_a_complete_simulation(pool: PgPool) -> TestRes
         "display_horizon_days": factory::DISPLAY,
         "combine_days": "item", "plan_capacity": true, "capacity_limit_pct": "85",
         "capacity_buffer_days": 0, "max_days_early": 0, "material_scope": "operation",
-        "priority_policy": "due_date", "forecast_scenario": "baseline", "item_settings": {}
+        "priority_policy": "due_date", "forecast_scenario": "baseline", "item_settings": {},
+        "vendor_choice": "stored"
     });
     assert_eq!(policy, &expected);
     let varied = ["combine_days", "replan_days"].map(String::from);

@@ -74,7 +74,7 @@ fn every_key_of_the_registry_is_different_and_can_be_sent() {
             assert!(!text.contains("standard"), "{text}");
         }
     }
-    assert_eq!(METRICS.len(), 49);
+    assert_eq!(METRICS.len(), 56);
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -1258,6 +1258,7 @@ async fn add_conditions(pool: &PgPool, run: Uuid) -> TestResult {
         "sim_line_result",
         "sim_item_daily",
         "sim_center_daily",
+        "sim_vendor_result",
     ] {
         let columns: String = sqlx::query_scalar(
             "SELECT string_agg(attname, ', ') FROM pg_attribute

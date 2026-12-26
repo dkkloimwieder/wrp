@@ -347,3 +347,31 @@ fn row_order_does_not_change_the_result() -> Result<(), CostErrors> {
     );
     Ok(())
 }
+
+#[test]
+fn the_price_of_a_source_wins_over_the_one_of_the_item() -> Result<(), CostErrors> {
+    let mut c = Catalog::default();
+    let item = c.part("part", "20");
+    let second = c.plan.buy(&item, 1);
+    // Nobody needs the price of an item if each of its purchase sources has one.
+    let alone = c.plan.item("alone");
+    let only = c.plan.buy(&alone, 1);
+    c.input.source_costs = [(second.clone(), dec("18.4")), (only.clone(), dec("7"))].into();
+    let costs = c.costs()?;
+    let preferred = costs.preferred[&node(&item)].clone();
+    let price = |id| costs.by_source[id].cost.material;
+    assert_eq!(costs.by_source.len(), 3);
+    assert_eq!(price(&second), dec("18.4"));
+    assert_eq!(price(&only), dec("7"));
+    let first = costs
+        .by_source
+        .keys()
+        .find(|id| **id != second && **id != only);
+    assert_eq!(first.map(price), Some(dec("20")));
+    assert_cost(
+        &costs,
+        &item,
+        [if preferred == second { "18.4" } else { "20" }, "0", "0"],
+    );
+    Ok(())
+}

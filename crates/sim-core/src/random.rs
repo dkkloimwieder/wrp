@@ -77,6 +77,8 @@ pub enum EventType {
     SalesQuantity,
     /// Generated orders and stock. The first text of the key is the name of the generator.
     Generated,
+    /// Time in which nothing of a vendor arrives.
+    VendorOutage,
 }
 
 impl EventType {
@@ -92,6 +94,7 @@ impl EventType {
             Self::Scrap => 7,
             Self::SalesQuantity => 8,
             Self::Generated => 9,
+            Self::VendorOutage => 10,
         }
     }
 }
@@ -207,16 +210,13 @@ impl Generator {
         let position = self.fraction();
         let value = value_at(position, distribution, low, high);
         let (first, last) = (low.div_ceil(DAY).max(1), high / DAY);
-        let days = if distribution == Distribution::Even && first <= last {
+        if distribution == Distribution::Even && first <= last {
             let count = u128::from(last - first + 1);
-            first + narrow((u128::from(position) * count) >> Self::FRACTION_BITS)
+            let day = first + narrow((u128::from(position) * count) >> Self::FRACTION_BITS);
+            rounded_days(day * DAY)
         } else {
-            ((value + DAY / 2) / DAY).max(1)
-        };
-        let Ok(days) = u32::try_from(days) else {
-            unreachable!("the largest value has fewer days than 2^32");
-        };
-        days
+            rounded_days(value)
+        }
     }
 
     /// Returns a value with a triangular distribution, rounded half up to a whole unit.
@@ -254,6 +254,15 @@ impl Generator {
         let product = u128::from(mean) * negative_ln(u);
         narrow((product + (1 << (LOG_BITS - 1))) >> LOG_BITS)
     }
+}
+
+/// Rounds millionths of a day half up to whole days, at least 1.
+pub(crate) fn rounded_days(value: u64) -> u32 {
+    let days = ((value + DAY / 2) / DAY).max(1);
+    let Ok(days) = u32::try_from(days) else {
+        unreachable!("the largest value has fewer days than 2^32");
+    };
+    days
 }
 
 fn value_at(position: u64, distribution: Distribution, low: u64, high: u64) -> u64 {

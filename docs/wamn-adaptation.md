@@ -216,6 +216,7 @@ Section 4.6 of the [MRP document](plan/wamn_mrp_v2_3.md) defines the calculation
 | `item.unit_cost` | `numeric`, default null | Purchase cost of one base unit. Purchase order prices stay separate. |
 | `work_center.labor_rate`, `work_center.overhead_rate` | `numeric`, default null | Cost of one hour of station time for setup and run time. These columns are the only place for rates. |
 | `item_source.standard_lot_qty` | `numeric(18, 6)`, default null | Units started in a normal lot, for make sources only. |
+| `item_source.unit_cost` | `numeric`, default null | Price of this vendor for one base unit, for buy sources only. It wins over `item.unit_cost`. See [migration 0030](../migrations/0030_vendors.sql). |
 
 A null value means that nobody entered the cost. Do not replace it with zero.
 All amounts use one currency. Before you use the costs with several subsidiaries, decide how to handle their currencies.
@@ -241,6 +242,7 @@ Keep these tables. Only `wamn-sim` writes them. Exclude them from the generated 
 | [0018](../migrations/0018_simulation_cases.sql) | `sim_case` and its triggers, `sim_run.calculation_started_at`, `sim_run.seconds_per_replan`, `sim_run.open_replans`, `sim_run.start_data` |
 | [0021](../migrations/0021_scrap.sql) | `sim_result.scrapped_value`, `sim_result.reduced_orders`. Both are null for an older run. |
 | [0024](../migrations/0024_simulation_days.sql) | `sim_item_daily` and `sim_center_daily` with their triggers. New runs write nothing to `sim_item_stock`. That table only keeps the weekly rows of older runs. |
+| [0030](../migrations/0030_vendors.sql) | `sim_vendor_result` with its triggers. The same migration adds `on_time_pct` and three columns with days late to `item_source`, and the table `vendor_performance`. Only the simulation reads them. |
 | [0031](../migrations/0031_simulation_late_days.sql) | `sim_late_reason` and `sim_late_line` with their triggers. Both have no rows for an older run. |
 
 Also keep the triggers of migration 0017. They refuse each change of a finished run and of its results. Only the delete of the run removes them.

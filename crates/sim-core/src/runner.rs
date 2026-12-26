@@ -27,7 +27,8 @@ use crate::random::Trial;
 use crate::release::ReleaseRule;
 use crate::report::case_name;
 use crate::result::{CaseTrials, SimulationResult, TrialValues};
-use crate::settings::RunSettings;
+use crate::settings::{RunSettings, VendorChoice};
+use crate::vendors::sold_items;
 use crate::world::World;
 use crate::{SimError, error};
 
@@ -449,7 +450,7 @@ impl Run<'_> {
             charts: Charts::default(),
             warnings: Vec::new(),
         };
-        for (start, state) in starts.zip(cases) {
+        for (start, mut state) in starts.zip(cases) {
             let case = start.case;
             let (policy, condition) = (
                 &settings.policies[case.policy].name,
@@ -469,6 +470,11 @@ impl Run<'_> {
                     result.item_costs.extend(costs);
                     let mut charts = state.results.charts;
                     (charts.late_reasons, charts.late_lines) = state.results.late.rows(case);
+                    let inputs = self.data.inputs(start)?;
+                    let sold = sold_items(&inputs);
+                    for row in &mut charts.vendors {
+                        row.sold_items = sold.get(&row.vendor_id).copied().unwrap_or(0);
+                    }
                     result.charts.append(charts);
                     Ok(state.results.values.into_values().collect())
                 }
@@ -585,6 +591,9 @@ fn run_trial(
     let inputs = &data.inputs(start)?;
     let world = World::new(inputs.opening.clone())?;
     let mut ledger = Ledger::recording(&data.basis, &world, charts)?;
+    if policy.vendor_choice != VendorChoice::Stored {
+        ledger.choose_vendors(&inputs.snapshot);
+    }
     let mut planner =
         PolicyPlanner::new(factory, inputs, &start.horizons, known_days, policy, watch)?;
     let dates: Vec<_> = settings.replan_dates(policy).collect();
@@ -595,7 +604,7 @@ fn run_trial(
         number: id.trial,
     };
     let events = settings.events_of(id.case.condition);
-    let events = RandomEvents::new(trial, &events)?;
+    let events = RandomEvents::new(trial, &events)?.with_vendors(&data.vendors);
     let outside = || error::outside_clock("the end of the run");
     let plan = TrialPlan {
         scope: policy.material_scope,

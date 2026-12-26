@@ -101,6 +101,7 @@ async fn results(pool: &PgPool, run: Uuid) -> TestResult<BTreeMap<&'static str, 
         "sim_center_daily",
         "sim_late_reason",
         "sim_late_line",
+        "sim_vendor_result",
     ] {
         let rows: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT to_jsonb(t) - '{{sim_run_id,sales_order_number,sales_order_line_number}}'::text[]
