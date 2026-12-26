@@ -914,6 +914,7 @@ These rules are the same for each clear.
 - One transaction deletes. After an error, nothing is deleted.
 - Every clear also deletes all stored MRP runs and schedules.
 - A run in progress refuses the clear with 409 and is in the list `runs`. With `"stop_runs":true`, the clear stops these runs. The calculation of a stopped MRP run or schedule can still work for a while. It stores nothing, but a new run of the same type gives 409 until it ends.
+- `"stop_run_ids":["RUN_ID"]` together with `"stop_runs":true` stops only these runs. If another run is in progress, the answer is 409 with `runs`, and nothing is deleted. The clear looks again after it has its locks, so a run that starts late is found too. The simulations of the list can then already be canceled. An ID of a run that ended is no error.
 - If a run stores its result for more than 10 seconds, the answer is 409 also with `stop_runs`. Send the request again.
 - A check of a simulation gives way to a clear and ends with 409.
 - After a clear, an import and both demo generators work at once. Make each document after the clear. A document from before the clear can name rows that no longer exist.
@@ -1106,7 +1107,7 @@ curl -fsS "$api/simulation?status=completed&limit=10" | jq '.simulations'
 - `POST /api/simulation/check` takes the same body and starts nothing. It answers with all faults, the problems of the data, the policies, the number of MRP runs (`mrp_runs`), the number of schedules (`replans`) and the expected time.
 - `orders`, `forecasts` and `stock` of the check describe the start. `orders.load` has the load of each work center. The numbers are null while an error prevents them.
 - `GET /api/simulation/setting` lists every setting with its label, limits and default. `presets` has the values of each [preset](#generated-orders-and-stock).
-- The answer of a start, the list and the detail have `orders_from`, `stock_from` and `start_preset`. `start_from_default` in the detail has the settings of the start that follow another setting. Leave them out of a copy, so that they follow it again.
+- The answer of a start, the list and the detail have `orders_from`, `stock_from` and `start_preset`. The list and the detail have `data_sets` with the purpose, the ID and the name of each used [data set](#simulate-your-own-orders-and-stock). `start_from_default` in the detail has the settings of the start that follow another setting. Leave them out of a copy, so that they follow it again.
 - `item_changes` in the check (`cases[]`) and in the detail (`policies[].results[]`) has what the item settings of a policy changed.
 - Wrong settings give HTTP 422. The answer lists all of them, each with its field, for example `policies[1].capacity_limit_pct`.
 - Data that a simulation cannot start with also gives HTTP 422, with a code and the number of rows. The service finds other problems of the data later, because they need the complete data. The run then ends as `failed`, and `error_message` is one line of text. It names at most ten records for each type of problem and gives the number of the others. Some problems appear only after you correct the first ones, for example a station that never opens or an error of MRP or the scheduler.

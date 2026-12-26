@@ -23861,6 +23861,14 @@
                     "description": "Only for orders. True also deletes all factory simulations. If they stay, their results and the numbers of their orders do not change.",
                     "type": "boolean"
                   },
+                  "stop_run_ids": {
+                    "description": "Only together with stop_runs true, otherwise 422. The runs that the user agreed to stop. If a run is in progress that is not in this list, the answer is 409 with runs and nothing is deleted. If this run started during the clear, the simulations of the list can already be canceled. An ID of a run that has ended is no error. An empty list stops no run. Without this field, stop_runs stops every run in progress.",
+                    "items": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
                   "stop_runs": {
                     "default": false,
                     "description": "True also stops the runs in progress. False refuses the clear while there is one. A factory simulation that already calculates needs no stored order. So it goes on during a clear of orders without simulations. A stopped MRP run or schedule stores and publishes nothing, but its calculation can still work for a while. A new run of the same type then gives 409 until it ends.",
@@ -24649,7 +24657,7 @@
                 }
               }
             },
-            "description": "Nothing was deleted. With goes: the data changed after the preview, so show the new numbers. With runs only: wait for the runs, or send stop_runs. Without both: an import or a download holds the data, so send the request again."
+            "description": "Nothing was deleted. With goes: the data changed after the preview, so show the new numbers. With runs only: wait for the runs, or send stop_runs. With stop_run_ids, runs has all runs in progress, also those that the list names. Without both: an import or a download holds the data, so send the request again."
           },
           "413": {
             "content": {
@@ -32880,6 +32888,36 @@
                               "null"
                             ]
                           },
+                          "data_sets": {
+                            "description": "The data sets that the run uses. Empty without a data set and for a run from before this choice. A copy does not send this field.",
+                            "items": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "id": {
+                                  "format": "uuid",
+                                  "type": "string"
+                                },
+                                "name": {
+                                  "description": "The name at the start. The set can be deleted since then.",
+                                  "type": "string"
+                                },
+                                "purpose": {
+                                  "enum": [
+                                    "orders",
+                                    "stock"
+                                  ],
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "id",
+                                "name",
+                                "purpose"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
                           "days": {
                             "type": [
                               "integer",
@@ -33050,6 +33088,7 @@
                           "completed_at",
                           "conditions",
                           "counted_from",
+                          "data_sets",
                           "days",
                           "end_date",
                           "engine_version",
@@ -38044,7 +38083,7 @@
                       ]
                     },
                     "data_sets": {
-                      "description": "The data sets that the run uses. A copy does not send this field.",
+                      "description": "The data sets that the run uses. Empty without a data set and for a run from before this choice. A copy does not send this field.",
                       "items": {
                         "additionalProperties": false,
                         "properties": {

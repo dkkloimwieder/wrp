@@ -381,6 +381,8 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
         (&during["start_from_default"], &during["data_sets"]),
         (&json!([]), &json!([]))
     );
+    let listed = get(&pool, "/api/simulation").await?;
+    assert_eq!(listed["simulations"][0]["data_sets"], json!([]));
     // It is also older than the release settings, and nobody writes them into its answer.
     assert_eq!(during["release"], false);
     assert_eq!(during["short_production"], false);

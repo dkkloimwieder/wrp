@@ -34,6 +34,10 @@ pub(super) struct Run {
 }
 
 impl Run {
+    pub(super) fn id(&self) -> Uuid {
+        self.id
+    }
+
     pub(super) fn is_simulation(&self) -> bool {
         self.run_type == "simulation"
     }

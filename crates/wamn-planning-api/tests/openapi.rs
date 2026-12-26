@@ -929,6 +929,9 @@ async fn clear_answers_match_the_document(pool: PgPool) -> Result<()> {
     assert_eq!(refused["runs"][0]["type"], "mrp");
     request["stop_runs"] = json!(true);
     request["expected"]["mrp_runs"] = json!(1);
+    request["stop_run_ids"] = json!([]);
+    api.call("POST", clear, &request.to_string(), 409).await?;
+    request["stop_run_ids"] = json!([refused["runs"][0]["run_id"]]);
     let done = api.post(clear, &request.to_string()).await?;
     assert_eq!(done["runs"], refused["runs"]);
     api.call("POST", clear, r#"{"clear":"items"}"#, 422).await?;

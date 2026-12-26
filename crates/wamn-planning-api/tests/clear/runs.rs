@@ -217,6 +217,110 @@ pub async fn calculates(pool: &PgPool, id: Uuid) -> Result<()> {
     anyhow::bail!("the calculation did not begin")
 }
 
+async fn row(pool: &PgPool, sql: &'static str) -> Result<bool> {
+    Ok(sqlx::query_scalar(sql).fetch_one(pool).await?)
+}
+
+/// The user agreed to stop the runs of the list and no other one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_clear_stops_only_the_runs_of_its_list(pool: PgPool) -> Result<()> {
+    demo(&pool).await?;
+    let ended = Uuid::nil().to_string();
+    let simulation = admit_simulation(&pool).await?;
+    let id = simulation.run_id();
+    let work = simulate(simulation, false);
+    calculates(&pool, id).await?;
+    let mut body = request("everything", true);
+    // An empty list permits no run, and the ID of another run does not help.
+    for ids in [json!([]), json!([ended])] {
+        body["stop_run_ids"] = ids;
+        let answer = post(&pool, CLEAR, body.clone(), 409).await?;
+        assert_eq!(answer["message"], TEXT_ONE);
+        assert_eq!(answer["runs"][0]["run_id"], id.to_string());
+        let untouched = "SELECT cancel_requested_at IS NULL AND status = 'running' FROM sim_run";
+        assert!(row(&pool, untouched).await?);
+    }
+    let options = mrp_options(wamn_mrp::RunType::Simulation)?;
+    let plan = mrp::admit(&pool, &options).await?.run_id();
+    body["stop_run_ids"] = json!([id.to_string(), ended]);
+    let answer = post(&pool, CLEAR, body.clone(), 409).await?;
+    assert_eq!(answer["runs"].as_array().map(Vec::len), Some(2));
+    assert!(row(&pool, "SELECT cancel_requested_at IS NULL FROM sim_run").await?);
+
+    // All runs in progress are in the list. An ended run in it is no error.
+    body["stop_run_ids"] = json!([id.to_string(), plan.to_string(), ended]);
+    let done = post(&pool, CLEAR, body, 200).await?;
+    assert_eq!(done["runs"].as_array().map(Vec::len), Some(2));
+    assert!(work.await?.is_err_and(|error| error.is_run_canceled()));
+    Ok(())
+}
+
+/// A run can start after the first look and before the locks.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_new_run_under_the_locks_is_not_in_the_list(pool: PgPool) -> Result<()> {
+    demo(&pool).await?;
+    let options = mrp_options(wamn_mrp::RunType::Simulation)?;
+    let known = mrp::admit(&pool, &options).await?.run_id();
+    let mut import = pool.begin().await?;
+    wamn_import::lock(&mut import).await?;
+    let mut body = request("everything", true);
+    body["stop_run_ids"] = json!([known.to_string()]);
+    let clear = post(&pool, CLEAR, body, 409);
+    let start = async {
+        let waits =
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+                         AND database = (SELECT oid FROM pg_database
+                                         WHERE datname = current_database()))";
+        while !row(&pool, waits).await? {
+            sleep(Duration::from_millis(20)).await;
+        }
+        let new = mrp::admit(&pool, &options).await?.run_id();
+        import.rollback().await?;
+        anyhow::Ok(new)
+    };
+    let (answer, new) = tokio::join!(clear, start);
+    let (answer, new) = (answer?, new?);
+    let runs = answer["runs"].as_array().context("runs")?;
+    let ids: Vec<_> = runs.iter().map(|run| run["run_id"].clone()).collect();
+    assert_eq!(ids, [json!(known.to_string()), json!(new.to_string())]);
+    assert!(
+        row(
+            &pool,
+            "SELECT count(*) = 2 FROM mrp_run WHERE status = 'running'"
+        )
+        .await?
+    );
+    assert!(row(&pool, "SELECT count(*) > 0 FROM item").await?);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_wrong_list_of_runs_deletes_nothing(pool: PgPool) -> Result<()> {
+    demo(&pool).await?;
+    let before = state(&pool).await?;
+    for (stop_runs, ids, status) in [
+        (json!(false), json!([]), 422),
+        (json!(false), json!([Uuid::nil().to_string()]), 422),
+        (json!(true), Value::Null, 400),
+        (json!(true), json!("all"), 400),
+        (json!(true), json!(["oops"]), 400),
+    ] {
+        for confirm in [false, true] {
+            let body = json!({"clear": "everything", "stop_runs": stop_runs,
+                              "stop_run_ids": ids, "confirm": confirm});
+            post(&pool, CLEAR, body, status).await?;
+        }
+    }
+    let body = json!({"clear": "everything", "stop_run_ids": [], "confirm": true});
+    let answer = post(&pool, CLEAR, body, 422).await?;
+    assert_eq!(
+        answer["message"],
+        "Send stop_run_ids only together with stop_runs."
+    );
+    assert_eq!(changed(&before, &state(&pool).await?), [""; 0]);
+    Ok(())
+}
+
 // Tests 22 and 24 of the design.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_simulation_refuses_a_clear_of_the_items_or_is_deleted(pool: PgPool) -> Result<()> {

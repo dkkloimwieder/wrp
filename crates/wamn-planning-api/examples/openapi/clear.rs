@@ -85,6 +85,7 @@ fn request() -> Value {
             "simulations":{"type":"boolean","default":false,"description":"Only for orders. True also deletes all factory simulations. If they stay, their results and the numbers of their orders do not change."},
             "clear":{"type":"string","enum":["orders","items","all_items","everything"],"description":"orders: the orders of the named types, or selected orders of one type. Send exactly one of these: types, type with ids, or type with filters. Items, stock on hand and simulations stay, if the request does not name them. all_items: all items with their BOMs, sources, policies and costs, all orders, stock, MRP runs, schedules and simulations. Sites, units, calendars, work centers, stations, customers, vendors and settings stay. everything: all data. The planning settings go back to their defaults. Only the time zone stays. items: the items of ids or filters, all items that are made with them, their BOMs, sources, policies and stock, each order with one of them, and all MRP runs, schedules and simulations."},
             "stop_runs":{"type":"boolean","default":false,"description":"True also stops the runs in progress. False refuses the clear while there is one. A factory simulation that already calculates needs no stored order. So it goes on during a clear of orders without simulations. A stopped MRP run or schedule stores and publishes nothing, but its calculation can still work for a while. A new run of the same type then gives 409 until it ends."},
+            "stop_run_ids":{"type":"array","items":{"type":"string","format":"uuid"},"description":"Only together with stop_runs true, otherwise 422. The runs that the user agreed to stop. If a run is in progress that is not in this list, the answer is 409 with runs and nothing is deleted. If this run started during the clear, the simulations of the list can already be canceled. An ID of a run that has ended is no error. An empty list stops no run. Without this field, stop_runs stops every run in progress."},
             "expected":counts("The value of goes from the preview. If the clear would now delete more of one name, the answer is 409 and nothing is deleted. Fewer rows are not a reason to refuse. Send all names."),
             "confirm":{"type":"boolean","default":false,"description":"False returns the preview and changes nothing. True deletes."}
         }),
@@ -136,7 +137,7 @@ pub(super) fn clear() -> Value {
     refused["properties"]["stays"] =
         counts("The new numbers. Present if the data changed after the preview.");
     post["responses"]["409"] = response(
-        "Nothing was deleted. With goes: the data changed after the preview, so show the new numbers. With runs only: wait for the runs, or send stop_runs. Without both: an import or a download holds the data, so send the request again.",
+        "Nothing was deleted. With goes: the data changed after the preview, so show the new numbers. With runs only: wait for the runs, or send stop_runs. With stop_run_ids, runs has all runs in progress, also those that the list names. Without both: an import or a download holds the data, so send the request again.",
         JSON,
         refused,
     );

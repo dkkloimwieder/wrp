@@ -487,7 +487,15 @@ fn summary() -> Value {
         "trials":setting,"seed":setting,
         "orders_from":{"type":"string","enum":["live","generated"],"description":"Source of the orders. live for a run from before this choice."},
         "stock_from":{"type":"string","enum":["live","generated","none"],"description":"Source of the opening stock. live for a run from before this choice."},
-        "start_preset":preset_name()
+        "start_preset":preset_name(),
+        "data_sets":with_note(
+            array(complete(json!({
+                "purpose":{"type":"string","enum":["orders","stock"]},
+                "id":{"type":"string","format":"uuid"},
+                "name":{"type":"string","description":"The name at the start. The set can be deleted since then."}
+            }))),
+            "The data sets that the run uses. Empty without a data set and for a run from before this choice. A copy does not send this field.",
+        )
     })
 }
 
@@ -584,14 +592,6 @@ fn detail() -> Value {
     fields["start_from_default"] = with_note(
         array(json!({"type":"string"})),
         "Paths of the settings of the start that the user left out and whose default depends on another setting. Possible are stock_from, generated_orders.min_days, generated_orders.sales_days and generated_orders.peak_day. If a copy leaves them out too, they follow the other setting again. Empty for a run from before this information.",
-    );
-    fields["data_sets"] = with_note(
-        array(complete(json!({
-            "purpose":{"type":"string","enum":["orders","stock"]},
-            "id":{"type":"string","format":"uuid"},
-            "name":{"type":"string","description":"The name at the start. The set can be deleted since then."}
-        }))),
-        "The data sets that the run uses. A copy does not send this field.",
     );
     fields["release"] = json!({"type":"boolean","description":"False for a run from before the settings schedule_days, release_days and released_work_dates. Its settings do not have them, and it worked with schedule_days equal to replan_days, release_days 0 and released_work_dates planned. A copy without these values gets the present defaults."});
     fields["short_production"] = json!({"type":"boolean","description":"False for a run from before the setting allow_short_production. Its settings do not have it, and it worked with allow_short_production false. A copy without this value gets the present default true, so send false for the same rules."});

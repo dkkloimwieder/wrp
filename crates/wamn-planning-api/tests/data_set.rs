@@ -219,6 +219,10 @@ async fn a_set_gives_the_results_of_the_same_live_rows(pool: PgPool) -> TestResu
     assert_eq!(results(&pool, &first).await?, expected);
     let sets = first["data_sets"].as_array().context("data_sets")?;
     assert_eq!(sets.len(), 2);
+    let runs = get(&pool, "/api/simulation").await?;
+    let row = runs["simulations"].as_array().context("simulations")?;
+    let row = row.iter().find(|row| row["id"] == first["id"]);
+    assert_eq!(row.context("run")?["data_sets"], first["data_sets"]);
     let warnings = first["warnings"].to_string();
     assert!(warnings.contains("4 open work orders"), "{warnings}");
     assert!(warnings.contains("test-late-1 (2026-01-03)"), "{warnings}");

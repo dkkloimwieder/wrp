@@ -121,6 +121,8 @@ pub(crate) struct Request {
     #[serde(default)]
     stop_runs: bool,
     #[serde(default, deserialize_with = "present")]
+    stop_run_ids: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
     expected: Option<Counts>,
     #[serde(default)]
     confirm: bool,
@@ -129,6 +131,38 @@ pub(crate) struct Request {
 // An omitted key is optional. An explicit null could widen the clear, so it is an error.
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
     T::deserialize(de).map(Some)
+}
+
+/// The runs in progress that the user agreed to stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Stop {
+    None,
+    All,
+    /// Only these. An ID of a run that has ended does nothing.
+    Only(BTreeSet<Uuid>),
+}
+
+impl Stop {
+    fn new(stop_runs: bool, ids: Option<&[String]>) -> Result<Self, Error> {
+        match (stop_runs, ids) {
+            (false, None) => Ok(Self::None),
+            (true, None) => Ok(Self::All),
+            (false, Some(_)) => Err(invalid("Send stop_run_ids only together with stop_runs.")),
+            (true, Some(ids)) => ids
+                .iter()
+                .map(|id| Uuid::parse_str(id).map_err(|_| Error::bad_request()))
+                .collect::<Result<_, _>>()
+                .map(Self::Only),
+        }
+    }
+
+    fn permits(&self, run: &Run) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Only(ids) => ids.contains(&run.id()),
+        }
+    }
 }
 
 /// What a clear deletes. Everything after the checks of a request works on this.
@@ -504,12 +538,13 @@ pub(crate) async fn post(
     State(pool): State<PgPool>,
     JsonBody(request): JsonBody<Request>,
 ) -> Result<Json<Value>, Error> {
-    let (confirm, stop_runs) = (request.confirm, request.stop_runs);
+    let confirm = request.confirm;
+    let stop = Stop::new(request.stop_runs, request.stop_run_ids.as_deref())?;
     let expected = request.expected.clone();
     let scope = request.scope()?;
     let answer = if confirm {
         // A client that disconnects must not stop it between its steps.
-        action(async move { clear(&pool, &scope, stop_runs, expected).await }).await?
+        action(async move { clear(&pool, &scope, &stop, expected).await }).await?
     } else {
         preview(&pool, &scope).await?
     };
@@ -530,15 +565,13 @@ async fn preview(pool: &PgPool, scope: &Scope) -> Result<Value, Error> {
 async fn clear(
     pool: &PgPool,
     scope: &Scope,
-    stop_runs: bool,
+    stop: &Stop,
     expected: Option<Counts>,
 ) -> Result<Value, Error> {
     // This part holds no lock, so a refusal is fast and blocks nobody.
     runs::end_lost(pool).await?;
     let mut runs = runs::in_progress(&mut *pool.acquire().await?, scope.stops()).await?;
-    if !stop_runs {
-        refuse(&runs, scope)?;
-    }
+    refuse(&runs, scope, stop)?;
     if !runs.is_empty() && scope.is_selection() {
         // Unknown IDs and filters without a match must not stop a run.
         let mut tx = pool.begin().await?;
@@ -573,9 +606,7 @@ async fn clear(
         stops = Simulations::None;
     }
     let started = runs::in_progress(&mut tx, stops).await?;
-    if !stop_runs {
-        refuse(&started, scope)?;
-    }
+    refuse(&started, scope, stop)?;
     runs::add(&mut runs, started);
     let extent = Extent::read(&mut tx, scope).await?;
     if let Some(expected) = expected
@@ -612,10 +643,12 @@ async fn clear(
     Ok(extent.answer(true, &runs))
 }
 
-/// Refuses a clear while runs are in progress.
-fn refuse(runs: &[Run], scope: &Scope) -> Result<(), Error> {
+/// Refuses a clear while a run is in progress that it must not stop. The answer has all runs.
+fn refuse(runs: &[Run], scope: &Scope, stop: &Stop) -> Result<(), Error> {
+    if runs.iter().all(|run| stop.permits(run)) {
+        return Ok(());
+    }
     let message = match runs {
-        [] => return Ok(()),
         runs if !scope.simulations() && runs.iter().all(Run::is_simulation) => {
             "A simulation still reads its data. Try again in a moment, or send stop_runs. \
              Nothing was deleted."

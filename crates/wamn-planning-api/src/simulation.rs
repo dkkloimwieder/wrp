@@ -367,6 +367,15 @@ fn summary(record: &RunRecord) -> Map<String, Value> {
         ("max_extra_days", settings["max_extra_days"].clone()),
         ("trials", settings["trials"].clone()),
         ("seed", settings["seed"].clone()),
+        // A run from before the data sets has no such setting.
+        (
+            "data_sets",
+            json!(
+                settings["data_sets"]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice)
+            ),
+        ),
     ]
     .into_iter()
     .chain(record.start_choices())
@@ -513,8 +522,6 @@ fn answer(
     );
     run.insert("generated_from".into(), record.generated_from().clone());
     run.insert("start_from_default".into(), record.start_from_default());
-    let sets = record.settings.get("data_sets").cloned();
-    run.insert("data_sets".into(), sets.unwrap_or_else(|| json!([])));
     run.insert("release".into(), json!(record.has_release_settings()));
     run.insert(
         "short_production".into(),
