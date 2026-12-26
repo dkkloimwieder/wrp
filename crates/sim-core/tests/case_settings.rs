@@ -401,11 +401,14 @@ fn start_with(place: Place, key: &str, value: Value) -> Value {
         }
         Place::GeneratedStock => stock[key] = value,
         _ => {
-            if key == "orders_from" && value == "live" {
+            if key == "orders_from" && value != "generated" {
                 orders = Value::Null;
             }
             if key == "stock_from" && value != "generated" {
                 stock = Value::Null;
+            }
+            if value == "data_set" {
+                fields[key.replace("_from", "_data_set")] = json!({"id": "a"});
             }
             fields[key] = value;
         }
