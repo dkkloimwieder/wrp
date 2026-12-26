@@ -45,6 +45,8 @@ const SIMULATIONS: &[&str] = &[
     "sim_site_daily",
     "sim_line_result",
     "sim_item_stock",
+    "sim_item_daily",
+    "sim_center_daily",
 ];
 
 const ITEMS: &[&str] = &[
