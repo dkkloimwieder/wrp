@@ -110,6 +110,15 @@ pub fn format_run(run: &StoredRun) -> String {
         record.replans_done,
         record.replans_total
     );
+    let [orders, stock, preset] = record.start_choices().map(|(_, value)| value);
+    let preset = preset.as_str().map(|name| format!(", preset {name}"));
+    let _ = writeln!(
+        text,
+        "Orders: {}{}\nStock: {}",
+        orders.as_str().unwrap_or_default(),
+        preset.unwrap_or_default(),
+        stock.as_str().unwrap_or_default()
+    );
     if let Some(message) = &record.error_message {
         text.push_str(message);
         text.push('\n');
@@ -252,6 +261,32 @@ pub fn format_check(answer: &CheckAnswer) -> String {
         number(answer.days),
         number(answer.longest_chain_days)
     );
+    if let Some(orders) = &answer.orders {
+        let count = |value: Option<usize>| value.map_or_else(|| "-".to_owned(), |n| n.to_string());
+        let load = orders.load.as_ref().and_then(|load| load.highest_pct);
+        let load = load.map(|load| format!(" Highest load of a work center: {load:.1} percent."));
+        let _ = writeln!(
+            text,
+            "Orders: {}. {} sales lines, {} of them due in the counted days.{}",
+            orders.from.name(),
+            count(orders.lines),
+            count(orders.lines_due_in_counted_days),
+            load.unwrap_or_default()
+        );
+    }
+    if let Some(stock) = &answer.stock {
+        let count = |value: Option<usize>| value.map_or_else(|| "-".to_owned(), |n| n.to_string());
+        let value = stock
+            .value
+            .map_or_else(|| "-".to_owned(), |n| format!("{n:.2}"));
+        let _ = writeln!(
+            text,
+            "Stock: {}. {} items with units, {} needed items without a unit. Value: {value}.",
+            stock.from.name(),
+            count(stock.items),
+            count(stock.items_without_stock),
+        );
+    }
     for (title, entries) in [
         ("Policies", &answer.policies),
         ("Conditions", &answer.conditions),

@@ -12,6 +12,7 @@ mod error;
 mod estimate;
 mod fingerprint;
 pub mod generate;
+mod given;
 mod launch;
 mod manage;
 mod message;
@@ -23,6 +24,7 @@ mod run;
 mod setting_list;
 mod settings;
 mod start;
+mod start_answer;
 mod start_choice;
 mod store;
 mod table;
@@ -45,6 +47,7 @@ pub use settings::{
 #[doc(inline)]
 pub use sim_core::settings::SettingFault;
 pub use start::start_data;
+pub use start_answer::{CheckedCenter, CheckedForecasts, CheckedLoad, CheckedOrders, CheckedStock};
 pub use store::{
     ListOptions, RunList, RunRecord, RunSort, RunStatus, StoredRun, list_runs, read_record,
     read_run,

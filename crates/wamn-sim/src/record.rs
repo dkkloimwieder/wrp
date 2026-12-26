@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::prelude::ToPrimitive;
-use serde_json::{Map, Value};
-use sim_core::settings::STORED_DATA;
+use serde_json::{Map, Value, json};
+use sim_core::settings::{OrdersFrom, STORED_DATA, StockFrom};
 
 use crate::store::differences;
 use crate::{RunRecord, RunStatus};
@@ -96,6 +96,30 @@ impl RunRecord {
     #[must_use]
     pub fn has_short_production(&self) -> bool {
         has_policy_key(&self.settings, "allow_short_production")
+    }
+
+    /// Returns the source of the orders, the source of the stock and the preset of the start.
+    ///
+    /// The preset is null without generated orders. A run from before these choices used the
+    /// rows of the database.
+    #[must_use]
+    pub fn start_choices(&self) -> [(&'static str, Value); 3] {
+        [
+            ("orders_from", json!(OrdersFrom::Live)),
+            ("stock_from", json!(StockFrom::Live)),
+            ("start_preset", Value::Null),
+        ]
+        .map(|(name, old)| (name, self.settings.get(name).cloned().unwrap_or(old)))
+    }
+
+    /// Returns the settings of the start that its user left out and whose default depends on
+    /// another setting, for example `generated_orders.min_days`.
+    ///
+    /// The list is empty for a run from before this information.
+    #[must_use]
+    pub fn start_from_default(&self) -> Value {
+        let paths = self.settings.get("start_from_default").cloned();
+        paths.unwrap_or_else(|| json!([]))
     }
 
     /// Returns the number of entries of `vary` that were equal to an earlier one.

@@ -5,10 +5,11 @@
 //! and each part has stock too. A running factory has goods on order and in work for its lead
 //! times. A generated start has none, so the stock takes their place.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::NaiveDate;
 use mrp_core::schedule::CalendarIndex;
-use mrp_core::{NodeKey, PlanningSnapshot};
+use mrp_core::{ExtKey, ItemPlanningPolicy, ItemSource, NodeKey, PlanningSnapshot};
 use rust_decimal::{Decimal, RoundingStrategy};
 use sim_core::warm_up::own_days;
 
@@ -67,6 +68,106 @@ fn in_range(value: Option<Decimal>) -> Result<Decimal, DemandFault> {
     value.ok_or(DemandFault::OutOfRange)
 }
 
+/// Lead times of the preferred sources in a snapshot with calendars.
+struct LeadTimes<'a> {
+    factory: &'a Factory,
+    calendars: Option<CalendarIndex<'a>>,
+    sources: BTreeMap<&'a ExtKey, &'a ItemSource>,
+    first: NaiveDate,
+}
+
+impl<'a> LeadTimes<'a> {
+    fn new(factory: &'a Factory, snapshot: &'a PlanningSnapshot) -> Self {
+        let sources = snapshot.sources.iter();
+        Self {
+            factory,
+            calendars: CalendarIndex::new(snapshot).ok(),
+            sources: sources.map(|row| (&row.id, row)).collect(),
+            first: snapshot.snapshot_date,
+        }
+    }
+
+    fn days(
+        &self,
+        node: &NodeKey,
+        policy: &ItemPlanningPolicy,
+        item: &str,
+    ) -> Result<u64, DemandFault> {
+        let source = self.factory.preferred.get(node);
+        let Some(source) = source.and_then(|id| self.sources.get(id)) else {
+            return Ok(0);
+        };
+        let processing = policy.gr_processing_days;
+        let days = self.calendars.as_ref();
+        let days = days.and_then(|row| own_days(row, source, processing, self.first).ok());
+        days.ok_or_else(|| DemandFault::NoLeadTime {
+            item: item.to_owned(),
+        })
+    }
+}
+
+// The keys give one order for every order of the rows.
+fn policies(snapshot: &PlanningSnapshot) -> BTreeMap<NodeKey, &ItemPlanningPolicy> {
+    let rows = snapshot.policies.iter().map(|row| {
+        let node = NodeKey {
+            item_id: row.item_id.clone(),
+            site_location_id: row.site_location_id.clone(),
+        };
+        (node, row)
+    });
+    rows.collect()
+}
+
+/// Returns the items that the sales need and that MRP plans, with their number and policy.
+fn planned_needs<'a>(
+    factory: &'a Factory,
+    snapshot: &'a PlanningSnapshot,
+    profile: &DemandProfile,
+) -> Result<Vec<(NodeKey, &'a ItemPlanningPolicy, &'a str)>, DemandFault> {
+    let needs = profile.all_needs(factory)?;
+    let rows = policies(snapshot).into_iter().filter_map(|(node, policy)| {
+        let position = factory.paths.position(&node)?;
+        let needed = needs[position].common > Decimal::ZERO && policy.replenishes_stock();
+        needed.then(|| (node, policy, factory.goods[position].item.as_str()))
+    });
+    Ok(rows.collect())
+}
+
+/// Returns the longest lead time of an item that the sales need, in calendar days.
+///
+/// The snapshot can have the changes of a condition.
+///
+/// # Errors
+///
+/// Returns the errors of [generate].
+pub fn longest_lead_days(
+    factory: &Factory,
+    snapshot: &PlanningSnapshot,
+    profile: &DemandProfile,
+) -> Result<u64, DemandFault> {
+    let leads = LeadTimes::new(factory, snapshot);
+    let mut longest = 0;
+    for (node, policy, item) in planned_needs(factory, snapshot, profile)? {
+        longest = leads.days(&node, policy, item)?.max(longest);
+    }
+    Ok(longest)
+}
+
+/// Counts the items at a site that the sales need and MRP plans, but that have no unit.
+///
+/// # Errors
+///
+/// Returns the errors of [generate].
+pub fn items_without_stock(
+    factory: &Factory,
+    snapshot: &PlanningSnapshot,
+    profile: &DemandProfile,
+    stocked: &BTreeSet<NodeKey>,
+) -> Result<usize, DemandFault> {
+    let needed = planned_needs(factory, snapshot, profile)?.into_iter();
+    Ok(needed.filter(|(node, ..)| !stocked.contains(node)).count())
+}
+
 /// Calculates the opening stock.
 ///
 /// `snapshot` has the stored policies, sources and calendars. Give the snapshot of an
@@ -84,17 +185,8 @@ pub fn generate(
     profile: &DemandProfile,
     settings: &StockSettings,
 ) -> Result<Stock, DemandFault> {
-    let calendars = CalendarIndex::new(snapshot);
-    let sources: BTreeMap<_, _> = snapshot.sources.iter().map(|row| (&row.id, row)).collect();
-    let policies = snapshot.policies.iter().map(|row| {
-        let node = NodeKey {
-            item_id: row.item_id.clone(),
-            site_location_id: row.site_location_id.clone(),
-        };
-        (node, row)
-    });
-    // The keys give one order for every order of the rows.
-    let policies: BTreeMap<_, _> = policies.collect();
+    let leads = LeadTimes::new(factory, snapshot);
+    let policies = policies(snapshot);
     let needs = profile.all_needs(factory)?;
     let mut stock = Stock::default();
     for (node, policy) in policies {
@@ -125,17 +217,7 @@ pub fn generate(
         };
         let mut units = Decimal::ZERO;
         if needed {
-            let no_date = || DemandFault::NoLeadTime {
-                item: good.item.clone(),
-            };
-            let source = factory.preferred.get(&node).and_then(|id| sources.get(id));
-            let mut days = 0;
-            if let Some(source) = source {
-                let calendars = calendars.as_ref().map_err(|_| no_date())?;
-                let processing = policy.gr_processing_days;
-                days = own_days(calendars, source, processing, snapshot.snapshot_date)
-                    .map_err(|_| no_date())?;
-            }
+            let mut days = leads.days(&node, policy, &good.item)?;
             stock.longest_lead_days = stock.longest_lead_days.max(days);
             if !settings.cover_lead_time {
                 days = 0;

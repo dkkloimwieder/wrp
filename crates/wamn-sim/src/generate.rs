@@ -124,6 +124,8 @@ pub enum DemandFault {
     NoWorkingDay {
         /// Number of the item.
         item: String,
+        /// Number of the site.
+        site: String,
     },
     /// A date is past year 9999.
     LateDate {

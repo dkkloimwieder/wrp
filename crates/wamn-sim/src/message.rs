@@ -5,6 +5,8 @@
 
 use std::collections::BTreeMap;
 
+use mrp_core::ExtKey;
+use sim_core::charts::SalesLineOwner;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -67,6 +69,20 @@ pub(crate) async fn readable(db: &mut PgConnection, text: &str) -> String {
     one_line(&with_numbers(message, &numbers.into_iter().collect())) + stack
 }
 
+/// Replaces the IDs of generated sales lines by their numbers.
+///
+/// The database does not know these lines, so [readable] cannot replace them.
+pub(crate) fn with_lines(text: &str, owners: &BTreeMap<ExtKey, SalesLineOwner>) -> String {
+    let mut numbers = BTreeMap::new();
+    for id in ids(text) {
+        let owner = owners.get(&ExtKey(id.to_string()));
+        if let Some((_, line)) = owner.and_then(|owner| owner.numbers.as_ref()) {
+            numbers.insert(id, line.clone());
+        }
+    }
+    with_numbers(text.to_owned(), &numbers)
+}
+
 /// Returns every ID in the text.
 fn ids(text: &str) -> Vec<Uuid> {
     text.split(|c: char| !c.is_ascii_hexdigit() && c != '-')
@@ -117,9 +133,10 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use mrp_core::{ExtKey, NodeKey};
+    use sim_core::charts::SalesLineOwner;
     use uuid::Uuid;
 
-    use super::{ids, one_line, with_numbers, without_syntax};
+    use super::{ids, one_line, with_lines, with_numbers, without_syntax};
 
     #[test]
     fn keys_of_a_debug_text_become_numbers() {
@@ -135,6 +152,26 @@ mod tests {
         assert_eq!(
             with_numbers(text, &numbers.into()),
             format!("no route for item PUMP at site WEST with [{source}], item PUMP at site WEST")
+        );
+    }
+
+    #[test]
+    fn a_generated_line_has_its_number() {
+        let [line, live, other] = [1, 2, 3].map(Uuid::from_u128);
+        let owner = |numbers: Option<(&str, &str)>| SalesLineOwner {
+            sales_order_id: ExtKey("order".into()),
+            customer_id: ExtKey("customer".into()),
+            numbers: numbers.map(|(order, line)| (order.into(), line.into())),
+        };
+        let key = |id: Uuid| ExtKey(id.to_string());
+        let owners = [
+            (key(line), owner(Some(("SIM-W-3", "SIM-W-3-1")))),
+            (key(live), owner(None)),
+        ];
+        let text = format!("late: {line}, {live}, {other}");
+        assert_eq!(
+            with_lines(&text, &owners.into()),
+            format!("late: SIM-W-3-1, {live}, {other}")
         );
     }
 

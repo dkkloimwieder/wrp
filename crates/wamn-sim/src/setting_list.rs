@@ -3,15 +3,36 @@
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sim_core::registry::{DISTRIBUTIONS, DefaultValue, EVENTS, Place, SETTINGS, Setting};
-use sim_core::settings::ItemGroup;
+use sim_core::settings::{DEFAULT_DAYS, GeneratedOrders, GeneratedStock, ItemGroup, StartPreset};
 use sqlx::PgPool;
 
 use crate::Error;
+use crate::generate::catalog;
 
-/// Returns every setting of a policy, of its items, of a condition and every event.
+/// Describes a preset with the values that it fills.
 ///
-/// The defaults of a policy come from the present system settings, and the choices of
-/// the forecast are the scenarios with a forecast. `available` is true for each setting,
+/// A value that follows another setting is null, because only a start knows it.
+fn preset(preset: StartPreset) -> Value {
+    let mut orders = json!(GeneratedOrders::new(preset, DEFAULT_DAYS));
+    for name in ["min_days", "sales_days", "peak_day"] {
+        orders[name] = Value::Null;
+    }
+    json!({
+        "value": preset,
+        "label": preset.label(),
+        "help": preset.help(),
+        "warm_up_days": preset.warm_up_days(),
+        "generated_orders": orders,
+        "generated_stock": GeneratedStock::new(preset),
+    })
+}
+
+/// Returns every setting of the start, of a policy, of its items, of a condition and every
+/// event.
+///
+/// The defaults of a policy come from the present system settings, the choices of
+/// the forecast are the scenarios with a forecast, and those of a site are the sites of the
+/// database. `available` is true for each setting,
 /// because a start accepts all of them.
 ///
 /// # Errors
@@ -29,6 +50,7 @@ pub async fn setting_list(pool: &PgPool) -> Result<Value, Error> {
     )
     .fetch_all(pool)
     .await?;
+    let sites = catalog::sites(&mut *pool.acquire().await?, None, None).await?;
     let (plan_capacity, limit, buffer, combine_days) = system;
     let default = |setting: &Setting| match setting.default {
         DefaultValue::Stored => Value::Null,
@@ -53,6 +75,11 @@ pub async fn setting_list(pool: &PgPool) -> Result<Value, Error> {
             let choices = choices.map(|name| json!({"value": name, "label": name}));
             row["choices"] = choices.collect();
         }
+        if setting.place == Place::GeneratedOrders && setting.key == "site" {
+            let choices = sites.iter();
+            let choices = choices.map(|site| json!({"value": site.number, "label": site.number}));
+            row["choices"] = choices.collect();
+        }
         settings.push(row);
     }
     settings.extend(EVENTS.iter().map(|event| json!(event)));
@@ -61,6 +88,7 @@ pub async fn setting_list(pool: &PgPool) -> Result<Value, Error> {
     Ok(json!({
         "groups": groups.collect::<Vec<_>>(),
         "distributions": DISTRIBUTIONS,
+        "presets": StartPreset::ALL.map(preset),
         "settings": settings
     }))
 }

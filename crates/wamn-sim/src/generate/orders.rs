@@ -3,9 +3,11 @@
 //! `Cargo.lock` fixes the version of `rand` and therefore the output of [StdRng]. Do not
 //! change the order of the draws, because a copy of a run must give the same orders.
 
+use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
 
 use chrono::{Datelike, Days, NaiveDate, TimeDelta};
+use mrp_core::NodeKey;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{RngExt, SeedableRng};
@@ -262,9 +264,30 @@ pub(super) fn main_days<'a>(
     match row.choice.items().first() {
         Some(item) if days.is_empty() => Err(DemandFault::NoWorkingDay {
             item: site.items[*item].number.clone(),
+            site: site.number.clone(),
         }),
         _ => Ok(days),
     }
+}
+
+/// Returns the items that each site sells.
+///
+/// # Errors
+///
+/// Returns the faults of the items.
+pub fn sold_items(
+    catalog: &Catalog,
+    settings: &OrderSettings,
+) -> Result<BTreeSet<NodeKey>, DemandFault> {
+    let mut sold = BTreeSet::new();
+    for row in choices(catalog, settings)? {
+        let site = &catalog.sites[row.site];
+        sold.extend(row.choice.items().iter().map(|item| NodeKey {
+            item_id: site.items[*item].id.clone(),
+            site_location_id: site.id.clone(),
+        }));
+    }
+    Ok(sold)
 }
 
 pub(super) fn positions(count: u32) -> usize {

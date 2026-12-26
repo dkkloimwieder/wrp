@@ -9,7 +9,7 @@ use crate::control::end_lost_runs;
 use crate::settings::{Prepared, complete, document};
 use crate::{
     CompleteSettings, Error, NewRun, RunHandle, RunStatus, SimulationSettings, admit, engine,
-    error, problems, read_record,
+    error, given, problems, read_record,
 };
 
 /// An admitted simulation that waits for its calculation.
@@ -85,19 +85,22 @@ impl StartedRun {
 /// # Errors
 ///
 /// Returns [invalid settings](Error::is_invalid_settings) for a forecast
-/// scenario without a forecast and for an unknown item number, [unsupported data](Error::is_unsupported_data)
+/// scenario without a forecast, for an unknown item number and for generated orders that the
+/// catalog cannot give, [unsupported data](Error::is_unsupported_data)
 /// and [a run in progress](Error::is_run_in_progress). None of them stores a run.
 pub async fn start_run(pool: &PgPool, settings: SimulationSettings) -> Result<StartedRun, Error> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .await?;
     let mut prepared = prepare(&mut tx, settings).await?;
-    let run = &prepared.settings.run;
-    let problems = problems::counted(&mut tx, run.start_date, &prepared.settings.timezone).await?;
+    let timezone = prepared.settings.timezone.clone();
+    let problems = problems::counted(&mut tx, &prepared.settings.run, &timezone).await?;
     if !problems.is_empty() {
         return Err(error::unsupported_data(problems));
     }
-    prepared.fill_warm_up(&mut tx).await?;
+    let known = prepared.fill_warm_up(&mut tx).await?;
+    // The calculation draws the same orders again. A wrong setting then never gives a failed run.
+    given::orders(&mut tx, &prepared.settings.run, &timezone, known).await?;
     tx.commit().await?;
     let settings = prepared.settings;
 
@@ -109,8 +112,8 @@ pub async fn start_run(pool: &PgPool, settings: SimulationSettings) -> Result<St
     })
 }
 
-/// Fills in the defaults, makes the entries of `vary` and checks the names of the forecasts
-/// and of the items.
+/// Fills in the defaults, makes the entries of `vary` and checks the names of the forecasts,
+/// of the items and of the site.
 ///
 /// The warm-up can still be open.
 pub(crate) async fn prepare(
@@ -120,6 +123,7 @@ pub(crate) async fn prepare(
     let prepared = complete(db, settings).await?;
     let mut faults = unknown_items(db, &prepared.settings.run).await?;
     faults.extend(unknown_scenarios(db, &prepared.settings.run).await?);
+    faults.extend(given::site_fault(db, &prepared.settings.run).await?);
     if faults.is_empty() {
         Ok(prepared)
     } else {

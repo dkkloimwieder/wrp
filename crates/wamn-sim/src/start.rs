@@ -14,8 +14,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use cost_core::{CostErrors, CostFaultCode, CostInput, StandardCosts, standard_costs};
 use mrp_core::{
-    DemandRef, ExtKey, NodeKey, PlanError, PlanningSnapshot, PoolNodeKey, SourceType, SupplyType,
-    catalog_faults, graph, horizon,
+    DemandRef, ExtKey, NodeKey, OpeningStock, PlanError, PlanningSnapshot, PoolNodeKey, SourceType,
+    SupplyType, catalog_faults, graph, horizon,
 };
 use rust_decimal::Decimal;
 use sched_core::{ResourceSelector, SchedTime, StaticSchedule};
@@ -36,13 +36,18 @@ use sim_core::settings::{CombineDays, Condition, Policy, RunSettings};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 use wamn_mrp::extract::{cost_input, cost_snapshot};
-use wamn_mrp::{ExtractOptions, Extracted, extract_on};
+use wamn_mrp::{ExtractOptions, Extracted, Rows, extract_on};
 use wamn_sched::static_on;
 
 use crate::check::release_warnings;
+use crate::generate::factory::Factory;
+use crate::generate::profile::DemandProfile;
+use crate::generate::stock;
+use crate::given::GivenOrders;
+use crate::warm_up::StockDays;
 use crate::{
-    CompleteSettings, DataProblem, DataProblemCode, Error, Progress, error, fingerprint, message,
-    problems, processors, warm_up,
+    CompleteSettings, DataProblem, DataProblemCode, Error, Progress, error, fingerprint, given,
+    message, problems, processors, warm_up,
 };
 
 /// Days after the last extra day in which every site must have a working day.
@@ -78,22 +83,49 @@ const STATIONS: &str =
 pub async fn start_data(pool: &PgPool, settings: &CompleteSettings) -> Result<StartData, Error> {
     // Not every caller gets its settings from complete_settings.
     settings.run.validate(processors())?;
-    let (data, _) = start_data_of_check(pool, settings, &Arc::default()).await?;
-    Ok(data)
+    let read = read_in_transaction(pool, settings, &Arc::default(), false).await?;
+    Ok(read.data)
+}
+
+/// The start data with facts about its orders and its stock.
+pub(crate) struct ReadStart {
+    pub(crate) data: StartData,
+    /// The longest chain of lead times in calendar days.
+    pub(crate) chain: u32,
+    /// The orders that are in no table.
+    pub(crate) orders: Option<GivenOrders>,
+    /// The need of the sales. Absent if nothing uses it.
+    pub(crate) measured: Option<Measured>,
+}
+
+/// The factory and the average need of its items.
+#[derive(Clone)]
+pub(crate) struct Measured {
+    pub(crate) factory: Arc<Factory>,
+    pub(crate) profile: Arc<DemandProfile>,
 }
 
 /// Does the work of [start_data] without the checksums of the data.
 ///
-/// The second value is the longest chain of lead times in calendar days.
+/// The answer always has the need of the sales.
 pub(crate) async fn start_data_of_check(
     pool: &PgPool,
     settings: &CompleteSettings,
     progress: &Arc<Progress>,
-) -> Result<(StartData, u32), Error> {
+) -> Result<ReadStart, Error> {
+    read_in_transaction(pool, settings, progress, true).await
+}
+
+async fn read_in_transaction(
+    pool: &PgPool,
+    settings: &CompleteSettings,
+    progress: &Arc<Progress>,
+    measure: bool,
+) -> Result<ReadStart, Error> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    let read = read_shorter(&mut tx, settings, progress).await?;
+    let read = read_shorter(&mut tx, settings, progress, measure).await?;
     tx.commit().await?;
     Ok(read)
 }
@@ -109,8 +141,8 @@ pub(crate) async fn start_data_of_run(
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    let (data, _) = read_shorter(&mut tx, settings, progress).await?;
-    let checksums = fingerprint::fingerprint(&mut tx).await?;
+    let ReadStart { data, orders, .. } = read_shorter(&mut tx, settings, progress, false).await?;
+    let checksums = fingerprint::fingerprint(&mut tx, &data, orders.as_ref()).await?;
     tx.commit().await?;
     // The total of the run has the plans of all extra days.
     let impossible = settings.run.policies.iter().map(|policy| {
@@ -126,16 +158,18 @@ async fn read_shorter(
     db: &mut PgConnection,
     settings: &CompleteSettings,
     progress: &Arc<Progress>,
-) -> Result<(StartData, u32), Error> {
+    measure: bool,
+) -> Result<ReadStart, Error> {
     // The state of the read is large, so it lies on the heap and not in every caller.
-    match Box::pin(read(db, settings, progress)).await {
+    match Box::pin(read(db, settings, progress, measure)).await {
         // Another read takes long with many items, so this is only for the errors that need it.
         Err(error) if settings.run.max_extra_days > 0 && error.can_need_a_shorter_range() => {
             let mut settings = settings.clone();
             settings.run.max_extra_days = 0;
-            let (mut data, chain) = Box::pin(read(db, &settings, progress)).await?;
-            data.warnings.insert(0, fewer_days(0, &error.to_string()));
-            Ok((data, chain))
+            let mut read = Box::pin(read(db, &settings, progress, measure)).await?;
+            let warning = fewer_days(0, &error.to_string());
+            read.data.warnings.insert(0, warning);
+            Ok(read)
         }
         read => read,
     }
@@ -176,8 +210,9 @@ impl PlanningSettings {
         }
     }
 
-    fn options(&self, snapshot_at: DateTime<Utc>) -> ExtractOptions {
+    fn options(&self, snapshot_at: DateTime<Utc>, rows: Rows) -> ExtractOptions {
         ExtractOptions {
+            rows,
             plan_capacity: self.plan_capacity,
             combine_days: self.combine_days.map(|combine| match combine {
                 CombineDays::Item => wamn_mrp::CombineDays::Item,
@@ -214,11 +249,19 @@ struct Long {
     refused: Option<(NaiveDate, PlanError)>,
 }
 
+/// Rows that a run uses in place of those of the database.
+struct Given {
+    rows: Rows,
+    /// The generated stock. It needs the first extraction.
+    stock: Vec<OpeningStock>,
+}
+
 async fn read(
     db: &mut PgConnection,
     complete: &CompleteSettings,
     progress: &Arc<Progress>,
-) -> Result<(StartData, u32), Error> {
+    measure: bool,
+) -> Result<ReadStart, Error> {
     let mut settings = complete.run.clone();
     settings.validate(processors())?;
     let timezone: String =
@@ -229,8 +272,17 @@ async fn read(
         return Err(error::timezone_changed(&complete.timezone, &timezone));
     }
     let start_at = midnight(db, &timezone, settings.start_date).await?;
-    let counted = problems::counted(db, settings.start_date, &timezone).await?;
-    let details = sales_details(db).await?;
+    let counted = problems::counted(db, &settings, &timezone).await?;
+    let orders = given::orders(db, &settings, &timezone, None).await?;
+    let details = match &orders {
+        Some(_) => SalesDetails::default(),
+        None => sales_details(db).await?,
+    };
+    let sales = orders.as_ref().map(|orders| Arc::clone(&orders.sales));
+    let mut given = Given {
+        rows: given::rows(&settings, sales),
+        stock: Vec::new(),
+    };
 
     let mut groups: Vec<Group> = Vec::new();
     let mut group_of = Vec::with_capacity(settings.policies.len());
@@ -250,7 +302,7 @@ async fn read(
     }
     let mut longs = Vec::with_capacity(groups.len());
     for group in &groups {
-        match read_long(db, group, start_at, None, progress).await {
+        match read_long(db, group, &given, start_at, None, progress).await {
             Ok(long) => longs.push(long),
             // An open order can be the reason of this error, so name all of them.
             Err(_) if !counted.is_empty() => return Err(error::unsupported_data(counted)),
@@ -269,12 +321,52 @@ async fn read(
         progress,
     ))
     .await?;
+    let mut facts = Vec::new();
+    facts.extend(problems::left_out(db, &settings, &timezone).await?);
+    let measured = if measure || settings.generated_stock.is_some() {
+        let factory = orders.as_ref().and_then(|orders| orders.factory.clone());
+        let factory = match factory {
+            Some(factory) => factory,
+            None => Arc::new(given::read_factory(db, &settings, &timezone).await?),
+        };
+        let sales;
+        let profile = if let Some(orders) = &orders {
+            Arc::clone(&orders.profile)
+        } else {
+            sales = given::simulated_sales(&longs[0].snapshot, &settings);
+            let profile = DemandProfile::from_sales(&sales);
+            Arc::new(profile.map_err(given::stock_fault)?)
+        };
+        Some(Measured { factory, profile })
+    } else {
+        None
+    };
+    let mut covers = Vec::new();
+    if let Some((numbers, measured)) = settings.generated_stock.as_ref().zip(measured.clone()) {
+        let numbers = given::stock_settings(numbers);
+        let (made, read) = progress
+            .blocking(move |_| {
+                let Measured { factory, profile } = &measured;
+                let made = stock::generate(factory, &longs[0].snapshot, profile, &numbers);
+                (made, longs)
+            })
+            .await?;
+        let made = made.map_err(given::stock_fault)?;
+        longs = read;
+        facts.extend(given::without_stock(&made));
+        covers = made.rows.iter().filter_map(|row| row.cover_days).collect();
+        given.stock = given::opening_stock(made, &longs[0].snapshot.common_pool_id);
+        for long in &mut longs {
+            long.snapshot.opening_stock.clone_from(&given.stock);
+        }
+    }
     let read = Read {
         longs,
         data,
         through: None,
     };
     let request = Request {
+        given: &given,
         settings: &settings,
         timezone: &timezone,
         start_at,
@@ -293,7 +385,6 @@ async fn read(
         revisions,
         last: counted_through,
     } = data;
-    let mut facts = Vec::new();
     if let Some(error) = late.and_then(|late| late.error(&costs.names)) {
         facts.push(fewer_days(settings.max_extra_days, &error.to_string()));
     }
@@ -319,10 +410,20 @@ async fn read(
     }
     let clock = clock(db, &timezone, settings.start_date, start_at, &schedule).await?;
     let stations = stations(db, &schedule).await?;
-    let owners = owners(db, &longs, &details).await?;
+    let owners = match &orders {
+        Some(orders) => orders.owners.clone(),
+        None => owners(db, &longs, &details).await?,
+    };
     let pools = pools(db).await?;
     let lines = route_lines(db, &longs, &schedule).await?;
-    let sold = warm_up::sold(db).await?;
+    let sold = match &orders {
+        Some(orders) => {
+            facts.extend(orders.warnings.iter().cloned());
+            orders.sold.clone()
+        }
+        None => warm_up::sold(db).await?,
+    };
+    let need = settings.generated_stock.is_some().then(|| measured.clone());
 
     let complete = move |_: &Progress| -> Result<(StartData, u32, Vec<ExtKey>), Error> {
         let ids: Vec<_> = schedule
@@ -419,7 +520,20 @@ async fn read(
         warnings.extend(outside);
         // Every extraction has the same sources. The base of the comparison is the first one.
         let chain = warm_up::chain(&bases[0], counted_through, &settings, &sold)?;
-        warnings.extend(warm_up::warning(settings.warm_up_days, chain));
+        let days = match need.flatten().zip(settings.generated_stock.as_ref()) {
+            Some((need, stock)) => {
+                let Measured { factory, profile } = &need;
+                let lead = warm_up::longest_lead(&bases[0], &settings, factory, profile)?;
+                Some(StockDays {
+                    is_low: stock.is_low(),
+                    longest_lead: lead.unwrap_or(0),
+                    covers,
+                })
+            }
+            None => None,
+        };
+        let warm_up = warm_up::warning(settings.warm_up_days, chain, days.as_ref());
+        warnings.extend(warm_up);
         let mut data = StartData {
             bases,
             conditions,
@@ -437,10 +551,24 @@ async fn read(
         Ok((data, chain, lines))
     };
     let (mut data, chain, lines) = progress.blocking(complete).await??;
-    data.warnings.extend(lines_without_cost(db, &lines).await?);
+    let without_cost = lines_without_cost(db, &lines, &data.owners).await?;
+    data.warnings.extend(without_cost);
     let release = release_warnings(&data);
     data.warnings.extend(release);
-    Ok((data, chain))
+    for text in &mut data.warnings {
+        *text = message::with_lines(text, &data.owners);
+    }
+    for case in &mut data.cases {
+        if let Some(fault) = &mut case.fault {
+            *fault = message::with_lines(fault, &data.owners);
+        }
+    }
+    Ok(ReadStart {
+        data,
+        chain,
+        orders,
+        measured,
+    })
 }
 
 /// Standard costs of the stored data for the range of the counted plans.
@@ -539,6 +667,7 @@ struct Read {
 /// What every read of the data needs.
 struct Request<'a> {
     settings: &'a RunSettings,
+    given: &'a Given,
     timezone: &'a str,
     start_at: DateTime<Utc>,
     counted: &'a [DataProblem],
@@ -720,7 +849,16 @@ async fn read_farther(
     let mut result = Ok(());
     for (index, date) in wanted {
         let group = &request.groups[index];
-        match Box::pin(read_long(db, group, request.start_at, Some(date), progress)).await {
+        match Box::pin(read_long(
+            db,
+            group,
+            request.given,
+            request.start_at,
+            Some(date),
+            progress,
+        ))
+        .await
+        {
             Ok(long) => before.push((index, std::mem::replace(&mut read.longs[index], long))),
             Err(error) => {
                 result = Err(error);
@@ -957,6 +1095,7 @@ async fn midnight(
 async fn read_long(
     db: &mut PgConnection,
     group: &Group,
+    given: &Given,
     start_at: DateTime<Utc>,
     through: Option<NaiveDate>,
     progress: &Arc<Progress>,
@@ -972,10 +1111,13 @@ async fn read_long(
     }
     let days = Arc::new(days);
     let end_date = group.end_date;
-    let mut options = group.settings.options(start_at);
+    let mut options = group.settings.options(start_at, given.rows.clone());
     options.read_through = days.last().map(|(_, shown)| *shown).max(through);
     loop {
-        let read = extract_on(db, &options).await?;
+        let mut read = extract_on(db, &options).await?;
+        if options.rows.without_stock {
+            read.snapshot.opening_stock.clone_from(&given.stock);
+        }
         let shared = days.clone();
         let step = move |progress: &Progress| check_range(read, &shared, end_date, progress);
         match progress.blocking(step).await?? {
@@ -1363,6 +1505,18 @@ fn place(names: &cost_core::Names, node: &PoolNodeKey) -> String {
     format!("{item} at {site}")
 }
 
+/// Returns all problems of the standard cost as one error.
+pub(crate) async fn cost_faults(
+    db: &mut PgConnection,
+    errors: &CostErrors,
+    range: (NaiveDate, NaiveDate),
+) -> Result<Error, Error> {
+    let mut problems = Vec::new();
+    problems.extend(revision_problem(db, errors, range).await?);
+    problems.extend(cost_problem(errors));
+    Ok(error::unsupported_data(problems))
+}
+
 /// Repeats the problems of the standard cost, except those of [revision_problem].
 fn cost_problem(errors: &CostErrors) -> Option<DataProblem> {
     let faults = errors.faults().iter();
@@ -1684,16 +1838,22 @@ async fn owners(
 async fn lines_without_cost(
     db: &mut PgConnection,
     lines: &[ExtKey],
+    owners: &BTreeMap<ExtKey, SalesLineOwner>,
 ) -> Result<Option<String>, Error> {
     if lines.is_empty() {
         return Ok(None);
     }
     let ids = lines.iter().filter_map(|id| Uuid::try_parse(&id.0).ok());
-    let numbers: Vec<String> =
+    let mut numbers: Vec<String> =
         sqlx::query_scalar("SELECT number FROM sales_order_line WHERE id = ANY($1)")
             .bind(ids.collect::<Vec<_>>())
             .fetch_all(db)
             .await?;
+    // The database does not know a generated line.
+    let generated = lines
+        .iter()
+        .filter_map(|id| owners.get(id)?.numbers.clone());
+    numbers.extend(generated.map(|(_, line)| line));
     let texts = (
         "sales line has no estimated cost, so the values of late sales leave it out",
         "sales lines have no estimated cost, so the values of late sales leave them out",

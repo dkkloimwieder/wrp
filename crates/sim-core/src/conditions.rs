@@ -11,7 +11,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use crate::input::{CaseStart, FactoryData, PlanningInputs};
 use crate::item_settings::{ItemContext, planned_forecast};
 use crate::random::{EventType, Trial, draw};
-use crate::settings::{Change, Condition, Policy, RunSettings};
+use crate::settings::{Change, Condition, OrdersFrom, Policy, RunSettings};
 use crate::world::OpenSale;
 use crate::{SimError, error};
 
@@ -163,11 +163,14 @@ pub fn warnings(
         inputs.is_some_and(|(policy, base)| has_forecast(base, policy, context, settings))
     };
     if hides_sales && !cases.iter().all(plans_forecast) {
-        warnings.push(
-            "At least one policy has no forecast. With Notice of sales, MRP then orders too \
-             late for each lead time that is longer than the notice."
-                .to_owned(),
-        );
+        let reason = match settings.orders_from {
+            OrdersFrom::Live => "At least one policy has no forecast.",
+            OrdersFrom::Generated => "Generated orders have no forecast.",
+        };
+        warnings.push(format!(
+            "{reason} With Notice of sales, MRP then orders too late for each lead time that is \
+             longer than the notice."
+        ));
     }
     warnings
 }

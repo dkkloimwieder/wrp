@@ -62,7 +62,7 @@ impl From<DemandFault> for Error {
             DemandFault::TooFewItems { available, .. } => {
                 format!("Only {available} items qualify at this site.")
             }
-            DemandFault::NoWorkingDay { item } => {
+            DemandFault::NoWorkingDay { item, .. } => {
                 format!("The sales_days span for {item} has 0 working days.")
             }
             DemandFault::LateDate { field } => format!("{field} takes the date past year 9999."),
@@ -257,6 +257,7 @@ pub(crate) async fn post(
             if working.is_empty() {
                 return Err(DemandFault::NoWorkingDay {
                     item: item.number.clone(),
+                    site: site.number.clone(),
                 }
                 .into());
             }

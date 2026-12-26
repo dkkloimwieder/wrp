@@ -518,6 +518,10 @@ pub(super) async fn load_capacity(
         None
     };
     let mut calendars = scope.clone();
+    if options.rows.sales.is_some() {
+        // Without the stored orders, nobody has booked hours.
+        return Ok((0, calendars.map(|ids| ids.into_iter().collect())));
+    }
     let mut converted = load_bookings(db, timezone, scope.as_ref(), input).await?;
     let steps = sqlx::query_as::<_, Step>(concat!(
         include_str!("capacity_steps.sql"),

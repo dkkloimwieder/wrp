@@ -6,6 +6,8 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 use sqlx::PgConnection;
 
+use sim_core::settings::{OrdersFrom, RunSettings, StockFrom};
+
 use crate::Error;
 
 /// Names or sentences in one message.
@@ -162,16 +164,145 @@ impl DataProblem {
     }
 }
 
+/// Whether a run with these choices uses the rows of a code.
+///
+/// Rows that belong to orders count only with live orders. The setup matrix belongs to the
+/// catalog, so it always counts.
+fn is_used(code: DataProblemCode, run: &RunSettings) -> bool {
+    match code {
+        DataProblemCode::SetupMatrix => true,
+        DataProblemCode::ExpiringStock => run.effective_stock_from() == StockFrom::Live,
+        _ => run.orders_from == OrdersFrom::Live,
+    }
+}
+
 /// Counts the rows that no simulation can start with on this date.
 ///
 /// This is the only check of these rows. The start of a run calls it before the
 /// answer, and the calculation calls it again for the data that it reads.
-/// Expired stock and expired reservations do not count, as in MRP.
+/// Expired stock and expired reservations do not count, as in MRP. Rows that the choices of
+/// the run leave out do not count either.
 pub(crate) async fn counted(
+    db: &mut PgConnection,
+    run: &RunSettings,
+    timezone: &str,
+) -> Result<Vec<DataProblem>, Error> {
+    let mut problems = Vec::new();
+    let rows = rows(db, run.start_date, timezone).await?;
+    for ((code, one, several), count) in COUNTED.into_iter().zip(rows) {
+        if count > 0 && is_used(code, run) {
+            let name = if count == 1 { one } else { several };
+            let message = format!(
+                "The database has {count} {name}. A simulation cannot start with this data."
+            );
+            problems.push(DataProblem {
+                code,
+                count,
+                message,
+            });
+        }
+    }
+    Ok(problems)
+}
+
+/// Names the numbers of the rows that the choices of a run leave out.
+///
+/// Returns nothing if the run uses all rows of the database.
+pub(crate) async fn left_out(
+    db: &mut PgConnection,
+    run: &RunSettings,
+    timezone: &str,
+) -> Result<Option<String>, Error> {
+    let orders = run.orders_from != OrdersFrom::Live;
+    let stock = run.effective_stock_from() != StockFrom::Live;
+    if !orders && !stock {
+        return Ok(None);
+    }
+    let known = rows(db, run.start_date, timezone).await?;
+    let known = |code| {
+        let place = COUNTED.iter().position(|(counted, ..)| *counted == code);
+        place
+            .and_then(|place| known.get(place))
+            .copied()
+            .unwrap_or(0)
+    };
+    let own: Vec<i64> = sqlx::query_scalar(
+        "SELECT ARRAY[
+             (SELECT count(*) FROM sales_order_line l
+              JOIN sales_order h ON h.id = l.sales_order_id
+              JOIN sales_order_status hs ON hs.id = h.status_id
+              JOIN sales_order_line_status ls ON ls.id = l.status_id
+              WHERE hs.open AND ls.open
+                AND coalesce(l.ordered_quantity > l.fulfilled_quantity, true)),
+             (SELECT count(*) FROM demand_forecast WHERE quantity > 0),
+             (SELECT count(*) FROM purchase_order_line l
+              JOIN purchase_order h ON h.id = l.purchase_order_id
+              JOIN purchase_order_status hs ON hs.id = h.status_id
+              JOIN purchase_order_line_status ls ON ls.id = l.status_id
+              WHERE hs.open AND ls.open
+                AND coalesce(l.ordered_quantity > l.received_quantity, true)),
+             (SELECT count(*) FROM inventory i
+              JOIN inventory_status s ON s.id = i.status_id
+              JOIN location l ON l.id = i.location_id
+              JOIN location_type t ON t.id = l.type_id
+              WHERE NOT i.composite AND i.quantity > 0 AND s.active AND t.nettable)
+         ]",
+    )
+    .fetch_one(db)
+    .await?;
+    let own = |place: usize| own.get(place).map_or(0, |n| u64::try_from(*n).unwrap_or(0));
+    let rows = [
+        (orders, own(0), "open sales line", "open sales lines"),
+        (orders, own(1), "forecast row", "forecast rows"),
+        (orders, own(2), "open purchase line", "open purchase lines"),
+        (
+            orders,
+            known(DataProblemCode::OpenWorkOrders),
+            "open work order",
+            "open work orders",
+        ),
+        (
+            orders,
+            known(DataProblemCode::FirmPlannedOrders),
+            "firm planned order",
+            "firm planned orders",
+        ),
+        (
+            orders,
+            known(DataProblemCode::OpenTransferOrders),
+            "open transfer order line",
+            "open transfer order lines",
+        ),
+        (
+            orders,
+            known(DataProblemCode::Reservations),
+            "active reservation",
+            "active reservations",
+        ),
+        (stock, own(3), "row of stock", "rows of stock"),
+    ];
+    let rows = rows
+        .into_iter()
+        .filter(|(left, count, ..)| *left && *count > 0);
+    let names: Vec<_> = rows
+        .map(|(_, count, one, several)| {
+            format!("{count} {}", if count == 1 { one } else { several })
+        })
+        .collect();
+    Ok((!names.is_empty()).then(|| {
+        format!(
+            "The run leaves out these rows of the database: {}.",
+            names.join(", ")
+        )
+    }))
+}
+
+/// Counts the rows of each entry of [COUNTED].
+async fn rows(
     db: &mut PgConnection,
     start_date: NaiveDate,
     timezone: &str,
-) -> Result<Vec<DataProblem>, Error> {
+) -> Result<Vec<u64>, Error> {
     let start_at: DateTime<Utc> = sqlx::query_scalar("SELECT $1::timestamp AT TIME ZONE $2")
         .bind(start_date)
         .bind(timezone)
@@ -211,22 +342,11 @@ pub(crate) async fn counted(
     .bind(start_date)
     .fetch_one(db)
     .await?;
-    let mut problems = Vec::new();
-    for ((code, one, several), count) in COUNTED.into_iter().zip(rows) {
+    let rows = rows.into_iter().map(|count| {
         let count = u64::try_from(count).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-        if count > 0 {
-            let name = if count == 1 { one } else { several };
-            let message = format!(
-                "The database has {count} {name}. A simulation cannot start with this data."
-            );
-            problems.push(DataProblem {
-                code,
-                count,
-                message,
-            });
-        }
-    }
-    Ok(problems)
+        Ok(count)
+    });
+    rows.collect()
 }
 
 #[cfg(test)]

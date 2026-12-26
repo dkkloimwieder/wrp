@@ -498,6 +498,28 @@ impl CostBasis {
             .ok_or_else(|| error::invalid_plan(format!("a job uses source {}", id.0)))
     }
 
+    /// Returns the value of an opening stock at standard cost.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an item without a standard cost and for a value that is too large.
+    pub fn stock_value(&self, stock: &[(PoolNodeKey, Decimal)]) -> Result<Decimal, SimError> {
+        // The ledger adds up the pools of an item before it rounds.
+        let mut places = BTreeMap::<usize, Decimal>::new();
+        for (node, units) in stock {
+            let sum = places.entry(self.position(node)?).or_default();
+            *sum = plus(*sum, *units)?;
+        }
+        places
+            .into_iter()
+            .try_fold(Decimal::ZERO, |value, (place, units)| {
+                plus(
+                    value,
+                    round_value(times(self.places[place].standard, units)?),
+                )
+            })
+    }
+
     /// Returns the purchase cost of one unit.
     pub(crate) fn unit_cost(&self, node: &PoolNodeKey) -> Result<Decimal, SimError> {
         self.unit_costs.get(&node.item_id).copied().ok_or_else(|| {

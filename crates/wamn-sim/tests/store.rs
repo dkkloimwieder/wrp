@@ -309,7 +309,8 @@ async fn the_table_has_one_line_for_each_policy(pool: PgPool) -> TestResult {
     assert_eq!(
         running,
         format!(
-            "Simulation run {}  status running  trials 0 of 4  schedules 0 of 40\n",
+            "Simulation run {}  status running  trials 0 of 4  schedules 0 of 40\n\
+             Orders: live\nStock: live\n",
             run.run_id()
         )
     );
@@ -318,7 +319,7 @@ async fn the_table_has_one_line_for_each_policy(pool: PgPool) -> TestResult {
     run.finish(&result(keys), DONE).await?;
     let stored = read_run(&pool, run.run_id()).await?;
     let text = format_run(&stored);
-    let warnings: Vec<_> = text.lines().skip(1).take(3).collect();
+    let warnings: Vec<_> = text.lines().skip(3).take(3).collect();
     assert_eq!(
         warnings[..2],
         ["Warning: The source ends", "Warning: No hours booked"]

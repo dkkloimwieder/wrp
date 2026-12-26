@@ -656,12 +656,19 @@ impl Prepared {
     ///
     /// Returns invalid settings if the run gets too many days, or an error for a
     /// database failure.
-    pub(crate) async fn fill_warm_up(&mut self, db: &mut PgConnection) -> Result<(), Error> {
+    ///
+    /// Returns the calculated warm-up, if the user did not name one.
+    pub(crate) async fn fill_warm_up(
+        &mut self,
+        db: &mut PgConnection,
+    ) -> Result<Option<u32>, Error> {
+        let mut known = None;
         if self.warm_up_omitted {
             let run = &self.settings.run;
             self.settings.run.warm_up_days = warm_up::default_days(db, run).await?;
             self.settings.run.validate(processors())?;
             self.warm_up_omitted = false;
+            known = Some(self.settings.run.warm_up_days);
         }
         let run = &mut self.settings.run;
         // Generated stock covers the first weeks. The run cannot know that of another stock.
@@ -672,7 +679,7 @@ impl Prepared {
         if let Some(orders) = &mut run.generated_orders {
             orders.min_days.get_or_insert(first_sale);
         }
-        Ok(())
+        Ok(known)
     }
 }
 

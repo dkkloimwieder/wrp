@@ -38,6 +38,12 @@ pub(super) async fn load(
 ) -> Result<(), Error> {
     // Only estimated make sources need buckets outside the consumption window.
     let source_ids: Vec<_> = estimates.keys().map(|id| id.0.as_str()).collect();
+    // The rows of a simulation have no forecast, but their later sales still need the window.
+    let scenario = options
+        .rows
+        .sales
+        .is_none()
+        .then_some(&options.forecast_scenario);
     // Leave a missing policy visible to core validation. Compare day differences
     // so even a very large lookback cannot overflow a calendar date.
     let rows = sqlx::query_as::<_, Bucket>(
@@ -57,7 +63,7 @@ pub(super) async fn load(
                 ))
          ORDER BY i.number, l.number, f.bucket_date",
     )
-    .bind(&options.forecast_scenario)
+    .bind(scenario)
     .bind(common_pool)
     .bind(options.scope_subsidiary_id)
     .bind(snapshot.calc_horizon_date)

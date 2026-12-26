@@ -16,9 +16,10 @@ use sqlx::PgPool;
 use crate::run::StopOnDrop;
 use crate::settings::document as complete_document;
 use crate::start::start_data_of_check;
+use crate::start_answer::{CheckedForecasts, CheckedOrders, CheckedStock, StartAnswer};
 use crate::{
     CompleteSettings, Error, Progress, estimate, launch, message, parse_settings, problems, record,
-    store,
+    store, warm_up,
 };
 
 /// What a start with these settings would do.
@@ -36,6 +37,14 @@ pub struct CheckAnswer {
     pub warm_up_days: Option<u32>,
     /// The longest chain of lead times in calendar days.
     pub longest_chain_days: Option<u32>,
+    /// The longest lead time of one item that the sales need, in calendar days.
+    pub longest_lead_time_days: Option<u64>,
+    /// The sales orders. Absent if the settings have a fault.
+    pub orders: Option<CheckedOrders>,
+    /// The forecasts. Absent if the settings have a fault.
+    pub forecasts: Option<CheckedForecasts>,
+    /// The opening stock. Absent if the settings have a fault.
+    pub stock: Option<CheckedStock>,
     /// Number, name, changes and followed defaults of each policy.
     pub policies: Vec<Value>,
     /// Number, name, changes and event variants of each condition.
@@ -102,6 +111,10 @@ impl CheckAnswer {
             },
             warm_up_days: number("warm_up_days"),
             longest_chain_days: None,
+            longest_lead_time_days: None,
+            orders: None,
+            forecasts: None,
+            stock: None,
             policies: Vec::new(),
             conditions: Vec::new(),
             left_out: 0,
@@ -189,7 +202,7 @@ pub async fn check_settings(pool: &PgPool, document: &Value) -> Result<CheckAnsw
         }
     };
     let run = &prepared.settings.run;
-    let problems = problems::counted(&mut tx, run.start_date, &prepared.settings.timezone).await?;
+    let problems = problems::counted(&mut tx, run, &prepared.settings.timezone).await?;
     answer.errors = problems.iter().map(|problem| json!(problem)).collect();
     if let Err(error) = prepared.fill_warm_up(&mut tx).await {
         answer.refuse(error)?;
@@ -208,15 +221,35 @@ pub async fn check_settings(pool: &PgPool, document: &Value) -> Result<CheckAnsw
 
     let progress = Arc::new(Progress::default());
     let _stop = StopOnDrop(Arc::clone(&progress));
+    let mut start = StartAnswer::new(&settings.run);
     if answer.errors.is_empty() {
         match start_data_of_check(pool, &settings, &progress).await {
-            Ok((data, chain)) => {
-                answer.longest_chain_days = Some(chain);
+            Ok(read) => {
+                let measure = move |_: &Progress| {
+                    start.measure(&read);
+                    let lead = read.measured.as_ref().and_then(|need| {
+                        let (base, settings) = (&read.data.bases[0], &read.data.settings);
+                        warm_up::longest_lead(base, settings, &need.factory, &need.profile)
+                            .ok()
+                            .flatten()
+                    });
+                    (read, start, lead)
+                };
+                let (read, measured, lead) = progress.blocking(measure).await?;
+                start = measured;
+                answer.longest_lead_time_days = lead;
+                let data = &read.data;
+                answer.longest_chain_days = Some(read.chain);
                 answer.warnings.extend_from_slice(&data.warnings);
-                answer.warnings.extend(late_sales(&data));
-                answer.cases = Some(cases(pool, &data).await?);
+                // A late first sale of generated orders is a choice of the user.
+                if read.orders.is_none() {
+                    answer.warnings.extend(late_sales(data));
+                }
+                answer.cases = Some(cases(pool, data).await?);
             }
-            Err(error) if error.is_unsupported_data() => answer.refuse(error)?,
+            Err(error) if error.is_unsupported_data() || error.is_invalid_settings() => {
+                answer.refuse(error)?;
+            }
             Err(error) if error.is_database_failure() => return Err(error),
             Err(error) => {
                 let text = readable(pool, &error.to_string()).await?;
@@ -224,6 +257,9 @@ pub async fn check_settings(pool: &PgPool, document: &Value) -> Result<CheckAnsw
             }
         }
     }
+    answer.orders = Some(start.orders);
+    answer.forecasts = Some(start.forecasts);
+    answer.stock = Some(start.stock);
     let units = schedules.zip(mrp_runs);
     let units = units.map(|(schedules, mrp_runs)| estimate::units(schedules, mrp_runs));
     if let (Some(speed), Some(units)) = (estimate::last_speed(pool).await?, units) {

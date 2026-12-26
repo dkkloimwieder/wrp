@@ -18,6 +18,7 @@ mod transfers;
 mod work_orders;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use mrp_core::{
@@ -73,6 +74,41 @@ pub struct ExtractOptions {
     /// A make source needs one BOM revision for the whole range. Otherwise its
     /// revision is empty.
     pub read_through: Option<NaiveDate>,
+    /// Orders and stock that a simulation uses in place of the stored rows.
+    pub rows: Rows,
+}
+
+/// Which orders and which stock an extraction uses. The default is the stored rows.
+///
+/// The catalog always comes from the database. Production runs use only the default.
+#[derive(Debug, Clone, Default)]
+pub struct Rows {
+    /// Sales in place of all stored orders.
+    ///
+    /// The snapshot then has no forecast, no purchase, no transfer, no work order, no firm
+    /// planned order, no reservation and no hours of existing work.
+    pub sales: Option<Arc<[GivenSale]>>,
+    /// Whether the snapshot has no opening stock.
+    pub without_stock: bool,
+}
+
+/// An open sales line that is in no table. It belongs to the default demand pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GivenSale {
+    /// Key of the line.
+    pub line_id: Uuid,
+    /// Business number of the order.
+    pub order: String,
+    /// Number of the line in its order.
+    pub line_number: u32,
+    /// Sold item.
+    pub item_id: Uuid,
+    /// Site that sells the item.
+    pub site_location_id: Uuid,
+    /// Need date in the planning time zone.
+    pub need_date: NaiveDate,
+    /// Open quantity in base units.
+    pub quantity: Decimal,
 }
 
 impl ExtractOptions {
@@ -88,6 +124,7 @@ impl ExtractOptions {
             capacity_limit_pct: None,
             capacity_buffer_days: None,
             read_through: None,
+            rows: Rows::default(),
         }
     }
 }
@@ -405,13 +442,24 @@ async fn read_inputs(
         combine_days,
         warnings,
     };
-    let inventory = stock::load(db, options.snapshot_at, &timezone, snapshot_date).await?;
+    let inventory = if options.rows.without_stock {
+        Vec::new()
+    } else {
+        stock::load(db, options.snapshot_at, &timezone, snapshot_date).await?
+    };
     let mut rows = Occurrences::new(&data.snapshot)?;
-    let pending_inputs = work_orders::load(db, &timezone, &mut rows).await?;
-    let releases = orders::load(db, &timezone, options, &mut rows, &mut data.warnings).await?;
-    transfers::load(db, &timezone, &mut rows, &mut data.warnings).await?;
-    firm_planned_orders::load(db, &mut rows).await?;
-    first_needs::load(db, &mut rows).await?;
+    let (mut pending_inputs, mut releases) = (Vec::new(), orders::Releases::default());
+    if let Some(sales) = &options.rows.sales {
+        for sale in sales.iter() {
+            rows.push_demand(orders::given_sale(sale, common_pool));
+        }
+    } else {
+        pending_inputs = work_orders::load(db, &timezone, &mut rows).await?;
+        releases = orders::load(db, &timezone, options, &mut rows, &mut data.warnings).await?;
+        transfers::load(db, &timezone, &mut rows, &mut data.warnings).await?;
+        firm_planned_orders::load(db, &mut rows).await?;
+        first_needs::load(db, &mut rows).await?;
+    }
     let Occurrences {
         supplies,
         demands,
@@ -447,16 +495,21 @@ async fn read_inputs(
             }
         }
     }
-    let reserved = allocations::load(
-        db,
-        options.snapshot_at,
-        &inventory,
-        releases,
-        &future_demands,
-        pending_inputs,
-        &mut data,
-    )
-    .await?;
+    // A reservation connects stored units with stored needs. Without them, the units are free.
+    let reserved = if options.rows.sales.is_some() {
+        BTreeMap::new()
+    } else {
+        allocations::load(
+            db,
+            options.snapshot_at,
+            &inventory,
+            releases,
+            &future_demands,
+            pending_inputs,
+            &mut data,
+        )
+        .await?
+    };
     stock::aggregate(inventory, &reserved, &mut data.snapshot)?;
     forecasts::load(
         db,

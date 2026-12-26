@@ -8,7 +8,7 @@ use sim_core::runner::{self, RunWatch, TrialId};
 use sqlx::PgPool;
 
 use crate::start::start_data_of_run;
-use crate::{CompleteSettings, Error, Progress, RunHandle, StartFacts, execute};
+use crate::{CompleteSettings, Error, Progress, RunHandle, StartFacts, execute, message};
 
 /// Reads the start data, calculates all trials and stores the end of the run.
 ///
@@ -31,7 +31,18 @@ pub(crate) async fn simulate(
         Ok((data, facts))
     };
     execute(run, start, |data, progress| {
-        runner::run(&data, progress).map_err(|error| error.to_string())
+        // Nobody but this data knows the numbers of generated sales lines.
+        let named = |text: &str| message::with_lines(text, &data.owners);
+        let mut result = runner::run(&data, progress).map_err(|error| named(&error.to_string()))?;
+        for case in &mut result.cases {
+            if let Err(message) = &mut case.outcome {
+                *message = named(message);
+            }
+        }
+        for warning in &mut result.warnings {
+            *warning = named(warning);
+        }
+        Ok::<_, String>(result)
     })
     .await
 }

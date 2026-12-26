@@ -4,7 +4,11 @@
 //! a row counts, also of a name.
 
 use serde_json::Value;
+use sim_core::input::StartData;
+use sim_core::settings::StockFrom;
 use sqlx::PgConnection;
+
+use crate::given::GivenOrders;
 
 /// The parts of the data with their tables.
 ///
@@ -128,7 +132,14 @@ const PARTS: &[(&str, &[&str])] = &[
 ///
 /// Call this at the end of a transaction. It changes the format of times for the
 /// rest of it, because the text of a time depends on the session.
-pub(crate) async fn fingerprint(db: &mut PgConnection) -> sqlx::Result<Value> {
+///
+/// Rows that a choice of the run replaces do not count. Generated rows count in their place,
+/// so two runs with the same catalog and the same settings have equal checksums.
+pub(crate) async fn fingerprint(
+    db: &mut PgConnection,
+    data: &StartData,
+    orders: Option<&GivenOrders>,
+) -> sqlx::Result<Value> {
     sqlx::query(
         "SELECT set_config('TimeZone', 'UTC', true), set_config('DateStyle', 'ISO, YMD', true)",
     )
@@ -136,6 +147,23 @@ pub(crate) async fn fingerprint(db: &mut PgConnection) -> sqlx::Result<Value> {
     .await?;
     let mut parts = serde_json::Map::new();
     for (part, tables) in PARTS {
+        let given = match *part {
+            "stock" => stock(data),
+            "purchases" => orders.map(|_| Vec::new()),
+            "sales" => orders.map(sales),
+            _ => None,
+        };
+        if let Some(rows) = given {
+            let checksum: String = sqlx::query_scalar(
+                "SELECT md5(coalesce(string_agg(row, '' ORDER BY row), ''))
+                 FROM (SELECT md5(t) COLLATE \"C\" AS row FROM unnest($1::text[]) t) r",
+            )
+            .bind(rows)
+            .fetch_one(&mut *db)
+            .await?;
+            parts.insert((*part).to_owned(), checksum.into());
+            continue;
+        }
         // The names are constants of this file.
         let rows = tables.iter().map(|table| {
             format!("SELECT md5('{table}' || t::text) COLLATE \"C\" AS row FROM {table} t")
@@ -149,6 +177,33 @@ pub(crate) async fn fingerprint(db: &mut PgConnection) -> sqlx::Result<Value> {
         parts.insert((*part).to_owned(), checksum.into());
     }
     Ok(Value::Object(parts))
+}
+
+/// Returns the rows of a stock that is in no table.
+fn stock(data: &StartData) -> Option<Vec<String>> {
+    if data.settings.effective_stock_from() == StockFrom::Live {
+        return None;
+    }
+    // Every extraction has the same stock.
+    let rows = data.bases.first().into_iter();
+    let rows = rows.flat_map(|base| &base.opening.stock);
+    let texts = rows.map(|(node, units)| {
+        let (item, site) = (&node.item_id.0, &node.site_location_id.0);
+        let pool = &node.demand_pool_id.0;
+        format!("{item} {site} {pool} {}", units.normalize())
+    });
+    Some(texts.collect())
+}
+
+/// Returns the sales lines that are in no table.
+///
+/// The key of a line contains its numbers, its item, its date and its quantity.
+fn sales(orders: &GivenOrders) -> Vec<String> {
+    let lines = orders.owners.iter().map(|(line, owner)| {
+        let (order, customer) = (&owner.sales_order_id.0, &owner.customer_id.0);
+        format!("{} {order} {customer}", line.0)
+    });
+    lines.collect()
 }
 
 /// Returns every table of a part, for a test that no table is forgotten.

@@ -13,7 +13,7 @@ use uuid::Uuid;
 use wamn_mrp::extract::{cost_input, cost_snapshot, open_weeks};
 
 use super::factory::{Factory, WorkCenter};
-use crate::Error;
+use crate::{Error, start};
 
 /// What the generated orders need from the catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +131,20 @@ pub async fn customers(db: &mut PgConnection) -> Result<Vec<Customer>, sqlx::Err
 
 fn key(id: Uuid) -> ExtKey {
     ExtKey(id.to_string())
+}
+
+/// Returns the key of each text. Equal texts have equal keys, also in another database.
+///
+/// # Errors
+///
+/// Returns database failures.
+pub async fn keys(db: &mut PgConnection, texts: &[String]) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT md5(t.text)::uuid FROM unnest($1::text[]) WITH ORDINALITY t(text, n) ORDER BY t.n",
+    )
+    .bind(texts)
+    .fetch_all(db)
+    .await
 }
 
 /// A day on which a site works.
@@ -389,8 +403,8 @@ pub async fn read(
 ///
 /// # Errors
 ///
-/// Returns invalid cost data with all problems, the errors of the sourcing graph and
-/// database failures.
+/// Returns [unsupported data](Error::is_unsupported_data) with the problems of the costs, the
+/// errors of the sourcing graph and database failures.
 pub async fn factory(
     db: &mut PgConnection,
     timezone: &str,
@@ -399,7 +413,10 @@ pub async fn factory(
 ) -> Result<Factory, Error> {
     let snapshot = cost_snapshot(db, timezone, from, through).await?;
     let input = cost_input(db, &snapshot).await?;
-    let costs = standard_costs(&snapshot, &input).map_err(wamn_mrp::Error::from)?;
+    let costs = match standard_costs(&snapshot, &input) {
+        Ok(costs) => costs,
+        Err(errors) => return Err(start::cost_faults(db, &errors, (from, through)).await?),
+    };
     let centers = work_centers(db).await?;
     Ok(Factory::new(&snapshot, &costs, &input.names, centers)?)
 }

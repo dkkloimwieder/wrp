@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{ExtractOptions, Occurrences, before, key, node};
+use super::{ExtractOptions, GivenSale, Occurrences, before, key, node};
 use crate::{Error, base_quantity, error};
 
 #[derive(sqlx::FromRow)]
@@ -277,6 +277,27 @@ fn reconcile(
     )
 }
 
+/// Returns the sort key of a sales line.
+fn sale_key(order: &str, line_number: impl std::fmt::Display) -> String {
+    format!("sale:{order}/{line_number:010}")
+}
+
+/// Builds the demand of a sale that is in no table, as [emit] does for a stored line.
+pub(super) fn given_sale(sale: &GivenSale, common_pool: Uuid) -> DemandOccurrence {
+    DemandOccurrence {
+        durable_key: sale_key(&sale.order, sale.line_number),
+        demand: DemandRef::SalesOrderLine(key(sale.line_id)),
+        node: node(sale.item_id, sale.site_location_id, common_pool),
+        need_date: sale.need_date,
+        quantity: sale.quantity,
+        fulfilled_qty: Decimal::ZERO,
+        priority: 0,
+        enables_supply: None,
+        parent: None,
+        bom_operation_line_id: None,
+    }
+}
+
 fn emit(
     out: &mut Occurrences<'_>,
     line: &ScheduleRow,
@@ -289,8 +310,11 @@ fn emit(
         return Ok(());
     }
     let node = node(line.item_id, line.site_location_id, line.demand_pool_id);
-    let prefix = if line.purchase { "order" } else { "sale" };
-    let mut durable_key = format!("{prefix}:{}/{:010}", line.order_key, line.line_number);
+    let mut durable_key = if line.purchase {
+        format!("order:{}/{:010}", line.order_key, line.line_number)
+    } else {
+        sale_key(&line.order_key, line.line_number)
+    };
     if let Some(number) = release.and(line.release_number) {
         durable_key.push_str(&format!("/{number:010}"));
     }
