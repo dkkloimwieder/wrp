@@ -594,6 +594,21 @@ curl -fsS "$api/scheduling" |
   jq '.sched_operation_schedule | group_by(.status) | map({status: .[0].status, count: length})'
 ```
 
+### Choose the number of items
+
+`GET /api/demo/catalog` accepts `items` once as a whole number from 50 to 10,000. The default is 10,000. Any other value gives HTTP 422.
+A small catalog makes every MRP run, schedule and simulation much faster. Use a fresh database, because an import deletes no items.
+
+```bash
+curl -fsS "$api/demo/catalog?items=300" | curl -fsS --json @- "$api/import" | jq '.item'
+```
+
+The catalog has whole products with all their parts, and never more items than the number. It can have a few less, because half a product has no use.
+The products come from the complete list in a fixed order, first a flat one and then a deep one. So the BOM levels and the lead times stay similar.
+With 300 items there are 298 items: 8 products with 1 to 13 BOM levels, 68 assemblies and 222 purchased parts.
+Work centers, stations and vendors that nothing uses are left out.
+`items` works together with the other parameters of the catalog. With `sites=2`, the second site makes every fifth of the chosen assemblies that have only purchased parts, and at least one.
+
 ### Choose maximum order quantities for large demand
 
 `GET /api/demo/catalog` accepts `max_order_factor` once as a whole number from 1 to 1,000.

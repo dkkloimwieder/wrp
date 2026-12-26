@@ -23958,6 +23958,17 @@
       "get": {
         "parameters": [
           {
+            "description": "Most items of the catalog. The answer has whole products with all their parts, so it can have a few items less. Work centers, stations and vendors that nothing uses are left out. A small catalog makes every run faster. Supply the parameter at most once.",
+            "in": "query",
+            "name": "items",
+            "schema": {
+              "default": 10000,
+              "maximum": 10000,
+              "minimum": 50,
+              "type": "integer"
+            }
+          },
+          {
             "description": "Multiply every make and purchase maximum order quantity by this factor. Lead times stay unchanged. Supply the parameter at most once.",
             "in": "query",
             "name": "max_order_factor",
@@ -24219,7 +24230,7 @@
             "description": "Request failed."
           }
         },
-        "summary": "Generate an import document with 10,000 items, one or two sites and no demand. This writes nothing."
+        "summary": "Generate an import document with 50 to 10,000 items, one or two sites and no demand. This writes nothing."
       }
     },
     "/api/demo/demand": {

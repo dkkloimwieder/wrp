@@ -26,6 +26,7 @@ const SHIFT: &str = "D10-SHIFTS";
 
 #[derive(Deserialize)]
 struct Parameters {
+    items: Option<usize>,
     max_order_factor: Option<u32>,
     sites: Option<u32>,
     yield_pct: Option<String>,
@@ -99,16 +100,64 @@ fn check_yield(percent: Decimal, least: u32, factor: u32) -> Result<(), Error> {
     ))
 }
 
+/// Fewest items of a catalog. The largest product needs more than 200 items, the smallest one 4.
+const LEAST_ITEMS: usize = 50;
+const ALL_ITEMS: usize = 10_000;
+/// Distance between two chosen products in the list of the 400 products.
+///
+/// The list has 20 products for each number of levels, in ascending order. This number has no
+/// common factor with 400, so the steps meet every product, first a flat one, then a deep one.
+const PRODUCT_STEP: usize = 247;
+
+/// Chooses whole products with all their parts, and at most this number of items.
+///
+/// A product that does not fit any more is left out, and a smaller one can take its place.
+fn choose(items: &[Item], lines: &[Line], most: usize) -> BTreeSet<String> {
+    let mut parts = BTreeMap::<&str, Vec<&str>>::new();
+    for line in lines {
+        parts.entry(&line.parent).or_default().push(&line.component);
+    }
+    let products = items.iter().map(|item| item.number.as_str());
+    let products: Vec<_> = products.filter(|n| n.starts_with("D10-F")).collect();
+    let mut chosen = BTreeSet::new();
+    for step in 0..products.len() {
+        let mut open = vec![products[step * PRODUCT_STEP % products.len()]];
+        let mut added = BTreeSet::new();
+        while let Some(number) = open.pop() {
+            if !chosen.contains(number) && added.insert(number) {
+                open.extend(parts.get(number).into_iter().flatten());
+            }
+        }
+        if chosen.len() + added.len() <= most {
+            chosen.extend(added);
+        }
+    }
+    chosen.into_iter().map(str::to_owned).collect()
+}
+
 /// Builds the import document from the embedded CSV files.
 ///
+/// With fewer than all items, only whole products are in it. Vendors and work centers that
+/// nothing uses are left out.
+///
 /// With two sites, the second site makes every fifth shared assembly that has
-/// only purchased parts. The first site makes everything else.
-fn document(max_order_factor: u32, two_sites: bool, losses: &Losses) -> Result<Value, Error> {
-    let items: Vec<Item> = read(include_str!("../demo/item.csv"))?;
-    let lines: Vec<Line> = read(include_str!("../demo/bom.csv"))?;
+/// only purchased parts, and at least one. The first site makes everything else.
+fn document(
+    count: usize,
+    max_order_factor: u32,
+    two_sites: bool,
+    losses: &Losses,
+) -> Result<Value, Error> {
+    let mut items: Vec<Item> = read(include_str!("../demo/item.csv"))?;
+    let mut lines: Vec<Line> = read(include_str!("../demo/bom.csv"))?;
     let made = items.iter().filter(|item| item.vendor.is_none());
     if let (Some(percent), Some(least)) = (losses.yield_pct, made.map(|i| i.max_order_qty).min()) {
         check_yield(percent, least, max_order_factor)?;
+    }
+    if count < items.len() {
+        let chosen = choose(&items, &lines, count);
+        items.retain(|item| chosen.contains(&item.number));
+        lines.retain(|line| chosen.contains(&line.parent));
     }
     let sites: &[&str] = if two_sites {
         &[SITE, SECOND_SITE]
@@ -116,10 +165,12 @@ fn document(max_order_factor: u32, two_sites: bool, losses: &Losses) -> Result<V
         &[SITE]
     };
     // The first site has no stock of these items, so its first need starts a transfer.
-    let moved: BTreeSet<String> = items
+    let simple = items.iter();
+    let simple = simple.filter(|item| item.number.starts_with("D10-S") && item.levels == 1);
+    let simple: Vec<_> = simple.filter(|_| two_sites).collect();
+    let moved: BTreeSet<String> = simple
         .iter()
-        .filter(|item| two_sites && item.number.starts_with("D10-S") && item.levels == 1)
-        .skip(4)
+        .skip(simple.len().saturating_sub(1).min(4))
         .step_by(5)
         .map(|item| item.number.clone())
         .collect();
@@ -141,6 +192,14 @@ fn document(max_order_factor: u32, two_sites: bool, losses: &Losses) -> Result<V
             SITE
         }
     };
+    let used_vendors: BTreeSet<String> = items
+        .iter()
+        .filter_map(|item| item.vendor.clone())
+        .collect();
+    let used_centers: BTreeSet<_> = lines
+        .iter()
+        .map(|line| (home(&line.parent), line.work_center.clone()))
+        .collect();
 
     let mut tables = BTreeMap::<&str, Vec<Value>>::new();
     let mut add = |table: &'static str, row: Value| {
@@ -181,14 +240,16 @@ fn document(max_order_factor: u32, two_sites: bool, losses: &Losses) -> Result<V
     }
     for i in 0..20 {
         let vendor = format!("D10-V{i:02}");
-        add(
-            "vendor",
-            json!({"number":vendor,"name":format!("Vendor {i}"),"type":"standard","status":"active"}),
-        );
-        add(
-            "vendor_calendar",
-            json!({"vendor":vendor,"calendar":CALENDAR}),
-        );
+        if used_vendors.contains(&vendor) {
+            add(
+                "vendor",
+                json!({"number":vendor,"name":format!("Vendor {i}"),"type":"standard","status":"active"}),
+            );
+            add(
+                "vendor_calendar",
+                json!({"vendor":vendor,"calendar":CALENDAR}),
+            );
+        }
         add(
             "customer",
             json!({"number":format!("D10-C{i:02}"),"name":format!("Customer {i}"),"type":"standard","status":"active"}),
@@ -219,7 +280,11 @@ fn document(max_order_factor: u32, two_sites: bool, losses: &Losses) -> Result<V
         .iter()
         .enumerate()
         {
-            let number = local_code(site, &format!("D10-W{i}"));
+            let number = format!("D10-W{i}");
+            if !used_centers.contains(&(site, number.clone())) {
+                continue;
+            }
+            let number = local_code(site, &number);
             let center = json!({"site_location":site,"number":number});
             let group = local_code(site, &format!("D10-G{i}"));
             add(
@@ -418,7 +483,7 @@ pub(crate) async fn get(uri: Uri) -> Result<Json<Value>, Error> {
     let invalid = || {
         Error::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Supply each parameter once: max_order_factor as a whole number from 1 to 1000, sites as 1 or 2, yield_pct and scrap_allowance_pct as decimal numbers.",
+            "Supply each parameter once: items as a whole number from 50 to 10000, max_order_factor as a whole number from 1 to 1000, sites as 1 or 2, yield_pct and scrap_allowance_pct as decimal numbers.",
         )
     };
     let Query(params) = Query::<Parameters>::try_from_uri(&uri).map_err(|_| invalid())?;
@@ -426,10 +491,14 @@ pub(crate) async fn get(uri: Uri) -> Result<Json<Value>, Error> {
     if !(1..=1000).contains(&factor) {
         return Err(invalid());
     }
+    let items = params.items.unwrap_or(ALL_ITEMS);
+    if !(LEAST_ITEMS..=ALL_ITEMS).contains(&items) {
+        return Err(invalid());
+    }
     let two_sites = match params.sites.unwrap_or(1) {
         1 => false,
         2 => true,
         _ => return Err(invalid()),
     };
-    document(factor, two_sites, &losses(&params)?).map(Json)
+    document(items, factor, two_sites, &losses(&params)?).map(Json)
 }
