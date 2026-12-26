@@ -67,10 +67,17 @@ fn runs(description: &str) -> Value {
 }
 
 fn request() -> Value {
+    let types = json!({
+        "type":"array","minItems":1,
+        "items":{"type":"string","enum":["sales","forecast","purchase","work","transfer","firm","stock"]},
+        "description":"Required for orders and only possible for them. Clears each named group completely, also orders with receipts, shipments or production, and no matter if a user, an import or a conversion made them. A converted firm order goes with its purchase, work or transfer order. A reservation goes with its need, its supply or its receipt. Stock in process goes with its work order. stock deletes all stock and all lots, and not only those of the deleted orders. A repeated name counts once."
+    });
     object(
         json!({
-            "clear":{"type":"string","enum":["all_items","everything"],"description":"all_items: all items with their BOMs, sources, policies and costs, all orders, stock, MRP runs, schedules and simulations. Sites, units, calendars, work centers, stations, customers, vendors and settings stay. everything: all data. The planning settings go back to their defaults. Only the time zone stays. More values follow. A value that does not work yet gives 422."},
-            "stop_runs":{"type":"boolean","default":false,"description":"True also stops the runs in progress. False refuses the clear while there is one. A stopped MRP run or schedule stores and publishes nothing, but its calculation can still work for a while. A new run of the same type then gives 409 until it ends."},
+            "types":types,
+            "simulations":{"type":"boolean","default":false,"description":"Only for orders. True also deletes all factory simulations. If they stay, their results and the numbers of their orders do not change."},
+            "clear":{"type":"string","enum":["orders","all_items","everything"],"description":"orders: the orders of the named types. Items, stock on hand and simulations stay, if the request does not name them. all_items: all items with their BOMs, sources, policies and costs, all orders, stock, MRP runs, schedules and simulations. Sites, units, calendars, work centers, stations, customers, vendors and settings stay. everything: all data. The planning settings go back to their defaults. Only the time zone stays. The value items for selected items does not work yet and gives 422."},
+            "stop_runs":{"type":"boolean","default":false,"description":"True also stops the runs in progress. False refuses the clear while there is one. A factory simulation that already calculates needs no stored order. So it goes on during a clear of orders without simulations. A stopped MRP run or schedule stores and publishes nothing, but its calculation can still work for a while. A new run of the same type then gives 409 until it ends."},
             "expected":counts("The value of goes from the preview. If the clear would now delete more of one name, the answer is 409 and nothing is deleted. Fewer rows are not a reason to refuse. Send all names."),
             "confirm":{"type":"boolean","default":false,"description":"False returns the preview and changes nothing. True deletes."}
         }),
@@ -87,7 +94,7 @@ pub(super) fn clear() -> Value {
         "runs":runs("Runs in progress that this clear stops, or that it stopped.")
     }));
     let mut post = write(
-        "Delete all items or everything, so that a user can start again.",
+        "Delete orders, all items or everything, so that a user can start again.",
         request(),
         answer,
     );

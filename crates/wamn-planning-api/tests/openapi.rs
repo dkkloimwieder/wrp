@@ -898,6 +898,11 @@ async fn clear_answers_match_the_document(pool: PgPool) -> Result<()> {
     };
     let clear = "/api/clear";
     api.post("/api/import", DEMO).await?;
+    let orders =
+        r#"{"clear":"orders","types":["sales","stock"],"simulations":false,"confirm":true}"#;
+    assert_eq!(api.post(clear, orders).await?["goes"]["stock"], 2);
+    api.call("POST", clear, r#"{"clear":"orders"}"#, 422)
+        .await?;
     let preview = api.post(clear, r#"{"clear":"everything"}"#).await?;
     let mut request = json!({"clear":"everything","confirm":true,"expected":preview["goes"]});
     request["expected"]["items"] = json!(1);

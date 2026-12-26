@@ -92,7 +92,17 @@ const BASE: &[&str] = &[
 ];
 
 /// Results of all MRP runs and schedules.
-const PLANS: &[&[&str]] = &[MRP_RESULTS, SCHEDULING_RESULTS, SCHEDULING_DETAILS];
+pub(super) const PLANS: &[&[&str]] = &[MRP_RESULTS, SCHEDULING_RESULTS, SCHEDULING_DETAILS];
+
+/// The groups that a clear of orders empties completely if the simulations go too.
+///
+/// The file `delete.sql` deletes the orders and the stock by rows.
+pub(super) const WITH_SIMULATIONS: &[&[&str]] = &[
+    MRP_RESULTS,
+    SCHEDULING_RESULTS,
+    SCHEDULING_DETAILS,
+    SIMULATIONS,
+];
 
 /// The groups of a clear of all items.
 pub(super) const WITH_ITEMS: &[&[&str]] = &[
@@ -124,6 +134,11 @@ pub(super) fn truncate(groups: &[&[&str]]) -> String {
     format!("TRUNCATE {}", groups.concat().join(", "))
 }
 
+/// Returns the statement for new statistics after a delete by rows.
+pub(super) fn analyze_orders() -> String {
+    format!("ANALYZE {}", [ORDERS, STOCK].concat().join(", "))
+}
+
 /// Returns the groups by name, for the test that no table is forgotten.
 #[cfg(feature = "test-util")]
 pub fn clear_groups() -> [(&'static str, Vec<&'static str>); 6] {
@@ -135,4 +150,21 @@ pub fn clear_groups() -> [(&'static str, Vec<&'static str>); 6] {
         ("items", ITEMS.to_vec()),
         ("base", BASE.to_vec()),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ORDERS, STOCK};
+
+    // A table that only the list has would stop each clear with an error of its key.
+    #[test]
+    fn a_clear_of_orders_deletes_the_rows_of_each_table() {
+        let sql = include_str!("delete.sql");
+        // These two follow their firm order.
+        let children = ["mrp_firm_planned_order_line", "mrp_firm_planned_order_load"];
+        for table in ORDERS.iter().chain(STOCK) {
+            let deletes = sql.contains(&format!("DELETE FROM {table} "));
+            assert_ne!(deletes, children.contains(table), "{table}");
+        }
+    }
 }

@@ -876,8 +876,26 @@ curl --fail-with-body -sS http://127.0.0.1:7820/api/clear \
 
 | `clear` | What goes | What stays |
 | --- | --- | --- |
+| `orders` | All orders of the named types, no matter who made them, also with receipts, shipments or production. Their receipts, production records, reservations and stock in process. | Items, stock on hand, simulations, all other orders and settings |
 | `all_items` | All items with their BOMs, sources, policies and costs. All orders, stock, MRP runs, schedules and simulations. | Sites, units, calendars, work centers, stations, customers, vendors and settings |
 | `everything` | All data. The planning settings go back to their defaults. | The time zone and the fixed rows of the migrations |
+
+The next request deletes all orders and keeps the items, the stock and the simulations.
+
+```bash
+curl --fail-with-body -sS http://127.0.0.1:7820/api/clear -H 'Content-Type: application/json' \
+  --data '{"clear":"orders","types":["sales","forecast","purchase","work","transfer","firm"],"confirm":true}'
+```
+
+- `types` names one or more of these six types. There is no word for all of them, so a forgotten field never makes a clear larger.
+- The seventh type `stock` deletes all stock and all lots, and not only the stock from the deleted orders. After it, an import of the same catalog brings the opening stock back.
+- `"simulations":true` also deletes all simulations. If they stay, their results and the numbers of their orders do not change.
+- A converted firm order goes with its purchase, work or transfer order. The type `firm` alone deletes the firm orders and keeps the orders that came from them.
+- Stock on hand stays also if it came from a receipt or a build of a deleted order.
+- A clear of orders is possible while a simulation calculates. The simulation goes on. A simulation that still reads its data refuses the clear.
+- A simulation with the stored orders cannot start after a conversion. Clear the orders that its error names, or let the run generate its orders.
+
+These rules are the same for each clear.
 
 - The answer has the numbers of rows that go and that stay. Send `goes` of the preview as `expected` with the confirmation. If the clear now finds more rows, the answer is 409 and nothing is deleted.
 - One transaction deletes. After an error, nothing is deleted.

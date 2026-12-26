@@ -12,12 +12,18 @@ mod factory;
 mod fake;
 #[path = "clear/locks.rs"]
 mod locks;
+#[path = "clear/orders.rs"]
+mod orders;
 #[path = "clear/reset.rs"]
 mod reset;
 #[path = "clear/runs.rs"]
 mod runs;
 #[path = "clear/schema.rs"]
 mod schema;
+#[path = "clear/simulations.rs"]
+mod simulations;
+#[path = "clear/story.rs"]
+mod story;
 
 use std::collections::BTreeMap;
 
@@ -112,8 +118,8 @@ async fn admit_simulation(pool: &PgPool) -> Result<RunHandle> {
     }
 }
 
-/// Stores a completed simulation with results for an item of the demo.
-async fn completed_simulation(pool: &PgPool) -> Result<()> {
+/// Returns rows of the demo for the foreign keys of a simulation result.
+async fn demo_keys(pool: &PgPool) -> Result<Keys> {
     let (item, site, work_center) = sqlx::query_as(
         "SELECT i.id, w.site_location_id, w.id FROM item i, work_center w
          ORDER BY i.number, w.number LIMIT 1",
@@ -125,20 +131,33 @@ async fn completed_simulation(pool: &PgPool) -> Result<()> {
         site,
         work_center,
     };
+    Ok(keys)
+}
+
+/// Stores a completed simulation with results for an item of the demo.
+async fn completed_simulation(pool: &PgPool) -> Result<()> {
+    let keys = demo_keys(pool).await?;
     let mut run = admit_simulation(pool).await?;
     run.finish(&result(keys), NO_WORK).await?;
     Ok(())
 }
 
-/// Loads the demo with orders of every step, two plans, a schedule and a simulation.
+/// Loads the demo with orders of every type and step, two plans, a schedule and a simulation.
 async fn filled(pool: &PgPool) -> Result<()> {
     demo(pool).await?;
     let run = plan(pool).await?["run_id"].clone();
     let firmed = post(pool, FIRM, json!({"run": run, "filters": {}}), 200).await?;
     assert_eq!(firmed["failed"], 0);
-    let converted = json!({"filters": {}, "limit": 4});
+    // Only the last purchase stays firm.
+    let converted = json!({"filters": {"release_date_to": "2026-01-17"}});
     let converted = post(pool, CONVERT, converted, 200).await?;
-    assert_eq!(converted["done"], 4);
+    assert_eq!(
+        (&converted["done"], &converted["failed"]),
+        (&json!(5), &json!(0))
+    );
+    sqlx::raw_sql(include_str!("clear/progress.sql"))
+        .execute(pool)
+        .await?;
     plan(pool).await?;
     schedule(pool).await?;
     completed_simulation(pool).await

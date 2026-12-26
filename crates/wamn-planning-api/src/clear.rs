@@ -67,10 +67,44 @@ enum Action {
     Everything,
 }
 
+/// A group of rows that a clear of orders can delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Type {
+    Sales,
+    Forecast,
+    Purchase,
+    Work,
+    Transfer,
+    Firm,
+    /// All stock and all lots, and not only those of the deleted orders.
+    Stock,
+}
+
+impl Type {
+    /// Adds all its rows to the temporary table `clear_order`.
+    fn select_all(self) -> &'static str {
+        match self {
+            Self::Sales => "INSERT INTO clear_order SELECT 'sales', id FROM sales_order",
+            Self::Forecast => "INSERT INTO clear_order SELECT 'forecast', id FROM demand_forecast",
+            Self::Purchase => "INSERT INTO clear_order SELECT 'purchase', id FROM purchase_order",
+            Self::Work => "INSERT INTO clear_order SELECT 'work', id FROM work_order",
+            Self::Transfer => "INSERT INTO clear_order SELECT 'transfer', id FROM transfer_order",
+            Self::Firm => "INSERT INTO clear_order SELECT 'firm', id FROM mrp_firm_planned_order",
+            // Stock has no selection of rows, so one row stands for all of it.
+            Self::Stock => "INSERT INTO clear_order VALUES ('stock', uuidv7())",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     clear: Action,
+    #[serde(default, deserialize_with = "present")]
+    types: Option<Vec<Type>>,
+    #[serde(default, deserialize_with = "present")]
+    simulations: Option<bool>,
     #[serde(default)]
     stop_runs: bool,
     #[serde(default, deserialize_with = "present")]
@@ -87,6 +121,10 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Opti
 /// What a clear deletes. Everything after the checks of a request works on this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Scope {
+    Orders {
+        types: BTreeSet<Type>,
+        simulations: bool,
+    },
     AllItems,
     Everything,
 }
@@ -100,10 +138,30 @@ impl Request {
             }
         }
         match self.clear {
+            Action::Orders => self.orders(),
+            Action::Items => Err(invalid("This clear is not available yet.")),
+            Action::AllItems | Action::Everything
+                if self.types.is_some() || self.simulations.is_some() =>
+            {
+                Err(invalid("types and simulations are only for orders."))
+            }
             Action::AllItems => Ok(Scope::AllItems),
             Action::Everything => Ok(Scope::Everything),
-            Action::Orders | Action::Items => Err(invalid("This clear is not available yet.")),
         }
+    }
+
+    fn orders(&self) -> Result<Scope, Error> {
+        let types = self
+            .types
+            .as_ref()
+            .ok_or_else(|| invalid("Name the order types."))?;
+        if types.is_empty() {
+            return Err(Error::bad_request());
+        }
+        Ok(Scope::Orders {
+            types: types.iter().copied().collect(),
+            simulations: self.simulations.unwrap_or(false),
+        })
     }
 }
 
@@ -119,6 +177,7 @@ impl Scope {
     /// Whether the simulations go too.
     fn simulations(&self) -> bool {
         match self {
+            Self::Orders { simulations, .. } => *simulations,
             Self::AllItems | Self::Everything => true,
         }
     }
@@ -144,6 +203,10 @@ impl Extent {
     async fn read(db: &mut PgConnection, scope: &Scope) -> Result<Self, Error> {
         let mut stays = totals(db).await?;
         let mut goes = match scope {
+            Scope::Orders { types, simulations } => {
+                select(db, types).await?;
+                order_counts(db, &stays, *simulations).await?
+            }
             Scope::AllItems | Scope::Everything => stays.clone(),
         };
         if *scope == Scope::AllItems {
@@ -169,6 +232,44 @@ async fn totals(db: &mut PgConnection) -> Result<Counts, Error> {
         .fetch_all(db)
         .await?;
     Ok(counts.into_iter().collect())
+}
+
+/// Fills the temporary tables with everything that goes. They end with the transaction.
+async fn select(db: &mut PgConnection, types: &BTreeSet<Type>) -> sqlx::Result<()> {
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE clear_order (type text, id uuid, PRIMARY KEY (type, id)) ON COMMIT DROP",
+    )
+    .execute(&mut *db)
+    .await?;
+    for order_type in types {
+        sqlx::raw_sql(order_type.select_all())
+            .execute(&mut *db)
+            .await?;
+    }
+    sqlx::raw_sql(include_str!("clear/select.sql"))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Counts the selected orders and the plans, which always go.
+async fn order_counts(
+    db: &mut PgConnection,
+    totals: &Counts,
+    simulations: bool,
+) -> sqlx::Result<Counts> {
+    // The name of a temporary table means another table in the next request.
+    let selected: Vec<(String, i64)> = sqlx::query_as(include_str!("clear/count.sql"))
+        .persistent(false)
+        .fetch_all(db)
+        .await?;
+    let mut goes: Counts = totals.keys().map(|name| (name.clone(), 0)).collect();
+    goes.extend(selected);
+    let runs = ["mrp_runs", "schedules"].into_iter();
+    for name in runs.chain(simulations.then_some("simulations")) {
+        goes.insert(name.to_owned(), totals[name]);
+    }
+    Ok(goes)
 }
 
 pub(crate) async fn post(
@@ -256,6 +357,15 @@ async fn clear(
     }
     delete(&mut tx, scope).await?;
     tx.commit().await?;
+    if matches!(scope, Scope::Orders { .. }) {
+        // The deleted rows are still in the statistics of the next query.
+        if let Err(error) = sqlx::query(AssertSqlSafe(tables::analyze_orders()))
+            .execute(pool)
+            .await
+        {
+            eprintln!("ANALYZE failed after a clear: {error}");
+        }
+    }
     Ok(extent.answer(true, &runs))
 }
 
@@ -300,6 +410,7 @@ async fn lock(db: &mut PgConnection, scope: &Scope) -> sqlx::Result<()> {
         locks.push("LOCK TABLE sim_run IN ACCESS EXCLUSIVE MODE");
     }
     match scope {
+        Scope::Orders { .. } => {}
         // The calculation of the standard costs takes this table first.
         Scope::AllItems | Scope::Everything => {
             locks.push("LOCK TABLE item_source IN ACCESS EXCLUSIVE MODE");
@@ -313,6 +424,12 @@ async fn lock(db: &mut PgConnection, scope: &Scope) -> sqlx::Result<()> {
 
 async fn delete(db: &mut PgConnection, scope: &Scope) -> sqlx::Result<()> {
     let groups = match scope {
+        Scope::Orders {
+            simulations: false, ..
+        } => tables::PLANS,
+        Scope::Orders {
+            simulations: true, ..
+        } => tables::WITH_SIMULATIONS,
         Scope::AllItems => tables::WITH_ITEMS,
         Scope::Everything => tables::EVERYTHING,
     };
@@ -323,10 +440,11 @@ async fn delete(db: &mut PgConnection, scope: &Scope) -> sqlx::Result<()> {
     for sql in ["DELETE FROM sched_run", "DELETE FROM mrp_run"] {
         sqlx::query(sql).execute(&mut *db).await?;
     }
-    if *scope == Scope::Everything {
-        sqlx::raw_sql(include_str!("clear/reset.sql"))
-            .execute(db)
-            .await?;
-    }
+    let rest = match scope {
+        Scope::Orders { .. } => include_str!("clear/delete.sql"),
+        Scope::AllItems => return Ok(()),
+        Scope::Everything => include_str!("clear/reset.sql"),
+    };
+    sqlx::raw_sql(rest).execute(db).await?;
     Ok(())
 }
