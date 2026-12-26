@@ -1,8 +1,8 @@
-//! Average daily demand of each item, for the item settings in days.
+//! The need that sales give each item and its parts, and the average demand of a day.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mrp_core::{ExtKey, NodeKey};
+use mrp_core::{ExtKey, NodeKey, PlanningSnapshot};
 use rust_decimal::{Decimal, RoundingStrategy};
 
 use crate::input::PlanningInputs;
@@ -27,15 +27,15 @@ pub struct AverageDemand {
     fractional: BTreeSet<ExtKey>,
 }
 
-/// Units that one item and site needs in all simulated days.
-#[derive(Debug, Clone, Default)]
-struct Need {
+/// Units that one item and site needs in some days.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Need {
     /// Units of the common pool. Safety stock and reorder points belong to it.
-    common: Decimal,
+    pub common: Decimal,
     /// Units of all other pools. Only the parts of the item count them.
-    other: Decimal,
+    pub other: Decimal,
     /// Whether another pool has a sale on any date.
-    other_pool: bool,
+    pub other_pool: bool,
 }
 
 pub(crate) fn in_range(value: Option<Decimal>) -> Result<Decimal, SimError> {
@@ -54,11 +54,208 @@ pub(crate) fn round_up(value: Decimal) -> Decimal {
 }
 
 impl Need {
-    fn add(&mut self, common: Decimal, other: Decimal) -> Result<(), SimError> {
+    /// Adds units of the common pool and of all other pools.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a sum is too large.
+    pub fn add(&mut self, common: Decimal, other: Decimal) -> Result<(), SimError> {
         self.common = in_range(self.common.checked_add(common))?;
         self.other = in_range(self.other.checked_add(other))?;
         Ok(())
     }
+
+    fn is_empty(&self) -> bool {
+        self.common.is_zero() && self.other.is_zero() && !self.other_pool
+    }
+}
+
+/// How an item passes its need on.
+#[derive(Debug, Clone)]
+enum Passes {
+    /// To nobody, because a vendor sends the item or nobody does.
+    Nothing,
+    /// To the sending site.
+    Origin(usize),
+    /// To the parts of the started units.
+    Parts {
+        /// Good units of 100 started units.
+        yield_pct: Decimal,
+        parts: Vec<PartNeed>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PartNeed {
+    position: usize,
+    /// Units for one started unit, with the allowance.
+    quantity: Decimal,
+    /// Whether the part keeps the pool of its parent.
+    isolated: bool,
+}
+
+/// How the need of each item reaches its parts.
+///
+/// The preferred source of each item passes its need on, with the stored yield and allowance.
+/// A phantom gets no need, because its parts belong to its parent.
+#[derive(Debug, Clone, Default)]
+pub struct NeedPaths {
+    /// Every item comes before its parts.
+    nodes: Vec<NodeKey>,
+    positions: BTreeMap<NodeKey, usize>,
+    passes: Vec<Passes>,
+}
+
+impl NeedPaths {
+    /// Builds the paths of the stored data.
+    #[must_use]
+    pub fn new(snapshot: &PlanningSnapshot, context: &ItemContext) -> Self {
+        let isolated = snapshot.policies.iter().filter(|row| row.pool_isolated);
+        let isolated: BTreeSet<_> = isolated
+            .map(|row| (&row.item_id, &row.site_location_id))
+            .collect();
+        let mut paths = Self::default();
+        for (node, _) in context.supplies() {
+            paths.position_of(node);
+        }
+        for (position, (_, supply)) in context.supplies().iter().enumerate() {
+            let passes = match supply {
+                Supply::Buy => Passes::Nothing,
+                Supply::Transfer { origin } => Passes::Origin(paths.position_of(origin)),
+                Supply::Make { yield_pct, parts } => {
+                    let parts = parts.iter().map(|(part, quantity)| PartNeed {
+                        position: paths.position_of(part),
+                        quantity: *quantity,
+                        isolated: isolated.contains(&(&part.item_id, &part.site_location_id)),
+                    });
+                    Passes::Parts {
+                        yield_pct: *yield_pct,
+                        parts: parts.collect(),
+                    }
+                }
+            };
+            paths.passes[position] = passes;
+        }
+        paths
+    }
+
+    // An item without a source comes after all others, so it is never before its parents.
+    fn position_of(&mut self, node: &NodeKey) -> usize {
+        if let Some(position) = self.positions.get(node) {
+            return *position;
+        }
+        let position = self.nodes.len();
+        self.nodes.push(node.clone());
+        self.positions.insert(node.clone(), position);
+        self.passes.push(Passes::Nothing);
+        position
+    }
+
+    /// Returns the items at their sites. Every item comes before its parts.
+    #[must_use]
+    pub fn nodes(&self) -> &[NodeKey] {
+        &self.nodes
+    }
+
+    /// Returns the position of an item in [Self::nodes].
+    ///
+    /// Absent means that it has no source and that no BOM uses it.
+    #[must_use]
+    pub fn position(&self, node: &NodeKey) -> Option<usize> {
+        self.positions.get(node).copied()
+    }
+
+    /// Returns the positions that get a need from the item at this position.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the position is not in [Self::nodes].
+    pub fn uses(&self, position: usize) -> impl Iterator<Item = usize> {
+        let (origin, parts) = match &self.passes[position] {
+            Passes::Nothing => (None, &[][..]),
+            Passes::Origin(origin) => (Some(*origin), &[][..]),
+            Passes::Parts { parts, .. } => (None, parts.as_slice()),
+        };
+        origin
+            .into_iter()
+            .chain(parts.iter().map(|part| part.position))
+    }
+
+    /// Adds the need of each item to its parts, down through all levels.
+    ///
+    /// Give one need for each entry of [Self::nodes], with the sales only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a quantity is too large.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of needs is wrong.
+    pub fn pass_on(&self, needs: &mut [Need]) -> Result<(), SimError> {
+        assert_eq!(
+            needs.len(),
+            self.nodes.len(),
+            "each item must have one entry for its need"
+        );
+        for (position, passes) in self.passes.iter().enumerate() {
+            let need = &needs[position];
+            if need.is_empty() {
+                continue;
+            }
+            match passes {
+                Passes::Nothing => {}
+                // A transfer keeps the pool.
+                Passes::Origin(origin) => {
+                    let need = need.clone();
+                    let from = &mut needs[*origin];
+                    from.add(need.common, need.other)?;
+                    from.other_pool |= need.other_pool;
+                }
+                Passes::Parts { yield_pct, parts } => {
+                    let common = started(need.common, *yield_pct)?;
+                    let other = started(need.other, *yield_pct)?;
+                    let other_pool = need.other_pool;
+                    for part in parts {
+                        let common = in_range(common.checked_mul(part.quantity))?;
+                        let other = in_range(other.checked_mul(part.quantity))?;
+                        let used = &mut needs[part.position];
+                        // Only an isolated part keeps the pool of its parent.
+                        if part.isolated {
+                            used.add(common, other)?;
+                            used.other_pool |= other_pool;
+                        } else {
+                            used.add(in_range(common.checked_add(other))?, Decimal::ZERO)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the units that start for good units of the item at this position.
+    ///
+    /// A purchase and a transfer start as many units as they give.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the quantity is too large.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the position is not in [Self::nodes].
+    pub fn started(&self, position: usize, good: Decimal) -> Result<Decimal, SimError> {
+        match &self.passes[position] {
+            Passes::Parts { yield_pct, .. } => started(good, *yield_pct),
+            Passes::Nothing | Passes::Origin(_) => Ok(good),
+        }
+    }
+}
+
+fn started(good: Decimal, yield_pct: Decimal) -> Result<Decimal, SimError> {
+    let started = good.checked_mul(Decimal::ONE_HUNDRED);
+    in_range(started.and_then(|units| units.checked_div(yield_pct)))
 }
 
 impl AverageDemand {
@@ -126,10 +323,6 @@ pub fn average_demand(
         item_id: item.clone(),
         site_location_id: site.clone(),
     };
-    let isolated = snapshot.policies.iter().filter(|row| row.pool_isolated);
-    let isolated: BTreeSet<_> = isolated
-        .map(|row| (&row.item_id, &row.site_location_id))
-        .collect();
     let end = settings.end_date();
     let mut fractional = context.fractional().clone();
     let mut places = BTreeMap::<_, Need>::new();
@@ -152,38 +345,19 @@ pub fn average_demand(
             need.add(Decimal::ZERO, sale.quantity)?;
         }
     }
-    for (node, supply) in context.supplies() {
-        let Some(need) = places.get(node).cloned() else {
-            continue;
-        };
-        match supply {
-            Supply::Buy => {}
-            // A transfer keeps the pool.
-            Supply::Transfer { origin } => {
-                let from = places.entry(origin.clone()).or_default();
-                from.add(need.common, need.other)?;
-                from.other_pool |= need.other_pool;
-            }
-            Supply::Make { yield_pct, parts } => {
-                for (part, quantity) in parts {
-                    let units = |need: Decimal| {
-                        let started = need.checked_mul(Decimal::ONE_HUNDRED);
-                        let started = started.and_then(|units| units.checked_div(*yield_pct));
-                        in_range(started.and_then(|units| units.checked_mul(*quantity)))
-                    };
-                    let (common, other) = (units(need.common)?, units(need.other)?);
-                    let used = places.entry(part.clone()).or_default();
-                    // Only an isolated part keeps the pool of its parent.
-                    if isolated.contains(&(&part.item_id, &part.site_location_id)) {
-                        used.add(common, other)?;
-                        used.other_pool |= need.other_pool;
-                    } else {
-                        used.add(in_range(common.checked_add(other))?, Decimal::ZERO)?;
-                    }
-                }
-            }
+    let paths = NeedPaths::new(snapshot, context);
+    let mut needs = vec![Need::default(); paths.nodes().len()];
+    // An item without a source keeps only the need of its sales.
+    places.retain(|node, need| match paths.position(node) {
+        Some(position) => {
+            needs[position] = std::mem::take(need);
+            false
         }
-    }
+        None => true,
+    });
+    paths.pass_on(&mut needs)?;
+    let needs = paths.nodes().iter().cloned().zip(needs);
+    places.extend(needs.filter(|(_, need)| !need.is_empty()));
     for item in snapshot.whole_items() {
         fractional.remove(item);
     }

@@ -6,7 +6,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use chrono::Days;
 use cost_core::StandardCosts;
 use mrp_core::lot_sizing::{self, StartQty};
 use mrp_core::pooling::OnlyMade;
@@ -26,12 +25,11 @@ use crate::settings::{
     ByGroup, Change, CombineDays, ItemChanges, ItemGroup, ItemSettings, PlanningChoice, Policy,
     RunSettings,
 };
+use crate::warm_up::own_days;
 use crate::{SimError, error};
 
 /// Days of an order for an item without a period.
 const DEFAULT_PERIOD: u32 = 7;
-/// Days of the run whose orders show the longest lead time.
-const LEAD_TIME_DAYS: u64 = 7;
 /// Names in one message.
 const SHOWN: usize = 10;
 
@@ -156,7 +154,9 @@ impl ItemContext {
         &self.supplies
     }
 
-    pub(crate) fn fractional(&self) -> &BTreeSet<ExtKey> {
+    /// Returns the items that a BOM uses in parts of a unit, without the allowance.
+    #[must_use]
+    pub fn fractional(&self) -> &BTreeSet<ExtKey> {
         &self.fractional
     }
 
@@ -697,15 +697,8 @@ fn purchases(
         let Some(source) = id.and_then(|id| sources.get(id).copied()) else {
             continue;
         };
-        let route = calendars.for_source(source)?;
-        let mut lead_days = 0;
-        for days in 0..LEAD_TIME_DAYS {
-            let day = snapshot.snapshot_date.checked_add_days(Days::new(days));
-            let day = day.ok_or_else(|| error::outside_clock("the first week"))?;
-            let order = route.forward(day, row.gr_processing_days)?;
-            let days = (order.available_date - day).num_days();
-            lead_days = lead_days.max(u64::try_from(days).unwrap_or(0));
-        }
+        let processing = row.gr_processing_days;
+        let lead_days = own_days(&calendars, source, processing, snapshot.snapshot_date)?;
         let source = source.clone();
         found.insert(node, Purchase { source, lead_days });
     }

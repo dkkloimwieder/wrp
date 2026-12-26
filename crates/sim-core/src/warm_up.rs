@@ -2,14 +2,44 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::{Days, NaiveDate};
 use cost_core::preferred_sources;
 use mrp_core::schedule::CalendarIndex;
-use mrp_core::{NodeKey, PlanningSnapshot, SourceType, graph};
+use mrp_core::{ItemSource, NodeKey, PlanningSnapshot, SourceType, graph};
 
-use crate::SimError;
+use crate::{SimError, error};
 
 /// Fewest warm-up days of a run that does not name them.
 pub const LEAST_DAYS: u32 = 120;
+/// Days of the run whose orders show the longest lead time.
+const LEAD_TIME_DAYS: u64 = 7;
+
+/// Returns the calendar days until an order of one source gives usable units.
+///
+/// The days have goods processing in them, and the parts of the item are ready. The answer
+/// is the longest time of an order on each of the seven days from `first`, so a weekend
+/// counts. A make source uses its stored lead time and no estimate from its hours.
+///
+/// # Errors
+///
+/// Returns an error for a source without a calendar and for a date outside the numbers.
+pub fn own_days(
+    calendars: &CalendarIndex<'_>,
+    source: &ItemSource,
+    processing_days: u32,
+    first: NaiveDate,
+) -> Result<u64, SimError> {
+    let route = calendars.for_source(source)?;
+    let mut longest = 0;
+    for days in 0..LEAD_TIME_DAYS {
+        let day = first.checked_add_days(Days::new(days));
+        let day = day.ok_or_else(|| error::outside_clock("the first week"))?;
+        let order = route.forward(day, processing_days)?;
+        let days = (order.available_date - day).num_days();
+        longest = longest.max(u64::try_from(days).unwrap_or(0));
+    }
+    Ok(longest)
+}
 
 /// Returns the calendar days until an order for a sold item gives usable units.
 ///
