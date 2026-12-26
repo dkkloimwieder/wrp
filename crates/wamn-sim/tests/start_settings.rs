@@ -229,22 +229,19 @@ fn values_that_do_not_belong_to_the_choice_are_faults() {
     );
     assert_eq!(
         faults(json!({
-            "orders_from": "data_set", "stock_from": "data_set",
-            "orders_data_set": {"id": "x"}, "stock_data_set": {"id": "x"}
+            "orders_from": "data_set", "stock_from": "live", "stock_data_set": {"id": "x"}
         })),
         [
-            "orders_from data_set is not built yet",
-            "orders_data_set is not built yet",
-            "stock_from data_set is not built yet",
-            "stock_data_set is not built yet",
+            "orders_data_set is required with orders_from data_set",
+            "stock_data_set is possible only with stock_from data_set",
         ]
     );
     assert_eq!(
         faults(json!({"start_preset": "best", "orders_from": "erp", "stock_from": 5})),
         [
             "start_preset must be one of: steady, seasonal, demo",
-            "orders_from must be one of: live, generated",
-            "stock_from must be one of: live, generated, none",
+            "orders_from must be one of: live, generated, data_set",
+            "stock_from must be one of: live, generated, data_set, none",
         ]
     );
 }

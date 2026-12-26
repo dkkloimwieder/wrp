@@ -15,13 +15,13 @@ use sim_core::matrix::matrix;
 use sim_core::registry::{self, Place, SETTINGS, ValueType};
 use sim_core::settings::{
     CombineDays, Condition, DEFAULT_SCHEDULE_DAYS, EQUAL_VARIANT, EventKey, FaultCode,
-    LOW_ABOVE_HIGH, MAX_POLICIES, ReleasedWorkDates, RunSettings, SettingFault, StartPreset,
-    StockFrom, too_many_cases,
+    LOW_ABOVE_HIGH, MAX_POLICIES, OrdersFrom, ReleasedWorkDates, RunSettings, SettingFault,
+    StartPreset, StockFrom, too_many_cases,
 };
 use sqlx::{PgConnection, PgPool};
 
 use crate::change::{self, decimal, read_change};
-use crate::{Error, Vary, error, start_choice, vary, warm_up};
+use crate::{Error, UsedDataSet, Vary, error, start_choice, start_read, vary, warm_up};
 
 /// Most characters of a note.
 const MAX_NOTE: usize = 500;
@@ -80,6 +80,8 @@ pub struct CompleteSettings {
     pub from_default: Vec<Vec<&'static str>>,
     /// Fields of the start that the user left out and whose default depends on another value.
     pub start_from_default: Vec<&'static str>,
+    /// The data sets that the run uses, with their names at the start.
+    pub data_sets: Vec<UsedDataSet>,
     /// The planning time zone. The start data must have the same one.
     pub timezone: String,
 }
@@ -100,8 +102,6 @@ enum Shape {
     Flag,
     CombineDays,
     OneOf(&'static [&'static str]),
-    /// One of these names, or the name of a choice that is not built yet.
-    From(&'static [&'static str]),
     Object(&'static [Field]),
     /// An object with every setting of a place in the registry.
     Settings(Place),
@@ -174,9 +174,7 @@ const EVENT_VARIANTS: &[Field] = &[
     optional("station_stops", STOPS),
 ];
 
-/// A choice of the orders and the stock that comes later.
-const DATA_SET: &str = "data_set";
-const NOT_BUILT: &str = "is not built yet";
+const DATA_SET: Shape = Shape::Object(&[required("id", Shape::Text)]);
 
 /// The old choice of the items with a stock history. Every run now has all items.
 const STOCK_ITEMS: &str = "stock_items";
@@ -230,12 +228,18 @@ const RUN: &[Field] = &[
         "start_preset",
         Shape::OneOf(&["steady", "seasonal", "demo"]),
     ),
-    optional("orders_from", Shape::From(&["live", "generated"])),
+    optional(
+        "orders_from",
+        Shape::OneOf(&["live", "generated", "data_set"]),
+    ),
     optional("generated_orders", Shape::Settings(Place::GeneratedOrders)),
-    optional("orders_data_set", Shape::Replaced(NOT_BUILT)),
-    optional("stock_from", Shape::From(&["live", "generated", "none"])),
+    optional("orders_data_set", DATA_SET),
+    optional(
+        "stock_from",
+        Shape::OneOf(&["live", "generated", "data_set", "none"]),
+    ),
     optional("generated_stock", Shape::Settings(Place::GeneratedStock)),
-    optional("stock_data_set", Shape::Replaced(NOT_BUILT)),
+    optional("stock_data_set", DATA_SET),
     required("policies", Shape::List(&Shape::Object(POLICY))),
     optional(
         "conditions",
@@ -529,11 +533,6 @@ fn read_value(value: &Value, shape: &Shape, path: &str, found: &mut Found) -> Va
             return value.clone();
         }
         Shape::OneOf(names) => format!("must be one of: {}", names.join(", ")),
-        Shape::From(names) if text.is_some_and(|text| names.contains(&text)) => {
-            return value.clone();
-        }
-        Shape::From(_) if text == Some(DATA_SET) => format!("{DATA_SET} {NOT_BUILT}"),
-        Shape::From(names) => format!("must be one of: {}", names.join(", ")),
         Shape::CombineDays if text == Some("item") => return value.clone(),
         Shape::CombineDays if value.as_i64().is_some_and(|n| (0..=DAYS).contains(&n)) => {
             return value.clone();
@@ -602,7 +601,7 @@ fn placeholder(shape: &Shape) -> Value {
         Shape::Whole(..) => json!(0),
         Shape::Flag => json!(false),
         Shape::CombineDays => json!("item"),
-        Shape::OneOf(names) | Shape::From(names) => json!(names[0]),
+        Shape::OneOf(names) => json!(names[0]),
         Shape::Settings(_) => json!({}),
         Shape::List(_) => json!([]),
         Shape::Any | Shape::Replaced(_) | Shape::Ignored => Value::Null,
@@ -628,9 +627,11 @@ pub async fn complete_settings(
     pool: &PgPool,
     settings: SimulationSettings,
 ) -> Result<CompleteSettings, Error> {
-    let mut db = pool.acquire().await?;
-    let mut prepared = complete(&mut db, settings).await?;
-    prepared.fill_warm_up(&mut db).await?;
+    let mut settings = settings;
+    let mut read = start_read::begin(pool, &mut settings.run).await?;
+    let mut prepared = complete(&mut read.tx, settings).await?;
+    prepared.fill_warm_up(&mut read.tx).await?;
+    prepared.settings.data_sets = read.sets;
     Ok(prepared.settings)
 }
 
@@ -668,7 +669,7 @@ impl Prepared {
         // Generated stock covers the first weeks. The run cannot know that of another stock.
         let first_sale = match run.effective_stock_from() {
             StockFrom::Generated => 0,
-            StockFrom::Live | StockFrom::None => run.warm_up_days,
+            StockFrom::Live | StockFrom::DataSet | StockFrom::None => run.warm_up_days,
         };
         if let Some(orders) = &mut run.generated_orders {
             orders.min_days.get_or_insert(first_sale);
@@ -703,6 +704,9 @@ pub(crate) async fn complete(
         warm_up_omitted,
         start_from_default,
     } = settings;
+    // The orders and the stock of one day are the real state, so its first days count too.
+    let is_state = run.orders_from == OrdersFrom::DataSet
+        && matches!(run.stock_from, Some(StockFrom::Live | StockFrom::DataSet));
     if warm_up_omitted {
         // Only the start data gives the number.
         run.warm_up_days = 0;
@@ -753,9 +757,10 @@ pub(crate) async fn complete(
             from_default: expanded.from_default,
             start_from_default,
             run,
+            data_sets: Vec::new(),
             timezone,
         },
-        warm_up_omitted,
+        warm_up_omitted: warm_up_omitted && !is_state,
         origins,
         warnings: expanded.warnings,
     })
@@ -799,11 +804,7 @@ pub(crate) fn document(settings: &CompleteSettings) -> Result<Value, Error> {
     document["generated_from"] = json!(settings.generated_from);
     document["from_default"] = json!(settings.from_default);
     document["start_from_default"] = json!(settings.start_from_default);
-    // Nobody can choose a data set yet. The document has the form that it keeps.
-    for name in ["orders_data_set", "stock_data_set"] {
-        document[name] = Value::Null;
-    }
-    document["data_sets"] = json!([]);
+    document["data_sets"] = json!(settings.data_sets);
     document["note"] = json!(settings.note);
     document["timezone"] = json!(settings.timezone);
     document["counted_from"] = json!(run.counted_from());
@@ -846,6 +847,7 @@ mod tests {
             generated_from: None,
             from_default: vec![Vec::new()],
             start_from_default: Vec::new(),
+            data_sets: Vec::new(),
             timezone: "UTC".into(),
         };
         let stored = document(&settings).unwrap();

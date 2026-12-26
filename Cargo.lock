@@ -2194,6 +2194,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "uuid",
+ "wamn-import",
  "wamn-mrp",
  "wamn-sched",
  "wamn-sim",

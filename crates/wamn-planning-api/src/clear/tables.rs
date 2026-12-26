@@ -3,37 +3,9 @@
 //! A new table with orders, stock, items or results belongs into one of these lists. A test
 //! compares them with the database and fails for a table without a place.
 
+use wamn_import::tables::{ORDERS, STOCK};
+
 use crate::tables::{MRP_RESULTS, SCHEDULING_DETAILS, SCHEDULING_RESULTS};
-
-/// Orders of all types with everything that names only them.
-const ORDERS: &[&str] = &[
-    "allocation",
-    "allocation_line",
-    "receipt",
-    "receipt_line",
-    "production_execution",
-    "production_execution_operation",
-    "sales_order",
-    "sales_order_line",
-    "sales_order_line_release",
-    "demand_forecast",
-    "purchase_order",
-    "purchase_order_line",
-    "purchase_order_line_release",
-    "transfer_order",
-    "transfer_order_line",
-    "mrp_firm_planned_order",
-    "mrp_firm_planned_order_line",
-    "mrp_firm_planned_order_load",
-    "work_order",
-    "work_order_operation",
-    "work_order_operation_line",
-    "sched_work_order_operation_policy",
-    "sched_work_order_operation_resource_req",
-    "sched_work_order_operation_req_capability",
-];
-
-const STOCK: &[&str] = &["inventory", "lot"];
 
 /// Each table with results of a simulation, and its header.
 const SIMULATIONS: &[&str] = &[
@@ -48,6 +20,9 @@ const SIMULATIONS: &[&str] = &[
     "sim_item_daily",
     "sim_center_daily",
 ];
+
+/// Uploaded orders and stock. They have only business numbers, so a clear of items keeps them.
+const DATA_SETS: &[&str] = &["sim_data_set"];
 
 const ITEMS: &[&str] = &[
     "item_source",
@@ -127,6 +102,7 @@ pub(super) const EVERYTHING: &[&[&str]] = &[
     SIMULATIONS,
     ITEMS,
     BASE,
+    DATA_SETS,
 ];
 
 /// Returns the statement that empties all tables of these groups at once.
@@ -143,7 +119,7 @@ pub(super) fn analyze_rows() -> String {
 
 /// Returns the groups by name, for the test that no table is forgotten.
 #[cfg(feature = "test-util")]
-pub fn clear_groups() -> [(&'static str, Vec<&'static str>); 6] {
+pub fn clear_groups() -> [(&'static str, Vec<&'static str>); 7] {
     [
         ("plans", PLANS.concat()),
         ("orders", ORDERS.to_vec()),
@@ -151,6 +127,7 @@ pub fn clear_groups() -> [(&'static str, Vec<&'static str>); 6] {
         ("simulations", SIMULATIONS.to_vec()),
         ("items", ITEMS.to_vec()),
         ("base", BASE.to_vec()),
+        ("data sets", DATA_SETS.to_vec()),
     ]
 }
 

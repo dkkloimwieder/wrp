@@ -6,8 +6,9 @@ use chrono::NaiveDate;
 use mrp_core::{ExtKey, NodeKey};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Serialize, Serializer};
-use sim_core::settings::{GeneratedOrders, GeneratedStock, OrdersFrom, RunSettings, StockFrom};
+use sim_core::settings::{GeneratedOrders, GeneratedStock, OrdersFrom, StockFrom};
 
+use crate::CompleteSettings;
 use crate::generate::load::CenterLoad;
 use crate::generate::stock::items_without_stock;
 use crate::given;
@@ -16,6 +17,15 @@ use crate::start::{Measured, ReadStart};
 /// One part of this number of items has the largest volume.
 const TOP_ITEMS: usize = 5;
 
+/// The identifier and the name of a data set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DataSetName {
+    /// Identifier for the settings.
+    pub id: String,
+    /// Name at the start.
+    pub name: String,
+}
+
 /// The sales orders of a run. The numbers are absent while an error prevents them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckedOrders {
@@ -23,8 +33,8 @@ pub struct CheckedOrders {
     pub from: OrdersFrom,
     /// The values of the generator. Absent for live orders.
     pub values: Option<GeneratedOrders>,
-    /// The data set. Always absent, because data sets are not built yet.
-    pub data_set: Option<String>,
+    /// The data set, if it comes from one.
+    pub data_set: Option<DataSetName>,
     /// Sales lines and releases that the run reads.
     pub rows: Option<usize>,
     /// Sites with a sale.
@@ -106,8 +116,8 @@ pub struct CheckedForecasts {
     pub from: &'static str,
     /// The values of a generator. Always absent, because no generator makes forecasts yet.
     pub values: Option<String>,
-    /// The data set. Always absent, because data sets are not built yet.
-    pub data_set: Option<String>,
+    /// The data set, if it comes from one.
+    pub data_set: Option<DataSetName>,
     /// Forecast rows of the scenarios that the policies use.
     pub rows: Option<usize>,
     /// The first date.
@@ -123,8 +133,8 @@ pub struct CheckedStock {
     pub from: StockFrom,
     /// The values of the generator. Absent for another stock.
     pub values: Option<GeneratedStock>,
-    /// The data set. Always absent, because data sets are not built yet.
-    pub data_set: Option<String>,
+    /// The data set, if it comes from one.
+    pub data_set: Option<DataSetName>,
     /// Items at a site and in a demand pool with units.
     pub rows: Option<usize>,
     /// Items with units. An item counts once for each site.
@@ -166,12 +176,21 @@ struct Sale<'a> {
 
 impl StartAnswer {
     /// Returns the choices without a number.
-    pub(crate) fn new(run: &RunSettings) -> Self {
+    pub(crate) fn new(settings: &CompleteSettings) -> Self {
+        let run = &settings.run;
+        let set = |purpose| {
+            let mut sets = settings.data_sets.iter();
+            let set = sets.find(|set| set.purpose == purpose)?;
+            Some(DataSetName {
+                id: set.id.clone(),
+                name: set.name.clone(),
+            })
+        };
         Self {
             orders: CheckedOrders {
                 from: run.orders_from,
                 values: run.generated_orders.clone(),
-                data_set: None,
+                data_set: set("orders"),
                 rows: None,
                 sites: None,
                 orders: None,
@@ -191,9 +210,10 @@ impl StartAnswer {
                 from: match run.orders_from {
                     OrdersFrom::Live => "live",
                     OrdersFrom::Generated => "none",
+                    OrdersFrom::DataSet => "data_set",
                 },
                 values: None,
-                data_set: None,
+                data_set: set("orders"),
                 rows: None,
                 first_date: None,
                 last_date: None,
@@ -201,7 +221,7 @@ impl StartAnswer {
             stock: CheckedStock {
                 from: run.effective_stock_from(),
                 values: run.generated_stock.clone(),
-                data_set: None,
+                data_set: set("stock"),
                 rows: None,
                 items: None,
                 items_without_stock: None,

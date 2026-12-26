@@ -865,12 +865,13 @@ pub const SETTINGS: &[Setting] = &[
         choices: Some(&[
             choice(OrdersFrom::Live.name(), "Orders of the database"),
             choice(OrdersFrom::Generated.name(), "Generated orders"),
+            choice(OrdersFrom::DataSet.name(), "Orders of a data set"),
         ]),
         default: DefaultValue::Text(OrdersFrom::Live.name()),
         ..of_run(
             "orders_from",
             "Source of the orders",
-            "Where all orders come from: sales, forecasts, purchases, work orders, transfers and firm orders. Generated orders exist only in the run, and the run leaves out all orders of the database.",
+            "Where all orders come from: sales, forecasts, purchases, work orders, transfers and firm orders. Generated and uploaded orders exist only in the run, and the run leaves out all orders of the database.",
         )
     },
     Setting {
@@ -878,12 +879,13 @@ pub const SETTINGS: &[Setting] = &[
         choices: Some(&[
             choice(StockFrom::Live.name(), "Stock of the database"),
             choice(StockFrom::Generated.name(), "Generated stock"),
+            choice(StockFrom::DataSet.name(), "Stock of a data set"),
             choice(StockFrom::None.name(), "No stock"),
         ]),
         ..of_run(
             "stock_from",
             "Opening stock",
-            "Where the units on hand at the start come from. Without a value, live orders have the stock of the database and generated orders have generated stock.",
+            "Where the units on hand at the start come from. Without a value, live orders have the stock of the database, orders of a data set have its stock if it has some, and all others have generated stock.",
         )
     },
     orders(

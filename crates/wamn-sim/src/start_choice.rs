@@ -85,12 +85,18 @@ impl Request<'_> {
         // A wrong source of the orders does not tell which stock belongs to it.
         let unknown_stock = self.fields.get("stock_from").is_none() && self.is_wrong("orders_from");
         if self.fields.get("stock_from").is_none() {
-            let stock = if orders {
-                StockFrom::Generated
-            } else {
-                StockFrom::Live
+            let is_given = |name: &str| self.fields.contains_key(name);
+            let stock = match self.text("orders_from") {
+                // Without an object, the start knows whether the set has stock.
+                Some("data_set") if is_given("generated_stock") => Some(StockFrom::Generated),
+                Some("data_set") if is_given("stock_data_set") => Some(StockFrom::DataSet),
+                Some("data_set") => None,
+                _ if orders => Some(StockFrom::Generated),
+                _ => Some(StockFrom::Live),
             };
-            self.fields.insert("stock_from".into(), json!(stock));
+            if let Some(stock) = stock {
+                self.fields.insert("stock_from".into(), json!(stock));
+            }
             from_default.push("stock_from");
         }
         let stock = self.text("stock_from") == Some(StockFrom::Generated.name());

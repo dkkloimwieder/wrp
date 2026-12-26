@@ -171,8 +171,13 @@ impl DataProblem {
 fn is_used(code: DataProblemCode, run: &RunSettings) -> bool {
     match code {
         DataProblemCode::SetupMatrix => true,
-        DataProblemCode::ExpiringStock => run.effective_stock_from() == StockFrom::Live,
-        _ => run.orders_from == OrdersFrom::Live,
+        DataProblemCode::ExpiringStock => {
+            matches!(
+                run.effective_stock_from(),
+                StockFrom::Live | StockFrom::DataSet
+            )
+        }
+        _ => run.orders_from != OrdersFrom::Generated,
     }
 }
 
@@ -211,14 +216,17 @@ pub(crate) async fn counted(
 pub(crate) async fn left_out(
     db: &mut PgConnection,
     run: &RunSettings,
-    timezone: &str,
 ) -> Result<Option<String>, Error> {
     let orders = run.orders_from != OrdersFrom::Live;
     let stock = run.effective_stock_from() != StockFrom::Live;
     if !orders && !stock {
         return Ok(None);
     }
-    let known = rows(db, run.start_date, timezone).await?;
+    let timezone: String =
+        sqlx::query_scalar("SELECT timezone FROM system_setting WHERE singleton_key")
+            .fetch_one(&mut *db)
+            .await?;
+    let known = rows(db, run.start_date, &timezone).await?;
     let known = |code| {
         let place = COUNTED.iter().position(|(counted, ..)| *counted == code);
         place

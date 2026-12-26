@@ -4528,14 +4528,28 @@
             ]
           },
           "orders_data_set": {
-            "description": "Data sets are not built yet, so only null is possible.",
-            "type": "null"
+            "additionalProperties": false,
+            "description": "A data set. Required with orders_from data_set, and not possible with another value.",
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "orders_from": {
-            "description": "Source of the orders. Where all orders come from: sales, forecasts, purchases, work orders, transfers and firm orders. Generated orders exist only in the run, and the run leaves out all orders of the database.",
+            "description": "Source of the orders. Where all orders come from: sales, forecasts, purchases, work orders, transfers and firm orders. Generated and uploaded orders exist only in the run, and the run leaves out all orders of the database.",
             "enum": [
               "live",
               "generated",
+              "data_set",
               null
             ],
             "type": [
@@ -5334,14 +5348,28 @@
             ]
           },
           "stock_data_set": {
-            "description": "Data sets are not built yet, so only null is possible.",
-            "type": "null"
+            "additionalProperties": false,
+            "description": "A data set. Required with stock_from data_set, and not possible with another value.",
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "stock_from": {
-            "description": "Opening stock. Where the units on hand at the start come from. Without a value, live orders have the stock of the database and generated orders have generated stock.",
+            "description": "Opening stock. Where the units on hand at the start come from. Without a value, live orders have the stock of the database, orders of a data set have its stock if it has some, and all others have generated stock.",
             "enum": [
               "live",
               "generated",
+              "data_set",
               "none",
               null
             ],
@@ -6430,14 +6458,28 @@
             ]
           },
           "orders_data_set": {
-            "description": "Data sets are not built yet, so only null is possible.",
-            "type": "null"
+            "additionalProperties": false,
+            "description": "A data set. Required with orders_from data_set, and not possible with another value.",
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "orders_from": {
-            "description": "Source of the orders. Where all orders come from: sales, forecasts, purchases, work orders, transfers and firm orders. Generated orders exist only in the run, and the run leaves out all orders of the database.",
+            "description": "Source of the orders. Where all orders come from: sales, forecasts, purchases, work orders, transfers and firm orders. Generated and uploaded orders exist only in the run, and the run leaves out all orders of the database.",
             "enum": [
               "live",
               "generated",
+              "data_set",
               null
             ],
             "type": [
@@ -7236,14 +7278,28 @@
             ]
           },
           "stock_data_set": {
-            "description": "Data sets are not built yet, so only null is possible.",
-            "type": "null"
+            "additionalProperties": false,
+            "description": "A data set. Required with stock_from data_set, and not possible with another value.",
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "stock_from": {
-            "description": "Opening stock. Where the units on hand at the start come from. Without a value, live orders have the stock of the database and generated orders have generated stock.",
+            "description": "Opening stock. Where the units on hand at the start come from. Without a value, live orders have the stock of the database, orders of a data set have its stock if it has some, and all others have generated stock.",
             "enum": [
               "live",
               "generated",
+              "data_set",
               "none",
               null
             ],
@@ -23663,6 +23719,11 @@
                         "minimum": 0,
                         "type": "integer"
                       },
+                      "data_sets": {
+                        "description": "Data sets for simulations. Only a clear of everything deletes them.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
                       "firm_orders": {
                         "description": "Firm planned orders, also cancelled and converted ones.",
                         "minimum": 0,
@@ -23762,6 +23823,7 @@
                     "required": [
                       "boms",
                       "customers",
+                      "data_sets",
                       "firm_orders",
                       "forecasts",
                       "items",
@@ -23873,6 +23935,11 @@
                           "minimum": 0,
                           "type": "integer"
                         },
+                        "data_sets": {
+                          "description": "Data sets for simulations. Only a clear of everything deletes them.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
                         "firm_orders": {
                           "description": "Firm planned orders, also cancelled and converted ones.",
                           "minimum": 0,
@@ -23972,6 +24039,7 @@
                       "required": [
                         "boms",
                         "customers",
+                        "data_sets",
                         "firm_orders",
                         "forecasts",
                         "items",
@@ -24061,6 +24129,11 @@
                           "minimum": 0,
                           "type": "integer"
                         },
+                        "data_sets": {
+                          "description": "Data sets for simulations. Only a clear of everything deletes them.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
                         "firm_orders": {
                           "description": "Firm planned orders, also cancelled and converted ones.",
                           "minimum": 0,
@@ -24160,6 +24233,7 @@
                       "required": [
                         "boms",
                         "customers",
+                        "data_sets",
                         "firm_orders",
                         "forecasts",
                         "items",
@@ -24268,6 +24342,11 @@
                           "minimum": 0,
                           "type": "integer"
                         },
+                        "data_sets": {
+                          "description": "Data sets for simulations. Only a clear of everything deletes them.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
                         "firm_orders": {
                           "description": "Firm planned orders, also cancelled and converted ones.",
                           "minimum": 0,
@@ -24367,6 +24446,7 @@
                       "required": [
                         "boms",
                         "customers",
+                        "data_sets",
                         "firm_orders",
                         "forecasts",
                         "items",
@@ -24438,6 +24518,11 @@
                           "minimum": 0,
                           "type": "integer"
                         },
+                        "data_sets": {
+                          "description": "Data sets for simulations. Only a clear of everything deletes them.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
                         "firm_orders": {
                           "description": "Firm planned orders, also cancelled and converted ones.",
                           "minimum": 0,
@@ -24537,6 +24622,7 @@
                       "required": [
                         "boms",
                         "customers",
+                        "data_sets",
                         "firm_orders",
                         "forecasts",
                         "items",
@@ -33393,8 +33479,25 @@
                           "additionalProperties": false,
                           "properties": {
                             "data_set": {
-                              "description": "Data sets are not built yet.",
-                              "type": "null"
+                              "additionalProperties": false,
+                              "description": "The data set, if it is the source.",
+                              "properties": {
+                                "id": {
+                                  "format": "uuid",
+                                  "type": "string"
+                                },
+                                "name": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "id",
+                                "name"
+                              ],
+                              "type": [
+                                "object",
+                                "null"
+                              ]
                             },
                             "first_date": {
                               "description": "First date of these rows.",
@@ -33408,6 +33511,7 @@
                               "description": "Generated orders have no forecast.",
                               "enum": [
                                 "live",
+                                "data_set",
                                 "none"
                               ],
                               "type": "string"
@@ -33484,8 +33588,25 @@
                           "additionalProperties": false,
                           "properties": {
                             "data_set": {
-                              "description": "Data sets are not built yet.",
-                              "type": "null"
+                              "additionalProperties": false,
+                              "description": "The data set, if it is the source.",
+                              "properties": {
+                                "id": {
+                                  "format": "uuid",
+                                  "type": "string"
+                                },
+                                "name": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "id",
+                                "name"
+                              ],
+                              "type": [
+                                "object",
+                                "null"
+                              ]
                             },
                             "first_need_date": {
                               "description": "First need date.",
@@ -33498,7 +33619,8 @@
                             "from": {
                               "enum": [
                                 "live",
-                                "generated"
+                                "generated",
+                                "data_set"
                               ],
                               "type": "string"
                             },
@@ -35409,13 +35531,31 @@
                           "additionalProperties": false,
                           "properties": {
                             "data_set": {
-                              "description": "Data sets are not built yet.",
-                              "type": "null"
+                              "additionalProperties": false,
+                              "description": "The data set, if it is the source.",
+                              "properties": {
+                                "id": {
+                                  "format": "uuid",
+                                  "type": "string"
+                                },
+                                "name": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "id",
+                                "name"
+                              ],
+                              "type": [
+                                "object",
+                                "null"
+                              ]
                             },
                             "from": {
                               "enum": [
                                 "live",
                                 "generated",
+                                "data_set",
                                 "none"
                               ],
                               "type": "string"
@@ -35642,6 +35782,643 @@
           }
         },
         "summary": "Check the settings of a simulation without a start."
+      }
+    },
+    "/api/simulation/data-set": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "data_sets": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "bytes": {
+                            "description": "Size of the stored rows.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "created_at": {
+                            "format": "date-time",
+                            "type": "string"
+                          },
+                          "first_need_date": {
+                            "description": "First date of an open sale.",
+                            "format": "date",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "forecast_rows": {
+                            "description": "Rows of forecasts.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "has_orders": {
+                            "description": "Whether the set can give the orders of a run. It needs an open sales line.",
+                            "type": "boolean"
+                          },
+                          "has_stock": {
+                            "description": "Whether the set can give the stock of a run.",
+                            "type": "boolean"
+                          },
+                          "id": {
+                            "description": "The value for orders_data_set and stock_data_set.",
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "items": {
+                            "description": "Different items.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "last_need_date": {
+                            "description": "Last date of an open sale.",
+                            "format": "date",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "purchase_lines": {
+                            "description": "Rows of purchase lines.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "rows_without_effect": {
+                            "additionalProperties": {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "description": "Rows that change no plan, by table. For example a closed or complete line, a forecast of 0, or stock in inspection.",
+                            "type": "object"
+                          },
+                          "sales_lines": {
+                            "description": "Rows of sales lines.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "sales_orders": {
+                            "description": "Rows of sales orders.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "scenarios": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "simulations": {
+                            "description": "Stored simulations that name the set. After a delete, a copy of them cannot start.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "sites": {
+                            "description": "Different sites.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "stock_rows": {
+                            "description": "Rows of stock.",
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "bytes",
+                          "created_at",
+                          "first_need_date",
+                          "forecast_rows",
+                          "has_orders",
+                          "has_stock",
+                          "id",
+                          "items",
+                          "last_need_date",
+                          "name",
+                          "purchase_lines",
+                          "rows_without_effect",
+                          "sales_lines",
+                          "sales_orders",
+                          "scenarios",
+                          "simulations",
+                          "sites",
+                          "stock_rows"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "total": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "data_sets",
+                    "total"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "List the data sets, the newest first."
+      },
+      "post": {
+        "description": "The set is not a part of the live data, and nobody can change it later. The service checks every row against the catalog and stores all of them or none. The body has at most 16 MiB.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "rows": {
+                    "additionalProperties": {
+                      "items": {
+                        "additionalProperties": true,
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "description": "Rows in the form of POST /api/import, with the numbers of the catalog. At most 50000 in all tables together. These fields can be omitted: type, status, subsidiary, demand_pool, the number of a line, and uom, which is then the stock unit of the item. A time can be a date such as 2026-02-03.",
+                    "propertyNames": {
+                      "enum": [
+                        "sales_order",
+                        "sales_order_line",
+                        "sales_order_line_release",
+                        "demand_forecast",
+                        "purchase_order",
+                        "purchase_order_line",
+                        "purchase_order_line_release",
+                        "inventory"
+                      ]
+                    },
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "name",
+                  "rows"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "bytes": {
+                      "description": "Size of the stored rows.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "created_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "first_need_date": {
+                      "description": "First date of an open sale.",
+                      "format": "date",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "forecast_rows": {
+                      "description": "Rows of forecasts.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "has_orders": {
+                      "description": "Whether the set can give the orders of a run. It needs an open sales line.",
+                      "type": "boolean"
+                    },
+                    "has_stock": {
+                      "description": "Whether the set can give the stock of a run.",
+                      "type": "boolean"
+                    },
+                    "id": {
+                      "description": "The value for orders_data_set and stock_data_set.",
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "items": {
+                      "description": "Different items.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "last_need_date": {
+                      "description": "Last date of an open sale.",
+                      "format": "date",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "purchase_lines": {
+                      "description": "Rows of purchase lines.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "rows_without_effect": {
+                      "additionalProperties": {
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "description": "Rows that change no plan, by table. For example a closed or complete line, a forecast of 0, or stock in inspection.",
+                      "type": "object"
+                    },
+                    "sales_lines": {
+                      "description": "Rows of sales lines.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "sales_orders": {
+                      "description": "Rows of sales orders.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "scenarios": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "simulations": {
+                      "description": "Stored simulations that name the set. After a delete, a copy of them cannot start.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "sites": {
+                      "description": "Different sites.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "stock_rows": {
+                      "description": "Rows of stock.",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "bytes",
+                    "created_at",
+                    "first_need_date",
+                    "forecast_rows",
+                    "has_orders",
+                    "has_stock",
+                    "id",
+                    "items",
+                    "last_need_date",
+                    "name",
+                    "purchase_lines",
+                    "rows_without_effect",
+                    "sales_lines",
+                    "sales_orders",
+                    "scenarios",
+                    "simulations",
+                    "sites",
+                    "stock_rows"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The set is stored."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "description": "The options or data failed validation.",
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "invalid_data"
+                      ],
+                      "type": "string"
+                    },
+                    "errors": {
+                      "description": "The first 500 errors. They are absent for a wrong name or a wrong number of rows.",
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "count": {
+                            "description": "Rows with the same error.",
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "field": {
+                            "type": "string"
+                          },
+                          "message": {
+                            "type": "string"
+                          },
+                          "row": {
+                            "description": "Position of the first row with this error in its table, from 0.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "table": {
+                            "type": "string"
+                          },
+                          "value": {
+                            "description": "The wrong value.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "count",
+                          "field",
+                          "message",
+                          "row",
+                          "table",
+                          "value"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "errors_total": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Nothing was stored."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Store orders and stock for simulations."
+      }
+    },
+    "/api/simulation/data-set/delete": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "ids": {
+                    "items": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "maxItems": 100,
+                    "minItems": 1,
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "ids"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "used_by_simulations": {
+                      "description": "Stored simulations that used them. They keep their results.",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "used_by_simulations"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "description": "Unknown identifier or site.",
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "not_found"
+                      ],
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "One of the sets does not exist. Nothing was deleted."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Delete data sets."
       }
     },
     "/api/simulation/delete": {
@@ -35912,7 +36689,8 @@
                     "orders_from": {
                       "enum": [
                         "live",
-                        "generated"
+                        "generated",
+                        "data_set"
                       ],
                       "type": "string"
                     },
@@ -35948,6 +36726,7 @@
                       "enum": [
                         "live",
                         "generated",
+                        "data_set",
                         "none"
                       ],
                       "type": "string"
@@ -37176,8 +37955,31 @@
                       ]
                     },
                     "data_sets": {
-                      "description": "Always empty, because data sets are not built yet.",
+                      "description": "The data sets that the run uses. A copy does not send this field.",
                       "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "id": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "name": {
+                            "description": "The name at the start. The set can be deleted since then.",
+                            "type": "string"
+                          },
+                          "purpose": {
+                            "enum": [
+                              "orders",
+                              "stock"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "name",
+                          "purpose"
+                        ],
                         "type": "object"
                       },
                       "type": "array"

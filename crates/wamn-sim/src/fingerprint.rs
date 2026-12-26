@@ -188,7 +188,11 @@ pub(crate) async fn fingerprint(
 
 /// Returns the rows of a stock that is in no table.
 fn stock(data: &StartData) -> Option<Vec<String>> {
-    if data.settings.effective_stock_from() == StockFrom::Live {
+    // The table of the stock has the rows of a data set too.
+    if matches!(
+        data.settings.effective_stock_from(),
+        StockFrom::Live | StockFrom::DataSet
+    ) {
         return None;
     }
     // Every extraction has the same stock.

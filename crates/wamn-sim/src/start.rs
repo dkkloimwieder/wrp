@@ -35,7 +35,7 @@ use sim_core::item_settings::{self, ItemChange, ItemContext};
 use sim_core::settings::{CombineDays, Condition, Policy, RunSettings};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
-use wamn_mrp::extract::{begin_read, cost_input, cost_snapshot};
+use wamn_mrp::extract::{cost_input, cost_snapshot};
 use wamn_mrp::{ExtractOptions, Extracted, Rows, extract_on};
 use wamn_sched::static_on;
 
@@ -44,6 +44,7 @@ use crate::generate::factory::Factory;
 use crate::generate::profile::DemandProfile;
 use crate::generate::stock;
 use crate::given::GivenOrders;
+use crate::start_read::{self, StartRead};
 use crate::warm_up::StockDays;
 use crate::{
     CompleteSettings, DataProblem, DataProblemCode, Error, Progress, error, fingerprint, given,
@@ -116,14 +117,19 @@ pub(crate) async fn start_data_of_check(
     read_in_transaction(pool, settings, progress, true).await
 }
 
+async fn begin(pool: &PgPool, settings: &CompleteSettings) -> Result<StartRead, Error> {
+    // Complete settings have every choice, so nothing changes in them.
+    start_read::begin(pool, &mut settings.run.clone()).await
+}
+
 async fn read_in_transaction(
     pool: &PgPool,
     settings: &CompleteSettings,
     progress: &Arc<Progress>,
     measure: bool,
 ) -> Result<ReadStart, Error> {
-    let mut tx = begin_read(pool).await?;
-    let read = read_shorter(&mut tx, settings, progress, measure).await?;
+    let StartRead { mut tx, facts, .. } = begin(pool, settings).await?;
+    let read = read_shorter(&mut tx, settings, &facts, progress, measure).await?;
     tx.commit().await?;
     Ok(read)
 }
@@ -136,8 +142,9 @@ pub(crate) async fn start_data_of_run(
     settings: &CompleteSettings,
     progress: &Arc<Progress>,
 ) -> Result<(StartData, Value), Error> {
-    let mut tx = begin_read(pool).await?;
-    let ReadStart { data, orders, .. } = read_shorter(&mut tx, settings, progress, false).await?;
+    let StartRead { mut tx, facts, .. } = begin(pool, settings).await?;
+    let read = read_shorter(&mut tx, settings, &facts, progress, false).await?;
+    let ReadStart { data, orders, .. } = read;
     let checksums = fingerprint::fingerprint(&mut tx, &data, orders.as_ref()).await?;
     tx.commit().await?;
     // The total of the run has the plans of all extra days.
@@ -153,16 +160,17 @@ pub(crate) async fn start_data_of_run(
 async fn read_shorter(
     db: &mut PgConnection,
     settings: &CompleteSettings,
+    facts: &[String],
     progress: &Arc<Progress>,
     measure: bool,
 ) -> Result<ReadStart, Error> {
     // The state of the read is large, so it lies on the heap and not in every caller.
-    match Box::pin(read(db, settings, progress, measure)).await {
+    match Box::pin(read(db, settings, facts, progress, measure)).await {
         // Another read takes long with many items, so this is only for the errors that need it.
         Err(error) if settings.run.max_extra_days > 0 && error.can_need_a_shorter_range() => {
             let mut settings = settings.clone();
             settings.run.max_extra_days = 0;
-            let mut read = Box::pin(read(db, &settings, progress, measure)).await?;
+            let mut read = Box::pin(read(db, &settings, facts, progress, measure)).await?;
             let warning = fewer_days(0, &error.to_string());
             read.data.warnings.insert(0, warning);
             Ok(read)
@@ -255,6 +263,7 @@ struct Given {
 async fn read(
     db: &mut PgConnection,
     complete: &CompleteSettings,
+    facts: &[String],
     progress: &Arc<Progress>,
     measure: bool,
 ) -> Result<ReadStart, Error> {
@@ -317,8 +326,7 @@ async fn read(
         progress,
     ))
     .await?;
-    let mut facts = Vec::new();
-    facts.extend(problems::left_out(db, &settings, &timezone).await?);
+    let mut facts = facts.to_vec();
     facts.extend(late_purchases(db, &longs[0].snapshot).await?);
     let needs_stock = settings.generated_stock.is_some();
     let measured = if measure || needs_stock {

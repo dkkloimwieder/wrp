@@ -4,10 +4,10 @@ use serde_json::Value;
 use sim_core::settings::{RunSettings, SettingFault};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
-use wamn_mrp::extract::begin_read;
 
 use crate::control::end_lost_runs;
 use crate::settings::{Prepared, complete, document};
+use crate::start_read::{self, StartRead};
 use crate::{
     CompleteSettings, Error, NewRun, RunHandle, RunStatus, SimulationSettings, admit, engine,
     error, given, problems, read_record,
@@ -89,9 +89,13 @@ impl StartedRun {
 /// scenario without a forecast and for generated orders that the
 /// catalog cannot give, [unsupported data](Error::is_unsupported_data)
 /// and [a run in progress](Error::is_run_in_progress). None of them stores a run.
-pub async fn start_run(pool: &PgPool, settings: SimulationSettings) -> Result<StartedRun, Error> {
-    let mut tx = begin_read(pool).await?;
-    let mut prepared = prepare(&mut tx, settings).await?;
+pub async fn start_run(
+    pool: &PgPool,
+    mut settings: SimulationSettings,
+) -> Result<StartedRun, Error> {
+    let mut read = start_read::begin(pool, &mut settings.run).await?;
+    let mut prepared = prepare(&mut read, settings).await?;
+    let mut tx = read.tx;
     let timezone = prepared.settings.timezone.clone();
     let problems = problems::counted(&mut tx, &prepared.settings.run, &timezone).await?;
     if !problems.is_empty() {
@@ -123,10 +127,12 @@ pub async fn start_run(pool: &PgPool, settings: SimulationSettings) -> Result<St
 ///
 /// The warm-up can still be open.
 pub(crate) async fn prepare(
-    db: &mut PgConnection,
+    read: &mut StartRead,
     settings: SimulationSettings,
 ) -> Result<Prepared, Error> {
-    let prepared = complete(db, settings).await?;
+    let db = &mut *read.tx;
+    let mut prepared = complete(db, settings).await?;
+    prepared.settings.data_sets.clone_from(&read.sets);
     let mut faults = unknown_scenarios(db, &prepared.settings.run).await?;
     faults.extend(given::site_fault(db, &prepared.settings.run).await?);
     if faults.is_empty() {

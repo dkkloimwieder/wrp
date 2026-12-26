@@ -7,7 +7,7 @@ use super::{
 };
 
 /// The names of the counts with their rows.
-const COUNTS: [(&str, &str); 21] = [
+const COUNTS: [(&str, &str); 22] = [
     ("sales_orders", "Sales orders. Their lines do not count."),
     ("forecasts", "Rows of demand_forecast."),
     ("purchase_orders", "Purchase orders."),
@@ -44,6 +44,10 @@ const COUNTS: [(&str, &str); 21] = [
     ("work_centers", "Work centers."),
     ("customers", "Customers."),
     ("vendors", "Vendors."),
+    (
+        "data_sets",
+        "Data sets for simulations. Only a clear of everything deletes them.",
+    ),
 ];
 
 fn counts(description: &str) -> Value {

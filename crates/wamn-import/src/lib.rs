@@ -103,7 +103,7 @@ pub async fn apply(
     let mut tx = pool.begin().await?;
     lock(&mut tx).await?;
     let tables = catalog::load(&mut tx).await?;
-    let counts = match fill(&mut tx, &tables, document).await? {
+    let counts = match fill(&mut tx, &tables, document, |_, _| None).await? {
         Ok(counts) => counts,
         Err(errors) => return Ok(Err(errors)),
     };
@@ -122,7 +122,8 @@ pub async fn apply(
 
 /// Writes the rows of a document on an open transaction, without a lock.
 ///
-/// The caller rolls back after a fault, because some rows can be there already.
+/// The caller rolls back after a fault, because some rows can be there already. `new_id` can
+/// give the ID of a new row from its table and its position. Otherwise it is random.
 ///
 /// # Errors
 ///
@@ -131,6 +132,7 @@ pub async fn fill(
     db: &mut PgConnection,
     tables: &BTreeMap<String, Table>,
     document: Map<String, Value>,
+    new_id: impl Fn(&str, usize) -> Option<String>,
 ) -> Result<Result<Counts, Vec<RowError>>, Error> {
     let mut errors = Vec::new();
     let mut batches = unpack(document, &mut errors);
@@ -155,6 +157,11 @@ pub async fn fill(
             unreachable!("the order has only names of batches, not {name}");
         };
         resolve::prepare(db, name, table, &mut batch, &mut errors, false).await?;
+        for (place, row) in batch.rows.iter_mut().enumerate() {
+            if let Some(id) = new_id(name, place) {
+                row.insert("id".to_owned(), id.into());
+            }
+        }
         let mut targets: Vec<_> = table
             .columns
             .values()

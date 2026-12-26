@@ -34,7 +34,7 @@ const SHOWN_ITEMS: usize = 100;
 type Counts = BTreeMap<String, i64>;
 
 /// Each name of an answer with its rows.
-const COUNTS: [(&str, &str); 21] = [
+const COUNTS: [(&str, &str); 22] = [
     ("sales_orders", "sales_order"),
     ("forecasts", "demand_forecast"),
     ("purchase_orders", "purchase_order"),
@@ -59,10 +59,11 @@ const COUNTS: [(&str, &str); 21] = [
     ("work_centers", "work_center"),
     ("customers", "customer"),
     ("vendors", "vendor"),
+    ("data_sets", "sim_data_set"),
 ];
 
 /// What stays after a clear of all items.
-const BASE_COUNTS: [&str; 4] = ["sites", "work_centers", "customers", "vendors"];
+const BASE_COUNTS: [&str; 5] = ["sites", "work_centers", "customers", "vendors", "data_sets"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]

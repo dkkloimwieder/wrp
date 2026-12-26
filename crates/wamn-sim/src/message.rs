@@ -10,6 +10,8 @@ use sim_core::charts::SalesLineOwner;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::data_set;
+
 /// Begin of the stack that an error can append to its text.
 const STACK: &str = "\n   0: ";
 
@@ -63,8 +65,15 @@ pub(crate) async fn readable(db: &mut PgConnection, text: &str) -> String {
     let numbers = if ids.is_empty() {
         Vec::new()
     } else {
-        let rows = sqlx::query_as(NUMBERS).bind(ids).fetch_all(db).await;
-        rows.unwrap_or_default()
+        let rows = sqlx::query_as(NUMBERS).bind(&ids).fetch_all(&mut *db).await;
+        let mut numbers: Vec<(Uuid, String)> = rows.unwrap_or_default();
+        // The orders of a data set are in no live table.
+        let rest = |id: &Uuid| numbers.iter().all(|(known, _)| known != id);
+        let rest: Vec<_> = ids.into_iter().filter(rest).collect();
+        if !rest.is_empty() {
+            numbers.extend(data_set::numbers(db, &rest).await.unwrap_or_default());
+        }
+        numbers
     };
     one_line(&with_numbers(message, &numbers.into_iter().collect())) + stack
 }

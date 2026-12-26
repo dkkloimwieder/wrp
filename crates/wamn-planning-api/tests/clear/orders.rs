@@ -75,7 +75,7 @@ async fn a_clear_of_all_orders_keeps_items_stock_and_simulations(pool: PgPool) -
                "transfer_orders": 1, "firm_orders": 6, "receipts": 2, "production_records": 2,
                "reservations": 4, "stock": 0, "stock_in_process": 2, "lots": 0, "mrp_runs": 2,
                "schedules": 1, "simulations": 0, "items": 0, "boms": 0, "sites": 0,
-               "work_centers": 0, "customers": 0, "vendors": 0})
+               "work_centers": 0, "customers": 0, "vendors": 0, "data_sets": 0})
     );
     assert_eq!(done["stays"]["stock"], 4);
     assert_eq!(done["stays"]["simulations"], 1);

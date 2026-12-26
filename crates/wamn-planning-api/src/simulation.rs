@@ -1,4 +1,5 @@
 //! Start, list, detail, cancel, delete and metrics of factory simulations.
+pub(crate) mod data_set;
 pub(crate) mod metric;
 
 use std::{
@@ -98,6 +99,22 @@ impl From<wamn_sim::Error> for Error {
         } else if error.is_invalid_metric_request() {
             let faults = error.metric_faults();
             refused("The request has", faults.len(), "error", json!(faults))
+        } else if !error.data_set_faults().is_empty() {
+            data_set::refused(error.data_set_faults())
+        } else if error.is_invalid_data_set() {
+            let text = error.to_string();
+            let text = text.lines().next().unwrap_or_default();
+            Self::new(StatusCode::UNPROCESSABLE_ENTITY, text)
+        } else if error.is_data_set_name_taken() {
+            Self::new(
+                StatusCode::CONFLICT,
+                "A data set with this name exists. Use another name.",
+            )
+        } else if error.is_unknown_data_set() {
+            Self::new(
+                StatusCode::NOT_FOUND,
+                "Unknown data set. Nothing was deleted.",
+            )
         } else if let Some(status) = error.run_without_results() {
             Self::new(StatusCode::CONFLICT, wamn_sim::metric::status_text(status))
         } else {
@@ -498,8 +515,8 @@ fn answer(
     );
     run.insert("generated_from".into(), record.generated_from().clone());
     run.insert("start_from_default".into(), record.start_from_default());
-    // Nobody can choose a data set yet.
-    run.insert("data_sets".into(), json!([]));
+    let sets = record.settings.get("data_sets").cloned();
+    run.insert("data_sets".into(), sets.unwrap_or_else(|| json!([])));
     run.insert("release".into(), json!(record.has_release_settings()));
     run.insert(
         "short_production".into(),

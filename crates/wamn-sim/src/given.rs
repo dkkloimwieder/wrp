@@ -92,7 +92,10 @@ pub(crate) fn stock_settings(settings: &GeneratedStock) -> StockSettings {
 pub(crate) fn rows(run: &RunSettings, sales: Option<Arc<[GivenSale]>>) -> Rows {
     Rows {
         sales,
-        without_stock: run.effective_stock_from() != StockFrom::Live,
+        without_stock: matches!(
+            run.effective_stock_from(),
+            StockFrom::Generated | StockFrom::None
+        ),
     }
 }
 

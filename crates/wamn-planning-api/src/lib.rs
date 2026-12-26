@@ -32,6 +32,7 @@ use sqlx::PgPool;
 
 const EXPORT_SEND_TIMEOUT: Duration = Duration::from_secs(60);
 const IMPORT_BYTES: usize = 64 * 1024 * 1024;
+const DATA_SET_BYTES: usize = 16 * 1024 * 1024;
 
 /// Builds the service for one database.
 ///
@@ -132,6 +133,16 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
         )
         .route("/api/simulation/{id}/cancel", post(simulation::cancel))
         .route("/api/simulation/delete", post(simulation::delete))
+        .route(
+            "/api/simulation/data-set",
+            get(simulation::data_set::list)
+                .post(simulation::data_set::post)
+                .layer(DefaultBodyLimit::max(DATA_SET_BYTES)),
+        )
+        .route(
+            "/api/simulation/data-set/delete",
+            post(simulation::data_set::delete),
+        )
         .route("/api/simulation/metric", get(simulation::metric::list))
         .route("/api/simulation/{id}/metric", get(simulation::metric::read))
         .route("/api/simulation/table/{table}", get(read::simulation_table))

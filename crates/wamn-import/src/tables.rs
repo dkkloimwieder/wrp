@@ -125,3 +125,47 @@ pub const SCHEDULING_INPUTS: &[&str] = &[
     "sched_run",
     "sched_planning_control",
 ];
+
+/// Orders of all types with everything that names only them.
+pub const ORDERS: &[&str] = &[
+    "allocation",
+    "allocation_line",
+    "receipt",
+    "receipt_line",
+    "production_execution",
+    "production_execution_operation",
+    "sales_order",
+    "sales_order_line",
+    "sales_order_line_release",
+    "demand_forecast",
+    "purchase_order",
+    "purchase_order_line",
+    "purchase_order_line_release",
+    "transfer_order",
+    "transfer_order_line",
+    "mrp_firm_planned_order",
+    "mrp_firm_planned_order_line",
+    "mrp_firm_planned_order_load",
+    "work_order",
+    "work_order_operation",
+    "work_order_operation_line",
+    "sched_work_order_operation_policy",
+    "sched_work_order_operation_resource_req",
+    "sched_work_order_operation_req_capability",
+];
+
+/// Stock on hand and in process with its lots.
+pub const STOCK: &[&str] = &["inventory", "lot"];
+
+#[cfg(test)]
+mod tests {
+    use super::{OPERATIONS, ORDERS, STOCK};
+
+    // A run with a data set would read the live rows of a table without a group.
+    #[test]
+    fn each_table_of_the_operations_has_orders_or_stock() {
+        for table in OPERATIONS {
+            assert_ne!(ORDERS.contains(table), STOCK.contains(table), "{table}");
+        }
+    }
+}

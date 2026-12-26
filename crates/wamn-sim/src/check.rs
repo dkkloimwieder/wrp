@@ -12,7 +12,6 @@ use sim_core::input::StartData;
 use sim_core::item_settings::ItemChange;
 use sim_core::settings::DEFAULT_DAYS;
 use sqlx::PgPool;
-use wamn_mrp::extract::begin_read;
 
 use crate::run::StopOnDrop;
 use crate::settings::document as complete_document;
@@ -20,7 +19,7 @@ use crate::start::start_data_of_check;
 use crate::start_answer::{CheckedForecasts, CheckedOrders, CheckedStock, StartAnswer};
 use crate::{
     CompleteSettings, Error, Progress, estimate, launch, message, parse_settings, problems, record,
-    store, warm_up,
+    start_read, store, warm_up,
 };
 
 /// What a start with these settings would do.
@@ -193,12 +192,13 @@ impl CheckAnswer {
 /// Returns an error for a database failure.
 pub async fn check_settings(pool: &PgPool, document: &Value) -> Result<CheckAnswer, Error> {
     let mut answer = CheckAnswer::new(document);
-    let mut tx = begin_read(pool).await?;
-    let prepared = match parse_settings(document) {
-        Ok(settings) => launch::prepare(&mut tx, settings).await,
-        Err(error) => Err(error),
+    let prepare = async {
+        let mut settings = parse_settings(document)?;
+        let mut read = start_read::begin(pool, &mut settings.run).await?;
+        let prepared = launch::prepare(&mut read, settings).await?;
+        Ok::<_, Error>((read.tx, prepared))
     };
-    let mut prepared = match prepared {
+    let (mut tx, mut prepared) = match prepare.await {
         Ok(prepared) => prepared,
         Err(error) => {
             answer.refuse(error)?;
@@ -225,7 +225,7 @@ pub async fn check_settings(pool: &PgPool, document: &Value) -> Result<CheckAnsw
 
     let progress = Arc::new(Progress::default());
     let _stop = StopOnDrop(Arc::clone(&progress));
-    let mut start = StartAnswer::new(&settings.run);
+    let mut start = StartAnswer::new(&settings);
     if answer.errors.is_empty() {
         match start_data_of_check(pool, &settings, &progress).await {
             Ok(read) => {

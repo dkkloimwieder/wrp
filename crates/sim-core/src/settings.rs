@@ -24,8 +24,8 @@ pub use crate::random::Distribution;
 pub use conditions::{Condition, STORED_DATA};
 pub use items::{ByGroup, Change, ItemChanges, ItemGroup, ItemSettings, PlanningChoice};
 pub use start::{
-    DEFAULT_PEAK_DAYS, DEFAULT_QUANTITY, GENERATORS, GeneratedOrders, GeneratedStock, Generator,
-    OrdersFrom, StartPreset, StockFrom,
+    DEFAULT_PEAK_DAYS, DEFAULT_QUANTITY, DataSetChoice, GENERATORS, GeneratedOrders,
+    GeneratedStock, Generator, OrdersFrom, StartPreset, StockFrom,
 };
 pub use variants::{
     EQUAL_VARIANT, EventChoice, EventKey, EventVariants, Events, LOW_ABOVE_HIGH, LateVariant,
@@ -103,12 +103,18 @@ pub struct RunSettings {
     /// Settings of the generated orders. Present only with generated orders.
     #[serde(default)]
     pub generated_orders: Option<GeneratedOrders>,
+    /// The data set of the orders. Present only with orders of a data set.
+    #[serde(default)]
+    pub orders_data_set: Option<DataSetChoice>,
     /// Where the opening stock comes from. Read it with [Self::effective_stock_from].
     #[serde(default)]
     pub stock_from: Option<StockFrom>,
     /// Settings of the generated stock. Present only with generated stock.
     #[serde(default)]
     pub generated_stock: Option<GeneratedStock>,
+    /// The data set of the stock. Present only with stock of a data set.
+    #[serde(default)]
+    pub stock_data_set: Option<DataSetChoice>,
     /// Policies to compare. The first one is the base of the comparison.
     pub policies: Vec<Policy>,
     /// Outside conditions. Each policy runs in each of them.
@@ -475,8 +481,10 @@ impl RunSettings {
             start_preset: None,
             orders_from: OrdersFrom::default(),
             generated_orders: None,
+            orders_data_set: None,
             stock_from: None,
             generated_stock: None,
+            stock_data_set: None,
             policies,
             conditions: conditions::stored_data(),
             event_variants: EventVariants::default(),

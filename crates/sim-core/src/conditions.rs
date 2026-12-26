@@ -164,7 +164,7 @@ pub fn warnings(
     };
     if hides_sales && !cases.iter().all(plans_forecast) {
         let reason = match settings.orders_from {
-            OrdersFrom::Live => "At least one policy has no forecast.",
+            OrdersFrom::Live | OrdersFrom::DataSet => "At least one policy has no forecast.",
             OrdersFrom::Generated => "Generated orders have no forecast.",
         };
         warnings.push(format!(

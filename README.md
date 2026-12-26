@@ -425,8 +425,8 @@ A run can make its own sales orders and its own opening stock. It stores nothing
 
 | Setting | Values | Meaning |
 |---|---|---|
-| `orders_from` | `live`, `generated` | `generated` leaves out all orders and forecasts of the database. The default is `live`. |
-| `stock_from` | `live`, `generated`, `none` | The units on hand at the start. The default is `generated` with generated orders, otherwise `live`. |
+| `orders_from` | `live`, `generated`, `data_set` | `generated` and `data_set` leave out all orders and forecasts of the database. The default is `live`. |
+| `stock_from` | `live`, `generated`, `data_set`, `none` | The units on hand at the start. The default is `generated` with generated orders, otherwise `live`. |
 | `start_preset` | `steady`, `seasonal`, `demo` | Values for the complete start. A value that you write wins. |
 
 - `steady` gives the busiest work center a load of 80 percent, and each item has stock for its lead time and 2 to 10 days of its average need. Items with a very small need can start without a unit.
@@ -1130,6 +1130,32 @@ curl -fsS "$api/simulation/table/sim_result?run=$run_id&sort=policy_number,trial
 curl -fsS "$api/simulation/table/sim_item_cost?run=$run_id&sort=-cost_difference&limit=5" | jq '.rows'
 ```
 
+#### Simulate your own orders and stock
+
+A data set has orders and stock that exist only for simulations. It never changes the live tables, and MRP does not see it.
+Upload the rows with the numbers of your items, sites, customers and vendors:
+
+```bash
+curl -s http://127.0.0.1:7820/api/simulation/data-set -H 'Content-Type: application/json' -d '{
+  "name": "ERP export 5 January",
+  "rows": {
+    "sales_order": [{"number": "SO-1001", "customer": "C-20", "site_location": "WEST"}],
+    "sales_order_line": [{"sales_order": "SO-1001", "line_number": 1, "item": "PUMP",
+                          "ordered_quantity": "12", "promised_at": "2026-02-03"}],
+    "purchase_order": [{"number": "PO-77", "vendor": "V-3", "site_location": "WEST"}],
+    "purchase_order_line": [{"purchase_order": "PO-77", "line_number": 1, "item": "SCREW",
+                             "ordered_quantity": "500", "received_quantity": "200", "promised_at": "2026-01-20"}],
+    "inventory": [{"item": "SCREW", "location": "WEST", "quantity": "740"}]
+  }}'
+```
+
+- The rows have the form of `POST /api/import`. `demand_forecast` and the releases of both order types are possible too. You can omit the type, the status, the subsidiary, the demand pool, the number of a line and the unit.
+- The service stores all rows or none. The answer 422 names the table, the row, the field and the value of each error. Equal errors are one entry with their count.
+- Start a simulation with `"orders_from": "data_set", "orders_data_set": {"id": "..."}`. If the set has stock, the run uses it too. Otherwise the stock is generated. `stock_from` and `stock_data_set` choose another stock.
+- With the orders and the stock of a set, or with live stock, an omitted `warm_up_days` is 0.
+- `GET /api/simulation/data-set` lists the sets. `POST /api/simulation/data-set/delete` with `{"ids": [...]}` deletes them. The simulations keep their results, but a copy of them needs another set.
+- A clear of orders or items keeps the sets. A set has only numbers, so it fits again after an import of the same catalog. A clear of everything deletes them.
+
 #### Cancel and delete simulations
 
 ```bash
@@ -1281,6 +1307,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0025](migrations/0025_clear_order_indexes.sql) adds indexes for the foreign keys to orders, operations and receipts, so that a deletion does not read complete tables.
 - [0026](migrations/0026_simulation_live_order_numbers.sql) fills the numbers of the sales orders of stored simulations. A run now stores these numbers for each order.
 - [0027](migrations/0027_firm_order_first_dates.sql) adds `first_need_date` and `refill_date` to firm planned orders. A clear fills them before it deletes the runs, so that MRP does not order the same units again.
+- [0028](migrations/0028_simulation_data_set.sql) creates `sim_data_set` for uploaded orders and stock of simulations.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

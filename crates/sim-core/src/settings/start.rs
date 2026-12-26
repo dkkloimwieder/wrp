@@ -19,6 +19,8 @@ pub enum OrdersFrom {
     Live,
     /// The generator. The orders exist only in the run.
     Generated,
+    /// An uploaded data set.
+    DataSet,
 }
 
 /// Where the units on hand at the start come from.
@@ -29,6 +31,8 @@ pub enum StockFrom {
     Live,
     /// The generator. The stock exists only in the run.
     Generated,
+    /// An uploaded data set.
+    DataSet,
     /// Nowhere. The factory starts empty.
     None,
 }
@@ -40,6 +44,7 @@ impl OrdersFrom {
         match self {
             Self::Live => "live",
             Self::Generated => "generated",
+            Self::DataSet => "data_set",
         }
     }
 }
@@ -51,6 +56,7 @@ impl StockFrom {
         match self {
             Self::Live => "live",
             Self::Generated => "generated",
+            Self::DataSet => "data_set",
             Self::None => "none",
         }
     }
@@ -381,6 +387,14 @@ fn check_numbers(place: Place, numbers: &[(&str, Option<u64>)], faults: &mut Fau
     }
 }
 
+/// The data set that gives the orders or the stock of a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataSetChoice {
+    /// Identifier of the set.
+    pub id: String,
+}
+
 /// One generator of start data with the object of its settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Generator {
@@ -406,12 +420,13 @@ impl RunSettings {
     /// Returns where the opening stock comes from.
     ///
     /// Live orders have live stock if the settings do not name it, and all others have
-    /// generated stock.
+    /// generated stock. The start of a run with the orders of a data set also takes the stock
+    /// of this set if it has some.
     #[must_use]
     pub fn effective_stock_from(&self) -> StockFrom {
         self.stock_from.unwrap_or(match self.orders_from {
             OrdersFrom::Live => StockFrom::Live,
-            OrdersFrom::Generated => StockFrom::Generated,
+            OrdersFrom::Generated | OrdersFrom::DataSet => StockFrom::Generated,
         })
     }
 
@@ -419,6 +434,28 @@ impl RunSettings {
     pub(super) fn validate_start(&self, faults: &mut Faults) {
         let orders = self.orders_from == OrdersFrom::Generated;
         let stock = self.effective_stock_from() == StockFrom::Generated;
+        // Only the start knows whether the set has stock.
+        let open = self.orders_from == OrdersFrom::DataSet && self.stock_from.is_none();
+        for (name, chosen, present) in [
+            (
+                "orders_data_set",
+                self.orders_from == OrdersFrom::DataSet,
+                self.orders_data_set.is_some(),
+            ),
+            (
+                "stock_data_set",
+                self.stock_from == Some(StockFrom::DataSet),
+                self.stock_data_set.is_some(),
+            ),
+        ] {
+            let choice = name.replace("data_set", "from");
+            let message = if chosen {
+                format!("is required with {choice} data_set")
+            } else {
+                format!("is possible only with {choice} data_set")
+            };
+            faults.check(chosen == present, name, message);
+        }
         if !orders {
             let message = "is possible only with orders_from generated";
             faults.check(self.start_preset.is_none(), "start_preset", message);
@@ -442,7 +479,8 @@ impl RunSettings {
             } else {
                 format!("is possible only with {choice} generated")
             };
-            faults.check(chosen == present, generator.key(), message);
+            let is_open = open && generator == Place::GeneratedStock;
+            faults.check(chosen == present || is_open, generator.key(), message);
         }
         if let Some(settings) = &self.generated_orders {
             settings.validate(faults);

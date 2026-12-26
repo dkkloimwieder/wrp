@@ -65,8 +65,10 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | `seed` | 0 to 9007199254740991 | 0 |
 | `threads` | from 1 to the number of processors | number of processors |
 | `start_preset` | `steady`, `seasonal`, `demo`. Only with generated orders, see below | `steady` with generated orders |
-| `orders_from` | `live`, `generated` | `live` |
-| `stock_from` | `live`, `generated`, `none` | `generated` with generated orders, otherwise `live` |
+| `orders_from` | `live`, `generated`, `data_set` | `live` |
+| `stock_from` | `live`, `generated`, `data_set`, `none` | `live` with live orders. With the orders of a data set, its stock if it has some. Otherwise `generated` |
+| `orders_data_set` | object with the field `id`, only with `orders_from` `data_set` | required there |
+| `stock_data_set` | object with the field `id`, only with `stock_from` `data_set` | required there |
 | `generated_orders` | object, only with `orders_from` `generated` | the values of the preset |
 | `generated_stock` | object, only with `stock_from` `generated` | the values below |
 | `policies` | 1 to 50 | required |
@@ -109,6 +111,18 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 - The run stores the settings with a value for every default. It also stores the planning time zone, the first counted date and the end date.
   A later change of the system settings has no effect on the run.
 - If the planning time zone changes between the start and the read of the start data, the run fails.
+
+### Data sets
+
+A data set has sales orders, forecasts, purchases and stock that a user uploaded. They are never live rows. The rows have the form of the import with business numbers, so a set stays valid after a new import of the catalog. Nobody can change a stored set.
+
+- A run reads the set with the queries of the live tables, so all rules for live orders and live stock are the same. With the orders of a set, the run leaves out all live orders, also reservations.
+- The upload stores all rows or none. The start checks the rows again and names those that do not fit the catalog any more.
+- An item of a purchase, a sale, a forecast or usable stock needs a source and a planning policy at its site.
+- A set has no lots, no work orders and no transfers.
+- The same row of a set has the same ID in each run. Between equal orders, the order of the rows decides.
+- With the orders of a set and its stock or live stock, an omitted `warm_up_days` is 0, because the start is the real state of a day.
+- After the delete of a set, the results of its simulations stay. A copy of such a simulation needs another set.
 
 ### Generated orders and stock
 

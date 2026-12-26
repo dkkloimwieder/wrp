@@ -7,6 +7,7 @@ mod change;
 mod charts;
 mod check;
 mod control;
+mod data_set;
 mod engine;
 mod error;
 mod estimate;
@@ -26,6 +27,7 @@ mod settings;
 mod start;
 mod start_answer;
 mod start_choice;
+mod start_read;
 mod store;
 mod table;
 mod vary;
@@ -33,6 +35,10 @@ mod warm_up;
 
 pub use check::{CheckAnswer, CheckedCase, Estimate, check_settings};
 pub use control::{Counters, NewRun, RunHandle, StartFacts, admit, fail_lost_runs};
+pub use data_set::{
+    DataSet, MAX_DELETED_DATA_SETS, MAX_ROWS, RowFault, Summary, UsedDataSet, delete_data_sets,
+    list_data_sets, store_data_set,
+};
 pub use error::Error;
 pub use estimate::{Speed, last_speed};
 pub use launch::{StartedRun, start_run};
@@ -47,7 +53,9 @@ pub use settings::{
 #[doc(inline)]
 pub use sim_core::settings::SettingFault;
 pub use start::start_data;
-pub use start_answer::{CheckedCenter, CheckedForecasts, CheckedLoad, CheckedOrders, CheckedStock};
+pub use start_answer::{
+    CheckedCenter, CheckedForecasts, CheckedLoad, CheckedOrders, CheckedStock, DataSetName,
+};
 pub use store::{
     ListOptions, RunList, RunRecord, RunSort, RunStatus, StoredRun, list_runs, read_record,
     read_run,

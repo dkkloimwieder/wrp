@@ -268,7 +268,16 @@ fn settings() -> Value {
     fields["generated_orders"] = generator(Place::GeneratedOrders, GENERATED_ORDERS);
     fields["generated_stock"] = generator(Place::GeneratedStock, GENERATED_STOCK);
     for name in ["orders_data_set", "stock_data_set"] {
-        fields[name] = json!({"type":"null","description":"Data sets are not built yet, so only null is possible."});
+        let choice = name.replace("data_set", "from");
+        fields[name] = with_note(
+            nullable(object(
+                json!({"id":{"type":"string","format":"uuid"}}),
+                &["id"],
+            )),
+            &format!(
+                "A data set. Required with {choice} data_set, and not possible with another value."
+            ),
+        );
     }
     settings["description"] = json!(
         "Null has the same meaning as an omitted field. Unknown fields are errors. The detail of a run returns the settings with a value for every default."
@@ -577,8 +586,12 @@ fn detail() -> Value {
         "Paths of the settings of the start that the user left out and whose default depends on another setting. Possible are stock_from, generated_orders.min_days, generated_orders.sales_days and generated_orders.peak_day. If a copy leaves them out too, they follow the other setting again. Empty for a run from before this information.",
     );
     fields["data_sets"] = with_note(
-        array(json!({"type":"object"})),
-        "Always empty, because data sets are not built yet.",
+        array(complete(json!({
+            "purpose":{"type":"string","enum":["orders","stock"]},
+            "id":{"type":"string","format":"uuid"},
+            "name":{"type":"string","description":"The name at the start. The set can be deleted since then."}
+        }))),
+        "The data sets that the run uses. A copy does not send this field.",
     );
     fields["release"] = json!({"type":"boolean","description":"False for a run from before the settings schedule_days, release_days and released_work_dates. Its settings do not have them, and it worked with schedule_days equal to replan_days, release_days 0 and released_work_dates planned. A copy without these values gets the present defaults."});
     fields["short_production"] = json!({"type":"boolean","description":"False for a run from before the setting allow_short_production. Its settings do not have it, and it worked with allow_short_production false. A copy without this value gets the present default true, so send false for the same rules."});
@@ -621,8 +634,8 @@ fn start() -> Value {
             "left_out":{"type":"integer","minimum":0,"description":"Entries of vary that were equal to an earlier one."},
             "days":{"type":"integer","minimum":1},
             "warm_up_days":{"type":"integer","minimum":0},
-            "orders_from":{"type":"string","enum":["live","generated"]},
-            "stock_from":{"type":"string","enum":["live","generated","none"]},
+            "orders_from":{"type":"string","enum":["live","generated","data_set"]},
+            "stock_from":{"type":"string","enum":["live","generated","data_set","none"]},
             "start_preset":preset_name()
         })),
     );
@@ -641,7 +654,12 @@ fn start() -> Value {
 }
 
 fn no_data_set() -> Value {
-    json!({"type":"null","description":"Data sets are not built yet."})
+    with_note(
+        nullable(complete(json!({
+            "id":{"type":"string","format":"uuid"},"name":{"type":"string"}
+        }))),
+        "The data set, if it is the source.",
+    )
 }
 
 fn orders_of_check() -> Value {
@@ -664,7 +682,7 @@ fn orders_of_check() -> Value {
         "work_centers":with_note(array(center), "The highest load first.")
     }));
     complete(json!({
-        "from":{"type":"string","enum":["live","generated"]},
+        "from":{"type":"string","enum":["live","generated","data_set"]},
         "values":generator(Place::GeneratedOrders, "The values of the generator. Null for live orders."),
         "data_set":no_data_set(),
         "rows":maybe("Sales lines and releases that the run reads."),
@@ -687,7 +705,7 @@ fn orders_of_check() -> Value {
 fn forecasts_of_check() -> Value {
     let date = |text: &str| nullable(json!({"type":"string","format":"date","description":text}));
     complete(json!({
-        "from":{"type":"string","enum":["live","none"],"description":"Generated orders have no forecast."},
+        "from":{"type":"string","enum":["live","data_set","none"],"description":"Generated orders have no forecast."},
         "values":{"type":"null","description":"No generator makes forecasts yet."},
         "data_set":no_data_set(),
         "rows":nullable(json!({"type":"integer","minimum":0,"description":"Forecast rows of the scenarios that the policies use."})),
@@ -699,7 +717,7 @@ fn forecasts_of_check() -> Value {
 fn stock_of_check() -> Value {
     let maybe = |text: &str| nullable(json!({"type":"integer","minimum":0,"description":text}));
     complete(json!({
-        "from":{"type":"string","enum":["live","generated","none"]},
+        "from":{"type":"string","enum":["live","generated","data_set","none"]},
         "values":generator(Place::GeneratedStock, "The values of the generator. Null for another stock."),
         "data_set":no_data_set(),
         "rows":maybe("Items at a site and in a demand pool with units."),
@@ -933,6 +951,103 @@ fn delete() -> Value {
     post
 }
 
+fn data_set() -> Value {
+    let count = |text: &str| json!({"type":"integer","minimum":0,"description":text});
+    let date = |text: &str| nullable(json!({"type":"string","format":"date","description":text}));
+    complete(json!({
+        "id":{"type":"string","format":"uuid","description":"The value for orders_data_set and stock_data_set."},
+        "name":{"type":"string"},
+        "created_at":{"type":"string","format":"date-time"},
+        "bytes":count("Size of the stored rows."),
+        "simulations":count("Stored simulations that name the set. After a delete, a copy of them cannot start."),
+        "has_orders":{"type":"boolean","description":"Whether the set can give the orders of a run. It needs an open sales line."},
+        "has_stock":{"type":"boolean","description":"Whether the set can give the stock of a run."},
+        "sales_orders":count("Rows of sales orders."),
+        "sales_lines":count("Rows of sales lines."),
+        "forecast_rows":count("Rows of forecasts."),
+        "purchase_lines":count("Rows of purchase lines."),
+        "stock_rows":count("Rows of stock."),
+        "items":count("Different items."),
+        "sites":count("Different sites."),
+        "first_need_date":date("First date of an open sale."),
+        "last_need_date":date("Last date of an open sale."),
+        "scenarios":array(json!({"type":"string"})),
+        "rows_without_effect":{"type":"object","additionalProperties":{"type":"integer","minimum":1},"description":"Rows that change no plan, by table. For example a closed or complete line, a forecast of 0, or stock in inspection."}
+    }))
+}
+
+fn upload() -> Value {
+    let rows = json!({
+        "type":"object",
+        "propertyNames":{"enum":["sales_order","sales_order_line","sales_order_line_release","demand_forecast","purchase_order","purchase_order_line","purchase_order_line_release","inventory"]},
+        "additionalProperties":{"type":"array","items":{"type":"object","additionalProperties":true}},
+        "description":"Rows in the form of POST /api/import, with the numbers of the catalog. At most 50000 in all tables together. These fields can be omitted: type, status, subsidiary, demand_pool, the number of a line, and uom, which is then the stock unit of the item. A time can be a date such as 2026-02-03."
+    });
+    let mut post = write(
+        "Store orders and stock for simulations.",
+        object(
+            json!({"name":{"type":"string","minLength":1,"maxLength":200},"rows":rows}),
+            &["name", "rows"],
+        ),
+        json!({}),
+    );
+    post["description"] = json!(
+        "The set is not a part of the live data, and nobody can change it later. The service checks every row against the catalog and stores all of them or none. The body has at most 16 MiB."
+    );
+    let fault = complete(json!({
+        "table":{"type":"string"},
+        "row":{"type":"integer","minimum":0,"description":"Position of the first row with this error in its table, from 0."},
+        "field":{"type":"string"},
+        "value":nullable(json!({"type":"string","description":"The wrong value."})),
+        "count":{"type":"integer","minimum":1,"description":"Rows with the same error."},
+        "message":{"type":"string"}
+    }));
+    let mut refused = error_schema(422, "");
+    refused["properties"]["errors_total"] = json!({"type":"integer","minimum":1});
+    refused["properties"]["errors"] = with_note(
+        array(fault),
+        "The first 500 errors. They are absent for a wrong name or a wrong number of rows.",
+    );
+    if let Some(responses) = post["responses"].as_object_mut() {
+        responses.remove("200");
+    }
+    post["responses"]["201"] = response("The set is stored.", JSON, data_set());
+    post["responses"]["422"] = response("Nothing was stored.", JSON, refused);
+    post
+}
+
+fn list_data_sets() -> Value {
+    let mut get = operation(
+        "List the data sets, the newest first.",
+        complete(json!({
+            "data_sets":array(data_set()),"total":{"type":"integer","minimum":0}
+        })),
+        &[400, 500],
+    );
+    get["parameters"] = json!([
+        {"in":"query","name":"limit","schema":{"type":"integer","minimum":1,"maximum":1000,"default":100}},
+        {"in":"query","name":"offset","schema":{"type":"integer","minimum":0,"default":0}}
+    ]);
+    get
+}
+
+fn delete_data_sets() -> Value {
+    let ids = json!({"type":"array","minItems":1,"maxItems":100,"items":{"type":"string","format":"uuid"}});
+    let mut post = write(
+        "Delete data sets.",
+        object(json!({"ids":ids}), &["ids"]),
+        complete(json!({
+            "used_by_simulations":{"type":"integer","minimum":0,"description":"Stored simulations that used them. They keep their results."}
+        })),
+    );
+    post["responses"]["404"] = response(
+        "One of the sets does not exist. Nothing was deleted.",
+        JSON,
+        error_schema(404, ""),
+    );
+    post
+}
+
 fn tables_page() -> Value {
     let mut get = table_read("/api/simulation", &[], tables::SIMULATION_RESULTS);
     for param in get["parameters"].as_array_mut().into_iter().flatten() {
@@ -959,6 +1074,8 @@ pub(super) fn add(paths: &mut Value, all: &mut Value, types: &TableColumns) {
     paths["/api/simulation/{id}"]["get"] = detail();
     paths["/api/simulation/{id}/cancel"]["post"] = cancel();
     paths["/api/simulation/delete"]["post"] = delete();
+    paths["/api/simulation/data-set"] = json!({"get":list_data_sets(),"post":upload()});
+    paths["/api/simulation/data-set/delete"]["post"] = delete_data_sets();
     super::metric::add(paths, all);
     let page = &mut paths["/api/simulation/table/{table}"];
     page["get"] = tables_page();

@@ -12,7 +12,7 @@ use sqlx::postgres::{PgDatabaseError, PgSeverity};
 use uuid::Uuid;
 
 use crate::metric::{MetricFault, status_text};
-use crate::{DataProblem, DataProblemCode, MAX_DELETED_RUNS, RunStatus};
+use crate::{DataProblem, DataProblemCode, MAX_DELETED_RUNS, RowFault, RunStatus};
 
 /// An operation failure with a capture-site backtrace.
 #[derive(Debug)]
@@ -73,6 +73,16 @@ enum ErrorType {
     Simulation(Box<SimError>),
     #[error("a calculation could not run: {0}")]
     Task(String),
+    #[error("the import code failed: {0}")]
+    Import(Box<wamn_import::Error>),
+    #[error("{0}")]
+    InvalidDataSet(String),
+    #[error("the data set has {} errors", .0.len())]
+    WrongRows(Vec<RowFault>),
+    #[error("a data set with the name {0} exists")]
+    DataSetNameTaken(String),
+    #[error("unknown data set")]
+    UnknownDataSet,
 }
 
 fn list(ids: &[Uuid]) -> String {
@@ -195,7 +205,54 @@ pub(crate) fn task(source: &dyn std::error::Error) -> Error {
     capture(ErrorType::Task(source.to_string()))
 }
 
+/// Reports a wrong name or a wrong number of rows of a data set.
+pub(crate) fn invalid_data_set(message: String) -> Error {
+    capture(ErrorType::InvalidDataSet(message))
+}
+
+pub(crate) fn wrong_rows(faults: Vec<RowFault>) -> Error {
+    capture(ErrorType::WrongRows(faults))
+}
+
+pub(crate) fn data_set_name_taken(name: &str) -> Error {
+    capture(ErrorType::DataSetNameTaken(name.into()))
+}
+
+pub(crate) fn unknown_data_set() -> Error {
+    capture(ErrorType::UnknownDataSet)
+}
+
+impl From<wamn_import::Error> for Error {
+    fn from(source: wamn_import::Error) -> Self {
+        capture(ErrorType::Import(Box::new(source)))
+    }
+}
+
 impl Error {
+    /// Returns whether a data set has a wrong name or a wrong number of rows, or a delete too
+    /// many IDs. The text is for the user.
+    pub fn is_invalid_data_set(&self) -> bool {
+        matches!(self.error_type, ErrorType::InvalidDataSet(_))
+    }
+
+    /// Returns the wrong rows of a new data set, otherwise nothing.
+    pub fn data_set_faults(&self) -> &[RowFault] {
+        match &self.error_type {
+            ErrorType::WrongRows(faults) => faults,
+            _ => &[],
+        }
+    }
+
+    /// Returns whether another data set has the name.
+    pub fn is_data_set_name_taken(&self) -> bool {
+        matches!(self.error_type, ErrorType::DataSetNameTaken(_))
+    }
+
+    /// Returns whether a delete names a data set that does not exist.
+    pub fn is_unknown_data_set(&self) -> bool {
+        matches!(self.error_type, ErrorType::UnknownDataSet)
+    }
+
     /// Returns whether the database driver reported a failure that is not a lost run.
     ///
     /// A connection that fails during the commit of a run is such a failure,
@@ -210,6 +267,7 @@ impl Error {
             ErrorType::Database(_) => true,
             ErrorType::Planning(source) => source.is_database(),
             ErrorType::Scheduling(source) => source.is_database(),
+            ErrorType::Import(source) => source.is_database(),
             _ => false,
         }
     }
@@ -452,6 +510,7 @@ impl std::error::Error for Error {
             ErrorType::InvalidResult(source) => Some(source.as_ref()),
             ErrorType::Planning(source) => Some(source.as_ref()),
             ErrorType::Scheduling(source) => Some(source.as_ref()),
+            ErrorType::Import(source) => Some(source.as_ref()),
             ErrorType::PlanRefused(_, source) => Some(source.as_ref()),
             ErrorType::Simulation(source) => Some(source.as_ref()),
             _ => None,

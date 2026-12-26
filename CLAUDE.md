@@ -149,6 +149,10 @@ The repository separates planning, database access, and migrations.
   `profile.rs` has the average demand. `orders.rs` and `stock.rs` read the profile and never the rows of each other, and each one draws with its own seed and name.
   `POST /api/demo/demand` uses the same choice of items and the same draw. Do not change the order of the draws. Fixed digests in the tests show each change.
   `given.rs` turns the settings of a run into the rows of an extraction, and `start_choice.rs` fills the values of a preset. The start draws the orders before it stores the run, and the calculation draws them again.
+- `crates/wamn-sim/src/data_set.rs` stores uploaded orders and stock. `start_read.rs` begins the transaction that reads the start. With a data set, it hides the live tables of `ORDERS` or `STOCK` (`wamn-import/src/tables.rs`) behind temporary tables with the same names, so all queries of a live start work for the set.
+  Run `DISCARD PLANS` after the last CREATE there. Without it, a cached statement reads the live rows in a later run. After it, the transaction is read-only, so no live row can change.
+  A view or an SQL function never sees a temporary table. Do not read orders or stock through one in the start of a run.
+  `data_set/rows.rs` fills the omitted values and has the checks that a foreign key makes for live rows, because a temporary table has none. The position of a table in `TABLES` there is a part of the IDs, so add a table only at the end.
   A new generator needs an entry in `GENERATORS` of `sim-core/src/settings/start.rs`, its own place in the registry, a value in each preset and its own name for the draw. It must not change the rows of the others.
   `wamn_mrp::Rows` replaces stored rows in an extraction. Only the simulation uses it, and its default is the stored rows. If a new query reads orders or stock, check it against `Rows`.
   `tests/generated.rs` runs generated rows and the same rows in the tables. Both results must stay equal.
@@ -191,6 +195,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0025_clear_order_indexes.sql` adds the indexes that a clear of orders needs for the foreign keys to orders, operations and receipt lines.
 - `migrations/0026_simulation_live_order_numbers.sql` fills the numbers of 0023 for stored runs. A run now stores them for each order, so that they stay after a clear of orders.
 - `migrations/0027_firm_order_first_dates.sql` adds `first_need_date` and `refill_date` to firm planned orders. A clear fills them from the run before it deletes the run. Read them where the run can be gone.
+- `migrations/0028_simulation_data_set.sql` creates `sim_data_set` for uploaded orders and stock. It has the rows of a set as one JSON document with business numbers, and no foreign key.
 
 ### Scheduling milestone 3
 
