@@ -801,6 +801,8 @@ A job starts 20 units and gives 18. It uses 41 P, 0.55 h of setup and 1.1 h of r
 - On time: the full quantity shipped by the end of the need date. A shipment exactly at midnight belongs to the day before.
 - The lines on time, shipped late and not shipped add up to the due lines. Missed lines are the due lines without the lines on time.
 - The days late of a line are those of its latest release. The age of an open line is counted from its need date to the last extra day of the trial.
+- `average_days_late_all` = (days late of the lines shipped late + age of the lines not shipped) / number of these lines. It has no value if all lines were on time. `average_days_late` has only the shipped lines, so a policy that ships less can look better with it.
+  Example: 2 lines shipped 3 and 5 days late, and 1 line is open for 20 days. The value is 28 / 3 = 9.333333.
 - Jobs that end after the warm-up and at T at the latest count. The complete cost of such a job counts, but only its hours in the counted days.
 - Purchases and transfers that arrive from the end of the warm-up on and before T count.
 - `scrapped_value` is the value of the lost units until their loss: the parts at standard cost and the finished work. It has the losses in the counted days, also of open jobs, and the planned loss counts too.
@@ -812,6 +814,9 @@ A job starts 20 units and gives 18. It uses 41 P, 0.55 h of setup and 1.1 h of r
 - Stock, transit and processing are at standard cost. Work in progress is parts at standard cost plus hours * rates.
 - An item that any make source uses is an assembly. This includes an item that is also sold. A purchased item stays a purchased item. All others are finished items. A transfer follows the item to its origin.
 - Load of a work center = (setup hours + run hours) / open hours. Stop hours are not load.
+- `stop_hours` is the elapsed time of the repairs, also at night and at the weekend. `stop_open_hours` is only the part in the open hours of the station. For a work center, setup, run and these hours together are never above the open hours.
+  Example: open from Monday to Friday, 06:00 to 22:00. A stop from Friday 20:00 to Monday 08:00 has 60 stop hours and 4 stop hours in open hours.
+  `stop_open_hours` is null for a run from before this value.
 - Planned run hours of an operation = its units * 3600 / (rate * efficiency factor of the station), in whole seconds. This is the time before the event `run_time_pct` changes it. The units are those with which the operation really worked, also units that became scrap.
 - Efficiency = planned run hours / real run hours. Setup is in neither of them. Without the event `run_time_pct` it is exactly 100 percent.
 
@@ -826,7 +831,7 @@ The books of the simulation close at T. Nothing after T can change them.
 | --- | --- |
 | Lines due | Need date in the counted days |
 | Lines on time, missed lines | Counted days and the second T. The first plan after the counted days can give a line its units at T, and T belongs to the day before. |
-| Lines late, average and highest days late | Counted days and extra days |
+| Lines late, average and highest days late, also with the open lines | Counted days and extra days |
 | Lines not shipped and their age | Until the last extra day of the trial |
 | Extra days of the trial | From T to the shipment of the last due line. If a line stays open, all of them, or those before an error |
 | Average and highest stock, work in progress, transit and processing | Counted days |
@@ -834,7 +839,7 @@ The books of the simulation close at T. Nothing after T can change them.
 | Output, job cost, the five differences, source difference of received units, losses | Jobs and receipts of the counted days. A job that ends after T does not count. |
 | Value of the scrapped units, orders with fewer units | Counted days |
 | Item costs | The same jobs and receipts |
-| Comparison with the first policy | The days of its three values: missed lines, average stock and setup hours |
+| Comparison with the first policy | The days of its values. The average days late with the open lines and the lines not shipped use the extra days. |
 
 A run with more extra days therefore changes no other value. A plan of a counted day is also the same, because each plan covers its own horizon.
 
@@ -883,9 +888,9 @@ These two have (items at sites + work centers) * counted days * cases * trials v
 
 A metric is one value that a chart can show, for example the stock value or the missed lines. One registry in `wamn-sim` has all of them.
 Each metric has its dimensions, for example policy, trial, week and item. For each group, the reader first calculates one value for each trial. Then it calculates the statistics over these values.
-A station of two work centers stops only once. So stop hours of several work centers have no sum, and a request must separate them.
+A station of two work centers stops only once. So stop hours of several work centers, also those in open hours, have no sum, and a request must separate them.
 The costs of completed jobs are sums over the days, so a day without a completed job has zero. The stock value and these costs also have the dimension site.
-The load, the efficiency and the setup, run, planned run and stop hours have the dimensions day, week and work center. Without the work center in the request, they are those of all work centers together. A run from before `sim_center_daily` has only the load and the setup, run and stop hours of the complete run. A request by day is then an error with this reason.
+The load, the efficiency and the setup, run, planned run and stop hours have the dimensions day, week and work center. Without the work center in the request, they are those of all work centers together. The stop hours in open hours have no days in any run. A run from before `sim_center_daily` has only the load and the setup, run and stop hours of the complete run. A request by day is then an error with this reason.
 The quantity and the value of the stock of an item have the dimensions day, week, item and site. A request for them must name one item or separate the rows by item. A run from before `sim_item_daily` has them only for some items and by week. A request by day is then an error with this reason.
 The costs of the supplied units of an item come from `sim_item_cost`, for all items and for the whole run. This table has only sums over all trials, so these metrics have only the mean. They leave out the difference of the parts, because it repeats those of lower levels. The differences of all items together are those of the jobs and of the received goods.
 Only by policy and trial, a value comes from `sim_result`, so it is equal to the report. With another dimension it comes from the tables for charts.
@@ -915,7 +920,10 @@ Example with 5 trials. Shown: 410, 420, 430, 440, 450. Base: 430, 410, 420, 420,
 - With several trials, each value has the mean and the values at 10, 50 and 90 percent. The value at p percent is number ceil(p * n / 100) of n sorted values.
 - A trial without a value does not count. For example, a trial without late lines has no average of the days late.
 - Each policy is compared with the first one, trial by trial. The report counts the trials that are better, equal and worse.
-  Better means fewer missed lines, a lower average stock value or fewer setup hours.
+  More lines on time are better. For missed lines, lines not shipped, average days late with the open lines, average stock value and setup hours, less is better.
+- The report also has the size of these differences. A difference is the value of the policy minus the value of the first policy in the same trial. The report gives their mean and their values at 10 and 90 percent.
+  A trial with all lines on time counts as 0 days late.
+  Example: 90, 88, 91, 85 and 90 lines on time against 86, 88, 87, 86 and 85. The differences are 4, 0, 4, -1 and 5. Their mean is 2.4, and the values at 10 and 90 percent are -1 and 5.
 - With one trial the report has only the values.
 
 Example: 95 lines on time and 5 late is better than 90 on time and 10 not shipped. The missed lines are 5 and 10.

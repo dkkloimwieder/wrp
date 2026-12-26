@@ -328,6 +328,9 @@ fn meaning(name: &str) -> &'static str {
         "average_age_not_shipped" => {
             "Average days past the need date of the lines not shipped, until the last extra day of the trial. Null without such a line."
         }
+        "average_days_late_all" => {
+            "Average of the lines shipped late and the lines not shipped. A line not shipped has the days from its need date to the last extra day. Null without such a line. The comparison uses this value and counts a trial with all lines on time as 0 days."
+        }
         "purchased_value_avg" => "Average stock of purchased items.",
         "purchased_value_max" => "Highest stock of purchased items.",
         "assembly_value_avg" => "Average stock of assemblies that other items use.",
@@ -347,6 +350,9 @@ fn meaning(name: &str) -> &'static str {
         "setup_hours" => "Hours of setup.",
         "run_hours" => "Hours of production.",
         "stop_hours" => "Hours of station stops. They are not part of the load.",
+        "stop_open_hours" => {
+            "The part of the stop hours in the open hours of the stations. For a work center, setup, run and these hours together are never above the open hours. Null for a run from before this value."
+        }
         "open_hours" => "Open hours of the stations.",
         "load_pct" => "Setup and run hours in percent of the open hours. Null without open hours.",
         "output_standard_cost" => {
@@ -421,8 +427,13 @@ fn schemas(schemas: &mut Value) {
     });
     let count = json!({"type":"integer","minimum":0});
     schemas["SimulationOutcomes"] = with_note(
-        complete(json!({"better":count,"equal":count,"worse":count})),
-        "Number of trials. Each trial is compared with the same trial of the first policy.",
+        complete(json!({
+            "better":count,"equal":count,"worse":count,
+            "mean":decimal("Mean of the differences."),
+            "p10":decimal("Difference at 10 percent."),
+            "p90":decimal("Difference at 90 percent.")
+        })),
+        "Each trial is compared with the same trial of the first policy. better, equal and worse are numbers of trials. A difference is the value of this policy minus the value of the first policy. More lines on time are better. For all other values, less is better.",
     );
     schemas["SimulationSettings"] = settings();
     schemas["SimulationStoredSettings"] = stored_settings();
@@ -556,7 +567,8 @@ fn detail() -> Value {
             "open_lines_max":{"type":"integer","minimum":0,"description":"Highest number of due lines that were still open at the end of a trial."}
         }))), "Extra days after the counted days until each due line was shipped. Null for a failed result, and for a run from before the extra days."),
         "compared_with_first":or_null(complete(json!({
-            "missed_lines":outcomes,"stock_value":outcomes,"setup_hours":outcomes
+            "missed_lines":outcomes,"lines_on_time":outcomes,"lines_not_shipped":outcomes,
+            "average_days_late_all":outcomes,"stock_value":outcomes,"setup_hours":outcomes
         })))
     }));
     let policy = complete(json!({

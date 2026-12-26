@@ -23,7 +23,7 @@ const STORED_LIMIT: Decimal = Decimal::from_parts(2_808_348_672, 232_830_643, 0,
 /// Name, type and unit of one value, for the report and for a user interface.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct ValueInfo<T> {
-    /// The field name, or `missed_lines`.
+    /// The field name, `missed_lines` or `average_days_late_all`.
     pub name: &'static str,
     /// The type of the value in one trial. A mean can have decimal places.
     pub value_type: ValueType,
@@ -119,6 +119,9 @@ pub const TRIAL_VALUES: &[ValueInfo<TrialValues>] = &[
     decimal("average_age_not_shipped", Unit::Days, |v| {
         v.average_age_not_shipped
     }),
+    decimal("average_days_late_all", Unit::Days, |v| {
+        v.average_days_late_all()
+    }),
     money("purchased_value_avg", |v| Some(v.purchased_value_avg)),
     money("purchased_value_max", |v| Some(v.purchased_value_max)),
     money("assembly_value_avg", |v| Some(v.assembly_value_avg)),
@@ -136,6 +139,7 @@ pub const TRIAL_VALUES: &[ValueInfo<TrialValues>] = &[
     decimal("setup_hours", Unit::Hours, |v| Some(v.setup_hours)),
     decimal("run_hours", Unit::Hours, |v| Some(v.run_hours)),
     decimal("stop_hours", Unit::Hours, |v| Some(v.stop_hours)),
+    decimal("stop_open_hours", Unit::Hours, |v| v.stop_open_hours),
     money("output_standard_cost", |v| Some(v.output_standard_cost)),
     money("job_cost_at_standard", |v| Some(v.job_cost_at_standard)),
     money("cause_lot_size", |v| Some(v.cause_lot_size)),
@@ -159,6 +163,7 @@ pub const WORK_CENTER_VALUES: &[ValueInfo<WorkCenterHours>] = &[
     decimal("setup_hours", Unit::Hours, |v| Some(v.setup_hours)),
     decimal("run_hours", Unit::Hours, |v| Some(v.run_hours)),
     decimal("stop_hours", Unit::Hours, |v| Some(v.stop_hours)),
+    decimal("stop_open_hours", Unit::Hours, |v| v.stop_open_hours),
     decimal("open_hours", Unit::Hours, |v| Some(v.open_hours)),
     decimal("load_pct", Unit::Percent, |v| v.load_pct),
 ];
@@ -265,6 +270,10 @@ pub struct TrialValues {
     pub run_hours: Decimal,
     /// Hours of station stops of all work centers.
     pub stop_hours: Decimal,
+    /// The part of the stop hours in the open hours of the stations.
+    ///
+    /// Absent for a run from before this value.
+    pub stop_open_hours: Option<Decimal>,
     /// Hours and load of each work center, the same work centers in each trial.
     pub work_centers: Vec<WorkCenterHours>,
     /// Good units of the completed jobs at the standard cost of the preferred source.
@@ -314,6 +323,10 @@ pub struct WorkCenterHours {
     pub run_hours: Decimal,
     /// Hours of station stops.
     pub stop_hours: Decimal,
+    /// The part of the stop hours in the open hours, absent for a run from before this value.
+    ///
+    /// Setup, run and these hours are never above the open hours.
+    pub stop_open_hours: Option<Decimal>,
     /// Open hours in the calendars of the stations.
     pub open_hours: Decimal,
     /// Setup and run hours in percent of the open hours, absent without open hours.
@@ -357,12 +370,30 @@ impl TrialValues {
     pub fn missed_lines(&self) -> u32 {
         self.lines_due.saturating_sub(self.lines_on_time)
     }
+
+    /// Returns the average days late of the late lines and of the lines not shipped.
+    ///
+    /// A line not shipped has the days from its need date to the last extra day. The value is
+    /// absent if all lines were on time.
+    #[must_use]
+    pub fn average_days_late_all(&self) -> Option<Decimal> {
+        // The days of a line are whole, so the sum behind a rounded average is exact.
+        let days = |average: Option<Decimal>, lines: u32| {
+            let average = average.unwrap_or_default();
+            let sum = average.checked_mul(lines.into())?;
+            Some(sum.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero))
+        };
+        let late = days(self.average_days_late, self.lines_late)?;
+        let open = days(self.average_age_not_shipped, self.lines_not_shipped)?;
+        let lines = Decimal::from(self.lines_late) + Decimal::from(self.lines_not_shipped);
+        late.checked_add(open)?.checked_div(lines)
+    }
 }
 
 /// Calculates the load of a work center from its hours.
 ///
 /// Load is setup and run time. Stop hours do not count as load.
-/// The result is absent if there are no open hours.
+/// The load is absent if there are no open hours. The result has no `stop_open_hours`.
 #[must_use]
 pub fn work_center_hours(
     work_center_id: ExtKey,
@@ -379,6 +410,7 @@ pub fn work_center_hours(
         setup_hours: round_stored(setup_hours),
         run_hours: round_stored(run_hours),
         stop_hours: round_stored(stop_hours),
+        stop_open_hours: None,
         open_hours: round_stored(open_hours),
     }
 }

@@ -1246,7 +1246,7 @@ curl -fsS "$api/simulation/$run_id/metric?metric=missed_lines&by=item&policy=2&b
 - `base_policy` and `base_condition` compare each row with another policy or condition. The row then also has `base`, `difference` and `percent`. `difference=by_trial` first compares the same trial of both sides, and this is the default. `difference=of_statistics` compares the two statistics.
 - For sales lines, day and week are those of the need date. For all other metrics they are calendar days. `date_basis` names the meaning.
 - The stock value and the costs of completed jobs can also have the dimension `site`. A job counts completely on the day of its end.
-- Two work centers can share a station, so `stop_hours` of several work centers have no sum. Then `work_center` must be in `by`. The list names such dimensions in `single_value`.
+- Two work centers can share a station, so `stop_hours` and `stop_open_hours` of several work centers have no sum. Then `work_center` must be in `by`. The list names such dimensions in `single_value`.
 - An answer has at most 500,000 rows on all pages if it has a base or daily values of items or work centers. A larger request gets the error `too_many_rows`.
 - If the stored values cannot answer a combination, the answer is HTTP 422. It lists all faults and the possible choices.
 - With several conditions, for example several variants of an event, select one `condition` or put it into `by`. A run without them has only number 1 with the name `stored data`.
@@ -1259,6 +1259,8 @@ curl -fsS "$api/simulation/$run_id/metric?metric=missed_lines&by=item&policy=2&b
 - The old setting `stock_items` has no effect. A start still accepts it.
 - `item_supply_cost`, `item_supply_standard_cost` and `item_supply_cost_difference` have the mean cost of every item for the whole run. A base needs `difference=of_statistics` for them.
 - You can delete sales orders after a run. The run keeps their numbers. Only a run from before migration 0026 shows the ID, if its order was already deleted at the migration.
+- `stop_hours` counts the elapsed time of the repairs. `stop_open_hours` has only the part in the open hours of the stations. It answers by policy, condition, trial and `work_center`, not by day. A run from before migration 0029 has no value for it.
+- `average_days_late` leaves out the lines that did not ship. To compare policies, use `average_days_late_all`. It counts them with their age at the end of the run.
 - `scrapped_value` and `reduced_orders` answer only by policy, condition and trial. A run from before migration 0021 has no value for them, and this does not mean zero.
 
 ### Change the forecast
@@ -1363,6 +1365,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0026](migrations/0026_simulation_live_order_numbers.sql) fills the numbers of the sales orders of stored simulations. A run now stores these numbers for each order.
 - [0027](migrations/0027_firm_order_first_dates.sql) adds `first_need_date` and `refill_date` to firm planned orders. A clear fills them before it deletes the runs, so that MRP does not order the same units again.
 - [0028](migrations/0028_simulation_data_set.sql) creates `sim_data_set` for uploaded orders and stock of simulations.
+- [0029](migrations/0029_simulation_stop_open_hours.sql) adds the nullable `stop_open_hours` to `sim_result`.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

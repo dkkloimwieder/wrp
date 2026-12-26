@@ -573,7 +573,7 @@ const CENTERS: &[Dimension] = &[
     Dimension::Week,
     Dimension::WorkCenter,
 ];
-/// The dimensions of the hours of an old run.
+/// The dimensions of hours without days, as in an old run.
 const CENTERS_ONLY: &[Dimension] = &[
     Dimension::Policy,
     Dimension::Condition,
@@ -625,8 +625,9 @@ const SECONDS_PER_HOUR: Decimal = Decimal::from_parts(3600, 0, 0, false, 0);
 const STOCK_VALUE: &str = "stock_value";
 /// The key of the metric that also counts lines by class of days late.
 const LINES_DUE: &str = "lines_due";
-/// The key of the metric that counts a shared station for each of its work centers.
+/// The keys of the metrics that count a shared station for each of its work centers.
 const STOP_HOURS: &str = "stop_hours";
+const STOP_OPEN_HOURS: &str = "stop_open_hours";
 
 impl Metric {
     /// Returns every dimension that a complete run can answer.
@@ -640,6 +641,8 @@ impl Metric {
             // Any other count of lines already selects some classes.
             Source::Lines(..) if self.key == LINES_DUE => CLASSES,
             Source::Lines(..) => LINES,
+            // The tables by day have only the elapsed stops.
+            Source::Centers(..) if self.key == STOP_OPEN_HOURS => CENTERS_ONLY,
             Source::Centers(..) | Source::RunTimes(_) => CENTERS,
             Source::Items { .. } => ITEMS,
             Source::Supply(_) => SUPPLY,
@@ -668,7 +671,7 @@ impl Metric {
     /// the rows. The stops of two work centers can be those of one station.
     #[must_use]
     pub fn single_value(&self) -> &'static [Dimension] {
-        if self.key == STOP_HOURS {
+        if [STOP_HOURS, STOP_OPEN_HOURS].contains(&self.key) {
             &[Dimension::WorkCenter]
         } else {
             &[]
@@ -708,6 +711,7 @@ impl Metric {
     #[must_use]
     pub fn date_basis(&self) -> Option<DateBasis> {
         match self.source {
+            Source::Centers(..) if self.key == STOP_OPEN_HOURS => None,
             Source::Days(..)
             | Source::Jobs(..)
             | Source::Items { .. }
@@ -1044,6 +1048,13 @@ pub const METRICS: &[Metric] = &[
         "Highest number of days late of the lines that shipped late. Lines that did not ship are not in it.",
     ),
     days_late(
+        "average_days_late_all",
+        "Average days late with open lines",
+        Some(TrialValues::average_days_late_all),
+        |t| ratio(t.past_days, t.due - t.on_time),
+        "Average days late of the lines that shipped late and of the lines that did not ship. A line that did not ship has the days until the end of the last extra day. Lines on time are not in it.",
+    ),
+    days_late(
         "days_past_need",
         "Days past the need date",
         None,
@@ -1073,6 +1084,14 @@ pub const METRICS: &[Metric] = &[
         |v| Some(v.stop_hours),
         |c| Some(c.stop_hours),
         "Hours of station stops. A station of two work centers counts for both of them, but only once in the total.",
+    ),
+    hours(
+        STOP_OPEN_HOURS,
+        "Stop hours in open hours",
+        LOWER,
+        |v| v.stop_open_hours,
+        |c| c.stop_open_hours,
+        "The part of the stop hours in the open hours of the stations, without nights and weekends. A station of two work centers counts for both of them, but only once in the total. An old run has no value.",
     ),
     metric(
         "load_pct",

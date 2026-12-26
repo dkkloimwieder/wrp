@@ -8,7 +8,8 @@ use serde_json::json;
 use sim_core::charts::Charts;
 use sim_core::input::Case;
 use sim_core::result::{
-    CaseTrials, ItemCost, SimulationResult, TrialValues, run_cost, work_center_hours,
+    CaseTrials, ItemCost, SimulationResult, TrialValues, WorkCenterHours, run_cost,
+    work_center_hours,
 };
 use sim_core::settings::STORED_DATA;
 use sqlx::PgPool;
@@ -77,13 +78,17 @@ pub fn trial(keys: Keys, missed: u32) -> TrialValues {
         setup_hours: millionths(1_000_015),
         run_hours: millionths(1_000_016),
         stop_hours: millionths(1_000_017),
-        work_centers: vec![work_center_hours(
-            ExtKey(keys.work_center.to_string()),
-            hours(10),
-            hours(65),
-            hours(7),
-            hours(120),
-        )],
+        stop_open_hours: Some(millionths(1_000_000)),
+        work_centers: vec![WorkCenterHours {
+            stop_open_hours: Some(hours(5)),
+            ..work_center_hours(
+                ExtKey(keys.work_center.to_string()),
+                hours(10),
+                hours(65),
+                hours(7),
+                hours(120),
+            )
+        }],
         output_standard_cost: millionths(1_000_018),
         job_cost_at_standard: millionths(1_000_019),
         cause_lot_size: millionths(-1_000_020),

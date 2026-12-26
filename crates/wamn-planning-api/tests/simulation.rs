@@ -418,6 +418,7 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
         trial.extra_days = None;
         trial.scrapped_value = None;
         trial.reduced_orders = None;
+        trial.stop_open_hours = None;
     }
     run.finish(&found, done).await?;
     let router = wamn_planning_api::router(pool.clone());
@@ -445,7 +446,7 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
     );
     assert_eq!(
         first["values"].as_object().map(serde_json::Map::len),
-        Some(36)
+        Some(38)
     );
     assert_eq!(first["values"]["scrapped_value"]["mean"], "1.000027");
     assert_eq!(first["values"]["reduced_orders"]["mean"], "28");
@@ -454,6 +455,10 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
                          "trials_with_value": 0});
     assert_eq!(second["values"]["scrapped_value"], unknown);
     assert_eq!(second["values"]["reduced_orders"], unknown);
+    assert_eq!(second["values"]["stop_open_hours"], unknown);
+    assert_eq!(first["values"]["stop_open_hours"]["mean"], "1");
+    // 9 lines with 23 days and an open line with 7 days, and the open line alone.
+    assert_eq!(first["values"]["average_days_late_all"]["p10"], "3");
     // Missed lines are 10 and 1 for the base policy and 5 and 1 for the other one.
     assert_eq!(
         first["values"]["missed_lines"],
@@ -480,7 +485,11 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
     assert_eq!(first["compared_with_first"], Value::Null);
     assert_eq!(
         second["compared_with_first"]["missed_lines"],
-        json!({"better": 1, "equal": 1, "worse": 0})
+        json!({"better": 1, "equal": 1, "worse": 0, "mean": "-2.5", "p10": "-5", "p90": "0"})
+    );
+    assert_eq!(
+        second["compared_with_first"]["lines_on_time"],
+        json!({"better": 1, "equal": 1, "worse": 0, "mean": "2.5", "p10": "0", "p90": "5"})
     );
     let center = &first["work_centers"][0];
     assert_eq!(
@@ -721,7 +730,7 @@ async fn the_detail_has_a_result_for_each_condition(pool: PgPool) -> TestResult 
     // The first policy misses 10 and 1 lines today, and the second one 5 and 1.
     assert_eq!(
         today["compared_with_first"]["missed_lines"],
-        json!({"better": 1, "equal": 1, "worse": 0})
+        json!({"better": 1, "equal": 1, "worse": 0, "mean": "-2.5", "p10": "-5", "p90": "0"})
     );
     assert_eq!(
         slow,

@@ -18,7 +18,9 @@ use sim_core::fixture::{DAY_S, clock, date, sale, settings};
 use sim_core::ids::{JobId, SupplyKey};
 use sim_core::input::Case;
 use sim_core::ledger::TrialResult;
-use sim_core::result::{CaseTrials, SimulationResult, TrialValues, validate, work_center_hours};
+use sim_core::result::{
+    CaseTrials, SimulationResult, TrialValues, WorkCenterHours, validate, work_center_hours,
+};
 use sim_core::world::{OpenSale, OperationRun, OperationStatus, World};
 
 /// A report accepts these values.
@@ -366,11 +368,16 @@ fn hours_and_load_stop_at_both_ends() {
     assert_eq!((values.setup_hours, values.run_hours), (d("1"), d("41")));
     // Both work centers of the station lose the time, but it stops only once.
     assert_eq!(values.stop_hours, d("2"));
+    // The station is closed during the repair.
     let expected = [
         work_center_hours(key("Cut"), d("1"), d("5"), d("2"), d("32")),
         work_center_hours(key("Idle"), d("0"), d("0"), d("0"), d("0")),
         work_center_hours(key("Weld"), d("0"), d("36"), d("2"), d("64")),
-    ];
+    ]
+    .map(|hours| WorkCenterHours {
+        stop_open_hours: Some(Decimal::ZERO),
+        ..hours
+    });
     assert_eq!(values.work_centers, expected);
     assert_eq!(values.work_centers[0].load_pct, Some(d("18.75")));
     assert_eq!(values.work_centers[1].load_pct, None);
@@ -401,6 +408,41 @@ fn a_repair_before_the_counted_days_counts_only_its_rest() {
     let values = factory.finish(&clock).values;
     assert_eq!(values.stop_hours, d("3"));
     assert_eq!(values.work_centers[0].stop_hours, d("3"));
+    // The station is never open.
+    assert_eq!(values.stop_open_hours, Some(Decimal::ZERO));
+}
+
+// Test 1 of the analysis of late sales.
+#[test]
+fn a_stop_over_a_weekend_counts_only_its_open_hours() {
+    let mut c = Catalog::new();
+    // Days 5 and 6 are the weekend. The other days are open from 6 to 22 o'clock.
+    let open = (0..8).filter(|day| ![5, 6].contains(day));
+    let open = open.map(|day| span(day * DAY_S + 6 * HOUR, day * DAY_S + 22 * HOUR));
+    c.center("W", "30", "50", open.collect());
+    // A second work center uses the same station.
+    let mut other = c.stations[0].clone();
+    other.work_center_id = key("X");
+    c.center("X", "30", "50", Vec::new());
+    c.stations.push(other);
+    let (basis, clock) = c.basis(1, 7);
+    let mut factory = Factory::new(&basis, &[], Vec::new(), Vec::new(), &["W"]);
+    // From 20 o'clock on Friday, day 4, to 8 o'clock on Monday, day 7.
+    let (start, end) = (4 * DAY_S + 20 * HOUR, 7 * DAY_S + 8 * HOUR);
+    factory.at(start);
+    let until = SchedTime(end);
+    factory
+        .ledger
+        .stop_station(&mut factory.world, &station("W"), until);
+    factory.at(end);
+    factory.world.set_down(&station("W"), None);
+    let values = factory.finish(&clock).values;
+    assert_eq!(values.stop_hours, d("60"));
+    assert_eq!(values.stop_open_hours, Some(d("4")));
+    for center in &values.work_centers {
+        assert_eq!(center.stop_open_hours, Some(d("4")));
+        assert_eq!(center.open_hours, d("80"));
+    }
 }
 
 /// A release of a line, or the line itself. The time of the shipment is a day with a fraction.

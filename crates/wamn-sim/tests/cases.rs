@@ -412,7 +412,8 @@ async fn the_command_shows_conditions_failures_and_changed_items(pool: PgPool) -
         "Changed item settings",
         "more stock / today Safety stock in days purchased items 3 2 0 0 18.4",
         "Trials better / equal / worse than policy base in the same condition",
-        "more stock / today 1 / 1 / 0 0 / 2 / 0 0 / 2 / 0",
+        "more stock / today 1 / 1 / 0 1 / 1 / 0 0 / 2 / 0 0 / 1 / 1 0 / 2 / 0 0 / 2 / 0",
+        "Mean difference (10 % / 90 %) from policy base in the same condition",
     ] {
         assert!(
             lines.iter().any(|line| line == expected),

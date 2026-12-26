@@ -72,12 +72,14 @@ async fn a_finished_run_reads_back_every_value(pool: PgPool) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_run_from_before_the_scrap_has_no_values_of_it(pool: PgPool) -> TestResult {
+async fn a_run_from_before_a_value_does_not_have_it(pool: PgPool) -> TestResult {
     let mut expected = result(keys(&pool).await?);
     // The second policy stands for an old run.
     for trial in expected.cases[1].outcome.as_mut().expect("values") {
         trial.scrapped_value = None;
         trial.reduced_orders = None;
+        trial.stop_open_hours = None;
+        trial.work_centers[0].stop_open_hours = None;
     }
     let mut run = admit(&pool, &new_run()).await?;
     run.finish(&expected, DONE).await?;
@@ -100,7 +102,11 @@ async fn a_run_from_before_the_scrap_has_no_values_of_it(pool: PgPool) -> TestRe
         ],
         "{text}"
     );
-    for change in ["scrapped_value = -0.000001", "reduced_orders = -1"] {
+    for change in [
+        "scrapped_value = -0.000001",
+        "reduced_orders = -1",
+        "stop_open_hours = -0.000001",
+    ] {
         let sql =
             format!("ALTER TABLE sim_result DISABLE TRIGGER USER; UPDATE sim_result SET {change}");
         let refused = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await;
@@ -341,8 +347,12 @@ combine 30  100 (100 / 100 / 100)      97 (95 / 95 / 99)       3 (1 / 1 / 5)    
     assert!(words(&text).contains(&words(sales)), "{text}");
     let compared = "
 Trials better / equal / worse than policy base
-policy missed lines stock value setup hours
-combine 30 1 / 1 / 0 0 / 2 / 0 0 / 2 / 0";
+policy missed lines lines on time not shipped average days late stock value setup hours
+combine 30 1 / 1 / 0 1 / 1 / 0 0 / 2 / 0 0 / 1 / 1 0 / 2 / 0 0 / 2 / 0
+
+Mean difference (10 % / 90 %) from policy base
+policy missed lines lines on time not shipped average days late stock value setup hours
+combine 30 -2.5 (-5 / 0) 2.5 (0 / 5) 0 (0 / 0) 0.2 (0 / 0.4) 0 (0 / 0) 0 (0 / 0)";
     assert!(words(&text).ends_with(compared), "{text}");
     // The columns are aligned: all lines of a group have the same length.
     let group: Vec<_> = text

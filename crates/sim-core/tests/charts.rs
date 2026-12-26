@@ -23,7 +23,9 @@ use sim_core::ledger::Ledger;
 use sim_core::matrix::matrix;
 use sim_core::planner::NoWatch;
 use sim_core::random::Trial;
-use sim_core::result::{SimulationResult, TrialValues, round_stored, validate, work_center_hours};
+use sim_core::result::{
+    SimulationResult, TrialValues, WorkCenterHours, round_stored, validate, work_center_hours,
+};
 use sim_core::runner::{NoRunWatch, run};
 use sim_core::settings::{Condition, FaultCode};
 use sim_core::world::{OpenSale, Opening, Sale};
@@ -233,7 +235,15 @@ fn check_centers(centers: &[&CenterRow], trials: usize, trial: usize, values: &T
             of_trial(&row.stop_seconds),
             hours(row.open_seconds.iter().sum()),
         );
+        let stop_open = stored.stop_open_hours.unwrap();
+        let sums = WorkCenterHours {
+            stop_open_hours: Some(stop_open),
+            ..sums
+        };
         assert_eq!(sums, *stored);
+        let used = stored.setup_hours + stored.run_hours + stop_open;
+        assert!(used <= stored.open_hours + decimal("0.000002"));
+        assert!(stop_open <= stored.stop_hours);
         stops += of_trial(&row.stop_once_seconds);
         for (standard, run) in row.standard_seconds.iter().zip(&row.run_seconds) {
             assert_eq!(standard.is_zero(), *run == 0);

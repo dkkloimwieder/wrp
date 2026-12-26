@@ -74,7 +74,7 @@ fn every_key_of_the_registry_is_different_and_can_be_sent() {
             assert!(!text.contains("standard"), "{text}");
         }
     }
-    assert_eq!(METRICS.len(), 47);
+    assert_eq!(METRICS.len(), 49);
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -180,6 +180,17 @@ async fn lines_are_counted_in_each_trial_and_each_class(pool: PgPool) -> TestRes
         })
     );
 
+    let late = first(request(
+        "average_days_late_all",
+        "week",
+        "mean,p50,p90,count",
+    ));
+    let late = read(&pool, chart.run, &late).await?;
+    // The late lines have 1, 3 and 8 days, and the open line has 6.
+    assert_eq!(
+        late["rows"][0]["values"]["average_days_late_all"],
+        json!({"mean": "4.5", "p50": "3", "p90": "8", "count": 4})
+    );
     let metrics = "missed_lines,average_days_late,days_past_need,max_days_late";
     let weeks = first(request(metrics, "week", "mean,p50,p90,count"));
     let answer = read(&pool, chart.run, &weeks).await?;
@@ -929,13 +940,23 @@ async fn a_shared_station_never_counts_twice(pool: PgPool) -> TestResult {
     let one = with(both.clone(), &centers[1..]);
     let answer = read(&pool, run, &one).await?;
     assert_eq!(answer["rows"][0]["values"]["stop_hours"]["max"], "5");
+    // The rows are from before the stops in open hours. They have no value and not 0.
+    let old = first(request("stop_open_hours", "work_center", "mean,count"));
+    let answer = read(&pool, run, &old).await?;
+    for row in answer["rows"].as_array().ok_or("rows")? {
+        let values = &row["values"]["stop_open_hours"];
+        assert_eq!(values, &json!({"mean": null, "count": 0}));
+    }
+    assert_eq!(answer["total"], 2);
     let mut apart = both.clone();
     apart.by = words("policy,work_center");
     assert_eq!(read(&pool, run, &apart).await?["total"], 2);
 
     let list = json!(list_metrics(&pool, Some(run)).await?);
     for metric in list["metrics"].as_array().ok_or("metrics")? {
-        let single = if metric["key"] == "stop_hours" {
+        let single = if ["stop_hours", "stop_open_hours"]
+            .contains(&metric["key"].as_str().unwrap_or_default())
+        {
             json!(["work_center"])
         } else {
             json!([])

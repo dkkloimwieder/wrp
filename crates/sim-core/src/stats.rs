@@ -13,7 +13,7 @@ use sched_core::{BookingPhase, SchedTime, TimeInterval};
 use crate::basis::{CostBasis, Period, hours, per, plus, times};
 use crate::calendar::SimClock;
 use crate::charts::LineResult;
-use crate::result::{TrialValues, work_center_hours};
+use crate::result::{TrialValues, WorkCenterHours, round_stored, work_center_hours};
 use crate::settings::ItemGroup;
 use crate::stock::add;
 use crate::world::{Sale, WorkSegment};
@@ -94,6 +94,7 @@ struct Seconds {
     setup: u64,
     run: u64,
     stop: u64,
+    stop_open: u64,
 }
 
 /// Values that grow while the factory runs.
@@ -111,6 +112,7 @@ pub(crate) struct Stats<'a> {
     centers: Vec<Seconds>,
     // A station of two work centers stops once.
     stop_s: u64,
+    stop_open_s: u64,
 }
 
 impl<'a> Stats<'a> {
@@ -126,6 +128,7 @@ impl<'a> Stats<'a> {
             area: Holdings::default(),
             centers: vec![Seconds::default(); basis.work_centers().len()],
             stop_s: 0,
+            stop_open_s: 0,
         }
     }
 
@@ -194,15 +197,14 @@ impl<'a> Stats<'a> {
         }
     }
 
-    /// Counts the elapsed hours of a repair that starts now.
-    pub(crate) fn stop(&mut self, centers: &[usize], until: SchedTime) {
-        let seconds = self.period.counted_s(TimeInterval {
-            start_at: self.now,
-            end_at: until,
-        });
+    /// Counts the elapsed hours of a repair and those in which the station is open.
+    pub(crate) fn stop(&mut self, centers: &[usize], repair: TimeInterval, open_s: u64) {
+        let seconds = self.period.counted_s(repair);
         self.stop_s += seconds;
+        self.stop_open_s += open_s;
         for center in centers {
             self.centers[*center].stop += seconds;
+            self.centers[*center].stop_open += open_s;
         }
     }
 
@@ -267,12 +269,14 @@ impl<'a> Stats<'a> {
         values.setup_hours = sum(|row| row.setup);
         values.run_hours = sum(|row| row.run);
         values.stop_hours = hours(self.stop_s);
+        values.stop_open_hours = Some(hours(self.stop_open_s));
         values.work_centers = basis
             .work_centers()
             .iter()
             .zip(&self.centers)
-            .map(|(center, row)| {
-                work_center_hours(
+            .map(|(center, row)| WorkCenterHours {
+                stop_open_hours: Some(round_stored(hours(row.stop_open))),
+                ..work_center_hours(
                     center.id.clone(),
                     hours(row.setup),
                     hours(row.run),

@@ -372,7 +372,7 @@ const TRIAL_COLUMNS: &str = "trial, lines_due, lines_on_time, lines_late, lines_
     finished_value_avg, finished_value_max, stock_value_avg, stock_value_max,
     wip_value_avg, wip_value_max, transit_value_avg, transit_value_max,
     processing_value_avg, processing_value_max, setup_hours, run_hours, stop_hours,
-    output_standard_cost, job_cost_at_standard, cause_lot_size, cause_run_time, cause_material,
+    stop_open_hours, output_standard_cost, job_cost_at_standard, cause_lot_size, cause_run_time, cause_material,
     cause_scrap, cause_source, cause_source_received, loss_value,
     scrapped_value, reduced_orders";
 
@@ -519,6 +519,7 @@ fn trial_values(row: &PgRow) -> sqlx::Result<TrialValues> {
         setup_hours: value("setup_hours")?,
         run_hours: value("run_hours")?,
         stop_hours: value("stop_hours")?,
+        stop_open_hours: row.try_get("stop_open_hours")?,
         work_centers,
         output_standard_cost: value("output_standard_cost")?,
         job_cost_at_standard: value("job_cost_at_standard")?,
@@ -581,6 +582,7 @@ fn stored(values: &TrialValues) -> TrialValues {
         hours.setup_hours = number(hours.setup_hours);
         hours.run_hours = number(hours.run_hours);
         hours.stop_hours = number(hours.stop_hours);
+        hours.stop_open_hours = hours.stop_open_hours.map(number);
         hours.open_hours = number(hours.open_hours);
         hours.load_pct = hours.load_pct.map(number);
     }

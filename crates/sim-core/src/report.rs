@@ -100,7 +100,7 @@ pub enum Statistic {
     },
 }
 
-/// In how many trials a policy was better than the first policy.
+/// In how many trials a policy was better than the first policy, and by how much.
 ///
 /// Each trial is compared with the same trial of the first policy in the same
 /// condition.
@@ -108,13 +108,21 @@ pub enum Statistic {
 pub struct Comparison {
     /// Fewer missed lines are better.
     pub missed_lines: Outcomes,
+    /// More lines on time are better.
+    pub lines_on_time: Outcomes,
+    /// Fewer lines not shipped are better.
+    pub lines_not_shipped: Outcomes,
+    /// Fewer days late are better. A trial with all lines on time counts as 0 days.
+    pub average_days_late_all: Outcomes,
     /// A lower average stock value is better.
     pub stock_value: Outcomes,
     /// Fewer setup hours are better.
     pub setup_hours: Outcomes,
 }
 
-/// Number of trials for each outcome of a comparison.
+/// Number of trials for each outcome of a comparison, and the size of the differences.
+///
+/// A difference is the value of the policy minus the value of the first policy in one trial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub struct Outcomes {
     /// Trials with a better value than the first policy.
@@ -123,6 +131,12 @@ pub struct Outcomes {
     pub equal: u32,
     /// Trials with a worse value.
     pub worse: u32,
+    /// The mean of the differences, rounded to six places.
+    pub mean: Option<Decimal>,
+    /// The difference at 10 percent by nearest rank.
+    pub p10: Option<Decimal>,
+    /// The difference at 90 percent by nearest rank.
+    pub p90: Option<Decimal>,
 }
 
 /// Calculates the report of all cases in their order.
@@ -370,21 +384,35 @@ pub fn nearest_rank(sorted: &[Decimal], percent: usize) -> Decimal {
 }
 
 fn compare(first: &[TrialValues], policy: &[TrialValues]) -> Comparison {
-    let count = |value: fn(&TrialValues) -> Decimal| {
-        let mut outcomes = Outcomes::default();
-        for (base, trial) in first.iter().zip(policy) {
-            let counter = match value(trial).cmp(&value(base)) {
-                Ordering::Less => &mut outcomes.better,
+    let outcomes = |better: Ordering, value: fn(&TrialValues) -> Decimal| {
+        let pairs = policy.iter().zip(first);
+        let pairs = pairs.map(|(trial, base)| (value(trial), value(base)));
+        let found = differences(pairs.clone()).summary;
+        let mut outcomes = Outcomes {
+            mean: found.mean.map(|value| value.normalize()),
+            p10: found.p10.map(|value| value.normalize()),
+            p90: found.p90.map(|value| value.normalize()),
+            ..Outcomes::default()
+        };
+        for (shown, base) in pairs {
+            let counter = match shown.cmp(&base) {
                 Ordering::Equal => &mut outcomes.equal,
-                Ordering::Greater => &mut outcomes.worse,
+                order if order == better => &mut outcomes.better,
+                _ => &mut outcomes.worse,
             };
             *counter += 1;
         }
         outcomes
     };
+    let lower = |value| outcomes(Ordering::Less, value);
     Comparison {
-        missed_lines: count(|trial| trial.missed_lines().into()),
-        stock_value: count(|trial| round_stored(trial.stock_value_avg)),
-        setup_hours: count(|trial| round_stored(trial.setup_hours)),
+        missed_lines: lower(|trial| trial.missed_lines().into()),
+        lines_on_time: outcomes(Ordering::Greater, |trial| trial.lines_on_time.into()),
+        lines_not_shipped: lower(|trial| trial.lines_not_shipped.into()),
+        average_days_late_all: lower(|trial| {
+            round_stored(trial.average_days_late_all().unwrap_or_default())
+        }),
+        stock_value: lower(|trial| round_stored(trial.stock_value_avg)),
+        setup_hours: lower(|trial| round_stored(trial.setup_hours)),
     }
 }

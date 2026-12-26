@@ -302,7 +302,14 @@ pub struct CostBasis {
     sources: BTreeMap<ExtKey, SourceBasis>,
     unit_costs: BTreeMap<ExtKey, Decimal>,
     work_centers: Vec<WorkCenter>,
-    stations: BTreeMap<sched_core::ExtKey, Vec<usize>>,
+    stations: BTreeMap<sched_core::ExtKey, Station>,
+}
+
+/// The work centers of a station by their positions, and its open intervals.
+#[derive(Debug, Default)]
+struct Station {
+    centers: Vec<usize>,
+    open: Vec<TimeInterval>,
 }
 
 fn total(cost: Cost) -> Result<Decimal, SimError> {
@@ -431,14 +438,13 @@ impl CostBasis {
         }
 
         let mut open = vec![Vec::new(); centers.0.len()];
-        let mut station_centers = BTreeMap::<_, Vec<_>>::new();
+        let mut own = BTreeMap::<_, Station>::new();
         for row in stations {
             let center = centers.position(&row.work_center_id);
             open[center].extend_from_slice(&row.open);
-            station_centers
-                .entry(row.station.clone())
-                .or_default()
-                .push(center);
+            let station = own.entry(row.station.clone()).or_default();
+            station.centers.push(center);
+            station.open.clone_from(&row.open);
         }
         Ok(Self {
             period,
@@ -456,7 +462,7 @@ impl CostBasis {
                     open,
                 })
                 .collect(),
-            stations: station_centers,
+            stations: own,
         })
     }
 
@@ -541,6 +547,19 @@ impl CostBasis {
 
     /// Returns the positions of the work centers that use a station.
     pub(crate) fn centers_of(&self, station: &sched_core::ExtKey) -> &[usize] {
-        self.stations.get(station).map_or(&[], Vec::as_slice)
+        self.stations.get(station).map_or(&[], |row| &row.centers)
+    }
+
+    /// Returns the counted seconds of an interval in which a station is open.
+    pub(crate) fn open_s(&self, station: &sched_core::ExtKey, span: TimeInterval) -> u64 {
+        let open = self.stations.get(station).into_iter();
+        open.flat_map(|row| &row.open)
+            .map(|open| {
+                self.period.counted_s(TimeInterval {
+                    start_at: open.start_at.max(span.start_at),
+                    end_at: open.end_at.min(span.end_at),
+                })
+            })
+            .sum()
     }
 }

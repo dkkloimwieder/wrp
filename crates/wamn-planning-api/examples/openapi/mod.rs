@@ -356,6 +356,10 @@ fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
                 "reduced_orders",
                 "Work orders and transfers whose quantity fell for the first time in the counted days. Null for a run from before this value.",
             ),
+            (
+                "stop_open_hours",
+                "The part of the stop hours in the open hours of the stations. Null for a run from before this value.",
+            ),
         ],
         "sim_item_cost" => &[
             ("condition_number", CONDITION),

@@ -815,17 +815,15 @@ impl<'a> Ledger<'a> {
     ) {
         world.set_down(station, Some(until));
         let centers = self.basis.centers_of(station);
+        let repair = TimeInterval {
+            start_at: self.stats.now(),
+            end_at: until,
+        };
         if let Some(recorder) = &mut self.recorder {
-            let start_at = self.stats.now();
-            recorder.stop(
-                centers,
-                TimeInterval {
-                    start_at,
-                    end_at: until,
-                },
-            );
+            recorder.stop(centers, repair);
         }
-        self.stats.stop(centers, until);
+        let open_s = self.basis.open_s(station, repair);
+        self.stats.stop(centers, repair, open_s);
     }
 
     /// Returns the carried value of everything in the factory.

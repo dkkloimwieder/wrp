@@ -290,7 +290,7 @@ fn read() -> Value {
          With base_policy or base_condition, each row also has the values of its base and the differences. \
          The filters policy and condition select only the shown rows, and all others apply to both sides. \
          A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. \
-         In a difference in each trial, average_days_late and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, the trial has no difference. Then compare days_past_need. \
+         In a difference in each trial, average_days_late, average_days_late_all and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, average_days_late and max_days_late have no difference. Then compare average_days_late_all. \
          An answer with a base, or with item_stock_quantity, item_stock_value or a value of work centers by day or week, has at most 500000 rows on all pages. Above it, the error is too_many_rows. \
          A record that does not exist gives total 0. \
          A run that is not completed gives 409."

@@ -20,6 +20,11 @@ fn d(text: &str) -> Decimal {
     text.parse().unwrap()
 }
 
+/// Returns the trials that are better, equal and worse.
+fn counts(outcomes: Outcomes) -> [u32; 3] {
+    [outcomes.better, outcomes.equal, outcomes.worse]
+}
+
 fn policy(name: &str, trials: Vec<TrialValues>) -> CaseTrials {
     case(name, "stored data", Ok(trials))
 }
@@ -185,14 +190,7 @@ fn missed_lines_decide_and_not_late_lines() {
     assert_eq!(reports[0].values["missed_lines"], several(["10"; 4], 2));
     assert_eq!(reports[1].values["missed_lines"], several(["5"; 4], 2));
     let compared = reports[1].compared_with_first.unwrap();
-    assert_eq!(
-        compared.missed_lines,
-        Outcomes {
-            better: 2,
-            equal: 0,
-            worse: 0
-        }
-    );
+    assert_eq!(counts(compared.missed_lines), [2, 0, 0]);
 }
 
 #[test]
@@ -219,17 +217,107 @@ fn comparison_uses_the_same_trial_of_both_policies() {
     ]);
     assert_eq!(reports[0].compared_with_first, None);
     let other = reports[1].compared_with_first.unwrap();
-    let outcomes = |better, equal, worse| Outcomes {
+    assert_eq!(counts(other.missed_lines), [0, 3, 0]);
+    assert_eq!(counts(other.stock_value), [1, 0, 2]);
+    assert_eq!(counts(other.setup_hours), [1, 0, 2]);
+    // A difference that the stored values do not have is no difference.
+    let same = reports[2].compared_with_first.unwrap();
+    assert_eq!(counts(same.setup_hours), [0, 3, 0]);
+}
+
+// Test 3 of the analysis of late sales.
+#[test]
+fn a_line_that_never_ships_counts_with_its_age() {
+    let nothing = TrialValues {
+        average_age_not_shipped: Some(d("9")),
+        ..lines(0, 0, 3)
+    };
+    let late = TrialValues {
+        average_days_late: Some(d("4")),
+        ..lines(1, 2, 0)
+    };
+    // 3 and 5 days late and 20 days open.
+    let both = TrialValues {
+        average_age_not_shipped: Some(d("20")),
+        average_days_late: Some(d("4")),
+        ..lines(0, 2, 1)
+    };
+    // 1 / 3 day late, as the database stores it.
+    let stored = TrialValues {
+        average_days_late: Some(d("1.333333")),
+        ..lines(0, 3, 0)
+    };
+    let reports = report(&[
+        policy("nothing", vec![nothing]),
+        policy("late", vec![late]),
+        policy("both", vec![both]),
+        policy("stored", vec![stored]),
+        policy("on time", vec![lines(3, 0, 0)]),
+    ]);
+    let all = reports
+        .iter()
+        .map(|row| row.values["average_days_late_all"]);
+    let expected = [
+        Some("9"),
+        Some("4"),
+        Some("9.333333"),
+        Some("1.333333"),
+        None,
+    ]
+    .map(|value| Statistic::Single {
+        value: value.map(d),
+    });
+    assert_eq!(all.collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn a_comparison_gives_the_size_of_each_difference() {
+    let trial = |on_time: u32, stock: &str| TrialValues {
+        stock_value_avg: d(stock),
+        ..lines(on_time, 100 - on_time, 0)
+    };
+    let trials = |on_time: [u32; 5], stock: [&str; 5]| {
+        let rows = on_time.into_iter().zip(stock);
+        rows.map(|(on_time, stock)| trial(on_time, stock)).collect()
+    };
+    let reports = report(&[
+        policy("base", trials([86, 88, 87, 86, 100], ["10"; 5])),
+        policy(
+            "other",
+            trials([90, 88, 91, 85, 100], ["9", "9", "10", "10", "12.5"]),
+        ),
+        policy("on time", trials([100; 5], ["10"; 5])),
+    ]);
+    let compared = reports[1].compared_with_first.unwrap();
+    let outcomes = |[better, equal, worse]: [u32; 3], [mean, p10, p90]: [&str; 3]| Outcomes {
         better,
         equal,
         worse,
+        mean: Some(d(mean)),
+        p10: Some(d(p10)),
+        p90: Some(d(p90)),
     };
-    assert_eq!(other.missed_lines, outcomes(0, 3, 0));
-    assert_eq!(other.stock_value, outcomes(1, 0, 2));
-    assert_eq!(other.setup_hours, outcomes(1, 0, 2));
-    // A difference that the stored values do not have is no difference.
-    let same = reports[2].compared_with_first.unwrap();
-    assert_eq!(same.setup_hours, outcomes(0, 3, 0));
+    // 4, 0, 4, -1 and 0 more lines on time.
+    assert_eq!(
+        compared.lines_on_time,
+        outcomes([2, 2, 1], ["1.4", "-1", "4"])
+    );
+    assert_eq!(
+        compared.missed_lines,
+        outcomes([2, 2, 1], ["-1.4", "-4", "1"])
+    );
+    assert_eq!(compared.lines_not_shipped, outcomes([0, 5, 0], ["0"; 3]));
+    // -1, -1, 0, 0 and 2.5.
+    assert_eq!(
+        compared.stock_value,
+        outcomes([2, 2, 1], ["0.1", "-1", "2.5"])
+    );
+    // Each late line has 2 days late. A trial with all lines on time counts as 0 days.
+    let on_time = reports[2].compared_with_first.unwrap();
+    assert_eq!(
+        on_time.average_days_late_all,
+        outcomes([4, 1, 0], ["-1.6", "-2", "0"])
+    );
 }
 
 #[test]
@@ -354,6 +442,14 @@ fn each_name_reads_its_own_field() {
     }
     // lines_due, lines_late, lines_not_shipped and lines_on_time follow each other.
     expected.insert("missed_lines".into(), d("3"));
+    let days = |average, lines| expected[average] * expected[lines];
+    let days = days("average_days_late", "lines_late")
+        + days("average_age_not_shipped", "lines_not_shipped");
+    let all = days / (expected["lines_late"] + expected["lines_not_shipped"]);
+    expected.insert(
+        "average_days_late_all".into(),
+        sim_core::result::round_stored(all),
+    );
     let mut complete = json!(fields);
     complete["work_centers"] = json!([]);
     let trial: TrialValues = serde_json::from_value(complete).unwrap();
@@ -535,15 +631,10 @@ fn a_policy_is_compared_only_in_the_same_condition() {
         .into_iter()
         .map(|row| row.outcome.unwrap().compared_with_first)
         .collect();
-    let outcomes = |better, equal, worse| Outcomes {
-        better,
-        equal,
-        worse,
-    };
     assert_eq!(compared[..2], [None, None]);
     let [today, slow] = [2, 3].map(|index| compared[index].unwrap().missed_lines);
-    assert_eq!(today, outcomes(0, 0, 2));
-    assert_eq!(slow, outcomes(1, 1, 0));
+    assert_eq!(counts(today), [0, 0, 2]);
+    assert_eq!(counts(slow), [1, 1, 0]);
 }
 
 #[test]

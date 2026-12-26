@@ -31,6 +31,7 @@ const GROUPS: &[Group] = &[
             ("average_days_late", "average late"),
             ("max_days_late", "highest late"),
             ("average_age_not_shipped", "average not shipped"),
+            ("average_days_late_all", "average of both"),
         ],
     ),
     (
@@ -63,6 +64,7 @@ const GROUPS: &[Group] = &[
             ("setup_hours", "setup"),
             ("run_hours", "run"),
             ("stop_hours", "stop"),
+            ("stop_open_hours", "stop in open hours"),
         ],
     ),
     (
@@ -201,13 +203,15 @@ pub fn format_run(run: &StoredRun) -> String {
         .iter()
         .filter_map(|(policy, statistics)| {
             let compared = statistics.compared_with_first?;
-            let cells = [
+            let values = [
                 compared.missed_lines,
+                compared.lines_on_time,
+                compared.lines_not_shipped,
+                compared.average_days_late_all,
                 compared.stock_value,
                 compared.setup_hours,
-            ]
-            .map(outcomes);
-            Some((policy.clone(), cells.to_vec()))
+            ];
+            Some((policy, values))
         })
         .collect();
     if !compared.is_empty() {
@@ -216,16 +220,23 @@ pub fn format_run(run: &StoredRun) -> String {
         } else {
             ""
         };
-        let title = format!(
-            "Trials better / equal / worse than policy {}{place}",
-            results[0].policy
-        );
-        write_table(
-            &mut text,
-            &title,
-            &["missed lines", "stock value", "setup hours"],
-            &compared,
-        );
+        let headings = [
+            "missed lines",
+            "lines on time",
+            "not shipped",
+            "average days late",
+            "stock value",
+            "setup hours",
+        ];
+        let first = &results[0].policy;
+        let mut write = |title: &str, cell: fn(Outcomes) -> String| {
+            let rows = compared.iter();
+            let rows = rows.map(|(policy, values)| ((*policy).clone(), values.map(cell).to_vec()));
+            let title = format!("{title} policy {first}{place}");
+            write_table(&mut text, &title, &headings, &rows.collect::<Vec<_>>());
+        };
+        write("Trials better / equal / worse than", outcomes);
+        write("Mean difference (10 % / 90 %) from", difference);
     }
     text
 }
@@ -429,6 +440,12 @@ fn cell(statistics: &CaseStatistics, name: &str) -> String {
 
 fn outcomes(counts: Outcomes) -> String {
     format!("{} / {} / {}", counts.better, counts.equal, counts.worse)
+}
+
+fn difference(size: Outcomes) -> String {
+    let [mean, p10, p90] = [size.mean, size.p10, size.p90]
+        .map(|value| value.map_or_else(|| "-".to_owned(), whole_number));
+    format!("{mean} ({p10} / {p90})")
 }
 
 fn write_table(text: &mut String, title: &str, headings: &[&str], rows: &[(String, Vec<String>)]) {
