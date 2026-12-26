@@ -354,7 +354,10 @@ fn one_written_number_never_gives_a_fault_about_a_number_of_the_preset() {
 #[test]
 fn a_wrong_source_of_the_orders_does_not_judge_the_stock() {
     for (wrong, text) in [
-        ("data_set", "orders_from data_set is not built yet"),
+        (
+            "data_set",
+            "orders_data_set is required with orders_from data_set",
+        ),
         ("generatd", "orders_from must be one of: live, generated"),
     ] {
         let mut fields = json!({"orders_from": wrong, "generated_stock": {"seed": 2}});

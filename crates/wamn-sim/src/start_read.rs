@@ -39,6 +39,11 @@ pub(crate) async fn begin(pool: &PgPool, run: &mut RunSettings) -> Result<StartR
             facts,
         });
     }
+    // The large future stays on the heap, because most runs do not need it.
+    Box::pin(begin_with_sets(pool, run)).await
+}
+
+async fn begin_with_sets(pool: &PgPool, run: &mut RunSettings) -> Result<StartRead, Error> {
     // Not every caller gets its settings from parse_settings.
     run.validate(processors())?;
     let mut tx = data_set::open(pool).await?;

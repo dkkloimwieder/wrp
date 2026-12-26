@@ -54,7 +54,8 @@ impl StartedRun {
     pub async fn complete(self, warned: impl FnOnce(&[String])) -> Result<(), Error> {
         let id = self.run_id();
         let pool = self.pool;
-        let Err(error) = engine::simulate(self.run, &pool, &self.settings, warned).await else {
+        let simulate = Box::pin(engine::simulate(self.run, &pool, &self.settings, warned));
+        let Err(error) = simulate.await else {
             return Ok(());
         };
         if error.is_run_canceled() {
