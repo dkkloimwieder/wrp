@@ -238,7 +238,7 @@ impl DemandProfile {
                     is_top: index < top.count,
                     share: top.share(index, count, all),
                     lines: (lines, count as u64),
-                    rate: item_row.rate,
+                    rate: in_range(item_row.rate)?,
                     number: &item_row.number,
                     node: node(catalog, row.site, item_row),
                 });

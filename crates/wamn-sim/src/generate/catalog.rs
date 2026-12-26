@@ -76,8 +76,8 @@ pub struct SaleItem {
     pub number: String,
     /// Code of the sales unit, else of the stock unit.
     pub unit: String,
-    /// Base units of one unit.
-    pub rate: Decimal,
+    /// Base units of one unit. Absent if MRP cannot read the number.
+    pub rate: Option<Decimal>,
     /// Levels of its BOM, one for an item with purchased parts only.
     pub levels: u64,
     /// Whether a BOM of the site uses the item.
@@ -180,7 +180,7 @@ struct Part {
     is_input: bool,
     remaining: usize,
     levels: u64,
-    sale: Option<(Uuid, String, Decimal)>,
+    sale: Option<(Uuid, String, Option<Decimal>)>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -190,7 +190,8 @@ struct Route {
     number: String,
     // Absent for an item that nobody can sell.
     unit: Option<String>,
-    rate: Option<Decimal>,
+    // A text, because the number can have more digits than a Decimal.
+    rate: Option<String>,
     // The site that sends the item, or None when this site makes it.
     origin: Option<Uuid>,
     child: Option<String>,
@@ -262,7 +263,7 @@ pub async fn sale_items(
                 CASE WHEN st.code='active' AND NOT p.phantom AND p.planning_method <> 'none'
                       AND NOT (y.whole_units AND mod(u.conversion_rate, 1) <> 0)
                      THEN u.code END AS unit,
-                u.conversion_rate AS rate,
+                trim_scale(u.conversion_rate)::text AS rate,
                 r.origin, inputs.number AS child,
                 (r.site_location_id,i.number) IN (SELECT site_location_id,number FROM inputs) AS is_input
          FROM routes r
@@ -286,7 +287,7 @@ pub async fn sale_items(
         part.sale = row
             .unit
             .zip(row.rate)
-            .map(|(unit, rate)| (row.item, unit, rate));
+            .map(|(unit, rate)| (row.item, unit, Decimal::from_str_exact(&rate).ok()));
         part.is_input = row.is_input;
         // The item itself counts as a level where it is made.
         let (step, input) = match row.origin {
@@ -342,6 +343,7 @@ pub async fn sale_items(
 /// Give the number of a site or nothing for all sites, the start date of the run and the
 /// [days of all parts](super::orders::SalesDates::range). A site without an item for a sale
 /// is in the catalog without items. An unknown number gives a catalog without a site.
+/// An item is not in the catalog if MRP cannot read the rate of its sales unit.
 ///
 /// # Errors
 ///
@@ -361,7 +363,8 @@ pub async fn read(
     let days = i32::try_from(days).unwrap_or(i32::MAX);
     let mut found = Vec::with_capacity(sites.len());
     for site in sites {
-        let items = items.remove(&site.id).unwrap_or_default();
+        let mut items = items.remove(&site.id).unwrap_or_default();
+        items.retain(|item| item.rate.is_some());
         let working = if items.is_empty() {
             Vec::new()
         } else {

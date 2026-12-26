@@ -173,7 +173,7 @@ pub fn sale_item(number: &str) -> SaleItem {
         id: ExtKey(number.into()),
         number: number.into(),
         unit: "EA".into(),
-        rate: Decimal::ONE,
+        rate: Some(Decimal::ONE),
         levels: 1,
         is_part: false,
     }

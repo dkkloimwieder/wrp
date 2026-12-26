@@ -928,3 +928,47 @@ async fn the_demo_catalog_keeps_its_demand(pool: PgPool) -> Result<()> {
     assert_eq!(found, expected);
     Ok(())
 }
+
+// MRP cannot read such a number, but only an order of this item needs it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_conversion_rate_with_many_digits_does_not_stop_the_answer(pool: PgPool) -> Result<()> {
+    let mut base = demo()?;
+    // An item with whole units needs a whole sales unit for another reason.
+    base["unit_of_measure_type"][0]["whole_units"] = json!(false);
+    let body = json!({"site":"PLANT","start_date":"2026-01-05","sales_days":30,"orders":2,
+        "items":1,"min_qty":1,"max_qty":2,"forecast_weeks":0,"seed":1});
+    import(&pool, &base).await?;
+    let expected = generate(&pool, &body).await?;
+    for rate in [
+        "0.3333333333333333333333333333333333333333",
+        "100000000000000000000000000000000",
+    ] {
+        let mut data = base.clone();
+        let mut unit = data["unit_of_measure"][0].clone();
+        unit["code"] = json!("DEMO-LONG");
+        unit["name"] = json!("Long");
+        unit["base"] = json!(false);
+        unit["conversion_rate"] = json!(rate);
+        let units = data["unit_of_measure"].as_array_mut().context("units")?;
+        units.push(unit);
+        let items = data["item"].as_array_mut().context("items")?;
+        let rotor = items.iter_mut().find(|row| row["number"] == "ROTOR");
+        rotor.context("ROTOR")?["sales_uom"] = json!("DEMO-LONG");
+        import(&pool, &data).await?;
+        assert_eq!(generate(&pool, &body).await?, expected, "{rate}");
+        // The endpoint can still sell the item itself.
+        let mut both = body.clone();
+        both["items"] = json!(2);
+        let doc = generate(&pool, &both).await?;
+        let lines = rows(&doc, "sales_order_line")?;
+        assert!(lines.iter().any(|line| line["uom"] == "DEMO-LONG"));
+        // A simulation needs the quantity in base units.
+        let mut db = pool.acquire().await?;
+        let start = "2026-01-05".parse()?;
+        let site = Some("PLANT");
+        let read = wamn_sim::generate::catalog::read(&mut db, site, start, (start, 7)).await?;
+        let sold = read.sites[0].items.iter().map(|item| item.number.as_str());
+        assert_eq!(sold.collect::<Vec<_>>(), ["PUMP"]);
+    }
+    Ok(())
+}

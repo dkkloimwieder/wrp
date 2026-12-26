@@ -366,7 +366,7 @@ fn too_many_lines_and_no_customer_are_faults() {
 fn a_sales_unit_of_several_pieces_gives_whole_base_quantities() {
     let (factory, mut catalog) = factory();
     for item in &mut catalog.sites[0].items {
-        item.rate = 12.into();
+        item.rate = Some(12.into());
     }
     let settings = order_settings(100, 20, load_settings(80));
     let profile = DemandProfile::from_settings(&catalog, Some(&factory), &settings, 210).unwrap();

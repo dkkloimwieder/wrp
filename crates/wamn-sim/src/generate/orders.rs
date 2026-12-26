@@ -473,7 +473,8 @@ impl SiteDraw<'_> {
                 }
                 let position = self.demand.items[row.item].item;
                 let item = &site.items[position];
-                let base = Decimal::from(quantity).checked_mul(item.rate);
+                let base = item.rate;
+                let base = base.and_then(|rate| Decimal::from(quantity).checked_mul(rate));
                 found.push(SalesLine {
                     site: self.demand.site,
                     order: number.clone(),

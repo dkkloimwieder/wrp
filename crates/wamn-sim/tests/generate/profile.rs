@@ -96,7 +96,7 @@ fn a_quantity_between_two_limits_needs_no_factory() {
         max: 999_999_999_999,
     };
     assert!(DemandProfile::from_settings(&catalog, None, &settings, 7).is_ok());
-    catalog.sites[0].items[0].rate = 12.into();
+    catalog.sites[0].items[0].rate = Some(12.into());
     let fault = DemandProfile::from_settings(&catalog, None, &settings, 7).unwrap_err();
     assert_eq!(
         fault,
