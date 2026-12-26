@@ -409,6 +409,7 @@ The run does not start with open work orders, firm planned orders, open transfer
 It also refuses running production executions and a setup matrix. The message gives the number of each.
 Other problems need the complete data, for example a missing price or an open purchase without a receipt date. They end the run as `failed` before its first trial. The message names at most ten records for each type of problem and gives the number of the others.
 Each item that MRP plans needs a valid source for every plan of the counted days, even without demand. If its last source ends before the last of these plans, the run fails in the same way.
+An open purchase past its receipt date is expected on the start date, and a warning gives its number.
 Warnings do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. `run` prints them at once, and `show` prints them with the results.
 Use a new or [reset](#clear-and-start-again) database with the [demo catalog](#plan-and-schedule-10000-items) and sales for the counted days, or let the run generate its orders.
 Give the sales enough time after the warm-up, and choose a warm-up that is longer than the longest chain of lead times.

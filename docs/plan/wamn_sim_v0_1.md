@@ -364,7 +364,7 @@ Other problems need the complete data. They end the admitted run as failed befor
 
 | Code | Problem |
 | --- | --- |
-| `undated_purchases` | Open purchases without a receipt date, or with one before the start. They never arrive. |
+| `undated_purchases` | Open purchases without a receipt date. They never arrive. |
 | `missing_source` | Items that MRP plans, but without a valid source for one of the plans. Demand is not necessary for this problem. The message gives the date of the first such plan and the dates of the nearest sources. |
 | `bom_revision` | Make sources without exactly one active BOM revision for the whole range |
 | `closed_work_centers` | Work centers without an active station that has open time |
@@ -377,6 +377,8 @@ Other problems need the complete data. They end the admitted run as failed befor
 - If MRP or the scheduler cannot read other data, the run fails with the error of MRP or of the scheduler. This error appears alone. It names no policy, no trial and no date of a trial.
 
 Some facts look wrong but do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. The run stores them as warnings.
+
+An open purchase past its receipt date is expected on the start date, as MRP expects it on Day 0. It keeps its old date, so it still covers the need of this date and MRP orders nothing for it. The days of a late event count from the start date. One warning names these purchases with their old dates.
 
 `cost-core` calculates the standard cost once in memory, for every source on the start date.
 All policies and trials use it. The run does not read `item_standard_cost`.
@@ -1098,7 +1100,7 @@ The order of the owner did not settle these points.
 ### Release
 
 67. The window counts from `replan_days` and not from the date of the next plan. So the number of extra days changes no release in the counted days.
-68. A purchase from before the start keeps its first receipt date. If it comes late, it still covers the need of this date.
+68. A purchase from before the start keeps its first receipt date. If it comes late, it still covers the need of this date. This is also true if the date is over at the start and the purchase arrives on the start date.
 69. If fewer good units come from a job than the needs expect, the schedule already leaves out the missing units while the goods are in processing.
 
 ### Item settings
