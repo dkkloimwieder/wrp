@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use mrp_core::horizon::calculation_horizon;
-use mrp_core::{PlanHistory, PlanningSnapshot, SourceType, plan_compact};
+use mrp_core::{PlanHistory, PlanningSnapshot, plan_compact};
 use rust_decimal::Decimal;
 use sim_core::engine::RandomEvents;
 use sim_core::fixture::changes::{Change, Field, PlanView, Progress, all_changes, changes, table};
@@ -440,21 +440,9 @@ fn early_purchases_keep_the_plan_and_the_shipping_days() -> TestResult {
 }
 
 /// Counts the plans that change if MRP does not get the history.
-///
-/// The safety stock is in units of each bought item.
-fn plans_that_need_the_history(plant: &PlantSpec, safety_stock: u32) -> TestResult<usize> {
-    let mut inputs = plant.inputs()?;
-    daily(7).set(&mut inputs);
-    let snapshot = &mut inputs.inputs.snapshot;
-    let bought = snapshot.sources.iter();
-    let bought = bought.filter(|row| row.source_type == SourceType::Buy);
-    let bought: Vec<_> = bought.map(|row| &row.item_id).collect();
-    for policy in &mut snapshot.policies {
-        if bought.contains(&&policy.item_id) {
-            policy.safety_stock_qty = safety_stock.into();
-        }
-    }
-    let run = follow(&inputs, &plant.sale_names())?;
+fn plans_that_need_the_history(plant: &PlantSpec) -> TestResult<usize> {
+    let run = run(plant, daily(7))?;
+    let inputs = plant.inputs()?;
     let sales = plant.sale_names();
     let mut different = 0;
     for ([before, after], input) in run.days.array_windows().zip(&run.inputs[1..]) {
@@ -479,19 +467,13 @@ fn plans_that_need_the_history(plant: &PlantSpec, safety_stock: u32) -> TestResu
     Ok(different)
 }
 
-/// With a safety stock of the bought items, MRP forms other groups and lots without the
-/// history. So the check can find a difference.
-///
-/// Without a safety stock, the parts of the released jobs keep the days that they have
-/// without the hours of other work, also without the history.
+/// Without the history, MRP forms other groups and lots. So the check can find a difference.
 #[test]
-fn the_plans_need_the_history_only_with_a_safety_stock() -> TestResult {
-    for plant in [case_a(), case_b(), case_c(), case_d(), long_group()] {
-        let count = plans_that_need_the_history(&plant, 0)?;
-        assert_eq!(count, 0, "case {}", plant.name);
-    }
-    let count = plans_that_need_the_history(&case_c(), 5)?;
-    assert!(count > 5, "{count}");
+fn the_plans_need_the_history() -> TestResult {
+    let case_c = plans_that_need_the_history(&case_c())?;
+    assert!(case_c > 5, "{case_c}");
+    let group = plans_that_need_the_history(&long_group())?;
+    assert!(group > 0, "{group}");
     Ok(())
 }
 

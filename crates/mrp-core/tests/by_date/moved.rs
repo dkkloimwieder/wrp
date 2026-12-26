@@ -4,14 +4,16 @@
 //! needs one motor, and a motor takes one day to buy. One job makes eight pumps on day 4 and
 //! needs its motors on this day. Its sale is on day 10, so day 9 is early enough.
 
-use chrono::NaiveDate;
+use chrono::{Days, NaiveDate};
 use mrp_core::fixture::{SnapshotBuilder, day};
 use mrp_core::{
-    ActionTarget, ActionType, ExpiringStock, ExtKey, OrderType, PlanningSnapshot, PoolNodeKey, plan,
+    ActionTarget, ActionType, EnabledSupply, ExpiringStock, ExtKey, LotSizingRule, OrderType,
+    PlanningMethod, PlanningResult, PlanningSnapshot, PoolNodeKey, Requirement, SupplyRef,
+    SupplyType, plan,
 };
 use rust_decimal::Decimal;
 
-use super::plant::key;
+use super::plant::{Random, key};
 use super::rules::{hours, lot, new_lots};
 
 /// Type, scheduled date, suggested date and quantity of a message.
@@ -338,4 +340,492 @@ fn a_job_that_covers_no_need_has_no_plan_day() {
     let Shop { mut s, .. } = shop(10, Some((8, 9)));
     s.demands.remove(0);
     assert_new_lot(&s, 9);
+}
+
+/// Units and days of the rows of one plant. Its items are as in the other tests.
+#[derive(Debug, Clone, Default)]
+struct Rows {
+    /// Jobs by their start day. Eight units take one day.
+    jobs: Vec<(i32, i32)>,
+    pump_sales: Vec<(i32, i32)>,
+    motor_sales: Vec<(i32, i32)>,
+    purchases: Vec<(i32, i32)>,
+    /// Units of pumps and motors in stock, and their safety stocks.
+    stock: (i32, i32),
+    safety_stock: (i32, i32),
+    lead_days: u32,
+}
+
+const fn end_of_job(units: i32, start: i32) -> i32 {
+    start + (units + 7) / 8
+}
+
+impl Rows {
+    /// One job of eight pumps on day 4 and its sale on day 10.
+    fn one_job() -> Self {
+        Self {
+            jobs: vec![(8, 4)],
+            pump_sales: vec![(8, 10)],
+            lead_days: 1,
+            ..Self::default()
+        }
+    }
+
+    fn build(&self) -> PlanningSnapshot {
+        let mut b = SnapshotBuilder::default();
+        let (pump, motor) = (b.item("pump"), b.item("motor"));
+        let bom = b.bom(&pump);
+        b.component(&bom, &motor, 1);
+        b.make(&pump, &bom, 1);
+        b.buy(&motor, self.lead_days);
+        for &(units, day) in &self.pump_sales {
+            b.sale(&pump, units, day);
+        }
+        for &(units, day) in &self.motor_sales {
+            b.sale(&motor, units, day);
+        }
+        for &(units, start) in &self.jobs {
+            let end = end_of_job(units, start);
+            let days = u32::try_from(end - start).unwrap();
+            let job = b.work_order(&pump, units, start, end, Some(days));
+            b.work_order_input(&job, &motor, units, start);
+        }
+        for &(units, day) in &self.purchases {
+            b.po(&motor, units, day);
+        }
+        b.free_stock(&pump, self.stock.0);
+        b.free_stock(&motor, self.stock.1);
+        let mut s = b.build();
+        hours(&mut s);
+        let bom = s.sources[0].bom_id.clone();
+        for job in &mut s.supplies[..self.jobs.len()] {
+            job.bom_id.clone_from(&bom);
+        }
+        s.policies[0].safety_stock_qty = self.safety_stock.0.into();
+        s.policies[1].safety_stock_qty = self.safety_stock.1.into();
+        s
+    }
+}
+
+/// Lots of the motors with their units, release and receipt.
+fn motor_lots(result: &PlanningResult) -> Vec<(Decimal, NaiveDate, NaiveDate)> {
+    let lots = result.planned_orders.iter();
+    let lots = lots.filter(|lot| lot.node.item_id == key("motor"));
+    let mut lots: Vec<_> = lots
+        .map(|lot| (lot.quantity, lot.release_date, lot.receipt_date))
+        .collect();
+    lots.sort_unstable_by_key(|lot| (lot.2, lot.1, lot.0));
+    lots
+}
+
+/// Checks the new lots of motors and all messages about purchases, by day of the purchase.
+fn assert_advice(
+    s: &PlanningSnapshot,
+    lots: &[(Decimal, NaiveDate, NaiveDate)],
+    expected: &[(i32, ActionType, Option<i32>)],
+) {
+    let result = plan(s).unwrap();
+    assert_eq!(motor_lots(&result), lots);
+    let messages = result.actions.iter();
+    let messages = messages.filter(|m| matches!(m.target, ActionTarget::PurchaseOrderLine(_)));
+    let messages: Vec<_> = messages
+        .map(|m| (m.scheduled_date, m.action_type, m.suggested_date))
+        .collect();
+    let expected = expected.iter();
+    let expected: Vec<_> = expected
+        .map(|&(from, action, to)| (Some(day(from)), action, to.map(day)))
+        .collect();
+    assert_eq!(messages, expected);
+}
+
+const EXPEDITE: ActionType = ActionType::RescheduleIn;
+
+#[test]
+fn an_order_that_comes_in_time_stays_with_its_job() {
+    // A sale of day 2 has no units. Its new lot comes before the purchase.
+    let mut rows = Rows {
+        motor_sales: vec![(8, 2), (8, 6)],
+        purchases: vec![(8, 4)],
+        ..Rows::one_job()
+    };
+    assert_advice(&rows.build(), &[lot(8, 1, 2), lot(8, 5, 6)], &[]);
+    // The sale is overdue, and its new lot comes on day 3.
+    rows.motor_sales[0] = (2, -1);
+    rows.lead_days = 3;
+    assert_advice(&rows.build(), &[lot(2, 0, 3), lot(8, 3, 6)], &[]);
+}
+
+#[test]
+fn units_that_are_there_stay_with_the_job() {
+    // Five units come on time and three come later. Another sale needs five units.
+    let mut rows = Rows {
+        motor_sales: vec![(5, 6)],
+        purchases: vec![(5, 4), (3, 9)],
+        ..Rows::one_job()
+    };
+    let message = [(9, EXPEDITE, Some(4))];
+    assert_advice(&rows.build(), &[lot(5, 5, 6)], &message);
+    // The five units are in stock, and a new lot takes six days.
+    rows.motor_sales = vec![(5, 7)];
+    rows.purchases.remove(0);
+    rows.stock.1 = 5;
+    rows.lead_days = 6;
+    assert_advice(&rows.build(), &[lot(5, 1, 7)], &message);
+}
+
+/// The stock of pumps needs the job on day 6, although a sale of day 40 takes its units.
+fn distant_sale() -> Rows {
+    Rows {
+        pump_sales: vec![(8, 6), (8, 40)],
+        purchases: vec![(8, 38)],
+        stock: (8, 0),
+        safety_stock: (8, 0),
+        ..Rows::one_job()
+    }
+}
+
+#[test]
+fn a_real_shortage_of_the_safety_stock_does_not_wait_for_a_distant_order() {
+    let mut s = distant_sale().build();
+    let message = [(38, ActionType::RescheduleOut, Some(39))];
+    assert_advice(&s, &[lot(8, 3, 4)], &message);
+    // A sale of day 5 takes the pumps, and the purchase comes on day 30.
+    s.demands[0].need_date = day(5);
+    set_receipt(&mut s, 30);
+    let result = plan(&s).unwrap();
+    assert_eq!(motor_lots(&result)[0], lot(8, 3, 4));
+    assert_eq!(result.actions_by_type(EXPEDITE).count(), 0);
+}
+
+#[test]
+fn a_real_reorder_does_not_wait_for_a_distant_order() {
+    for point in [2, 8] {
+        let mut s = distant_sale().build();
+        let policy = &mut s.policies[0];
+        policy.safety_stock_qty = Decimal::ZERO;
+        policy.planning_method = PlanningMethod::Rop;
+        policy.lot_sizing_rule = LotSizingRule::Foq;
+        policy.reorder_point_qty = Some(point.into());
+        policy.fixed_order_qty = Some(8.into());
+        let result = plan(&s).unwrap();
+        assert_eq!(motor_lots(&result)[0], lot(8, 3, 4), "{point}");
+        assert_eq!(result.actions_by_type(EXPEDITE).count(), 0, "{point}");
+    }
+}
+
+#[test]
+fn a_refill_that_hours_moved_keeps_the_open_order() {
+    // The pumps fall below the safety stock on day 10. No sale takes the units of the job.
+    let mut rows = Rows {
+        purchases: vec![(8, 9)],
+        stock: (8, 0),
+        safety_stock: (8, 0),
+        ..Rows::one_job()
+    };
+    let message = [(9, EXPEDITE, Some(4))];
+    assert_advice(&rows.build(), &[], &message);
+    // The same with a distant sale, which gets its own pumps and motors.
+    rows.pump_sales.push((8, 40));
+    assert_advice(&rows.build(), &[lot(8, 38, 39)], &message);
+}
+
+/// Adds a second vendor of motors with a lower priority.
+fn add_vendor(s: &mut PlanningSnapshot, lead_days: u32) {
+    let mut second = s.sources[1].clone();
+    second.id = key("second vendor");
+    second.priority = 2;
+    second.lead_time_days = lead_days;
+    s.sources.push(second);
+}
+
+#[test]
+fn units_without_an_open_order_keep_the_source_of_their_real_day() {
+    // The first vendor needs eight days and the second one three.
+    let mut rows = Rows {
+        lead_days: 8,
+        ..Rows::one_job()
+    };
+    for purchases in [vec![], vec![(3, 9)]] {
+        let units = 8 - purchases.iter().map(|row: &(i32, i32)| row.0).sum::<i32>();
+        rows.purchases = purchases;
+        let mut s = rows.build();
+        add_vendor(&mut s, 3);
+        let result = plan(&s).unwrap();
+        assert_eq!(motor_lots(&result), [lot(units, 1, 4)]);
+        assert_eq!(
+            result.planned_orders[0].item_source_id,
+            key("second vendor")
+        );
+    }
+}
+
+#[test]
+fn units_without_an_open_order_join_no_later_lot() {
+    // The sale of day 40 needs the job and one more lot of pumps.
+    let rows = Rows {
+        pump_sales: vec![(16, 40)],
+        ..Rows::one_job()
+    };
+    assert_advice(&rows.build(), &[lot(8, 3, 4), lot(8, 38, 39)], &[]);
+}
+
+#[test]
+fn a_safety_stock_that_covers_the_job_gives_no_second_order() {
+    // The job takes the safety stock on day 4, and the purchase fills it again on day 9.
+    let rows = Rows {
+        purchases: vec![(8, 9)],
+        stock: (0, 8),
+        safety_stock: (0, 8),
+        ..Rows::one_job()
+    };
+    assert_advice(&rows.build(), &[], &[]);
+    // A real earlier need of the same units gets its refill.
+    let real = Rows {
+        pump_sales: vec![(8, 5)],
+        ..rows
+    };
+    let lots = motor_lots(&plan(&real.build()).unwrap());
+    assert_eq!(lots, [lot(8, 3, 4)]);
+}
+
+#[test]
+fn of_two_jobs_the_first_one_keeps_the_open_order() {
+    for order in [[(8, 4), (8, 8)], [(8, 8), (8, 4)]] {
+        let rows = Rows {
+            jobs: order.to_vec(),
+            pump_sales: vec![(16, 10)],
+            purchases: vec![(8, 9)],
+            ..Rows::one_job()
+        };
+        assert_advice(&rows.build(), &[lot(8, 7, 8)], &[(9, EXPEDITE, Some(4))]);
+    }
+}
+
+#[test]
+fn a_job_takes_the_first_order_that_nobody_else_needs() {
+    let mut rows = Rows {
+        motor_sales: vec![(8, 8)],
+        purchases: vec![(8, 7), (8, 8)],
+        ..Rows::one_job()
+    };
+    assert_advice(&rows.build(), &[], &[(7, EXPEDITE, Some(4))]);
+    // The sale needs the first order, so the job takes the second one.
+    rows.motor_sales = vec![(8, 7)];
+    assert_advice(&rows.build(), &[], &[(8, EXPEDITE, Some(4))]);
+}
+
+#[test]
+fn a_later_sale_gets_the_new_lot_and_the_job_keeps_its_order() {
+    // MRP must plan eight motors. The order belongs to the job, and the sale can wait for new
+    // motors, because they still come in time.
+    let rows = Rows {
+        pump_sales: vec![(8, 10), (8, 11)],
+        purchases: vec![(8, 9)],
+        ..Rows::one_job()
+    };
+    assert_advice(&rows.build(), &[lot(8, 9, 10)], &[(9, EXPEDITE, Some(4))]);
+}
+
+#[test]
+fn a_transfer_on_its_way_covers_the_job_without_a_message() {
+    let Shop { mut s, motor } = shop(10, None);
+    let mut b = SnapshotBuilder::default();
+    b.item("motor");
+    let origin = b.site(&key("daily"));
+    b.transfer_in_transit("line", &motor, &origin, 8, 9);
+    let extra = b.build();
+    s.sites = extra.sites;
+    s.supplies.extend(extra.supplies);
+    let result = plan(&s).unwrap();
+    assert_eq!(motor_lots(&result), []);
+    let types: Vec<_> = result.actions.iter().map(|m| m.action_type).collect();
+    assert_eq!(types, [ActionType::LateComponent]);
+}
+
+#[test]
+fn a_job_takes_no_order_from_another_job() {
+    // The first job needs an order by day 5. The second one has this order in time, and its
+    // sale is on day 23. A chain of such changes would move the orders of all later jobs.
+    let rows = Rows {
+        jobs: vec![(8, 3), (8, 11)],
+        pump_sales: vec![(8, 6), (8, 23)],
+        purchases: vec![(8, 5)],
+        ..Rows::one_job()
+    };
+    let message = [(5, ActionType::RescheduleOut, Some(11))];
+    assert_advice(&rows.build(), &[lot(8, 2, 3)], &message);
+}
+
+/// The same plant if MRP does not know the plan of its open orders.
+fn without_plan_days(s: &PlanningSnapshot) -> PlanningSnapshot {
+    let mut s = s.clone();
+    for order in &mut s.supplies {
+        if order.supply_type != SupplyType::PurchaseOrderLine {
+            order.bom_id = None;
+            order.src_site_location_id = None;
+        }
+    }
+    s
+}
+
+fn served_on_time(row: &Requirement) -> bool {
+    row.covered_on_time_qty == row.required_qty
+}
+
+fn is_later(row: &Requirement, other: &Requirement) -> bool {
+    match (row.projected_coverage_date, other.projected_coverage_date) {
+        (Some(a), Some(b)) => a > b,
+        (a, b) => a.is_none() && b.is_some(),
+    }
+}
+
+/// Day on which the stock of pumps falls below the safety stock without a job.
+fn day_of_shortage(rows: &Rows, job: usize) -> Option<NaiveDate> {
+    let units = |list: &[(i32, i32)], last: i32| -> i32 {
+        let list = list.iter().filter(|(_, day)| *day <= last);
+        list.map(|(units, _)| units).sum()
+    };
+    let others = rows.jobs.iter().enumerate().filter(|(i, _)| *i != job);
+    let others: Vec<_> = others
+        .map(|(_, &(units, start))| (units, end_of_job(units, start)))
+        .collect();
+    let left = |last| rows.stock.0 + units(&others, last) - units(&rows.pump_sales, last);
+    // An earlier shortage waits for an earlier order.
+    let end = end_of_job(rows.jobs[job].0, rows.jobs[job].1);
+    let first = (end..60).find(|&last| left(last) < rows.safety_stock.0);
+    first.filter(|_| rows.safety_stock.0 > 0).map(day)
+}
+
+/// Day on which a job must have its motors, or none if nobody needs the job.
+fn last_start(result: &PlanningResult, rows: &Rows, id: &ExtKey, job: usize) -> Option<NaiveDate> {
+    let supply = SupplyRef::External {
+        supply_type: SupplyType::WorkOrder,
+        id: id.clone(),
+    };
+    let pegs = result.peggings.iter().filter(|peg| peg.supply == supply);
+    let needs: Vec<_> = pegs.map(|peg| peg.requirement_id).collect();
+    let needs = result.requirements.iter().filter(|r| needs.contains(&r.id));
+    let needs = needs.map(|row| row.need_date);
+    let need = needs.chain(day_of_shortage(rows, job)).min()?;
+    let days = end_of_job(rows.jobs[job].0, 0);
+    Some(need - Days::new(u64::try_from(days).unwrap()))
+}
+
+/// Whether a purchase between these days has free units.
+fn free_purchase(
+    s: &PlanningSnapshot,
+    result: &PlanningResult,
+    days: (NaiveDate, NaiveDate),
+) -> bool {
+    let purchases = s.supplies.iter();
+    let mut purchases = purchases.filter(|row| row.supply_type == SupplyType::PurchaseOrderLine);
+    purchases.any(|row| {
+        let supply = SupplyRef::External {
+            supply_type: row.supply_type,
+            id: row.id.clone(),
+        };
+        let pegs = result.peggings.iter().filter(|peg| peg.supply == supply);
+        let used: Decimal = pegs.map(|peg| peg.pegged_qty).sum();
+        let on = row.available_date.unwrap();
+        used < row.remaining_qty && days.0 < on && on <= days.1
+    })
+}
+
+/// No other need gets its units later than without the rule, except on time. A job waits only
+/// for an open order that comes early enough for its real need. And no job gets a new lot
+/// while such an order is free.
+#[test]
+fn nobody_else_waits_and_no_real_shortage_waits() {
+    let plants = if cfg!(debug_assertions) {
+        3_000
+    } else {
+        30_000
+    };
+    let (mut kept, mut waiting) = (0, 0);
+    let mut units = [Decimal::ZERO; 2];
+    for seed in 0..plants {
+        let mut g = Random(seed * 7 + 1);
+        let list = |g: &mut Random, count: u32, first: i32, days: u32| -> Vec<_> {
+            let count = g.take(count);
+            let rows = (0..count).map(|_| (1 + g.take(16), first + g.take(days)));
+            rows.collect()
+        };
+        let mut rows = Rows {
+            jobs: list(&mut g, 4, 0, 14),
+            pump_sales: list(&mut g, 5, 2, 38),
+            motor_sales: list(&mut g, 4, 1, 38),
+            purchases: list(&mut g, 5, 1, 34),
+            stock: (g.take(3) * 8, g.take(3) * 6),
+            safety_stock: (g.take(2) * 8, g.take(3) * 4),
+            lead_days: 1 + u32::try_from(g.take(10)).unwrap(),
+        };
+        rows.jobs.sort_unstable_by_key(|job| (job.1, job.0));
+        let mut s = rows.build();
+        if g.take(3) == 0 {
+            add_vendor(&mut s, 1 + rows.lead_days / 3);
+        }
+        // The hours of the new pump lots would move their needs after the netting.
+        let stations = &mut s.capacity.as_mut().unwrap().work_centers;
+        stations.get_mut(&key("M")).unwrap().unlimited = true;
+        s.policies[1].combine_days = [0, 1, 7][usize::try_from(g.take(3)).unwrap()];
+        let [with, without] = [s.clone(), without_plan_days(&s)].map(|s| plan(&s).unwrap());
+        let motors =
+            |r: &PlanningResult| -> Decimal { motor_lots(r).iter().map(|lot| lot.0).sum() };
+        let new = [motors(&with), motors(&without)];
+        assert!(new[0] <= new[1], "seed {seed}: {new:?} {rows:?}");
+        kept += u64::from(new[0] < new[1]);
+        units[0] += new[0];
+        units[1] += new[1];
+        assert_eq!(with.requirements.len(), without.requirements.len());
+        // Only this job uses motors, so a free purchase means a second order.
+        let lots = with.planned_orders.iter();
+        let only_the_job = rows.jobs.len() == 1
+            && rows.motor_sales.is_empty()
+            && rows.safety_stock == (0, 0)
+            && lots.clone().all(|lot| lot.node.item_id == key("motor"));
+        for (row, base) in with.requirements.iter().zip(&without.requirements) {
+            assert_eq!((&row.demand, row.need_date), (&base.demand, base.need_date));
+            if row.node.item_id != key("motor") {
+                continue;
+            }
+            let job = match &row.enables_supply {
+                Some(EnabledSupply::WorkOrder(id)) => {
+                    let job = s.supplies.iter().position(|order| order.id == *id);
+                    Some(last_start(&with, &rows, id, job.unwrap()))
+                }
+                _ => None,
+            };
+            if !served_on_time(row) && is_later(row, base) {
+                let start = job.expect("only a job waits");
+                let coverage = row.projected_coverage_date.unwrap();
+                assert!(
+                    start.is_none_or(|last| coverage <= last),
+                    "seed {seed}: {row:?} {rows:?}"
+                );
+                waiting += 1;
+            }
+            let pegs = with
+                .peggings
+                .iter()
+                .filter(|peg| peg.requirement_id == row.id);
+            let new_lot = pegs
+                .clone()
+                .any(|peg| matches!(peg.supply, SupplyRef::Planned(_)));
+            if only_the_job
+                && new_lot
+                && let Some(last) = job.flatten()
+            {
+                let days = (row.need_date, last);
+                assert!(
+                    !free_purchase(&s, &with, days),
+                    "seed {seed}: {row:?} {rows:?}"
+                );
+            }
+        }
+    }
+    eprintln!("{kept} plants with fewer units, {waiting} jobs wait, units {units:?}");
+    assert!(
+        kept > plants / 20 && waiting > plants / 20,
+        "{kept} {waiting}"
+    );
 }

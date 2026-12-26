@@ -53,15 +53,14 @@ pub(super) struct Details<'a> {
     pub(super) phantom_parent: Option<ReqId>,
     // Keep the unrounded quantity through every phantom level.
     pub(super) basis: Option<qty::RequirementBasis>,
-    /// Set for the parts of real orders with a history or with an earlier day by hours.
+    /// Set for the parts of real orders with a history.
     pub(super) part: Option<RealPart<'a>>,
 }
 
 /// Part of a real order that takes the place of its planned lot.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct RealPart<'a> {
-    /// None for units that are missing in the stock, which no order needs, and for the
-    /// parts of an order without a history.
+    /// None for units that are missing in the stock. No order needs them.
     pub(super) order: Option<&'a PastOrder>,
     /// BOM lines from the order to the part, see [super::lineage::part_path].
     pub(super) path: String,
@@ -74,10 +73,6 @@ pub(super) struct RealRow {
     pub(super) need_date: NaiveDate,
     /// The order already took the units, so the output has no such need.
     pub(super) early: bool,
-    /// Later day without the hours of other work, for an order without a history.
-    ///
-    /// Netting uses it only if the need has too few units on its real day.
-    pub(super) plan_day: Option<NaiveDate>,
 }
 
 /// Position of a parent among the parents of equal needs.
@@ -198,6 +193,8 @@ pub(super) struct PoolState<'a> {
     pub(super) groups: Vec<RealGroup>,
     /// Numbers of the lots in each group.
     pub(super) numbers: BTreeMap<(NaiveDate, TriggerType), BTreeSet<u32>>,
+    /// Later days of needs that hours moved, see [super::moved].
+    pub(super) plan_days: BTreeMap<ReqId, NaiveDate>,
     /// Needs of real orders with their real dates.
     pub(super) real_rows: BTreeMap<ReqId, RealRow>,
     /// Plan dates and units of real orders for shortages.

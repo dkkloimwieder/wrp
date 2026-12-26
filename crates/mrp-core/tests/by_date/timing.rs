@@ -4,10 +4,12 @@ use std::time::Instant;
 
 use chrono::Days;
 use mrp_core::{
-    DemandRef, ExtKey, PlanningSnapshot, PoolNodeKey, fixture::plan_compact_with_stages,
+    DemandRef, ExtKey, PlanningSnapshot, PoolNodeKey,
+    fixture::{SnapshotBuilder, day, plan_compact_with_stages},
 };
 
 use super::plant::{Features, key, plant};
+use super::rules::hours;
 
 /// Copies one plant with its stations and gives each sale five dates.
 fn large(copies: usize) -> PlanningSnapshot {
@@ -86,12 +88,65 @@ fn peak_memory() -> String {
     line.unwrap_or("no peak memory").to_owned()
 }
 
+/// Adds one item with many open jobs of one unit. They share one bought part.
+///
+/// Each job starts some days before its day without other work, and the purchases come
+/// between both days. They have about half of the units.
+fn add_open_orders(s: &mut PlanningSnapshot, jobs: i32, purchases: i32) {
+    let mut b = SnapshotBuilder::default();
+    let (pump, motor) = (b.item("open pump"), b.item("open motor"));
+    let bom = b.bom(&pump);
+    b.component(&bom, &motor, 1);
+    b.make(&pump, &bom, 1);
+    b.buy(&motor, 1);
+    for n in 0..jobs {
+        let start = 1 + n % 60;
+        let job = b.work_order(&pump, 1, start, start + 1, Some(1));
+        b.work_order_input(&job, &motor, 1, start);
+        b.sale(&pump, 1, start + 20);
+    }
+    for n in 0..purchases {
+        b.po(&motor, (jobs / purchases / 2).max(1), 2 + n % 70);
+    }
+    let mut own = b.build();
+    hours(&mut own);
+    let bom_id = own.sources[0].bom_id.clone();
+    for job in own
+        .supplies
+        .iter_mut()
+        .filter(|row| row.start_date > Some(day(0)))
+    {
+        job.bom_id.clone_from(&bom_id);
+    }
+    // The row IDs of the builder can be in the other plant too.
+    let name = |id: &mut ExtKey| id.0.insert_str(0, "open ");
+    for source in &mut own.sources {
+        name(&mut source.id);
+    }
+    let input = s.capacity.as_mut().unwrap();
+    let mut hours = own.capacity.take().unwrap();
+    hours.work_centers.get_mut(&key("M")).unwrap().unlimited = true;
+    input.work_centers.append(&mut hours.work_centers);
+    input.routes.append(&mut hours.routes);
+    s.policies.append(&mut own.policies);
+    s.sources.append(&mut own.sources);
+    s.boms.append(&mut own.boms);
+    s.supplies.append(&mut own.supplies);
+    s.demands.append(&mut own.demands);
+}
+
 /// BY_DATE_COPIES=400 cargo test -p mrp-core --release --test by_date timing -- --ignored --nocapture
+///
+/// BY_DATE_JOBS and BY_DATE_PURCHASES add open orders for one item.
 #[test]
 #[ignore = "measures time and memory"]
 fn timing() {
     let copies = std::env::var("BY_DATE_COPIES").map_or(40, |n| n.parse().unwrap());
     let mut s = large(copies);
+    let number = |name: &str| std::env::var(name).map_or(0, |n| n.parse().unwrap());
+    if number("BY_DATE_JOBS") > 0 {
+        add_open_orders(&mut s, number("BY_DATE_JOBS"), number("BY_DATE_PURCHASES"));
+    }
     if std::env::var("BY_DATE_CAPACITY_OFF").is_ok() {
         s.capacity = None;
     }

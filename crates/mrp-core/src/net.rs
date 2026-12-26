@@ -356,6 +356,11 @@ fn net_pools<'a>(
                 let floor = common
                     .as_ref()
                     .filter(|_| policy.safety_stock_qty > Decimal::ZERO);
+                let safety_stock_qty = floor.map_or(Decimal::ZERO, |_| policy.safety_stock_qty);
+                let kept = match &routes {
+                    Some(routes) => moved::keep_orders(plan, &mut pool, routes, safety_stock_qty)?,
+                    None => Vec::new(),
+                };
                 soft::run(
                     plan,
                     &mut pool,
@@ -372,8 +377,9 @@ fn net_pools<'a>(
                     places::settle(routes, plan, &mut pool, refills)?;
                 }
                 early::join_parts(plan, &mut pool)?;
+                moved::add_pegs(plan, &mut pool, kept)?;
                 if let Some(routes) = &routes {
-                    moved::plan_releases(plan, &pool, routes);
+                    moved::plan_releases(plan, &pool, routes, policy, safety_stock_qty)?;
                     places::record(plan, &pool, &pool_node, policy, refills);
                     explode::run(plan, &pool, &catalog, &graph.nodes[node], routes)?;
                 }
@@ -386,7 +392,6 @@ fn net_pools<'a>(
                 plan.result.requirements[row].need_date = real.need_date;
             }
             places::prefer_receipts(plan, &mut pool)?;
-            moved::keep_firm_orders(plan, &pool);
             if policy.requires_engineering_def {
                 hold::run(plan, &pool, requirements.clone());
             }
@@ -568,9 +573,6 @@ impl<'a> PlanState<'a> {
             });
             !excluded && !pending.quantity.is_zero()
         });
-        if moved::move_needs(self, pool, policy)? {
-            pool.sort_demands(self.with_capacity.then_some(&self.lots));
-        }
         Ok(())
     }
 

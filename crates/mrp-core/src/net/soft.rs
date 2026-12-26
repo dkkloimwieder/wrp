@@ -334,6 +334,17 @@ impl Routes<'_> {
         Ok(earliest)
     }
 
+    /// Whether each shortage of the item gets a lot of its own.
+    pub(super) fn plans_by_need(&self) -> bool {
+        self.policy.mrp_enabled()
+    }
+
+    /// Returns the first day on which a new lot can serve a need, or none without a source.
+    pub(super) fn first_new_lot(&self, need: NaiveDate, units: Decimal) -> Option<NaiveDate> {
+        self.attainable_day(TriggerType::MrpShortage, need, units)
+            .ok()
+    }
+
     pub(super) fn source(&self, id: &ExtKey) -> &ItemSource {
         self.by_id[id].source
     }
