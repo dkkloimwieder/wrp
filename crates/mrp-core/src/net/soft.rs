@@ -9,7 +9,7 @@ use rust_decimal::Decimal;
 use super::{
     PlanRows, PlanState,
     places::Place,
-    state::{DemandRank, PoolState, SupplyBalance},
+    state::{PoolState, SupplyBalance, raise_lot},
 };
 use crate::{
     DemandRef, EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, NodeKey,
@@ -343,6 +343,12 @@ impl Routes<'_> {
     pub(super) fn all_bought(&self) -> bool {
         let mut types = self.sources.iter().map(|source| source.source_type);
         types.all(|source_type| source_type == SourceType::Buy)
+    }
+
+    /// Returns the last day of a receipt that replaces a refill of the safety stock.
+    pub(super) fn first_refill(&self, today: NaiveDate, units: Decimal) -> Option<NaiveDate> {
+        self.attainable_day(TriggerType::SafetyStockRefill, today, units)
+            .ok()
     }
 
     /// Returns the first day on which a new lot can serve a need, or none without a source.
@@ -879,10 +885,7 @@ impl Need<'_> {
                         .insert(EnabledSupply::PlannedOrder(*id));
                 }
                 let priority = pool.requirement_priority[&self.requirement.id];
-                let lot = pool.planned_order_priority.entry(*id).or_insert(priority);
-                if lot.1 == DemandRank::SafetyStockRefill && priority.1 == DemandRank::Regular {
-                    *lot = priority;
-                }
+                raise_lot(&mut pool.planned_order_priority, *id, priority);
             }
             if balance.remaining_qty.is_zero() {
                 // After skipping an older receipt, compact the queue once at the end.

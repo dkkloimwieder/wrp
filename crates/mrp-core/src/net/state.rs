@@ -671,3 +671,17 @@ pub(super) fn group<'a>(
     }
     Ok((pending, retained))
 }
+
+/// Gives a new lot the priority of a need that it covers.
+///
+/// The first need sets it. A regular need goes before the refill of the safety stock.
+pub(super) fn raise_lot(
+    lots: &mut BTreeMap<PlannedOrderId, Priority>,
+    lot: PlannedOrderId,
+    priority: Priority,
+) {
+    let own = lots.entry(lot).or_insert(priority);
+    if own.1 == DemandRank::SafetyStockRefill && priority.1 == DemandRank::Regular {
+        *own = priority;
+    }
+}

@@ -1258,6 +1258,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   Another order keeps its first date: `requested_at` of a purchase line and `required_completion_at` of a work order.
 - Needs that hours moved. The hours of a station can move a released job to an earlier day. MRP then keeps the open orders for its parts, advises to expedite them and plans no second order.
   If a later need uses such a purchase too, this need gets the new lot, but only if the lot comes in time. If nobody follows the advice, the job can start late.
+  A job over several days can then also end after its need.
   A part with another source than a purchase stays with the later need. Goods in transit count like a work order in process. See section 4.3 of the MRP document.
 - Uncertain supply. A missing date prevents
   dependable coverage. A hard reservation still blocks replacement, and reserved inspection stock

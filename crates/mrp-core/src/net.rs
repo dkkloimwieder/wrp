@@ -377,7 +377,7 @@ fn net_pools<'a>(
                     places::settle(routes, plan, &mut pool, refills)?;
                 }
                 early::join_parts(plan, &mut pool)?;
-                moved::add_pegs(plan, &mut pool, kept)?;
+                moved::add_pegs(plan, &mut pool, routes.as_ref(), kept)?;
                 if let Some(routes) = &routes {
                     moved::plan_releases(plan, &pool, routes, policy, safety_stock_qty)?;
                     places::record(plan, &pool, &pool_node, policy, refills);

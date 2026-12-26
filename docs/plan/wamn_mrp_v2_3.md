@@ -1149,18 +1149,27 @@ With capacity on, `net/moved.rs` finds the **plan day** of these parts again in 
    An order without a need and a reorder have no plan day.
 2. The plan day is the latest release for this need in the empty shop, but not before the start of the order.
    A transfer and an order without rates use the lead time. They have a plan day only if they come before their need.
-3. Before the netting of the part, give the supplies to all needs by their real dates. The safety stock stays in stock, but not if it expires in the plan.
-   A need without units takes a later receipt only if the receipt comes before a new lot.
-4. Take the needs that still miss units and whose plan day is later than their real date. Each one keeps an open order that comes by the plan day. If the vendor delayed the order, its first date counts.
-   * First use units that no other need uses.
-   * If all sources of the item are purchases, then use units of needs that hours did not move and that a new lot can serve in time. Such a need gets the new lot.
-   * The need with the first plan day goes first, then the need with the first real date.
-   * Repeat steps 3 and 4 until no need keeps one more order.
-5. Take these units out of the netting. After the netting, use units that stayed free and come earlier, also the safety stock. Then add the pegs.
+3. Before the netting of the part, find which open orders serve which needs. The open orders must serve as many units as if each of these needs still had its plan day.
+   If the vendor delayed an order, its first date counts. This also holds for the need that gives its order away.
+   * Stock that expires in the plan first serves the first needs by their real dates.
+   * A need takes units that come by its plan day. A need without a plan day takes units that come by its real date.
+     If it still misses units, it takes a later receipt only if the receipt comes before a new lot.
+   * A need with a plan day gets at least as many units as with its real date.
+   * If all sources of the item are purchases, a need without a plan day can give its units away. This holds only if a new lot can serve it in time.
+   * The need with the first real date goes first. So the new lots are for the last needs.
+   * The safety stock is a need too. A receipt counts for it if the receipt does not come later than a refill of today.
+4. If no need gains units compared with the real dates, the plan stays as it is without this rule.
+   Otherwise take the needs that have a plan day out of the netting, together with their units.
+   If one of them or the safety stock still misses units, take the units of all other needs out too. A new lot can then not take their place.
+5. After the netting, exchange the units of each need that waits for its order. The need takes units that come sooner:
+   * free units, also those of the safety stock and of a new lot
+   * units of a later need, if the open order still comes in time for the later need.
+
+   A new lot of a made item counts only if it comes by the real date. The order that becomes free can serve the next need that waits.
 
 The netting has only real dates. The open order gets `reschedule_in` to the real date.
 MRP still plans a new lot for a real earlier need, for missing units and if the open order comes after the plan day. The new lot has the source of the real date.
-Orders for the safety stock follow the same rule. For purchased items, no other need gets its units late because of this rule.
+Orders for the safety stock follow the same rule. If a purchased item is on time for a need without this rule, it stays on time for this need. There are two exceptions. A need can wait until its plan day, and another need of the same day or of an earlier day can get the units.
 
 Known limits:
 
@@ -1168,7 +1177,16 @@ Known limits:
   Example: a pump job needs 8 frames on D4. An open job makes 8 frames for D9, and a sale needs 8 frames on D20. The sale keeps the open job, and MRP plans new frames for the pump job.
 * **Late parts of the kept order.** An open job counts from its planned receipt date, also if its own parts are late. The need then waits longer than its plan day. A planned lot has the same limit.
   The units that stay for a later need can then belong to a job that ends too late.
-  In 300,000 random plants with a made item, 337,417 of its sales were on time without the rule. With the rule, 16 of them were late.
+  In 300,000 random plants with a made item, 337,417 of its sales were on time without the rule. With the rule, 38 of them were late, and 388 other sales became on time.
+* **Jobs over several days.** The plan day uses the rates and the empty shop, but the hours of a real job can cover more days. If nobody follows the message, the job can end after its need.
+  In random plants in which only hours moved the jobs, 185,057 sales have a date. Without the rule, 153,695 are on time. With the rule, 583 of these are late in the projection.
+* **Lot limits.** A minimum or a multiple can make a new lot larger than the missing units. MRP can then order more units than without the rule.
+  This occurred in 764 of 74,822 random plants with a minimum or a multiple.
+* **Stock that expires.** It serves the first needs, although a job among them could wait for an open order. MRP then orders more units than for the plan days.
+  This occurred in 1,182 of 49,759 random plants with such stock.
+* **Several vendors and hours.** A later need can give its purchase away and then get a new lot from another vendor. MRP checks that this lot comes in time, but it does not know the maximum of the source and the hours of new lots at this point.
+  If these hours then need the parts earlier, the new lot can be late.
+* **A job for two needs.** The first need of a job sets the plan day of all its parts. If hours change the order of two jobs, more parts are necessary early. MRP orders the parts that no open order brings by this day.
 * **Goods in transit.** They count like a work order in process. This is a decision of the owner. MRP keeps them for their need, although nobody can expedite them.
 * **Changes by a person.** The snapshot does not say who moved a date. If a person starts a job earlier or moves its sale to a later day, the same rule holds.
 
@@ -2113,6 +2131,14 @@ The rest has two known reasons. The check of the safety stock can plan a refill 
 | 312. The 8 motors in stock of row 311 expire after D6, and a sale needs 8 motors on D20. `a_job_uses_a_safety_stock_that_expires` | The job uses the stock. Order only 8 new motors. |
 | 313. A job for a sale on D30 needs 17 frames on D1. Open jobs make 16 for D3 and 1 for D7. `a_job_keeps_all_its_open_orders` | Plan no new frames. Recommend `reschedule_in` for both jobs. |
 | 314. No PO exists in row 300. One vendor needs 8 days and the second one 3. `units_without_an_open_order_keep_the_source_of_their_real_day` | Order 8 motors for D4 from the second vendor. |
+| 315. In row 300, 3 motors must come by D3 for a sale, and the smallest lot is 11. Also a PO with 5 motors and a smallest lot of 10. `free_units_of_a_new_lot_serve_the_job` | Order one lot. Its free units serve the job on time. Recommend `cancel` for the PO. |
+| 316. The motors have a safety stock of 8 and 8 in stock. A sale needs 8 motors on D20 or on D6. `a_later_sale_takes_the_order_and_the_job_takes_the_stock` | The sale of D20 takes the PO, and the job uses the stock. Order 8 motors for D20. For the sale of D6, order 8 motors for D4. The job uses them. |
+| 317. The pumps are below their safety stock on Day 0, or an early sale takes them. `a_new_refill_of_the_pumps_does_not_make_the_job_urgent` | The new pumps cover this shortage. Order motors only for the new pumps. The job keeps its PO with one `reschedule_in`. |
+| 318. The motors have a safety stock of 8 and none in stock. POs bring 8 on D1 and 8 on D9, and motors take 4 days to buy. Repeat with D2. `a_purchase_for_the_safety_stock_covers_the_job` | Plan no new lot, and give no message for the POs. |
+| 319. Hours moved two jobs by one day. They need 8 motors on D8 and on D9, and POs come on D9 and D10. Repeat if only the second job moved. `two_jobs_that_hours_moved_keep_their_orders` | Plan no new lot. Recommend `reschedule_in` for both POs. |
+| 320. In row 300, a second PO brings 8 motors on D4, and a sale needs 8 motors on D5. `a_job_gives_its_units_to_a_sale_and_keeps_a_later_order` | The sale gets the PO of D4, and the job keeps the PO of D9. Plan no new lot. |
+| 321. The motors have a safety stock of 8 and 8 in stock. Two jobs need 8 motors on D4 and on D5, and POs come on D7 and D8. `an_order_that_becomes_free_serves_the_next_job` | The first job uses the stock, and the second one uses the PO of D7. Plan no new lot. |
+| 322. Plan random plants with and without the rule, and with each moved need on its plan day. `nobody_else_waits_and_no_real_shortage_waits` | Without lot limits and without stock that expires, MRP orders no more units than for the plan days. It cancels no order that the plan of these days uses. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the
