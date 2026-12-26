@@ -92,6 +92,7 @@ fn every_event_type_keeps_its_own_value() {
         EventType::PartUse,
         EventType::Scrap,
         EventType::SalesQuantity,
+        EventType::Generated,
     ]
     .map(|event| draw(TRIAL, event, &["PUMP", "EAST"], 1, 0).next_u64());
     assert_eq!(
@@ -104,7 +105,8 @@ fn every_event_type_keeps_its_own_value() {
             12_862_660_241_221_172_951,
             7_488_367_726_861_554_633,
             14_069_082_758_041_621_768,
-            6_603_953_996_587_760_207
+            6_603_953_996_587_760_207,
+            12_010_857_979_347_660_933
         ]
     );
     // Two types with one number would repeat the values of each other.

@@ -75,6 +75,8 @@ pub enum EventType {
     Scrap,
     /// One more unit of a sales line, if a condition changes the sales.
     SalesQuantity,
+    /// Generated orders and stock. The first text of the key is the name of the generator.
+    Generated,
 }
 
 impl EventType {
@@ -89,6 +91,7 @@ impl EventType {
             Self::PartUse => 6,
             Self::Scrap => 7,
             Self::SalesQuantity => 8,
+            Self::Generated => 9,
         }
     }
 }

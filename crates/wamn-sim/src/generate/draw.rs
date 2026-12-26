@@ -1,17 +1,10 @@
 //! Random values of the generators from business keys.
 //!
-//! Every keyed value of the generated data comes from [draw]. So the number of the event
-//! type is at one place.
+//! All of them have the event type for generated data. Its keys begin with the name of the
+//! generator.
 
 use sim_core::random::{self, EventType, Generator, Trial};
 
-/// The event type of all generated data.
-///
-/// The type of the scrap stands in until the random numbers of sim-core have an own number
-/// for generated data. The keys never meet those of the scrap, because they have the name of
-/// the generator as an additional text. A new number here changes the generated quantities
-/// one time.
-const EVENT: EventType = EventType::Scrap;
 /// Binary places of [Generator::fraction].
 const FRACTION_BITS: u32 = 53;
 
@@ -27,7 +20,8 @@ pub(super) fn draw(
     part: i32,
 ) -> Generator {
     let trial = Trial { seed, number: 0 };
-    random::draw(trial, EVENT, &[generator, texts[0], texts[1]], count, part)
+    let texts = [generator, texts[0], texts[1]];
+    random::draw(trial, EventType::Generated, &texts, count, part)
 }
 
 /// Returns a whole number from `low` through `high`, each one equally likely.

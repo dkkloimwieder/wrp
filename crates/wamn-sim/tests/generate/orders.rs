@@ -409,8 +409,8 @@ fn the_orders_of_a_fixed_catalog_keep_their_digest() {
     let found = [RANGE, Quantity::Load(steady), Quantity::Load(seasonal())].map(digest);
     let expected = [
         9_139_727_076_539_902_007,
-        13_365_279_084_628_498_969,
-        4_476_885_191_963_268_029,
+        8_561_038_259_056_579_161,
+        16_427_798_599_972_541_065,
     ];
     assert_eq!(found, expected);
 }

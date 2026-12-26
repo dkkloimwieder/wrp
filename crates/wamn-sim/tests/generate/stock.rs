@@ -439,7 +439,7 @@ fn no_generator_changes_the_numbers_of_another_one() {
     // A later generator draws with its own name and reads the same profile.
     let trial = Trial { seed: 1, number: 0 };
     let texts = ["forecasts", "PUMP", "site"];
-    let _ = draw(trial, EventType::Scrap, &texts, 0, 0).next_u64();
+    let _ = draw(trial, EventType::Generated, &texts, 0, 0).next_u64();
     assert_eq!(
         both(&chain.shop, &sold, (1, 1)),
         (orders.clone(), stock.clone())
@@ -449,7 +449,7 @@ fn no_generator_changes_the_numbers_of_another_one() {
     let rows = stock.rows.iter().map(|row| format!("{row:?}"));
     assert_eq!(
         (digest(orders), digest(rows)),
-        (18_206_518_608_125_458_418, 18_433_985_928_954_271_426)
+        (17_647_314_364_301_416_054, 4_743_684_126_929_976_572)
     );
 }
 
