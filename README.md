@@ -763,6 +763,8 @@ curl -fsS "$api/scheduling/path?sale=$sale" | jq
 
 Send up to 1,000 distinct IDs in `{"ids":["ID", "..."]}` to `POST /api/mrp/planned-order/firm` or `POST /api/mrp/firm-planned-order/convert`.
 To select orders by table filters, send `{"run":"RUN_ID","filters":{}}` to firm or `{"filters":{"status":"firmed"}}` to convert.
+While the run is the published one, `{"run":"RUN_ID","filters":{}}` also firms its [cancelled orders](#unfirm-orders) again.
+To leave them cancelled, send `{"run":"RUN_ID","filters":{"firm_status":"not_firmed"}}`.
 For conversion, you can add `run` to restrict the selection to one original MRP run.
 Each part defaults to 1,000 orders. To request a smaller part, set `limit`.
 Send `next_after` as `after` in the next request until `next_after` is null.
@@ -1627,7 +1629,8 @@ Keep N small. The page shows every order, and 500 families give 39,287 bars.
 2. Production time. With both planned dates, a manual or converted work order keeps its full interval until the first build or material issue. After progress, count working days from the later of planned start and Day 0 to planned end. If either date is missing, estimate the remaining duration from open operations and remaining output. Without open operations or with a missing rate, the duration stays unknown.
 3. Material issues. A plant can issue all gross input before it finishes production. The remaining input then equals zero. Record any extra requirement explicitly. The planner never rebuilds existing work order inputs from the BOM or infers consumption from remaining output.
 4. Firming. Default 37 lets a planner firm an order from the published snapshot without rechecking
-   live demand. A retry returns the same firm planned order, even after a newer publication.
+   live demand. For a firmed or converted order, a retry returns the same firm planned order, even after
+   a newer publication. A cancelled order becomes firm again only while its run is the published one.
 
 One independent review examined the correction diff. Three narrow checks examined the fixes that
 followed. Findings T1 to T5, U1, U2, and V1 to V4 are fixed, and each one has a regression that

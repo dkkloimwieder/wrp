@@ -622,7 +622,8 @@ A future retention feature must meet four conditions.
 2. Exclude any run in the `running` state and the current authoritative run.
 3. Preserve firm planned orders, their frozen lines, their daily bookings and their original planned order identifiers.
 4. After actual deletion, test that firming retries return the original firm planned order without
-   creating a duplicate.
+   creating a duplicate. This applies to firmed and converted orders. A cancelled order becomes firm
+   again only while its run is the published one, so its retry fails after the deletion.
 
 The [current retry test](../crates/wamn-mrp/tests/firm.rs) starts with a firm planned order whose
 source records do not exist. It does not perform a purge.

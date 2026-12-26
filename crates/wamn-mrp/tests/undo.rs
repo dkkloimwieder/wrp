@@ -394,10 +394,8 @@ async fn refused_orders_do_not_stop_the_others(pool: PgPool) -> TestResult {
     for (order_type, letters) in [("purchase", "PO"), ("work", "WO"), ("transfer", "TO")] {
         let id = firm(&pool, planned_order(&pool, run_id, order_type).await?).await?;
         convert_firm_planned_order(&pool, id).await?;
-        let message = format!(
-            "Firm planned order {id} is converted to {order_type} order {letters}-{id}. \
-             Clear this order first."
-        );
+        let message =
+            format!("Firm planned order {id} is converted to {order_type} order {letters}-{id}.");
         refused.push((id, RefusalReason::Converted, message));
     }
     let unknown = Uuid::now_v7();

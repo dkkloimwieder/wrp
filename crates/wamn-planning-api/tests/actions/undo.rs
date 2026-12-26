@@ -123,8 +123,7 @@ async fn each_refusal_has_a_code_a_reason_and_a_message(pool: PgPool) -> Result<
         post(&pool, &convert(id), json!({}), 200).await?;
         failures.push(
             json!({"id":id,"code":"conflict","reason":"converted","message":format!(
-                "Firm planned order {id} is converted to {order_type} order {letters}-{id}. \
-                 Clear this order first."
+                "Firm planned order {id} is converted to {order_type} order {letters}-{id}."
             )}),
         );
     }

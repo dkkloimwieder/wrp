@@ -159,10 +159,7 @@ fn unfirm_result(claim: &Claim) -> UndoResult {
         ("cancelled", None) => UndoResult::AlreadyDone,
         ("converted", Some(number)) => refused(
             RefusalReason::Converted,
-            format!(
-                "Firm planned order {id} is converted to {order_type} order {number}. \
-                 Clear this order first."
-            ),
+            format!("Firm planned order {id} is converted to {order_type} order {number}."),
         ),
         // The database requires an order exactly when the status is converted.
         _ => unreachable!("firm planned order {id} is {status} with the order {number:?}"),
