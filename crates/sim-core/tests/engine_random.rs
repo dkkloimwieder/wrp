@@ -456,7 +456,8 @@ fn runs_without_a_loss_keep_their_digest() {
 // No unit type of these plants has whole units, so whole units must not change their runs.
 // Recorded again when a job began to lose its units at each operation. Such a loss gives the
 // later operations less time and fewer parts. Recorded again when only bought parts kept
-// their random use. runs_without_a_loss_keep_their_digest shows that nothing else changed.
+// their random use. Recorded again when the scrap of a lot with a fraction got three decimal
+// places. runs_without_a_loss_keep_their_digest shows that nothing else changed.
 #[test]
 fn runs_with_all_events_keep_their_digest() {
     let mut digest = 0xcbf2_9ce4_8422_2325_u64;
@@ -492,7 +493,7 @@ fn runs_with_all_events_keep_their_digest() {
     }
     assert_eq!(
         (counts, digest),
-        ([396, 1_026, 252], 2_119_937_199_991_666_595)
+        ([386, 998, 253], 13_484_121_896_998_301_634)
     );
 }
 

@@ -35,6 +35,8 @@ const MAX_CHANGE: u32 = 1_000;
 const MAX_SETTING: u32 = 100_000;
 /// Millionths in 100 percent.
 const ALL_MICROS: u64 = 100 * MICROS;
+/// Divisor of a scrap percentage that leaves a thousandth of the scrapped units.
+const SCRAP_DIVISOR: Decimal = Decimal::from_parts(100_000, 0, 0, false, 0);
 
 /// A setting that the random events cannot use.
 #[derive(Debug)]
@@ -516,8 +518,11 @@ fn factor(
 ///
 /// The percentage is drawn one time for the lot. If the started units are whole, the scrapped
 /// units are whole too: the whole part, and one more unit with a probability equal to the
-/// fraction. Other lots round half up to six decimal places. If this is above the started
-/// units, the result is the started units with all their places. Returns `None` if the started quantity is negative or too large.
+/// fraction. Other lots round half up to three decimal places, so a small rest loses nothing
+/// and the chain of new orders for lost units ends. A loss of 100 percent, or a rounded loss
+/// above the started units, is the started units with all their places.
+///
+/// Returns `None` if the started quantity is negative or too large.
 #[must_use]
 pub fn scrapped_units(
     trial: Trial,
@@ -585,8 +590,14 @@ fn draw_scrap(
     let percent = percent.0.draw(&mut generator);
     let started = started.normalize();
     if started.scale() > 0 {
-        let scrapped = rounded_product(started, percent, Decimal::ONE_HUNDRED)?;
-        return Some((scrapped.min(started), generator));
+        // Thousandths of the result are the millionths of this product.
+        let steps = rounded_product(started, percent, SCRAP_DIVISOR)?;
+        let scrapped = if percent == ALL_MICROS {
+            started
+        } else {
+            steps.checked_mul(Decimal::ONE_THOUSAND)?.min(started)
+        };
+        return Some((scrapped.normalize(), generator));
     }
     let all = u128::from(ALL_MICROS);
     let product = u128::try_from(started.mantissa())

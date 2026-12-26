@@ -1041,3 +1041,49 @@ fn check_new_orders(run: &Run, name: &str) -> usize {
     }
     found
 }
+
+// ---- Rests in kilograms ----
+
+/// The scrap in percent of a rest gets smaller and smaller. It must end, because MRP refuses a
+/// part need that rounds to zero.
+#[test]
+fn a_chain_in_kilograms_makes_all_its_sales() {
+    let scrap = Events {
+        assembly_scrap_pct: Some(Range::normal(units(0), units(4))),
+        ..Events::default()
+    };
+    for ratio in ["0.1", "0.25", "0.4"].map(decimal) {
+        for seed in 0..20 {
+            let mut random = Generator::new(seed);
+            let mut below = |limit: u64| u32::try_from(random.next_u64() % limit).unwrap();
+            let mut b = PlantBuilder::new(200);
+            let [raw, part, pump] = ["raw", "part", "pump"].map(|name| b.item(name));
+            b.station("all", &raw.site_location_id, SHIFT, &[]);
+            b.catalog.buy(&raw, 1 + below(5));
+            for (item, lower) in [(&part, &raw), (&pump, &part)] {
+                let steps = vec![rate(10, "all", 5)];
+                b.make(item, 1 + below(5), steps, &[(lower, ratio, 0)]);
+            }
+            let plant = b.build(Opening {
+                sales: vec![
+                    sale("1", &pump, 1 + below(20), 12 + below(10)),
+                    sale("2", &pump, 1 + below(20), 22 + below(10)),
+                ],
+                ..Opening::default()
+            });
+            let trial = Trial { seed, number: 1 };
+            let events = RandomEvents::new(trial, &scrap).unwrap();
+            let options = Options {
+                days: 150,
+                release_days: 7,
+                events: Some(&events),
+                ..Options::default()
+            };
+            for run in both(&plant, &options) {
+                let sales = run.world.sales();
+                let shipped = sales.iter().all(|sale| sale.shipped_at.is_some());
+                assert!(shipped && run.world.jobs().is_empty(), "{ratio} {seed}");
+            }
+        }
+    }
+}

@@ -102,7 +102,7 @@ fn stored_keys_keep_their_events() {
     let days = transfer_days_late(TRIAL, transfer, late("100", range("1", "90")));
     assert_eq!(days, 39);
     let scrap = scrapped_units(TRIAL, pump(1), number("12.5"), percents("0", "13"));
-    assert_eq!(scrap, Some(number("1.005517")));
+    assert_eq!(scrap, Some(number("1.006")));
 }
 
 #[test]
@@ -286,9 +286,12 @@ fn whole_lots_scrap_the_whole_part_and_sometimes_one_more() {
         // Trailing zeros do not make a lot fractional.
         assert_eq!(scrapped(n, "110.000000"), scrapped(n, "110"));
         assert_eq!(scrapped(n, "0"), Decimal::ZERO);
-        // Other lots have no rule for whole units. They round half up at six places.
+        // Other lots have no rule for whole units. They round half up at three places.
         assert_eq!(scrapped(n, "10.5"), number("0.525"));
-        assert_eq!(scrapped(n, "0.00001"), number("0.000001"));
+        assert_eq!(scrapped(n, "10.51"), number("0.526"));
+        // A small rest loses nothing, so the orders for lost units end.
+        assert_eq!(scrapped(n, "0.01"), number("0.001"));
+        assert_eq!(scrapped(n, "0.009999"), Decimal::ZERO);
     }
 }
 
@@ -396,11 +399,11 @@ fn a_lot_can_lose_every_unit() {
 
 #[test]
 fn rounding_never_scraps_more_than_the_started_units() {
-    let all = percents("100", "100");
-    // Half up to six places would give more than the started quantity.
-    for start in ["0.0000006", "1.0000005"] {
+    // Half up to three places would give more than the started quantity.
+    for (start, percent) in [("0.0000006", "100"), ("1.0005", "100"), ("0.0006", "99")] {
         let start = number(start);
-        assert_eq!(scrapped_units(TRIAL, pump(1), start, all), Some(start));
+        let percent = percents(percent, percent);
+        assert_eq!(scrapped_units(TRIAL, pump(1), start, percent), Some(start));
     }
 }
 
