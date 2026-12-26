@@ -2,11 +2,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use axum::http::StatusCode;
 use csv::StringRecord;
 use serde_json::{Map, Value, json};
-use wamn_sim::RowFault;
+use wamn_sim::{MAX_ROWS, RowFault};
 
-use crate::{Error, forecast_csv::records};
+use super::FAULTS;
+use crate::{Error, forecast_csv::for_each_record};
 
 type Row = Map<String, Value>;
 
@@ -73,8 +75,12 @@ pub(super) struct Rows {
     pub(super) document: Map<String, Value>,
     /// Line in the file of each row, by table.
     lines: BTreeMap<&'static str, Vec<usize>>,
-    /// Faults that have no row of a table.
+    /// The first faults that have no row of a table, at most [FAULTS].
     pub(super) faults: Vec<Value>,
+    /// Number of all these faults.
+    pub(super) faults_total: usize,
+    /// Lines of all files with a value, without the headers.
+    count: usize,
 }
 
 /// Reads the files of an upload by their names.
@@ -101,6 +107,11 @@ impl Rows {
         value: Option<&str>,
         message: &str,
     ) {
+        self.faults_total += 1;
+        // A wrong file can have a fault in each line.
+        if self.faults.len() >= FAULTS {
+            return;
+        }
         self.faults.push(json!({
             "file": file, "line": line, "table": null, "row": null, "field": field,
             "value": value, "count": 1, "message": message
@@ -108,25 +119,31 @@ impl Rows {
     }
 
     fn add(&mut self, file: &File, text: &str) -> Result<(), Error> {
-        let mut records = records(text)?.into_iter();
-        let Some((line, header)) = records.next() else {
-            self.fault(file.name, None, "", None, "The file has no header.");
-            return Ok(());
-        };
-        let header: Vec<_> = header.iter().map(str::trim).collect();
-        if !self.has_columns(file, line, &header) {
-            return Ok(());
-        }
+        // Absent before the header.
+        let mut header: Option<(Vec<String>, bool)> = None;
         let mut orders = HashMap::new();
-        for (line, record) in records {
+        for_each_record(text, |line, record| {
+            let Some((header, has_columns)) = &header else {
+                let names: Vec<_> = record.iter().map(|name| name.trim().to_owned()).collect();
+                let has_columns = self.has_columns(file, line, &names);
+                header = Some((names, has_columns));
+                return Ok(());
+            };
             // A spreadsheet can write empty lines after the last row.
-            if record.iter().all(|cell| cell.trim().is_empty()) {
-                continue;
+            if !has_columns || record.iter().all(|cell| cell.trim().is_empty()) {
+                return Ok(());
+            }
+            self.count += 1;
+            if self.count > MAX_ROWS {
+                return Err(Error::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("The data set has more than {MAX_ROWS} rows. This is the limit."),
+                ));
             }
             if record.iter().any(|cell| cell.contains('\u{fffd}')) {
                 let message = "This line is not UTF-8. Save the file as UTF-8.";
                 self.fault(file.name, Some(line), "", None, message);
-                continue;
+                return Ok(());
             }
             if record.len() != header.len() {
                 let message = format!(
@@ -135,9 +152,9 @@ impl Rows {
                     header.len()
                 );
                 self.fault(file.name, Some(line), "", None, &message);
-                continue;
+                return Ok(());
             }
-            let mut row = cells(&header, &record);
+            let mut row = cells(header, record);
             if let Some((table, fields)) = file.header {
                 self.add_order(file, line, (table, fields), &mut row, &mut orders);
             } else if file.table == "inventory" {
@@ -147,11 +164,15 @@ impl Rows {
                 }
             }
             self.push(file.table, line, row);
+            Ok(())
+        })?;
+        if header.is_none() {
+            self.fault(file.name, None, "", None, "The file has no header.");
         }
         Ok(())
     }
 
-    fn has_columns(&mut self, file: &File, line: usize, header: &[&str]) -> bool {
+    fn has_columns(&mut self, file: &File, line: usize, header: &[String]) -> bool {
         if let [only] = header
             && only.contains([';', '\t'])
         {
@@ -159,18 +180,20 @@ impl Rows {
             self.fault(file.name, Some(line), "", None, message);
             return false;
         }
-        let before = self.faults.len();
-        for (index, name) in header.iter().enumerate() {
-            if !file.required.contains(name) && !file.optional.contains(name) {
+        let before = self.faults_total;
+        for (index, name) in header.iter().map(String::as_str).enumerate() {
+            if !file.required.contains(&name) && !file.optional.contains(&name) {
                 self.fault(file.name, Some(line), name, None, "Unknown column.");
-            } else if header[..index].contains(name) {
+            } else if header[..index].iter().any(|other| other == name) {
                 self.fault(file.name, Some(line), name, None, "Repeated column.");
             }
         }
-        for name in file.required.iter().filter(|name| !header.contains(*name)) {
-            self.fault(file.name, Some(line), name, None, "Missing column.");
+        for name in file.required {
+            if !header.iter().any(|column| column == name) {
+                self.fault(file.name, Some(line), name, None, "Missing column.");
+            }
         }
-        self.faults.len() == before
+        self.faults_total == before
     }
 
     /// Moves the columns of the order from its line to a row of the order.
@@ -239,16 +262,16 @@ impl Rows {
 }
 
 /// Returns the cells of a line by column, without the empty ones.
-fn cells(header: &[&str], record: &StringRecord) -> Row {
+fn cells(header: &[String], record: &StringRecord) -> Row {
     let cells = header.iter().zip(record.iter().map(str::trim));
     let cells = cells.filter(|(_, cell)| !cell.is_empty());
     cells
         .map(|(name, cell)| {
             let value = match cell.parse::<i32>() {
-                Ok(number) if *name == "line_number" => json!(number),
+                Ok(number) if name == "line_number" => json!(number),
                 _ => json!(cell),
             };
-            ((*name).to_owned(), value)
+            (name.clone(), value)
         })
         .collect()
 }

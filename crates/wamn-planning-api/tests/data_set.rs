@@ -478,6 +478,8 @@ async fn files_give_the_rows_of_the_import(pool: PgPool) -> TestResult {
     // The shipped units of the cancelled line use up a forecast, so only the units in
     // inspection change nothing.
     assert_eq!(set["rows_without_effect"], json!({"inventory": 1}));
+    // The cancelled line of December is no open sale.
+    assert_eq!(set["first_need_date"], "2026-01-20");
     let document = async |name: &str| -> TestResult<Value> {
         let sql = "SELECT document::text FROM sim_data_set WHERE name = $1";
         let text: String = sqlx::query_scalar(sql).bind(name).fetch_one(&pool).await?;
@@ -667,5 +669,91 @@ async fn each_wrong_line_of_a_file_has_its_place(pool: PgPool) -> TestResult {
     let both = json!({"name": "both", "rows": {}, "csv": {}});
     let both = call(&pool, "POST", SET, &both, 422).await?;
     assert_eq!(both["message"], "Send either rows or csv.");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_file_with_too_many_lines_or_faults_has_a_short_answer(pool: PgPool) -> TestResult {
+    let upload = async |lines: usize| -> TestResult<Value> {
+        let text = format!("item,site_location,quantity\n{}", "a,b\n".repeat(lines));
+        let body = json!({"name": "wrong", "csv": {"stock": text}});
+        Ok(call(&pool, "POST", SET, &body, 422).await?)
+    };
+    let answer = upload(501).await?;
+    assert_eq!(answer["errors_total"], 501);
+    assert_eq!(answer["errors"].as_array().map(Vec::len), Some(500));
+    let answer = upload(50_001).await?;
+    assert_eq!(
+        answer["message"],
+        "The data set has more than 50000 rows. This is the limit."
+    );
+    assert_eq!(answer["errors"], Value::Null);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_id_in_upper_case_is_the_same_set(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let set = json!({"name": "January", "rows": document(&pool).await?});
+    let set = call(&pool, "POST", SET, &set, 201).await?;
+    let id = set["id"].as_str().context("id")?;
+    let mut settings = with_set(&json!(id.to_uppercase()));
+    settings["stock_from"] = json!("data_set");
+    settings["stock_data_set"] = json!({"id": id});
+    let checked = call(&pool, "POST", CHECK, &settings, 200).await?;
+    assert_eq!(checked["errors"], json!([]));
+    let warnings = checked["warnings"].to_string();
+    assert!(!warnings.contains("does not use them"), "{warnings}");
+    let detail = run(&pool, &settings).await?;
+    assert_eq!(detail["settings"]["orders_data_set"]["id"], id);
+    let listed = get(&pool, SET).await?;
+    assert_eq!(listed["data_sets"][0]["simulations"], 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_shipped_line_is_no_open_sale(pool: PgPool) -> TestResult {
+    let demo: Value = serde_json::from_str(include_str!("../../../examples/demo.json"))?;
+    call(&pool, "POST", IMPORT, &demo, 200).await?;
+    let rows = json!({
+        "sales_order": [{"number": "S1", "customer": "DEMO-C", "site_location": "DC"}],
+        "sales_order_line": [{"sales_order": "S1", "line_number": 1, "item": "PUMP",
+            "ordered_quantity": 5, "fulfilled_quantity": 5, "promised_at": "2025-11-20"}],
+        "sales_order_line_release": [{"sales_order_line": "S1-1", "release_number": 1,
+            "quantity": 5, "scheduled_at": "2025-11-20"}],
+        "demand_forecast": [{"item": "PUMP", "site_location": "DC", "bucket_date": "2026-02-02",
+            "quantity": 10}]
+    });
+    let set = json!({"name": "shipped", "rows": rows});
+    let set = call(&pool, "POST", SET, &set, 201).await?;
+    assert_eq!(
+        (&set["has_orders"], &set["first_need_date"]),
+        (&json!(false), &Value::Null)
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_order_with_a_wrong_status_is_an_error(pool: PgPool) -> TestResult {
+    let demo: Value = serde_json::from_str(include_str!("../../../examples/demo.json"))?;
+    call(&pool, "POST", IMPORT, &demo, 200).await?;
+    let rows = json!({
+        "sales_order": [{"number": "X", "status": "opne"}, {"number": "Y", "status": "cancelled"}],
+        "inventory": [{"item": "SHAFT", "location": "PLANT", "quantity": 3}]
+    });
+    let answer = call(
+        &pool,
+        "POST",
+        SET,
+        &json!({"name": "wrong", "rows": rows}),
+        422,
+    )
+    .await?;
+    let faults = answer["errors"].as_array().context("errors")?;
+    assert!(faults.iter().all(|fault| fault["row"] == 0), "{answer}");
+    let status = faults.iter().find(|fault| fault["field"] == "status");
+    let status = status.context("status")?;
+    assert_eq!(status["message"], "Use draft, open, closed or cancelled.");
     Ok(())
 }

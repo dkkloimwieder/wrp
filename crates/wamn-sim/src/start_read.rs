@@ -43,8 +43,11 @@ pub(crate) async fn begin(pool: &PgPool, run: &mut RunSettings) -> Result<StartR
     run.validate(processors())?;
     let mut tx = data_set::open(pool).await?;
     let mut orders = None;
-    if let Some(choice) = &run.orders_data_set {
-        orders = Some(data_set::load(&mut tx, "orders", &choice.id).await?);
+    if let Some(choice) = &mut run.orders_data_set {
+        let found = data_set::load(&mut tx, "orders", &choice.id).await?;
+        // A user can write the ID in another form. All later comparisons use one form.
+        choice.id.clone_from(&found.0.id);
+        orders = Some(found);
     }
     if let Some((used, summary, _)) = &orders
         && run.stock_from.is_none()
@@ -62,8 +65,10 @@ pub(crate) async fn begin(pool: &PgPool, run: &mut RunSettings) -> Result<StartR
         }
     }
     let mut stock = None;
-    if let Some(choice) = &run.stock_data_set {
-        stock = Some(data_set::load(&mut tx, "stock", &choice.id).await?);
+    if let Some(choice) = &mut run.stock_data_set {
+        let found = data_set::load(&mut tx, "stock", &choice.id).await?;
+        choice.id.clone_from(&found.0.id);
+        stock = Some(found);
     }
     // After the next step, the names of the live tables mean the rows of the sets.
     let mut facts: Vec<String> = problems::left_out(&mut tx, run)

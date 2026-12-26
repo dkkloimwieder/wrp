@@ -285,7 +285,9 @@ fn is_open(row: &Row) -> bool {
 
 /// Whether the row only closes an order of the database, as the demo demand does it.
 fn only_closes(row: &Row) -> bool {
-    !is_open(row)
+    let status = text(row, "status").unwrap_or_default();
+    // The import reports a word that is no status.
+    ["draft", "closed", "cancelled"].contains(&status)
         && row
             .keys()
             .all(|field| field == "number" || field == "status")
@@ -329,6 +331,8 @@ struct Checker<'a> {
     with_lines: HashSet<(&'a str, &'a str)>,
     /// Lines with a release, by table and number.
     released: HashSet<(&'a str, &'a str)>,
+    /// Sales lines with units to ship.
+    open_sales: HashSet<String>,
     has_forecasts: bool,
 }
 
@@ -340,6 +344,7 @@ impl<'a> Checker<'a> {
             sites: HashMap::new(),
             with_lines: HashSet::new(),
             released: HashSet::new(),
+            open_sales: HashSet::new(),
             has_forecasts: rows(document, "demand_forecast").next().is_some(),
         };
         for (header, table, releases, _) in LINES {
@@ -356,6 +361,11 @@ impl<'a> Checker<'a> {
             let lines = rows(document, releases).filter_map(|row| text(row, table));
             checker.released.extend(lines.map(|line| (table, line)));
         }
+        let open = rows(document, "sales_order_line")
+            .filter(|row| checker.is_open_line("sales_order", "fulfilled_quantity", row));
+        checker.open_sales = open
+            .filter_map(|row| line_number(row, "sales_order"))
+            .collect();
         checker
     }
 
@@ -378,18 +388,32 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether an order line has open units.
+    fn is_open_line(&self, header: &str, done: &str, row: &Row) -> bool {
+        let order = text(row, header).unwrap_or_default();
+        let shipped = number(row, done).unwrap_or_default();
+        is_open(row)
+            && self.sites.contains_key(&(header, order))
+            && number(row, "ordered_quantity").is_none_or(|ordered| ordered > shipped)
+    }
+
+    /// Whether the row is an open sale: a line with units to ship, or a release of it.
+    fn is_open_sale(&self, table: &str, row: &Row) -> bool {
+        let line = match table {
+            "sales_order_line" => line_number(row, "sales_order"),
+            "sales_order_line_release" => text(row, "sales_order_line").map(str::to_owned),
+            _ => None,
+        };
+        is_open(row) && line.is_some_and(|line| self.open_sales.contains(&line))
+    }
+
     /// Whether a plan of a run can read the row.
     fn has_effect(&self, table: &str, row: &Row) -> bool {
         let positive = |field| number(row, field).is_some_and(|units| units > Decimal::ZERO);
         if let Some((header, _, _, done)) = LINES.into_iter().find(|(_, line, ..)| *line == table) {
-            let order = text(row, header).unwrap_or_default();
-            let shipped = number(row, done).unwrap_or_default();
-            let ordered = number(row, "ordered_quantity");
-            let open = is_open(row)
-                && self.sites.contains_key(&(header, order))
-                && ordered.is_none_or(|ordered| ordered > shipped);
             // Shipped units use up a forecast, also after the line is closed.
-            return open || (header == "sales_order" && self.has_forecasts && positive(done));
+            return self.is_open_line(header, done, row)
+                || (header == "sales_order" && self.has_forecasts && positive(done));
         }
         match table {
             "demand_forecast" => {
@@ -623,14 +647,14 @@ pub(super) fn complete(
             };
             items.extend(text(row, "item"));
             sites.extend(text(row, "site_location").or_else(|| checker.site(table, row)));
+            if checker.is_open_sale(table, row) {
+                summary.has_orders = true;
+                let field = ["scheduled_at", "promised_at", "requested_at"];
+                let field = field.into_iter().find_map(|field| text(row, field));
+                days.extend(field.and_then(|text| times.get(text)?.1));
+            }
             if checker.has_effect(table, row) {
                 match table.as_str() {
-                    "sales_order_line" | "sales_order_line_release" => {
-                        let field = ["scheduled_at", "promised_at", "requested_at"];
-                        let field = field.into_iter().find_map(|field| text(row, field));
-                        days.extend(field.and_then(|text| times.get(text)?.1));
-                        summary.has_orders |= table == "sales_order_line" && is_open(row);
-                    }
                     "demand_forecast" => {
                         let scenario = text(row, "scenario").unwrap_or("baseline");
                         summary.scenarios.insert(scenario.to_owned());

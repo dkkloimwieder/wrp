@@ -113,14 +113,18 @@ struct Source {
     first: Option<usize>,
 }
 
-/// Splits a CSV text into its records with the line on which each one starts.
-pub(crate) fn records(input: &str) -> Result<Vec<(usize, StringRecord)>, Error> {
+/// Gives each record of a CSV text to a function, with the line on which it starts.
+///
+/// An error of the function ends the read.
+pub(crate) fn for_each_record(
+    input: &str,
+    mut each: impl FnMut(usize, &StringRecord) -> Result<(), Error>,
+) -> Result<(), Error> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
         .from_reader(input.as_bytes());
-    let mut records = Vec::new();
     let mut record = StringRecord::new();
     let mut start = 0;
     let mut line = 1;
@@ -141,13 +145,18 @@ pub(crate) fn records(input: &str) -> Result<Vec<(usize, StringRecord)>, Error> 
             line += 1;
         }
         start = end;
-        records.push((line, record.clone()));
+        each(line, &record)?;
     }
-    Ok(records)
+    Ok(())
 }
 
 fn parse(input: &str) -> Result<(Vec<Value>, Vec<Source>), Error> {
-    let mut records = records(input)?.into_iter();
+    let mut records = Vec::new();
+    for_each_record(input, |line, record| {
+        records.push((line, record.clone()));
+        Ok(())
+    })?;
+    let mut records = records.into_iter();
     let Some((line, header)) = records.next() else {
         return Err(invalid(
             "Missing CSV header. Include item, site_location, bucket_date and quantity.",

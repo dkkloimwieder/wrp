@@ -41,9 +41,11 @@ pub(crate) async fn post(
     let (rows, files) = match (rows, csv) {
         (Some(rows), None) => (rows, None),
         (None, Some(files)) => {
-            let mut files = csv::read(&files)?;
-            if !files.faults.is_empty() {
-                return Err(refused(&files.faults));
+            // A large file must not stop the other requests.
+            let read = tokio::task::spawn_blocking(move || csv::read(&files));
+            let mut files = read.await.map_err(Error::from_source)??;
+            if files.faults_total > 0 {
+                return Err(refused(&files.faults, files.faults_total));
             }
             (std::mem::take(&mut files.document), Some(files))
         }
@@ -61,7 +63,7 @@ pub(crate) async fn post(
             if faults.is_empty() {
                 return Error::from(error);
             }
-            let described = faults.iter().map(|fault| match &files {
+            let described = faults.iter().take(FAULTS).map(|fault| match &files {
                 Some(files) => files.describe(fault),
                 None => {
                     let mut fault = json!(fault);
@@ -70,24 +72,21 @@ pub(crate) async fn post(
                     fault
                 }
             });
-            refused(&described.collect::<Vec<_>>())
+            refused(&described.collect::<Vec<_>>(), faults.len())
         })
     })
     .await?;
     Ok((StatusCode::CREATED, Json(answer(&set))))
 }
 
-/// Names each wrong row. Equal faults of several rows are one entry.
-fn refused(faults: &[Value]) -> Error {
-    let noun = if faults.len() == 1 { "error" } else { "errors" };
-    let shown = &faults[..faults.len().min(FAULTS)];
+/// Names the first wrong rows and the number of all. Equal faults of several rows are one
+/// entry.
+fn refused(shown: &[Value], total: usize) -> Error {
+    let noun = if total == 1 { "error" } else { "errors" };
     Error::with_details(
         StatusCode::UNPROCESSABLE_ENTITY,
-        format!(
-            "The data set has {} {noun}. Nothing was stored.",
-            faults.len()
-        ),
-        json!({"errors_total": faults.len(), "errors": shown}),
+        format!("The data set has {total} {noun}. Nothing was stored."),
+        json!({"errors_total": total, "errors": shown}),
     )
 }
 

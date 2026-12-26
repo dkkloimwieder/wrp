@@ -81,20 +81,14 @@ fn json(value: &impl serde::Serialize) -> sqlx::Result<String> {
 ///
 /// Returns database failures, also a failed check of the row.
 pub async fn save(db: &mut PgConnection, name: &str, table: &Table, row: &Row) -> sqlx::Result<()> {
-    execute(
-        db,
-        &statement(name, table),
-        std::slice::from_ref(row),
-        false,
-    )
-    .await?;
+    execute(db, &statement(name, table), &[row], false).await?;
     Ok(())
 }
 
 async fn execute(
     db: &mut PgConnection,
     sql: &str,
-    rows: &[Row],
+    rows: &[&Row],
     probe: bool,
 ) -> sqlx::Result<Count> {
     let mut savepoint = db.begin().await?;
@@ -163,26 +157,23 @@ pub(crate) async fn merge(
         );
     }
     let sql = statement(name, table);
-    // After validation fails, probe only the remaining rows. Preserve their
-    // input positions and roll back each probe, including successful ones.
+    // After validation fails, probe only the remaining rows, all of them in one batch.
+    // Preserve their input positions and roll back each probe, including successful ones.
     let invalid: BTreeSet<_> = errors
         .iter()
         .filter(|e| e.table == name)
         .map(|e| e.row)
         .collect();
+    let places: Vec<_> = (0..batch.rows.len())
+        .filter(|place| !invalid.contains(place))
+        .collect();
     let mut pending = Vec::new();
-    let mut end = batch.rows.len();
-    for i in invalid.into_iter().rev() {
-        if i + 1 < end {
-            pending.push((i + 1, &batch.rows[i + 1..end]));
-        }
-        end = i;
+    if !places.is_empty() {
+        pending.push(places);
     }
-    if end > 0 {
-        pending.push((0, &batch.rows[..end]));
-    }
-    while let Some((start, rows)) = pending.pop() {
-        let error = match execute(db, &sql, rows, probe).await {
+    while let Some(places) = pending.pop() {
+        let rows: Vec<_> = places.iter().map(|place| &batch.rows[*place]).collect();
+        let error = match execute(db, &sql, &rows, probe).await {
             Ok(count) if rows.len() == batch.rows.len() => return Ok(Count { deleted, ..count }),
             Ok(_) => continue,
             Err(error) => error,
@@ -200,16 +191,17 @@ pub(crate) async fn merge(
         {
             return Err(error);
         }
-        // A skipped parent can make an otherwise valid reference fail.
-        if probe && !value_error {
+        // A skipped parent can make an otherwise valid reference fail. PostgreSQL checks the
+        // references after the values of all rows, so this hides no value error.
+        if probe && (code == "23503" || !value_error && rows.len() == 1) {
             continue;
         }
         // Split a failed batch to collect independent value errors. The outer
         // transaction rolls back all successful batches if any row failed.
-        if value_error && rows.len() > 1 {
-            let (left, right) = rows.split_at(rows.len() / 2);
-            pending.push((start + left.len(), right));
-            pending.push((start, left));
+        if (value_error || probe) && rows.len() > 1 {
+            let (left, right) = places.split_at(places.len() / 2);
+            pending.push(right.to_vec());
+            pending.push(left.to_vec());
             continue;
         }
         let constraint = info.constraint();
@@ -234,7 +226,7 @@ pub(crate) async fn merge(
                 low = mid;
             }
         }
-        let row = &rows[low];
+        let row = rows[low];
         let yield_reason = constraint.and_then(yield_reason);
         let field = if let Some(column) = column {
             table.field(column).to_string()
@@ -280,7 +272,7 @@ pub(crate) async fn merge(
                 }
             },
         );
-        errors.push(RowError::new(name, start + low, &field, message));
+        errors.push(RowError::new(name, places[low], &field, message));
     }
     Ok(Count {
         deleted,
