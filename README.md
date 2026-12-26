@@ -395,7 +395,7 @@ There are three example files. All their numbers are invented.
 - [no-events.json](crates/wamn-sim/examples/no-events.json) has one trial without random events. Its two policies compare a window of 7 days with one of 30 days for combined needs.
 - [events.json](crates/wamn-sim/examples/events.json) has 20 trials with station stops, late orders, scrap and other events. It has the same two policies, but they also plan a loss: a yield of 99 percent, a scrap allowance of 2 percent and purchases 5 days early.
   Its third policy `no planned loss` is the first one without these three values. It shows their effect.
-- [generated.json](crates/wamn-sim/examples/generated.json) makes its own sales orders and its own stock, so the database needs only a catalog. See [Generated orders and stock](#generated-orders-and-stock).
+- [generated.json](crates/wamn-sim/examples/generated.json) makes its own sales orders and its own stock, so the database needs only a catalog with costs and at least one active customer. See [Generated orders and stock](#generated-orders-and-stock).
 
 A policy can plan a yield or a scrap allowance only if the run has the event for it, so the first file has none of these values.
 The files name no priority rule, so they use the default of the simulation.
@@ -405,7 +405,7 @@ cargo run --release -p wamn-sim -- run --input crates/wamn-sim/examples/no-event
 ```
 
 A simulation needs a catalog with [costs and rates](#calculate-the-standard-cost).
-The run does not start if the database has open work orders, firm planned orders, open transfer orders, reservations or usable stock with an expiration date.
+The run does not start with open work orders, firm planned orders, open transfer orders, reservations or usable stock with an expiration date, if it uses these rows. [Generated orders and stock](#generated-orders-and-stock) leave them out.
 It also refuses running production executions and a setup matrix. The message gives the number of each.
 Other problems need the complete data, for example a missing price or an open purchase without a receipt date. They end the run as `failed` before its first trial. The message names at most ten records for each type of problem and gives the number of the others.
 Each item that MRP plans needs a valid source for every plan of the counted days, even without demand. If its last source ends before the last of these plans, the run fails in the same way.
@@ -428,7 +428,7 @@ A run can make its own sales orders and its own opening stock. It stores nothing
 | `stock_from` | `live`, `generated`, `none` | The units on hand at the start. The default is `generated` with generated orders, otherwise `live`. |
 | `start_preset` | `steady`, `seasonal`, `demo` | Values for the complete start. A value that you write wins. |
 
-- `steady` gives the busiest work center a load of 80 percent, and each item has stock for its lead time and 2 to 10 days.
+- `steady` gives the busiest work center a load of 80 percent, and each item has stock for its lead time and 2 to 10 days of its average need. Items with a very small need can start without a unit.
 - `seasonal` has a load of 70 percent with one peak, a low stock and no warm-up.
 - `demo` has 50 orders of 1 to 10 units.
 
@@ -1019,7 +1019,7 @@ The stored costs change only through this calculation. Compare `cost_date` and `
 
 ### Simulate the factory
 
-`POST /api/simulation/run` starts a [simulation](#the-wamn-sim-command) and answers at once with HTTP 202 and the run ID.
+`POST /api/simulation/run` starts a [simulation](#the-wamn-sim-command) and answers with HTTP 202 and the run ID before the calculation. With [generated orders](#generated-orders-and-stock) this takes some seconds, because the service draws them first.
 The body has the same format as the settings file. The work continues in the background.
 
 ```bash

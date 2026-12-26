@@ -113,7 +113,7 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 
 ### Generated orders and stock
 
-A run can make its own sales orders and its own opening stock. Then the database needs only a catalog with costs.
+A run can make its own sales orders and its own opening stock. Then the database needs only a catalog with costs and at least one active customer.
 `orders_from` decides about every order. With generated orders, the run leaves out all sales, forecasts, purchases, work orders, transfers and firm planned orders of the database.
 `stock_from` decides only about the units on hand. Each pair of the two choices is possible. A reservation connects live units with live needs, so it is part of no generated choice.
 All policies, conditions and trials have the same orders and the same stock. Nothing goes to the tables of the real system.
@@ -130,12 +130,12 @@ All policies, conditions and trials have the same orders and the same stock. Not
 | --- | --- | --- |
 | `site` | number of a site, or null for all sites | null |
 | `orders` | 1 to 100000 for each site | 500, 250, 50 |
-| `lines_per_order` | 1 to 1000, at most `items` | 1 |
-| `items` | 1 to 100000 for each site. A site with fewer items sells all of them. | 500, 250, 5 |
+| `lines_per_order` | 1 to 1000, at most `items`. Without a number of items, each site sells at least as many items. | 1 |
+| `items` | 1 to 100000, the most items of each site. A site with fewer items or fewer sales lines sells fewer. | 500, 250, 5 |
 | `min_levels` | 1 to 1000 levels of the BOM | 1 |
 | `load_percent` | 1 to 200. Not together with `min_qty` or `max_qty`. | 80, 70, none |
 | `peak_percent` | 100 to 500 percent of the average demand at the top. Only with a load. | 100, 160, none |
-| `peak_day` | 0 to `sales_days` - 1, counted from the first counted day. Only with a peak above 100. | the middle |
+| `peak_day` | 0 to `sales_days` - 1, counted from the first counted day, or from the first sale if that is later. Only with a peak above 100. | the middle |
 | `peak_length_days` | 7 to 3650. Only with a peak above 100. | 42 |
 | `quantity_variation_percent` | 0 to 100. Only with a load. | 20, 20, none |
 | `top_items_percent` | 20 to 95 percent of the volume for a fifth of the items. Only with a load. | 60, 60, none |
@@ -152,6 +152,7 @@ All policies, conditions and trials have the same orders and the same stock. Not
 | `empty_items_percent` | 0 to 100 | 0, 10, 0 |
 | `seed` | 0 to 9007199254740991 | 1 |
 
+- If only one value of a pair such as `min_qty` and `max_qty` is written and the preset breaks their order, the other value moves to the written one.
 - The three seeds are separate. The seed of the run changes only the events.
 - With generated orders, each policy must have the scenario `baseline`, because there is no forecast.
 - `vary` does not accept these fields.
@@ -382,11 +383,11 @@ All policies and trials use it. The run does not read `item_standard_cost`.
 
 ### Generated orders
 
-`wamn-sim` draws the orders before it admits the run, so a setting that the catalog cannot give is a fault of the settings. The calculation draws the same orders again in its own transaction.
+`wamn-sim` draws the orders before it admits the run, so a setting that the catalog cannot give is a fault of the settings. The calculation draws the same orders again in its own transaction. If MRP refuses the catalog there, the run is admitted and ends as failed with the reason, as with live orders.
 
 - An item can have a generated sale if it has a planning policy, an active make or transfer source with a complete BOM and a valid sales unit. Items that no BOM of the site uses come first.
 - The main part has the orders of the settings, on the working days of the site. It starts on the first counted day, or on the first day with a sale if this is later. The parts before and after it repeat the draw with other seeds, so the last plan still sees sales until its horizon. At most 100,000 lines are possible.
-- With `load_percent`, the average demand is as large as possible, but no work center has more than this percent of its normal open hours. Setups count with one lot for each order period of an item. Only the busiest work center of all sites reaches the target. A line has at least one unit.
+- With `load_percent`, the average demand is as large as possible, but no work center has more than this percent of its normal open hours. Setups count with one lot for each order period of an item. Only the busiest work center of all sites reaches the target. A line has at least one unit. With few units for each line, the real share of the top items is lower than `top_items_percent`. The check shows it.
 - With a peak, `load_percent` stays the average of the main part. The peak appears one time in the complete run.
 - A line belongs to the default demand pool. Its ID comes from its number, its item, its date and its quantity. So the same settings with the same catalog give the same IDs.
 - The number of an order is `SIM-{site}-{n}`, and a line adds its own number. An order before the main part has an E before the number.
@@ -898,7 +899,7 @@ A completed run without rows in `sim_case` is older than this table. It has one 
 - `data_sets` is an empty list until data sets are built.
 
 `sim_run.start_data` has one checksum for each of four parts of the data: `catalog`, `stock`, `purchases` and `sales`. Two runs with equal checksums started with the same data. Any change of a row counts, also of a name.
-If the run made its orders or its stock, these rows count in place of those of the database.
+If the run made its orders or its stock, these rows count in place of those of the database. With generated orders, the reservations do not count either.
 `sim_run.calculation_started_at` is the time after the read of the start data. `sim_run.seconds_per_replan` is the time from there to the end of the calculation, divided by the replans that the run made. A run in progress has its speed until now. A failed or canceled run has none. `sim_run.open_replans` is the number of plans that a run in progress probably still makes.
 
 ## 11. One run in the database
@@ -933,7 +934,7 @@ If the run made its orders or its stock, these rows count in place of those of t
 The command `wamn-sim run --input FILE` waits for the end and prints the report. `wamn-sim show RUN_ID` prints it again.
 Ctrl-C during `run` cancels the run. After a cancel, also from another process, `run` returns the exit code 3.
 `wamn-sim cancel RUN_ID` and `wamn-sim delete RUN_ID...` follow the rules above.
-`POST /api/simulation/run` answers at once with HTTP 202 and works in the background.
+`POST /api/simulation/run` answers with HTTP 202 before the calculation and works in the background. With generated orders the answer takes some seconds, because the service draws them first.
 
 ## 12. Limits
 
@@ -1126,7 +1127,8 @@ The order of the owner did not settle these points.
 96. The orders and the stock have their own seeds and never read `seed`. So another seed gives the same factory with other events.
 97. The items, the quantities and the stock come from one average demand. The stock does not read the drawn lines, so another date of an order changes no stock.
 98. If a site has fewer items than the settings ask for, the run has a warning. The number of a preset means as many items as possible, so it gives no warning.
-99. A policy with a capacity limit below `load_percent` gives a warning, because MRP then plans with fewer hours than the orders need.
+99. With `load_percent`, a policy with a capacity limit below the real load of the busiest work center gives a warning, because MRP then plans with fewer hours than the orders need.
 100. The generated orders have no date before the start. So the rule for a start without sales in the first third gives no warning for them.
 101. The numbers of the check about the stock use the same rounding as the opening value of the run.
 102. The load of the check is an estimate. A policy that combines the needs of more days has fewer setups, so the load of the run can be lower.
+103. Fewer sales lines than items limit the items and give no fault. The settings keep the written number, so a copy with more orders sells more items again.
