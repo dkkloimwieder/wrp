@@ -192,6 +192,7 @@ impl Api {
         let reply = common::request(&self.pool, method, path, media, body.as_bytes()).await?;
         assert_eq!(reply.status, status, "{path} {}", reply.body);
         let route = match path {
+            "/api/mrp/planned-order/firm" => path,
             _ if path.ends_with("/firm") => "/api/mrp/planned-order/{id}/firm",
             _ if path.ends_with("/convert") => "/api/mrp/firm-planned-order/{id}/convert",
             _ if path.starts_with("/api/simulation/table/") => "/api/simulation/table/{table}",
@@ -301,13 +302,23 @@ async fn planning_responses_match_the_document(pool: PgPool) -> Result<()> {
     .await?;
     api.post("/api/mrp/run", run).await?;
     let mrp = api.get("/api/mrp").await?;
-    let id = mrp["mrp_planned_order"][0]["id"]
+    let planned = mrp["mrp_planned_order"][0]["id"]
         .as_str()
         .context("Missing order")?;
     let firm = api
-        .post(&format!("/api/mrp/planned-order/{id}/firm"), "{}")
+        .post(&format!("/api/mrp/planned-order/{planned}/firm"), "{}")
         .await?;
     let id = firm["id"].as_str().context("Missing firm order")?;
+    let ids = json!({"ids":[id, "00000000-0000-0000-0000-000000000000"]}).to_string();
+    let unfirm = "/api/mrp/firm-planned-order/unfirm";
+    assert_eq!(api.post(unfirm, &ids).await?["done"], 1);
+    api.post(
+        "/api/mrp/planned-order/firm",
+        &json!({"ids":[planned]}).to_string(),
+    )
+    .await?;
+    api.post(unfirm, r#"{"filters":{"status":"converted"}}"#)
+        .await?;
     api.post(&format!("/api/mrp/firm-planned-order/{id}/convert"), "{}")
         .await?;
     api.post("/api/scheduling/run", run).await?;
@@ -515,6 +526,7 @@ fn order_filters_document_scalar_and_list_types_by_column() -> Result<()> {
     for route in [
         "/api/mrp/planned-order/firm",
         "/api/mrp/firm-planned-order/convert",
+        "/api/mrp/firm-planned-order/unfirm",
     ] {
         let input = &doc["paths"][route]["post"]["requestBody"]["content"][JSON]["schema"];
         let props = &input["oneOf"][1]["properties"]["filters"]["properties"];

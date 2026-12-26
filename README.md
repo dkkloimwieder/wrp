@@ -94,7 +94,7 @@ The command reads `DATABASE_URL` or accepts `--database-url`. A snapshot capture
 - `show` displays the current plan. Use `--run` for a specific run or `--firm-planned-order ID` to
   see a firm planned order and its origin.
 - `firm PLANNED_ORDER_ID` freezes the selected order from the current plan. A retry returns the same
-  firm planned order.
+  firm planned order. If that order is cancelled, the command firms it again while its plan is the current one.
 - `standard-cost` calculates and stores the [standard cost](#calculate-the-standard-cost) of every item and site. Use `--date` to choose the date.
 - `convert FIRM_PLANNED_ORDER_ID` creates or retrieves the purchase, work or transfer order for that
   firm planned order. If the new order changes availability, the command prints the frozen date and
@@ -771,6 +771,33 @@ Each order commits separately. Read `failures` even when the service returns HTT
 If you repeat a part with the same IDs, the service counts earlier successes in `already_done` and omits their conversion warnings.
 If you firm a new order while MRP calculates a plan, that run becomes stale.
 
+### Unfirm orders
+
+If you firmed an order by mistake or if MRP must plan its need again, unfirm the order.
+Send `{"ids":["ID", "..."]}` or `{"filters":{"status":"firmed"}}` to `POST /api/mrp/firm-planned-order/unfirm`.
+The IDs are those of the firm orders. The selection, `run`, `limit` and `after` work as for a conversion.
+
+```bash
+curl -fsS --json '{"filters":{"status":"firmed"}}' "$api/mrp/firm-planned-order/unfirm" | jq
+```
+
+The service changes one part in one transaction. A refused order does not stop the others. After a database error, all orders of the part stay as they were.
+`done` counts the orders that this call cancelled. `already_done` counts those that were cancelled before.
+Each entry of `failures` has `id`, `code`, `message` and one of these reasons.
+
+| `reason` | `code` | Meaning |
+| --- | --- | --- |
+| `unknown` | `not_found` | No firm order has this ID. |
+| `converted` | `conflict` | The firm order already has a purchase, work or transfer order. The message names it. |
+
+- The firm order stays in the database with the status `cancelled`. Its lines and hours stay too.
+- Stored MRP runs, schedules and their summaries do not change.
+- Run MRP next, then the schedule. The new plan has the need again. An MRP run that is in progress ends as stale.
+- Compare `last_firming_seq` of `GET /api/mrp/table/mrp_planning_control` with `base_firming_seq` of `GET /api/mrp/table/mrp_run?status=published`. If the first number is greater, the published plan is out of date.
+- While its run is the published one, you can firm the same planned order again. It keeps the ID of its firm order and counts in `done`. After the publication of a new run, firm the planned order of the new run.
+- To firm all orders without a firm order, use `{"run":"RUN_ID","filters":{"firm_status":["not_firmed","cancelled"]}}`.
+- No action of the service cancels a purchase, work or transfer order that a conversion made.
+
 ### Read one table
 
 Use `GET /api/catalog/table/{table}` or `GET /api/operations/table/{table}` to read one table from the corresponding full response.
@@ -1148,7 +1175,7 @@ Admission assigns an increasing sequence number. Simulations can run concurrentl
 
 Publication locks `mrp_planning_control`. The candidate needs both
 `admission_seq > published_admission_seq` and `base_firming_seq = last_firming_seq`.
-Firming or converting an order for the first time increments `last_firming_seq`. If either condition
+If a call to firm, unfirm or convert changes an order, it increments `last_firming_seq`. If either condition
 fails, only the authoritative candidate becomes `stale`.
 Otherwise one transaction publishes the candidate, changes the current pointer and marks the previous plan `superseded`.
 
@@ -1347,6 +1374,7 @@ These groups cover the first external review and the final corrections.
 - Extraction. `extract_horizon` and `extract_orders` cover nested POQ windows and forecast history. `extract_work_orders` covers exhausted inputs and rejection of initial requirements that round to zero.
 - Posting and allocation. `ops` covers reservation transfers, undated demand, exact conversion and totals independent of allocation ID order. `extract_allocations` covers unit conversion and the difference between transfers awaiting dispatch and goods in transit.
 - Planned yield. `planned_yield` in both crates covers lot sizes, inputs, hours, firming, conversion, progress and advice. `extract_advisory` covers the operation time in the scheduler.
+- Unfirming. `undo` in `wamn-mrp` and in the API tests covers refusals, a new firming, stored runs and calls during the save of a run.
 - Production. `extract_work_orders` covers manual jobs before and after progress. `regression_db`
   covers unstarted orders, firm planned orders without inputs and supply for future jobs. `convert`
   and `cli` cover fallback assignments and changes to availability.

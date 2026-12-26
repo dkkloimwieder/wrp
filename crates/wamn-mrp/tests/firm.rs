@@ -595,34 +595,26 @@ async fn retry_after_run_retention_preserves_the_firm_planned_order_and_lines(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn retries_return_cancelled_and_converted_claims_unchanged(pool: PgPool) -> TestResult {
+async fn a_retry_returns_a_converted_claim_unchanged(pool: PgPool) -> TestResult {
     let a = assembly(&pool).await?;
     let run_id = published(&pool).await?;
-    for (item, status, order) in [
-        (a.product, "cancelled", None),
-        (
-            a.motor,
-            "converted",
-            Some(a.f.purchase_order("converted").await?),
-        ),
-    ] {
-        let id = planned_order(&pool, run_id, item).await?;
-        let first = firm_planned_order(&pool, id).await?;
-        sqlx::query(
-            "UPDATE mrp_firm_planned_order SET status = $1, converted_purchase_order_id = $2 WHERE id = $3",
-        )
-        .bind(status)
-        .bind(order)
-        .bind(first.id)
-        .execute(&pool)
-        .await?;
-        let retry = firm_planned_order(&pool, id).await?;
-        assert_eq!(retry.id, first.id);
-        assert!(!retry.created);
-        assert_eq!(retry.status, status);
-        assert_eq!(retry.converted_purchase_order_id, order);
-    }
-    assert_eq!(totals(&pool).await?, (2, 2, 1));
+    let order = Some(a.f.purchase_order("converted").await?);
+    let id = planned_order(&pool, run_id, a.motor).await?;
+    let first = firm_planned_order(&pool, id).await?;
+    sqlx::query(
+        "UPDATE mrp_firm_planned_order
+         SET status = 'converted', converted_purchase_order_id = $1 WHERE id = $2",
+    )
+    .bind(order)
+    .bind(first.id)
+    .execute(&pool)
+    .await?;
+    let retry = firm_planned_order(&pool, id).await?;
+    assert_eq!(retry.id, first.id);
+    assert!(!retry.created);
+    assert_eq!(retry.status, "converted");
+    assert_eq!(retry.converted_purchase_order_id, order);
+    assert_eq!(totals(&pool).await?, (1, 1, 0));
     Ok(())
 }
 

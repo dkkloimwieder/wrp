@@ -757,7 +757,8 @@ async fn published_loads_are_guarded_and_firmed_once(pool: PgPool) -> Result<()>
     sqlx::query("UPDATE mrp_firm_planned_order SET status='cancelled'")
         .execute(&pool)
         .await?;
-    assert!(!wamn_mrp::firm_planned_order(&pool, id).await?.created);
+    // A new firming uses the hours of the first one.
+    assert!(wamn_mrp::firm_planned_order(&pool, id).await?.created);
     let copied: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM mrp_firm_planned_order_load f
         JOIN mrp_planned_order_load p USING (bom_operation_id,work_center_id,load_date,load_s)

@@ -158,12 +158,7 @@ pub async fn convert_firm_planned_order(
     .bind(order_id)
     .fetch_one(&mut *tx)
     .await?;
-    sqlx::query(
-        "UPDATE mrp_planning_control SET last_firming_seq = last_firming_seq + 1
-         WHERE singleton_key RETURNING last_firming_seq",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
+    crate::control::advance_firming_seq(&mut tx).await?;
     tx.commit().await?;
     Ok(ConvertedOrder {
         order_type,

@@ -300,6 +300,9 @@ Production callers can still read results with `persist::load_run`.
    Keep the unique `origin_planned_order_id` claim and frozen component and dispatch inputs in
    [firm.rs](../crates/wamn-mrp/src/firm.rs). A retry returns the same firm planned order even after
    a newer publication.
+   [undo.rs](../crates/wamn-mrp/src/undo.rs) cancels firm planned orders and keeps their rows. If the claim is cancelled
+   and its run is still authoritative, firming sets the same row back to firmed and increments the counter.
+   Check whole units before this change, because a cancelled order does not count when an item gets whole units.
 5. Conversion. Route [convert.rs](../crates/wamn-mrp/src/convert.rs) through WAMN order creation in
    the transaction that changes the status of the firm planned order. Use its frozen route.
    Reject cancelled firm planned orders and return the original order on retry.
@@ -521,8 +524,10 @@ If a peg quantity cannot fit exactly, persistence rejects the result before writ
 ## Coordinate planning and posting
 
 The session advisory lock admits one authoritative run at a time. Reserve its key and keep the session through publication.
-Lock `mrp_planning_control` first for authoritative admission, publication, firming and conversion.
-For conversion, lock the firm planned order next.
+Lock `mrp_planning_control` first for authoritative admission, publication, firming, unfirming and conversion.
+For conversion and unfirming, lock the firm planned orders next.
+The save of an MRP run or a schedule holds `FOR KEY SHARE` on the firm orders that it names. `FOR UPDATE` conflicts with this lock and waits for the complete save.
+For this reason, unfirming uses `FOR NO KEY UPDATE`.
 Operational postings read the timezone without locking planning control. Use a fixed order for locks on orders, releases, allocations and inventory.
 
 MRP runs `ANALYZE` on five result tables after each successful run and two more with capacity on.

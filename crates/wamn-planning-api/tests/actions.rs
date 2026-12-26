@@ -11,6 +11,8 @@ mod common;
 mod firm_state;
 #[path = "actions/transfers.rs"]
 mod transfers;
+#[path = "actions/undo.rs"]
+mod undo;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};

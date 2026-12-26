@@ -74,6 +74,10 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
             "/api/mrp/firm-planned-order/convert",
             post(actions::bulk::convert),
         )
+        .route(
+            "/api/mrp/firm-planned-order/unfirm",
+            post(actions::bulk::unfirm),
+        )
         .route("/api/mrp/planned-order/{id}/firm", post(actions::firm))
         .route(
             "/api/mrp/firm-planned-order/{id}/convert",

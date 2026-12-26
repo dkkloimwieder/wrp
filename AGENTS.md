@@ -303,6 +303,7 @@ The rule ids refer to the Pragmatic Rust Guidelines.
 - Use sqlx with runtime queries. Do not use `sqlx::query!` or other macros that need a database at build time.
 - In the stand-in tables, keep the names, types, and lookup conventions of the base catalog.
 - Take row locks in one fixed order. An MRP coordination transaction (admission, publication, firming, conversion) locks `mrp_planning_control` first. The operational stand-in transactions in `ops.rs` do not take that lock.
+- Unfirming (`undo.rs`) also locks `mrp_planning_control` first. The save of a run holds `FOR KEY SHARE` on the firm orders that it names, so lock them `FOR NO KEY UPDATE` there.
 - Lock `sched_planning_control` first for authoritative scheduling admission and publication.
 - Lock rows within each table in ascending UUID order.
 - A build and a loss lock their rows `FOR NO KEY UPDATE` in this order: work order, operations, input lines, unit types, items, reservations, inventory.

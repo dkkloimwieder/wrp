@@ -7,7 +7,7 @@ use uuid::Uuid;
 const FIRM: &str = "/api/mrp/planned-order/firm";
 const CONVERT: &str = "/api/mrp/firm-planned-order/convert";
 
-async fn ids(pool: &PgPool, table: &str) -> Result<Vec<String>> {
+pub(super) async fn ids(pool: &PgPool, table: &str) -> Result<Vec<String>> {
     let doc = get(pool, &format!("/api/mrp/table/{table}?sort=id")).await?;
     rows(&doc, "rows")?
         .iter()
@@ -361,7 +361,7 @@ async fn conversion_finds_retained_orders_without_the_origin_run(pool: PgPool) -
 // Fail exactly one new connection, independent of the real server's auth settings.
 // The local listener requests SCRAM. SQLx rejects the control character in the
 // test username during SASL preparation and returns Error::Configuration.
-async fn fail_next_connection(
+pub(super) async fn fail_next_connection(
     service: &PgPool,
     path: &str,
     input: Value,

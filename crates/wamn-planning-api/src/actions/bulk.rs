@@ -1,13 +1,14 @@
 use std::{collections::BTreeSet, error::Error as _};
 
-use axum::{Json, extract::State};
+use axum::{Json, extract::State, http::StatusCode};
 use serde::{Deserialize, Deserializer};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::{
     PgPool,
     postgres::{PgDatabaseError, PgSeverity},
 };
 use uuid::Uuid;
+use wamn_mrp::{RefusalReason, UndoResult, Undone};
 
 use super::{Error, JsonBody, Response, action, conversion, invalid};
 use crate::read::{Members, OrderTable, order_ids};
@@ -92,6 +93,69 @@ pub(crate) async fn convert(
     action(process(pool, input, OrderTable::Firm)).await
 }
 
+pub(crate) async fn unfirm(
+    State(pool): State<PgPool>,
+    JsonBody(input): JsonBody<Selection>,
+) -> Response {
+    action(async move {
+        let (ids, remaining) = input.resolve(&pool, OrderTable::Firm).await?;
+        let results = wamn_mrp::unfirm_planned_orders(&pool, &ids).await?;
+        Ok::<_, Error>(Json(undone(&ids, remaining, &results)))
+    })
+    .await
+}
+
+/// Reports a part that one transaction changed. Each refusal has a reason for programs.
+fn undone(ids: &[Uuid], remaining: Option<usize>, results: &[Undone]) -> Value {
+    let mut done = 0;
+    let mut already_done = 0;
+    let mut failures = Vec::new();
+    for Undone {
+        firm_planned_order_id: id,
+        result,
+    } in results
+    {
+        match result {
+            UndoResult::Done => done += 1,
+            UndoResult::AlreadyDone => already_done += 1,
+            UndoResult::Refused(refusal) => {
+                let status = match refusal.reason {
+                    RefusalReason::Unknown => StatusCode::NOT_FOUND,
+                    RefusalReason::Converted => StatusCode::CONFLICT,
+                };
+                let mut failure = Error::new(status, refusal.message.as_str()).body();
+                failure["id"] = json!(id.to_string());
+                failure["reason"] = json!(refusal.reason.name());
+                failures.push(failure);
+            }
+        }
+    }
+    part(ids, remaining, done, already_done, &failures)
+}
+
+/// The fields that each answer about a part of a selection has.
+fn part(
+    ids: &[Uuid],
+    remaining: Option<usize>,
+    done: usize,
+    already_done: usize,
+    failures: &[Value],
+) -> Value {
+    let next = if remaining.is_some_and(|n| n > 0) {
+        ids.last().map(Uuid::to_string)
+    } else {
+        None
+    };
+    let mut body = json!({
+        "selected":ids.len(), "done":done, "already_done":already_done,
+        "failed":failures.len(), "failures":failures, "next_after":next
+    });
+    if let Some(remaining) = remaining {
+        body["remaining"] = json!(remaining);
+    }
+    body
+}
+
 async fn process(pool: PgPool, input: Selection, table: OrderTable) -> Response {
     let (ids, remaining) = input.resolve(&pool, table).await?;
     let mut done = 0;
@@ -134,18 +198,7 @@ async fn process(pool: PgPool, input: Selection, table: OrderTable) -> Response 
             }
         }
     }
-    let next = if remaining.is_some_and(|n| n > 0) {
-        ids.last().map(Uuid::to_string)
-    } else {
-        None
-    };
-    let mut body = json!({
-        "selected":ids.len(), "done":done, "already_done":already_done,
-        "failed":failures.len(), "failures":failures, "next_after":next
-    });
-    if let Some(remaining) = remaining {
-        body["remaining"] = json!(remaining);
-    }
+    let mut body = part(&ids, remaining, done, already_done, &failures);
     if matches!(table, OrderTable::Firm) {
         body["orders"] = json!(orders);
         body["warnings"] = json!(warnings);

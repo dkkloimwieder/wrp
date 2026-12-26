@@ -9,7 +9,7 @@ use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::{Error, error, whole_units};
+use crate::{Error, control, error, whole_units};
 
 /// A firm planned order and the outcome of the call that returned it.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -60,11 +60,11 @@ pub struct FirmPlannedOrder {
     pub converted_work_order_id: Option<Uuid>,
     /// Transfer order created on conversion.
     pub converted_transfer_order_id: Option<Uuid>,
-    /// True only for the call that claimed the planned order.
+    /// True only for the call that claimed the planned order or firmed it again.
     pub created: bool,
 }
 
-/// Firms a planned order or returns the result of an earlier call in any status.
+/// Firms a planned order or returns the firm order of an earlier call.
 ///
 /// The planner chooses a planned order from the authoritative plan's consistent
 /// snapshot. Firming freezes its quantities without reading live demand
@@ -74,9 +74,12 @@ pub struct FirmPlannedOrder {
 /// Retries return the original firm planned order even after the run is superseded
 /// or removed. Only the snapshot timestamp depends on retaining that run.
 ///
+/// If the firm planned order is cancelled, the call firms the same row again. It keeps
+/// its ID, lines and hours. This has the same conditions as a first claim.
+///
 /// # Errors
 ///
-/// A first claim can fail with [an unknown ID](Error::is_unknown_id) or
+/// A first claim or a new firming can fail with [an unknown ID](Error::is_unknown_id) or
 /// [a stale planned order](Error::is_stale_planned_order). It also fails with
 /// [a fractional plan](Error::is_fractional_plan) if the item or one of its parts got whole
 /// units after the run. Database failures also propagate.
@@ -93,18 +96,22 @@ pub async fn firm_planned_order(
     )
     .fetch_one(&mut *tx)
     .await?;
-    if let Some(existing) = sqlx::query_as(
+    let existing: Option<FirmPlannedOrder> = sqlx::query_as(
         "SELECT c.*, r.snapshot_at AS origin_snapshot_at, false AS created
          FROM mrp_firm_planned_order c LEFT JOIN mrp_run r ON r.id = c.origin_run_id
          WHERE c.origin_planned_order_id = $1",
     )
     .bind(planned_order_id)
     .fetch_optional(&mut *tx)
-    .await?
-    {
-        tx.commit().await?;
-        return Ok(existing);
-    }
+    .await?;
+    let cancelled = match existing {
+        Some(order) if order.status == "cancelled" => Some(order.id),
+        Some(order) => {
+            tx.commit().await?;
+            return Ok(order);
+        }
+        None => None,
+    };
 
     let run_id: Uuid = sqlx::query_scalar("SELECT mrp_run_id FROM mrp_planned_order WHERE id = $1")
         .bind(planned_order_id)
@@ -115,6 +122,40 @@ pub async fn firm_planned_order(
         return Err(error::stale_planned_order(planned_order_id));
     }
 
+    let firm_planned_order = match cancelled {
+        Some(id) => firm_again(&mut tx, id).await?,
+        None => claim(&mut tx, planned_order_id, run_id).await?,
+    };
+    control::advance_firming_seq(&mut tx).await?;
+    tx.commit().await?;
+    Ok(firm_planned_order)
+}
+
+/// Sets a cancelled firm order back to firmed.
+///
+/// The rows of a published plan never change, so the frozen values are still those of
+/// the planned order.
+async fn firm_again(db: &mut PgConnection, id: Uuid) -> Result<FirmPlannedOrder, Error> {
+    // A cancelled order does not count when an item gets whole units.
+    whole_units::check_firm_order(db, id).await?;
+    let order = sqlx::query_as(
+        "UPDATE mrp_firm_planned_order SET status = 'firmed'
+         WHERE id = $1 AND status = 'cancelled'
+         RETURNING *, (SELECT snapshot_at FROM mrp_run r WHERE r.id = origin_run_id) AS origin_snapshot_at,
+                   true AS created",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
+    Ok(order)
+}
+
+/// Copies a planned order with its inputs and hours to a new firm order.
+async fn claim(
+    db: &mut PgConnection,
+    planned_order_id: Uuid,
+    run_id: Uuid,
+) -> Result<FirmPlannedOrder, Error> {
     let firm_planned_order = sqlx::query_as::<_, FirmPlannedOrder>(
         "INSERT INTO mrp_firm_planned_order (
              id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
@@ -129,12 +170,12 @@ pub async fn firm_planned_order(
     )
     .bind(planned_order_id)
     .bind(run_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *db)
     .await?;
     if firm_planned_order.order_type != "purchase" {
-        freeze_lines(&mut tx, &firm_planned_order).await?;
+        freeze_lines(&mut *db, &firm_planned_order).await?;
     }
-    whole_units::check_firm_order(&mut tx, firm_planned_order.id).await?;
+    whole_units::check_firm_order(&mut *db, firm_planned_order.id).await?;
     // A late lot has no hours, so the next run looks for free hours for the firm order.
     // A plan of an older version can have hours for a past due lot. They overlap the hours
     // of other lots, so leave them out.
@@ -149,15 +190,8 @@ pub async fn firm_planned_order(
     .bind(firm_planned_order.id)
     .bind(run_id)
     .bind(planned_order_id)
-    .execute(&mut *tx)
+    .execute(db)
     .await?;
-    sqlx::query(
-        "UPDATE mrp_planning_control SET last_firming_seq = last_firming_seq + 1
-         WHERE singleton_key RETURNING last_firming_seq",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
     Ok(firm_planned_order)
 }
 

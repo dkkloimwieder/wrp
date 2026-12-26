@@ -95,6 +95,19 @@ pub(crate) async fn lock_planning_control(db: &mut PgConnection) -> Result<(), E
     Ok(())
 }
 
+/// Counts a change of firm orders, so that a run with an older snapshot ends as stale.
+///
+/// The transaction must hold the lock of [lock_planning_control].
+pub(crate) async fn advance_firming_seq(db: &mut PgConnection) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE mrp_planning_control SET last_firming_seq = last_firming_seq + 1
+         WHERE singleton_key RETURNING last_firming_seq",
+    )
+    .fetch_one(db)
+    .await?;
+    Ok(())
+}
+
 /// Sets the shared timezone for MRP and scheduling.
 ///
 /// Like authoritative admission, a successful change marks abandoned runs failed.

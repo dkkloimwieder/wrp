@@ -283,20 +283,27 @@ fn order_filters(columns: &TableColumns, table: &str) -> Value {
     filters
 }
 
-fn bulk_order(summary: &str, filters: Value, conversion: Option<&Value>) -> Value {
+/// A call for many orders.
+enum BulkAction<'a> {
+    Firm,
+    /// Has the answer of the call for one order.
+    Convert(&'a Value),
+    Unfirm,
+}
+
+fn bulk_order(summary: &str, filters: Value, action: &BulkAction<'_>) -> Value {
     let uuid = json!({"type":"string","format":"uuid"});
     let ids = complete(json!({"ids":{"type":"array","minItems":1,"items":uuid,
         "description":"Send at most 1,000 distinct IDs. Repeated IDs count once. The service rejects larger selections before writing any orders."}}));
-    let (required, run): (&[&str], _) = if conversion.is_some() {
-        (
-            &["filters"],
-            "Filter by origin_run_id even if the original run no longer exists. Omit to include all runs.",
-        )
-    } else {
-        (
+    let (required, run): (&[&str], _) = match action {
+        BulkAction::Firm => (
             &["run", "filters"],
             "ID of the MRP run whose planned orders to firm.",
-        )
+        ),
+        BulkAction::Convert(_) | BulkAction::Unfirm => (
+            &["filters"],
+            "Filter by origin_run_id even if the original run no longer exists. Omit to include all runs.",
+        ),
     };
     let filtered = object(
         json!({
@@ -308,12 +315,16 @@ fn bulk_order(summary: &str, filters: Value, conversion: Option<&Value>) -> Valu
         required,
     );
     let count = json!({"type":"integer","minimum":0});
+    let mut failure = json!({"id":uuid,"code":{"type":"string"},"message":{"type":"string"}});
+    if matches!(action, BulkAction::Unfirm) {
+        failure["reason"] = json!({"type":"string","enum":["unknown","converted"],"description":"unknown: no firm planned order has this ID. The code is not_found. converted: the firm planned order already has a purchase, work or transfer order. The code is conflict."});
+    }
     let mut fields = json!({
         "selected":count,"done":count,"already_done":count,"failed":count,
         "next_after":{"type":["string","null"],"format":"uuid","description":"Last selected ID if more matches remain. Null for explicit IDs and the last part."},
-        "failures":array(complete(json!({"id":uuid,"code":{"type":"string"},"message":{"type":"string"}})))
+        "failures":array(complete(failure))
     });
-    if let Some(convert) = conversion {
+    if let BulkAction::Convert(convert) = action {
         let mut warning = convert["properties"].clone();
         warning["id"] = uuid.clone();
         fields["warnings"] = array(complete(warning));
@@ -330,10 +341,18 @@ fn bulk_order(summary: &str, filters: Value, conversion: Option<&Value>) -> Valu
     let mut result = complete(fields);
     result["properties"]["remaining"] = json!({"type":"integer","minimum":0,"description":"Only for filters. Number of matches after this part at selection time."});
     let mut op = write(summary, json!({"oneOf":[ids,filtered]}), result);
-    op["description"] = json!(
-        "The service selects one part in ascending ID order and commits each order separately. HTTP 200 includes individual failures. A client disconnect does not stop the part. A lost database connection stops it and returns a service error. Earlier commits stand."
-    );
-    if conversion.is_none() {
+    op["description"] = json!(match action {
+        BulkAction::Firm => {
+            "The service selects one part in ascending ID order and commits each order separately. HTTP 200 includes individual failures. A client disconnect does not stop the part. A lost database connection stops it and returns a service error. Earlier commits stand. A cancelled firm order becomes firm again if its run is the published one. It keeps its ID and counts in done."
+        }
+        BulkAction::Convert(_) => {
+            "The service selects one part in ascending ID order and commits each order separately. HTTP 200 includes individual failures. A client disconnect does not stop the part. A lost database connection stops it and returns a service error. Earlier commits stand."
+        }
+        BulkAction::Unfirm => {
+            "Sets firm planned orders to cancelled. The next MRP run plans their needs again. The service selects one part in ascending ID order and changes it in one transaction. HTTP 200 includes refused orders. They do not stop the others. A database error changes no order of the part. A client disconnect does not stop the part. The rows stay, and you can firm the same planned order again while its run is the published one. An authoritative MRP run in progress ends as stale."
+        }
+    });
+    if matches!(action, BulkAction::Firm) {
         op["responses"]["404"] = error(404);
     }
     op
@@ -342,7 +361,7 @@ fn bulk_order(summary: &str, filters: Value, conversion: Option<&Value>) -> Valu
 fn orders(paths: &mut Value, schemas: &mut Value, columns: &TableColumns) {
     let mut firm = schemas["mrp_firm_planned_order"]["properties"].clone();
     firm["origin_snapshot_at"] = json!({"type":["string","null"],"format":"date-time"});
-    firm["created"] = json!({"type":"boolean"});
+    firm["created"] = json!({"type":"boolean","description":"True if this call firmed the planned order. This includes an order that was cancelled before."});
     let date = json!({"type":"string","format":"date"});
     let convert = complete(json!({
         "order_type":firm["order_type"],"order_id":{"type":"string","format":"uuid"},"created":{"type":"boolean"},
@@ -364,17 +383,22 @@ fn orders(paths: &mut Value, schemas: &mut Value, columns: &TableColumns) {
     paths["/api/mrp/planned-order/firm"]["post"] = bulk_order(
         "Firm a part of a plan.",
         order_filters(columns, "mrp_planned_order"),
-        None,
+        &BulkAction::Firm,
     );
     paths["/api/mrp/firm-planned-order/convert"]["post"] = bulk_order(
         "Convert a set of firm planned orders.",
         order_filters(columns, "mrp_firm_planned_order"),
-        Some(&convert),
+        &BulkAction::Convert(&convert),
+    );
+    paths["/api/mrp/firm-planned-order/unfirm"]["post"] = bulk_order(
+        "Unfirm a set of firm planned orders.",
+        order_filters(columns, "mrp_firm_planned_order"),
+        &BulkAction::Unfirm,
     );
     for (path, summary, id, result) in [
         (
             "/api/mrp/planned-order/{id}/firm",
-            "Firm a planned order or return the existing firm order.",
+            "Firm a planned order or return the existing firm order. A cancelled firm order becomes firm again.",
             "Planned order ID.",
             complete(firm),
         ),

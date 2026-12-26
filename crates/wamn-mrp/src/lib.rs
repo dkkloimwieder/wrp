@@ -10,6 +10,7 @@ pub mod persist;
 mod run;
 pub mod snapshot_file;
 mod standard_cost;
+pub mod undo;
 pub mod whole_units;
 
 pub use control::{RunOptions, RunType, set_planning_timezone};
@@ -25,6 +26,7 @@ pub use mrp_core::RunStatus;
 pub use persist::PersistSummary;
 pub use run::{RunOutcome, run};
 pub use standard_cost::{StandardCostSummary, calculate_standard_costs};
+pub use undo::{Refusal, RefusalReason, UndoResult, Undone, unfirm_planned_orders};
 
 /// Individual stages for integration tests that interrupt or interleave runs.
 ///
