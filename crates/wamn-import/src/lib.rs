@@ -1,7 +1,10 @@
 mod catalog;
+#[path = "../../wamn-planning-api/src/import/edit.rs"]
 pub(crate) mod edit;
+#[path = "../../wamn-planning-api/src/import/records.rs"]
 mod records;
 mod resolve;
+#[path = "../../wamn-planning-api/src/import/single.rs"]
 pub(crate) mod single;
 mod write;
 

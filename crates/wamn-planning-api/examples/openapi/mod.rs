@@ -1,7 +1,7 @@
 //! Build the document outside the service. Share the import and read table lists.
 
 mod calls;
-#[path = "../../src/import/catalog.rs"]
+#[path = "../../../wamn-import/src/catalog.rs"]
 mod catalog;
 mod clear;
 mod metric;

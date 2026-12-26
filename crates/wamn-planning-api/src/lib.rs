@@ -10,6 +10,7 @@ mod demo_catalog;
 mod demo_demand;
 mod error;
 mod forecast_csv;
+#[path = "../../wamn-import/src/lib.rs"]
 mod import;
 mod read;
 mod readable;
