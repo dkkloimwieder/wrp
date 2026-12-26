@@ -1,7 +1,8 @@
 # Whole units, short production and latest start: final report
 
 Epic wrp-1di, December 26. The larger runs used commit 2879439.
-TODO-TESTS: last code commit, number of passed tests, fmt, clippy and the OpenAPI document.
+The last code change is commit fee5184. After it, 3,112 tests pass, 0 fail and 6 are ignored. fmt, clippy and the OpenAPI document are clean.
+The code after 2879439 changes only part 5, which has no effect in the simulation.
 Reports of the order before this one: [release order](release-final.md).
 
 ## 1. Result
@@ -200,10 +201,13 @@ The rule of the owner: `latest_start` becomes the default only if it is at least
 
 ### Part 5: no second order if hours move a need
 
-TODO-PART5: the code gets its last corrections now. Complete this paragraph with the final rule and its limits.
+The rule was built in three forms, because each review found real errors. The final form gives the open orders to the needs as if each moved need still had its plan day.
 
-23. If the hours of a station move an open job to an earlier day, MRP keeps the open order for its parts and gives `reschedule_in`. It plans no new lot. A real earlier need and missing units still give a new lot.
-24. For a made part, the job keeps only an order that no other need uses. MRP plans the parts of a new lot later, so it cannot see if a new lot comes in time.
+23. If the hours of a station move an open job to an earlier day, MRP keeps the open order for its parts and gives `reschedule_in`. It plans no new lot. If a later need uses the same purchase, this need gets the new lot, but only if the lot comes in time. A real earlier need and missing units still give a new lot.
+24. For a made part, no need gives its order away. MRP plans the parts of a new lot later, so it cannot see if a new lot comes in time. In random plants with a made part, 38 of 337,417 sales that were on time are late with the rule, and 387 other sales become on time.
+    - The rule removes most second orders but not all. In random plants in which only hours moved the jobs, MRP orders 8,030 units again. Without the rule it is 28,191. If hours change the order of two jobs, one of them needs more parts early.
+    - If nobody follows the message, a job can end late. In the projection, 583 of 153,695 sales that were on time are late.
+    - With a minimum lot or with stock that expires, MRP can order more units than the plan days need. The MRP document lists each limit in section 4.3.
 25. Goods in transit count like a work order in process. This is a decision of the owner. MRP keeps such a transfer for the need, although nobody can speed it up.
 26. Parts of a job that covers no need can be ordered again. The exact rule needs stored values of the plan. This is choice 1 of the part 4 report, and the owner moved it to a later order.
 27. The case does not exist in the simulation, because the simulation remembers the plan of each real order. So the larger runs show nothing about part 5.
@@ -282,14 +286,14 @@ TODO-PART5: the code gets its last corrections now. Complete this paragraph with
 
 - `cause_scrap` leaves out the work and the parts that the lost units did not need any more.
 - The event `part_use_pct` and the item setting `scrap_allowance_pct` concern only bought parts.
-- TODO-PART5: a firm planned order can now have the message `reschedule_in`.
+- A firm planned order can now have the message `reschedule_in`.
 - `events.json` has scrap of 0 to 2 percent and three policies. The policy "no planned loss" shows the effect of the planned values.
 - The simulation has a new warning for calculated stock values that can be too low.
 - The API document also has the item settings of the simulation and the explanation of a schedule. They belong to other orders.
 
 ## 8. Tests on the small plants
 
-All tests ran on commit 2879439 and pass. "sim" means `crates/sim-core/tests`, "mrp" means `crates/mrp-core/tests`, "sched" means `crates/sched-core/src`, "db" means `crates/wamn-mrp/tests` and "joint" means `crates/wamn-sim/tests`. The last two use a database.
+All tests ran on commit fee5184 and pass. "sim" means `crates/sim-core/tests`, "mrp" means `crates/mrp-core/tests`, "sched" means `crates/sched-core/src`, "db" means `crates/wamn-mrp/tests` and "joint" means `crates/wamn-sim/tests`. The last two use a database.
 
 | Test of the order | Result | Names of the Rust tests |
 |---|---|---|
@@ -304,7 +308,7 @@ All tests ran on commit 2879439 and pass. "sim" means `crates/sim-core/tests`, "
 | 9. All units lost: the order closes, and the orders above follow | pass | sim `scrap.rs`: `row_13_a_job_without_units_ends_at_once`. sim `short.rs`: `row_13_a_loss_of_all_units_cancels_the_orders_above`. db `scrap.rs`: `an_order_without_units_closes_and_frees_everything` |
 | 10. `post_scrap` and the simulation give the same quantity and the same next orders | pass | joint `plan_changes.rs`: `row_10_lost_units_give_the_same_orders_as_post_scrap`, `row_10_a_job_without_units_gives_the_same_new_orders` |
 | 11. Two waiting jobs keep their order over 30 daily schedules. `critical_ratio` changes it | pass | sched `finite/latest_start.rs`: `row_11_two_waiting_jobs_keep_their_order_over_30_days`. sim `latest_start.rs`: `row_11_two_waiting_jobs_keep_their_order_over_30_daily_schedules` |
-| 12. A need moves before an open order: one message, no new lot | pass, TODO-PART5 | mrp `by_date/moved.rs`: `a_need_that_hours_moved_keeps_the_open_order` |
+| 12. A need moves before an open order: one message, no new lot | pass | mrp `by_date/moved.rs`: `a_need_that_hours_moved_keeps_the_open_order` |
 | 13. No events and all work on time: zero differences in cases A to D | pass | sim `plan_changes.rs`: `row_01_case_a_keeps_its_plan`, `row_01_case_b_keeps_its_plan`, `row_01_case_c_keeps_its_plan`, `row_01_case_d_keeps_its_plan`, `row_13_nothing_changes_without_a_lost_unit`, `row_13_nothing_changes_with_the_rule_latest_start`. joint `plan_changes.rs`: `row_14_case_a_on_the_database` to `row_14_case_d_on_the_database` |
 | 14. Quantities and costs balance in random plants | pass | sim `engine_random.rs`: `row_14_units_and_costs_balance_with_scrap_and_extra_use`. sim `scrap_costs.rs`: `row_30_no_money_is_lost_with_scrap` |
 
