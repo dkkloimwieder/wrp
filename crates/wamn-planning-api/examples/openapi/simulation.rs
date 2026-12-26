@@ -873,7 +873,7 @@ fn cancel() -> Value {
     let mut post = operation("Cancel a simulation.", json!({}), &[400, 404, 500]);
     post["parameters"] = json!([{"in":"path","name":"id","required":true,"schema":id}]);
     post["description"] = json!(
-        "The request needs no body. The run can belong to another process, for example the command wamn-sim. After the answer 202 the run always ends as canceled. This takes a few seconds, because each thread completes its present plan first. Read the detail until the status is canceled. A second request during this time gives 202 again. While the run stores its results, the answer waits for the end of this write."
+        "The request needs no body. The run can belong to another process, for example the command wamn-sim. After the answer 202 the run always ends as canceled. This takes a few seconds, because each thread completes its present plan first. Read the detail until the status is canceled. A second request during this time gives 202 again. While the run stores its results, the answer waits for the end of this write. This can take more than a minute for a very large run. The run is then completed, and the answer is 409."
     );
     let responses = &mut post["responses"];
     if let Some(responses) = responses.as_object_mut() {
