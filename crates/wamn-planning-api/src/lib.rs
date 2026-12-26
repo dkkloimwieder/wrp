@@ -24,6 +24,8 @@ use axum::{
     http::StatusCode,
     routing::{get, post, put},
 };
+#[cfg(feature = "test-util")]
+pub use clear::clear_groups;
 use error::Error;
 pub use simulation::{RunEvent, RunObserver};
 use sqlx::PgPool;
@@ -60,6 +62,7 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
             "/api/import",
             post(import::post).layer(DefaultBodyLimit::max(IMPORT_BYTES)),
         )
+        .route("/api/clear", post(clear::post))
         .route("/api/setting/capacity", put(actions::capacity))
         .route("/api/setting/timezone", put(timezone))
         .route(

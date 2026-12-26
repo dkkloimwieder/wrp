@@ -249,7 +249,7 @@ The [simulation document](plan/wamn_sim_v0_1.md) defines the loop and the result
 - This lock does not stop MRP, scheduling or postings. The simulation reads its data once, in one read-only transaction.
 - The calculation needs one process for the whole run, with several threads and minutes or hours of time. It cannot continue after a stop.
 - Call `wamn_sim::fail_lost_runs` when a service starts. It marks runs without a lock as failed, or as canceled after a request to cancel them.
-- Stop and delete runs only with `wamn_sim::cancel_run` and `wamn_sim::delete_runs`. They lock the row of the run, so a cancel and the end of a run never contradict each other.
+- Stop and delete runs only with `wamn_sim::cancel_run` and `wamn_sim::delete_runs`. They lock the row of the run, so a cancel and the end of a run never contradict each other. The third way is a [clear](#run-cleanup-and-retention). It locks the complete table `sim_run` and then deletes all simulations.
 - `sim_item_cost`, `sim_line_result`, `sim_item_daily` and `sim_item_stock` refer to `item` and `location`. PostgreSQL refuses the delete of an item with simulation results. Every item with a source has a row in `sim_item_daily` for each run, also without sales and stock. Delete the run first, which also deletes its results. `sim_site_daily` refers only to `location`.
 - `sim_line_result` has the IDs of the sales line, the order and the customer without a foreign key. A planner can delete them after the run.
 - `sim_run.settings` contains the complete settings. `sim_result.work_centers` and `sim_center_daily` have the ID of each work center without a foreign key.
@@ -617,6 +617,13 @@ All output foreign keys that include the run ID use `NOT DEFERRABLE` and `RESTRI
 If an insert names a missing run, PostgreSQL reports `23503`.
 If the run exists and its status differs from `running`, the insert guard reports `MR001`.
 Keep output immutable without a blanket `DELETE` exception.
+
+The service has one way to delete runs: `POST /api/clear` in [clear.rs](../crates/wamn-planning-api/src/clear.rs). It empties all result tables with TRUNCATE in one transaction, also for the published run, and deletes the data of the user with them. The guards are row triggers, so they do not see it.
+This is only for a sandbox in which a user tries a factory. Never offer it for the production data of a customer.
+
+- The database user of the service needs the right to TRUNCATE each table in [tables.rs](../crates/wamn-planning-api/src/clear/tables.rs).
+- Give each new table with orders, stock, items or results a place in this file. A test fails for a table without a place.
+- The numbers of the admissions go on after a clear. The rows of `mrp_planning_control` and `sched_planning_control` stay.
 
 A future retention feature must meet four conditions.
 

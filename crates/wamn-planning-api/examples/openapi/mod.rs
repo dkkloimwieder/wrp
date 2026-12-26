@@ -3,6 +3,7 @@
 mod calls;
 #[path = "../../src/import/catalog.rs"]
 mod catalog;
+mod clear;
 mod metric;
 #[path = "../../src/readable.rs"]
 mod readable;

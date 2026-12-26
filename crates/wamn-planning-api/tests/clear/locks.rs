@@ -45,6 +45,28 @@ pub async fn wanted(pool: &PgPool, table: &str, mode: &str) -> Result<()> {
         .with_context(|| format!("nobody waits for {table}"))?
 }
 
+/// Waits until another session wants any lock on a table and does not have it.
+pub async fn wanted_any(pool: &PgPool, table: &str) -> Result<()> {
+    let wait = async {
+        loop {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                    AND relation = $1::text::regclass
+                    AND database = (SELECT oid FROM pg_database
+                                    WHERE datname = current_database()))",
+            )
+            .bind(table)
+            .fetch_one(pool)
+            .await?;
+            if waits {
+                return anyhow::Ok(());
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(PATIENCE, wait).await?
+}
+
 /// Takes the lock that nobody can share.
 pub async fn hold(pool: &PgPool, table: &str) -> Result<Transaction<'static, Postgres>> {
     let mut tx = pool.begin().await?;

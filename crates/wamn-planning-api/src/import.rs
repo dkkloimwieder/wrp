@@ -49,7 +49,7 @@ impl RowError {
     }
 }
 
-async fn lock(db: &mut sqlx::PgConnection) -> sqlx::Result<()> {
+pub(crate) async fn lock(db: &mut sqlx::PgConnection) -> sqlx::Result<()> {
     // Serialize imports, including matches on keys without a unique index.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('wamn-planning-api/import',0))")
         .execute(&mut *db)

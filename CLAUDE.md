@@ -121,6 +121,7 @@ The repository separates planning, database access, and migrations.
 - `crates/wamn-planning-api/` serves the planning data and actions as JSON over HTTP. It has no planning or scheduling logic.
   If a migration changes a table, rebuild `docs/openapi.json` with the `make_openapi` example.
   To make a catalog record editable, add it to `src/import/records.rs` and rebuild the document.
+  `src/clear.rs` deletes orders, items or everything. Give a new table with orders, stock, items or results a place in `src/clear/tables.rs`. A test fails for a table without a place.
   `extract::catalog_faults` in `wamn-mrp` and `wamn-sched` collects the errors that refuse such an edit. Reuse the rules of a run there.
 - `crates/cost-core/` calculates standard costs and `crates/sim-core/` runs the factory simulation. Both have no database.
 - `crates/wamn-sim/` reads the start data, controls a simulation run, stores its results and provides the `wamn-sim` command.
@@ -250,6 +251,7 @@ The rule ids refer to the Pragmatic Rust Guidelines.
 - Unfirming (`undo.rs`) also locks `mrp_planning_control` first. The save of a run holds `FOR KEY SHARE` on the firm orders that it names, so lock them `FOR NO KEY UPDATE` there.
 - Lock `sched_planning_control` first for authoritative scheduling admission and publication.
 - Each read of start data begins with `LOCK TABLE mrp_run IN ACCESS SHARE MODE`, before its first query. A clear uses TRUNCATE and takes the exclusive lock on `mrp_run` first, so no read sees a mix of old and empty tables. Use `wamn_mrp::extract::begin_read`. `wamn-sched` repeats the statement.
+- A clear takes its locks in this order: the advisory lock of the import, `mrp_planning_control`, `sched_planning_control`, the tables `mrp_run`, `sched_run` and `sim_run`, then `item_source`.
 - Lock rows within each table in ascending UUID order.
 - A build and a loss lock their rows `FOR NO KEY UPDATE` in this order: work order, operations, input lines, unit types, items, reservations, inventory.
 - Convert each quantity to the family base unit during extraction, before aggregation.

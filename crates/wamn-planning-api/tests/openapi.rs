@@ -891,6 +891,38 @@ async fn simulation_answers_match_the_document(pool: PgPool) -> fake::TestResult
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn clear_answers_match_the_document(pool: PgPool) -> Result<()> {
+    let api = Api {
+        pool,
+        doc: serde_json::from_str(&std::fs::read_to_string(FILE)?)?,
+    };
+    let clear = "/api/clear";
+    api.post("/api/import", DEMO).await?;
+    let preview = api.post(clear, r#"{"clear":"everything"}"#).await?;
+    let mut request = json!({"clear":"everything","confirm":true,"expected":preview["goes"]});
+    request["expected"]["items"] = json!(1);
+    let refused = api.call("POST", clear, &request.to_string(), 409).await?;
+    assert_eq!(refused["goes"], preview["goes"]);
+    request["expected"] = preview["goes"].clone();
+    sqlx::query(
+        "INSERT INTO mrp_run (id, admission_seq, base_firming_seq, status, engine_version,
+                              snapshot_at, calc_horizon_date, simulation)
+         VALUES (uuidv7(), 0, 0, 'running', 'test', now(), current_date, true)",
+    )
+    .execute(&api.pool)
+    .await?;
+    let refused = api.call("POST", clear, &request.to_string(), 409).await?;
+    assert_eq!(refused["runs"][0]["type"], "mrp");
+    request["stop_runs"] = json!(true);
+    request["expected"]["mrp_runs"] = json!(1);
+    let done = api.post(clear, &request.to_string()).await?;
+    assert_eq!(done["runs"], refused["runs"]);
+    api.call("POST", clear, r#"{"clear":"items"}"#, 422).await?;
+    api.call("POST", clear, r#"{"clear":"none"}"#, 400).await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn cancel_and_delete_answers_match_the_document(pool: PgPool) -> fake::TestResult {
     let api = Api {
         pool,

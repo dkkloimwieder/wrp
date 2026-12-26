@@ -410,7 +410,7 @@ It also refuses running production executions and a setup matrix. The message gi
 Other problems need the complete data, for example a missing price or an open purchase without a receipt date. They end the run as `failed` before its first trial. The message names at most ten records for each type of problem and gives the number of the others.
 Each item that MRP plans needs a valid source for every plan of the counted days, even without demand. If its last source ends before the last of these plans, the run fails in the same way.
 Warnings do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. `run` prints them at once, and `show` prints them with the results.
-Use a fresh database with the [demo catalog](#plan-and-schedule-10000-items) and sales for the counted days, or let the run generate its orders.
+Use a new or [reset](#clear-and-start-again) database with the [demo catalog](#plan-and-schedule-10000-items) and sales for the counted days, or let the run generate its orders.
 Give the sales enough time after the warm-up, and choose a warm-up that is longer than the longest chain of lead times.
 
 #### Generated orders and stock
@@ -531,7 +531,7 @@ The two demo calls generate data without saving it. Pipe each response to the im
 Load the catalog first. Then generate 500 sales orders for 50 items with 1 to 10 units per order and no forecasts.
 The 120-day sales window starts on July 4, 180 days after the January 5 snapshot. Use a 400-day horizon.
 
-The catalog gives each of ten work centers three resources. Use a fresh database because import keeps resources from earlier catalogs.
+The catalog gives each of ten work centers three resources. Use a fresh database or [reset everything](#clear-and-start-again), because import keeps resources from earlier catalogs.
 The catalog sets a maximum quantity for each work order and purchase order.
 MRP splits larger quantities into separate orders. Several orders can start on the same day.
 At the default factor of 1, a maximum build lot fills at most two weekday shifts, from 06:00 to 14:00 and from 14:00 to 22:00.
@@ -629,7 +629,7 @@ It also leaves `standard_lot_qty` unchanged, so the standard cost does not depen
 ### Add a second site
 
 `GET /api/demo/catalog` accepts `sites` once as 1 or 2. The default is 1. Any other value gives HTTP 422.
-To change the number of sites in either direction, use a fresh database.
+To change the number of sites in either direction, first [clear all items](#clear-and-start-again) or use a fresh database.
 An import over the other catalog moves the BOM revisions of 100 assemblies to the other site but keeps the old build sources.
 Every MRP run then fails with HTTP 422 and the message `missing effective route`.
 
@@ -687,7 +687,7 @@ curl -fsS "$api/demo/catalog?sites=2&max_order_factor=5&yield_pct=95&scrap_allow
   curl -fsS --json @- "$api/import" | jq '.item'
 ```
 
-A later import with the defaults does not reset these fields. Use a fresh database to return to them.
+A later import with the defaults does not reset these fields. To return to them, first [clear all items](#clear-and-start-again).
 
 ### Compare two schedules
 
@@ -861,6 +861,33 @@ Each entry of `failures` has `id`, `code`, `message` and one of these reasons.
 - While its run is the published one, you can firm the same planned order again. It keeps the ID of its firm order and counts in `done`. After the publication of a new run, firm the planned order of the new run.
 - To firm all orders without a firm order, use `{"run":"RUN_ID","filters":{"firm_status":["not_firmed","cancelled"]}}`.
 - No action of the service cancels a purchase, work or transfer order that a conversion made.
+
+### Clear and start again
+
+`POST /api/clear` deletes data, so that a user can start again in the same database. Nobody can undo it.
+Without `confirm`, the request only returns a preview and changes nothing.
+
+```bash
+curl --fail-with-body -sS http://127.0.0.1:7820/api/clear \
+  -H 'Content-Type: application/json' --data '{"clear":"everything"}'
+curl --fail-with-body -sS http://127.0.0.1:7820/api/clear \
+  -H 'Content-Type: application/json' --data '{"clear":"everything","confirm":true}'
+```
+
+| `clear` | What goes | What stays |
+| --- | --- | --- |
+| `all_items` | All items with their BOMs, sources, policies and costs. All orders, stock, MRP runs, schedules and simulations. | Sites, units, calendars, work centers, stations, customers, vendors and settings |
+| `everything` | All data. The planning settings go back to their defaults. | The time zone and the fixed rows of the migrations |
+
+- The answer has the numbers of rows that go and that stay. Send `goes` of the preview as `expected` with the confirmation. If the clear now finds more rows, the answer is 409 and nothing is deleted.
+- One transaction deletes. After an error, nothing is deleted.
+- Every clear also deletes all stored MRP runs and schedules.
+- A run in progress refuses the clear with 409 and is in the list `runs`. With `"stop_runs":true`, the clear stops these runs. The calculation of a stopped MRP run or schedule can still work for a while. It stores nothing, but a new run of the same type gives 409 until it ends.
+- If a run stores its result for more than 10 seconds, the answer is 409 also with `stop_runs`. Send the request again.
+- A check of a simulation gives way to a clear and ends with 409.
+- After a clear, an import and both demo generators work at once. Make each document after the clear. A document from before the clear can name rows that no longer exist.
+- After `all_items`, the stations of the old catalog stay. Only `everything` removes them.
+- The command `wamn-mrp seed-demo` works again only after `everything`, because it makes its own sites and units.
 
 ### Read one table
 
@@ -1138,7 +1165,7 @@ curl -fsS --json "$run" "$api/mrp/run" | jq '{run_id,status,counts}'
 
 ### Try the small demo
 
-Stop the service with Ctrl+C. Repeat [Start the service](#start-the-service) in a new shell for a fresh database.
+Stop the service with Ctrl+C. Repeat [Start the service](#start-the-service) in a new shell for a fresh database, or [reset everything](#clear-and-start-again).
 In the second terminal, import [examples/demo.json](examples/demo.json) and use the snapshot date 2026-01-05.
 MRP publishes six planned orders. The small demo has no scheduling resources.
 The last call returns HTTP 422 with `invalid_data` because a work center lacks a resource or group.
@@ -1691,7 +1718,8 @@ Keep N small. The page shows every order, and 500 families give 39,287 bars.
 
 1. Retention. Finished output stays immutable. A future purge must remove one whole run in a
    controlled atomic transaction. Exclude running and authoritative runs. Keep firm planned orders
-   and test that retries still return them after the purge.
+   and test that retries still return them after the purge. A [clear](#clear-and-start-again) is not
+   such a purge. It deletes all runs together, also the published ones.
 2. UUID ordering. The review rejected the ordering concern. [Cargo.lock](Cargo.lock) pins `uuid` to `1.29.3`. Within one process, `Uuid::now_v7()` preserves creation order through a shared 42-bit monotonic counter. This needs no extra sequence columns, custom generator or ordering abstraction.
 3. Forecasts. Defaults 40 and 41 stand. The sale date anchors consumption, and eligible residual forecasts keep their original dates.
 4. Conservation. The planner checks supply and demand totals and returns errors for failed checks or arithmetic failures. WAMN must handle abandoned simulations as part of run execution.
@@ -1815,7 +1843,7 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
   It leaves station assignments to the scheduler. Late inputs can delay projected availability without changing bookings.
 - MRP does not divide demand among sources by quota.
 - The standard cost has one unit cost for each item, without a price for each vendor, without freight and without the cost of storage.
-- Retention. The engine cannot prune a terminal run with output rows. The guards protect immutable output without a blanket `DELETE` exception.
+- Retention. The engine cannot prune a terminal run with output rows. The guards protect immutable output without a blanket `DELETE` exception. Only a [clear](#clear-and-start-again) deletes runs, and always all of them.
 - Future orders. With capacity on, a committed order beyond the calculation horizon keeps its open inputs even if no current sale needs its output.
   A receipt that misses the applicable cutoff cannot cover the shortage.
   Other future reservations still withhold supply. A cancelled allocation cannot hide a required input whose gross quantity rounds to zero.

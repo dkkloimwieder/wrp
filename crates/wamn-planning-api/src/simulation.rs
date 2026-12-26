@@ -309,7 +309,7 @@ pub(crate) async fn list(State(pool): State<PgPool>, uri: Uri) -> Result<Json<Va
     Ok(Json(json!({"simulations":runs,"total":list.total})))
 }
 
-fn time(at: DateTime<Utc>) -> String {
+pub(crate) fn time(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 

@@ -23609,6 +23609,887 @@
         "summary": "Change a work_center row."
       }
     },
+    "/api/clear": {
+      "post": {
+        "description": "Without confirm, the answer is a preview with the same form. Every clear also deletes all stored MRP runs and schedules. Nobody can undo a clear. One transaction deletes, and after an error nothing is deleted. A client disconnect does not stop it. After a clear, imports and the demo generators work at once. Generate each document after the clear and not before. The service keeps no copy of the deleted data.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "clear": {
+                    "description": "all_items: all items with their BOMs, sources, policies and costs, all orders, stock, MRP runs, schedules and simulations. Sites, units, calendars, work centers, stations, customers, vendors and settings stay. everything: all data. The planning settings go back to their defaults. Only the time zone stays. More values follow. A value that does not work yet gives 422.",
+                    "enum": [
+                      "all_items",
+                      "everything"
+                    ],
+                    "type": "string"
+                  },
+                  "confirm": {
+                    "default": false,
+                    "description": "False returns the preview and changes nothing. True deletes.",
+                    "type": "boolean"
+                  },
+                  "expected": {
+                    "additionalProperties": false,
+                    "description": "The value of goes from the preview. If the clear would now delete more of one name, the answer is 409 and nothing is deleted. Fewer rows are not a reason to refuse. Send all names.",
+                    "properties": {
+                      "boms": {
+                        "description": "BOMs.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "customers": {
+                        "description": "Customers.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "firm_orders": {
+                        "description": "Firm planned orders, also cancelled and converted ones.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "forecasts": {
+                        "description": "Rows of demand_forecast.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "items": {
+                        "description": "Items.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "lots": {
+                        "description": "Lots.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "mrp_runs": {
+                        "description": "MRP runs of each status, also those in progress.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "production_records": {
+                        "description": "Production executions.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "purchase_orders": {
+                        "description": "Purchase orders.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "receipts": {
+                        "description": "Receipts.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "reservations": {
+                        "description": "Rows of allocation_line.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "sales_orders": {
+                        "description": "Sales orders. Their lines do not count.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "schedules": {
+                        "description": "Scheduling runs of each status, also those in progress.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "simulations": {
+                        "description": "Factory simulations of each status, also those in progress.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "sites": {
+                        "description": "Sites.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "stock": {
+                        "description": "Rows of inventory, without the stock in process.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "stock_in_process": {
+                        "description": "Rows of inventory that belong to an operation of a work order.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "transfer_orders": {
+                        "description": "Transfer orders.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "vendors": {
+                        "description": "Vendors.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "work_centers": {
+                        "description": "Work centers.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "work_orders": {
+                        "description": "Work orders.",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "boms",
+                      "customers",
+                      "firm_orders",
+                      "forecasts",
+                      "items",
+                      "lots",
+                      "mrp_runs",
+                      "production_records",
+                      "purchase_orders",
+                      "receipts",
+                      "reservations",
+                      "sales_orders",
+                      "schedules",
+                      "simulations",
+                      "sites",
+                      "stock",
+                      "stock_in_process",
+                      "transfer_orders",
+                      "vendors",
+                      "work_centers",
+                      "work_orders"
+                    ],
+                    "type": "object"
+                  },
+                  "stop_runs": {
+                    "default": false,
+                    "description": "True also stops the runs in progress. False refuses the clear while there is one. A stopped MRP run or schedule stores and publishes nothing, but its calculation can still work for a while. A new run of the same type then gives 409 until it ends.",
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "clear"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "done": {
+                      "description": "False for a preview.",
+                      "type": "boolean"
+                    },
+                    "goes": {
+                      "additionalProperties": false,
+                      "description": "Rows that go, or that went.",
+                      "properties": {
+                        "boms": {
+                          "description": "BOMs.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "customers": {
+                          "description": "Customers.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "firm_orders": {
+                          "description": "Firm planned orders, also cancelled and converted ones.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "forecasts": {
+                          "description": "Rows of demand_forecast.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "items": {
+                          "description": "Items.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "lots": {
+                          "description": "Lots.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "mrp_runs": {
+                          "description": "MRP runs of each status, also those in progress.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "production_records": {
+                          "description": "Production executions.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "purchase_orders": {
+                          "description": "Purchase orders.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "receipts": {
+                          "description": "Receipts.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "reservations": {
+                          "description": "Rows of allocation_line.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "sales_orders": {
+                          "description": "Sales orders. Their lines do not count.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "schedules": {
+                          "description": "Scheduling runs of each status, also those in progress.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "simulations": {
+                          "description": "Factory simulations of each status, also those in progress.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "sites": {
+                          "description": "Sites.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "stock": {
+                          "description": "Rows of inventory, without the stock in process.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "stock_in_process": {
+                          "description": "Rows of inventory that belong to an operation of a work order.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "transfer_orders": {
+                          "description": "Transfer orders.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "vendors": {
+                          "description": "Vendors.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "work_centers": {
+                          "description": "Work centers.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "work_orders": {
+                          "description": "Work orders.",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "boms",
+                        "customers",
+                        "firm_orders",
+                        "forecasts",
+                        "items",
+                        "lots",
+                        "mrp_runs",
+                        "production_records",
+                        "purchase_orders",
+                        "receipts",
+                        "reservations",
+                        "sales_orders",
+                        "schedules",
+                        "simulations",
+                        "sites",
+                        "stock",
+                        "stock_in_process",
+                        "transfer_orders",
+                        "vendors",
+                        "work_centers",
+                        "work_orders"
+                      ],
+                      "type": "object"
+                    },
+                    "runs": {
+                      "description": "Runs in progress that this clear stops, or that it stopped.",
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "run_id": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "started_at": {
+                            "format": "date-time",
+                            "type": "string"
+                          },
+                          "type": {
+                            "description": "simulation is a factory simulation. An MRP run or a schedule that cannot publish has the type mrp or schedule.",
+                            "enum": [
+                              "mrp",
+                              "schedule",
+                              "simulation"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "run_id",
+                          "started_at",
+                          "type"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "stays": {
+                      "additionalProperties": false,
+                      "description": "Rows that stay, with the same names.",
+                      "properties": {
+                        "boms": {
+                          "description": "BOMs.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "customers": {
+                          "description": "Customers.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "firm_orders": {
+                          "description": "Firm planned orders, also cancelled and converted ones.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "forecasts": {
+                          "description": "Rows of demand_forecast.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "items": {
+                          "description": "Items.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "lots": {
+                          "description": "Lots.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "mrp_runs": {
+                          "description": "MRP runs of each status, also those in progress.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "production_records": {
+                          "description": "Production executions.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "purchase_orders": {
+                          "description": "Purchase orders.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "receipts": {
+                          "description": "Receipts.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "reservations": {
+                          "description": "Rows of allocation_line.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "sales_orders": {
+                          "description": "Sales orders. Their lines do not count.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "schedules": {
+                          "description": "Scheduling runs of each status, also those in progress.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "simulations": {
+                          "description": "Factory simulations of each status, also those in progress.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "sites": {
+                          "description": "Sites.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "stock": {
+                          "description": "Rows of inventory, without the stock in process.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "stock_in_process": {
+                          "description": "Rows of inventory that belong to an operation of a work order.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "transfer_orders": {
+                          "description": "Transfer orders.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "vendors": {
+                          "description": "Vendors.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "work_centers": {
+                          "description": "Work centers.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "work_orders": {
+                          "description": "Work orders.",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "boms",
+                        "customers",
+                        "firm_orders",
+                        "forecasts",
+                        "items",
+                        "lots",
+                        "mrp_runs",
+                        "production_records",
+                        "purchase_orders",
+                        "receipts",
+                        "reservations",
+                        "sales_orders",
+                        "schedules",
+                        "simulations",
+                        "sites",
+                        "stock",
+                        "stock_in_process",
+                        "transfer_orders",
+                        "vendors",
+                        "work_centers",
+                        "work_orders"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "done",
+                    "goes",
+                    "runs",
+                    "stays"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "description": "A run in progress, data that changed after the preview, or a transaction conflict prevents the clear.",
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "conflict"
+                      ],
+                      "type": "string"
+                    },
+                    "goes": {
+                      "additionalProperties": false,
+                      "description": "The new numbers. Present if the data changed after the preview.",
+                      "properties": {
+                        "boms": {
+                          "description": "BOMs.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "customers": {
+                          "description": "Customers.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "firm_orders": {
+                          "description": "Firm planned orders, also cancelled and converted ones.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "forecasts": {
+                          "description": "Rows of demand_forecast.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "items": {
+                          "description": "Items.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "lots": {
+                          "description": "Lots.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "mrp_runs": {
+                          "description": "MRP runs of each status, also those in progress.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "production_records": {
+                          "description": "Production executions.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "purchase_orders": {
+                          "description": "Purchase orders.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "receipts": {
+                          "description": "Receipts.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "reservations": {
+                          "description": "Rows of allocation_line.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "sales_orders": {
+                          "description": "Sales orders. Their lines do not count.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "schedules": {
+                          "description": "Scheduling runs of each status, also those in progress.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "simulations": {
+                          "description": "Factory simulations of each status, also those in progress.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "sites": {
+                          "description": "Sites.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "stock": {
+                          "description": "Rows of inventory, without the stock in process.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "stock_in_process": {
+                          "description": "Rows of inventory that belong to an operation of a work order.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "transfer_orders": {
+                          "description": "Transfer orders.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "vendors": {
+                          "description": "Vendors.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "work_centers": {
+                          "description": "Work centers.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "work_orders": {
+                          "description": "Work orders.",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "boms",
+                        "customers",
+                        "firm_orders",
+                        "forecasts",
+                        "items",
+                        "lots",
+                        "mrp_runs",
+                        "production_records",
+                        "purchase_orders",
+                        "receipts",
+                        "reservations",
+                        "sales_orders",
+                        "schedules",
+                        "simulations",
+                        "sites",
+                        "stock",
+                        "stock_in_process",
+                        "transfer_orders",
+                        "vendors",
+                        "work_centers",
+                        "work_orders"
+                      ],
+                      "type": "object"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "runs": {
+                      "description": "The runs in progress. Present if a run refuses the clear, and with the new numbers after a change.",
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "run_id": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "started_at": {
+                            "format": "date-time",
+                            "type": "string"
+                          },
+                          "type": {
+                            "description": "simulation is a factory simulation. An MRP run or a schedule that cannot publish has the type mrp or schedule.",
+                            "enum": [
+                              "mrp",
+                              "schedule",
+                              "simulation"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "run_id",
+                          "started_at",
+                          "type"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "stays": {
+                      "additionalProperties": false,
+                      "description": "The new numbers. Present if the data changed after the preview.",
+                      "properties": {
+                        "boms": {
+                          "description": "BOMs.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "customers": {
+                          "description": "Customers.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "firm_orders": {
+                          "description": "Firm planned orders, also cancelled and converted ones.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "forecasts": {
+                          "description": "Rows of demand_forecast.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "items": {
+                          "description": "Items.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "lots": {
+                          "description": "Lots.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "mrp_runs": {
+                          "description": "MRP runs of each status, also those in progress.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "production_records": {
+                          "description": "Production executions.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "purchase_orders": {
+                          "description": "Purchase orders.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "receipts": {
+                          "description": "Receipts.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "reservations": {
+                          "description": "Rows of allocation_line.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "sales_orders": {
+                          "description": "Sales orders. Their lines do not count.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "schedules": {
+                          "description": "Scheduling runs of each status, also those in progress.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "simulations": {
+                          "description": "Factory simulations of each status, also those in progress.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "sites": {
+                          "description": "Sites.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "stock": {
+                          "description": "Rows of inventory, without the stock in process.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "stock_in_process": {
+                          "description": "Rows of inventory that belong to an operation of a work order.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "transfer_orders": {
+                          "description": "Transfer orders.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "vendors": {
+                          "description": "Vendors.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "work_centers": {
+                          "description": "Work centers.",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "work_orders": {
+                          "description": "Work orders.",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "boms",
+                        "customers",
+                        "firm_orders",
+                        "forecasts",
+                        "items",
+                        "lots",
+                        "mrp_runs",
+                        "production_records",
+                        "purchase_orders",
+                        "receipts",
+                        "reservations",
+                        "sales_orders",
+                        "schedules",
+                        "simulations",
+                        "sites",
+                        "stock",
+                        "stock_in_process",
+                        "transfer_orders",
+                        "vendors",
+                        "work_centers",
+                        "work_orders"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Nothing was deleted. With goes: the data changed after the preview, so show the new numbers. With runs only: wait for the runs, or send stop_runs. Without both: an import or a download holds the data, so send the request again."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Delete all items or everything, so that a user can start again."
+      }
+    },
     "/api/cost/standard/run": {
       "post": {
         "description": "Replaces all rows of item_standard_cost. Read them with GET /api/catalog/table/item_standard_cost. The key is item_id and site_location_id. The stored costs change only through this call. An item without an active source on the date gets no row. The cost comes from the source with the lowest priority number and then the smallest ID. With an error, the service stores nothing and keeps the earlier costs.",

@@ -1224,6 +1224,7 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     }]);
     costs(&mut paths, schemas);
     super::simulation::add(&mut paths, schemas, types);
+    paths["/api/clear"]["post"] = super::clear::clear();
     paths["/api/demo/catalog"]["get"] = catalog;
     paths["/api/demo/demand"]["post"] = demand();
     paths["/api/demand-forecast.csv"] = forecast();
