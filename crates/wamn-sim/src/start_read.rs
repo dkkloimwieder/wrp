@@ -1,8 +1,6 @@
 //! The transaction in which a run reads its start, with its data sets in place of live tables.
 
-use sim_core::settings::{
-    DataSetChoice, GeneratedStock, OrdersFrom, RunSettings, StartPreset, StockFrom,
-};
+use sim_core::settings::{DataSetChoice, GeneratedStock, OrdersFrom, RunSettings, StockFrom};
 use sqlx::{PgPool, Postgres, Transaction};
 use wamn_import::tables::{ORDERS, STOCK};
 use wamn_mrp::extract::begin_read;
@@ -59,8 +57,8 @@ pub(crate) async fn begin(pool: &PgPool, run: &mut RunSettings) -> Result<StartR
             });
         } else {
             run.stock_from = Some(StockFrom::Generated);
-            let steady = || GeneratedStock::new(StartPreset::default());
-            run.generated_stock.get_or_insert_with(steady);
+            run.generated_stock
+                .get_or_insert_with(GeneratedStock::default);
         }
     }
     let mut stock = None;
