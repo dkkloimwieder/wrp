@@ -120,7 +120,7 @@ fn runs(paths: &mut Value) {
         json!({"type":["string","null"],"enum":["on","off",null],"default":"on"});
     options["material_scope"] = json!({"type":["string","null"],"enum":["operation","order",null],"default":"operation","description":"Each operation waits for its own parts. With order, an unstarted job waits for all parts before it starts. Order requires material_mode on."});
     options["max_days_early"] = json!({"type":["integer","null"],"minimum":-1,"maximum":2147483647,"default":0,"description":"Allow planned and firm planned orders to start this many calendar days before the MRP release date. Use -1 to remove the limit. Any value other than zero requires material_mode on.","examples":[0,2,-1]});
-    options["priority_policy"] = json!({"type":["string","null"],"enum":["due_date","priority_due_date","critical_ratio","setup_aware_due_date",null],"default":"due_date","description":"Finite capacity does not support setup_aware_due_date."});
+    options["priority_policy"] = json!({"type":["string","null"],"enum":["due_date","priority_due_date","critical_ratio","latest_start","setup_aware_due_date",null],"default":"due_date","description":"Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Days that pass do not change its order. Finite capacity does not support setup_aware_due_date."});
     options["lookahead_s"] = json!({"type":["integer","null"],"minimum":0,"maximum":2147483647,"description":"Supply seconds only for setup_aware_due_date. That policy requires this value."});
     options["fail_fast"] = json!({"type":"boolean","default":false,"description":"Stop at the first error in an order or a transfer."});
     let mut schedule = write(
@@ -217,7 +217,7 @@ fn scheduling_path() -> Value {
         "start_at":note(time.clone(), "Start of the operation or dispatch of the transfer. Null for a part and for work without a place."),
         "end_at":note(time, "End of the operation, arrival of the transfer or latest date of the part. Null without a date."),
         "wait_s":{"type":["integer","null"],"description":"Open seconds of waiting for the station. Null for a transfer, a part and work without a place."},
-        "holder_due_later":{"type":["boolean","null"],"description":"Whether the next step belongs to an order with a later due time and the station did it first. With the rule critical_ratio this is normal, because a job with more work left can go first. The rule is in sched_run.priority_policy. Null for a transfer, a part and work without a place."}
+        "holder_due_later":{"type":["boolean","null"],"description":"Whether the next step belongs to an order with a later due time and the station did it first. An order without a due time counts as later than each dated one. With the rules critical_ratio and latest_start this is normal, because a job with more work left can go first. The rule is in sched_run.priority_policy. Null for a transfer, a part and work without a place."}
     }));
     let mut get = operation(
         "Follow a sale back to what decided its end.",

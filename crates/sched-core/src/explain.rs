@@ -158,6 +158,8 @@ pub struct StartReason {
     /// Open seconds of the station from the improved start to the start.
     pub gain_s: Option<u64>,
     /// Whether the station did the work of an order with a later due time first.
+    ///
+    /// An order without a due time counts as later than each order with one.
     pub holder_due_later: Option<bool>,
     /// Whether the work is on the path of a late sale.
     pub late_sale: bool,

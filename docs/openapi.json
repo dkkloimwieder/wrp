@@ -4974,11 +4974,12 @@
                   ]
                 },
                 "priority_policy": {
-                  "description": "Default due_date.",
+                  "description": "Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default due_date.",
                   "enum": [
                     "due_date",
                     "priority_due_date",
                     "critical_ratio",
+                    "latest_start",
                     null
                   ],
                   "type": [
@@ -6615,11 +6616,12 @@
                   ]
                 },
                 "priority_policy": {
-                  "description": "Default due_date.",
+                  "description": "Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default due_date.",
                   "enum": [
                     "due_date",
                     "priority_due_date",
                     "critical_ratio",
+                    "latest_start",
                     null
                   ],
                   "type": [
@@ -15983,7 +15985,7 @@
             ]
           },
           "holder_due_later": {
-            "description": "Whether the station did the work of an order with a later due time first. With the rule critical_ratio this is normal, because a job with more work left can go first. The rule is in sched_run.priority_policy. Null for a transfer or without a place.",
+            "description": "Whether the station did the work of an order with a later due time first. An order without a due time counts as later than each dated one. With the rules critical_ratio and latest_start this is normal, because a job with more work left can go first. The rule is in sched_run.priority_policy. Null for a transfer or without a place.",
             "type": [
               "boolean",
               "null"
@@ -28893,7 +28895,7 @@
                             ]
                           },
                           "holder_due_later": {
-                            "description": "Whether the next step belongs to an order with a later due time and the station did it first. With the rule critical_ratio this is normal, because a job with more work left can go first. The rule is in sched_run.priority_policy. Null for a transfer, a part and work without a place.",
+                            "description": "Whether the next step belongs to an order with a later due time and the station did it first. An order without a due time counts as later than each dated one. With the rules critical_ratio and latest_start this is normal, because a job with more work left can go first. The rule is in sched_run.priority_policy. Null for a transfer, a part and work without a place.",
                             "type": [
                               "boolean",
                               "null"
@@ -29123,11 +29125,12 @@
                   },
                   "priority_policy": {
                     "default": "due_date",
-                    "description": "Finite capacity does not support setup_aware_due_date.",
+                    "description": "Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Days that pass do not change its order. Finite capacity does not support setup_aware_due_date.",
                     "enum": [
                       "due_date",
                       "priority_due_date",
                       "critical_ratio",
+                      "latest_start",
                       "setup_aware_due_date",
                       null
                     ],
@@ -32077,11 +32080,12 @@
                                 ]
                               },
                               "priority_policy": {
-                                "description": "Default due_date.",
+                                "description": "Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default due_date.",
                                 "enum": [
                                   "due_date",
                                   "priority_due_date",
                                   "critical_ratio",
+                                  "latest_start",
                                   null
                                 ],
                                 "type": [
@@ -34235,11 +34239,12 @@
                                 ]
                               },
                               "priority_policy": {
-                                "description": "Default due_date.",
+                                "description": "Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default due_date.",
                                 "enum": [
                                   "due_date",
                                   "priority_due_date",
                                   "critical_ratio",
+                                  "latest_start",
                                   null
                                 ],
                                 "type": [
@@ -35434,11 +35439,12 @@
                                 ]
                               },
                               "priority_policy": {
-                                "description": "Default due_date.",
+                                "description": "Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default due_date.",
                                 "enum": [
                                   "due_date",
                                   "priority_due_date",
                                   "critical_ratio",
+                                  "latest_start",
                                   null
                                 ],
                                 "type": [

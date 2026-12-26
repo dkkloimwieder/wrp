@@ -11,7 +11,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{
-    DEFAULT_RELEASE_DAYS, DEFAULT_SCHEDULE_DAYS, Distribution, EventKey, ItemGroup,
+    DEFAULT_PRIORITY_RULE, DEFAULT_RELEASE_DAYS, DEFAULT_SCHEDULE_DAYS, Distribution, EventKey,
+    ItemGroup,
 };
 
 /// The part of the input that has a setting.
@@ -557,16 +558,17 @@ pub const SETTINGS: &[Setting] = &[
     },
     Setting {
         value_type: ValueType::Choice,
-        default: DefaultValue::Text("due_date"),
+        default: DefaultValue::Text(DEFAULT_PRIORITY_RULE.name()),
         choices: Some(&[
             choice("due_date", "Due date"),
             choice("priority_due_date", "Priority, then due date"),
             choice("critical_ratio", "Critical ratio"),
+            choice("latest_start", "Latest start"),
         ]),
         ..policy(
             "priority_policy",
             "Order of the work",
-            "Order in which the scheduler places work.",
+            "Order in which the scheduler places work. Latest start means the due date minus the remaining work, counted in the normal opening hours.",
         )
     },
     Setting {

@@ -177,7 +177,7 @@ fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
             ),
             (
                 "holder_due_later",
-                "Whether the station did the work of an order with a later due time first. With the rule critical_ratio this is normal, because a job with more work left can go first. The rule is in sched_run.priority_policy. Null for a transfer or without a place.",
+                "Whether the station did the work of an order with a later due time first. An order without a due time counts as later than each dated one. With the rules critical_ratio and latest_start this is normal, because a job with more work left can go first. The rule is in sched_run.priority_policy. Null for a transfer or without a place.",
             ),
             (
                 "late_sale",

@@ -5,7 +5,7 @@ use sim_core::registry::{
     self, DISTRIBUTIONS, EVENTS, Mode, Place, SETTINGS, Setting, ValueType as SettingType,
 };
 use sim_core::result::{TRIAL_VALUES, Unit, ValueInfo, ValueType, WORK_CENTER_VALUES};
-use sim_core::settings::FaultCode;
+use sim_core::settings::{DEFAULT_PRIORITY_RULE, FaultCode};
 use wamn_sim::{DataProblemCode, MAX_DELETED_RUNS};
 
 use super::calls::{JSON, error_schema, operation, response, table_read, write};
@@ -180,7 +180,7 @@ fn policy() -> Value {
         "capacity_buffer_days":whole(0, i32::MAX.into(), &format!("Preferred buffer in site working days. {system}")),
         "max_days_early":whole(-1, i32::MAX.into(), "Calendar days that an order may start before the MRP release date. -1 removes the limit. Default 0."),
         "material_scope":nullable(json!({"type":"string","enum":["operation","order"],"description":"Default operation."})),
-        "priority_policy":nullable(json!({"type":"string","enum":["due_date","priority_due_date","critical_ratio"],"description":"Default due_date."})),
+        "priority_policy":nullable(json!({"type":"string","enum":["due_date","priority_due_date","critical_ratio","latest_start"],"description":format!("Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default {}.", DEFAULT_PRIORITY_RULE.name())})),
         "forecast_scenario":nullable(json!({"type":"string","description":"Default baseline. Every other scenario needs at least one forecast row."})),
         "item_settings":with_note(nullable(object(changes(Place::ItemSettings), &[])), "Changes of the stored item settings that only the planner of this policy sees.")
     })

@@ -602,6 +602,7 @@ async fn a_job_with_more_work_left_can_go_before_a_more_urgent_one(pool: PgPool)
     work(&f, "urgent", 8, 3).await?;
     for (policy, reason, later) in [
         (PriorityPolicy::CriticalRatio, "station", true),
+        (PriorityPolicy::LatestStart, "station", true),
         (PriorityPolicy::DueDate, "schedule_start", false),
     ] {
         let mut options = RunOptions {

@@ -85,7 +85,7 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | `capacity_buffer_days` | from 0 | system setting |
 | `max_days_early` | from -1. -1 means no limit. | 0 |
 | `material_scope` | `operation`, `order` | `operation` |
-| `priority_policy` | `due_date`, `priority_due_date`, `critical_ratio` | `due_date` |
+| `priority_policy` | `due_date`, `priority_due_date`, `critical_ratio`, `latest_start` | `due_date` |
 | `forecast_scenario` | text | `baseline` |
 | `item_settings` | see below | the stored value of each item |
 
@@ -96,6 +96,8 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 - A run from before `allow_short_production` has no value for it and works as with false.
 - `allow_short_production` is not a system setting. In the real app, a person decides to start a job with fewer units.
 - With a release ahead, `max_days_early` has no effect, because a job can always start early.
+- `latest_start` puts the work with the earliest latest start first. This is the due time minus the remaining work of the job, counted in the normal opening hours of the stations. See section 4.4 of the scheduling document. Days that pass and repairs do not change the order of two waiting jobs. With `critical_ratio`, days alone can change it.
+- A run stores its `priority_policy`. Another default changes only new settings that name no rule.
 - The first policy is the base of the comparison.
 - Each number in `stock_items` must be the number of an item.
 - `forecast_scenario` must name a scenario with at least one forecast row. Only `baseline` can have none.

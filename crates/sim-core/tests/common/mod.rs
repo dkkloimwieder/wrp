@@ -160,10 +160,12 @@ impl PlantBuilder {
                 }
             }
         }
+        // The closed days are exceptions of the normal week.
+        let daily: i64 = shifts.iter().map(|(from, to)| to - from).sum();
         self.schedule.calendars.push(PreExpandedCalendar {
             calendar_id: key.clone(),
             intervals,
-            weekly_open_s: 0,
+            weekly_open_s: u32::try_from(7 * daily).unwrap(),
         });
         self.schedule.resources.push(Resource {
             id: key.clone(),

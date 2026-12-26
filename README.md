@@ -332,6 +332,19 @@ Otherwise, the `material_unavailable` message names each ejected supply order.
 
 Use `--fail-fast` to stop at the first error in an order or a transfer. Configuration, database and engine errors always fail the run.
 
+`--priority-policy` decides which work gets its place first. The default is `due_date`.
+
+| Rule | First |
+| --- | --- |
+| `due_date` | The earliest due time |
+| `priority_due_date` | The lowest priority number, then the earliest due time |
+| `critical_ratio` | The lowest ratio of the time until the due time to the work left |
+| `latest_start` | The earliest latest start: the due time minus the remaining work, counted in the normal opening hours |
+
+With `latest_start`, a job with much work left goes before a small job with an earlier due time. Days that pass do not change the order of waiting jobs. With `critical_ratio` they can.
+A work order without `required_completion_at` comes after all dated work with `latest_start`.
+Finite capacity refuses the rule `setup_aware_due_date`. Infinite capacity accepts each rule, but no rule has an effect there.
+
 ### Transfers between sites
 
 With an MRP run, the schedule contains each transfer that awaits dispatch.
@@ -725,7 +738,7 @@ curl -fsS "$api/scheduling/path?sale=$sale" | jq
 
 - Each operation has one holder or none: the part, the transfer or the other operation that decided its start. The path of a sale goes from its last supply along the holders to the first one.
 - The reason `station` means that the work was ready, but its station had other work. A closed night or a setup that does not fit before closing is no wait.
-- `holder_due_later` is true if the station did the work of an order with a later due time first. With the rule `critical_ratio` this is normal, because a job with more work left can go first. The rule is in `sched_run.priority_policy`.
+- `holder_due_later` is true if the station did the work of an order with a later due time first. An order without a due time counts as later than each dated one. With the rules `critical_ratio` and `latest_start` this is normal, because a job with more work left can go first. The rule is in `sched_run.priority_policy`.
 - `gain_s` gives the open seconds by which the work can start earlier without its last condition. The order of the work on the station stays the same. If two conditions have the same time, it is zero.
 - A part that is there at the start of the schedule holds nothing.
 - For a transfer, the last condition counts also if a closed day alone decides the dispatch. So its reason can differ from `status_reason`.

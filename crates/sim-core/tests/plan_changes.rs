@@ -15,7 +15,7 @@ use sim_core::fixture::follow::{Followed, follow, follow_short, follow_with, vie
 use sim_core::fixture::plant::{PlantInputs, PlantSpec, case_a, case_b, case_c, case_d};
 use sim_core::fixture::{DAY_S, date, midnight};
 use sim_core::random::Trial;
-use sim_core::settings::{Events, Range};
+use sim_core::settings::{Events, PriorityRule, Range};
 
 mod plain;
 
@@ -293,6 +293,26 @@ fn row_13_nothing_changes_without_a_lost_unit() -> TestResult {
                 assert_eq!(other.days, plain.days, "case {}, {days:?}", plant.name);
                 assert_eq!(other.world, plain.world, "case {}, {days:?}", plant.name);
             }
+        }
+    }
+    Ok(())
+}
+
+/// Test 13 of the order for another priority rule: work on time never changes a plan.
+#[test]
+fn row_13_nothing_changes_with_the_rule_latest_start() -> TestResult {
+    let weekly = Days {
+        replan: 7,
+        ..daily(7)
+    };
+    for plant in [case_a(), case_b(), case_c(), case_d()] {
+        for days in [daily(7), weekly] {
+            let mut inputs = plant.inputs()?;
+            days.set(&mut inputs);
+            inputs.settings.policies[0].priority_policy = PriorityRule::LatestStart;
+            let run = follow(&inputs, &plant.sale_names())?;
+            assert_eq!(differences(&plant, &run), [], "case {}", plant.name);
+            assert_eq!(late_sales(&plant, &run), [], "case {}", plant.name);
         }
     }
     Ok(())

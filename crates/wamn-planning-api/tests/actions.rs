@@ -407,6 +407,24 @@ async fn scheduling_uses_the_requested_plan_and_checks_options(pool: PgPool) -> 
     assert_eq!(run["priority_policy"], "setup_aware_due_date");
     assert_eq!(run["lookahead_s"], 3600);
     assert_eq!(run["fail_fast"], true);
+    for policy in [
+        "due_date",
+        "priority_due_date",
+        "critical_ratio",
+        "latest_start",
+    ] {
+        let body = json!({
+            "mrp_run_id":id, "snapshot_at":SNAPSHOT, "horizon_days":2, "simulation":true,
+            "priority_policy":policy
+        });
+        let run = post(&pool, SCHEDULE, body, 200).await?;
+        let sql = "SELECT priority_policy FROM sched_run WHERE id::text = $1";
+        let stored: String = sqlx::query_scalar(sql)
+            .bind(run["run_id"].as_str())
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(stored, policy);
+    }
     plan(&pool).await?;
     for body in [
         json!({"capacity_mode":"invalid"}),
@@ -414,6 +432,7 @@ async fn scheduling_uses_the_requested_plan_and_checks_options(pool: PgPool) -> 
         json!({"material_mode":"invalid"}),
         json!({"priority_policy":"invalid"}),
         json!({"lookahead_s":60}),
+        json!({"priority_policy":"latest_start","lookahead_s":60}),
         json!({"priority_policy":"setup_aware_due_date"}),
         json!({"priority_policy":"setup_aware_due_date","lookahead_s":2147483648_i64}),
         json!({"horizon_days":-1}),

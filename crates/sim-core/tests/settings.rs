@@ -10,9 +10,10 @@ use rust_decimal::Decimal;
 use sched_core::PriorityPolicy;
 use sched_core::material::MaterialScope;
 use sim_core::fixture::{date, settings};
+use sim_core::registry::{DefaultValue, SETTINGS};
 use sim_core::settings::{
-    CombineDays, Condition, Distribution, EventVariants, LateVariant, Policy, Range,
-    ReleasedWorkDates, RunSettings, StopVariant,
+    CombineDays, Condition, DEFAULT_PRIORITY_RULE, Distribution, EventVariants, LateVariant,
+    Policy, PriorityRule, Range, ReleasedWorkDates, RunSettings, StopVariant,
 };
 
 const MAX_THREADS: u32 = 8;
@@ -91,6 +92,46 @@ fn json_of_the_order_is_read_with_its_defaults() -> serde_json::Result<()> {
     let text = serde_json::to_string(&settings)?;
     assert_eq!(serde_json::from_str::<RunSettings>(&text)?, settings);
     Ok(())
+}
+
+#[test]
+fn each_priority_rule_of_the_list_is_read_and_only_new_input_gets_the_default() {
+    let read = |rule: &str| -> Policy {
+        serde_json::from_str(&format!(r#"{{"name": "a"{rule}}}"#)).unwrap()
+    };
+    let setting = SETTINGS
+        .iter()
+        .find(|s| s.key == "priority_policy")
+        .unwrap();
+    let choices = setting.choices.unwrap().iter().map(|choice| choice.value);
+    let rules: Vec<_> = choices
+        .map(|value| {
+            let value = serde_json::to_value(value).unwrap();
+            let policy = read(&format!(r#", "priority_policy": {value}"#));
+            // A stored run names its rule, so another default never changes it.
+            assert_eq!(
+                serde_json::to_value(&policy).unwrap()["priority_policy"],
+                value
+            );
+            PriorityPolicy::from(policy.priority_policy)
+        })
+        .collect();
+    let expected = [
+        PriorityPolicy::DueDate,
+        PriorityPolicy::PriorityDueDate,
+        PriorityPolicy::CriticalRatio,
+        PriorityPolicy::LatestStart,
+    ];
+    assert_eq!(rules, expected);
+    // The settings list and the input have one default.
+    let policy = read("");
+    assert_eq!(policy.priority_policy, DEFAULT_PRIORITY_RULE);
+    assert_eq!(
+        setting.default,
+        DefaultValue::Text(DEFAULT_PRIORITY_RULE.name())
+    );
+    // A policy in code keeps the rule of an old run.
+    assert_eq!(Policy::new("a").priority_policy, PriorityRule::DueDate);
 }
 
 #[test]

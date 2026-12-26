@@ -829,6 +829,7 @@ async fn the_settings_list_has_every_setting_and_the_present_defaults(pool: PgPo
         ("allow_short_production", json!(true)),
         ("max_days_early", json!(0)),
         ("material_scope", json!("operation")),
+        ("priority_policy", json!("due_date")),
         ("safety_stock_days", Value::Null),
     ] {
         assert_eq!(find(key)?["default"], default, "{key}");

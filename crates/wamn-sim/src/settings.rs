@@ -187,7 +187,12 @@ const POLICY: &[Field] = &[
     optional("material_scope", Shape::OneOf(&["operation", "order"])),
     optional(
         "priority_policy",
-        Shape::OneOf(&["due_date", "priority_due_date", "critical_ratio"]),
+        Shape::OneOf(&[
+            "due_date",
+            "priority_due_date",
+            "critical_ratio",
+            "latest_start",
+        ]),
     ),
     optional("forecast_scenario", Shape::Text),
     optional("item_settings", Shape::Changes(Place::ItemSettings, &[])),

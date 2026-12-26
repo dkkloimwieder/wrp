@@ -64,7 +64,11 @@ fn placed(
     let improved = if first_start_at < start_at {
         let queue = &shop.stations[station].queue[..position];
         let holder = station_holder(shop, index, start_at, queue);
-        let due_at = |index: usize| shop.orders[shop.operations[index].order].input.due_at;
+        // The end of the horizon is no due time, so an order without one comes last.
+        let due_at = |index: usize| {
+            let order = shop.orders[shop.operations[index].order].input;
+            (order.without_due_time, order.due_at)
+        };
         result.reason = Reason::Station;
         result.holder = Some(Holder::Operation(holder));
         result.wait_s = Some(shop.open_s(station, first_start_at, start_at));

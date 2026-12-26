@@ -123,6 +123,7 @@ fn week(names: &[&str]) -> (SnapshotBuilder, Vec<ResourceSelector>) {
     b.finite(PriorityPolicy::DueDate);
     let shifts: Vec<_> = (0..5).map(|day| (at(day, 6), at(day, 22))).collect();
     let calendar = b.calendar("shifts", &shifts);
+    b.normal_week(&calendar, 80 * 3600);
     for day in 0..5 {
         let (start, end) = (at(day, 0).max(0), at(day + 1, 0).min(at(4, 22)));
         b.bucket(
@@ -567,7 +568,8 @@ fn a_limit_of_work_leaves_later_holders_without_a_saved_value() -> Result<(), Sc
 
 #[test]
 fn facts_for_the_explanation_change_no_schedule() -> Result<(), SchedError> {
-    for (snapshot, facts) in [example(), urgent_job_waits_two_days(), two_waits_in_a_row()] {
+    let urgent = urgent_job_waits_two_days(PriorityPolicy::LatestStart);
+    for (snapshot, facts) in [example(), urgent, two_waits_in_a_row()] {
         let plain = schedule(&snapshot)?;
         assert_eq!(Facts::default().explain(&snapshot)?.0, plain);
         assert_eq!(facts.explain(&snapshot)?.0, plain);
@@ -800,9 +802,9 @@ fn later_work_in_front_of_the_holder_changes_nothing() -> Result<(), SchedError>
 }
 
 /// Work center W1 of the design. The less urgent job A goes first.
-fn urgent_job_waits_two_days() -> (SchedulingSnapshot, Facts) {
+fn urgent_job_waits_two_days(policy: PriorityPolicy) -> (SchedulingSnapshot, Facts) {
     let (mut b, m) = week(&["W1"]);
-    b.finite(PriorityPolicy::CriticalRatio);
+    b.finite(policy);
     b.order("A", at(3, 0), [job(1, &m[0], 32)]);
     let sold = b.order("B", at(2, 0), [job(1, &m[0], 8)]);
     let mut facts = Facts::default();
@@ -812,8 +814,11 @@ fn urgent_job_waits_two_days() -> (SchedulingSnapshot, Facts) {
 
 #[test]
 fn a_wait_counts_its_hours_each_day_and_its_late_sale_once() -> Result<(), SchedError> {
-    let (snapshot, facts) = urgent_job_waits_two_days();
+    let (snapshot, facts) = urgent_job_waits_two_days(PriorityPolicy::CriticalRatio);
     let (_, e) = facts.explain(&snapshot)?;
+    // The latest start of A is before that of B: 66 - 32 * 2.1 h against 42 - 8 * 2.1 h.
+    let (snapshot, facts) = urgent_job_waits_two_days(PriorityPolicy::LatestStart);
+    assert_eq!(facts.explain(&snapshot)?.1, e);
     let row = &e.operations[1];
     assert_eq!((row.reason, row.wait_s), (Reason::Station, Some(32 * H)));
     assert_eq!(row.holder, Some(Holder::Operation(0)));
@@ -838,6 +843,33 @@ fn a_wait_counts_its_hours_each_day_and_its_late_sale_once() -> Result<(), Sched
         days,
         [(16, 1, 1), (16, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)]
     );
+    Ok(())
+}
+
+#[test]
+fn an_order_without_a_due_time_counts_as_later_than_each_dated_one() -> Result<(), SchedError> {
+    // The due time of the undated job is the end of the schedule on Friday, and the other
+    // job is due on the Tuesday after it.
+    for (policy, first, later) in [
+        (PriorityPolicy::DueDate, "undated", true),
+        (PriorityPolicy::LatestStart, "dated", false),
+    ] {
+        let (mut b, m) = week(&["a"]);
+        b.finite(policy);
+        b.order("dated", at(8, 0), [job(1, &m[0], 4)]);
+        b.order("undated", at(4, 22), [job(1, &m[0], 4)]);
+        let mut s = b.build();
+        s.orders[1].without_due_time = true;
+        let (result, e) = Facts::default().explain(&s)?;
+        let waits = e.operations.iter().find(|o| o.reason == Reason::Station);
+        let waits = waits.unwrap();
+        let Some(Holder::Operation(holder)) = waits.holder else {
+            unreachable!("a wait has an operation as its holder");
+        };
+        let holder = &result.operations[holder].op_key.order_ref;
+        assert_eq!(*holder, OrderRef::WorkOrder(ExtKey(first.into())));
+        assert_eq!(waits.holder_due_later, Some(later), "{policy:?}");
+    }
     Ok(())
 }
 

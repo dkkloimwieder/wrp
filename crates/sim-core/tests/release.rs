@@ -8,13 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Days, NaiveDate};
 use common::random_plant::{all_events, plant, with_capacity};
-use common::{Options, Plant, PlantBuilder, Run, hour, step, units};
+use common::{Options, Planned, Plant, PlantBuilder, Run, hour, step, units};
 use mrp_core::{
     DemandRef, LotGroup, LotOrigin, OrderType, PlannedOrderId, SupplyRef, SupplyType, TriggerType,
 };
 use rust_decimal::Decimal;
-use sched_core::SchedTime;
 use sched_core::material::MaterialScope;
+use sched_core::{ExtKey, OrderRef, ResourceSelector, SchedTime, run_s};
 use sim_core::SimError;
 use sim_core::assign::{NewPlan, PlannedLot};
 use sim_core::engine::RandomEvents;
@@ -123,21 +123,66 @@ fn row_11_a_time_fence_makes_the_window_longer() {
     assert_eq!(created(&plant, 0, 0), []);
 }
 
-/// The scheduler sorts waiting work by priority, due time and key. A job keeps all three.
+/// Work left and latest start of each waiting operation, by the rule latest_start.
+///
+/// The latest start counts from the start of the run and not from the schedule. The work
+/// left of an operation has its own quantity and that of all later ones.
+fn latest_starts(plan: &Planned) -> BTreeMap<(OrderRef, ExtKey), (Vec<Decimal>, i128)> {
+    let input = plan.sched_input();
+    let mut result = BTreeMap::new();
+    for order in &input.orders {
+        let mut latest = i128::from(plan.at.0) + i128::from(order.due_at.0);
+        let mut left = Vec::new();
+        for op in order.operations.iter().rev() {
+            let ResourceSelector::Specific(id) = &op.requirements[0].selector else {
+                unreachable!("the random plants have no groups");
+            };
+            let station = input.resources.iter().find(|r| r.id == *id).unwrap();
+            let mut calendars = input.calendars.iter();
+            let calendar = calendars.find(|c| c.calendar_id == station.calendar_id);
+            let open_s = u128::from(calendar.unwrap().weekly_open_s);
+            assert!(open_s > 0);
+            let run_s = run_s(&order.durable_key, op, station.efficiency_factor).unwrap();
+            let work = u128::from(op.base_setup_s + run_s) * 604_800;
+            latest -= i128::try_from(work.div_ceil(open_s)).unwrap();
+            left.push(op.remaining_qty);
+            let key = (order.order_ref.clone(), op.op_id.clone());
+            result.insert(key, (left.clone(), latest));
+        }
+    }
+    result
+}
+
+/// The scheduler sorts waiting work by priority, due time, latest start and key. A job
+/// keeps all four. Only lost units change the latest start.
 #[test]
 fn row_09_waiting_jobs_never_change_their_order() {
-    let mut compared = 0;
+    let (mut compared, mut waiting, mut closed) = (0, 0, 0);
     for seed in 0..60 {
         let (plant, mut options) = plant(seed);
         let events = RandomEvents::new(Trial { seed, number: 1 }, &all_events()).unwrap();
         options.events = Some(&events);
         options.release_days = 7;
-        for rule in [PriorityRule::DueDate, PriorityRule::PriorityDueDate] {
+        for rule in [
+            PriorityRule::DueDate,
+            PriorityRule::PriorityDueDate,
+            PriorityRule::LatestStart,
+        ] {
             let mut prepared = plant.prepare(&options);
             prepared.policy.priority_policy = rule;
             let run = plant.run_prepared(&prepared, &options);
             let mut known = BTreeMap::new();
+            let mut starts = BTreeMap::new();
             for plan in &run.plans {
+                for (key, (left, latest)) in latest_starts(plan) {
+                    let first = starts.insert((key, left), latest);
+                    waiting += usize::from(first.is_some());
+                    assert_eq!(first.unwrap_or(latest), latest, "plant {seed}");
+                }
+                let calendars = plan.sched_input().calendars.iter();
+                closed += calendars
+                    .filter(|c| c.calendar_id.0.starts_with("busy "))
+                    .count();
                 for order in &plan.sched_input().orders {
                     // The times of the scheduler begin with its own start.
                     let due_at = plan.at.0 + order.due_at.0;
@@ -152,6 +197,8 @@ fn row_09_waiting_jobs_never_change_their_order() {
         }
     }
     assert!(compared > 1_000, "{compared}");
+    // The calendars of stations with running work or a repair keep their normal week.
+    assert!(waiting > 1_000 && closed > 100, "{waiting} {closed}");
 }
 
 /// The only known reason for a changed plan without an event: a need is over before its

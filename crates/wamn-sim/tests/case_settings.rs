@@ -2,7 +2,7 @@
 
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use sim_core::registry::{Mode, Place, SETTINGS, ValueType};
+use sim_core::registry::{ChoiceValue, Mode, Place, SETTINGS, ValueType};
 use sim_core::settings::{Condition, STORED_DATA};
 use wamn_sim::parse_settings;
 
@@ -433,6 +433,29 @@ fn the_reader_has_the_limits_of_the_settings_list() {
         }
     }
     assert!(tested > 40, "{tested} limits");
+}
+
+#[test]
+fn the_reader_accepts_each_choice_of_the_settings_list() {
+    let mut accepted = Vec::new();
+    for setting in SETTINGS {
+        for choice in setting.choices.into_iter().flatten() {
+            let value = match setting.modes.is_empty() {
+                true => json!(choice.value),
+                false => json!({"set": choice.value}),
+            };
+            let document = document_with(setting.place, setting.key, value.clone());
+            assert_eq!(rules(&document), [""; 0], "{} {value}", setting.key);
+            let mut document = small();
+            document["vary"] = json!([{
+                "place": setting.place, "setting": setting.key, "values": [value]
+            }]);
+            assert_eq!(rules(&document), [""; 0], "{} {value}", setting.key);
+            accepted.push((setting.key, choice.value));
+        }
+    }
+    let latest_start = ChoiceValue::Text("latest_start");
+    assert!(accepted.contains(&("priority_policy", latest_start)));
 }
 
 #[test]

@@ -113,6 +113,8 @@ The repository separates planning, database access, and migrations.
   A new posting locks the unit types with `lock_types` and checks its quantity with `posting_quantity`.
 - `crates/sched-core/` schedules operations and verifies results in memory.
   The due date of a late planned order is the last receipt date in time for its first need. Only `schedule::due_date` in `mrp-core` has this rule. The simulation calls it, and `advisory.rs` and `convert.rs` call `schedule::stored_due_date`.
+  `weekly_open_s` of a calendar comes from the normal week, never from the expanded intervals. Copy it if you cut or close a calendar. Otherwise days change the order of the rule `latest_start`.
+  Set `without_due_time` if `due_at` is only the end of the horizon.
   `src/explain.rs` and its submodules explain a finite schedule. They read the finished result and never change a decision. The rules for sales there and in `wamn-sched/src/extract/sales.rs` are those of `wamn-planning-api/src/read/summary.sql`. Change both together.
 - `crates/wamn-sched/` reads scheduling inputs, stores results and provides the `wamn-sched` command.
 - `crates/wamn-planning-api/` serves the planning data and actions as JSON over HTTP. It has no planning or scheduling logic.
@@ -125,6 +127,7 @@ The repository separates planning, database access, and migrations.
   A new result table needs a foreign key to `sim_run` with ON DELETE CASCADE and an index that starts with `sim_run_id`.
   Add a new simulation setting to `sim-core/src/settings.rs`, to the field list in `wamn-sim/src/settings.rs` and to the OpenAPI example.
   Also add it to the list in `sim-core/src/registry.rs`. That list has the label, the limits and the modes of each setting.
+  `DEFAULT_PRIORITY_RULE` in `settings.rs` is the only place for the default priority rule of a new run. `Policy::new` keeps the rule of an old run.
   A new item setting also needs its rule in `sim-core/src/item_settings.rs`. Such a rule changes only the inputs of the planner, never the costs or the factory.
   If a part of the input has no effect yet, add it to `wamn-sim/src/unbuilt.rs`, so that a run refuses it.
   Count the schedules of a policy only with `RunSettings::plans`, and its MRP runs with `RunSettings::mrp_runs`. The totals and the progress count schedules. A replan that nobody calculates goes to `Progress::skip_replans`, so that the speed leaves it out.

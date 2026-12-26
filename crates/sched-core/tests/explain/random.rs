@@ -37,7 +37,8 @@ fn plant(rng: &mut TestRng) -> (SchedulingSnapshot, Facts) {
             PriorityPolicy::DueDate,
             PriorityPolicy::PriorityDueDate,
             PriorityPolicy::CriticalRatio,
-        ][rng.random_range(0..3_usize)],
+            PriorityPolicy::LatestStart,
+        ][rng.random_range(0..4_usize)],
     );
     b.local_days(u32::try_from(DAYS).unwrap() + 4);
     for day in 0..DAYS {
@@ -60,6 +61,7 @@ fn plant(rng: &mut TestRng) -> (SchedulingSnapshot, Facts) {
             }
         }
         let calendar = b.calendar(name, &shifts);
+        b.normal_week(&calendar, rng.random_range(0..=604_800));
         resources.push(b.resource(name, &calendar));
     }
     let group = b.group("group", &resources[1..]);
@@ -152,6 +154,13 @@ fn plant(rng: &mut TestRng) -> (SchedulingSnapshot, Facts) {
         if rng.random_bool(0.2) {
             order.earliest_start_at = Some(SchedTime(rng.random_range(-1..DAYS) * 12 * HOUR));
         }
+        if rng.random_bool(0.2) {
+            order.due_at = s.config.horizon_end_at;
+            order.without_due_time = true;
+        } else if rng.random_bool(0.1) {
+            // A due time after the end of the schedule.
+            order.due_at = SchedTime((DAYS + 2) * 24 * HOUR);
+        }
     }
     for transfer in &s.transfers {
         facts.goods_processing.insert(
@@ -239,10 +248,15 @@ impl<'a> Plain<'a> {
         }
     }
 
+    /// Returns the due time. An order without one comes after all others.
     fn due_at(&self, index: usize) -> SchedTime {
         let id = &self.r.operations[index].op_key.order_ref;
-        let order = self.s.orders.iter().find(|o| o.order_ref == *id);
-        order.unwrap().due_at
+        let order = self.s.orders.iter().find(|o| o.order_ref == *id).unwrap();
+        if order.without_due_time {
+            SchedTime(i64::MAX)
+        } else {
+            order.due_at
+        }
     }
 
     fn days(&self, site: &ExtKey) -> &[SiteWorkingDay] {

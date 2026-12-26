@@ -365,6 +365,7 @@ pub enum PriorityPolicy {
     DueDate,
     PriorityDueDate,
     CriticalRatio,
+    LatestStart,
     SetupAwareDueDate { lookahead_s: u64 },
 }
 
@@ -415,6 +416,7 @@ pub enum LoadTarget {
 pub struct PreExpandedCalendar {
     pub calendar_id: ExtKey,
     pub intervals: Vec<TimeInterval>, // sorted, non-overlapping, end_at > start_at, within [0, horizon_end_at]
+    pub weekly_open_s: u32, // open seconds of the normal week without exceptions, at most 604800, serde default 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -546,6 +548,7 @@ pub struct SchedOrder {
     pub priority: i32,
     pub earliest_start_at: Option<SchedTime>,
     pub due_at: SchedTime,
+    pub without_due_time: bool, // due_at is only the end of the horizon, serde default false
     pub operations: Vec<SchedOperation>,
 }
 
@@ -833,6 +836,16 @@ Canonical output ordering:
 
      * `CriticalRatio`: `order.due_at` divided by the work left. The work left is the setup plus run seconds of this op and of all later ops of the same order. A `Group` primary uses its first member by `durable_key` for this sum. The sum stops at `u64::MAX`. The ratio is computed once before the first pick. Two ratios are compared by exact `i128` cross-multiplication.
 
+     * `LatestStart`: `order.due_at` minus the elapsed time of this op and of all later ops of the same order.
+
+       * The elapsed time of an op is `ceil((setup + run) * 604800 / weekly_open_s)` on the fastest station that its primary allows. It is rounded once for each op. A station with `weekly_open_s = 0`, or one that cannot hold the run, does not count. If no other station is left, use the setup plus run seconds without stretching. For a group, these are the seconds of its first member by `durable_key`. The sum stops at `u64::MAX`, and the subtraction uses `i128`.
+
+       * Orders with `without_due_time` come after all orders with a due time. Between two of them, the one with more work left comes first. No other policy reads this field.
+
+       * The start of the schedule is not in the difference between two of these values. So days that pass never change the order of two waiting ops. Only another quantity, due time, route, station or shift calendar does. Among late orders with the same due time, the one with more work left comes first. `CriticalRatio` does neither.
+
+       * Wait, move and queue time are not in the value. A running operation is not in the snapshot. If a later op runs while an earlier op of its order still has work, the value of the earlier op leaves out this work. Its rank then changes when that execution starts or ends. `CriticalRatio` has the same limit.
+
      * Equal keys of every policy are decided by `order.due_at`, then by `op_sort_key`.
 
      * `SetupAwareDueDate { lookahead_s }` arrives in Milestone 4.
@@ -932,7 +945,7 @@ A snapshot without transfers gives the same result as before transfers existed.
 
 > **Base Schema Note:** Targets `wamn_schema_v0_101.md` + `0002_wamn_mrp.sql`. On `mrp-poc`, Milestone 3 adds a stand-in migration for `employee`, `equipment`, `production_execution`, and `production_execution_operation`. Closed engine enums use `text CHECK`. Restrictive foreign keys and a `BEFORE UPDATE` transition trigger on `sched_run` protect the results. Output guards run once per insert statement and once per row on updates and deletes. The extractor rounds `run_rate` down to 6 decimal places (§3.2).
 
-`sched_run.priority_policy` and `--priority-policy` use `due_date`, `priority_due_date`, `critical_ratio` and `setup_aware_due_date`. The command defaults to `due_date`. Only `setup_aware_due_date` accepts and requires `--lookahead-s`.
+`sched_run.priority_policy` and `--priority-policy` use `due_date`, `priority_due_date`, `critical_ratio`, `latest_start` and `setup_aware_due_date`. The command and the API default to `due_date`. Only `setup_aware_due_date` accepts and requires `--lookahead-s`.
 
 Migration 0001 creates the following four tables as core data.
 Work centers can share calendars. A work center is open when any of its active calendars is open.
@@ -1199,12 +1212,13 @@ CREATE TABLE sched_planning_control (
 ### Orders and results
 
 The extractor expands shift calendars from `snapshot_at`.
+It calculates `weekly_open_s` from the shift windows of one normal week on the wall clock, cut to whole seconds. Exceptions and clock changes do not count. MRP uses the same query for its hours in a week. Never calculate the value from the expanded intervals, because they change with the start of the schedule.
 
 The results transaction writes one `sched_order` row for each snapshot order and each ejected order. The row stores the source key and the values from extraction. The `qty` column holds `SchedOrder.quantity`. The same insert and row guards protect orders and the other results once the run finishes.
 
 An ejected advisory order without an active BOM operation gets an order row and one `invalid_data` message per fault. It gets no operation row. The extractor skips a work order with no operations left to schedule.
 
-For a work order, the extractor takes `due_at` from `required_completion_at` and leaves `earliest_start_at` null. A null `required_completion_at` gives `due_at = horizon_end_at`. If the extractor cannot decode `required_completion_at`, it reports an order failure and uses the same fallback for the ejected order. It ignores `planned_end_at`, which is a result of planning and not a requirement.
+For a work order, the extractor takes `due_at` from `required_completion_at` and leaves `earliest_start_at` null. A null `required_completion_at` gives `due_at = horizon_end_at` and `without_due_time = true`. If the extractor cannot decode `required_completion_at`, it reports an order failure and uses the same fallback for the ejected order. It ignores `planned_end_at`, which is a result of planning and not a requirement.
 
 For firm planned orders and planned orders, the due date is the earlier of these two dates:
 
@@ -1447,7 +1461,7 @@ CREATE INDEX sched_exception_message_transfer_idx
 | ----- | ----- | ----- |
 | Pre-expanded UTC intervals, single-round durations, unified precedence DAG (`WallSeconds` + `WorkingDays` forward & inverse), `PastDueStart`, `PredecessorUnscheduled`, `setup_interruptible` (`true`/`false`), `run_interruptible` (`true`/`false`), `MaterialConstraintMode::{Off, On}` | Infinite | **Milestone 1** |
 | `CapacityMode::Infinite` (Forward & Two-Pass Backward CRP, `latest_finish_at`, `late_s`, `Specific` & `Group` load buckets with empty capabilities, `verify_schedule` Infinite checks) | Infinite | **Milestone 1** |
-| `CapacityMode::Finite` (Forward, 1 primary requirement/op: `Specific`, or `Group` with `required_capabilities.is_empty()`, calendar-gap-only splitting, `DueDate` / `PriorityDueDate` / `CriticalRatio`, `MaterialConstraintMode::{Off, On}` in Finite, baseline root-cause attribution, `verify_schedule` Finite checks) | Infinite & Finite | **Milestone 2** |
+| `CapacityMode::Finite` (Forward, 1 primary requirement/op: `Specific`, or `Group` with `required_capabilities.is_empty()`, calendar-gap-only splitting, `DueDate` / `PriorityDueDate` / `CriticalRatio` / `LatestStart`, `MaterialConstraintMode::{Off, On}` in Finite, baseline root-cause attribution, `verify_schedule` Finite checks) | Infinite & Finite | **Milestone 2** |
 | PostgreSQL persistence, PG `AT TIME ZONE` shift/DST extractor | Infinite & Finite | **Milestone 3** |
 | `SetupMatrix` (`SetupFrom::{Family, NoPriorSetup, Any}`), `initial_setup_families`, `SetupAwareDueDate` | Finite | **Milestone 4** |
 | Secondary requirements (`reqs.len() > 1`, `SetupOnly` / `RunOnly` / `SetupAndRun`), `Capability` + `ResourceCapabilityWindow`s (`!required_capabilities.is_empty()`), `AnyQualifiedPerSegment` | Infinite & Finite | **Milestone 5** |
@@ -1506,6 +1520,8 @@ CREATE INDEX sched_exception_message_transfer_idx
   22. Give two assemblies identical component orders due on the same day with `split_index = 1`. Use one machine. Check that each assembly and its component keep the same start and end times after firming both orders and again after swapping only the firm planned order IDs.
 
   23. Check that both resources in the example in §3.4 have distinct keys and can enter the same snapshot. Include group codes with a backslash. Put a slash in the item number of one advisory order and in the pool number of another so that joining the parts without escaping would give the same text. Each order starts its own sequence of occurrences.
+
+  24. Two jobs wait for one station with 80 open hours in the week. One has 200 hours and is due on day 40, the other one has 20 hours and is due on day 30. Schedule them on each of 30 days. With `LatestStart` the long job goes first on every day. With `CriticalRatio` the order changes on day 29, and with `DueDate` the short job goes first on every day. Repeat it with exceptions of the calendar, with random plants, in the database on days 0 and 29, and in the simulation with repairs of the station. An order without a due time stays after a dated one on each day.
 
 ### Release dates and material scope
 

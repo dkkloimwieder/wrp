@@ -388,6 +388,7 @@ impl Scheduling {
             "due_date" => Ok(PriorityPolicy::DueDate),
             "priority_due_date" => Ok(PriorityPolicy::PriorityDueDate),
             "critical_ratio" => Ok(PriorityPolicy::CriticalRatio),
+            "latest_start" => Ok(PriorityPolicy::LatestStart),
             _ => Err(invalid("Unknown priority_policy.")),
         }
     }

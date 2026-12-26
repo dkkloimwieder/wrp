@@ -25,7 +25,8 @@ use sim_core::ids::{NeedKey, PegSupply, PurchaseId, SupplyKey, WorkRef};
 use sim_core::input::StartData;
 use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
 use sim_core::settings::{
-    ByGroup, Change, CombineDays, ItemSettings, PlanningChoice, Policy, Range, RunSettings,
+    ByGroup, Change, CombineDays, ItemSettings, PlanningChoice, Policy, PriorityRule, Range,
+    RunSettings,
 };
 use sim_core::world::{QueuedOperation, World};
 use sqlx::PgPool;
@@ -487,6 +488,9 @@ async fn row_23_the_first_plan_equals_the_runs_on_the_database(pool: PgPool) -> 
         }
         policy.plan_capacity = Some(index >= 4);
         policy.capacity_buffer_days = Some(2);
+        if index % 2 == 1 {
+            policy.priority_policy = PriorityRule::LatestStart;
+        }
         if index == 5 {
             policy.combine_days = Some(CombineDays::Days(9));
         }
@@ -708,6 +712,7 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
         .await?;
     let mut settings = settings(20, &["base", "order"]);
     settings.policies[1].material_scope = MaterialScope::Order;
+    settings.policies[1].priority_policy = PriorityRule::LatestStart;
     for policy in &mut settings.policies {
         policy.plan_capacity = Some(true);
         // As in the database, the schedule also has the planned orders.

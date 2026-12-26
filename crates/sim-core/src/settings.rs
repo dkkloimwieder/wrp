@@ -55,6 +55,12 @@ pub const MAX_CASES: usize = 50;
 pub const DEFAULT_RELEASE_DAYS: u32 = 7;
 /// Days between two schedules of a new run that names none.
 pub const DEFAULT_SCHEDULE_DAYS: u32 = 1;
+/// Priority rule of a new run that names none.
+///
+/// Change only this line for another default. The input, the settings list and the API
+/// document read it. A stored run always names its rule, and [Policy::new] keeps the rule of
+/// an old run.
+pub const DEFAULT_PRIORITY_RULE: PriorityRule = PriorityRule::DueDate;
 /// Most characters of a name of a policy or a condition. Two long labels fit.
 const MAX_NAME: usize = 200;
 
@@ -165,7 +171,7 @@ pub struct Policy {
     #[serde(default)]
     pub material_scope: MaterialScope,
     /// Order in which the scheduler places work.
-    #[serde(default)]
+    #[serde(default = "default_priority_rule")]
     pub priority_policy: PriorityRule,
     /// Forecast that MRP uses.
     #[serde(default = "default_scenario")]
@@ -190,6 +196,10 @@ fn default_extra_days() -> u32 {
 // The default of a normal MRP run.
 fn default_display_horizon() -> u32 {
     180
+}
+
+fn default_priority_rule() -> PriorityRule {
+    DEFAULT_PRIORITY_RULE
 }
 
 fn default_scenario() -> String {
@@ -218,6 +228,21 @@ pub enum PriorityRule {
     PriorityDueDate,
     /// Lowest critical ratio first.
     CriticalRatio,
+    /// Earliest latest start first, see [PriorityPolicy::LatestStart].
+    LatestStart,
+}
+
+impl PriorityRule {
+    /// Returns the name of the rule in JSON.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::DueDate => "due_date",
+            Self::PriorityDueDate => "priority_due_date",
+            Self::CriticalRatio => "critical_ratio",
+            Self::LatestStart => "latest_start",
+        }
+    }
 }
 
 impl From<PriorityRule> for PriorityPolicy {
@@ -226,6 +251,7 @@ impl From<PriorityRule> for PriorityPolicy {
             PriorityRule::DueDate => Self::DueDate,
             PriorityRule::PriorityDueDate => Self::PriorityDueDate,
             PriorityRule::CriticalRatio => Self::CriticalRatio,
+            PriorityRule::LatestStart => Self::LatestStart,
         }
     }
 }
