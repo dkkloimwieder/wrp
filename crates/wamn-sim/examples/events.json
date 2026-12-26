@@ -1,5 +1,5 @@
 {
-  "note": "The numbers are invented. Random events with 20 trials for each policy.",
+  "note": "The numbers are invented. Random events with 20 trials for each policy. The policy no planned loss shows the effect of the three item settings.",
   "start_date": "2026-01-05",
   "warm_up_days": 180,
   "days": 120,
@@ -9,6 +9,7 @@
     {
       "name": "base",
       "replan_days": 1,
+      "allow_short_production": true,
       "display_horizon_days": 180,
       "combine_days": 7,
       "plan_capacity": true,
@@ -16,12 +17,17 @@
       "capacity_buffer_days": 0,
       "max_days_early": 0,
       "material_scope": "operation",
-      "priority_policy": "due_date",
-      "forecast_scenario": "baseline"
+      "forecast_scenario": "baseline",
+      "item_settings": {
+        "planned_yield_pct": {"set": "99"},
+        "scrap_allowance_pct": {"set": "2"},
+        "order_early_days": {"purchased": {"set": 5}}
+      }
     },
     {
       "name": "combine 30 days",
       "replan_days": 1,
+      "allow_short_production": true,
       "display_horizon_days": 180,
       "combine_days": 30,
       "plan_capacity": true,
@@ -29,7 +35,24 @@
       "capacity_buffer_days": 0,
       "max_days_early": 0,
       "material_scope": "operation",
-      "priority_policy": "due_date",
+      "forecast_scenario": "baseline",
+      "item_settings": {
+        "planned_yield_pct": {"set": "99"},
+        "scrap_allowance_pct": {"set": "2"},
+        "order_early_days": {"purchased": {"set": 5}}
+      }
+    },
+    {
+      "name": "no planned loss",
+      "replan_days": 1,
+      "allow_short_production": true,
+      "display_horizon_days": 180,
+      "combine_days": 7,
+      "plan_capacity": true,
+      "capacity_limit_pct": "90",
+      "capacity_buffer_days": 0,
+      "max_days_early": 0,
+      "material_scope": "operation",
       "forecast_scenario": "baseline"
     }
   ],
@@ -37,7 +60,7 @@
     "setup_time_pct": [{"low": "-20", "high": "50"}],
     "run_time_pct": [{"low": "-10", "high": "25"}],
     "part_use_pct": [{"low": "0", "high": "4"}],
-    "assembly_scrap_pct": [{"low": "0", "high": "10"}],
+    "assembly_scrap_pct": [{"low": "0", "high": "2"}],
     "late_purchases": [
       {"percent": "20", "days": {"low": "1", "high": "15"}, "distribution": "long_tail"}
     ],

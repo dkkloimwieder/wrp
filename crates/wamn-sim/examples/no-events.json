@@ -1,5 +1,5 @@
 {
-  "note": "The numbers are invented. No random events, so one trial is enough.",
+  "note": "The numbers are invented. No random events, so one trial is enough. The base policy of events.json also plans a loss.",
   "start_date": "2026-01-05",
   "warm_up_days": 180,
   "days": 120,
@@ -9,6 +9,7 @@
     {
       "name": "base",
       "replan_days": 1,
+      "allow_short_production": true,
       "display_horizon_days": 180,
       "combine_days": 7,
       "plan_capacity": true,
@@ -16,12 +17,12 @@
       "capacity_buffer_days": 0,
       "max_days_early": 0,
       "material_scope": "operation",
-      "priority_policy": "due_date",
       "forecast_scenario": "baseline"
     },
     {
       "name": "combine 30 days",
       "replan_days": 1,
+      "allow_short_production": true,
       "display_horizon_days": 180,
       "combine_days": 30,
       "plan_capacity": true,
@@ -29,7 +30,6 @@
       "capacity_buffer_days": 0,
       "max_days_early": 0,
       "material_scope": "operation",
-      "priority_policy": "due_date",
       "forecast_scenario": "baseline"
     }
   ]

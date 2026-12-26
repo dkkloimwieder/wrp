@@ -589,6 +589,36 @@ async fn end_revisions(pool: &PgPool, end: i32) -> sqlx::Result<()> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn the_example_with_events_plans_a_loss_in_two_policies(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let settings: Value = serde_json::from_str(include_str!("../examples/events.json"))?;
+    let answer = check_settings(&pool, &settings).await?;
+    assert!(answer.can_start, "{:?}", answer.errors);
+    let cases = answer.cases.as_ref().ok_or("cases")?;
+    assert_eq!(cases.len(), 3);
+    for case in cases {
+        assert_eq!(case.error_message, None);
+    }
+    let changed = |case: usize| -> Vec<(&str, bool)> {
+        // Purchased items have no planned yield and no BOM.
+        let rows = cases[case].item_changes.iter().filter(|row| row.items > 0);
+        let mut rows: Vec<_> = rows.map(|row| (row.setting, row.changed > 0)).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    };
+    let all = [
+        ("order_early_days", true),
+        ("planned_yield_pct", true),
+        ("scrap_allowance_pct", true),
+    ];
+    assert_eq!((changed(0), changed(1)), (all.to_vec(), all.to_vec()));
+    assert_eq!(changed(2), []);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn a_horizon_that_the_data_does_not_cover_fails_only_its_policy(pool: PgPool) -> TestResult {
     let f = Factory::new(&pool, "UTC").await?;
     f.demand().await?;

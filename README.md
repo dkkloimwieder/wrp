@@ -341,7 +341,7 @@ Use `--fail-fast` to stop at the first error in an order or a transfer. Configur
 | `critical_ratio` | The lowest ratio of the time until the due time to the work left |
 | `latest_start` | The earliest latest start: the due time minus the remaining work, counted in the normal opening hours |
 
-With `latest_start`, a job with much work left goes before a small job with an earlier due time. Days that pass do not change the order of waiting jobs. With `critical_ratio` they can.
+With `latest_start`, a job with much work left can go before a small job with an earlier due time. Days that pass do not change the order of waiting jobs. With `critical_ratio` they can.
 A work order without `required_completion_at` comes after all dated work with `latest_start`.
 Finite capacity refuses the rule `setup_aware_due_date`. Infinite capacity accepts each rule, but no rule has an effect there.
 
@@ -390,9 +390,14 @@ The command reads `DATABASE_URL` or accepts `--database-url`.
 - `check --input FILE` checks the settings and the data without a start. It prints the policies, the number of MRP runs and schedules, and the expected time. If the simulation cannot start, the exit code is 1.
 - `delete RUN_ID...` deletes up to 100 completed, failed or canceled runs with all their results. If one of them is running or unknown, it deletes nothing.
 
-Two example files compare a window of 7 days with one of 30 days for combined needs.
-[no-events.json](crates/wamn-sim/examples/no-events.json) has one trial without random events.
-[events.json](crates/wamn-sim/examples/events.json) has 20 trials with station stops, late orders, scrap and other events. All numbers in both files are invented.
+There are two example files. All their numbers are invented.
+
+- [no-events.json](crates/wamn-sim/examples/no-events.json) has one trial without random events. Its two policies compare a window of 7 days with one of 30 days for combined needs.
+- [events.json](crates/wamn-sim/examples/events.json) has 20 trials with station stops, late orders, scrap and other events. It has the same two policies, but they also plan a loss: a yield of 99 percent, a scrap allowance of 2 percent and purchases 5 days early.
+  Its third policy `no planned loss` is the first one without these three values. It shows their effect.
+
+A policy can plan a yield or a scrap allowance only if the run has the event for it, so the first file has none of these values.
+The files name no priority rule, so they use the default of the simulation.
 
 ```bash
 cargo run --release -p wamn-sim -- run --input crates/wamn-sim/examples/no-events.json

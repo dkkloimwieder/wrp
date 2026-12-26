@@ -1,7 +1,7 @@
 //! The JSON document of a run and its faults.
 
 use serde_json::{Value, json};
-use sim_core::settings::{CombineDays, EventVariants};
+use sim_core::settings::{CombineDays, DEFAULT_PRIORITY_RULE, EventVariants, ItemSettings, Policy};
 use wamn_sim::{SimulationSettings, parse_settings, processors};
 
 fn faults(document: &Value) -> Vec<String> {
@@ -43,7 +43,7 @@ fn both_example_files_are_valid_and_say_that_their_numbers_are_invented() {
             "setup_time_pct": range("-20", "50"),
             "run_time_pct": range("-10", "25"),
             "part_use_pct": range("0", "4"),
-            "assembly_scrap_pct": range("0", "10"),
+            "assembly_scrap_pct": range("0", "2"),
             "late_purchases": late("20", "15"),
             "late_transfers": late("10", "5"),
             "station_stops": [{
@@ -52,8 +52,50 @@ fn both_example_files_are_valid_and_say_that_their_numbers_are_invented() {
             }]
         })
     );
-    // Only the events and the trials differ, so the two results can be compared.
-    assert_eq!(quiet.run.policies, random.run.policies);
+    // The planned loss is the mean of the scrap and of the part use.
+    let planned = json!({
+        "planned_yield_pct": {"set": "99"},
+        "scrap_allowance_pct": {"set": "2"},
+        "order_early_days": {"purchased": {"set": 5}}
+    });
+    let [base, combined, plain] = &random.run.policies[..] else {
+        unreachable!("the file has three policies");
+    };
+    for policy in [base, combined] {
+        let items = serde_json::to_value(&policy.item_settings).unwrap();
+        assert_eq!(items, planned, "{}", policy.name);
+    }
+    // The third policy shows the effect of the three values, so nothing else differs.
+    let without_items = |policy: &Policy| Policy {
+        item_settings: ItemSettings::default(),
+        ..policy.clone()
+    };
+    let renamed = Policy {
+        name: plain.name.clone(),
+        ..without_items(base)
+    };
+    assert_eq!((plain.name.as_str(), plain), ("no planned loss", &renamed));
+    // The other file has no events, so it cannot plan a loss. Only this, the events and the
+    // trials differ in the first two policies.
+    let expected = [without_items(base), without_items(combined)];
+    assert_eq!(quiet.run.policies, expected);
+}
+
+#[test]
+fn the_example_files_use_the_default_priority_rule() {
+    for text in [
+        include_str!("../examples/no-events.json"),
+        include_str!("../examples/events.json"),
+    ] {
+        let document: Value = serde_json::from_str(text).unwrap();
+        for policy in document["policies"].as_array().unwrap() {
+            assert_eq!(policy.get("priority_policy"), None, "{}", policy["name"]);
+        }
+        let settings = parse_settings(&document).unwrap();
+        for policy in settings.run.policies {
+            assert_eq!(policy.priority_policy, DEFAULT_PRIORITY_RULE);
+        }
+    }
 }
 
 #[test]

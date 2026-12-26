@@ -489,6 +489,7 @@ With `long_tail`, the first days are the most common ones and the last day is ra
 
 - Open hours of a stop come from the calendar of the station. An idle station stops too.
 - A stopped operation continues after the repair, without a new setup.
+- Choose the range of `assembly_scrap_pct` for the number of levels in the BOMs, because each level loses its share. After 20 levels with a mean of 5 percent, 36 percent of the units are left. With a mean of 1 percent, 82 percent are left. So the example file uses 0 to 2 percent.
 - Only bought parts have a random use. The loss of made parts is their own scrap. Made parts use the BOM quantity without the allowance.
 - For an item with whole units, the use is a whole number: the whole part, and one more unit with a probability equal to the fraction. 4.08 motors are 5 with a probability of 8 percent, and else 4.
 - The change 0 also draws. A job of 3 units with 0.5 brackets each uses 1 or 2 brackets. Without the event it takes its planned 2.
