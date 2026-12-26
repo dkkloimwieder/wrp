@@ -390,11 +390,12 @@ The command reads `DATABASE_URL` or accepts `--database-url`.
 - `check --input FILE` checks the settings and the data without a start. It prints the policies, the number of MRP runs and schedules, and the expected time. If the simulation cannot start, the exit code is 1.
 - `delete RUN_ID...` deletes up to 100 completed, failed or canceled runs with all their results. If one of them is running or unknown, it deletes nothing.
 
-There are two example files. All their numbers are invented.
+There are three example files. All their numbers are invented.
 
 - [no-events.json](crates/wamn-sim/examples/no-events.json) has one trial without random events. Its two policies compare a window of 7 days with one of 30 days for combined needs.
 - [events.json](crates/wamn-sim/examples/events.json) has 20 trials with station stops, late orders, scrap and other events. It has the same two policies, but they also plan a loss: a yield of 99 percent, a scrap allowance of 2 percent and purchases 5 days early.
   Its third policy `no planned loss` is the first one without these three values. It shows their effect.
+- [generated.json](crates/wamn-sim/examples/generated.json) makes its own sales orders and its own stock, so the database needs only a catalog. See [Generated orders and stock](#generated-orders-and-stock).
 
 A policy can plan a yield or a scrap allowance only if the run has the event for it, so the first file has none of these values.
 The files name no priority rule, so they use the default of the simulation.
@@ -409,8 +410,32 @@ It also refuses running production executions and a setup matrix. The message gi
 Other problems need the complete data, for example a missing price or an open purchase without a receipt date. They end the run as `failed` before its first trial. The message names at most ten records for each type of problem and gives the number of the others.
 Each item that MRP plans needs a valid source for every plan of the counted days, even without demand. If its last source ends before the last of these plans, the run fails in the same way.
 Warnings do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. `run` prints them at once, and `show` prints them with the results.
-Use a fresh database with the [demo catalog](#plan-and-schedule-10000-items) and sales for the counted days.
+Use a fresh database with the [demo catalog](#plan-and-schedule-10000-items) and sales for the counted days, or let the run generate its orders.
 Give the sales enough time after the warm-up, and choose a warm-up that is longer than the longest chain of lead times.
+
+#### Generated orders and stock
+
+A run can make its own sales orders and its own opening stock. It stores nothing in the tables of orders and stock.
+
+```json
+{"start_date": "2026-01-05", "start_preset": "steady", "orders_from": "generated",
+ "policies": [{"name": "base"}]}
+```
+
+| Setting | Values | Meaning |
+|---|---|---|
+| `orders_from` | `live`, `generated` | `generated` leaves out all orders and forecasts of the database. The default is `live`. |
+| `stock_from` | `live`, `generated`, `none` | The units on hand at the start. The default is `generated` with generated orders, otherwise `live`. |
+| `start_preset` | `steady`, `seasonal`, `demo` | Values for the complete start. A value that you write wins. |
+
+- `steady` gives the busiest work center a load of 80 percent, and each item has stock for its lead time and 2 to 10 days.
+- `seasonal` has a load of 70 percent with one peak, a low stock and no warm-up.
+- `demo` has 50 orders of 1 to 10 units.
+
+`generated_orders` and `generated_stock` change single values, for example `{"load_percent": 95}`. The [simulation document](docs/plan/wamn_sim_v0_1.md#generated-orders-and-stock) lists all of them.
+All policies, conditions and trials get the same orders and the same stock. The same settings and the same catalog give them again.
+`check` shows the load of the busiest work center, the lines in the counted days and the value of the stock.
+Open orders and expiring stock of the database do not prevent a run that leaves them out. A warning gives their number.
 
 Five settings of a policy decide how often the factory plans, when a planned work order becomes a real job and what follows a loss of units.
 They exist only in the simulation. The MRP and scheduler commands and the system settings do not have them.
@@ -1004,7 +1029,9 @@ curl -fsS "$api/simulation?status=completed&limit=10" | jq '.simulations'
 ```
 
 - `POST /api/simulation/check` takes the same body and starts nothing. It answers with all faults, the problems of the data, the policies, the number of MRP runs (`mrp_runs`), the number of schedules (`replans`) and the expected time.
-- `GET /api/simulation/setting` lists every setting with its label, limits and default.
+- `orders`, `forecasts` and `stock` of the check describe the start. `orders.load` has the load of each work center. The numbers are null while an error prevents them.
+- `GET /api/simulation/setting` lists every setting with its label, limits and default. `presets` has the values of each [preset](#generated-orders-and-stock).
+- The answer of a start, the list and the detail have `orders_from`, `stock_from` and `start_preset`. `start_from_default` in the detail has the settings of the start that follow another setting. Leave them out of a copy, so that they follow it again.
 - `item_changes` in the check (`cases[]`) and in the detail (`policies[].results[]`) has what the item settings of a policy changed.
 - Wrong settings give HTTP 422. The answer lists all of them, each with its field, for example `policies[1].capacity_limit_pct`.
 - Data that a simulation cannot start with also gives HTTP 422, with a code and the number of rows. The service finds other problems of the data later, because they need the complete data. The run then ends as `failed`, and `error_message` is one line of text. It names at most ten records for each type of problem and gives the number of the others. Some problems appear only after you correct the first ones, for example a station that never opens or an error of MRP or the scheduler.
@@ -1168,6 +1195,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0020](migrations/0020_whole_units.sql) adds `whole_units` to `unit_of_measure_type` and the function `open_need`, which rounds the open need of a job.
 - [0021](migrations/0021_scrap.sql) adds `scrapped_quantity` to work orders and their operations and `scrapped_value` and `reduced_orders` to `sim_result`. The function `open_part_need` gives the open need of a job after a loss.
 - [0022](migrations/0022_saved_stopped.sql) adds `saved_stopped` to `sched_run`.
+- [0023](migrations/0023_simulation_order_numbers.sql) adds the numbers of generated sales orders to `sim_line_result`.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

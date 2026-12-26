@@ -211,6 +211,10 @@ The repository separates planning, database access, and migrations.
 - `crates/wamn-sim/src/generate/` makes the generated orders and the generated opening stock of a simulation. Only `catalog.rs` reads the database. All other modules are pure.
   `profile.rs` has the average demand. `orders.rs` and `stock.rs` read the profile and never the rows of each other, and each one draws with its own seed and name.
   `POST /api/demo/demand` uses the same choice of items and the same draw. Do not change the order of the draws. Fixed digests in the tests show each change.
+  `given.rs` turns the settings of a run into the rows of an extraction, and `start_choice.rs` fills the values of a preset. The start draws the orders before it stores the run, and the calculation draws them again.
+  A new generator needs an entry in `GENERATORS` of `sim-core/src/settings/start.rs`, its own place in the registry, a value in each preset and its own name for the draw. It must not change the rows of the others.
+  `wamn_mrp::Rows` replaces stored rows in an extraction. Only the simulation uses it, and its default is the stored rows. If a new query reads orders or stock, check it against `Rows`.
+  `tests/generated.rs` runs generated rows and the same rows in the tables. Both results must stay equal.
 - `crates/wamn-sim/src/start.rs` reads and checks the start data of a simulation. `crates/sim-core/src/planner.rs` gives both planners the state of the simulated factory.
   Do not repeat a rule of `wamn-mrp` or `wamn-sched` there. Move such a rule to `mrp-core` or `sched-core`. The `row_23` and `row_24` tests compare both paths.
   `crates/wamn-sim/src/problems.rs` has the texts for data that prevents a run. Keep each message on one line, because the API shows only the first line of `error_message`.
@@ -245,6 +249,7 @@ The repository separates planning, database access, and migrations.
   Use `open_part_need` for each open need of a job line, not `open_need`. Give its argument `scrapped_before` as a plain column from a `LATERAL` part with `OFFSET 0`. Otherwise PostgreSQL calls it for each line.
   `start_qty` never changes. The units in work are `start_qty - scrapped_quantity`.
 - `migrations/0022_saved_stopped.sql` adds `saved_stopped` to `sched_run`. It is true if the limit of the explanation left some large holders without saved values.
+- `migrations/0023_simulation_order_numbers.sql` adds the numbers of the order and of the line to `sim_line_result`. They are null for an order of the database.
 
 ### Scheduling milestone 3
 

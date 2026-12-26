@@ -64,6 +64,11 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | `trials` | 1 to 1000 | 1 |
 | `seed` | 0 to 9007199254740991 | 0 |
 | `threads` | from 1 to the number of processors | number of processors |
+| `start_preset` | `steady`, `seasonal`, `demo`. Only with generated orders, see below | `steady` with generated orders |
+| `orders_from` | `live`, `generated` | `live` |
+| `stock_from` | `live`, `generated`, `none` | `generated` with generated orders, otherwise `live` |
+| `generated_orders` | object, only with `orders_from` `generated` | the values of the preset |
+| `generated_stock` | object, only with `stock_from` `generated` | the values of the preset, or of `steady` without generated orders |
 | `stock_items` | list of at most 100 different item numbers. Their stock history comes first, see section 10. | empty |
 | `policies` | 1 to 50 | required |
 | `conditions` | list of entries with a name, see below | one condition with the stored data |
@@ -106,6 +111,53 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
   A later change of the system settings has no effect on the run.
 - If the planning time zone changes between the start and the read of the start data, the run fails.
 
+### Generated orders and stock
+
+A run can make its own sales orders and its own opening stock. Then the database needs only a catalog with costs.
+`orders_from` decides about every order. With generated orders, the run leaves out all sales, forecasts, purchases, work orders, transfers and firm planned orders of the database.
+`stock_from` decides only about the units on hand. Each pair of the two choices is possible. A reservation connects live units with live needs, so it is part of no generated choice.
+All policies, conditions and trials have the same orders and the same stock. Nothing goes to the tables of the real system.
+
+`start_preset` fills each value that the settings leave out. A written value wins. The run stores all values, so a later change of a preset does not change a copy.
+
+| Value | Meaning |
+| --- | --- |
+| `steady` | 500 orders for each site and up to 500 items. The busiest work center has a load of 80 percent. |
+| `seasonal` | 250 orders for each site and up to 250 items, a load of 70 percent and one peak of 160 percent. The stock is low, and the warm-up has 0 days. |
+| `demo` | 50 orders for each site, 5 items and 1 to 10 units for each line |
+
+| Field of `generated_orders` | Values | `steady`, `seasonal`, `demo` |
+| --- | --- | --- |
+| `site` | number of a site, or null for all sites | null |
+| `orders` | 1 to 100000 for each site | 500, 250, 50 |
+| `lines_per_order` | 1 to 1000, at most `items` | 1 |
+| `items` | 1 to 100000 for each site. A site with fewer items sells all of them. | 500, 250, 5 |
+| `min_levels` | 1 to 1000 levels of the BOM | 1 |
+| `load_percent` | 1 to 200. Not together with `min_qty` or `max_qty`. | 80, 70, none |
+| `peak_percent` | 100 to 500 percent of the average demand at the top. Only with a load. | 100, 160, none |
+| `peak_day` | 0 to `sales_days` - 1, counted from the first counted day. Only with a peak above 100. | the middle |
+| `peak_length_days` | 7 to 3650. Only with a peak above 100. | 42 |
+| `quantity_variation_percent` | 0 to 100. Only with a load. | 20, 20, none |
+| `top_items_percent` | 20 to 95 percent of the volume for a fifth of the items. Only with a load. | 60, 60, none |
+| `min_qty`, `max_qty` | 1 to 999999999999 sales units | none, none, 1 and 10 |
+| `min_days` | 0 to 3650 days from the start to the first sale | 0 with generated stock, otherwise `warm_up_days` |
+| `sales_days` | 1 to 4382 days for the orders | `days` |
+| `seed` | 0 to 9007199254740991 | 1 |
+
+| Field of `generated_stock` | Values | `steady`, `seasonal`, `demo` |
+| --- | --- | --- |
+| `cover_lead_time` | true, false | true |
+| `min_cover_days`, `max_cover_days` | 0 to 3650 | 2 and 10 |
+| `min_stock_percent`, `max_stock_percent` | 0 to 1000 | 100 and 100, 30 and 60, 100 and 100 |
+| `empty_items_percent` | 0 to 100 | 0, 10, 0 |
+| `seed` | 0 to 9007199254740991 | 1 |
+
+- The three seeds are separate. The seed of the run changes only the events.
+- With generated orders, each policy must have the scenario `baseline`, because there is no forecast.
+- `vary` does not accept these fields.
+- A run from before these choices has none of them. It used the rows of the database.
+- The value `data_set` for an uploaded set of rows has its own refusal until it is built.
+
 ### Conditions
 
 A policy contains only our own decisions. A condition is the world outside of them. Each policy runs in each condition.
@@ -147,6 +199,7 @@ A policy contains only our own decisions. A condition is the world outside of th
 - Policies * conditions * combinations of the event variants is at most 50.
 - If a change has no effect, the run has a warning. An example is a transfer time in a catalog without a transfer source.
 - If `sales_known_days` hides a sale and a policy has no forecast that its plans can use, the run has a warning too. MRP then orders too late for each lead time that is longer than the notice.
+- `sales_qty` and `sales_known_days` also change generated orders. Generated orders have no forecast, so a hidden generated sale always gives this warning.
 
 ### Several values of one setting
 
@@ -249,12 +302,28 @@ The longest chain is the number of calendar days from the start date until an or
 - If `warm_up_days` is omitted, the start reads the item data and uses the longest chain, but at least 120 days. The run stores the number and never changes it.
 - With several conditions, the slowest one decides, because all of them have the same days.
 - If `warm_up_days` is below the chain or below 120, the run has a warning.
+- With generated orders, the chosen items count as sold items.
+
+A run has at most one warning about the warm-up. With a generated stock, the first line that fits decides.
+The stock is low if `max_stock_percent` is below 100 or `empty_items_percent` is above 0.
+The longest lead time is the one of a single item that the sales need, in the slowest condition.
+
+| Case | Text of the warning |
+| --- | --- |
+| Low stock, and the warm-up is shorter than the longest lead time | The counted days begin while the low stock has an effect. |
+| Low stock, and the warm-up is not shorter | The counted days show almost nothing of the low stock. |
+| The warm-up is below the chain or below 120 | The present warning |
+| The stock of an item covers more days than the warm-up | The stock can still change the counted days. |
 
 ### Check without a start
 
 `wamn-sim check --input FILE` and `POST /api/simulation/check` show the effect of a start. They store nothing, need no lock and also work during a run.
 The answer has all faults, all problems of the data, the policies and conditions, the number of replans, the warnings and the expected time.
 It cannot find an error that only a later plan has.
+
+The answer also describes the orders, the forecasts and the stock of the run.
+The orders have their number, the number of the lines in each part of the run, the first and the last date, and the load of each work center. This load is the need of all sold units and their parts, with one setup for each order period of an item, divided by the normal open hours.
+The stock has the number of the items with units, its value and the number of items that the sales need, but that have no unit.
 
 The expected time is the number of replans until the last counted day, multiplied by the time for each replan. This time comes from the last completed run of the same program version. It counts only the replans that this run really calculated. Extra days can add time. The answer names this run and its threads. It has no time without such a run, and another catalog makes the time wrong.
 
@@ -275,6 +344,8 @@ The factory data has the list of items with whole units and the list of items th
 
 The simulation accepts stock, open purchases, open sales, forecasts and the catalog.
 If the database has one of these rows, the run does not start. The message gives the number of rows.
+Only the rows that the run uses count. `expiring_stock` counts only with live stock, and `setup_matrix` counts always. All other codes of this table count only with live orders.
+One warning gives the number of the rows of each type that the run leaves out.
 The system setting `max_plan_rows` has no effect here, because a simulation writes no rows of a plan.
 
 | Code | Rows |
@@ -308,6 +379,33 @@ Some facts look wrong but do not stop the run. For example, the last source of a
 
 `cost-core` calculates the standard cost once in memory, for every source on the start date.
 All policies and trials use it. The run does not read `item_standard_cost`.
+
+### Generated orders
+
+`wamn-sim` draws the orders before it admits the run, so a setting that the catalog cannot give is a fault of the settings. The calculation draws the same orders again in its own transaction.
+
+- An item can have a generated sale if it has a planning policy, an active make or transfer source with a complete BOM and a valid sales unit. Items that no BOM of the site uses come first.
+- The main part has the orders of the settings, on the working days of the site. It starts on the first counted day, or on the first day with a sale if this is later. The parts before and after it repeat the draw with other seeds, so the last plan still sees sales until its horizon. At most 100,000 lines are possible.
+- With `load_percent`, the average demand is as large as possible, but no work center has more than this percent of its normal open hours. Setups count with one lot for each order period of an item. Only the busiest work center of all sites reaches the target. A line has at least one unit.
+- With a peak, `load_percent` stays the average of the main part. The peak appears one time in the complete run.
+- A line belongs to the default demand pool. Its ID comes from its number, its item, its date and its quantity. So the same settings with the same catalog give the same IDs.
+- The number of an order is `SIM-{site}-{n}`, and a line adds its own number. An order before the main part has an E before the number.
+
+### Generated stock
+
+The stock takes the place of the open orders that a running factory has.
+
+```text
+units = average need of a day * (lead time of the item + a number of days from min_cover_days to max_cover_days)
+stock = (units + stored safety stock) * a percent from min_stock_percent to max_stock_percent
+```
+
+- The average need contains the need of the parts at all levels, over the preferred source of each item. For generated orders, it comes from the settings and not from the drawn lines. For live orders, it is the average of the open sales that are due in the simulated days.
+- The stock covers at most the need of all days with sales. A forecast has no part in it.
+- An item with whole units gets a whole number. The rest is the probability of one more unit. So a part with a small need can start without a unit.
+- An item that nobody needs gets only its safety stock. Phantoms, items that MRP does not plan and the needs of other demand pools get nothing.
+- The stock has no lot and no expiration date. It has the standard cost.
+- All cases start with the same stock. A policy, a condition and the seed of the run change nothing in it.
 
 ## 4. The loop
 
@@ -787,6 +885,7 @@ Storage rounds each value half-up to six places. The sum of rounded values can d
 A condition is one entry of the world outside of a policy, for example a slower supplier. Each row of the seven result tables has the number of its condition. A run without conditions and without several variants of an event has one condition, with the number 1 and the name `stored data`.
 All result tables are empty until the run is completed. Then nobody can change their rows or the row of the run. The delete of the run also deletes them.
 `sim_line_result` has the IDs of the sales line, the order and the customer without a foreign key. So a planner can delete sales data after the run.
+For a generated order, it also has the numbers of the order and of the line, because no other table has them. For an order of the database they are null, because its number can change.
 A failed case has a row only in `sim_case`.
 A completed run without rows in `sim_case` is older than this table. It has one condition with the stored data, and all its cases are completed.
 
@@ -795,8 +894,11 @@ A completed run without rows in `sim_case` is older than this table. It has one 
 - `condition_matrix` has every combination of the conditions with the event variants. Each entry has its name, the number of its condition and the number of each variant. The conditions of the results have the order of this list.
 - `generated_from` has what the user wrote before `vary` made more entries. It is null without `vary`.
 - `timezone`, `counted_from` and `end_date` are results of the start.
+- `start_from_default` has the paths of the settings of the start that the user left out and whose default follows another setting, for example `generated_orders.min_days`.
+- `data_sets` is an empty list until data sets are built.
 
 `sim_run.start_data` has one checksum for each of four parts of the data: `catalog`, `stock`, `purchases` and `sales`. Two runs with equal checksums started with the same data. Any change of a row counts, also of a name.
+If the run made its orders or its stock, these rows count in place of those of the database.
 `sim_run.calculation_started_at` is the time after the read of the start data. `sim_run.seconds_per_replan` is the time from there to the end of the calculation, divided by the replans that the run made. A run in progress has its speed until now. A failed or canceled run has none. `sim_run.open_replans` is the number of plans that a run in progress probably still makes.
 
 ## 11. One run in the database
@@ -1017,3 +1119,14 @@ The order of the owner did not settle these points.
 92. A percent of 0 gives no warning, because the user knows that it changes nothing.
 93. The warnings do not name the condition. The variants of an event can make several conditions from one entry.
 94. A sale of 5 kg stays a whole number of kilograms after a change of the sales quantity. The order says that a whole quantity stays whole. So the unit type decides only for quantities with a fraction, and an item with whole units has none.
+
+### Generated orders and stock
+
+95. The stock takes the place of the open orders, so the first sale is on the start date with generated stock. With another stock, the first sale is due after the warm-up, because the run cannot know what this stock covers.
+96. The orders and the stock have their own seeds and never read `seed`. So another seed gives the same factory with other events.
+97. The items, the quantities and the stock come from one average demand. The stock does not read the drawn lines, so another date of an order changes no stock.
+98. If a site has fewer items than the settings ask for, the run has a warning. The number of a preset means as many items as possible, so it gives no warning.
+99. A policy with a capacity limit below `load_percent` gives a warning, because MRP then plans with fewer hours than the orders need.
+100. The generated orders have no date before the start. So the rule for a start without sales in the first third gives no warning for them.
+101. The numbers of the check about the stock use the same rounding as the opening value of the run.
+102. The load of the check is an estimate. A policy that combines the needs of more days has fewer setups, so the load of the run can be lower.
