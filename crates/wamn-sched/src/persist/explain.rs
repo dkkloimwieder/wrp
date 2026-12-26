@@ -513,7 +513,8 @@ pub(super) async fn insert(
 
     sqlx::query(
         "UPDATE sched_run SET explained = true, part_holders = $2, order_holders = $3,
-                operation_holders = $4, transfer_holders = $5, work_center_holders = $6
+                operation_holders = $4, transfer_holders = $5, work_center_holders = $6,
+                saved_stopped = $7
          WHERE id = $1",
     )
     .bind(sched_run_id)
@@ -522,6 +523,7 @@ pub(super) async fn insert(
     .bind(count("operation_holders", e.counts.operations)?)
     .bind(count("transfer_holders", e.counts.transfers)?)
     .bind(count("work_center_holders", e.counts.work_centers)?)
+    .bind(e.saved_stopped)
     .execute(db)
     .await?;
     Ok(())

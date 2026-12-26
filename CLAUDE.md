@@ -171,6 +171,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0021_scrap.sql` adds `scrapped_quantity` to work orders and their operations, two results to `sim_result` and the SQL function `open_part_need`.
   Use `open_part_need` for each open need of a job line, not `open_need`. Give its argument `scrapped_before` as a plain column from a `LATERAL` part with `OFFSET 0`. Otherwise PostgreSQL calls it for each line.
   `start_qty` never changes. The units in work are `start_qty - scrapped_quantity`.
+- `migrations/0022_saved_stopped.sql` adds `saved_stopped` to `sched_run`. It is true if the limit of the explanation left some large holders without saved values.
 
 ### Scheduling milestone 3
 

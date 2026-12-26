@@ -169,6 +169,82 @@ async fn each_table_has_pages_filters_groups_and_a_file(pool: PgPool) -> Result<
     Ok(())
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_files_name_customers_items_and_the_site_of_a_work_center(pool: PgPool) -> Result<()> {
+    let example = Example::new(&pool).await?;
+    sqlx::raw_sql(
+        "UPDATE customer SET name = 'Harbor'; UPDATE item SET name = 'name of ' || number;",
+    )
+    .execute(&pool)
+    .await?;
+    run(&pool, &example.options()).await?;
+    let (item, site) = ("name of test-", "test-site");
+    for (table, names, filter, expected) in [
+        (
+            "sched_sale",
+            "customer.name,item.name",
+            "&sort=item.number",
+            format!("Harbor,{item}S1"),
+        ),
+        (
+            "sched_holder_sale",
+            "customer.name,item.name",
+            "",
+            "Harbor,".to_owned(),
+        ),
+        (
+            "sched_holder",
+            "item.name,work_center_site.number",
+            "&holder_type=part",
+            format!("{item}X,"),
+        ),
+        (
+            "sched_holder",
+            "item.name,work_center_site.number",
+            "&holder_type=work_center",
+            format!(",{site}"),
+        ),
+        (
+            "sched_center_day",
+            "resource.code,work_center_site.number",
+            "&sort=resource.code",
+            format!("M0,{site}"),
+        ),
+        (
+            "sched_gap",
+            "next_item.name,work_center_site.number",
+            "&reason=part",
+            format!("{item}P,{site}"),
+        ),
+        (
+            "sched_start_reason",
+            "item.name,holder_item.name",
+            "&reason=part",
+            format!("{item}P,{item}X"),
+        ),
+    ] {
+        let path = format!("/api/scheduling/export/{table}?");
+        let selected = format!("{path}columns={names}{filter}");
+        let file = common::request(&pool, "GET", &selected, "", b"").await?;
+        assert_eq!(file.status, 200, "{table}: {}", file.body);
+        let line = file.body.lines().nth(1).context("Missing row")?;
+        assert!(line.starts_with(&expected), "{table}: {line}");
+        // A file without a list of columns has them too.
+        let all = common::request(&pool, "GET", &path, "", b"").await?.body;
+        let header: Vec<_> = all
+            .lines()
+            .next()
+            .context("Missing header")?
+            .split(',')
+            .collect();
+        assert!(
+            names.split(',').all(|name| header.contains(&name)),
+            "{table}: {header:?}"
+        );
+    }
+    Ok(())
+}
+
 async fn status(pool: &PgPool, path: &str) -> Result<u16> {
     Ok(common::request(pool, "GET", path, "", b"").await?.status)
 }

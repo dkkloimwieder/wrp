@@ -541,6 +541,7 @@ fn a_limit_of_work_leaves_later_holders_without_a_saved_value() -> Result<(), Sc
         facts.limits.recalculated = limit;
         let (_, e) = facts.explain(&snapshot)?;
         let known = count(&e);
+        assert_eq!(e.saved_stopped, known < 5, "limit {limit}");
         // The first holders keep their complete values, and no later one has a value.
         for (index, (holder, all)) in e.holders.iter().zip(&complete.holders).enumerate() {
             let expected = all.saved.filter(|_| index < known);
@@ -563,6 +564,73 @@ fn a_limit_of_work_leaves_later_holders_without_a_saved_value() -> Result<(), Sc
     let saved = e.holders.iter().filter(|h| h.saved.is_some());
     let saved: Vec<_> = saved.map(|h| h.holder.clone()).collect();
     assert_eq!(saved, [HolderKey::Part(0), order("P")]);
+    Ok(())
+}
+
+/// Orders without a place and late orders, each with its own number of sales or days late.
+fn open_and_late(open: usize, late: usize) -> (SchedulingSnapshot, Facts) {
+    let names: Vec<_> = (0..late).map(|n| format!("station {n}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let (mut b, m) = week(&names);
+    let mut facts = Facts::default();
+    for n in 0..open {
+        // The week has 80 hours. The first order has the most sales.
+        let lost = b.order(&format!("open {n}"), at(1, 0), [job(1, &m[0], 100)]);
+        for _ in n..open {
+            facts.sale([(Supply::Order(lost.clone()), at(1, 0))]);
+        }
+    }
+    for (n, station) in (0..).zip(&m) {
+        // The first order is the least late one.
+        let sold = b.order(&format!("late {n}"), at(1, 0), [job(1, station, 1)]);
+        facts.sale([(Supply::Order(sold), at(-n, 0))]);
+    }
+    (b.build(), facts)
+}
+
+#[test]
+fn orders_with_late_sales_and_without_a_date_share_the_saved_values() -> Result<(), SchedError> {
+    for (open, late, expected) in [
+        (4, 4, ["late 2", "late 3", "open 0", "open 1"]),
+        (1, 4, ["late 1", "late 2", "late 3", "open 0"]),
+        (4, 1, ["late 0", "open 0", "open 1", "open 2"]),
+    ] {
+        let (snapshot, mut facts) = open_and_late(open, late);
+        facts.limits.saved_holders = 4;
+        let names = |e: &Explanation, saved: bool| {
+            let rows = e.holders.iter().filter(|h| h.saved.is_some() || !saved);
+            let mut names: Vec<_> = rows
+                .filter_map(|h| match &h.holder {
+                    HolderKey::Order(OrderRef::WorkOrder(id)) => Some(id.0.clone()),
+                    _ => None,
+                })
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        let (_, e) = facts.explain(&snapshot)?;
+        assert_eq!(names(&e, true), expected);
+        assert_eq!(names(&e, false).len(), open + late);
+        // The rows still start with the most sales without a date.
+        let first = &e.holders[0];
+        assert_eq!(first.holder, order("open 0"));
+        assert!(
+            e.holder_sales
+                .is_sorted_by_key(|row| (row.holder, row.sale))
+        );
+        for row in &e.holder_sales {
+            assert!(e.holders[row.holder].saved.is_some());
+            assert_eq!(row.saved.is_some(), e.sales[row.sale].times.is_some());
+        }
+
+        // The same rule decides which rows are kept at all.
+        facts.limits.holders_per_type = 4;
+        let (_, e) = facts.explain(&snapshot)?;
+        assert_eq!(names(&e, false), expected);
+        assert_eq!(names(&e, true), expected);
+        assert_eq!(e.counts.orders, open + late);
+        assert_eq!(e.holders[0].holder, order("open 0"));
+    }
     Ok(())
 }
 

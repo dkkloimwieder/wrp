@@ -744,11 +744,13 @@ curl -fsS "$api/scheduling/path?sale=$sale" | jq
 - For a transfer, the last condition counts also if a closed day alone decides the dispatch. So its reason can differ from `status_reason`.
 - Work with invalid data has no row in `sched_start_reason`. Its `status_reason` in `sched_operation_schedule` or `sched_transfer` is `invalid_data`.
 - The columns with `_own` count the sales with the holder before the first wait for a station on their path. The columns with `_other` count all other sales behind the holder.
-- The columns with `saved_` give the delay that disappears if a part is there at the start, or if an order uses no station. The station and the order of all other work stay. Only the first 100 parts and 100 orders have these values. Null means not calculated, and zero means that nothing is saved.
+- The columns with `saved_` give the delay that disappears if a part is there at the start, or if an order uses no station. The station and the order of all other work stay. Up to 100 parts and 100 orders have these values. Null means not calculated, and zero means that nothing is saved.
+- Half of these places are for the most sales without a date, and half for the most days late. Free places of one half go to the other one.
+- `sched_run.saved_stopped` is true if the limit of 2,000,000 new times stopped the calculation. Then some of these parts and orders have null. It is null for a run before migration 0022.
 - A work center holds the late sales whose path waits at one of its stations. Its gaps are those at other stations.
 - A path shows only the last condition. After you remove it, another one can appear. Only a new schedule proves the effect.
 - Never add the values of two holders, of two work centers or of two days. One late sale can count for each of them.
-- `sched_holder` keeps the 2,000 largest rows of each type. `sched_run.part_holders` and the other numbers count all of them.
+- `sched_holder` keeps the 2,000 largest rows of each type, by the same rule for the places. `sched_run.part_holders` and the other numbers count all of them.
 - `GET /api/scheduling` does not return these tables. Use the [table reads](#read-one-table) and [CSV exports](#export-a-table-as-csv).
 - The schedule does not contain an operation that runs now. Its station looks free, so the first reasons and gaps of this station can be wrong.
 
@@ -1110,6 +1112,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0019](migrations/0019_sched_explanation.sql) creates `sched_start_reason`, `sched_gap`, `sched_center_day`, `sched_sale`, `sched_holder` and `sched_holder_sale` with the explanation of a finite schedule. It adds `explained` and five numbers of holders to `sched_run`.
 - [0020](migrations/0020_whole_units.sql) adds `whole_units` to `unit_of_measure_type` and the function `open_need`, which rounds the open need of a job.
 - [0021](migrations/0021_scrap.sql) adds `scrapped_quantity` to work orders and their operations and `scrapped_value` and `reduced_orders` to `sim_result`. The function `open_part_need` gives the open need of a job after a loss.
+- [0022](migrations/0022_saved_stopped.sql) adds `saved_stopped` to `sched_run`.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

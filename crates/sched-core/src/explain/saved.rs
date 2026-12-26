@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use super::sales::{Supplies, late_days};
 use super::shop::{Lists, Shop};
-use super::sums::Forest;
+use super::sums::{Forest, choose};
 use super::{
     ExplainContext, Holder, HolderKey, HolderSale, HolderSums, SaleResult, Saved, SavedSums,
 };
@@ -28,9 +28,10 @@ enum Removed {
     Nothing,
 }
 
-/// Adds the saved values to the first parts and orders and lists the sales behind them.
+/// Adds the saved values to the parts and orders with the most sales without a date and with
+/// the most days late, and lists the sales behind them.
 ///
-/// The lists of both types start with their largest holders.
+/// Returns the list, and whether the limit stopped the calculation.
 pub(super) fn all(
     shop: &Shop<'_>,
     forest: &Forest,
@@ -38,7 +39,7 @@ pub(super) fn all(
     context: &ExplainContext<'_>,
     sales: &[SaleResult],
     holders: &mut [HolderSums],
-) -> Vec<HolderSale> {
+) -> (Vec<HolderSale>, bool) {
     let mut behind = Vec::new();
     for (index, sale) in sales.iter().enumerate() {
         if let Some(last) = sale.last
@@ -54,18 +55,21 @@ pub(super) fn all(
     let orders: HashMap<&OrderRef, usize> = orders.map(|(i, o)| (&o.input.order_ref, i)).collect();
     let mut recalculation = Recalculation::new(shop, context.limits.recalculated);
     let mut rows = Vec::new();
-    let mut parts = 0;
-    let mut other = 0;
-    for (holder, sums) in holders.iter_mut().enumerate() {
-        let (count, removed, nodes) = match &sums.holder {
+    // The parts come first. In both types, the two lists take turns, so the limit of new
+    // times never leaves all late sales without a value.
+    let parts = first(holders, context, |key| matches!(key, HolderKey::Part(_)));
+    let others = first(holders, context, |key| matches!(key, HolderKey::Order(_)));
+    for holder in parts.into_iter().chain(others) {
+        let sums = &mut holders[holder];
+        let (removed, nodes) = match &sums.holder {
             HolderKey::Part(part) => {
                 let node = forest.node(Holder::Part(*part));
-                (&mut parts, Removed::Part(*part), node..node + 1)
+                (Removed::Part(*part), node..node + 1)
             }
             HolderKey::Order(id) => match orders.get(id) {
                 Some(&order) => {
                     let nodes = shop.orders[order].operations.clone();
-                    (&mut other, Removed::Order(order), nodes)
+                    (Removed::Order(order), nodes)
                 }
                 None => {
                     let is_holder = |s: &Supply| matches!(s, Supply::Order(o) if o == id);
@@ -73,15 +77,13 @@ pub(super) fn all(
                         unreachable!("an order without operations has invalid data");
                     };
                     let node = forest.node(Holder::Ejected(index));
-                    (&mut other, Removed::Nothing, node..node + 1)
+                    (Removed::Nothing, node..node + 1)
                 }
             },
-            HolderKey::Operation(_) | HolderKey::Transfer(_) | HolderKey::Center(_) => continue,
+            HolderKey::Operation(_) | HolderKey::Transfer(_) | HolderKey::Center(_) => {
+                unreachable!("only parts and orders have saved values")
+            }
         };
-        if *count >= context.limits.saved_holders {
-            continue;
-        }
-        *count += 1;
         let pairs = pairs(forest, &behind, nodes);
         let calculated = recalculation.remove(removed);
         let mut saved = SavedSums::default();
@@ -113,7 +115,23 @@ pub(super) fn all(
         }
         sums.saved = calculated.then_some(saved);
     }
-    rows
+    rows.sort_unstable_by_key(|row: &HolderSale| (row.holder, row.sale));
+    (rows, recalculation.stopped)
+}
+
+/// Returns the positions of the holders of one type that get saved values.
+fn first(
+    holders: &[HolderSums],
+    context: &ExplainContext<'_>,
+    of_type: impl Fn(&HolderKey) -> bool,
+) -> Vec<usize> {
+    let rows = holders.iter().enumerate();
+    let (positions, values): (Vec<_>, Vec<_>) = rows
+        .filter(|(_, row)| of_type(&row.holder))
+        .map(|(index, row)| (index, (row.unscheduled_sales.unwrap_or(0), row.late.days)))
+        .unzip();
+    let chosen = choose(&values, context.limits.saved_holders);
+    chosen.into_iter().map(|index| positions[index]).collect()
 }
 
 /// Lists the sales behind the nodes of one holder, and whether the holder is on the path

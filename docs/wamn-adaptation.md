@@ -14,6 +14,7 @@ Keep `sched_run.material_scope` and both checks from [migration 0009](../migrati
 The default is `operation`. The value `order` requires `material_mode = 'on'`.
 Keep `sched_transfer`, its triggers and `sched_exception_message.sched_transfer_id` from [migration 0010](../migrations/0010_sched_transfer.sql).
 Keep the six tables of the explanation, their triggers and the new columns of `sched_run` from [migration 0019](../migrations/0019_sched_explanation.sql).
+Keep `sched_run.saved_stopped` and its check from [migration 0022](../migrations/0022_saved_stopped.sql).
 Keep the columns and checks from [migration 0011](../migrations/0011_planned_yield.sql). See [planned yield](#planned-yield).
 Keep the column and the function from [migration 0020](../migrations/0020_whole_units.sql). See [whole units](#whole-units).
 Keep the columns, the checks and the function from [migration 0021](../migrations/0021_scrap.sql). See [scrap](#scrap).
@@ -584,6 +585,7 @@ A converted transfer uses line 1 of its transfer order, because conversion creat
 
 A finite run also stores its explanation in `sched_start_reason`, `sched_gap`, `sched_center_day`, `sched_sale`, `sched_holder` and `sched_holder_sale`.
 Read `sched_run.explained` first. If it is false, these tables have no rows for the run.
+If `sched_run.saved_stopped` is true, some large parts and orders have no saved values, because the calculation reached its limit.
 `sched_sale` refers to `sales_order_line`, `sales_order` and `customer`. PostgreSQL refuses their delete while a schedule refers to them, as it does for `mrp_requirement`.
 All these tables start their primary key with `sched_run_id`. Without late sales, a schedule with 100,000 operations adds about 160,000 rows (35 MB).
 `sched_holder_sale` adds up to 200 rows for each late sale or sale without a date. In a measurement with 4,895 late sales, it had 345,000 rows (67 MB).

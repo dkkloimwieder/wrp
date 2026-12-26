@@ -52,6 +52,12 @@ async fn counts(pool: &PgPool, run: Uuid) -> Result<(bool, [Option<i32>; 5])> {
     Ok((row.0, numbers))
 }
 
+/// Whether the limit of new times stopped the calculation of saved values.
+async fn saved_stopped(pool: &PgPool, run: Uuid) -> Result<Option<bool>> {
+    let sql = "SELECT saved_stopped FROM sched_run WHERE id = $1";
+    Ok(sqlx::query_scalar(sql).bind(run).fetch_one(pool).await?)
+}
+
 /// Name of the item of an operation schedule in the example.
 const ITEM_OF: &str = "(SELECT split_part(i.number, '-', 2) FROM sched_operation_schedule s
       JOIN sched_order o ON o.id = s.sched_order_id JOIN item i ON i.id = o.item_id WHERE s.id = ";
@@ -343,6 +349,7 @@ async fn only_a_finished_finite_run_has_an_explanation(pool: PgPool) -> Result<(
             assert_eq!(count(&pool, table, id).await?, 0, "{table}");
         }
         assert_eq!(counts(&pool, id).await?, (false, [None; 5]));
+        assert_eq!(saved_stopped(&pool, id).await?, None);
     }
     Ok(())
 }
@@ -433,6 +440,7 @@ async fn limits_keep_the_numbers_and_leave_saved_values_empty(pool: PgPool) -> R
         .run_id;
     assert_eq!(count(&pool, "sched_holder", id).await?, 6);
     assert_eq!(counts(&pool, id).await?, (true, [1, 4, 4, 0, 3].map(Some)));
+    assert_eq!(saved_stopped(&pool, id).await?, Some(false));
 
     // Nothing is calculated, so no value is zero. All pairs stay.
     let id = run_with_limits(&pool, &options, limits(2_000, 0))
@@ -448,6 +456,7 @@ async fn limits_keep_the_numbers_and_leave_saved_values_empty(pool: PgPool) -> R
     .fetch_one(&pool)
     .await?;
     assert!(empty);
+    assert_eq!(saved_stopped(&pool, id).await?, Some(true));
     assert_eq!(count(&pool, "sched_holder_sale", id).await?, 7);
     Ok(())
 }

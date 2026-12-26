@@ -53,6 +53,7 @@ pub(crate) const FIRM_FIELDS: &[Field] = &[
 
 const ITEM: &str = "LEFT JOIN item i ON i.id=t.item_id";
 const ITEM_NUMBER: Field = ("item.number", "i.number", &[ITEM]);
+const ITEM_NAME: Field = ("item.name", "i.name", &[ITEM]);
 const ITEM_UNIT: Field = (
     "item.base_uom.code",
     "u.code",
@@ -73,11 +74,8 @@ const DEMAND_LINE: &str =
 const REQUIREMENT: &str =
     "LEFT JOIN mrp_requirement r ON (r.mrp_run_id,r.id)=(t.mrp_run_id,t.requirement_id)";
 const GROUP: &str = "LEFT JOIN sched_resource_group g ON g.id=t.group_id";
-const RESOURCE: Field = (
-    "resource.code",
-    "res.code",
-    &["LEFT JOIN sched_resource res ON res.id=t.resource_id"],
-);
+const RESOURCE_JOIN: &str = "LEFT JOIN sched_resource res ON res.id=t.resource_id";
+const RESOURCE: Field = ("resource.code", "res.code", &[RESOURCE_JOIN]);
 const TRANSFER_KEY: Field = (
     "transfer.durable_key",
     "tr.durable_key",
@@ -86,6 +84,16 @@ const TRANSFER_KEY: Field = (
     ],
 );
 const GROUP_CODE: Field = ("group.code", "g.code", &[GROUP]);
+// A work center is a group or one station.
+const CENTER_SITE: Field = (
+    "work_center_site.number",
+    "center_site.number",
+    &[
+        GROUP,
+        RESOURCE_JOIN,
+        "LEFT JOIN location center_site ON center_site.id=coalesce(g.site_location_id,res.site_location_id)",
+    ],
+);
 const SITE: Field = (
     "site_location.number",
     "site.number",
@@ -137,6 +145,8 @@ macro_rules! related {
         )
     };
 }
+
+const CUSTOMER_NAME: Field = related!("customer", "customer", "name");
 
 macro_rules! keys {
     ($out:ident, $name:literal, $alias:literal, [$($column:literal),+], $($join:expr),+ $(,)?) => {{
@@ -952,6 +962,9 @@ fn fields_for(table: &str, has: impl Fn(&str) -> bool) -> Vec<Field> {
         "sched_capacity_load" | "sched_exception_message" | "sched_center_day" => {
             add(&["resource_id"], &[RESOURCE]);
             add(&["group_id"], &[GROUP_CODE]);
+            if table == "sched_center_day" {
+                add(&["group_id", "resource_id"], &[CENTER_SITE]);
+            }
         }
         "sched_start_reason" => {
             add(
@@ -963,27 +976,45 @@ fn fields_for(table: &str, has: impl Fn(&str) -> bool) -> Vec<Field> {
                         &[OP, ORDER, WORK, FIRM, PLAN],
                     ),
                     ("item.number", "i.number", &[OP, ORDER, ORDER_ITEM]),
+                    ("item.name", "i.name", &[OP, ORDER, ORDER_ITEM]),
                     ("operation_schedule.line_number", "op.line_number", &[OP]),
                 ],
             );
             add(&["sched_run_id", "sched_transfer_id"], &[TRANSFER_KEY]);
             add_number!("holder_item", "item");
+            add(
+                &["holder_item_id"],
+                &[related!("holder_item", "item", "name")],
+            );
         }
         "sched_gap" => {
             add(&["resource_id"], &[RESOURCE]);
             add_number!("next_item", "item");
+            add(&["next_item_id"], &[related!("next_item", "item", "name")]);
+            add(
+                &["resource_id"],
+                &[(
+                    CENTER_SITE.0,
+                    CENTER_SITE.1,
+                    &[
+                        RESOURCE_JOIN,
+                        "LEFT JOIN location center_site ON center_site.id=res.site_location_id",
+                    ],
+                )],
+            );
         }
         "sched_sale" => {
-            add(&["item_id"], &[ITEM_NUMBER, ITEM_UNIT]);
+            add(&["item_id"], &[ITEM_NUMBER, ITEM_NAME, ITEM_UNIT]);
             add(&["site_location_id"], &[SITE]);
             add_number!("customer");
+            add(&["customer_id"], &[CUSTOMER_NAME]);
             add_number!("sales_order");
             add_number!("sales_order_line");
         }
         "sched_holder" => {
             // An operation names its order too.
             const HOLDER_ORDER: &str = "LEFT JOIN sched_order o ON (o.sched_run_id,o.id)=(t.sched_run_id,coalesce(t.sched_order_id,op.sched_order_id))";
-            add(&["item_id"], &[ITEM_NUMBER, ITEM_UNIT]);
+            add(&["item_id"], &[ITEM_NUMBER, ITEM_NAME, ITEM_UNIT]);
             add(&["site_location_id"], &[SITE]);
             add(
                 &["sched_run_id", "sched_order_id", "operation_schedule_id"],
@@ -996,11 +1027,14 @@ fn fields_for(table: &str, has: impl Fn(&str) -> bool) -> Vec<Field> {
             add(&["sched_run_id", "sched_transfer_id"], &[TRANSFER_KEY]);
             add(&["group_id"], &[GROUP_CODE]);
             add(&["resource_id"], &[RESOURCE]);
+            add(&["group_id", "resource_id"], &[CENTER_SITE]);
         }
         "sched_holder_sale" => {
             const SALE: &str =
                 "LEFT JOIN sched_sale s ON (s.sched_run_id,s.id)=(t.sched_run_id,t.sched_sale_id)";
+            const SALE_ITEM: &str = "LEFT JOIN item i ON i.id=s.item_id";
             add_number!("customer");
+            add(&["customer_id"], &[CUSTOMER_NAME]);
             add(
                 &["sched_run_id", "sched_sale_id"],
                 &[
@@ -1012,11 +1046,8 @@ fn fields_for(table: &str, has: impl Fn(&str) -> bool) -> Vec<Field> {
                             "LEFT JOIN sales_order_line l ON l.id=s.sales_order_line_id",
                         ],
                     ),
-                    (
-                        "item.number",
-                        "i.number",
-                        &[SALE, "LEFT JOIN item i ON i.id=s.item_id"],
-                    ),
+                    ("item.number", "i.number", &[SALE, SALE_ITEM]),
+                    ("item.name", "i.name", &[SALE, SALE_ITEM]),
                 ],
             );
         }

@@ -49,8 +49,13 @@ pub struct SaleSupply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExplainLimits {
     /// Holders to return for each type. Work centers have no limit.
+    ///
+    /// Half of the places are for the most sales without a date and half for the most days
+    /// late. Free places of one half go to the other one.
     pub holders_per_type: usize,
-    /// Parts and orders with saved values, the first ones of each list.
+    /// Parts with saved values, and also orders with saved values.
+    ///
+    /// They share the places by the same rule.
     pub saved_holders: usize,
     /// Operations and transfers that can get a new time for all saved values together.
     ///
@@ -424,10 +429,14 @@ pub struct Explanation {
     pub sales: Vec<SaleResult>,
     /// Holders by type, each with the largest values first.
     pub holders: Vec<HolderSums>,
-    /// Sales behind the first parts and orders, by holder and sale.
+    /// Sales behind the parts and orders with saved values, by holder and sale.
     pub holder_sales: Vec<HolderSale>,
     /// Number of holders before the limit.
     pub counts: HolderCounts,
+    /// Whether [ExplainLimits::recalculated] stopped the calculation of saved values.
+    ///
+    /// The holder at that point and all later ones then have none.
+    pub saved_stopped: bool,
 }
 
 /// Explains a result of the finite scheduler from its own view and placement order.
@@ -454,7 +463,8 @@ pub(crate) fn explain(
     }
     let center_days = days::all(&shop, &reasons, &gaps, &forest);
     let (mut holders, counts) = sums::holders(&shop, &forest, &reasons, context);
-    let holder_sales = saved::all(&shop, &forest, &supplies, context, &sales, &mut holders);
+    let (holder_sales, saved_stopped) =
+        saved::all(&shop, &forest, &supplies, context, &sales, &mut holders);
     drop(supplies);
     let transfers = reasons.split_off(shop.operations.len());
     Ok(Explanation {
@@ -470,6 +480,7 @@ pub(crate) fn explain(
         holders,
         holder_sales,
         counts,
+        saved_stopped,
     })
 }
 

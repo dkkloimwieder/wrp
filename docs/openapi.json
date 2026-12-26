@@ -14897,7 +14897,7 @@
             ]
           },
           "holder_type": {
-            "description": "Each type has at most 2,000 rows, the largest first. sched_run has the number of all holders. Values of two holders overlap, so never add them.",
+            "description": "Each type has at most 2,000 rows, those with the most sales without a date first. Half of the places are for the most sales without a date and half for the most days late. Free places of one half go to the other one. sched_run has the number of all holders. Values of two holders overlap, so never add them.",
             "enum": [
               "part",
               "order",
@@ -15003,7 +15003,7 @@
             ]
           },
           "saved_s_own": {
-            "description": "Seconds late that disappear without the holder, for the sales of late_s_own. The station and the order of all other work stay, so only a new schedule proves the effect. Only the first 100 parts and 100 orders have the four saved values. Null means not calculated, zero means that nothing is saved.",
+            "description": "Seconds late that disappear without the holder, for the sales of late_s_own. The station and the order of all other work stay, so only a new schedule proves the effect. Up to 100 parts and 100 orders have the four saved values: 50 with the most sales without a date and 50 with the most days late. Free places of one half go to the other one. Null means not calculated, zero means that nothing is saved.",
             "type": [
               "integer",
               "null"
@@ -15680,6 +15680,13 @@
           "priority_policy": {
             "type": "string"
           },
+          "saved_stopped": {
+            "description": "Whether the limit of 2,000,000 new times stopped the calculation of the saved values. If it is true, some parts and orders that have a place for saved values have null there. Null without an explanation and for a run before migration 0022.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "simulation": {
             "type": "boolean"
           },
@@ -15736,6 +15743,7 @@
           "part_holders",
           "planning_timezone",
           "priority_policy",
+          "saved_stopped",
           "simulation",
           "snapshot_at",
           "snapshot_uri",
@@ -28317,7 +28325,8 @@
         ],
         "sched_center_day": [
           "resource.code",
-          "group.code"
+          "group.code",
+          "work_center_site.number"
         ],
         "sched_exception_message": [
           "resource.code",
@@ -28325,22 +28334,28 @@
         ],
         "sched_gap": [
           "resource.code",
-          "next_item.number"
+          "next_item.number",
+          "next_item.name",
+          "work_center_site.number"
         ],
         "sched_holder": [
           "item.number",
+          "item.name",
           "item.base_uom.code",
           "site_location.number",
           "order.durable_key",
           "operation_schedule.line_number",
           "transfer.durable_key",
           "group.code",
-          "resource.code"
+          "resource.code",
+          "work_center_site.number"
         ],
         "sched_holder_sale": [
           "customer.number",
+          "customer.name",
           "sales_order_line.number",
-          "item.number"
+          "item.number",
+          "item.name"
         ],
         "sched_operation_schedule": [
           "work_order_operation.number",
@@ -28386,9 +28401,11 @@
         "sched_run": [],
         "sched_sale": [
           "item.number",
+          "item.name",
           "item.base_uom.code",
           "site_location.number",
           "customer.number",
+          "customer.name",
           "sales_order.number",
           "sales_order_line.number"
         ],
@@ -28405,9 +28422,11 @@
         "sched_start_reason": [
           "order.number_or_type",
           "item.number",
+          "item.name",
           "operation_schedule.line_number",
           "transfer.durable_key",
-          "holder_item.number"
+          "holder_item.number",
+          "holder_item.name"
         ],
         "sched_transfer": [
           "item.number",
@@ -28466,7 +28485,8 @@
         ],
         "sched_center_day": [
           "resource.code",
-          "group.code"
+          "group.code",
+          "work_center_site.number"
         ],
         "sched_exception_message": [
           "exception_type",
@@ -28477,7 +28497,9 @@
         "sched_gap": [
           "reason",
           "resource.code",
-          "next_item.number"
+          "next_item.number",
+          "next_item.name",
+          "work_center_site.number"
         ],
         "sched_holder": [
           "holder_type",
@@ -28489,7 +28511,8 @@
           "order.durable_key",
           "transfer.durable_key",
           "group.code",
-          "resource.code"
+          "resource.code",
+          "work_center_site.number"
         ],
         "sched_holder_sale": [
           "customer.number",
@@ -28606,7 +28629,8 @@
           "item.number",
           "item.name",
           "transfer.durable_key",
-          "holder_item.number"
+          "holder_item.number",
+          "holder_item.name"
         ],
         "sched_transfer": [
           "durable_key",
@@ -28679,7 +28703,8 @@
         ],
         "sched_center_day": [
           "resource.code",
-          "group.code"
+          "group.code",
+          "work_center_site.number"
         ],
         "sched_exception_message": [
           "resource.code",
@@ -28687,7 +28712,9 @@
         ],
         "sched_gap": [
           "resource.code",
-          "next_item.number"
+          "next_item.number",
+          "next_item.name",
+          "work_center_site.number"
         ],
         "sched_holder": [
           "item.number",
@@ -28699,7 +28726,8 @@
           "operation_schedule.line_number",
           "transfer.durable_key",
           "group.code",
-          "resource.code"
+          "resource.code",
+          "work_center_site.number"
         ],
         "sched_holder_sale": [
           "customer.number",
@@ -28788,7 +28816,8 @@
           "item.name",
           "operation_schedule.line_number",
           "transfer.durable_key",
-          "holder_item.number"
+          "holder_item.number",
+          "holder_item.name"
         ],
         "sched_transfer": [
           "dst_site_location.number",
@@ -29897,7 +29926,8 @@
         ],
         "sched_center_day": [
           "resource.code",
-          "group.code"
+          "group.code",
+          "work_center_site.number"
         ],
         "sched_exception_message": [
           "resource.code",
@@ -29905,7 +29935,9 @@
         ],
         "sched_gap": [
           "resource.code",
-          "next_item.number"
+          "next_item.number",
+          "next_item.name",
+          "work_center_site.number"
         ],
         "sched_holder": [
           "item.number",
@@ -29917,7 +29949,8 @@
           "operation_schedule.line_number",
           "transfer.durable_key",
           "group.code",
-          "resource.code"
+          "resource.code",
+          "work_center_site.number"
         ],
         "sched_holder_sale": [
           "customer.number",
@@ -30006,7 +30039,8 @@
           "item.name",
           "operation_schedule.line_number",
           "transfer.durable_key",
-          "holder_item.number"
+          "holder_item.number",
+          "holder_item.name"
         ],
         "sched_transfer": [
           "dst_site_location.number",
@@ -30096,7 +30130,8 @@
         ],
         "sched_center_day": [
           "resource.code",
-          "group.code"
+          "group.code",
+          "work_center_site.number"
         ],
         "sched_exception_message": [
           "exception_type",
@@ -30107,7 +30142,9 @@
         "sched_gap": [
           "reason",
           "resource.code",
-          "next_item.number"
+          "next_item.number",
+          "next_item.name",
+          "work_center_site.number"
         ],
         "sched_holder": [
           "holder_type",
@@ -30119,7 +30156,8 @@
           "order.durable_key",
           "transfer.durable_key",
           "group.code",
-          "resource.code"
+          "resource.code",
+          "work_center_site.number"
         ],
         "sched_holder_sale": [
           "customer.number",
@@ -30236,7 +30274,8 @@
           "item.number",
           "item.name",
           "transfer.durable_key",
-          "holder_item.number"
+          "holder_item.number",
+          "holder_item.name"
         ],
         "sched_transfer": [
           "durable_key",

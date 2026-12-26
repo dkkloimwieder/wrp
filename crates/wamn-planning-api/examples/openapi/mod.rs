@@ -140,6 +140,10 @@ fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
                 "work_center_holders",
                 "Number of work centers, also those with the value zero. Null without an explanation.",
             ),
+            (
+                "saved_stopped",
+                "Whether the limit of 2,000,000 new times stopped the calculation of the saved values. If it is true, some parts and orders that have a place for saved values have null there. Null without an explanation and for a run before migration 0022.",
+            ),
         ],
         "sched_start_reason" => &[
             ("id", "ID of the operation schedule or of the transfer."),
@@ -261,7 +265,7 @@ fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
         "sched_holder" => &[
             (
                 "holder_type",
-                "Each type has at most 2,000 rows, the largest first. sched_run has the number of all holders. Values of two holders overlap, so never add them.",
+                "Each type has at most 2,000 rows, those with the most sales without a date first. Half of the places are for the most sales without a date and half for the most days late. Free places of one half go to the other one. sched_run has the number of all holders. Values of two holders overlap, so never add them.",
             ),
             ("item_id", "The part, with site_location_id."),
             (
@@ -298,7 +302,7 @@ fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
             ),
             (
                 "saved_s_own",
-                "Seconds late that disappear without the holder, for the sales of late_s_own. The station and the order of all other work stay, so only a new schedule proves the effect. Only the first 100 parts and 100 orders have the four saved values. Null means not calculated, zero means that nothing is saved.",
+                "Seconds late that disappear without the holder, for the sales of late_s_own. The station and the order of all other work stay, so only a new schedule proves the effect. Up to 100 parts and 100 orders have the four saved values: 50 with the most sales without a date and 50 with the most days late. Free places of one half go to the other one. Null means not calculated, zero means that nothing is saved.",
             ),
             ("saved_s_other", "The same for the sales of late_s_other."),
             (

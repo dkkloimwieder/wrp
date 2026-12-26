@@ -386,7 +386,44 @@ fn sort<K: Ord>(rows: &mut [Row<K>]) {
     });
 }
 
-/// Adds the first holders of one type and returns how many have a value.
+/// Chooses holders by their sales without a date and their days late.
+///
+/// The holders have the order of [sort]. Two lists get the places in turn. One has the most
+/// sales without a date first, the other one the most days late. So one kind of trouble never
+/// hides the other one. If a list ends, the other one gets its places. Holders without such
+/// a sale come last.
+pub(super) fn choose(values: &[(u64, u64)], places: usize) -> Vec<usize> {
+    let having = |value: fn(&(u64, u64)) -> u64| -> Vec<usize> {
+        let all = 0..values.len();
+        all.filter(|&index| value(&values[index]) > 0).collect()
+    };
+    // The holders already have this order for the sales without a date.
+    let undated = having(|row| row.0);
+    let mut late = having(|row| row.1);
+    late.sort_by_key(|&index| std::cmp::Reverse(values[index].1));
+    let mut lists = [undated.into_iter(), late.into_iter()];
+    let mut chosen = Vec::with_capacity(places.min(values.len()));
+    let mut taken = vec![false; values.len()];
+    loop {
+        let before = chosen.len();
+        for list in &mut lists {
+            if chosen.len() < places
+                && let Some(index) = list.find(|&index| !taken[index])
+            {
+                taken[index] = true;
+                chosen.push(index);
+            }
+        }
+        if chosen.len() == before {
+            break;
+        }
+    }
+    let rest = (0..values.len()).filter(|&index| !taken[index]);
+    chosen.extend(rest.take(places - chosen.len()));
+    chosen
+}
+
+/// Adds the holders of one type that [choose] selects, and returns how many have a value.
 fn largest<K: Ord>(
     rows: impl Iterator<Item = Row<K>>,
     limit: usize,
@@ -396,6 +433,56 @@ fn largest<K: Ord>(
     let mut rows: Vec<_> = rows.filter(|row| row.sums != Sums::default()).collect();
     sort(&mut rows);
     let count = rows.len();
-    result.extend(rows.into_iter().take(limit).map(HolderSums::from));
+    let values = |row: &Row<K>| (row.sums.unscheduled_sales, row.sums.late.days);
+    let mut kept = vec![false; count];
+    for index in choose(&rows.iter().map(values).collect::<Vec<_>>(), limit) {
+        kept[index] = true;
+    }
+    let rows = rows.into_iter().zip(kept).filter(|(_, kept)| *kept);
+    result.extend(rows.map(|(row, _)| HolderSums::from(row)));
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choose;
+
+    #[test]
+    fn two_lists_share_the_places() {
+        // Sales without a date and days late, in the order of the holders.
+        let both = [
+            (5, 9),
+            (4, 0),
+            (3, 0),
+            (2, 7),
+            (0, 8),
+            (0, 7),
+            (0, 0),
+            (0, 0),
+        ];
+        assert!(choose(&both, 0).is_empty());
+        assert_eq!(choose(&both, 1), [0]);
+        // The first holder has a place in the first list, so the second list goes on.
+        assert_eq!(choose(&both, 4), [0, 4, 1, 3]);
+        assert_eq!(choose(&both, 6), [0, 4, 1, 3, 2, 5]);
+        assert_eq!(choose(&both, 7), [0, 4, 1, 3, 2, 5, 6]);
+        assert_eq!(choose(&both, 100), [0, 4, 1, 3, 2, 5, 6, 7]);
+        // The free places of one list go to the other one.
+        assert_eq!(choose(&[(1, 0), (0, 9), (0, 9), (0, 8)], 4), [0, 1, 2, 3]);
+        assert_eq!(choose(&[(3, 0), (2, 0), (1, 0), (0, 1)], 3), [0, 3, 1]);
+    }
+
+    #[test]
+    fn each_list_gets_half_of_the_places() {
+        let rows: Vec<_> = (0..300)
+            .map(|i| (300 - i, 0))
+            .chain((1..=300).map(|d| (0, d)))
+            .collect();
+        let chosen = choose(&rows, 100);
+        assert_eq!(chosen.len(), 100);
+        let open: Vec<_> = chosen.iter().copied().filter(|&i| i < 300).collect();
+        let late: Vec<_> = chosen.into_iter().filter(|&i| i >= 300).collect();
+        assert_eq!(open, (0..50).collect::<Vec<_>>());
+        assert_eq!(late, (550..600).rev().collect::<Vec<_>>());
+    }
 }
