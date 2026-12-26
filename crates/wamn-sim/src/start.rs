@@ -1673,6 +1673,7 @@ async fn owners(
         let owner = SalesLineOwner {
             sales_order_id: ExtKey(order.to_string()),
             customer_id: ExtKey(customer.to_string()),
+            numbers: None,
         };
         (ExtKey(line.to_string()), owner)
     });

@@ -111,6 +111,7 @@ pub async fn store(pool: &PgPool, with_charts: bool) -> TestResult<ChartRun> {
         owner: SalesLineOwner {
             sales_order_id: key(orders[place / 2]),
             customer_id: key(f.customer),
+            numbers: None,
         },
         item_id: key(items[place / 2]),
         site_location_id: key(sites[0]),

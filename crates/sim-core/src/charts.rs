@@ -46,6 +46,9 @@ pub struct SalesLineOwner {
     pub sales_order_id: ExtKey,
     /// Customer of the order.
     pub customer_id: ExtKey,
+    /// Numbers of the order and of the line. Absent for an order of the database, whose
+    /// number can change.
+    pub numbers: Option<(String, String)>,
 }
 
 /// The rows of all completed cases.

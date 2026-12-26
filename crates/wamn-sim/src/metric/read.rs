@@ -1374,7 +1374,8 @@ async fn read_lines(
     ids: Vec<Uuid>,
 ) -> sqlx::Result<Vec<LineText>> {
     sqlx::query_as(
-        "SELECT k.id, l.number, coalesce(o.number, r.sales_order_id::text) AS order,
+        "SELECT k.id, coalesce(l.number, r.sales_order_line_number) AS number,
+                coalesce(o.number, r.sales_order_number, r.sales_order_id::text) AS order,
                 coalesce(i.number, r.item_id::text) AS item, i.name AS item_name,
                 coalesce(s.number, r.site_location_id::text) AS site,
                 coalesce(c.number, r.customer_id::text) AS customer, c.name AS customer_name,
@@ -1480,13 +1481,32 @@ async fn read_records(
         ),
     };
     type Text = Option<String>;
-    let rows: Vec<(Uuid, Text, Text, Text)> = sqlx::query_as(sql).bind(ids).fetch_all(db).await?;
+    let rows: Vec<(Uuid, Text, Text, Text)> =
+        sqlx::query_as(sql).bind(ids).fetch_all(&mut *db).await?;
+    // The numbers of generated orders are only in the results of the run.
+    let without = rows.iter().filter(|(_, number, ..)| number.is_none());
+    let without: Vec<_> = without.map(|(id, ..)| *id).collect();
+    let mut generated = BTreeMap::new();
+    if dimension == Dimension::Order && !without.is_empty() {
+        let found: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT DISTINCT sales_order_id, sales_order_number FROM sim_line_result
+             WHERE sim_run_id = $1 AND sales_order_id = ANY($2)
+               AND sales_order_number IS NOT NULL",
+        )
+        .bind(run)
+        .bind(without)
+        .fetch_all(db)
+        .await?;
+        generated.extend(found);
+    }
     let rows = rows.into_iter().map(|(id, number, name, fact)| Record {
         id,
         details: detail
             .filter(|_| number.is_some())
             .map(|key| facts([(key, fact)])),
-        label: number.unwrap_or_else(|| id.to_string()),
+        label: number
+            .or_else(|| generated.remove(&id))
+            .unwrap_or_else(|| id.to_string()),
         name,
     });
     Ok(rows.collect())

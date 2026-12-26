@@ -80,6 +80,7 @@ fn line(keys: Keys, policy_number: u32, results: Vec<LineResult>) -> LineRow {
         owner: SalesLineOwner {
             sales_order_id: key(Uuid::from_u128(1)),
             customer_id: key(Uuid::from_u128(2)),
+            numbers: None,
         },
         item_id: key(keys.item),
         site_location_id: key(keys.site),

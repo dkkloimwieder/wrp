@@ -213,6 +213,7 @@ pub fn chart_plan(
         let owner = SalesLineOwner {
             sales_order_id: key("order"),
             customer_id: key("customer"),
+            numbers: None,
         };
         (sale.line.clone(), owner)
     });

@@ -37,6 +37,8 @@ struct Line<'a> {
     sales_order_line_id: &'a str,
     sales_order_id: &'a str,
     customer_id: &'a str,
+    sales_order_number: Option<&'a str>,
+    sales_order_line_number: Option<&'a str>,
     item_id: &'a str,
     site_location_id: &'a str,
     need_date: chrono::NaiveDate,
@@ -50,12 +52,15 @@ struct Line<'a> {
 
 impl<'a> From<&'a LineRow> for Line<'a> {
     fn from(row: &'a LineRow) -> Self {
+        let numbers = row.owner.numbers.as_ref();
         Self {
             policy_number: row.policy_number,
             condition_number: row.condition_number,
             sales_order_line_id: &row.sales_order_line_id.0,
             sales_order_id: &row.owner.sales_order_id.0,
             customer_id: &row.owner.customer_id.0,
+            sales_order_number: numbers.map(|(order, _)| &**order),
+            sales_order_line_number: numbers.map(|(_, line)| &**line),
             item_id: &row.item_id.0,
             site_location_id: &row.site_location_id.0,
             need_date: row.need_date,

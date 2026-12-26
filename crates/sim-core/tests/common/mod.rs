@@ -567,6 +567,7 @@ impl Plant {
             let owner = SalesLineOwner {
                 sales_order_id: ExtKey(format!("order of {}", sale.line.0)),
                 customer_id: ExtKey("customer".into()),
+                numbers: None,
             };
             (sale.line.clone(), owner)
         });
