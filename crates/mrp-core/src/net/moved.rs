@@ -6,8 +6,8 @@
 //! work.
 //!
 //! The rule: before such a need gets a new lot, it keeps an open order that comes by its plan
-//! day. It takes an order that nobody else uses. If there is none, it takes one from a need
-//! that hours did not move and that a new lot can still serve in time.
+//! day and that no other need uses. It never takes an order from another need. A new lot for
+//! that need could wait for parts that the netting does not know yet.
 //!
 //! These units leave the netting before it starts, as a reservation does. So the netting has
 //! only real dates, and all other needs, sources and groups follow the normal rules. Orders
@@ -42,17 +42,6 @@ struct Supply {
     last_day: NaiveDate,
     key: SupplyRef,
     units: Decimal,
-}
-
-/// Units that a need uses from this day on in the plan without the rule.
-struct Used {
-    day: NaiveDate,
-    units: Decimal,
-    /// Real day of a need that has its units in time and that hours did not move.
-    ///
-    /// If a new lot also comes in time, the need can give its units away. A need that hours
-    /// moved never does, because its new lot would again be a second order.
-    can_change: Option<NaiveDate>,
 }
 
 /// Units that a need misses on its real day.
@@ -117,6 +106,14 @@ pub(super) fn plan_releases(
             .map(|(key, balance)| (balance.netting_date, balance.durable_key, key))
             .collect();
         real.sort_unstable();
+        // Stock that nobody uses before it expires leaves on the next day.
+        for (_, _, key) in &real {
+            let balance = &pool.supplies[*key];
+            if let Some(next) = balance.last_usable_date.and_then(|last| last.succ_opt()) {
+                let units = needs.entry(next).or_default();
+                *units = qty::checked_add(*units, balance.remaining_qty)?;
+            }
+        }
         let mut needs = needs.into_iter().peekable();
         // Units that the supplies before an order leave above the safety stock.
         let mut left = qty::checked_sub(Decimal::ZERO, safety_stock_qty)?;
@@ -169,30 +166,27 @@ pub(super) fn keep_orders(
     if pool.plan_days.is_empty() {
         return Ok(Vec::new());
     }
-    let mut supplies = free_supplies(pool, plan.snapshot_date, safety_stock_qty)?;
-    let mut plain = Plain::new(plan, pool, routes, &supplies)?;
-    let mut kept = plain.give(&mut supplies)?;
-    if !plain.missing.is_empty() {
-        // Now also take an order from a need that a new lot can serve in time.
-        plain.used.retain(|row| {
-            let new_lot = row
-                .can_change
-                .and_then(|need| routes.first_new_lot(need, row.units));
-            new_lot.is_none_or(|day| day > row.day)
-        });
-        kept.append(&mut plain.give(&mut supplies)?);
-    }
-    for row in &kept {
-        let open = pool.open_qty.entry(row.need).or_default();
-        *open = qty::checked_sub(*open, row.quantity)?;
-        if let Some(balance) = pool.supplies.get_mut(&row.order) {
-            balance.remaining_qty = qty::checked_sub(balance.remaining_qty, row.quantity)?;
+    let mut kept = Vec::new();
+    // A new lot for the smaller rest of a need can come sooner. The netting then refuses a
+    // late receipt that it took before, so look again until no need keeps an order.
+    loop {
+        let supplies = free_supplies(pool, plan.snapshot_date, safety_stock_qty)?;
+        let mut found = Plain::new(plan, pool, routes, &supplies)?.keep(&supplies)?;
+        if found.is_empty() {
+            return Ok(kept);
         }
+        for row in &found {
+            let open = pool.open_qty.entry(row.need).or_default();
+            *open = qty::checked_sub(*open, row.quantity)?;
+            if let Some(balance) = pool.supplies.get_mut(&row.order) {
+                balance.remaining_qty = qty::checked_sub(balance.remaining_qty, row.quantity)?;
+            }
+        }
+        let supplies = &pool.supplies;
+        pool.queue
+            .retain(|key| !supplies[key].remaining_qty.is_zero());
+        kept.append(&mut found);
     }
-    let supplies = &pool.supplies;
-    pool.queue
-        .retain(|key| !supplies[key].remaining_qty.is_zero());
-    Ok(kept)
 }
 
 // All units in their order, but the safety stock stays in stock. Without enough units, MRP
@@ -225,7 +219,8 @@ fn free_supplies(
 /// The needs with their supplies by date, if no need kept an order.
 #[derive(Default)]
 struct Plain {
-    used: Vec<Used>,
+    /// Units that the needs use, and the days from which they use them.
+    used: Vec<(NaiveDate, Decimal)>,
     missing: Vec<Missing>,
     /// Needs that still wait for a receipt.
     waiting: VecDeque<Missing>,
@@ -261,7 +256,7 @@ impl Plain {
                 plain.receive(supply)?;
             }
             let plan_day = pool.plan_days.get(&row.id).copied();
-            let open = plain.take(day, units, plan_day.is_none().then_some(row.need_date))?;
+            let open = plain.take(day, units)?;
             if !open.is_zero() {
                 let limit = later.peek().and(routes.first_new_lot(row.need_date, open));
                 plain.waiting.push_back(Missing {
@@ -294,11 +289,7 @@ impl Plain {
                 let take = units.min(row.units);
                 units = qty::checked_sub(units, take)?;
                 row.units = qty::checked_sub(row.units, take)?;
-                self.used.push(Used {
-                    day: supply.day,
-                    units: take,
-                    can_change: None,
-                });
+                self.used.push((supply.day, take));
             }
             if !units.is_zero() {
                 self.missing.extend(self.waiting.pop_front());
@@ -315,12 +306,7 @@ impl Plain {
     }
 
     /// Takes the units that are there on this day, and returns the open rest.
-    fn take(
-        &mut self,
-        day: NaiveDate,
-        units: Decimal,
-        can_change: Option<NaiveDate>,
-    ) -> Result<Decimal, PlanError> {
+    fn take(&mut self, day: NaiveDate, units: Decimal) -> Result<Decimal, PlanError> {
         while self.stock.pop_front_if(|(last, _)| *last < day).is_some() {}
         let mut open = units;
         while !open.is_zero()
@@ -333,22 +319,17 @@ impl Plain {
                 self.stock.pop_front();
             }
         }
-        self.used.push(Used {
-            day,
-            units: qty::checked_sub(units, open)?,
-            can_change,
-        });
+        self.used.push((day, qty::checked_sub(units, open)?));
         Ok(open)
     }
 
     // Gives the free units to the needs that miss some. A unit goes to the first plan day, so
     // most needs get an order. Of equal plan days, the job with the first hours gets it.
-    fn give(&mut self, supplies: &mut [Supply]) -> Result<Vec<Kept>, PlanError> {
-        let free = free_units(supplies, &self.used)?;
+    fn keep(mut self, supplies: &[Supply]) -> Result<Vec<Kept>, PlanError> {
         let mut next = 0;
         let mut open = BTreeSet::new();
         let mut kept = Vec::new();
-        for (supply, mut units) in supplies.iter_mut().zip(free) {
+        for (supply, mut units) in supplies.iter().zip(free_units(supplies, self.used)?) {
             while let Some(row) = self.missing.get(next).filter(|row| row.day < supply.day) {
                 open.insert((row.plan_day, row.day, next));
                 next += 1;
@@ -361,7 +342,6 @@ impl Plain {
                     let quantity = units.min(row.units);
                     units = qty::checked_sub(units, quantity)?;
                     row.units = qty::checked_sub(row.units, quantity)?;
-                    supply.units = qty::checked_sub(supply.units, quantity)?;
                     kept.push(Kept {
                         need: row.need,
                         order: supply.key.clone(),
@@ -373,15 +353,16 @@ impl Plain {
                 }
             }
         }
-        self.missing.retain(|row| !row.units.is_zero());
         Ok(kept)
     }
 }
 
 // Each need takes the last supply that is in time. So the first ones stay free.
-fn free_units(supplies: &[Supply], used: &[Used]) -> Result<Vec<Decimal>, PlanError> {
+fn free_units(
+    supplies: &[Supply],
+    mut used: Vec<(NaiveDate, Decimal)>,
+) -> Result<Vec<Decimal>, PlanError> {
     let mut free: Vec<_> = supplies.iter().map(|supply| supply.units).collect();
-    let mut used: Vec<_> = used.iter().map(|row| (row.day, row.units)).collect();
     used.sort_unstable();
     let mut end = supplies.len();
     for (day, mut units) in used.into_iter().rev() {
@@ -434,6 +415,9 @@ pub(super) fn add_pegs(
             }
             row.quantity = qty::checked_sub(row.quantity, take)?;
             let date = balance.expected_date();
+            if date > Some(need) {
+                keep_firm_order(plan, key);
+            }
             let peg = soft_peg(row.need, key.clone(), date, take);
             plan.result.peggings.push(peg);
             if let Some(balance) = pool.supplies.get_mut(key) {
@@ -447,11 +431,7 @@ pub(super) fn add_pegs(
         if row.quantity.is_zero() {
             continue;
         }
-        if let SupplyRef::External { supply_type, id } = &row.order
-            && *supply_type == SupplyType::FirmPlannedOrder
-        {
-            plan.kept_firm_orders.insert(id.clone());
-        }
+        keep_firm_order(plan, &row.order);
         let peg = soft_peg(row.need, row.order, expected, row.quantity);
         plan.result.peggings.push(peg);
     }
@@ -462,4 +442,13 @@ pub(super) fn add_pegs(
     pool.returned.extend(returned.difference(&queued).cloned());
     pool.sort_queue(plan.calc_horizon_date);
     Ok(())
+}
+
+// MRP plans no other order for the need, so a frozen order gets a message too.
+fn keep_firm_order(plan: &mut PlanState<'_>, order: &SupplyRef) {
+    if let SupplyRef::External { supply_type, id } = order
+        && *supply_type == SupplyType::FirmPlannedOrder
+    {
+        plan.kept_firm_orders.insert(id.clone());
+    }
 }

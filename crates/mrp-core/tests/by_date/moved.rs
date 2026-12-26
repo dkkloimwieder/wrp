@@ -524,9 +524,10 @@ fn a_refill_that_hours_moved_keeps_the_open_order() {
     };
     let message = [(9, EXPEDITE, Some(4))];
     assert_advice(&rows.build(), &[], &message);
-    // The same with a distant sale, which gets its own pumps and motors.
+    // A distant sale needs new pumps, and they use the purchase.
     rows.pump_sales.push((8, 40));
-    assert_advice(&rows.build(), &[lot(8, 38, 39)], &message);
+    let message = [(9, ActionType::RescheduleOut, Some(39))];
+    assert_advice(&rows.build(), &[lot(8, 3, 4)], &message);
 }
 
 /// Adds a second vendor of motors with a lower priority.
@@ -615,15 +616,16 @@ fn a_job_takes_the_first_order_that_nobody_else_needs() {
 }
 
 #[test]
-fn a_later_sale_gets_the_new_lot_and_the_job_keeps_its_order() {
-    // MRP must plan eight motors. The order belongs to the job, and the sale can wait for new
-    // motors, because they still come in time.
+fn a_later_sale_that_uses_the_order_keeps_it() {
+    // MRP must plan eight motors. The new pumps for the sale of day 11 use the order, so the
+    // job gets the new motors. MRP orders no unit twice.
     let rows = Rows {
         pump_sales: vec![(8, 10), (8, 11)],
         purchases: vec![(8, 9)],
         ..Rows::one_job()
     };
-    assert_advice(&rows.build(), &[lot(8, 9, 10)], &[(9, EXPEDITE, Some(4))]);
+    let message = [(9, ActionType::RescheduleOut, Some(10))];
+    assert_advice(&rows.build(), &[lot(8, 3, 4)], &message);
 }
 
 #[test]
@@ -645,7 +647,7 @@ fn a_transfer_on_its_way_covers_the_job_without_a_message() {
 #[test]
 fn a_job_takes_no_order_from_another_job() {
     // The first job needs an order by day 5. The second one has this order in time, and its
-    // sale is on day 23. A chain of such changes would move the orders of all later jobs.
+    // sale is on day 23.
     let rows = Rows {
         jobs: vec![(8, 3), (8, 11)],
         pump_sales: vec![(8, 6), (8, 23)],
@@ -654,6 +656,165 @@ fn a_job_takes_no_order_from_another_job() {
     };
     let message = [(5, ActionType::RescheduleOut, Some(11))];
     assert_advice(&rows.build(), &[lot(8, 2, 3)], &message);
+}
+
+#[test]
+fn stock_that_expires_does_not_cover_the_safety_stock() {
+    // The pumps in stock are the safety stock, but nobody can use them after day 4. So the
+    // stock needs the job on day 5, and the purchase of day 38 is too late for it.
+    let mut s = Rows {
+        pump_sales: vec![(8, 40)],
+        purchases: vec![(8, 38)],
+        safety_stock: (8, 0),
+        ..Rows::one_job()
+    }
+    .build();
+    let stock = &mut s.opening_stock[0];
+    assert_eq!(stock.node.item_id, key("pump"));
+    let lot_of_pumps = ExpiringStock {
+        free_qty: 8.into(),
+        last_usable_date: day(4),
+    };
+    stock.expiring.insert(key("old"), lot_of_pumps);
+    let result = plan(&s).unwrap();
+    assert!(motor_lots(&result).contains(&lot(8, 3, 4)));
+    assert_eq!(result.actions_by_type(EXPEDITE).count(), 0);
+}
+
+#[test]
+fn a_firm_purchase_that_replaces_the_kept_order_gets_the_message() {
+    // The sale of motors uses the safety stock, so the firm purchase of day 7 is free. It
+    // comes before the purchase of day 9 and serves the job.
+    let mut s = Rows {
+        motor_sales: vec![(8, 8)],
+        purchases: vec![(8, 9)],
+        stock: (0, 8),
+        safety_stock: (0, 8),
+        ..Rows::one_job()
+    }
+    .build();
+    let motor = s.supplies[1].node.clone();
+    let mut b = SnapshotBuilder::default();
+    b.item("motor");
+    b.firm_planned_order(&motor, 8, 7, OrderType::Purchase);
+    s.supplies.extend(b.build().supplies);
+    assert_eq!(motor_lots(&plan(&s).unwrap()), []);
+    assert_eq!(messages(&s), [expedite(7, 4, 8)]);
+}
+
+/// Pumps from frames, and frames from motors. Frames also have sales.
+#[derive(Debug, Clone, Default)]
+struct Levels {
+    /// Jobs by their start day, as in [Rows].
+    pump_jobs: Vec<(i32, i32)>,
+    frame_jobs: Vec<(i32, i32)>,
+    pump_sales: Vec<(i32, i32)>,
+    frame_sales: Vec<(i32, i32)>,
+    purchases: Vec<(i32, i32)>,
+    lead_days: u32,
+    /// Whether the frame jobs still need their motors.
+    open_motors: bool,
+}
+
+impl Levels {
+    fn build(&self) -> PlanningSnapshot {
+        let mut b = SnapshotBuilder::default();
+        let (pump, frame, motor) = (b.item("pump"), b.item("frame"), b.item("motor"));
+        for (item, part) in [(&pump, &frame), (&frame, &motor)] {
+            let bom = b.bom(item);
+            b.component(&bom, part, 1);
+            b.make(item, &bom, 1);
+        }
+        b.buy(&motor, self.lead_days);
+        for (node, sales) in [(&pump, &self.pump_sales), (&frame, &self.frame_sales)] {
+            for &(units, day) in sales {
+                b.sale(node, units, day);
+            }
+        }
+        for (node, jobs) in [(&pump, &self.pump_jobs), (&frame, &self.frame_jobs)] {
+            for &(units, start) in jobs {
+                let end = end_of_job(units, start);
+                let days = u32::try_from(end - start).unwrap();
+                let job = b.work_order(node, units, start, end, Some(days));
+                if node == &pump {
+                    b.work_order_input(&job, &frame, units, start);
+                } else if self.open_motors {
+                    b.work_order_input(&job, &motor, units, start);
+                }
+            }
+        }
+        for &(units, day) in &self.purchases {
+            b.po(&motor, units, day);
+        }
+        let mut s = b.build();
+        hours(&mut s);
+        let boms = [0, 1].map(|i| s.sources[i].bom_id.clone());
+        for job in &mut s.supplies {
+            let i = usize::from(job.node == frame);
+            if job.supply_type == SupplyType::WorkOrder {
+                job.bom_id.clone_from(&boms[i]);
+            }
+        }
+        s
+    }
+}
+
+/// Units and receipt of the new lots of an item.
+fn lots_of(result: &PlanningResult, item: &str) -> Vec<(Decimal, NaiveDate)> {
+    let lots = result.planned_orders.iter();
+    let lots = lots.filter(|lot| lot.node.item_id == key(item));
+    lots.map(|lot| (lot.quantity, lot.projected_available_date.unwrap()))
+        .collect()
+}
+
+#[test]
+fn a_job_takes_no_made_part_from_a_sale() {
+    // The frames of the job of day 8 are for the sale of day 10. New frames come on day 21,
+    // because their motors take 20 days. The pumps are for a sale of day 40.
+    let s = Levels {
+        pump_jobs: vec![(8, 4)],
+        frame_jobs: vec![(8, 8)],
+        pump_sales: vec![(8, 40)],
+        frame_sales: vec![(8, 10)],
+        lead_days: 20,
+        ..Levels::default()
+    }
+    .build();
+    let result = plan(&s).unwrap();
+    let sale = result
+        .requirements
+        .iter()
+        .find(|row| row.enables_supply.is_none() && row.node.item_id == key("frame"));
+    assert!(served_on_time(sale.unwrap()), "{sale:?}");
+}
+
+#[test]
+fn a_job_keeps_all_its_open_orders() {
+    // New frames for the 17 units come after three days, so the job waits for the sixteen
+    // units of day 3. The last unit comes on day 7.
+    for (last, combine_days) in [(1, 1), (4, 1), (1, 7), (1, 0)] {
+        let mut s = Levels {
+            pump_jobs: vec![(17, 1)],
+            frame_jobs: vec![(16, 1), (last, 6)],
+            pump_sales: vec![(17, 30)],
+            lead_days: 1,
+            ..Levels::default()
+        }
+        .build();
+        s.policies[1].combine_days = combine_days;
+        let result = plan(&s).unwrap();
+        assert_eq!(lots_of(&result, "frame"), [], "{last} {combine_days}");
+        let messages = result
+            .actions
+            .iter()
+            .filter(|m| matches!(m.target, ActionTarget::WorkOrder(_)));
+        let types: Vec<_> = messages.map(|m| m.action_type).collect();
+        assert_eq!(
+            types.iter().filter(|x| **x == EXPEDITE).count(),
+            2,
+            "{types:?}"
+        );
+    }
 }
 
 /// The same plant if MRP does not know the plan of its open orders.
@@ -828,4 +989,86 @@ fn nobody_else_waits_and_no_real_shortage_waits() {
         kept > plants / 20 && waiting > plants / 20,
         "{kept} {waiting}"
     );
+}
+
+/// A sale of a made part that is on time without the rule stays on time, and MRP orders fewer
+/// units. New lots of this part wait for their own parts, which the netting does not know.
+#[test]
+fn a_sale_of_a_made_part_almost_never_waits() {
+    let plants = if cfg!(debug_assertions) {
+        3_000
+    } else {
+        30_000
+    };
+    let mut units = [Decimal::ZERO; 2];
+    let (mut sales, mut late) = (0, Vec::new());
+    for seed in 0..plants {
+        let mut g = Random(seed * 11 + 5);
+        let list = |g: &mut Random, count: u32, first: i32, days: u32| -> Vec<_> {
+            let count = g.take(count);
+            let rows = (0..count).map(|_| (1 + g.take(16), first + g.take(days)));
+            rows.collect()
+        };
+        let levels = Levels {
+            pump_jobs: list(&mut g, 4, 0, 14),
+            frame_jobs: list(&mut g, 4, 0, 24),
+            pump_sales: list(&mut g, 5, 2, 38),
+            frame_sales: list(&mut g, 4, 1, 38),
+            purchases: list(&mut g, 5, 1, 34),
+            lead_days: 1 + u32::try_from(g.take(20)).unwrap(),
+            open_motors: g.take(2) == 0,
+        };
+        let mut s = levels.build();
+        let stations = &mut s.capacity.as_mut().unwrap().work_centers;
+        stations.get_mut(&key("M")).unwrap().unlimited = true;
+        for policy in &mut s.policies {
+            policy.combine_days = [0, 1, 7][usize::try_from(g.take(3)).unwrap()];
+        }
+        if g.take(3) == 0 {
+            // The safety stock of pumps expires.
+            s.policies[0].safety_stock_qty = 8.into();
+            let mut b = SnapshotBuilder::default();
+            let pump = b.item("pump");
+            b.free_stock(&pump, 0);
+            s.opening_stock = b.build().opening_stock;
+            let old = ExpiringStock {
+                free_qty: 8.into(),
+                last_usable_date: day(g.take(20)),
+            };
+            s.opening_stock[0].expiring.insert(key("old"), old);
+        }
+        for order in &mut s.supplies {
+            if order.supply_type == SupplyType::PurchaseOrderLine && g.take(3) == 0 {
+                order.supply_type = SupplyType::FirmPlannedOrder;
+                order.firm_planned_order_type = Some(OrderType::Purchase);
+                order.vendor_id = None;
+            }
+        }
+        let [with, without] = [s.clone(), without_plan_days(&s)].map(|s| plan(&s).unwrap());
+        for (total, result) in units.iter_mut().zip([&with, &without]) {
+            let lots = result.planned_orders.iter();
+            *total += lots.map(|lot| lot.quantity).sum::<Decimal>();
+        }
+        let on_time = |result: &PlanningResult| -> Vec<_> {
+            let rows = result.requirements.iter();
+            let rows = rows.filter(|row| row.node.item_id == key("frame"));
+            let sales = rows.filter(|row| row.enables_supply.is_none() && served_on_time(row));
+            sales.map(|row| row.demand.clone()).collect()
+        };
+        let own = on_time(&with);
+        for sale in on_time(&without) {
+            sales += 1;
+            if !own.contains(&sale) {
+                late.push(format!("seed {seed}: {sale:?} {levels:?}"));
+            }
+        }
+    }
+    eprintln!(
+        "units of all new lots {units:?}, {} of {sales} late",
+        late.len()
+    );
+    assert!(units[0] < units[1]);
+    // An open job counts from its planned day, also if its own parts are late. So the units
+    // that stay for a sale can belong to a later job. This is rare.
+    assert!(late.len() * 10_000 <= sales, "{late:#?}");
 }
