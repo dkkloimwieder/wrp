@@ -101,8 +101,13 @@ impl Free {
         Ok(Self(days))
     }
 
+    /// Returns the next day that can have free units.
+    ///
+    /// If a day has none, the days before it have none either.
     fn next_day(&self, last: NaiveDate) -> Option<NaiveDate> {
         let next = self.0.partition_point(|(day, _)| *day <= last);
+        let none = self.0.iter().rposition(|(_, units)| units.is_zero());
+        let next = next.max(none.map_or(0, |i| i + 1));
         self.0.get(next).map(|(day, _)| *day)
     }
 
@@ -262,42 +267,27 @@ pub(super) fn keep_orders(
     // The safety stock is a need too. A refill of today comes on this day.
     let refill = routes.first_refill(plan.snapshot_date, safety_stock_qty);
     let refill = refill.unwrap_or(plan.snapshot_date);
+    let floor = (refill, safety_stock_qty);
     // First give the units to the needs by their real days, as the netting does.
     for (need, limit) in needs.iter_mut().zip(&limits) {
         need.take(&mut free, need.day, *limit)?;
     }
-    let mut safety_stock = free.take(refill, safety_stock_qty)?;
-    let mut before: Vec<_> = needs.iter().map(|need| need.missing).collect();
-    before.push(qty::checked_sub(safety_stock_qty, safety_stock)?);
-    // Then the needs that hours moved can wait, but each one keeps as many units. A new lot can
-    // replace an order in time. The first needs go first, so the new lots are for the last ones.
-    free.give_back(refill, safety_stock)?;
-    for (need, limit) in needs.iter_mut().zip(&limits) {
-        if let Some(plan_day) = need.plan_day {
-            need.give_back(&mut free)?;
-            need.take(&mut free, plan_day, *limit)?;
-        }
-    }
-    for (need, limit) in needs.iter_mut().zip(&limits) {
-        if need.plan_day.is_none() && routes.all_bought() && *limit == need.day {
+    let mut safety_stock = wait(&mut needs, &mut free, &limits, routes, floor)?;
+    if safety_stock.is_none() && !routes.all_bought() {
+        // The production time of a new lot depends on its units, and the netting makes one lot for
+        // a group of needs. So other needs can take the orders. A lead time has no such effect.
+        for need in &mut needs {
             need.give_back(&mut free)?;
         }
+        let groups = take_in_groups(&mut needs, &mut free, routes)?;
+        for (limit, group) in limits.iter_mut().zip(groups) {
+            *limit = group.max(*limit);
+        }
+        safety_stock = wait(&mut needs, &mut free, &limits, routes, floor)?;
     }
-    let first_later = needs.partition_point(|need| need.day < refill);
-    let (first, later) = needs.split_at_mut(first_later);
-    for (need, limit) in first.iter_mut().zip(&limits) {
-        need.take(&mut free, need.plan_day.unwrap_or(need.day), *limit)?;
-    }
-    safety_stock = free.take(refill, safety_stock_qty)?;
-    for (need, limit) in later.iter_mut().zip(&limits[first_later..]) {
-        need.take(&mut free, need.plan_day.unwrap_or(need.day), *limit)?;
-    }
-    let mut after: Vec<_> = needs.iter().map(|need| need.missing).collect();
-    after.push(qty::checked_sub(safety_stock_qty, safety_stock)?);
-    let mut change = after.iter().zip(&before);
-    if change.all(|(after, before)| after >= before) {
+    let Some(safety_stock) = safety_stock else {
         return Ok(Vec::new());
-    }
+    };
     let kept = assign(
         &supplies,
         (refill, safety_stock),
@@ -315,6 +305,91 @@ pub(super) fn keep_orders(
     pool.queue
         .retain(|key| !supplies[key].remaining_qty.is_zero());
     Ok(kept)
+}
+
+/// Gives the units to the needs in the order and the groups of the netting.
+///
+/// Returns the last day of a late receipt for each need.
+fn take_in_groups(
+    needs: &mut [Need],
+    free: &mut Free,
+    routes: &Routes<'_>,
+) -> Result<Vec<NaiveDate>, PlanError> {
+    for need in &mut *needs {
+        need.take(free, need.day, need.day)?;
+    }
+    let mut limits = Vec::with_capacity(needs.len());
+    let mut last = NaiveDate::MIN;
+    while let Some(first) = needs.get(limits.len()) {
+        let (start, day) = (limits.len(), first.day);
+        let mut end = start + 1;
+        if !first.missing.is_zero() {
+            let days = routes.group_days();
+            let later = &needs[end..];
+            end += later.partition_point(|need| (need.day - day).num_days() < days);
+            let mut units = Decimal::ZERO;
+            for need in &needs[start..end] {
+                units = qty::checked_add(units, need.missing)?;
+            }
+            let lot = routes.first_new_lot(first.need_date, units).unwrap_or(day);
+            last = if days > 0 { last.max(lot) } else { lot };
+        }
+        for need in &mut needs[start..end] {
+            let limit = last.max(need.day);
+            need.take(free, need.day, limit)?;
+            limits.push(limit);
+        }
+    }
+    Ok(limits)
+}
+
+/// Lets the needs that hours moved wait for later units.
+///
+/// Returns the units of the safety stock, or none if this has no use.
+fn wait(
+    needs: &mut [Need],
+    free: &mut Free,
+    limits: &[NaiveDate],
+    routes: &Routes<'_>,
+    (refill, safety_stock_qty): (NaiveDate, Decimal),
+) -> Result<Option<Decimal>, PlanError> {
+    let before: Vec<_> = needs.iter().map(|need| need.missing).collect();
+    let safety_stock_before = free.take(refill, safety_stock_qty)?;
+    free.give_back(refill, safety_stock_before)?;
+    // Each need that can wait keeps as many units. A new lot can replace an order in time. The
+    // first needs go first, so the new lots are for the last ones.
+    for (need, limit) in needs.iter_mut().zip(limits) {
+        if let Some(plan_day) = need.plan_day {
+            need.give_back(free)?;
+            need.take(free, plan_day, *limit)?;
+        }
+    }
+    for (need, limit) in needs.iter_mut().zip(limits) {
+        if need.plan_day.is_none() && routes.all_bought() && *limit == need.day {
+            need.give_back(free)?;
+        }
+    }
+    let first_later = needs.partition_point(|need| need.day < refill);
+    let (first, later) = needs.split_at_mut(first_later);
+    for (need, limit) in first.iter_mut().zip(limits) {
+        need.take(free, need.plan_day.unwrap_or(need.day), *limit)?;
+    }
+    let safety_stock = free.take(refill, safety_stock_qty)?;
+    for (need, limit) in later.iter_mut().zip(&limits[first_later..]) {
+        need.take(free, need.plan_day.unwrap_or(need.day), *limit)?;
+    }
+    // Without fewer new units, only these needs and the safety stock are a reason to wait.
+    let mut gains = safety_stock > safety_stock_before;
+    let mut change = qty::checked_sub(safety_stock_before, safety_stock)?;
+    for (need, before) in needs.iter().zip(before) {
+        gains |= need.plan_day.is_some() && need.missing < before;
+        change = qty::checked_add(change, qty::checked_sub(need.missing, before)?)?;
+    }
+    if gains || change < Decimal::ZERO {
+        return Ok(Some(safety_stock));
+    }
+    free.give_back(refill, safety_stock)?;
+    Ok(None)
 }
 
 type Supplies = Vec<(NaiveDate, SupplyRef, Decimal)>;
@@ -409,6 +484,15 @@ fn assign(
     Ok(kept)
 }
 
+/// Names the orders in place of their free parts, before [super::early::join_parts].
+pub(super) fn join_parts(pool: &PoolState<'_>, kept: &mut [Kept]) {
+    for row in kept {
+        if let Some(order) = pool.free_parts.get(&row.order) {
+            row.order = order.clone();
+        }
+    }
+}
+
 /// Units that a need can get in place of its late order, by the day on which they come.
 #[derive(Default)]
 struct Sooner {
@@ -467,10 +551,20 @@ pub(super) fn add_pegs(
     }
     let bought = routes.is_some_and(Routes::all_bought);
     let mut returned = BTreeSet::new();
+    let mut checked = NaiveDate::MIN;
     for mut peg in late {
         let id = peg.requirement_id;
         let need = day_of(id);
         let order = peg.effective_avail_date;
+        let moved = pool.plan_days.contains_key(&id);
+        if need > checked {
+            // The needs come in the order of their days, so expired stock has no more use.
+            let last = |key: &SupplyRef| pool.supplies[key].last_usable_date;
+            sooner
+                .free
+                .retain(|(_, key)| last(key).is_none_or(|last| last >= need));
+            checked = need;
+        }
         let usable = |pool: &PoolState<'_>, key: &SupplyRef| {
             // A new purchase can still come sooner. The hours of a new job can be taken.
             let new_job = matches!(key, SupplyRef::Planned(_)) && !bought;
@@ -522,13 +616,15 @@ pub(super) fn add_pegs(
                 raise_lot(&mut pool.planned_order_priority, lot, priority);
             }
             let day = arrival(pool, &key);
-            if day > Some(need) {
+            if day > Some(need) && moved {
                 keep_firm_order(&mut plan.kept_firm_orders, &key);
             }
             pegs.push(soft_peg(id, key, day, quantity));
         }
         if !peg.pegged_qty.is_zero() {
-            keep_firm_order(&mut plan.kept_firm_orders, &peg.supply);
+            if moved {
+                keep_firm_order(&mut plan.kept_firm_orders, &peg.supply);
+            }
             pegs.push(peg);
         }
     }

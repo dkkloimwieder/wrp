@@ -357,7 +357,7 @@ fn net_pools<'a>(
                     .as_ref()
                     .filter(|_| policy.safety_stock_qty > Decimal::ZERO);
                 let safety_stock_qty = floor.map_or(Decimal::ZERO, |_| policy.safety_stock_qty);
-                let kept = match &routes {
+                let mut kept = match &routes {
                     Some(routes) => moved::keep_orders(plan, &mut pool, routes, safety_stock_qty)?,
                     None => Vec::new(),
                 };
@@ -376,6 +376,7 @@ fn net_pools<'a>(
                 {
                     places::settle(routes, plan, &mut pool, refills)?;
                 }
+                moved::join_parts(&pool, &mut kept);
                 early::join_parts(plan, &mut pool)?;
                 moved::add_pegs(plan, &mut pool, routes.as_ref(), kept)?;
                 if let Some(routes) = &routes {

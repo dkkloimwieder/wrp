@@ -9,9 +9,10 @@ use std::collections::BTreeMap;
 use chrono::{Days, NaiveDate};
 use mrp_core::fixture::{SnapshotBuilder, day};
 use mrp_core::{
-    ActionTarget, ActionType, EnabledSupply, ExpiringStock, ExtKey, LotSizingRule, OrderType,
-    PlanningMethod, PlanningResult, PlanningSnapshot, PoolNodeKey, Requirement, SupplyOccurrence,
-    SupplyRef, SupplyType, plan,
+    ActionTarget, ActionType, EnabledSupply, ExpiringStock, ExtKey, LotGroup, LotOrigin,
+    LotSizingRule, OrderType, PastGroup, PastOrder, PlanHistory, PlanningMethod, PlanningResult,
+    PlanningSnapshot, PoolNodeKey, Requirement, SupplyOccurrence, SupplyRef, SupplyType,
+    TriggerType, plan,
 };
 use rust_decimal::Decimal;
 
@@ -820,6 +821,76 @@ fn an_order_that_becomes_free_serves_the_next_job() {
 }
 
 #[test]
+fn a_job_keeps_an_order_that_comes_earlier_than_planned() {
+    // The simulation planned the purchase for day 12, and it now comes on day 9.
+    let Shop { mut s, motor } = shop(10, Some((8, 9)));
+    let purchase = s.supplies[1].id.clone();
+    let group = LotGroup {
+        first_day: day(12),
+        end: Some(day(13)),
+        trigger_type: TriggerType::MrpShortage,
+    };
+    s.history = Some(PlanHistory {
+        orders: vec![PastOrder {
+            supply: SupplyRef::External {
+                supply_type: SupplyType::PurchaseOrderLine,
+                id: purchase,
+            },
+            node: motor.clone(),
+            origin: LotOrigin {
+                plan_date: day(12),
+                plan_release: day(11),
+                group,
+                number: 1,
+                priority: 0,
+                refill_rank: false,
+                available_date: None,
+            },
+            release_date: day(8),
+            open_parts: Vec::new(),
+            early_units: Decimal::ZERO,
+            early_parts: Vec::new(),
+        }],
+        groups: vec![PastGroup { node: motor, group }],
+    });
+    assert_kept(&s);
+}
+
+#[test]
+fn a_job_keeps_its_stock_if_no_need_gains_units() {
+    // The sale of day 6 would take the stock, and the sale of day 20 would get the new lot.
+    // The job would then wait for the purchase, and MRP orders as many units.
+    let rows = Rows {
+        motor_sales: vec![(8, 6), (8, 20)],
+        purchases: vec![(8, 9)],
+        stock: (0, 8),
+        ..Rows::one_job()
+    };
+    let message = [(9, ActionType::RescheduleOut, Some(20))];
+    assert_advice(&rows.build(), &[lot(8, 5, 6)], &message);
+}
+
+#[test]
+fn a_firm_purchase_for_a_sale_that_did_not_move_has_no_message() {
+    // The firm purchase is late for the sale of day 3. The job misses three units.
+    let mut s = Rows {
+        motor_sales: vec![(8, 3)],
+        purchases: vec![(8, 5), (5, 9)],
+        lead_days: 6,
+        ..Rows::one_job()
+    }
+    .build();
+    let firm = &mut s.supplies[1];
+    firm.supply_type = SupplyType::FirmPlannedOrder;
+    firm.firm_planned_order_type = Some(OrderType::Purchase);
+    firm.vendor_id = None;
+    let result = plan(&s).unwrap();
+    let firm = |target: &ActionTarget| matches!(target, ActionTarget::FirmPlannedOrder(_));
+    assert!(!result.actions.iter().any(|m| firm(&m.target)));
+    assert_advice(&s, &[lot(3, 0, 6)], &[(9, EXPEDITE, Some(4))]);
+}
+
+#[test]
 fn a_small_change_inside_the_dampener_gives_no_message() {
     let mut s = shop(10, Some((8, 9))).s;
     s.policies[1].reschedule_in_dampener_days = 5;
@@ -1088,6 +1159,50 @@ fn a_job_takes_no_made_part_from_a_sale() {
 }
 
 #[test]
+fn stock_for_a_part_of_the_job_gives_no_second_order() {
+    // The production time of new frames depends on their number. The netting needs new frames
+    // only for the units that the stock does not cover.
+    for (units, start, sale, frame_job) in [(80, 2, 40, (40, 4)), (16, 0, 9, (8, 1))] {
+        let mut s = Levels {
+            pump_jobs: vec![(units, start)],
+            frame_jobs: vec![frame_job],
+            pump_sales: vec![(units, sale)],
+            lead_days: 1,
+            ..Levels::default()
+        }
+        .build();
+        let mut b = SnapshotBuilder::default();
+        b.item("pump");
+        let frame = b.item("frame");
+        b.free_stock(&frame, units / 2);
+        s.opening_stock = b.build().opening_stock;
+        let result = plan(&s).unwrap();
+        assert_eq!(lots_of(&result, "frame"), [], "{units}");
+        let mut messages = result.actions_by_type(EXPEDITE);
+        let frame_job = ActionTarget::WorkOrder(s.supplies[1].id.clone());
+        assert!(messages.any(|m| m.target == frame_job), "{units}");
+        assert_eq!(result.actions_by_type(ActionType::Cancel).count(), 0);
+    }
+}
+
+#[test]
+fn needs_of_one_day_leave_the_job_its_order() {
+    // Both sales wait for the job of 16 frames, because new frames for both take as long.
+    let s = Levels {
+        pump_jobs: vec![(8, 20)],
+        frame_jobs: vec![(16, 0), (8, 20)],
+        pump_sales: vec![(8, 40)],
+        frame_sales: vec![(8, 0), (8, 0)],
+        lead_days: 1,
+        ..Levels::default()
+    }
+    .build();
+    let result = plan(&s).unwrap();
+    assert_eq!(lots_of(&result, "frame"), []);
+    assert_eq!(result.actions_by_type(ActionType::Cancel).count(), 0);
+}
+
+#[test]
 fn a_job_keeps_all_its_open_orders() {
     // New frames for the 17 units come after three days, so the job waits for the sixteen
     // units of day 3. The last unit comes on day 7.
@@ -1319,9 +1434,12 @@ fn cancels_used_order(result: &PlanningResult, other: &PlanningResult) -> bool {
     })
 }
 
-/// No other need gets its units later than without the rule, except on time. A job waits only
-/// for an open order that comes early enough for its real need. And no job gets a new lot
-/// while such an order is free.
+/// A job waits only for an open order that comes early enough for its real need. And no job
+/// gets a new lot while such an order is free.
+///
+/// The other needs stay on time, but another need of the same day or of an earlier day can get
+/// the units. A need that is late without the rule too can wait longer. In these small plants,
+/// only parts of a job or a new lot do so, and no sale.
 ///
 /// MRP also orders no more units than for the same plant with each such need on its plan day,
 /// and it cancels no order that this plan uses.
@@ -1434,6 +1552,10 @@ fn nobody_else_waits_and_no_real_shortage_waits() {
                         });
                         rows.map(|row| row.covered_on_time_qty).sum()
                     };
+                    assert!(
+                        row.enables_supply.is_some(),
+                        "seed {seed}: {row:?} {rows:?}"
+                    );
                     assert!(
                         !served_on_time(base) || on_time(&with) >= on_time(&without),
                         "seed {seed}: {row:?} {rows:?}"

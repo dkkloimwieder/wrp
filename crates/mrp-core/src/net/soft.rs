@@ -345,6 +345,16 @@ impl Routes<'_> {
         types.all(|source_type| source_type == SourceType::Buy)
     }
 
+    /// Returns the days of one group of needs, or 0 if each need gets a lot of its own.
+    pub(super) fn group_days(&self) -> i64 {
+        let days = self.policy.combine_days;
+        i64::from(if self.policy.combines_needs() {
+            days
+        } else {
+            0
+        })
+    }
+
     /// Returns the last day of a receipt that replaces a refill of the safety stock.
     pub(super) fn first_refill(&self, today: NaiveDate, units: Decimal) -> Option<NaiveDate> {
         self.attainable_day(TriggerType::SafetyStockRefill, today, units)
