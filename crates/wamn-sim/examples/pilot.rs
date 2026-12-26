@@ -8,7 +8,9 @@
 //!
 //! `--changes` compares each plan with the one before it. It counts the planned orders
 //! that changed, by the first reason, and tells other quantities from orders with only other
-//! dates. Each trial compares its plans in a second thread, so the run waits only for the copy
+//! dates. The reason Loss counts the real orders that have fewer units than at the plan
+//! before. An order without any units left is not there any more, so only the number of
+//! reduced orders of the trial has it. Each trial compares its plans in a second thread, so the run waits only for the copy
 //! of each plan. The times of the steps do not contain this copy. The program prints both
 //! times for each trial.
 //!
@@ -100,15 +102,21 @@ fn lot_key(node: &PoolNodeKey, origin: &LotOrigin) -> LotKey {
     (node.clone(), origin.group, origin.number)
 }
 
+/// A planned lot of the last plan.
+struct Lot {
+    id: PlannedOrderId,
+    release_date: NaiveDate,
+    quantity: Decimal,
+}
+
 /// The last plan of a trial.
 #[derive(Default)]
 struct Last {
-    /// Planned lots by their key, with the release date.
-    lots: BTreeMap<LotKey, (PlannedOrderId, NaiveDate)>,
+    lots: BTreeMap<LotKey, Lot>,
     /// Lots without hours, although their route has rates.
     late: BTreeSet<LotKey>,
-    /// Numbers of the real orders in the input of the plan.
-    real: Vec<String>,
+    /// Units of the real orders in the input of the plan, by their number.
+    real: BTreeMap<String, Decimal>,
 }
 
 /// What the watch keeps of one trial.
@@ -303,12 +311,13 @@ fn ready_units(input: &PlanningSnapshot) -> BTreeMap<ExtKey, Decimal> {
 
 /// Counts the changed orders by their first reason.
 ///
-/// The view has no values of a real order, so only planned orders count.
+/// The view has only the units of a real order. So a real order counts only if it lost units,
+/// and a planned order counts with each change.
 fn count_changes(found: Vec<Change>) -> BTreeMap<Reason, Changed> {
     let mut quantities = BTreeSet::new();
     let mut orders = BTreeSet::new();
     for change in found {
-        if !change.order.ends_with("(released)") {
+        if change.root == Reason::Loss || !change.order.ends_with("(released)") {
             if !matches!(change.field, Field::Release | Field::Receipt) {
                 quantities.insert(change.order.clone());
             }
@@ -357,7 +366,10 @@ impl Clock {
         let supplies = input.supplies.iter();
         let real = supplies.map(|row| {
             let place = self.names.place(&row.node);
-            order(row.id.0.clone(), place, OrderType::Work)
+            OrderView {
+                quantity: row.received_qty + row.remaining_qty + row.withheld_qty,
+                ..order(row.id.0.clone(), place, OrderType::Work)
+            }
         });
         self.real = real.collect();
         self.known.clear();
@@ -394,12 +406,18 @@ impl Clock {
             if row.order_type == OrderType::Work && !with_hours.contains(&row.id) {
                 next.late.insert(key.clone());
             }
-            next.lots.insert(key, (row.id, row.release_date));
+            let lot = Lot {
+                id: row.id,
+                release_date: row.release_date,
+                quantity: row.quantity,
+            };
+            next.lots.insert(key, lot);
         }
         if let Some(comparison) = &self.comparison {
             let begin = Instant::now();
             let real = std::mem::take(&mut self.real);
-            next.real = real.iter().map(|row| row.id.clone()).collect();
+            let units = real.iter().map(|row| (row.id.clone(), row.quantity));
+            next.real = units.collect();
             let plan = NextPlan {
                 row: self.rows.len().saturating_sub(1),
                 progress: progress(&self.last, &next, &self.known, date),
@@ -445,18 +463,24 @@ fn progress(
     today: NaiveDate,
 ) -> Progress {
     let mut progress = Progress::default();
-    for (key, (id, release)) in &last.lots {
+    // Only a loss lowers the units of a real order.
+    let lost = |id: &String, before: Decimal| next.real.get(id).is_some_and(|now| *now < before);
+    for (key, lot) in &last.lots {
         if let Some(real) = known.get(key) {
-            progress.released.insert(planned(*id), real.clone());
-        } else if *release < today && !next.lots.contains_key(key) {
+            if lost(real, lot.quantity) {
+                progress.reduced.insert(real.clone());
+            }
+            progress.released.insert(planned(lot.id), real.clone());
+        } else if lot.release_date < today && !next.lots.contains_key(key) {
             // The order ended before this plan, and its history ended too.
-            let gone = format!("gone {}", id.0);
-            progress.released.insert(planned(*id), gone);
+            let gone = format!("gone {}", lot.id.0);
+            progress.released.insert(planned(lot.id), gone);
         }
     }
-    let open: BTreeSet<&str> = next.real.iter().map(String::as_str).collect();
-    let real = last.real.iter().chain(progress.released.values()).cloned();
-    progress.finished = real.filter(|id| !open.contains(id.as_str())).collect();
+    let reduced = last.real.iter().filter(|(id, units)| lost(id, **units));
+    progress.reduced.extend(reduced.map(|(id, _)| id.clone()));
+    let real = last.real.keys().chain(progress.released.values()).cloned();
+    progress.finished = real.filter(|id| !next.real.contains_key(id)).collect();
     progress
 }
 
@@ -701,7 +725,7 @@ fn print_trial(number: usize, trial: &TrialValues) {
         (average.unwrap_or_default() * Decimal::from(count)).round()
     };
     println!(
-        "  trial {number}: due {}, on time {}, late {}, not shipped {}, days late {} + {} of open lines, stock {:.0}, setup {:.1} h, run {:.1} h, jobs without good units {:.0}",
+        "  trial {number}: due {}, on time {}, late {}, not shipped {}, days late {} + {} of open lines, stock {:.0}, setup {:.1} h, run {:.1} h, jobs without good units {:.0}, scrapped {:.0}, reduced orders {}",
         trial.lines_due,
         trial.lines_on_time,
         trial.lines_late,
@@ -712,6 +736,8 @@ fn print_trial(number: usize, trial: &TrialValues) {
         trial.setup_hours,
         trial.run_hours,
         trial.loss_value,
+        trial.scrapped_value.unwrap_or_default(),
+        trial.reduced_orders.unwrap_or_default(),
     );
 }
 
