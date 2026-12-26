@@ -191,7 +191,7 @@ pub fn part(
     row
 }
 
-/// Builds a need with its place in the plan.
+/// Builds a need of day zero with its place in the plan.
 pub fn need(
     key: NeedKey,
     requirement: u64,
@@ -202,17 +202,18 @@ pub fn need(
         key,
         node: Arc::new(node.clone()),
         rank: ReqId(requirement),
+        need_date: date(0),
         quantity: quantity.into(),
     }
 }
 
-/// Gives units of a supply to a need.
+/// Gives units of a supply to a need. MRP expects them on day zero.
 pub fn peg(need: NeedKey, supply: PegSupply, quantity: impl Into<Decimal>) -> PegRow {
     PegRow {
         need,
         supply,
         quantity: quantity.into(),
-        late: false,
+        ready: Some(date(0)),
     }
 }
 

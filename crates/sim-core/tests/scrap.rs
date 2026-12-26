@@ -15,7 +15,7 @@ use mrp_core::{PoolNodeKey, SupplyType};
 use rust_decimal::Decimal;
 use sched_core::material::MaterialScope;
 use sim_core::engine::{PartUse, Planner, RandomEvents};
-use sim_core::fixture::sale;
+use sim_core::fixture::{purchase, sale};
 use sim_core::planner::NoWatch;
 use sim_core::random::Trial;
 use sim_core::settings::{Events, Range};
@@ -105,6 +105,63 @@ fn row_11_later_operations_work_on_fewer_units_and_take_fewer_parts() {
         );
         assert_eq!(run.log.scrapped, [(hour(0, 10), id, units(8))]);
         assert_eq!(run.log.reduced.len(), 1);
+    }
+}
+
+/// A late job needs days and hours only for the units that are left.
+#[test]
+fn row_11_a_late_job_counts_the_work_of_its_units() {
+    for capacity in [false, true] {
+        let mut b = PlantBuilder::new(120);
+        let [a, p] = ["A", "P"].map(|name| b.item(name));
+        b.station("M1", &a.site_location_id, &[(0, 10 * HOUR)], &[]);
+        // With capacity, the lot must fit before its sale. Then its booked days are over.
+        let (per_hour, day) = if capacity { (10, 2) } else { (1, 1) };
+        let steps = vec![rate(10, "M1", 10), rate(20, "M1", per_hour)];
+        b.make(&a, 1, steps, &[(&p, units(1), 1)]);
+        b.catalog.buy(&p, 9);
+        let mut plant = b.build(Opening {
+            // The second operation waits for its parts until day 6.
+            purchases: vec![purchase("1", &p, 100, 6)],
+            sales: vec![sale("1", &a, 100, day)],
+            ..Opening::default()
+        });
+        for item in [&a, &p] {
+            plant.make_whole(&item.item_id);
+        }
+        if capacity {
+            with_capacity(&mut plant);
+        }
+        let events = losing(&[(&a, 1, 0, 60)], &Events::default());
+        let run = plant.run(&Options {
+            days: 5,
+            events: Some(&events),
+            ..Options::default()
+        });
+        assert_eq!(run.log.scrapped.len(), 1);
+        for day in 2..5 {
+            let input = &run.plan_of(day).input;
+            let supplies = input.supplies.iter();
+            let mut jobs = supplies.filter(|row| row.supply_type == SupplyType::WorkOrder);
+            let job = jobs
+                .find(|row| row.id == run.log.started[0].job.key())
+                .unwrap();
+            assert_eq!(job.remaining_qty, units(40));
+            if !capacity {
+                // 40 units take 40 hours, which end three days after the present one.
+                assert_eq!(job.remaining_run_days, Some(3), "day {day}");
+            }
+            if let Some(capacity) = &input.capacity {
+                // 40 units need four hours. The late lot for the lost units books none.
+                let work = capacity
+                    .existing_orders
+                    .iter()
+                    .flat_map(|row| &row.operations);
+                let work: i64 = work.map(|row| row.remaining_s).sum();
+                let past: i64 = capacity.past_open_s.values().sum();
+                assert_eq!((work, past), (0, 4 * HOUR), "day {day}");
+            }
+        }
     }
 }
 

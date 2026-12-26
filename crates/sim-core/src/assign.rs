@@ -71,6 +71,8 @@ pub struct Claim {
     pub rank: ReqId,
     /// Units that the plan gave to the need.
     pub quantity: Decimal,
+    /// Date on which MRP expects the units. Absent if nobody knows it.
+    pub ready: Option<NaiveDate>,
     /// Whether MRP expects the units after the need date.
     pub late: bool,
 }
@@ -154,13 +156,11 @@ impl Assignments {
             while let Some(first) = pegs.next_if(|peg| peg.need == row.key) {
                 // Netting can give units of one supply to a need in several passes.
                 let mut quantity = first.quantity;
-                let mut late = first.late;
                 let mut valid = quantity > Decimal::ZERO;
                 while let Some(more) =
                     pegs.next_if(|peg| (peg.need, peg.supply) == (first.need, first.supply))
                 {
                     valid &= more.quantity > Decimal::ZERO;
-                    late |= more.late;
                     quantity = add(quantity, more.quantity)?;
                 }
                 assigned = add(assigned, quantity)?;
@@ -178,7 +178,8 @@ impl Assignments {
                             need: row.key,
                             rank: row.rank,
                             quantity,
-                            late,
+                            ready: first.ready,
+                            late: first.ready > Some(row.need_date),
                         };
                         claims.push((supply, claim));
                     }
@@ -343,6 +344,65 @@ impl Assignments {
         self.drop_claims(key, quantity, true)
     }
 
+    /// Gives units of a need to another need of the same node, first the reserved ones and then
+    /// the claims, the late ones last. Two parts of one order can share their units so.
+    pub(crate) fn hand_over(
+        &mut self,
+        from: NeedKey,
+        to: NeedKey,
+        quantity: Decimal,
+    ) -> Result<(), SimError> {
+        let Some(giver) = self.needs.get_mut(&from) else {
+            missing(from);
+        };
+        let reserved = quantity.min(giver.reserved);
+        giver.reserved = subtract(giver.reserved, reserved)?;
+        let node = giver.node.clone();
+        let Some(taker) = self.needs.get_mut(&to) else {
+            missing(to);
+        };
+        assert_eq!(taker.node, node, "{from:?} and {to:?} need other parts");
+        taker.reserved = add(taker.reserved, reserved)?;
+        let rank = taker.rank;
+        let mut rest = subtract(quantity, reserved)?;
+        let claims = self.claims_of(from);
+        let mut rows: Vec<_> = claims.map(|(supply, claim)| (supply, *claim)).collect();
+        rows.sort_by_key(|(supply, claim)| (claim.late, *supply));
+        for (supply, claim) in rows {
+            let units = rest.min(claim.quantity);
+            if units.is_zero() {
+                break;
+            }
+            rest = subtract(rest, units)?;
+            let claims = self.coming.entry(supply).or_default();
+            for row in claims.iter_mut().filter(|row| row.need == from) {
+                row.quantity = subtract(row.quantity, units)?;
+            }
+            if let Some(row) = claims.iter_mut().find(|row| row.need == to) {
+                row.quantity = add(row.quantity, units)?;
+            } else {
+                claims.push(Claim {
+                    need: to,
+                    rank,
+                    quantity: units,
+                    ..claim
+                });
+                claims.sort_unstable_by_key(|row| (row.rank, row.need));
+                if let Some(need) = self.needs.get_mut(&to) {
+                    need.suppliers.push(supply);
+                    need.suppliers.sort_unstable();
+                }
+            }
+            if units == claim.quantity {
+                claims.retain(|row| row.need != from);
+                if let Some(need) = self.needs.get_mut(&from) {
+                    need.suppliers.retain(|row| *row != supply);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Takes units, first the reserved ones, and closes each need that is served.
     ///
     /// The caller has checked all needs of one job, transfer or sale with [Self::can_take].
@@ -418,13 +478,13 @@ impl Assignments {
 
     /// Lowers the claims on an order to the units that it still brings.
     ///
-    /// The last claims lose their units first. Returns the lost units of each need in the
-    /// order of the claims.
+    /// The last claims lose their units first. Returns these claims with the units that they
+    /// lost, in their order.
     pub(crate) fn cut(
         &mut self,
         supply: SupplyKey,
         quantity: Decimal,
-    ) -> Result<Vec<(NeedKey, Decimal)>, SimError> {
+    ) -> Result<Vec<Claim>, SimError> {
         let mut rows = Vec::new();
         let Some(claims) = self.coming.get_mut(&supply) else {
             return Ok(rows);
@@ -438,7 +498,10 @@ impl Assignments {
             let lost = over.min(last.quantity);
             over = subtract(over, lost)?;
             last.quantity = subtract(last.quantity, lost)?;
-            rows.push((last.need, lost));
+            rows.push(Claim {
+                quantity: lost,
+                ..*last
+            });
             if last.quantity.is_zero() {
                 let Some(need) = self.needs.get_mut(&last.need) else {
                     missing(last.need);
@@ -580,6 +643,8 @@ pub struct NeedRow {
     pub node: Arc<PoolNodeKey>,
     /// Requirement in the plan, which also gives the order of the claims.
     pub rank: ReqId,
+    /// Date on which the need takes its units.
+    pub need_date: NaiveDate,
     /// Units needed.
     pub quantity: Decimal,
 }
@@ -593,8 +658,9 @@ pub struct PegRow {
     pub supply: PegSupply,
     /// Units assigned.
     pub quantity: Decimal,
-    /// Whether MRP expects the units after the need date.
-    pub late: bool,
+    /// Date on which MRP expects the units of an order. Absent for stock, and if nobody
+    /// knows the date.
+    pub ready: Option<NaiveDate>,
 }
 
 /// A planned order with everything that the factory needs to make it real.
@@ -812,6 +878,7 @@ pub fn read_plan(
             key,
             node,
             rank: row.id,
+            need_date: row.need_date,
             quantity: row.required_qty,
         });
     }
@@ -827,7 +894,7 @@ pub fn read_plan(
             need,
             supply,
             quantity: peg.pegged_qty,
-            late: peg.late,
+            ready: peg.effective_avail_date,
         });
     }
     Ok(NewPlan { lots, needs, pegs })

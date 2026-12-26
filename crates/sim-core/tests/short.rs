@@ -17,12 +17,12 @@ use mrp_core::{ExtKey, LotSizingRule, OrderType, PlannedOrderId, PlanningMethod,
 use rust_decimal::Decimal;
 use sched_core::SchedTime;
 use sim_core::SimError;
-use sim_core::assign::NewPlan;
+use sim_core::assign::{NewPlan, PegRow};
 use sim_core::engine::{Loss, PartUse, Planner, RandomEvents};
 use sim_core::fixture::changes::{Change, Field, Reason, all_changes};
 use sim_core::fixture::follow::{Followed, follow_short, follow_with};
 use sim_core::fixture::plant::{PlantInputs, case_c};
-use sim_core::fixture::{lot, midnight, need, node, part, peg, purchase, run, sale};
+use sim_core::fixture::{date, lot, midnight, need, node, part, peg, purchase, run, sale};
 use sim_core::ids::{JobId, NeedKey, PegSupply, SaleId, SupplyKey, WorkRef};
 use sim_core::planner::NoWatch;
 use sim_core::random::Trial;
@@ -79,6 +79,18 @@ struct Bench {
 impl Bench {
     /// Give the units of each job, the motors of one product and the free motors.
     fn new(started: i64, planned: i64, pumps: &[i64], each: &str, free: i64) -> Self {
+        Self::with_jobs(started, planned, pumps, pumps.len(), each, free)
+    }
+
+    /// Only the first lots of pumps become jobs.
+    fn with_jobs(
+        started: i64,
+        planned: i64,
+        pumps: &[i64],
+        jobs: usize,
+        each: &str,
+        free: i64,
+    ) -> Self {
         let mut world = World::new(Opening {
             stock: vec![(at("motor"), units(free))],
             sales: vec![sale("1", &at("pump"), pumps.iter().sum::<i64>(), 9)],
@@ -119,7 +131,7 @@ impl Bench {
         let queues = BTreeMap::from([(sched_core::ExtKey("M".into()), vec![first])]);
         world.set_queues(queues, Vec::new());
         let motor = world.create_job(PlannedOrderId(1));
-        let above = (2..).zip(pumps);
+        let above = (2..).zip(&pumps[..jobs]);
         let above = above.map(|(number, _)| world.create_job(PlannedOrderId(number)));
         let above = above.collect();
         world.start_operation(motor, 0, run(Some("M"), midnight(0), midnight(1)));
@@ -202,12 +214,87 @@ fn row_21_and_22a_the_units_follow_the_ratio_of_the_parts() {
             assert_eq!(job.planned_start_qty, units(pumps));
         }
         // The sale misses the pumps until the next plan.
-        let lost: Decimal = bench.world.lost()[&at("pump")]
-            .iter()
-            .map(|row| row.units)
-            .sum();
+        let lost = bench.world.lost()[&at("pump")];
         assert_eq!(lost, units(pumps - left), "{pumps} with {each}");
     }
+}
+
+#[test]
+fn row_26_a_transfer_that_leaves_as_its_parts_follows_their_ratio() {
+    // Ten kits leave as 20 bolts. Three of the bolts are lost, so eight kits can go.
+    let far = PoolNodeKey {
+        site_location_id: ExtKey("far".into()),
+        ..at("kit")
+    };
+    let mut world = World::new(Opening {
+        sales: vec![sale("1", &far, 10, 9)],
+        stations: vec![sched_core::ExtKey("M".into())],
+        ..Opening::default()
+    })
+    .unwrap();
+    let mut bolts = lot(1, OrderType::Work, &at("bolt"), 20);
+    bolts.operations = 1;
+    let trip = lot(2, OrderType::Transfer, &far, 10);
+    let sold = NeedKey::Sale(SaleId(0), 0);
+    let sent = NeedKey::PlannedTransfer(trip.id, 0);
+    let order = |id| PegSupply::Order(SupplyKey::Planned(id));
+    let plan = NewPlan {
+        needs: vec![need(sold, 2, &far, 10), need(sent, 1, &at("bolt"), 20)],
+        pegs: vec![
+            peg(sold, order(trip.id), 10),
+            peg(sent, order(bolts.id), 20),
+        ],
+        lots: vec![bolts, trip],
+    };
+    world.apply_plan(plan).unwrap();
+    let first = QueuedOperation {
+        work: WorkRef::Planned(PlannedOrderId(1)),
+        operation: 0,
+        start_at: midnight(0),
+        end_at: midnight(1),
+    };
+    let queues = BTreeMap::from([(sched_core::ExtKey("M".into()), vec![first])]);
+    world.set_queues(queues, Vec::new());
+    let bolts = world.create_job(PlannedOrderId(1));
+    let trip = world.order_transfer(PlannedOrderId(2));
+    world.start_operation(bolts, 0, run(Some("M"), midnight(0), midnight(1)));
+    let ratios = Ratios(BTreeMap::new());
+    let effects = world.scrap(bolts, 0, units(3), true, &ratios).unwrap();
+    world.check();
+    let reduced = [SupplyKey::Job(bolts), SupplyKey::Transfer(trip)];
+    assert_eq!(effects.reduced, reduced);
+    assert_eq!(world.ordered()[&trip].quantity, units(8));
+    let goods = world
+        .assignments()
+        .need(NeedKey::Transfer(trip, 0))
+        .unwrap();
+    assert_eq!(goods.open(), units(16));
+    assert_eq!(world.lost()[&far], units(2));
+}
+
+/// Two lines of one part need five units each, and five are free.
+#[test]
+fn row_25_two_lines_of_one_part_do_not_use_the_same_free_units() {
+    let mut world = World::new(Opening {
+        stock: vec![(at("bolt"), units(5))],
+        ..Opening::default()
+    })
+    .unwrap();
+    let mut pump = lot(1, OrderType::Work, &at("pump"), 5);
+    let lines = [1, 2].map(|number| part(&mut pump, number, 0, &at("bolt"), 5));
+    let plan = NewPlan {
+        lots: vec![pump],
+        needs: lines.to_vec(),
+        pegs: Vec::new(),
+    };
+    world.apply_plan(plan).unwrap();
+    let job = world.create_job(PlannedOrderId(1));
+    let covers = |first, second| {
+        let parts = [(0, units(first)), (1, units(second))];
+        world.covers(job, &parts).unwrap()
+    };
+    assert!(covers(5, 0) && covers(3, 2));
+    assert!(!covers(5, 5) && !covers(3, 3));
 }
 
 #[test]
@@ -222,45 +309,77 @@ fn row_22_the_order_with_the_later_need_gets_smaller() {
     assert_eq!(bench.job(0).quantity, units(48));
 }
 
-#[test]
-fn row_23e_newer_goods_end_the_count_of_the_lost_units() {
-    let mut bench = Bench::new(10, 10, &[10], "1", 0);
-    bench.lose(3, true);
-    let lost =
-        |world: &World| -> Decimal { world.lost().values().flatten().map(|row| row.units).sum() };
-    assert_eq!(lost(&bench.world), units(3));
-    // The next plan makes the pumps again. Only late ones can stop an order.
-    let plan = |late| {
-        let mut again = lot(1, OrderType::Work, &at("pump"), 3);
-        again.operations = 0;
-        let sold = NeedKey::Sale(SaleId(0), 0);
-        let job = SupplyKey::Job(bench.above[0]);
-        let mut newer = peg(sold, PegSupply::Order(SupplyKey::Planned(again.id)), 3);
-        newer.late = late;
-        let line = NeedKey::JobLine(bench.above[0], 0);
-        NewPlan {
-            lots: vec![again],
-            needs: vec![
-                need(sold, 2, &at("pump"), 10),
-                need(line, 1, &at("motor"), 7),
-            ],
-            pegs: vec![
-                peg(sold, PegSupply::Order(job), 7),
-                newer,
-                peg(line, PegSupply::Order(SupplyKey::Job(bench.motor)), 7),
-            ],
+/// A loss below a job of 60 pumps and a planned lot of 40, and the plan after it.
+///
+/// The lot gets 38 old motors and two new ones. A later lot gets 40 new ones.
+fn lot_behind_a_loss(new_motors: u32) -> (Bench, NewPlan) {
+    let mut bench = Bench::with_jobs(100, 100, &[60, 40], 1, "1", 0);
+    bench.lose(2, true);
+    assert_eq!(bench.world.lost()[&at("motor")], units(2));
+    let sold = NeedKey::Sale(SaleId(0), 0);
+    let job = bench.above[0];
+    let motors = PegSupply::Order(SupplyKey::Job(bench.motor));
+    let new = lot(4, OrderType::Work, &at("motor"), 42);
+    let made = PegSupply::Order(SupplyKey::Planned(new.id));
+    let mut lots = vec![new];
+    let mut needs = vec![
+        need(sold, 9, &at("pump"), 100),
+        need(NeedKey::JobLine(job, 0), 1, &at("motor"), 60),
+    ];
+    let mut pegs = vec![
+        peg(NeedKey::JobLine(job, 0), motors, 60),
+        peg(sold, PegSupply::Order(SupplyKey::Job(job)), 60),
+        peg(
+            sold,
+            PegSupply::Order(SupplyKey::Planned(PlannedOrderId(2))),
+            40,
+        ),
+    ];
+    for number in [2, 3] {
+        let mut pump = lot(number, OrderType::Work, &at("pump"), 40);
+        let line = part(&mut pump, number, 0, &at("motor"), 40);
+        let old = if number == 2 { 38 } else { 0 };
+        let mut late = peg(line.key, made, 40 - old);
+        late.ready = Some(date(new_motors));
+        pegs.push(late);
+        if old > 0 {
+            pegs.push(peg(line.key, motors, old));
         }
-    };
-    let mut in_time = bench.world.clone();
-    in_time.apply_plan(plan(false)).unwrap();
-    assert_eq!(lost(&in_time), units(0));
-    bench.world.apply_plan(plan(true)).unwrap();
-    assert_eq!(lost(&bench.world), units(3));
-    let job = bench.world.create_job(PlannedOrderId(1));
-    let done = bench.world.finish_job(job, units(2), midnight(1), units(0));
-    assert_eq!(done.unwrap().quantity, units(3));
-    bench.world.release(SupplyKey::Job(job)).unwrap();
-    assert_eq!(lost(&bench.world), units(1));
+        needs.push(line);
+        lots.push(pump);
+    }
+    (bench, NewPlan { lots, needs, pegs })
+}
+
+#[test]
+fn row_23e_new_goods_in_time_end_the_count_of_the_lost_units() {
+    let (mut bench, plan) = lot_behind_a_loss(0);
+    bench.world.apply_plan(plan).unwrap();
+    assert!(bench.world.lost().is_empty());
+}
+
+/// Each lost unit makes one order smaller, and only the order that misses it.
+#[test]
+fn row_24_each_lost_unit_is_used_up_once() {
+    let (mut bench, plan) = lot_behind_a_loss(9);
+    // While the lot is planned, each plan finds the same two units again.
+    for _ in 0..3 {
+        bench.world.apply_plan(plan.clone()).unwrap();
+        assert_eq!(bench.world.lost()[&at("motor")], units(2));
+    }
+    let orders = bench.world.orders_behind_losses();
+    assert_eq!(orders, [SupplyKey::Planned(PlannedOrderId(2))]);
+    let jobs = [2, 3].map(|number| bench.world.create_job(PlannedOrderId(number)));
+    for job in jobs {
+        bench
+            .world
+            .leave_out_losses(SupplyKey::Job(job), &bench.ratios)
+            .unwrap();
+        bench.world.check();
+    }
+    let made = jobs.map(|job| bench.world.jobs()[&job].quantity);
+    assert_eq!(made, [units(38), units(40)]);
+    assert!(!bench.world.lost().contains_key(&at("motor")));
 }
 
 // ---- Complete runs of a chain ----
@@ -729,7 +848,7 @@ fn three_percent_more() -> Events {
 #[test]
 fn row_25_a_job_starts_the_units_that_its_parts_allow() {
     let random = |events: &Events| RandomEvents::new(Trial { seed: 1, number: 1 }, events).unwrap();
-    for operations in [1, 2] {
+    for operations in [1, 2, 3] {
         let steps: Vec<_> = (1..=operations).map(|n| rate(10 * n, "M1", 50)).collect();
         let last = steps.len() - 1;
         let (plant, [a, p]) = more_use(
@@ -760,11 +879,23 @@ fn row_25_a_job_starts_the_units_that_its_parts_allow() {
             // Fewer units start, and nothing is scrapped.
             assert_eq!((job.start_qty, job.scrapped()), (units(99), units(0)));
             assert_eq!(run.log.scrapped, []);
+            // 99 units at 50 for one hour.
+            assert_eq!(run.log.started[0].run.run_s, 7_128);
         } else {
-            // One unit passed the first operation for nothing.
+            // One unit passed the operations before the last one for nothing.
             assert_eq!((job.start_qty, job.scrapped()), (units(100), units(1)));
-            assert_eq!(job.operations[0].scrapped, units(1));
-            let start = run.work(&a)[1].1;
+            let lost: Vec<_> = job.operations.iter().map(|row| row.scrapped).collect();
+            let expected = if operations == 2 {
+                &[1, 0][..]
+            } else {
+                &[0, 1, 0]
+            };
+            assert!(
+                lost.iter()
+                    .eq(&expected.iter().copied().map(units).collect::<Vec<_>>())
+            );
+            let work = run.work(&a);
+            let start = work.iter().find(|row| row.0 == last).unwrap().1;
             assert_eq!(run.log.scrapped[0].0, start);
         }
 
@@ -877,16 +1008,18 @@ fn row_25_a_job_that_can_run_no_unit_waits_for_its_parts() {
 #[test]
 fn row_25a_a_start_can_cancel_another_order_that_is_due() {
     // Two units of A have no work and need more P than planned, so one unit starts. The gate
-    // above needs two A for its only unit. It is due in the same second.
+    // above needs two A for its only unit. It is due in the same second, and it is behind A in
+    // the queue, because A became real one day before it. P is one day late.
     let mut b = PlantBuilder::new(60);
     let [gate, a, p] = ["G", "A", "P"].map(|name| b.item(name));
     b.station("M1", &a.site_location_id, SHIFT, &[]);
-    b.make(&gate, 0, vec![step(10, "M1", 0, 0)], &[(&a, units(2), 0)]);
-    b.make(&a, 0, vec![step(10, "M1", 0, 0)], &[(&p, units(1), 0)]);
+    let steps = vec![step(10, "M1", 0, 0), step(20, "M1", 0, 0)];
+    b.make(&gate, 0, steps, &[(&a, units(2), 0)]);
+    b.make(&a, 1, vec![step(10, "M1", 0, 0)], &[(&p, units(1), 0)]);
     b.catalog.buy(&p, 9);
     let mut plant = b.build(Opening {
-        stock: vec![(p.clone(), units(2))],
-        sales: vec![sale("1", &gate, 1, 0)],
+        purchases: vec![purchase("1", &p, 2, 1)],
+        sales: vec![sale("1", &gate, 1, 2)],
         ..Opening::default()
     });
     for item in [&gate, &a, &p] {
@@ -894,19 +1027,24 @@ fn row_25a_a_start_can_cancel_another_order_that_is_due() {
     }
     let events = Events {
         part_use_pct: Some(fixed(100)),
+        late_purchases: Some(LateVariant {
+            percent: Decimal::ONE_HUNDRED,
+            days: fixed(1),
+        }),
         ..Events::default()
     };
     let events = RandomEvents::new(Trial { seed: 1, number: 1 }, &events).unwrap();
     let run = plant.run(&Options {
-        days: 3,
-        release_days: 7,
+        days: 5,
+        release_days: 1,
         short_production: true,
         events: Some(&events),
         ..Options::default()
     });
     assert_eq!(canceled(&run).len(), 1);
     assert_eq!(made(&run, &a)[0], units(1));
-    assert_eq!(run.plan_of(1).ordered(&gate), units(1));
+    assert_eq!(run.log.created[0].0, hour(1, 0));
+    assert_eq!(run.plan_of(3).ordered(&gate), units(1));
 }
 
 /// A motor from the other site goes into the pump.
@@ -1173,8 +1311,12 @@ fn row_18_late_goods_never_make_an_order_smaller() {
         assert_eq!(short.world, wait.world, "seed {seed}");
         assert_eq!((short.log.reduced.len(), short.log.scrapped.len()), (0, 0));
         assert!(short.world.lost().is_empty());
-        let pegs = short.plans.iter().flat_map(|plan| &plan.plan.pegs);
-        late += pegs.filter(|peg| peg.late).count();
+        for plan in short.plans.iter().map(|plan| &plan.plan) {
+            let dates = plan.needs.iter().map(|need| (need.key, need.need_date));
+            let dates: BTreeMap<_, _> = dates.collect();
+            let is_late = |peg: &&PegRow| peg.ready > Some(dates[&peg.need]);
+            late += plan.pegs.iter().filter(is_late).count();
+        }
     }
     println!("{late} late assignments");
     assert!(late > 500);
@@ -1250,7 +1392,8 @@ fn row_32_each_missing_unit_is_planned_exactly_once() {
     assert!(exact > 300);
 }
 
-/// Every order that gets smaller has a lost unit below it or in itself.
+/// Started units are good or scrapped, and only short production starts fewer units. The tests in
+/// lost_units.rs compare each smaller order with the lost units below it.
 #[test]
 fn row_30_the_units_of_each_order_balance_with_short_production() {
     let (mut smaller, mut ended, mut transfers) = (0, 0, 0);

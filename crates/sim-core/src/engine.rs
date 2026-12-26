@@ -1797,6 +1797,9 @@ impl<'a, P: Planner> Engine<'a, P> {
 
     // Units that can start with their real use of parts. Nothing means that the job waits.
     //
+    // Fewer units are always a whole number, also for an item in kilograms. The new job for
+    // the rest can miss parts again, and it would become smaller without end.
+    //
     // A job whose parts are not enough for one unit waits too, for each policy. A new job in
     // its place would have the same small number of parts, and it could never start.
     fn units_with_parts(
@@ -1813,8 +1816,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             return Ok(Some(all));
         }
         if self.short_production {
-            let item = &self.world.jobs()[&id].node.item_id;
-            let units = largest_units(all, self.whole_items.contains(item), |units| {
+            let units = largest_units(all, true, |units| {
                 let used = self.used(id, operation, units)?;
                 self.world.covers(id, &used.unwrap_or_default())
             })?;

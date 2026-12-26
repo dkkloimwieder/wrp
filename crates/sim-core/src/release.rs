@@ -88,7 +88,7 @@ impl ReleaseRule {
     /// The scheduler gives a lot no place before all its parts come. So the factory asks at
     /// the plan if the lot can run with fewer units.
     pub(crate) fn starts_before_next_plan(&self, today: NaiveDate, lot: &PlannedLot) -> bool {
-        !self.applies(lot) && self.contains(today, lot)
+        !self.applies(lot) && lot.release_date < after(today, self.replan_days)
     }
 
     /// Finds the orders that become real between the plan of today and the next one.

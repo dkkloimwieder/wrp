@@ -393,9 +393,9 @@ pub struct World {
     without_station: VecDeque<QueuedOperation>,
     // Scheduled seconds of planned lots. A lot that becomes a job takes them with it.
     lot_hours: BTreeMap<(PlannedOrderId, usize), BTreeMap<NaiveDate, i64>>,
-    // Lost units that no newer order replaced, by the node that lost them. Only the rules of
-    // short production read them, and no plan does.
-    lost: BTreeMap<Arc<PoolNodeKey>, Vec<LostUnits>>,
+    // Units that needs miss because of a loss. Only the rules of short production read them,
+    // and no plan does. An entry of a need that is not open any more has no meaning.
+    lost: BTreeMap<NeedKey, Vec<LostUnits>>,
     history: History,
     counters: Counters,
 }
@@ -621,6 +621,7 @@ impl World {
                 "a part of a planned lot has no requirement",
             ));
         }
+        self.lost = self.share_losses(&needs, &pegs)?;
         self.assignments = Assignments::rebuild(&mut self.stock, needs, pegs)?;
         for (supply, claims) in self.assignments.coming() {
             let (units, claimed) = self.claimed(supply, claims)?;
@@ -632,7 +633,7 @@ impl World {
         }
         self.set_queues(BTreeMap::new(), Vec::new());
         self.set_hours(WorkHours::new());
-        self.count_lost_again()
+        Ok(())
     }
 
     // Whether a need is open for exactly this quantity of this node.
@@ -946,7 +947,6 @@ impl World {
         );
         self.stock.release(&lot.node, lot.quantity)?;
         self.history.add_units(supply, lot.quantity)?;
-        self.replace_lost(supply, &lot.node, lot.quantity)?;
         self.assignments
             .arrive(&mut self.stock, supply, &lot.node, lot.quantity)?;
         Ok(lot)
@@ -975,8 +975,7 @@ impl World {
             let node = found(self.assignments.need(key), "need", key).node();
             // MRP plans all parts at the source site of the transfer.
             origin.get_or_insert_with(|| node.site_location_id.clone());
-            self.assignments
-                .rename_need(key, NeedKey::Transfer(id, index));
+            self.rename_need(key, NeedKey::Transfer(id, index));
         }
         let origin = found(origin, "origin of", lot);
         self.assignments
@@ -1120,7 +1119,7 @@ impl World {
             .rename_supply(SupplyKey::Planned(lot), SupplyKey::Job(id));
         let mut lines = Vec::with_capacity(row.lines.len());
         for (index, line) in row.lines.into_iter().enumerate() {
-            self.assignments.rename_need(
+            self.rename_need(
                 NeedKey::PlannedLine(lot, line.requirement),
                 NeedKey::JobLine(id, index),
             );
@@ -1471,11 +1470,10 @@ impl World {
                 "the lots in processing of {node:?} do not match its stock"
             );
         }
-        for (node, rows) in &self.lost {
-            let valid = rows.iter().all(|row| row.units > Decimal::ZERO);
+        for (key, rows) in &self.lost {
             assert!(
-                valid && !rows.is_empty() && rows.is_sorted_by_key(|row| row.after),
-                "the lost units of {node:?} are impossible: {rows:?}"
+                !rows.is_empty() && rows.iter().all(|row| row.units > Decimal::ZERO),
+                "the lost units of {key:?} are impossible: {rows:?}"
             );
         }
         for (key, station) in &self.stations {

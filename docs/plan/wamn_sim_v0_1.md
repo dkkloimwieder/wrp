@@ -383,9 +383,11 @@ The other rules with true are:
 - MRP plans the missing units at its next run, once on each level.
 - **Late goods.** A late purchase, transfer or job never makes an order smaller. If an order also waits for such goods, it keeps this need and waits.
 - **Transfers.** An ordered transfer follows the same rule until it leaves.
-- **Release.** If units are lost below a planned order, its release leaves out the units that come after its planned start. Each lost unit does this once at each level. The factory counts the lost units until newer orders replace them.
+- **Release.** If units are lost below a planned order, its release leaves out the units that come after its planned start because of the loss.
+- **Whose units are missing.** At each plan, the factory puts the lost units back in their old place in the line of the units. An order misses a unit because of the loss if two things are true. The unit comes after the need date, and it would come earlier in this line. Each lost unit counts once at each level, for the first of these needs. A sale or a forecast uses its part up without a further effect. If the new units come in time, no order misses the lost ones, and the factory forgets them.
+- **Several lines with one part.** If an order needs one part at several operations, its lines share the units. The order can give units of one line to another one.
 - **No release ahead.** With `release_days` 0, the rule looks at each planned lot that starts before the next plan. If only lost units are late for it, the plan makes it real with fewer units.
-- **Use of parts.** If the real use of parts is higher than planned, the job starts the units that its parts allow. At a later operation, the other units are scrap. If the parts allow no unit, the job waits.
+- **Use of parts.** If the real use of parts is higher than planned, the job starts the whole units that its parts allow. This also holds for an item in kilograms. At a later operation, the other units are scrap. If the parts allow no whole unit, the job waits.
 - If the work does not begin, the attempt to start changes nothing.
 
 A sale still ships only as a complete line.
@@ -773,7 +775,7 @@ Ctrl-C during `run` cancels the run. After a cancel, also from another process, 
 - No freight cost and no limit on trucks.
 - No partial shipments.
 - One lost unit makes each level smaller once. MRP can then give units of a later order to the new small orders, because their need is earlier. So a later order can wait for two units with all its units.
-- If a node has lost units and another order for it is late too, the rule of the release cannot tell which units are the reason. It then uses at most the lost units.
+- If the new units come in time, but a later order for this item is late for its own reason, the rule of the release cannot always tell the two apart. It then leaves out at most the number of the lost units, once.
 - If a transfer leaves as the parts of a phantom, its need after a loss can be one part too high until the next plan.
 - If the parts of a running job are not enough, the units without parts are scrap at once. Their value has only the operations that are finished.
 - An allowance of a small order adds at least one unit. 4 motors with an allowance of 2 percent are 5. Without the event `part_use_pct`, the job uses all 5.
@@ -925,8 +927,10 @@ The order of the owner did not settle these points.
 
 79. The own scrap of an order also counts as a reduced order.
 80. If the parts of a job allow no unit at its start, the job waits and is not canceled. The order wanted a cancel. A job for one pump with 1 kg of grease and a real use of 1.03 kg shows the reason. Each new job gets 1 kg again, so nobody ever makes the pump.
-81. The rule of the release counts lost units and not late ones. So a late purchase or transfer never makes an order smaller, and no order gets smaller again on each day.
+81. The rule of the release starts only with a lost unit, and it uses each one up once at each level. So a late purchase or transfer never makes an order smaller, and no order gets smaller again on each day.
 82. With `release_days` 0, the rule of the release acts at the plan and not at the start. The scheduler places a lot only after its last part comes, so a lot without two motors has no start on its planned day.
 83. At the moment of the loss, a released order gets smaller. It does not matter whether the new units can come in time. Only the rule of the release asks for the time.
 84. The scrap allowance of a policy leaves out made parts, but MRP and the standard cost use each stored allowance. Otherwise the plans of the real app change.
 85. A canceled order gives its booked hours back. A job that lost all its units after work keeps them, as each finished job.
+86. A job that starts with fewer units starts a whole number, also of an item in kilograms. In millionths, 100 kg with too few parts became 97.087379 kg, then 2.827787, 0.082363 and so on. Each of these orders needs a setup and a purchase.
+87. If nothing is left of a part, the order ends, also if its need for one millionth rounds to 0.

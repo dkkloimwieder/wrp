@@ -191,12 +191,19 @@ impl PlantBuilder {
         parts: &[(&PoolNodeKey, Decimal, usize)],
     ) {
         let revision = self.catalog.bom(node);
-        for (part, quantity, operation) in parts {
+        for (index, (part, quantity, operation)) in parts.iter().enumerate() {
             let line = self.catalog.component(&revision, part, *quantity);
+            // A route can have several lines with one part.
+            let before = parts[..index].iter().filter(|row| row.0 == *part).count();
+            let again = if before > 0 {
+                format!("/{before}")
+            } else {
+                String::new()
+            };
             let row = RouteLine {
                 bom_revision_id: revision.clone(),
                 operation: *operation,
-                durable_key: format!("{}/{}", revision.0, part.item_id.0).into(),
+                durable_key: format!("{}/{}{again}", revision.0, part.item_id.0).into(),
             };
             self.lines.insert(line, row);
         }

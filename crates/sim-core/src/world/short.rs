@@ -2,18 +2,27 @@
 //!
 //! Only a lost unit makes the quantity of a real order smaller. Late goods never do. With
 //! short production, each released order that waits for a lost unit gets smaller too, level
-//! by level. A loss at a sale, a forecast or a planned lot waits as [LostUnits] for the next
-//! plan. MRP reads only the present quantities, so it plans each missing unit once.
+//! by level. MRP reads only the present quantities, so it plans each missing unit once.
+//!
+//! A loss at a sale, a forecast or a planned lot waits as [LostUnits] for the next plan. The
+//! rule of [World::share_losses] then says who misses these units:
+//!
+//! > A need misses a unit because of a loss if the unit comes after the need date, and if it
+//! > would come earlier with the lost units in their old place in the line. Each lost unit
+//! > counts once at each level, for the first of these needs. A sale and a forecast use their
+//! > part up, a released order runs without it, and a planned lot keeps it for the next plan.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
+use chrono::NaiveDate;
 use mrp_core::{ExtKey, PlannedOrderId, PoolNodeKey, ReqId};
 use rust_decimal::Decimal;
 
 use super::{Job, JobOperation, OperationStatus, World, found};
+use crate::assign::{Claim, NeedRow, PegRow};
 use crate::engine::PartUse;
-use crate::ids::{JobId, NeedKey, SupplyKey, TransferId, WorkRef};
+use crate::ids::{JobId, NeedKey, PegSupply, SupplyKey, TransferId, WorkRef};
 use crate::stock::{add, subtract};
 use crate::{SimError, error};
 
@@ -44,25 +53,13 @@ pub trait PartNeeds {
     fn is_whole(&self, item: &ExtKey) -> bool;
 }
 
-/// Lost units of an item at a site that no newer order replaced until now.
+/// Lost units of an item at a site that a need misses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LostUnits {
-    /// Units that an order above can still miss.
+    /// Number of the lost units.
     pub units: Decimal,
-    /// Number of the last real order at the time of the loss. Only later orders replace
-    /// these units.
-    pub after: u64,
-}
-
-impl LostUnits {
-    fn is_replaced_by(&self, order: SupplyKey) -> bool {
-        match order {
-            SupplyKey::Planned(_) => true,
-            SupplyKey::Purchase(id) => id.0 > self.after,
-            SupplyKey::Job(id) => id.0 > self.after,
-            SupplyKey::Transfer(id) => id.0 > self.after,
-        }
-    }
+    /// Date on which MRP expected them. Absent if nobody knew it.
+    pub ready: Option<NaiveDate>,
 }
 
 /// What a loss of units changed in the factory.
@@ -84,6 +81,9 @@ pub struct LossEffects {
 
 /// Needs with the units that nobody brings any more.
 type Missing = Vec<(NeedKey, Decimal)>;
+
+/// Units with the date on which they come, for a part of a line of needs.
+type Dated = (NaiveDate, Decimal);
 
 /// Orders whose quantity fell, with the units that they still bring.
 type Fallen = VecDeque<(SupplyKey, Decimal)>;
@@ -133,15 +133,239 @@ fn owner(need: NeedKey) -> Option<SupplyKey> {
     }
 }
 
+/// Takes the first units out of a line.
+fn take_first(line: &mut VecDeque<Dated>, quantity: Decimal) -> Result<Vec<Dated>, SimError> {
+    let mut rest = quantity;
+    let mut rows = Vec::new();
+    while rest > Decimal::ZERO
+        && let Some((date, units)) = line.front_mut()
+    {
+        let taken = rest.min(*units);
+        rows.push((*date, taken));
+        rest = subtract(rest, taken)?;
+        *units = subtract(*units, taken)?;
+        if units.is_zero() {
+            line.pop_front();
+        }
+    }
+    Ok(rows)
+}
+
+/// Returns the units that come after a date and later than in the other list.
+///
+/// Both lists have the same number of units, and each unit has a partner by its place.
+fn delayed(mut now: Vec<Dated>, mut without: Vec<Dated>, after: NaiveDate) -> Decimal {
+    now.sort_unstable();
+    without.sort_unstable();
+    let mut partners = without.into_iter();
+    let mut partner = partners.next();
+    let mut sum = Decimal::ZERO;
+    for (date, mut units) in now {
+        while units > Decimal::ZERO
+            && let Some((other, rest)) = &mut partner
+        {
+            let both = units.min(*rest);
+            if date > after && date > *other {
+                sum += both;
+            }
+            units -= both;
+            *rest -= both;
+            if rest.is_zero() {
+                partner = partners.next();
+            }
+        }
+    }
+    sum
+}
+
+/// Returns the needs of one node that miss lost units, with their share.
+///
+/// The needs have the order in which MRP serves them, each one with the units that it gets.
+/// The losses are in the order of their dates.
+fn shares(
+    needs: &[(&NeedRow, Vec<Dated>)],
+    mut losses: Vec<LostUnits>,
+) -> Result<Vec<(NeedKey, Vec<LostUnits>)>, SimError> {
+    // The line of the units as it would be without the loss.
+    let mut line: Vec<Dated> = needs.iter().flat_map(|row| row.1.iter().copied()).collect();
+    for loss in &losses {
+        let date = loss.ready.unwrap_or(NaiveDate::MAX);
+        let place = line.iter().position(|row| row.0 > date);
+        line.insert(place.unwrap_or(line.len()), (date, loss.units));
+    }
+    let mut line = VecDeque::from(line);
+    let mut found = Vec::new();
+    for (need, units) in needs {
+        let without = take_first(&mut line, need.quantity)?;
+        let mut rest = delayed(units.clone(), without, need.need_date);
+        let mut share = Vec::new();
+        while rest > Decimal::ZERO
+            && let Some(first) = losses.first_mut()
+        {
+            let units = rest.min(first.units);
+            share.push(LostUnits { units, ..*first });
+            rest = subtract(rest, units)?;
+            first.units = subtract(first.units, units)?;
+            if first.units.is_zero() {
+                losses.remove(0);
+            }
+        }
+        // Nobody makes a sale or a forecast smaller, but its part of the loss is used up.
+        let ends = matches!(need.key, NeedKey::Sale(..) | NeedKey::Other(_));
+        if !share.is_empty() && !ends {
+            found.push((need.key, share));
+        }
+    }
+    Ok(found)
+}
+
+/// Needs of one order for the same item, site and pool, with their open units.
+struct SamePart {
+    needs: Missing,
+    /// Units that the order can have without the lost ones.
+    most: Decimal,
+}
+
+/// Returns the largest number of units of an order whose parts are enough.
+///
+/// All needs of the order for one part share its units, because the order can use them at
+/// each of its operations. `need` gives the units of a need for some units of the order.
+fn units_for(
+    limit: Decimal,
+    whole: bool,
+    parts: &[SamePart],
+    need: impl Fn(NeedKey, Decimal) -> Result<Decimal, SimError>,
+) -> Result<Decimal, SimError> {
+    largest_units(limit, whole, |units| {
+        for part in parts {
+            // A very small need can round to zero, but nothing is left for it.
+            if part.most <= Decimal::ZERO && !units.is_zero() {
+                return Ok(false);
+            }
+            let mut sum = Decimal::ZERO;
+            for (key, open) in &part.needs {
+                sum = add(sum, need(*key, units)?.min(*open))?;
+            }
+            if sum > part.most {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
+}
+
+// Returns the new need of each line for these units, grouped as before.
+fn new_needs(
+    parts: &[SamePart],
+    units: Decimal,
+    need: impl Fn(NeedKey, Decimal) -> Result<Decimal, SimError>,
+) -> Result<Vec<Missing>, SimError> {
+    let mut found = Vec::with_capacity(parts.len());
+    for part in parts {
+        let mut rows = Vec::with_capacity(part.needs.len());
+        for (key, open) in &part.needs {
+            rows.push((*key, need(*key, units)?.min(*open)));
+        }
+        found.push(rows);
+    }
+    Ok(found)
+}
+
+fn job_need(
+    job: &Job,
+    key: NeedKey,
+    units: Decimal,
+    needs: &impl PartNeeds,
+) -> Result<Decimal, SimError> {
+    let NeedKey::JobLine(_, line) = key else {
+        unreachable!("{key:?} is not a part of a job")
+    };
+    let line = &job.lines[line];
+    needs.need(&job.item_source_id, &line.path, &line.node, units)
+}
+
 impl World {
-    /// Returns the lost units that no newer order replaced until now, oldest first.
-    pub fn lost(&self) -> &BTreeMap<Arc<PoolNodeKey>, Vec<LostUnits>> {
-        &self.lost
+    /// Returns the units that needs miss because of a loss, by item, site and pool.
+    pub fn lost(&self) -> BTreeMap<&PoolNodeKey, Decimal> {
+        let mut nodes = BTreeMap::new();
+        for (key, rows) in &self.lost {
+            if let Some(need) = self.assignments.need(*key) {
+                let sum: Decimal = rows.iter().map(|row| row.units).sum();
+                *nodes.entry(need.node()).or_default() += sum;
+            }
+        }
+        nodes
     }
 
-    fn lost_at(&self, node: &PoolNodeKey) -> Decimal {
-        let rows = self.lost.get(node).into_iter().flatten();
+    fn lost_of(&self, key: NeedKey) -> Decimal {
+        let rows = self.lost.get(&key).into_iter().flatten();
         rows.map(|row| row.units).sum()
+    }
+
+    pub(super) fn rename_need(&mut self, old: NeedKey, new: NeedKey) {
+        self.assignments.rename_need(old, new);
+        if let Some(rows) = self.lost.remove(&old) {
+            self.lost.insert(new, rows);
+        }
+    }
+
+    /// Finds the needs of a new plan that miss the lost units.
+    ///
+    /// The lost units go back to their old place in the line: before the first unit with a
+    /// later date. The needs then take the units of this line again, in the order of MRP. A
+    /// unit that comes after the need date, and later than the one in its place, is missed
+    /// because of the loss. The first needs count until all lost units have a need.
+    ///
+    /// Units that nobody misses now are forgotten. Newer orders replaced them in time.
+    pub(super) fn share_losses(
+        &self,
+        needs: &[NeedRow],
+        pegs: &[PegRow],
+    ) -> Result<BTreeMap<NeedKey, Vec<LostUnits>>, SimError> {
+        let mut losses = BTreeMap::<&PoolNodeKey, Vec<LostUnits>>::new();
+        for (key, rows) in &self.lost {
+            // If the need is closed, free units covered it.
+            if let Some(need) = self.assignments.need(*key) {
+                losses.entry(need.node()).or_default().extend(rows);
+            }
+        }
+        if losses.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut lines = BTreeMap::<&PoolNodeKey, Vec<&NeedRow>>::new();
+        let mut units = BTreeMap::<NeedKey, Vec<Dated>>::new();
+        for need in needs.iter().filter(|row| losses.contains_key(&*row.node)) {
+            lines.entry(&need.node).or_default().push(need);
+            units.insert(need.key, Vec::new());
+        }
+        for peg in pegs {
+            if let Some(rows) = units.get_mut(&peg.need) {
+                let date = match peg.supply {
+                    PegSupply::Stock => NaiveDate::MIN,
+                    PegSupply::Order(_) => peg.ready.unwrap_or(NaiveDate::MAX),
+                };
+                rows.push((date, peg.quantity));
+            }
+        }
+        let mut found = BTreeMap::new();
+        for (node, mut rows) in lines {
+            rows.sort_unstable_by_key(|row| (row.rank, row.key));
+            let mut needs = Vec::with_capacity(rows.len());
+            for need in rows {
+                let mut units = units.remove(&need.key).unwrap_or_default();
+                units.sort_unstable();
+                let mut known = units.iter();
+                let known = known.try_fold(Decimal::ZERO, |sum, row| add(sum, row.1))?;
+                // Nobody brings the others.
+                units.push((NaiveDate::MAX, subtract(need.quantity, known)?));
+                units.retain(|row| !row.1.is_zero());
+                needs.push((need, units));
+            }
+            let mut losses = losses.remove(node).unwrap_or_default();
+            losses.sort_unstable_by_key(|row| (row.ready.unwrap_or(NaiveDate::MAX), row.units));
+            found.extend(shares(&needs, losses)?);
+        }
+        Ok(found)
     }
 
     /// Scraps units of a job at the end of one of its operations.
@@ -230,47 +454,53 @@ impl World {
     // Gives free stock to needs that lost their units, and then makes their orders smaller.
     fn miss(
         &mut self,
-        lost: Missing,
+        lost: Vec<Claim>,
         needs: &impl PartNeeds,
         effects: &mut LossEffects,
         fallen: &mut Fallen,
     ) -> Result<(), SimError> {
         // All parts of an order count together, in the place of its first need.
-        let mut orders: Vec<(Option<SupplyKey>, Missing)> = Vec::new();
-        for (key, units) in lost {
-            let order = owner(key);
+        let mut orders: Vec<(Option<SupplyKey>, Vec<Claim>)> = Vec::new();
+        for claim in lost {
+            let order = owner(claim.need);
             match orders
                 .iter_mut()
                 .find(|row| order.is_some() && row.0 == order)
             {
-                Some((_, rows)) => rows.push((key, units)),
-                None => orders.push((order, vec![(key, units)])),
+                Some((_, rows)) => rows.push(claim),
+                None => orders.push((order, vec![claim])),
             }
         }
         for (order, rows) in orders {
             let mut missing = Vec::with_capacity(rows.len());
-            for (key, units) in rows {
+            for Claim {
+                need,
+                quantity,
+                ready,
+                ..
+            } in rows
+            {
                 // A forecast never takes units, so it gets no free ones.
-                let covered = match key {
+                let covered = match need {
                     NeedKey::Other(_) => Decimal::ZERO,
-                    _ => self.assignments.cover(&mut self.stock, key, units)?,
+                    _ => self.assignments.cover(&mut self.stock, need, quantity)?,
                 };
-                let units = subtract(units, covered)?;
-                if units > Decimal::ZERO {
-                    missing.push((key, units));
+                let units = subtract(quantity, covered)?;
+                if units.is_zero() {
+                    continue;
                 }
-            }
-            match order {
-                Some(order) => {
-                    effects.changed.push(order);
-                    self.shorten(order, &missing, needs, effects, fallen)?;
-                }
-                None => {
-                    for (key, units) in missing {
-                        let node = found(self.assignments.need(key), "need", key).shared_node();
-                        self.count_lost(node, units)?;
+                missing.push((need, units));
+                if order.is_none() {
+                    let rows = self.lost.entry(need).or_default();
+                    match rows.iter_mut().find(|row| row.ready == ready) {
+                        Some(row) => row.units = add(row.units, units)?,
+                        None => rows.push(LostUnits { units, ready }),
                     }
                 }
+            }
+            if let Some(order) = order {
+                effects.changed.push(order);
+                self.shorten(order, &missing, needs, effects, fallen)?;
             }
         }
         Ok(())
@@ -286,50 +516,97 @@ impl World {
         effects: &mut LossEffects,
         fallen: &mut Fallen,
     ) -> Result<(), SimError> {
-        let mut most = Vec::with_capacity(missing.len());
-        for (key, units) in missing {
-            let need = found(self.assignments.need(*key), "need", key);
-            most.push((*key, subtract(need.open(), *units)?));
-        }
-        if most.is_empty() {
+        if missing.is_empty() {
             return Ok(());
         }
+        let mut parts = BTreeMap::<Arc<PoolNodeKey>, SamePart>::new();
+        for key in self.parts_of(order) {
+            let need = found(self.assignments.need(key), "need", key);
+            let part = parts.entry(need.shared_node()).or_insert(SamePart {
+                needs: Vec::new(),
+                most: Decimal::ZERO,
+            });
+            part.needs.push((key, need.open()));
+            part.most = add(part.most, need.open())?;
+        }
+        let mut short = BTreeSet::new();
+        for (key, units) in missing {
+            let node = found(self.assignments.need(*key), "need", key).shared_node();
+            let part = found(parts.get_mut(&node), "part", key);
+            part.most = subtract(part.most, *units)?;
+            short.insert(node);
+        }
+        parts.retain(|node, _| short.contains(node));
+        let parts: Vec<_> = parts.into_values().collect();
         match order {
             SupplyKey::Job(id) => {
                 let job = found(self.jobs.get(&id), "job", id);
                 let whole = needs.is_whole(&job.node.item_id);
-                let units = largest_units(job.units(), whole, |units| {
-                    for (key, most) in &most {
-                        let NeedKey::JobLine(_, line) = key else {
-                            continue;
-                        };
-                        let line = &job.lines[*line];
-                        let source = &job.item_source_id;
-                        if needs.need(source, &line.path, &line.node, units)? > *most {
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
-                })?;
+                let need = |key, units| job_need(job, key, units, needs);
+                let units = units_for(job.units(), whole, &parts, need)?;
+                let new = new_needs(&parts, units, need)?;
+                self.balance(&new)?;
                 self.reduce_job(id, units, needs, effects, fallen)
             }
             SupplyKey::Transfer(id) => {
                 let row = found(self.ordered.get(&id), "ordered transfer", id);
                 let whole = needs.is_whole(&row.node.item_id);
-                let units = largest_units(row.quantity, whole, |units| {
-                    for (key, most) in &most {
-                        if self.transfer_need(id, *key, units, needs)? > *most {
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
-                })?;
+                let need = |key, units| self.transfer_need(id, key, units, needs);
+                let units = units_for(row.quantity, whole, &parts, need)?;
+                let new = new_needs(&parts, units, need)?;
+                self.balance(&new)?;
                 self.reduce_transfer(id, units, needs, effects, fallen)
             }
             SupplyKey::Planned(_) | SupplyKey::Purchase(_) => {
                 unreachable!("{order:?} has no parts of a real order")
             }
         }
+    }
+
+    // The open needs of a real order in the order of its parts.
+    fn parts_of(&self, order: SupplyKey) -> Vec<NeedKey> {
+        match order {
+            SupplyKey::Job(id) => {
+                let lines = self.jobs.get(&id).map(|job| job.lines.iter().enumerate());
+                let open = lines.into_iter().flatten().filter(|(_, line)| !line.taken);
+                open.map(|(line, _)| NeedKey::JobLine(id, line)).collect()
+            }
+            SupplyKey::Transfer(id) => {
+                let needs = self.assignments.of_transfer(id).into_iter();
+                needs.map(|(key, _)| key).collect()
+            }
+            SupplyKey::Planned(_) | SupplyKey::Purchase(_) => Vec::new(),
+        }
+    }
+
+    // Gives the units that one line of a part does not need any more to the other lines of
+    // the same part. Give the new need of each line, grouped by part.
+    fn balance(&mut self, parts: &[Missing]) -> Result<(), SimError> {
+        for lines in parts {
+            let mut more = Vec::new();
+            let mut less = Vec::new();
+            for (key, new) in lines {
+                let open = found(self.assignments.need(*key), "need", key).open();
+                let there = subtract(open, self.assignments.uncovered(*key)?)?;
+                let rest = subtract(there, *new)?;
+                if rest > Decimal::ZERO {
+                    more.push((*key, rest));
+                } else if rest < Decimal::ZERO {
+                    less.push((*key, -rest));
+                }
+            }
+            for (to, missing) in &mut less {
+                for (from, rest) in &mut more {
+                    let units = (*missing).min(*rest);
+                    if units > Decimal::ZERO {
+                        self.assignments.hand_over(*from, *to, units)?;
+                        *missing = subtract(*missing, units)?;
+                        *rest = subtract(*rest, units)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     // An item that is a phantom at the origin leaves as its parts. Only the plan knows them,
@@ -521,113 +798,21 @@ impl World {
         }
     }
 
-    // ---- Lost units without an order that can get smaller ----
+    // ---- The release ----
 
-    fn count_lost(&mut self, node: Arc<PoolNodeKey>, units: Decimal) -> Result<(), SimError> {
-        let after = self.counters.order;
-        let rows = self.lost.entry(node).or_default();
-        match rows.last_mut().filter(|row| row.after == after) {
-            Some(row) => row.units = add(row.units, units)?,
-            None => rows.push(LostUnits { units, after }),
-        }
-        Ok(())
-    }
-
-    // Uses up lost units, the oldest first. The filter chooses the rows.
-    fn lower_lost(
-        &mut self,
-        node: &PoolNodeKey,
-        quantity: Decimal,
-        counts: impl Fn(&LostUnits) -> bool,
-    ) -> Result<(), SimError> {
-        let Some(rows) = self.lost.get_mut(node) else {
-            return Ok(());
-        };
-        let mut rest = quantity;
-        for row in rows.iter_mut().filter(|row| counts(row)) {
-            let units = rest.min(row.units);
-            row.units = subtract(row.units, units)?;
-            rest = subtract(rest, units)?;
-        }
-        rows.retain(|row| !row.units.is_zero());
-        if rows.is_empty() {
-            self.lost.remove(node);
-        }
-        Ok(())
-    }
-
-    /// Usable goods of a newer order replace the lost units.
-    pub(super) fn replace_lost(
-        &mut self,
-        supply: SupplyKey,
-        node: &PoolNodeKey,
-        quantity: Decimal,
-    ) -> Result<(), SimError> {
-        self.lower_lost(node, quantity, |row| row.is_replaced_by(supply))
-    }
-
-    /// Counts the lost units again after a plan.
+    /// Returns the orders that miss lost units since the last plan, by their first such need.
     ///
-    /// MRP serves the needs by date, first from stock, then from real orders and then from new
-    /// lots. So the first units of newer orders replace the lost ones. If they come in time,
-    /// or if nobody needs them, the loss delays no order. The sum never grows here.
-    pub(super) fn count_lost_again(&mut self) -> Result<(), SimError> {
-        if self.lost.is_empty() {
-            return Ok(());
-        }
-        let mut claims = BTreeMap::<&PoolNodeKey, Vec<_>>::new();
-        for (supply, rows) in self.assignments.coming() {
-            for claim in rows {
-                let need = found(self.assignments.need(claim.need), "need", claim.need);
-                if self.lost.contains_key(need.node()) {
-                    let row = (claim.rank, claim.need, supply, claim.late, claim.quantity);
-                    claims.entry(need.node()).or_default().push(row);
-                }
-            }
-        }
-        for (node, rows) in &mut self.lost {
-            let mut claims = claims.remove(&**node).unwrap_or_default();
-            claims.sort_unstable();
-            for row in rows.iter_mut() {
-                let (mut rest, mut late) = (row.units, Decimal::ZERO);
-                let newer = claims.iter_mut();
-                for claim in newer.filter(|claim| row.is_replaced_by(claim.2)) {
-                    let units = rest.min(claim.4);
-                    claim.4 = subtract(claim.4, units)?;
-                    rest = subtract(rest, units)?;
-                    if claim.3 {
-                        late = add(late, units)?;
-                    }
-                }
-                row.units = late;
-            }
-            rows.retain(|row| !row.units.is_zero());
-        }
-        self.lost.retain(|_, rows| !rows.is_empty());
-        Ok(())
-    }
-
-    /// Returns the orders with late units of an item that lost some, by the first of these needs.
-    ///
-    /// The list has jobs, ordered transfers and planned lots. A loss can stop any of them,
-    /// also if MRP gave it units of another order.
+    /// The list has jobs, ordered transfers and planned lots.
     pub fn orders_behind_losses(&self) -> Vec<SupplyKey> {
-        if self.lost.is_empty() {
-            return Vec::new();
-        }
         let mut first = BTreeMap::<SupplyKey, ReqId>::new();
-        for claim in self.assignments.coming().flat_map(|(_, rows)| rows) {
-            let order = match claim.need {
-                NeedKey::PlannedLine(id, _) => Some(SupplyKey::Planned(id)),
-                key => owner(key),
+        for key in self.lost.keys() {
+            let order = match key {
+                NeedKey::PlannedLine(id, _) => Some(SupplyKey::Planned(*id)),
+                key => owner(*key),
             };
-            let Some(order) = order.filter(|_| claim.late) else {
-                continue;
-            };
-            let need = found(self.assignments.need(claim.need), "need", claim.need);
-            if self.lost.contains_key(need.node()) {
-                let rank = first.entry(order).or_insert(claim.rank);
-                *rank = claim.rank.min(*rank);
+            if let Some((order, need)) = order.zip(self.assignments.need(*key)) {
+                let rank = first.entry(order).or_insert(need.rank());
+                *rank = need.rank().min(*rank);
             }
         }
         let mut orders: Vec<_> = first.into_iter().map(|(key, rank)| (rank, key)).collect();
@@ -650,41 +835,41 @@ impl World {
         needs: &impl PartNeeds,
     ) -> Result<bool, SimError> {
         let lot = found(self.lots.get(&id), "planned lot", id);
-        let mut lost = BTreeMap::new();
-        let mut free = BTreeMap::new();
-        let mut most = Vec::new();
+        // Units that come too late, and those of them that are lost.
+        let mut parts = BTreeMap::<&PoolNodeKey, (SamePart, Decimal)>::new();
         for line in &lot.lines {
             let key = NeedKey::PlannedLine(id, line.requirement);
-            if self.assignments.uncovered(key)? > Decimal::ZERO {
+            let (late, lost) = (self.late_units(key)?, self.lost_of(key));
+            if late > lost || self.assignments.uncovered(key)? > Decimal::ZERO {
                 return Ok(false);
             }
-            let late = self.late_units(key)?;
-            let lost = lost
-                .entry(&line.node)
-                .or_insert_with(|| self.lost_at(&line.node));
-            if late > *lost {
-                return Ok(false);
-            }
-            *lost = subtract(*lost, late)?;
-            let free = free
-                .entry(&line.node)
-                .or_insert_with(|| self.stock.balance(&line.node).free());
-            let covered = late.min(*free);
-            *free = subtract(*free, covered)?;
-            let there = subtract(line.quantity, subtract(late, covered)?)?;
-            if there < line.quantity {
-                most.push((line, there));
+            let (part, missing) = parts.entry(&line.node).or_insert_with(|| {
+                let part = SamePart {
+                    needs: Vec::new(),
+                    most: Decimal::ZERO,
+                };
+                (part, Decimal::ZERO)
+            });
+            part.needs.push((key, line.quantity));
+            part.most = add(part.most, line.quantity)?;
+            *missing = add(*missing, late)?;
+        }
+        let mut short = Vec::new();
+        for (node, (mut part, missing)) in parts {
+            let free = self.stock.balance(node).free();
+            let missing = subtract(missing, missing.min(free))?;
+            if missing > Decimal::ZERO {
+                part.most = subtract(part.most, missing)?;
+                short.push(part);
             }
         }
         let whole = needs.is_whole(&lot.node.item_id);
-        let units = largest_units(lot.start_qty, whole, |units| {
-            for (line, there) in &most {
-                let need = needs.need(&lot.item_source_id, &line.path, &line.node, units)?;
-                if need > *there {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+        let units = units_for(lot.start_qty, whole, &short, |key, units| {
+            let NeedKey::PlannedLine(_, requirement) = key else {
+                unreachable!("{key:?} is not a part of a planned lot")
+            };
+            let line = found(lot.line(requirement), "part", key);
+            needs.need(&lot.item_source_id, &line.path, &line.node, units)
         })?;
         Ok(units > Decimal::ZERO)
     }
@@ -697,9 +882,9 @@ impl World {
 
     /// Lets a real order run without the lost units that come too late for it.
     ///
-    /// This uses up the lost units, so the next plan does not make another order smaller
-    /// for them. If the order gets smaller, its own units are lost one level higher.
-    /// Nothing happens if the order is not there any more.
+    /// This uses up the lost units, so no other order gets smaller for them. If the order gets
+    /// smaller, its own units are lost one level higher. Nothing happens if the order is not
+    /// there any more.
     ///
     /// # Errors
     ///
@@ -710,34 +895,16 @@ impl World {
         needs: &impl PartNeeds,
     ) -> Result<LossEffects, SimError> {
         let mut effects = LossEffects::default();
-        let parts: Vec<_> = match order {
-            SupplyKey::Job(id) => {
-                let lines = self.jobs.get(&id).map(|job| job.lines.iter().enumerate());
-                let open = lines.into_iter().flatten().filter(|(_, line)| !line.taken);
-                open.map(|(line, _)| NeedKey::JobLine(id, line)).collect()
-            }
-            SupplyKey::Transfer(id) => {
-                let needs = self.assignments.of_transfer(id).into_iter();
-                needs.map(|(key, _)| key).collect()
-            }
-            SupplyKey::Planned(_) | SupplyKey::Purchase(_) => Vec::new(),
-        };
-        let mut rows = Vec::with_capacity(parts.len());
-        for key in parts {
-            let need = found(self.assignments.need(key), "need", key);
-            rows.push((need.rank(), key, need.shared_node()));
-        }
-        rows.sort_unstable();
         let mut missing = Vec::new();
-        for (_, key, node) in rows {
-            let units = self.late_units(key)?.min(self.lost_at(&node));
+        for key in self.parts_of(order) {
+            let units = self.lost_of(key).min(self.late_units(key)?);
+            self.lost.remove(&key);
             if units.is_zero() {
                 continue;
             }
             if effects.changed.is_empty() {
                 effects.changed.push(order);
             }
-            self.lower_lost(&node, units, |_| true)?;
             self.assignments.drop_late(key, units)?;
             let covered = self.assignments.cover(&mut self.stock, key, units)?;
             let units = subtract(units, covered)?;
@@ -755,6 +922,116 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Units with the day on which they come. Day 0 is stock.
+    type Units = &'static [(u32, i64)];
+
+    /// Needs, lost units and the missing units of each need.
+    type Case = (&'static [(u32, Units)], Units, &'static [i64]);
+
+    fn day(number: u32) -> NaiveDate {
+        NaiveDate::from_num_days_from_ce_opt(730_000 + i32::try_from(number).unwrap_or(0))
+            .unwrap_or(NaiveDate::MAX)
+    }
+
+    /// Give the last day and the units of each need, and the lost units. A need with the last
+    /// day 0 is a forecast for day 5. Returns the missing units of each need.
+    fn missing(rows: &[(u32, Units)], losses: Units) -> Result<Vec<i64>, SimError> {
+        let node = Arc::new(PoolNodeKey {
+            item_id: ExtKey("motor".into()),
+            site_location_id: ExtKey("site".into()),
+            demand_pool_id: ExtKey("pool".into()),
+        });
+        let mut needs = Vec::new();
+        for (number, (last, units)) in (0..).zip(rows) {
+            let rank = ReqId(number);
+            let need = NeedRow {
+                key: match last {
+                    0 => NeedKey::Other(rank),
+                    _ => NeedKey::PlannedLine(PlannedOrderId(number), rank),
+                },
+                node: node.clone(),
+                rank,
+                need_date: day(if *last == 0 { 5 } else { *last }),
+                quantity: units.iter().map(|row| Decimal::from(row.1)).sum(),
+            };
+            needs.push(need);
+        }
+        let dated = |units: Units| -> Vec<Dated> {
+            let rows = units.iter();
+            rows.map(|row| (day(row.0), row.1.into())).collect()
+        };
+        let lines: Vec<_> = needs
+            .iter()
+            .zip(rows)
+            .map(|(need, row)| (need, dated(row.1)))
+            .collect();
+        let losses = dated(losses).into_iter().map(|(date, units)| LostUnits {
+            units,
+            ready: Some(date),
+        });
+        let found: BTreeMap<_, _> = shares(&lines, losses.collect())?.into_iter().collect();
+        let of = |need: &NeedRow| -> Decimal {
+            let rows = found.get(&need.key).into_iter().flatten();
+            rows.map(|row| row.units).sum()
+        };
+        Ok(needs
+            .iter()
+            .map(|need| i64::try_from(of(need)).unwrap_or(-1))
+            .collect())
+    }
+
+    #[test]
+    fn a_need_misses_the_units_that_come_later_than_without_the_loss() -> Result<(), SimError> {
+        let cases: [Case; 10] = [
+            // Units of an older job come late, and the next lot gets the new ones.
+            (
+                &[(12, &[(11, 98), (14, 2)]), (14, &[(14, 98), (20, 2)])],
+                &[(11, 2)],
+                &[2, 0],
+            ),
+            // A planned lot moved to the first need and comes in time.
+            (
+                &[(12, &[(11, 98), (12, 2)]), (14, &[(12, 98), (20, 2)])],
+                &[(11, 2)],
+                &[0, 2],
+            ),
+            // The new units come in time.
+            (&[(12, &[(11, 98), (12, 2)])], &[(11, 2)], &[0]),
+            // A forecast uses the loss up. The next need gets the same units as without it.
+            (&[(0, &[(20, 30)]), (9, &[(20, 2)])], &[(5, 30)], &[0, 0]),
+            (
+                &[(0, &[(4, 28), (8, 2)]), (9, &[(20, 2)])],
+                &[(4, 3)],
+                &[0, 1],
+            ),
+            // The first need waits for its own late job. The second one lost units.
+            (
+                &[(3, &[(5, 100)]), (12, &[(11, 98), (20, 2)])],
+                &[(11, 2)],
+                &[0, 2],
+            ),
+            // The rest of the lost job is late too. The lost units still come later than it.
+            (&[(3, &[(11, 98), (20, 2)])], &[(11, 2)], &[2]),
+            // Two losses, and one need that misses more than one of them.
+            (
+                &[(12, &[(11, 95), (20, 5)]), (14, &[(20, 100)])],
+                &[(10, 2), (11, 3)],
+                &[5, 0],
+            ),
+            // The need misses more units than the factory lost.
+            (&[(12, &[(11, 10), (20, 90)])], &[(11, 2)], &[2]),
+            (&[(12, &[(11, 100)])], &[], &[0]),
+        ];
+        for (rows, losses, expected) in cases {
+            assert_eq!(
+                missing(rows, losses)?,
+                expected,
+                "{rows:?} without {losses:?}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn the_largest_number_that_fits_is_on_the_grid_of_the_item() -> Result<(), SimError> {
