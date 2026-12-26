@@ -2,6 +2,8 @@
 
 #![expect(clippy::unwrap_used, reason = "a failed step stops the test")]
 
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
 use sim_core::settings::{GeneratedOrders, GeneratedStock, OrdersFrom, RunSettings, StartPreset};
 use wamn_sim::{SimulationSettings, parse_settings};
@@ -358,13 +360,18 @@ fn a_wrong_source_of_the_orders_does_not_judge_the_stock() {
             "data_set",
             "orders_data_set is required with orders_from data_set",
         ),
-        ("generatd", "orders_from must be one of: live, generated"),
+        (
+            "generatd",
+            "orders_from must be one of: live, generated, data_set",
+        ),
     ] {
         let mut fields = json!({"orders_from": wrong, "generated_stock": {"seed": 2}});
         assert_eq!(faults(fields.clone()), [text]);
         fields["stock_from"] = json!("none");
         let own = "generated_stock is possible only with stock_from generated";
-        assert_eq!(faults(fields), [text, own]);
+        // The order of the faults is not a promise.
+        let found: BTreeSet<_> = faults(fields).into_iter().collect();
+        assert_eq!(found, [text, own].map(str::to_owned).into());
     }
 }
 
