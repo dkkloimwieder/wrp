@@ -339,6 +339,12 @@ impl Routes<'_> {
         self.policy.mrp_enabled()
     }
 
+    /// Whether each new lot is a purchase, so its lead time is all that it waits for.
+    pub(super) fn all_bought(&self) -> bool {
+        let mut types = self.sources.iter().map(|source| source.source_type);
+        types.all(|source_type| source_type == SourceType::Buy)
+    }
+
     /// Returns the first day on which a new lot can serve a need, or none without a source.
     pub(super) fn first_new_lot(&self, need: NaiveDate, units: Decimal) -> Option<NaiveDate> {
         self.attainable_day(TriggerType::MrpShortage, need, units)
