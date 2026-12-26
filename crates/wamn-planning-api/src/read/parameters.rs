@@ -14,6 +14,7 @@ use super::{Error, invalid};
 use crate::error::JsonBody;
 
 // Keep repeated keys until we can report the offending parameter.
+#[derive(Debug)]
 pub(crate) struct Members(Vec<(String, Value)>);
 
 impl<'de> Deserialize<'de> for Members {
@@ -54,7 +55,7 @@ pub(super) async fn parameters(request: Request) -> Result<BTreeMap<String, Valu
 }
 
 impl Members {
-    pub(super) fn filters(self) -> Result<BTreeMap<String, Value>, Error> {
+    pub(crate) fn filters(self) -> Result<BTreeMap<String, Value>, Error> {
         unique(
             self.0
                 .into_iter()

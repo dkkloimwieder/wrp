@@ -204,6 +204,19 @@ pub(crate) async fn order_ids(
     Ok((rows.into_iter().map(|row| row.0).collect(), remaining))
 }
 
+/// Returns the rows of a table that its page shows with these filters, as the text after FROM.
+///
+/// The caller runs it with the arguments in the same transaction.
+pub(crate) async fn matching(
+    db: &mut PgConnection,
+    table: &str,
+    filters: BTreeMap<String, Value>,
+) -> Result<(String, PgArguments), Error> {
+    let mut args = PgArguments::default();
+    let (rows, _) = filtered(db, table, filters, Vec::new(), None, &mut args).await?;
+    Ok((rows, args))
+}
+
 async fn filtered(
     db: &mut PgConnection,
     table: &str,

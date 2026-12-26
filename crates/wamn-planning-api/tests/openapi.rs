@@ -903,6 +903,11 @@ async fn clear_answers_match_the_document(pool: PgPool) -> Result<()> {
     assert_eq!(api.post(clear, orders).await?["goes"]["stock"], 2);
     api.call("POST", clear, r#"{"clear":"orders"}"#, 422)
         .await?;
+    let selected = r#"{"clear":"orders","type":"forecast","filters":{"scenario":["baseline"]}}"#;
+    assert_eq!(api.post(clear, selected).await?["goes"]["forecasts"], 1);
+    let id = uuid::Uuid::nil();
+    let unknown = format!(r#"{{"clear":"orders","type":"work","ids":["{id}"]}}"#);
+    api.call("POST", clear, &unknown, 404).await?;
     let preview = api.post(clear, r#"{"clear":"everything"}"#).await?;
     let mut request = json!({"clear":"everything","confirm":true,"expected":preview["goes"]});
     request["expected"]["items"] = json!(1);

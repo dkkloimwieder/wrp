@@ -887,9 +887,18 @@ curl --fail-with-body -sS http://127.0.0.1:7820/api/clear -H 'Content-Type: appl
   --data '{"clear":"orders","types":["sales","forecast","purchase","work","transfer","firm"],"confirm":true}'
 ```
 
+Selected orders go with `type` and `ids`, or with `type` and `filters`. The filters are those of the page of the same table, see [Read one table](#read-one-table).
+
+```bash
+curl --fail-with-body -sS http://127.0.0.1:7820/api/clear -H 'Content-Type: application/json' \
+  --data '{"clear":"orders","type":"sales","filters":{"search":"DEMO","search_in":"number"}}'
+```
+
 - `types` names one or more of these six types. There is no word for all of them, so a forgotten field never makes a clear larger.
 - The seventh type `stock` deletes all stock and all lots, and not only the stock from the deleted orders. After it, an import of the same catalog brings the opening stock back.
 - `"simulations":true` also deletes all simulations. If they stay, their results and the numbers of their orders do not change.
+- A selection has at most 1,000 IDs, but a filter has no limit. If an ID is unknown, the answer is 404 and nothing is deleted. If a filter finds no row, nothing is deleted, also no plan.
+- An order goes completely. If you select a sales order, all its lines go. A production record goes with its last operation.
 - A converted firm order goes with its purchase, work or transfer order. The type `firm` alone deletes the firm orders and keeps the orders that came from them.
 - Stock on hand stays also if it came from a receipt or a build of a deleted order.
 - A clear of orders is possible while a simulation calculates. The simulation goes on. A simulation that still reads its data refuses the clear.

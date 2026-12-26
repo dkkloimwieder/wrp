@@ -70,13 +70,16 @@ fn request() -> Value {
     let types = json!({
         "type":"array","minItems":1,
         "items":{"type":"string","enum":["sales","forecast","purchase","work","transfer","firm","stock"]},
-        "description":"Required for orders and only possible for them. Clears each named group completely, also orders with receipts, shipments or production, and no matter if a user, an import or a conversion made them. A converted firm order goes with its purchase, work or transfer order. A reservation goes with its need, its supply or its receipt. Stock in process goes with its work order. stock deletes all stock and all lots, and not only those of the deleted orders. A repeated name counts once."
+        "description":"Only for orders. Clears each named group completely, also orders with receipts, shipments or production, and no matter if a user, an import or a conversion made them. A converted firm order goes with its purchase, work or transfer order. A reservation goes with its need, its supply or its receipt. Stock in process goes with its work order. stock deletes all stock and all lots, and not only those of the deleted orders. A repeated name counts once."
     });
     object(
         json!({
             "types":types,
+            "type":{"type":"string","enum":["sales","forecast","purchase","work","transfer","firm"],"description":"Only for orders, together with ids or filters. The type of the selected orders. An order always goes completely, also with receipts or production."},
+            "ids":{"type":"array","minItems":1,"items":{"type":"string","format":"uuid"},"description":"IDs of the selected orders of type. At most 1,000 different IDs. A repeated ID counts once. If one of them does not exist, the answer is 404 and nothing is deleted."},
+            "filters":{"type":"object","minProperties":1,"additionalProperties":true,"description":"In place of ids, without a limit of rows. The filters of the page of this type, with search and search_in: /api/operations/table/ with sales_order, demand_forecast, purchase_order, work_order or transfer_order, and /api/mrp/table/mrp_firm_planned_order. If no row matches, nothing is deleted, also no MRP run and no schedule."},
             "simulations":{"type":"boolean","default":false,"description":"Only for orders. True also deletes all factory simulations. If they stay, their results and the numbers of their orders do not change."},
-            "clear":{"type":"string","enum":["orders","all_items","everything"],"description":"orders: the orders of the named types. Items, stock on hand and simulations stay, if the request does not name them. all_items: all items with their BOMs, sources, policies and costs, all orders, stock, MRP runs, schedules and simulations. Sites, units, calendars, work centers, stations, customers, vendors and settings stay. everything: all data. The planning settings go back to their defaults. Only the time zone stays. The value items for selected items does not work yet and gives 422."},
+            "clear":{"type":"string","enum":["orders","all_items","everything"],"description":"orders: the orders of the named types, or selected orders of one type. Send exactly one of these: types, type with ids, or type with filters. Items, stock on hand and simulations stay, if the request does not name them. all_items: all items with their BOMs, sources, policies and costs, all orders, stock, MRP runs, schedules and simulations. Sites, units, calendars, work centers, stations, customers, vendors and settings stay. everything: all data. The planning settings go back to their defaults. Only the time zone stays. The value items for selected items does not work yet and gives 422."},
             "stop_runs":{"type":"boolean","default":false,"description":"True also stops the runs in progress. False refuses the clear while there is one. A factory simulation that already calculates needs no stored order. So it goes on during a clear of orders without simulations. A stopped MRP run or schedule stores and publishes nothing, but its calculation can still work for a while. A new run of the same type then gives 409 until it ends."},
             "expected":counts("The value of goes from the preview. If the clear would now delete more of one name, the answer is 409 and nothing is deleted. Fewer rows are not a reason to refuse. Send all names."),
             "confirm":{"type":"boolean","default":false,"description":"False returns the preview and changes nothing. True deletes."}
@@ -100,6 +103,15 @@ pub(super) fn clear() -> Value {
     );
     post["description"] = json!(
         "Without confirm, the answer is a preview with the same form. Every clear also deletes all stored MRP runs and schedules. Nobody can undo a clear. One transaction deletes, and after an error nothing is deleted. A client disconnect does not stop it. After a clear, imports and the demo generators work at once. Generate each document after the clear and not before. The service keeps no copy of the deleted data."
+    );
+    let mut unknown = error_schema(404, "");
+    unknown["properties"]["ids"] =
+        array(json!({"type":"string","format":"uuid","description":"An unknown ID."}));
+    unknown["required"] = json!(["code", "message", "ids"]);
+    post["responses"]["404"] = response(
+        "At least one selected order does not exist. Nothing was deleted. ids has all unknown IDs.",
+        JSON,
+        unknown,
     );
     let mut refused = error_schema(409, "");
     refused["description"] = json!(

@@ -122,6 +122,7 @@ The repository separates planning, database access, and migrations.
   If a migration changes a table, rebuild `docs/openapi.json` with the `make_openapi` example.
   To make a catalog record editable, add it to `src/import/records.rs` and rebuild the document.
   `src/clear.rs` deletes orders, items or everything. Give a new table with orders, stock, items or results a place in `src/clear/tables.rs`. A test fails for a table without a place.
+  Orders go by rows. So a new table with orders or stock also needs a statement in `src/clear/delete.sql`, and each foreign key to it needs an index.
   `extract::catalog_faults` in `wamn-mrp` and `wamn-sched` collects the errors that refuse such an edit. Reuse the rules of a run there.
 - `crates/cost-core/` calculates standard costs and `crates/sim-core/` runs the factory simulation. Both have no database.
 - `crates/wamn-sim/` reads the start data, controls a simulation run, stores its results and provides the `wamn-sim` command.

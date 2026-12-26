@@ -2,7 +2,7 @@ mod export;
 mod page;
 mod parameters;
 
-pub(crate) use page::{OrderTable, order_ids};
+pub(crate) use page::{OrderTable, matching, order_ids};
 pub(crate) use parameters::Members;
 
 use axum::{

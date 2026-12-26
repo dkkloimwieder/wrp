@@ -1,10 +1,14 @@
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tokio::time::sleep;
 
-use super::{CLEAR, changed, demo, filled, plan, post, preview_and_clear, schedule, state};
+use super::{
+    CLEAR, CONVERT, FIRM, changed, demo, filled, plan, post, preview_and_clear, schedule, state,
+};
 
 /// The six types of orders, in the order of the document.
 pub const ALL: [&str; 6] = ["sales", "forecast", "purchase", "work", "transfer", "firm"];
@@ -28,7 +32,7 @@ const WORK: [&str; 6] = [
     "sched_work_order_operation_resource_req",
     "sched_work_order_operation_req_capability",
 ];
-const FIRM: [&str; 2] = ["mrp_firm_planned_order", "mrp_firm_planned_order_line"];
+const FIRM_TABLES: [&str; 2] = ["mrp_firm_planned_order", "mrp_firm_planned_order_line"];
 const RECEIPTS: [&str; 2] = ["receipt", "receipt_line"];
 const EXECUTIONS: [&str; 2] = ["production_execution", "production_execution_operation"];
 const RESERVATIONS: [&str; 2] = ["allocation", "allocation_line"];
@@ -80,7 +84,7 @@ async fn a_clear_of_all_orders_keeps_items_stock_and_simulations(pool: PgPool) -
         &PURCHASES,
         &TRANSFERS,
         &WORK,
-        &FIRM,
+        &FIRM_TABLES,
         &RECEIPTS,
         &EXECUTIONS,
         &RESERVATIONS,
@@ -156,21 +160,28 @@ async fn one_type_leaves_the_others_alone(pool: PgPool) -> Result<()> {
         ("forecast", vec!["demand_forecast"], json!({})),
         (
             "purchase",
-            [&PURCHASES[..], &FIRM, &RECEIPTS, &RESERVATIONS].concat(),
+            [&PURCHASES[..], &FIRM_TABLES, &RECEIPTS, &RESERVATIONS].concat(),
             json!({"firm_orders": 2, "receipts": 1, "reservations": 2}),
         ),
         (
             "work",
-            [&WORK[..], &FIRM, &EXECUTIONS, &RESERVATIONS, &["inventory"]].concat(),
+            [
+                &WORK[..],
+                &FIRM_TABLES,
+                &EXECUTIONS,
+                &RESERVATIONS,
+                &["inventory"],
+            ]
+            .concat(),
             json!({"firm_orders": 2, "production_records": 2, "reservations": 3,
                    "stock_in_process": 2}),
         ),
         (
             "transfer",
-            [&TRANSFERS[..], &FIRM, &RECEIPTS, &RESERVATIONS].concat(),
+            [&TRANSFERS[..], &FIRM_TABLES, &RECEIPTS, &RESERVATIONS].concat(),
             json!({"firm_orders": 1, "receipts": 1, "reservations": 2}),
         ),
-        ("firm", FIRM.to_vec(), json!({})),
+        ("firm", FIRM_TABLES.to_vec(), json!({})),
         (
             "stock",
             vec!["inventory", "lot", "allocation_line"],
@@ -250,5 +261,33 @@ async fn a_wrong_request_for_orders_deletes_nothing(pool: PgPool) -> Result<()> 
         post(&pool, CLEAR, body, status).await?;
     }
     assert_eq!(changed(&before, &state(&pool).await?), [""; 0]);
+    Ok(())
+}
+
+// Test 26 of the design for firming and converting. Both take the lock of the plan first.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_conversion_and_a_clear_leave_no_part_of_an_order(pool: PgPool) -> Result<()> {
+    let clear = json!({"clear": "orders", "types": ALL, "confirm": true});
+    for round in 0..4 {
+        demo(&pool).await?;
+        let run = plan(&pool).await?["run_id"].clone();
+        post(&pool, FIRM, json!({"run": run, "filters": {}}), 200).await?;
+        let convert = post(&pool, CONVERT, json!({"filters": {}}), 200);
+        let clear = async {
+            sleep(Duration::from_millis(20 * round)).await;
+            post(&pool, CLEAR, clear.clone(), 200).await
+        };
+        let (converted, cleared) = tokio::join!(convert, clear);
+        let converted = converted?;
+        assert_eq!(cleared?["goes"]["sales_orders"], 2);
+        let (done, failed) = (converted["done"].as_i64(), converted["failed"].as_i64());
+        assert_eq!(
+            done.zip(failed).map(|(done, failed)| done + failed),
+            Some(6)
+        );
+        for table in [&FIRM_TABLES[..], &PURCHASES, &TRANSFERS, &WORK].concat() {
+            assert_eq!(count(&pool, table).await?, 0, "{table}");
+        }
+    }
     Ok(())
 }

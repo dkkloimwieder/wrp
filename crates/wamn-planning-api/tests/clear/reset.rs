@@ -115,7 +115,7 @@ async fn a_total_reset_makes_the_default_pool_again(pool: PgPool) -> Result<()> 
     Ok(())
 }
 
-// Tests 2, 4, 5 and 14 of the design. A source of the old catalog has no route in the new one.
+// Tests 2, 4, 5 and 14 of the design.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_clear_of_all_items_keeps_the_sites_for_the_next_catalog(pool: PgPool) -> Result<()> {
     let request = json!({"clear": "all_items"});
@@ -140,17 +140,36 @@ async fn a_clear_of_all_items_keeps_the_sites_for_the_next_catalog(pool: PgPool)
     assert!(!changed.iter().any(|table| table == "system_setting"));
     assert!(changed.iter().any(|table| table == "item_source"));
 
-    // The items without their sites and units, and only with a source that must be new.
+    // The next catalog has no sites and units, and it buys the pump in place of making it.
     let mut items = small_demo()?;
     let tables = items.as_object_mut().context("document")?;
     for (group, names) in wamn_planning_api::clear_groups() {
         if group == "base" {
-            tables.retain(|table, _| !names.contains(&&**table));
+            tables.retain(|table, _| !names.contains(&&**table) && !table.starts_with("bom"));
         }
     }
+    let policies = items["item_planning_policy"]
+        .as_array_mut()
+        .context("policies")?;
+    policies.retain(|policy| policy["item"] != "ROTOR");
+    let sources = items["item_source"].as_array_mut().context("sources")?;
+    sources.retain(|source| source["source_type"] != "make");
+    let bought = json!({"item": "PUMP", "site_location": "PLANT", "source_type": "buy",
+                        "vendor": "DEMO-V", "lead_time_days": 2});
+    sources.push(bought);
     post(&pool, IMPORT, items, 200).await?;
     plan(&pool).await?;
-    assert!(!planned(&pool).await?.is_empty());
+    let orders = planned(&pool).await?;
+    assert!(
+        orders
+            .iter()
+            .any(|order| order.starts_with("PUMP PLANT purchase"))
+    );
+    // A source of the old catalog would make the pump.
+    assert!(
+        !orders.iter().any(|order| order.contains(" work ")),
+        "{orders:?}"
+    );
     Ok(())
 }
 

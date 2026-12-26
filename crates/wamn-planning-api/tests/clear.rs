@@ -20,6 +20,8 @@ mod reset;
 mod runs;
 #[path = "clear/schema.rs"]
 mod schema;
+#[path = "clear/selected.rs"]
+mod selected;
 #[path = "clear/simulations.rs"]
 mod simulations;
 #[path = "clear/story.rs"]

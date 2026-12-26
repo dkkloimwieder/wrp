@@ -11,18 +11,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use axum::{Json, extract::State, http::StatusCode};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
-use sqlx::{AssertSqlSafe, PgConnection, PgPool};
+use sqlx::{Arguments, AssertSqlSafe, PgConnection, PgPool, postgres::PgArguments};
+use uuid::Uuid;
 
 use crate::{
     actions::action,
     error::{Error, JsonBody},
     import,
+    read::{Members, matching},
 };
 use runs::{Run, Simulations};
 
 pub(crate) use runs::requested;
 #[cfg(feature = "test-util")]
 pub use tables::clear_groups;
+
+/// Most IDs of one selection. A filter has no limit.
+const MAX_IDS: usize = 1000;
 
 /// Numbers of rows by the names of [COUNTS].
 type Counts = BTreeMap<String, i64>;
@@ -82,17 +87,17 @@ enum Type {
 }
 
 impl Type {
-    /// Adds all its rows to the temporary table `clear_order`.
-    fn select_all(self) -> &'static str {
+    /// Returns its name in `clear_order` and its rows with the column `id`.
+    fn rows(self) -> (&'static str, &'static str) {
         match self {
-            Self::Sales => "INSERT INTO clear_order SELECT 'sales', id FROM sales_order",
-            Self::Forecast => "INSERT INTO clear_order SELECT 'forecast', id FROM demand_forecast",
-            Self::Purchase => "INSERT INTO clear_order SELECT 'purchase', id FROM purchase_order",
-            Self::Work => "INSERT INTO clear_order SELECT 'work', id FROM work_order",
-            Self::Transfer => "INSERT INTO clear_order SELECT 'transfer', id FROM transfer_order",
-            Self::Firm => "INSERT INTO clear_order SELECT 'firm', id FROM mrp_firm_planned_order",
+            Self::Sales => ("sales", "sales_order"),
+            Self::Forecast => ("forecast", "demand_forecast"),
+            Self::Purchase => ("purchase", "purchase_order"),
+            Self::Work => ("work", "work_order"),
+            Self::Transfer => ("transfer", "transfer_order"),
+            Self::Firm => ("firm", "mrp_firm_planned_order"),
             // Stock has no selection of rows, so one row stands for all of it.
-            Self::Stock => "INSERT INTO clear_order VALUES ('stock', uuidv7())",
+            Self::Stock => ("stock", "(SELECT uuidv7() AS id)"),
         }
     }
 }
@@ -103,6 +108,12 @@ pub(crate) struct Request {
     clear: Action,
     #[serde(default, deserialize_with = "present")]
     types: Option<Vec<Type>>,
+    #[serde(default, deserialize_with = "present", rename = "type")]
+    order_type: Option<Type>,
+    #[serde(default, deserialize_with = "present")]
+    ids: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    filters: Option<Members>,
     #[serde(default, deserialize_with = "present")]
     simulations: Option<bool>,
     #[serde(default)]
@@ -121,16 +132,23 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Opti
 /// What a clear deletes. Everything after the checks of a request works on this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Scope {
-    Orders {
-        types: BTreeSet<Type>,
-        simulations: bool,
-    },
+    Orders { orders: Orders, simulations: bool },
     AllItems,
     Everything,
 }
 
+/// The orders of one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Orders {
+    /// Every row of these types.
+    Types(BTreeSet<Type>),
+    Ids(Type, Vec<Uuid>),
+    /// The rows that the page of the type shows with these filters.
+    Matching(Type, BTreeMap<String, Value>),
+}
+
 impl Request {
-    fn scope(&self) -> Result<Scope, Error> {
+    fn scope(self) -> Result<Scope, Error> {
         if let Some(expected) = &self.expected {
             let names: BTreeSet<_> = expected.keys().map(String::as_str).collect();
             if names != COUNTS.iter().map(|(name, _)| *name).collect() {
@@ -141,28 +159,71 @@ impl Request {
             Action::Orders => self.orders(),
             Action::Items => Err(invalid("This clear is not available yet.")),
             Action::AllItems | Action::Everything
-                if self.types.is_some() || self.simulations.is_some() =>
+                if self.types.is_some()
+                    || self.order_type.is_some()
+                    || self.ids.is_some()
+                    || self.filters.is_some()
+                    || self.simulations.is_some() =>
             {
-                Err(invalid("types and simulations are only for orders."))
+                Err(invalid(
+                    "types, type, ids, filters and simulations are only for orders.",
+                ))
             }
             Action::AllItems => Ok(Scope::AllItems),
             Action::Everything => Ok(Scope::Everything),
         }
     }
 
-    fn orders(&self) -> Result<Scope, Error> {
-        let types = self
-            .types
-            .as_ref()
-            .ok_or_else(|| invalid("Name the order types."))?;
-        if types.is_empty() {
-            return Err(Error::bad_request());
-        }
+    fn orders(self) -> Result<Scope, Error> {
+        let orders = match (self.types, self.order_type, self.ids, self.filters) {
+            (Some(types), None, None, None) => {
+                if types.is_empty() {
+                    return Err(Error::bad_request());
+                }
+                Orders::Types(types.into_iter().collect())
+            }
+            (None, Some(Type::Stock), ..) => {
+                return Err(invalid(
+                    "Stock has no selection. Name it in types to delete all of it.",
+                ));
+            }
+            (None, Some(order_type), Some(ids), None) => Orders::Ids(order_type, unique(&ids)?),
+            (None, Some(order_type), None, Some(filters)) => {
+                let filters = filters.filters()?;
+                // The page of a table shows all rows without a filter.
+                if filters.is_empty() {
+                    return Err(invalid(
+                        "Use at least one filter, or name the type in types.",
+                    ));
+                }
+                Orders::Matching(order_type, filters)
+            }
+            _ => {
+                return Err(invalid(
+                    "Name the order types, or one type with ids or filters.",
+                ));
+            }
+        };
         Ok(Scope::Orders {
-            types: types.iter().copied().collect(),
+            orders,
             simulations: self.simulations.unwrap_or(false),
         })
     }
+}
+
+/// Reads the IDs of a selection. A repeated ID counts once.
+fn unique(ids: &[String]) -> Result<Vec<Uuid>, Error> {
+    let ids = ids.iter().map(|id| Uuid::parse_str(id));
+    let ids: BTreeSet<Uuid> = ids
+        .collect::<Result<_, _>>()
+        .map_err(|_| Error::bad_request())?;
+    if ids.is_empty() {
+        return Err(Error::bad_request());
+    }
+    if ids.len() > MAX_IDS {
+        return Err(invalid("Send at most 1,000 distinct IDs."));
+    }
+    Ok(ids.into_iter().collect())
 }
 
 fn invalid(message: &str) -> Error {
@@ -203,9 +264,12 @@ impl Extent {
     async fn read(db: &mut PgConnection, scope: &Scope) -> Result<Self, Error> {
         let mut stays = totals(db).await?;
         let mut goes = match scope {
-            Scope::Orders { types, simulations } => {
-                select(db, types).await?;
-                order_counts(db, &stays, *simulations).await?
+            Scope::Orders {
+                orders,
+                simulations,
+            } => {
+                let found = select(db, orders).await?;
+                order_counts(db, &stays, found, *simulations).await?
             }
             Scope::AllItems | Scope::Everything => stays.clone(),
         };
@@ -235,35 +299,99 @@ async fn totals(db: &mut PgConnection) -> Result<Counts, Error> {
 }
 
 /// Fills the temporary tables with everything that goes. They end with the transaction.
-async fn select(db: &mut PgConnection, types: &BTreeSet<Type>) -> sqlx::Result<()> {
+///
+/// Returns whether there is something to clear. A clear of complete types always has the plans.
+async fn select(db: &mut PgConnection, orders: &Orders) -> Result<bool, Error> {
     sqlx::raw_sql(
         "CREATE TEMP TABLE clear_order (type text, id uuid, PRIMARY KEY (type, id)) ON COMMIT DROP",
     )
     .execute(&mut *db)
     .await?;
-    for order_type in types {
-        sqlx::raw_sql(order_type.select_all())
-            .execute(&mut *db)
-            .await?;
-    }
+    let found = match orders {
+        Orders::Types(types) => {
+            for (name, rows) in types.iter().map(|order_type| order_type.rows()) {
+                insert(db, name, rows, PgArguments::default()).await?;
+            }
+            true
+        }
+        Orders::Ids(order_type, ids) => {
+            let (name, table) = order_type.rows();
+            let mut args = PgArguments::default();
+            args.add(ids).map_err(Error::from_source)?;
+            let rows = format!("{table} WHERE id = ANY($1)");
+            insert(db, name, &rows, args).await?;
+            refuse_unknown(db, ids).await?;
+            true
+        }
+        Orders::Matching(order_type, filters) => {
+            let (name, table) = order_type.rows();
+            let (rows, args) = matching(db, table, filters.clone()).await?;
+            insert(db, name, &rows, args).await? > 0
+        }
+    };
     sqlx::raw_sql(include_str!("clear/select.sql"))
         .execute(db)
         .await?;
-    Ok(())
+    Ok(found)
 }
 
-/// Counts the selected orders and the plans, which always go.
+/// Adds the IDs of these rows to the selection and returns their number.
+async fn insert(
+    db: &mut PgConnection,
+    name: &str,
+    rows: &str,
+    args: PgArguments,
+) -> sqlx::Result<u64> {
+    let sql = format!("INSERT INTO clear_order SELECT '{name}', id FROM {rows}");
+    // The name of a temporary table means another table in the next request.
+    let inserted = sqlx::query_with(AssertSqlSafe(sql), args)
+        .persistent(false)
+        .execute(db)
+        .await?;
+    Ok(inserted.rows_affected())
+}
+
+/// Refuses a selection with an ID that no row has.
+async fn refuse_unknown(db: &mut PgConnection, ids: &[Uuid]) -> Result<(), Error> {
+    let unknown: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM unnest($1::uuid[]) id WHERE id NOT IN (SELECT id FROM clear_order)
+         ORDER BY id",
+    )
+    .persistent(false)
+    .bind(ids)
+    .fetch_all(db)
+    .await?;
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let verb = if unknown.len() == 1 { "does" } else { "do" };
+    let ids: Vec<_> = unknown.iter().map(Uuid::to_string).collect();
+    Err(Error::with_details(
+        StatusCode::NOT_FOUND,
+        format!(
+            "{} of the selected rows {verb} not exist. Nothing was deleted.",
+            ids.len()
+        ),
+        json!({"ids": ids}),
+    ))
+}
+
+/// Counts the selected orders and the plans, which always go with them.
 async fn order_counts(
     db: &mut PgConnection,
     totals: &Counts,
+    found: bool,
     simulations: bool,
 ) -> sqlx::Result<Counts> {
+    let mut goes: Counts = totals.keys().map(|name| (name.clone(), 0)).collect();
+    if !found {
+        return Ok(goes);
+    }
     // The name of a temporary table means another table in the next request.
     let selected: Vec<(String, i64)> = sqlx::query_as(include_str!("clear/count.sql"))
         .persistent(false)
         .fetch_all(db)
         .await?;
-    let mut goes: Counts = totals.keys().map(|name| (name.clone(), 0)).collect();
     goes.extend(selected);
     let runs = ["mrp_runs", "schedules"].into_iter();
     for name in runs.chain(simulations.then_some("simulations")) {
@@ -276,11 +404,12 @@ pub(crate) async fn post(
     State(pool): State<PgPool>,
     JsonBody(request): JsonBody<Request>,
 ) -> Result<Json<Value>, Error> {
+    let (confirm, stop_runs) = (request.confirm, request.stop_runs);
+    let expected = request.expected.clone();
     let scope = request.scope()?;
-    let answer = if request.confirm {
+    let answer = if confirm {
         // A client that disconnects must not stop it between its steps.
-        action(async move { clear(&pool, &scope, request.stop_runs, request.expected).await })
-            .await?
+        action(async move { clear(&pool, &scope, stop_runs, expected).await }).await?
     } else {
         preview(&pool, &scope).await?
     };
@@ -354,6 +483,11 @@ async fn clear(
             "The data changed after the preview. Nothing was deleted.",
             details,
         ));
+    }
+    // Filters without a match delete nothing. The plans then stay published.
+    if matches!(scope, Scope::Orders { .. }) && extent.goes.values().all(|count| *count == 0) {
+        tx.rollback().await?;
+        return Ok(extent.answer(true, &runs));
     }
     delete(&mut tx, scope).await?;
     tx.commit().await?;
