@@ -163,7 +163,7 @@ struct Results {
     sums: ItemSums,
     added: usize,
     // Trials that ended before an earlier one.
-    waiting: BTreeMap<usize, ItemSums>,
+    waiting: BTreeMap<usize, (ItemSums, TrialCheck)>,
     // Has a place for each trial from the start.
     charts: Charts,
     late: LateSums,
@@ -207,16 +207,15 @@ impl Results {
         late: Vec<LateLine>,
         (check, trials): (TrialCheck, usize),
     ) -> Result<(), (usize, SimError)> {
-        let added = self.checks.add((trial, trials), check);
-        added.map_err(|error| (trial, error))?;
         self.late
             .add(number(trial), late, !self.charts.lines.is_empty());
         self.charts.record(trial, result.charts);
         self.values.insert(trial, result.values);
-        self.waiting.insert(trial, result.items);
+        self.waiting.insert(trial, (result.items, check));
         // Dropped after the sum, because the items of all trials need much memory.
-        while let Some(items) = self.waiting.remove(&self.added) {
+        while let Some((items, check)) = self.waiting.remove(&self.added) {
             let added = self.sums.add(&items);
+            let added = added.and_then(|()| self.checks.add((self.added, trials), check));
             added.map_err(|error| (self.added, error))?;
             self.added += 1;
         }
