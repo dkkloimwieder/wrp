@@ -273,6 +273,8 @@ The repository separates planning, database access, and migrations.
 - `migrations/0030_vendors.sql` adds the price and the reliability of a vendor to `item_source`, and creates `vendor_performance` and `sim_vendor_result`.
   Read the price of a purchase only with `CostInput::price` or `CostBasis::price`. `sim-core/src/vendors.rs` has the choice between vendors and their values in a run. The choice changes only the planning inputs of a policy, never the estimated cost.
 - `migrations/0031_simulation_late_days.sql` creates `sim_late_reason` with sums over all trials and `sim_late_line` with the steps of the worst trial of each line. A step has the ID of its work center without a foreign key.
+- `migrations/0032_simulation_item_check.sql` adds `holding_cost_pct` to `system_setting` and creates `sim_item_check` and `sim_center_week`. They have only numbers that nobody can calculate later.
+  `crates/sim-core/src/problems.rs` has all rules and limits of the problems. `crates/wamn-sim/src/item_check.rs` calculates the money and the problems at each read, so never store them.
 
 ### Scheduling milestone 3
 

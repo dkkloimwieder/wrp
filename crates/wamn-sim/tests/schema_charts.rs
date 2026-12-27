@@ -275,6 +275,8 @@ async fn with_charts(pool: &PgPool) -> sqlx::Result<SimulationResult> {
             site_days: vec![site_day(keys, 1), site_day(keys, 2)],
             lines: vec![line(keys, 1, results.clone()), line(keys, 2, results)],
             item_stock: vec![stock(1), stock(2)],
+            item_checks: Vec::new(),
+            center_weeks: Vec::new(),
             late_reasons: vec![late_reason(keys, 1), late_reason(keys, 2)],
             late_lines: vec![late_line(keys, 1), late_line(keys, 2)],
             vendors: vec![vendor(1), vendor(2)],

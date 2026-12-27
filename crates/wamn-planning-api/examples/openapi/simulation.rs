@@ -257,6 +257,7 @@ fn settings() -> Value {
             "warm_up_days":whole(0, 3649, "Simulated days before the results count. Together with days at most 3650. If it is omitted, the start reads the item data and uses the longest chain of lead times of the items with an open sale, but at least 120 days. Fewer days give a warning."),
             "days":whole(1, 3650, "Counted days after the warm-up. Default 90."),
             "max_extra_days":whole(0, 366, "Most calendar days after the counted days in which a trial waits for its open lines. The factory works on with the same plans, events and later sales. A trial ends as soon as each due line is shipped. 0 ends each trial with the last counted day. One value for all policies. Default 180."),
+            "holding_cost_pct":nullable(json!({"type":"string","description":"Holding cost of one year in percent of the stock value, a decimal string from 0 to 1000. It changes no decision. The default is the system setting."})),
             "trials":whole(1, 1000, "Repetitions of each policy with other random events. Default 1."),
             "seed":whole(0, (1 << 53) - 1, "Start value of the random events. Default 0."),
             "threads":nullable(json!({"type":"integer","minimum":1,"description":"Threads of the calculation. At most and by default the number of processors of the service. The results do not depend on it."})),
@@ -868,6 +869,8 @@ fn setting_list() -> Value {
             "groups":array(complete(named)),
             "distributions":array(complete(distribution)),
             "presets":with_note(array(preset), "Choices for the complete start. A null means that the value follows another setting, for example the counted days."),
+            "holding_cost_pct":{"type":"string","description":"The present default of the start field with this name."},
+            "problems":with_note(super::item_check::rules(), "The rules of GET /api/simulation/{id}/item-check in the order of their weight."),
             "settings":array(json!({"oneOf":[setting,event]}))
         })),
         &[500],
@@ -1119,6 +1122,7 @@ pub(super) fn add(paths: &mut Value, all: &mut Value, types: &TableColumns) {
     paths["/api/simulation/data-set"] = json!({"get":list_data_sets(),"post":upload()});
     paths["/api/simulation/data-set/delete"]["post"] = delete_data_sets();
     super::metric::add(paths, all);
+    super::item_check::add(paths);
     let page = &mut paths["/api/simulation/table/{table}"];
     page["get"] = tables_page();
     super::calls::list_columns(page, tables::SIMULATION_RESULTS, all, types);

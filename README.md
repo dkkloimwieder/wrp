@@ -1166,6 +1166,16 @@ curl -fsS "$api/simulation/table/sim_late_line?run=$run_id&policy_number=1&sort=
 - `sim_late_line` has the worst trial of each late line with the steps from the first order to the sale.
 - Both show only the last thing that blocked. After its correction another one can appear. They are empty for a run from before migration 0031, and this does not mean that no line was late.
 
+Find the items and the work centers that need a check:
+
+```bash
+curl -fsS "$api/simulation/$run_id/item-check?policy=1&limit=10" | jq '.rows[] | {item, main_problem, late_days: .values.late_days}'
+curl -fsS "$api/simulation/$run_id/center-check?policy=1" | jq '.work_centers'
+curl -fsS -X PUT --json '{"holding_cost_pct":"20"}' "$api/setting/holding-cost"
+```
+
+The holding cost is a percent of the stock value for one year. The default of 20 is only a placeholder. A run can replace it with `holding_cost_pct` in its settings.
+
 #### Simulate your own orders and stock
 
 A data set has orders and stock that exist only for simulations. It never changes the live tables, and MRP does not see it.
@@ -1401,6 +1411,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0029](migrations/0029_simulation_stop_open_hours.sql) adds the nullable `stop_open_hours` to `sim_result`.
 - [0030](migrations/0030_vendors.sql) adds a price and four values of the reliability to `item_source`, and creates `vendor_performance` with the same four values for each vendor. It creates `sim_vendor_result` with the purchases of a simulation by vendor.
 - [0031](migrations/0031_simulation_late_days.sql) creates `sim_late_reason` with the late days of a simulation by reason and `sim_late_line` with the steps of each late sales line in its worst trial.
+- [0032](migrations/0032_simulation_item_check.sql) adds `holding_cost_pct` to `system_setting` and creates `sim_item_check` and `sim_center_week` with the values of items and work centers to check.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

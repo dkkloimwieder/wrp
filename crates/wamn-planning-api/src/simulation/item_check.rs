@@ -28,8 +28,8 @@ pub(crate) struct Items {
     policy: u32,
     #[serde(default = "one")]
     condition: u32,
-    item: Option<Uuid>,
-    site: Option<Uuid>,
+    item: Option<String>,
+    site: Option<String>,
     problem: Option<Problem>,
     #[serde(default)]
     all: bool,
@@ -52,8 +52,12 @@ pub(crate) async fn items(
     path: Result<Path<String>, PathRejection>,
     query: Result<Query<Items>, QueryRejection>,
 ) -> Result<Json<Value>, Error> {
-    let id = run_id(path)?;
+    let run = run_id(path)?;
     let Query(query) = query.map_err(|_| invalid("query"))?;
+    let id = |name: &str, text: Option<String>| {
+        let id = text.map(|text| Uuid::try_parse(&text)).transpose();
+        id.map_err(|_| invalid(name))
+    };
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err(invalid("limit"));
@@ -62,14 +66,14 @@ pub(crate) async fn items(
     let request = ItemCheckRequest {
         policy: query.policy,
         condition: query.condition,
-        item: query.item,
-        site: query.site,
+        item: id("item", query.item)?,
+        site: id("site", query.site)?,
         problem: query.problem,
         all: query.all,
         limit: size(limit),
         offset: size(query.offset),
     };
-    Ok(Json(wamn_sim::read_item_check(&pool, id, &request).await?))
+    Ok(Json(wamn_sim::read_item_check(&pool, run, &request).await?))
 }
 
 pub(crate) async fn centers(
