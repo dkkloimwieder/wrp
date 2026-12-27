@@ -466,6 +466,9 @@ async fn read_row(db: &mut PgConnection, name: &str) -> Result<(Value, ColumnTyp
     let mut types = ColumnTypes::new();
     for row in columns {
         let field: String = row.try_get("attname")?;
+        if tables::obsolete(name, &field) {
+            continue;
+        }
         let ty: &str = row.try_get("ty")?;
         types.insert(field.clone(), ty.to_owned());
         let schema = fields.entry(&field).or_insert(column(ty)?);
