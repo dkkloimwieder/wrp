@@ -72,7 +72,8 @@ impl VendorData {
 /// Orders the purchase sources of each item and site by the choice of a policy.
 ///
 /// Sources with equal values keep their stored order, and a source without a value comes last.
-/// All other sources keep their place. If the order does not change, neither do the numbers.
+/// All other sources keep their place, also a purchase source that is not valid on any day of
+/// the plans. If the order does not change, neither do the numbers.
 pub fn choose(inputs: &mut PlanningInputs, choice: VendorChoice, vendors: &VendorData) {
     let value = |source: &ItemSource| match choice {
         VendorChoice::Stored => None,
@@ -85,16 +86,23 @@ pub fn choose(inputs: &mut PlanningInputs, choice: VendorChoice, vendors: &Vendo
     if choice == VendorChoice::Stored {
         return;
     }
-    let sources = &mut inputs.snapshot.sources;
+    let snapshot = &mut inputs.snapshot;
+    let (start, end) = (snapshot.snapshot_date, snapshot.calc_horizon_date);
+    let is_offer = |source: &ItemSource| {
+        source.source_type == SourceType::Buy
+            && source.active
+            && source.effective_date.is_none_or(|date| date <= end)
+            && source.expiration_date.is_none_or(|date| start <= date)
+    };
+    let sources = &mut snapshot.sources;
     let mut places = BTreeMap::<_, Vec<usize>>::new();
     for (index, source) in sources.iter().enumerate() {
         places.entry(place(source)).or_default().push(index);
     }
     for rows in places.into_values() {
-        let is_buy = |index: &&usize| sources[**index].source_type == SourceType::Buy;
         let mut bought: Vec<_> = rows
             .iter()
-            .filter(is_buy)
+            .filter(|index| is_offer(&sources[**index]))
             .map(|index| {
                 let value = value(&sources[*index]);
                 ((value.is_none(), value, sources[*index].priority), *index)
@@ -142,10 +150,14 @@ fn ranks<T: Ord>(values: impl Iterator<Item = T> + Clone) -> Vec<u32> {
     values.map(|value| numbers[&value]).collect()
 }
 
-/// Returns the source of each item and site that MRP prefers on the first day.
-fn first_sources(snapshot: &PlanningSnapshot) -> BTreeMap<NodeKey, &ItemSource> {
+/// Returns the source of each item and site that MRP prefers on the first day, among those
+/// that fit.
+pub(crate) fn first_sources(
+    snapshot: &PlanningSnapshot,
+    fits: impl Fn(&ItemSource) -> bool,
+) -> BTreeMap<NodeKey, &ItemSource> {
     let mut places = BTreeMap::<_, Vec<_>>::new();
-    for source in &snapshot.sources {
+    for source in snapshot.sources.iter().filter(|source| fits(source)) {
         places.entry(place(source)).or_default().push(source);
     }
     let first = places.into_iter().filter_map(|(node, rows)| {
@@ -202,7 +214,7 @@ impl<'a> Origins<'a> {
 pub(crate) fn sold_items(inputs: &PlanningInputs) -> BTreeMap<&ExtKey, u32> {
     let boms = inputs.snapshot.boms.iter();
     let mut origins = Origins {
-        sources: first_sources(&inputs.snapshot),
+        sources: first_sources(&inputs.snapshot, |_| true),
         boms: boms.map(|bom| (&bom.id, bom)).collect(),
         known: BTreeMap::new(),
     };
@@ -316,7 +328,7 @@ impl<'a> VendorBook<'a> {
 
     /// Uses the priorities of a policy for the stock that nobody ordered.
     pub(crate) fn choose(&mut self, snapshot: &PlanningSnapshot) {
-        let sources = first_sources(snapshot);
+        let sources = first_sources(snapshot, |_| true);
         for (place, first) in self.basis.places().iter().zip(&mut self.first) {
             if first.is_some()
                 && let Some(source) = sources.get(&place.node)
@@ -353,7 +365,7 @@ impl<'a> VendorBook<'a> {
         let values = &mut self.values[vendor];
         delivery(values, purchase, purchase.arrival_date, self.basis.period())?;
         if counted {
-            let lowest = vendors.lowest(place, purchase.first_date, price);
+            let lowest = vendors.lowest(place, purchase.receipt_date, price);
             let more = times(purchase.quantity, minus(price, lowest)?)?;
             values.purchase_value = plus(values.purchase_value, value)?;
             values.price_difference = plus(values.price_difference, round_value(more))?;
@@ -421,9 +433,9 @@ fn delivery(
     arrival: NaiveDate,
     period: Period,
 ) -> Result<(), SimError> {
-    if period.contains_date(purchase.first_date) {
+    if period.contains_date(purchase.receipt_date) {
         let days = arrival
-            .signed_duration_since(purchase.first_date)
+            .signed_duration_since(purchase.receipt_date)
             .num_days();
         let days = u32::try_from(days).unwrap_or(0);
         values.deliveries += 1;

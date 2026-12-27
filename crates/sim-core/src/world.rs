@@ -62,6 +62,8 @@ pub struct OpenPurchase {
     pub issue_date: Option<NaiveDate>,
     /// Promised receipt date.
     pub promised_date: NaiveDate,
+    /// Receipt date that the vendor promised, also if it is before the start.
+    pub receipt_date: NaiveDate,
     /// Receipt date for which somebody ordered the goods, if it is before the promised one.
     pub wanted_date: Option<NaiveDate>,
     /// Vendor, if known.
@@ -117,6 +119,9 @@ pub struct Purchase {
     pub received_qty: Decimal,
     /// Date on which the purchase was placed, if known.
     pub issue_date: Option<NaiveDate>,
+    /// Receipt date that the vendor promised first. It never changes, and the values of the
+    /// vendor use it.
+    pub receipt_date: NaiveDate,
     /// First receipt date of the order, which never changes. A late purchase still covers
     /// the need of this date.
     pub first_date: NaiveDate,
@@ -498,6 +503,7 @@ impl World {
                     quantity: row.quantity,
                     received_qty: row.received_qty,
                     issue_date: row.issue_date,
+                    receipt_date: row.receipt_date,
                     first_date: row.wanted_date.unwrap_or(row.promised_date),
                     promised_date: row.promised_date,
                     arrival_date: row.promised_date,
@@ -920,6 +926,7 @@ impl World {
                 quantity: row.quantity,
                 received_qty: Decimal::ZERO,
                 issue_date: Some(issue_date),
+                receipt_date: row.receipt_date,
                 first_date: row.receipt_date,
                 promised_date: row.receipt_date,
                 arrival_date: row.receipt_date,

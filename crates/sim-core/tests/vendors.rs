@@ -8,21 +8,23 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use common::{Options, Plant, PlantBuilder, units};
-use mrp_core::{ExtKey, PoolNodeKey, SourceType};
+use mrp_core::{ExtKey, OrderType, PlanningSnapshot, PoolNodeKey, SourceType, SupplyType};
 use rust_decimal::Decimal;
 use sim_core::charts::VendorRow;
 use sim_core::engine::RandomEvents;
 use sim_core::events::{
     OrderKey, Range as DayRange, VendorDelay, VendorOutages, vendor_days_late, vendor_outage,
 };
-use sim_core::fixture::{purchase, sale, settings};
-use sim_core::input::StartData;
+use sim_core::fixture::{date, purchase, sale, settings};
+use sim_core::input::{PlanningInputs, SalesDetails, StartData, changed_inputs};
 use sim_core::random::{Distribution, Trial};
 use sim_core::result::{SimulationResult, validate};
 use sim_core::runner::{NoRunWatch, run};
-use sim_core::settings::{Events, LateVariant, OutageVariant, Range, VendorChoice};
+use sim_core::settings::{
+    Condition, Events, LateVariant, OutageVariant, Policy, Range, STORED_DATA, VendorChoice,
+};
 use sim_core::vendors::{Reliability, VendorData, choose};
-use sim_core::world::Opening;
+use sim_core::world::{OpenPurchase, Opening};
 
 fn key(text: &str) -> ExtKey {
     ExtKey(text.into())
@@ -248,6 +250,11 @@ type Offer = (SourceType, u32, i64, u32, Option<Reliability>);
 
 /// Returns the priorities of the sources of one item after a choice.
 fn priorities(offers: &[Offer], choice: VendorChoice) -> Vec<u32> {
+    priorities_after(offers, choice, None)
+}
+
+/// Does the same with a source that ended before the start.
+fn priorities_after(offers: &[Offer], choice: VendorChoice, ended: Option<usize>) -> Vec<u32> {
     let mut b = PlantBuilder::new(30);
     let p = b.item("P");
     let mut vendors = VendorData::default();
@@ -266,6 +273,11 @@ fn priorities(offers: &[Offer], choice: VendorChoice) -> Vec<u32> {
         vendors
             .sources
             .extend(reliability.clone().map(|value| (id.clone(), value)));
+    }
+    if let Some(ended) = ended {
+        let mut rows = inputs.snapshot.sources.iter_mut();
+        let row = rows.find(|row| row.id == ids[ended]).unwrap();
+        row.expiration_date = date(0).pred_opt();
     }
     choose(&mut inputs, choice, &vendors);
     let of = |id: &ExtKey| inputs.snapshot.sources.iter().find(|row| row.id == *id);
@@ -436,4 +448,115 @@ fn a_missing_delivery_is_late_until_the_end() {
     // The goods are due on day 12, and the 20 counted days end before day 20.
     let money = |number| vec![units(number); 2];
     assert_eq!(results, [(vec![3, 3], money(100)), (vec![8, 8], money(0))]);
+}
+
+#[test]
+fn a_source_that_is_not_valid_takes_no_place() {
+    use SourceType::{Buy, Make};
+    let offers = [
+        (Buy, 1, 10, 1, None),
+        (Make, 2, 1, 1, None),
+        (Buy, 3, 1, 1, None),
+    ];
+    // Vendor A stays before the make source, because the cheaper vendor has ended.
+    let after = priorities_after(&offers, VendorChoice::Cheapest, Some(2));
+    assert!(after[0] < after[1], "{after:?}");
+}
+
+/// Reads an open purchase of an item with two sources, for day 3.
+fn opened(edit: impl FnOnce(&mut PlanningSnapshot, [&ExtKey; 2])) -> (OpenPurchase, [ExtKey; 2]) {
+    let mut b = PlantBuilder::new(30);
+    let p = b.item("P");
+    let ids = [5, 5].map(|lead| b.catalog.buy(&p, lead));
+    b.catalog.po(&p, 4, 3);
+    let mut snapshot = b.catalog.build();
+    for (row, priority) in snapshot.sources.iter_mut().zip(1..) {
+        row.priority = priority;
+    }
+    edit(&mut snapshot, ids.each_ref());
+    let inputs = PlanningInputs::new(snapshot, &SalesDetails::default(), Vec::new());
+    (inputs.unwrap().opening.purchases.remove(0), ids)
+}
+
+#[test]
+fn a_firm_purchase_keeps_its_source_and_gets_its_vendor() {
+    let (purchase, [_, second]) = opened(|snapshot, [_, second]| {
+        snapshot.sources[1].vendor_id = Some(key("B"));
+        let row = &mut snapshot.supplies[0];
+        row.supply_type = SupplyType::FirmPlannedOrder;
+        row.firm_planned_order_type = Some(OrderType::Purchase);
+        (row.item_source_id, row.vendor_id) = (Some(second.clone()), None);
+    });
+    assert_eq!(purchase.item_source_id, Some(second));
+    assert_eq!(purchase.vendor_id, Some(key("B")));
+}
+
+#[test]
+fn an_open_purchase_uses_the_valid_source_of_its_vendor() {
+    let (before, [first, _]) = opened(|_, _| {});
+    assert_eq!(before.item_source_id, Some(first));
+    let (ended, [_, second]) = opened(|snapshot, _| {
+        snapshot.sources[0].expiration_date = date(0).pred_opt();
+    });
+    assert_eq!(ended.item_source_id, Some(second));
+    let (later, [_, second]) = opened(|snapshot, _| {
+        snapshot.sources[0].effective_date = Some(date(2));
+    });
+    assert_eq!(later.item_source_id, Some(second));
+}
+
+#[test]
+fn an_open_purchase_is_late_only_after_its_promised_date() {
+    let (mut data, first) = two_offers(&[("stored", VendorChoice::Stored)], Some([10, 9]));
+    let node = data.bases[0].opening.sales[0].node.clone();
+    let mut open = purchase("open", &node, 5, 8);
+    // Somebody needs the goods two days before the vendor promised them.
+    open.wanted_date = Some(date(6));
+    open.vendor_id = Some(key("A"));
+    open.item_source_id = Some(first);
+    Arc::get_mut(&mut data.bases[0]).unwrap().opening.purchases = vec![open];
+    let result = completed(&data);
+    let row = vendor(&result, 1, "A");
+    assert_eq!(row.deliveries, [2, 2]);
+    assert_eq!((&row.on_time, &row.late_days), (&vec![2, 2], &vec![0, 0]));
+}
+
+#[test]
+fn a_calculated_reorder_point_uses_the_chosen_vendor() {
+    // Vendor A needs 3 days. Vendor B needs 20 days and is cheaper.
+    let values = |first: usize, vendor_choice| {
+        let mut b = PlantBuilder::new(90);
+        let p = b.item("P");
+        let ids = [3, 20].map(|lead| b.catalog.buy(&p, lead));
+        let sales = (0..30).map(|day| sale(&format!("{day:02}"), &p, 10, day));
+        let mut plant = b.build(Opening {
+            sales: sales.collect(),
+            ..Opening::default()
+        });
+        for row in &mut plant.catalog.sources {
+            row.priority = if row.id == ids[first] { 1 } else { 2 };
+        }
+        let vendors = VendorData {
+            prices: ids.into_iter().zip([units(10), units(9)]).collect(),
+            ..VendorData::default()
+        };
+        let settings = settings(30, &["one"]);
+        let policy = Policy {
+            vendor_choice,
+            item_settings: serde_json::from_str(r#"{"planning_method": {"set": "rop"}}"#).unwrap(),
+            ..Policy::new("one")
+        };
+        let condition = Condition::new(STORED_DATA);
+        let items = (&plant.context(), &plant.demand(&settings));
+        let changed = changed_inputs(&plant.inputs(), &policy, &condition, 1, items, &vendors);
+        let row = changed.unwrap().0.snapshot.policies.remove(0);
+        (row.reorder_point_qty.unwrap(), row.fixed_order_qty.unwrap())
+    };
+    let (near, far) = (
+        values(0, VendorChoice::Stored),
+        values(1, VendorChoice::Stored),
+    );
+    assert!(far.0 > near.0, "{far:?} {near:?}");
+    assert_eq!(values(0, VendorChoice::Cheapest), far);
+    assert_eq!(values(1, VendorChoice::Fastest), near);
 }

@@ -332,6 +332,8 @@ order quantity = average daily demand * the longer of the order period and 2 * r
 - The choice is a preference. If the first source cannot deliver in time, MRP still takes the source with the earliest date. So `cheapest` can buy from an expensive vendor.
 - `cheapest` compares only the prices. It ignores the smallest quantity and the multiple of a source.
 - The estimated cost keeps the stored priority. So the stock values of all policies can be compared.
+- The choice leaves out a source that is not valid on any day of the plans. Such a source keeps its stored priority.
+- The calculated reorder point and order quantity of `planning_method` use the first purchase source after the choice.
 - The new order also holds for sources that start or end during the run. For each need, MRP looks only at the sources that are valid on its day. A make source can lie between two purchase sources. If one of these two ends, MRP can prefer the other one to the make source.
 
 ### Length of the warm-up
@@ -725,7 +727,7 @@ With `long_tail`, the first days are the most common ones and the last day is ra
 `vendor_performance` is on or off. Then each purchase has the values of its source. If the source has none, the values of its vendor count.
 The chance of a late order is 100 - `on_time_pct`. The days late have a triangular distribution with the three values of the vendor, rounded half up to whole days and at least 1.
 A purchase without values uses `late_purchases`, or arrives on time without that event.
-A purchase from before the start uses the active source of its vendor with the lowest stored priority.
+A purchase from before the start uses the source of its vendor that is valid on the start date, with the lowest stored priority. If no source is valid on this date, the nearest one in the range of the run counts, as for an open work order. A firm planned order uses its own source.
 
 `vendor_outages` gives each vendor times in which nothing arrives from it.
 
@@ -785,7 +787,7 @@ Limits of the records:
 
 "Run cost" is the cost in the simulation. The word "actual" is reserved for data from the shop floor.
 
-- Opening stock has the standard cost. A purchase has the price of its source: `item_source.unit_cost`, or `item.unit_cost` if this is empty. A purchase from before the start has the price of the active source of its vendor.
+- Opening stock has the standard cost. A purchase has the price of its source: `item_source.unit_cost`, or `item.unit_cost` if this is empty. A purchase from before the start has the price of the source of its vendor that is valid on the start date. Without such a source it has `item.unit_cost`, or else the estimated cost of the item at the site. A firm planned order names its source and has the price and the vendor of this source.
   `purchase_order_line.unit_price` has no effect. The difference to the estimated cost is in `cause_source_received`.
 - Each item and site has a total value and a quantity. A withdrawal takes the average cost. The last units take the whole remaining value.
 - A transfer carries its value unchanged.
@@ -990,7 +992,7 @@ Each run has one row for each policy, condition and vendor with a purchase sourc
 | Value | Definition |
 | --- | --- |
 | Purchases | Purchases placed on a counted day |
-| On time | Purchases that arrived on their first receipt date, in percent of all purchases with this date in the counted days |
+| On time | Purchases that arrived on their first receipt date, in percent of all purchases with this date in the counted days. For a purchase from before the start this is the promised date, also if somebody needs the goods earlier. |
 | Average days late | Mean calendar days of the late ones. It has no value without a late one. A purchase that did not arrive counts until the first day after the counted days. |
 | Value of the purchases | Units received on counted days * price |
 | Price above the cheapest vendor | Sum of units * (price - lowest price of a source of this item and site that is valid on the first receipt date). The own source always counts, so the value is never negative. |

@@ -11,7 +11,7 @@ use sim_core::settings::{EventVariants, OutageVariant, Range, RunSettings, Vendo
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_sim::metric::{MetricRequest, list_metrics, read_metrics};
-use wamn_sim::{complete_settings, parse_settings, start_data, start_run};
+use wamn_sim::{check_settings, complete_settings, parse_settings, start_data, start_run};
 
 fn key(id: Uuid) -> ExtKey {
     ExtKey(id.to_string())
@@ -264,4 +264,36 @@ fn wrong_choices_and_events_have_a_fault() {
             "event_variants.vendor_outages[0].days low must not be above high",
         ]
     );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_open_purchase_without_a_source_and_a_unit_cost_can_start(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    // The vendor of the open purchase has no source any more, and only the other one has a price.
+    let other = f.west.vendor("other", None).await?;
+    sqlx::query("UPDATE item_source SET vendor_id = $2, unit_cost = 3.5 WHERE item_id = $1")
+        .bind(f.shell)
+        .bind(other)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE item SET unit_cost = NULL WHERE id = $1")
+        .bind(f.shell)
+        .execute(&pool)
+        .await?;
+    let run = settings(14, &["one"]);
+    let mut document = json!({"start_date": run.start_date, "days": 14, "max_extra_days": 0});
+    document["policies"] = json!(run.policies);
+    let answer = check_settings(&pool, &document).await?;
+    assert!(answer.can_start, "{:?}", answer.errors);
+    let run = start_run(&pool, parse_settings(&document)?).await?;
+    run.complete(|_| {}).await?;
+    // The estimated cost of the item is the price of the other vendor.
+    let costs: Vec<Decimal> =
+        sqlx::query_scalar("SELECT run_cost FROM sim_item_cost WHERE item_id = $1")
+            .bind(f.shell)
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(costs, [decimal("3.5")]);
+    Ok(())
 }

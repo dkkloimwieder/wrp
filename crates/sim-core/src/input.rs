@@ -9,7 +9,7 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use mrp_core::{
     DemandOccurrence, DemandRef, ExtKey, NodeKey, OrderType, PlanningSnapshot, SourceType,
-    SupplyOccurrence, SupplyType,
+    SupplyOccurrence, SupplyType, sources_for,
 };
 use rust_decimal::Decimal;
 use sched_core::StaticSchedule;
@@ -153,15 +153,22 @@ impl PlanningInputs {
             .filter_map(|(vendor, calendar)| Some((vendor.clone()?, calendar.clone()?)))
             .collect();
         let mut open_orders = Vec::new();
-        let mut own_sources = BTreeMap::new();
+        let by_id: BTreeMap<_, _> = snapshot.sources.iter().map(|s| (&s.id, s)).collect();
+        let mut offers = BTreeMap::<_, Vec<_>>::new();
         let bought = snapshot.sources.iter();
-        for row in bought.filter(|row| row.active && row.source_type == SourceType::Buy) {
+        for row in bought.filter(|row| row.source_type == SourceType::Buy) {
             let key = (&row.item_id, &row.site_location_id, &row.vendor_id);
-            let first = own_sources.entry(key).or_insert(row);
-            if (row.priority, &row.id) < (first.priority, &first.id) {
-                *first = row;
-            }
+            offers.entry(key).or_default().push(row);
         }
+        // The same rule as for the source of an open work order.
+        let own_sources = offers.into_iter().filter_map(|(key, rows)| {
+            let (_, valid) = sources_for(&rows, snapshot.snapshot_date, &snapshot);
+            let first = valid.into_iter().min_by_key(|row| (row.priority, &row.id));
+            Some((key, first?.clone()))
+        });
+        let own_sources: BTreeMap<_, _> = own_sources
+            .map(|((item, site, vendor), row)| ((item.clone(), site.clone(), vendor.clone()), row))
+            .collect();
         for row in std::mem::take(&mut snapshot.supplies) {
             let bought = matches!(
                 row.supply_type,
@@ -182,9 +189,19 @@ impl PlanningInputs {
                 )));
             };
             let start = snapshot.snapshot_date;
-            let (item, site) = (&row.node.item_id, &row.node.site_location_id);
-            let source = own_sources.get(&(item, site, &row.vendor_id));
-            let item_source_id = source.map(|source| &source.id);
+            // A firm order names its source, and only this source knows the vendor.
+            let source = match &row.item_source_id {
+                Some(id) => by_id.get(id).copied(),
+                None => own_sources.get(&(
+                    row.node.item_id.clone(),
+                    row.node.site_location_id.clone(),
+                    row.vendor_id.clone(),
+                )),
+            };
+            let item_source_id = source.map(|source| source.id.clone());
+            let vendor_id = row
+                .vendor_id
+                .or_else(|| source.and_then(|source| source.vendor_id.clone()));
             opening.purchases.push(OpenPurchase {
                 durable_key: row.durable_key,
                 node: row.node,
@@ -193,8 +210,9 @@ impl PlanningInputs {
                 issue_date: row.start_date,
                 promised_date: date.max(start),
                 wanted_date: row.wanted_date.or((date < start).then_some(date)),
-                item_source_id: item_source_id.cloned(),
-                vendor_id: row.vendor_id,
+                receipt_date: date,
+                item_source_id,
+                vendor_id,
             });
         }
 

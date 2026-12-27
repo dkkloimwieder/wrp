@@ -491,27 +491,25 @@ fn missing_costs_stop_the_run_before_it_starts() {
         assert_eq!(error, Some((true, true)));
     }
 
-    // A made item can have an open purchase, but only with a price.
+    // A made item can have an open purchase. Without a price it has the standard cost.
     let mut c = Catalog::new();
     c.center("W", "30", "50", Vec::new());
     let part = c.bought("P", "4");
     let a = c.plan.item("A");
     c.made(&a, &[(&part, "2", "0")], &[("W", "0", "20")], "1", "100", 1);
     let (basis, _) = c.basis(0, 10);
-    let world = World::new(Opening {
+    let mut world = World::new(Opening {
         stock: vec![(p, Decimal::ONE)],
         purchases: vec![purchase("1", &a, 1, 1)],
         ..Opening::default()
-    });
-    let error = world
-        .and_then(|world| Ledger::new(&basis, &world).map(|_| ()))
-        .err();
-    assert_eq!(
-        error.map(|e| e.to_string().lines().next().map(str::to_owned)),
-        Some(Some(
-            "invalid data setup: the purchase of item A at site site needs a unit_cost".into()
-        ))
-    );
+    })
+    .unwrap();
+    let mut ledger = Ledger::new(&basis, &world).unwrap();
+    let id = *world.purchases().keys().next().unwrap();
+    ledger
+        .receive_purchase(&mut world, id, sched_core::SchedTime(0))
+        .unwrap();
+    assert_eq!(ledger.totals().purchased, d("12"));
 }
 
 #[test]

@@ -546,18 +546,20 @@ impl CostBasis {
         Ok(round_value(times(place.standard, units)?))
     }
 
-    /// Returns the cost of one unit of a purchase: the price of its source, or the unit cost
-    /// of the item for a purchase without a known source.
+    /// Returns the cost of one unit of a purchase.
+    ///
+    /// This is the price of its source. A purchase without a known source has the unit cost
+    /// of the item, or else the standard cost of the item at the site.
     pub(crate) fn price(&self, purchase: &Purchase) -> Result<Decimal, SimError> {
         let source = purchase.item_source_id.as_ref();
         if let Some(source) = source.and_then(|id| self.sources.get(id)) {
             return Ok(source.cost);
         }
         let node = &purchase.node;
-        self.unit_costs.get(&node.item_id).copied().ok_or_else(|| {
-            let item = text(&node.item_id, &node.site_location_id);
-            error::invalid_start(format!("the purchase of {item} needs a unit_cost"))
-        })
+        match self.unit_costs.get(&node.item_id) {
+            Some(cost) => Ok(*cost),
+            None => Ok(self.places[self.position(node)?].standard),
+        }
     }
 
     pub(crate) fn vendors(&self) -> &VendorBasis {

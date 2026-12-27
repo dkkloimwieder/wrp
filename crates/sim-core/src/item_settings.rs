@@ -25,6 +25,7 @@ use crate::settings::{
     ByGroup, Change, CombineDays, ItemChanges, ItemGroup, ItemSettings, PlanningChoice, Policy,
     RunSettings,
 };
+use crate::vendors::first_sources;
 use crate::warm_up::own_days;
 use crate::{SimError, error};
 
@@ -723,8 +724,9 @@ struct Purchase {
     lead_days: u64,
 }
 
-/// Returns the preferred source and the longest lead time of each purchased item.
+/// Returns the first purchase source and the longest lead time of each purchased item.
 ///
+/// The priorities already have the choice of the vendor.
 /// The lead time has goods processing in it. It is the longest one of an order on each of
 /// the first days of the run, so a weekend counts.
 fn purchases(
@@ -732,13 +734,12 @@ fn purchases(
     context: &ItemContext,
 ) -> Result<BTreeMap<NodeKey, Purchase>, SimError> {
     let calendars = CalendarIndex::new(snapshot)?;
-    let sources: BTreeMap<_, _> = snapshot.sources.iter().map(|s| (&s.id, s)).collect();
+    let sources = first_sources(snapshot, |source| source.source_type == SourceType::Buy);
     let mut found = BTreeMap::new();
     for row in &snapshot.policies {
         let node = place(&row.item_id, &row.site_location_id);
-        let id = context.preferred.get(&node);
-        let id = id.filter(|_| context.is_bought(&node));
-        let Some(source) = id.and_then(|id| sources.get(id).copied()) else {
+        let source = sources.get(&node).copied();
+        let Some(source) = source.filter(|_| context.is_bought(&node)) else {
             continue;
         };
         let processing = row.gr_processing_days;
