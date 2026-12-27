@@ -38,34 +38,46 @@ async fn work(
     day: u32,
     event: Event,
     changed: &mut bool,
-) -> TestResult {
+) -> TestResult<Option<(Uuid, Time, Decimal)>> {
     let pool = shop.pool;
-    let rows:Vec<Slot>=sqlx::query_as("SELECT f.id, f.item_id, s.scheduled_start_at, s.scheduled_end_at, s.line_number, f.quantity
+    let mut rows:Vec<Slot>=sqlx::query_as("SELECT f.id, f.item_id, s.scheduled_start_at, s.scheduled_end_at, s.line_number, f.quantity
          FROM sched_operation_schedule s JOIN sched_order o ON o.id=s.sched_order_id AND
          o.sched_run_id=s.sched_run_id
          JOIN mrp_firm_planned_order f ON f.id=o.firm_planned_order_id OR
          f.origin_planned_order_id=o.planned_order_id
          WHERE s.sched_run_id=$1 AND s.scheduled_start_at<$2 ORDER BY s.scheduled_start_at, f.id").bind(schedule).bind(at(date(day+1))).fetch_all(pool).await?;
+    let mut early = None;
+    if event == C && !*changed {
+        // Finish a future shaft lot today. Leave enough steel for today's work.
+        let shaft = key(Row::Item, shop.plant.item("shaft"));
+        let steel = key(Row::Item, shop.plant.item("steel"));
+        let slot:Option<Slot> = sqlx::query_as(
+            "SELECT f.id,f.item_id,s.scheduled_start_at,s.scheduled_end_at,s.line_number,f.quantity
+             FROM sched_operation_schedule s JOIN sched_order o ON o.id=s.sched_order_id AND o.sched_run_id=s.sched_run_id
+             JOIN mrp_firm_planned_order f ON f.id=o.firm_planned_order_id OR f.origin_planned_order_id=o.planned_order_id
+             WHERE s.sched_run_id=$1 AND f.item_id=$2 AND s.scheduled_start_at >= $3
+             AND f.quantity + 4 <= (SELECT sum(quantity) FROM inventory WHERE item_id=$4)
+             ORDER BY s.scheduled_start_at,f.id LIMIT 1")
+            .bind(schedule).bind(shaft).bind(at(date(day+2))).bind(steel).fetch_optional(pool).await?;
+        if let Some((firm, item, start, end, line, q)) = slot
+            && rows.is_empty()
+        {
+            early = Some((item, end, q));
+            let shift = end.date_naive() - date(day);
+            rows.push((firm, item, start - shift, end - shift, line, q));
+            *changed = true;
+        }
+    }
     let mut events = vec![];
-    for (firm, item, start, mut end, line, q) in rows {
+    for (firm, item, start, end, line, q) in rows {
         assert_eq!(start.date_naive(), date(day));
         assert_eq!(end.date_naive(), date(day));
         let job = wamn_mrp::convert_firm_planned_order(pool, firm)
             .await?
             .order_id;
         let shaft = item == key(Row::Item, shop.plant.item("shaft"));
-        let mut scrap = false;
-        if !*changed && shaft && matches!(event, C | E) {
-            *changed = true;
-            if event == C {
-                let old = end;
-                end = start + (end - start) / 2;
-                assert!(end < old);
-                println!("C {old} to {end}")
-            } else {
-                scrap = true
-            }
-        }
+        let scrap = !*changed && shaft && event == E;
+        *changed |= scrap;
         events.extend([
             (start, true, job, line, q, false),
             (end, false, job, line, q, scrap),
@@ -115,7 +127,7 @@ async fn work(
         sqlx::query("UPDATE work_order SET status_id=(SELECT id FROM work_order_status WHERE code='closed') WHERE
              id=$1").bind(job).execute(pool).await?;
     }
-    Ok(())
+    Ok(early)
 }
 
 async fn purchases(
@@ -165,6 +177,7 @@ async fn run(pool: PgPool, event: Event) -> TestResult {
     let mut shop = Shop::with_sales(&pool, &spec, 10).await?;
     let mut shipped = BTreeMap::new();
     let mut changed = false;
+    let mut early = None;
     let mut stop: Option<(Uuid, Time, Uuid)> = None;
     let mut g2 = None;
     let mut first = None;
@@ -185,6 +198,19 @@ async fn run(pool: PgPool, event: Event) -> TestResult {
         }
         let options = shop.mrp_options(date(day), wamn_mrp::RunType::Authoritative);
         let mut run = wamn_mrp::run(&pool, &options).await?.run_id;
+        if let Some((item, end, q)) = early.take() {
+            assert!(at(date(day)) < end);
+            let used: Decimal = sqlx::query_scalar(
+                "SELECT coalesce(sum(p.pegged_qty),0) FROM mrp_supply s
+                 JOIN mrp_pegging p ON p.mrp_run_id=s.mrp_run_id AND p.supply_id=s.id
+                 WHERE s.mrp_run_id=$1 AND s.item_id=$2 AND s.supply_type='inventory'",
+            )
+            .bind(run)
+            .bind(item)
+            .fetch_one(&pool)
+            .await?;
+            assert!(used >= q, "only {used} of {q} early units available");
+        }
         if event == H && day == 7 {
             let old = output(&pool, run).await?;
             run = wamn_mrp::run(&pool, &options).await?.run_id;
@@ -278,7 +304,7 @@ async fn run(pool: PgPool, event: Event) -> TestResult {
             }
         }
         purchases(&mut shop, run, day, event, &mut changed).await?;
-        work(&shop, schedule, day, event, &mut changed).await?;
+        early = work(&shop, schedule, day, event, &mut changed).await?;
         for (n, s) in spec.sales.iter().enumerate() {
             if s.day <= day
                 && !matches!(event,G(k,_) if k==n)
