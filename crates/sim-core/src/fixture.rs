@@ -136,7 +136,10 @@ pub fn lot(
     let quantity = quantity.into();
     let work = order_type == OrderType::Work;
     PlannedLot {
-        mrp_dates: None,
+        mrp_dates: mrp_core::MrpDates {
+            start: date(0),
+            due: date(0),
+        },
         id: PlannedOrderId(id),
         node: Arc::new(node.clone()),
         item_source_id: ExtKey(format!("source {}", node.item_id.0)),
@@ -149,9 +152,9 @@ pub fn lot(
         receipt_date: date(0),
         available_date: date(0),
         projected_date: Some(date(0)),
-        group: None,
+        group: PlannedOrderId(id),
         split_index: 1,
-        memory: None,
+
         booked: None,
         capacity_delay: None,
         due_at: work.then(|| midnight(0)),

@@ -346,17 +346,6 @@ impl LotBounds {
         Ok(self.size(need, batch.unwrap_or(need))?.count())
     }
 
-    /// Checks the split limit for a need in good units without building the lots.
-    pub(crate) fn fits(&self, good: Decimal) -> Result<bool, PlanError> {
-        let (need, cap) = match &self.whole_good {
-            Some(whole) => (good, whole.most),
-            None => (self.starts_for(good)?.0, self.upper),
-        };
-        Ok(cap
-            .and_then(|cap| cap.checked_mul(Decimal::from(MAX_LOTS_PER_SPLIT)))
-            .is_none_or(|limit| need <= limit))
-    }
-
     /// Splits the units to start into the fewest feasible lots.
     ///
     /// The good units of all lots cover the need given to [Self::starts_for],
@@ -878,9 +867,7 @@ mod tests {
     fn whole_items_respect_the_split_limit() -> Result<(), PlanError> {
         let bounds = validate(&whole(95.into(), 0, Some(10), None))?;
         let most = Decimal::from(90_000);
-        assert!(bounds.fits(most)?);
         assert_eq!(bounds.lots_for(most)?.len(), 10_000);
-        assert!(!bounds.fits(most + Decimal::ONE)?);
         for error in [
             bounds.lots_for(most + Decimal::ONE).unwrap_err(),
             bounds.lots_for(Decimal::MAX).unwrap_err(),

@@ -7,8 +7,6 @@ mod catalog;
 pub use catalog::{Catalog, CatalogFault, CatalogFaults, catalog_faults};
 mod duration;
 mod firm_planned_orders;
-#[expect(dead_code, reason = "Kept until the old planner is removed")]
-mod first_needs;
 mod forecasts;
 mod horizon;
 mod master;
@@ -235,7 +233,6 @@ impl<'a> Occurrences<'a> {
             started: false,
             fixed_receipt_date,
             wanted_date: None,
-            refill_date: None,
             revised_eta_date: None,
             available_date,
             start_date: None,
@@ -425,7 +422,7 @@ async fn read_inputs(
         .checked_add_days(Days::new(options.display_horizon_days.into()))
         .ok_or_else(error::horizon)?;
     let mut snapshot = PlanningSnapshot {
-        netting: mrp_core::Netting::MrpDates { combine_start },
+        combine_start,
         open_order_tolerance_days: master::days("open_order_tolerance_days", tolerance)?,
         max_plan_rows,
         capacity: None,
@@ -448,7 +445,6 @@ async fn read_inputs(
         demands: Vec::new(),
         hard_allocations: Vec::new(),
         retained_orders: Default::default(),
-        history: None,
     };
     let catalog_only = editing.is_some();
     let revisions =

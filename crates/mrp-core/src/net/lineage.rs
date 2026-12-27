@@ -29,14 +29,6 @@ pub(super) fn component_key(parent: &str, line: &BomComponentLine) -> String {
     }
 }
 
-/// Joins the BOM lines from an order to one of its parts, as [Lineage::below_order] does.
-pub(super) fn part_path(lines: &[String]) -> String {
-    lines
-        .iter()
-        .map(|line| format!("\0component:{line}"))
-        .collect()
-}
-
 impl<'a> Lineage<'a> {
     #[expect(clippy::expect_used, reason = "netting assigns order IDs from one")]
     pub(super) fn planned(id: PlannedOrderId, line: Option<&'a BomComponentLine>) -> Self {

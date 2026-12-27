@@ -10,9 +10,7 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    DemandRef, EnabledSupply, ExtKey, OrderType, PlanHistory, PoolNodeKey, SupplyRef, SupplyType,
-};
+use crate::{DemandRef, EnabledSupply, ExtKey, OrderType, PoolNodeKey, SupplyRef, SupplyType};
 
 /// Calendar anchor of a group of shortages.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,26 +23,6 @@ pub enum CombineStart {
     #[default]
     #[serde(alias = "Fixed")]
     Fixed,
-}
-
-/// Temporary selection for stage 1.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Netting {
-    /// Existing planner.
-    #[default]
-    Present,
-    /// Net independently of capacity placement.
-    MrpDates {
-        /// How to start a grouping window.
-        #[serde(default)]
-        combine_start: CombineStart,
-    },
-}
-
-impl Netting {
-    pub(crate) fn present(&self) -> bool {
-        *self == Self::Present
-    }
 }
 
 /// Dates fixed when a planned lot becomes real.
@@ -66,9 +44,9 @@ pub struct PlanningSnapshot {
     /// Calendar days to look ahead for open orders.
     #[serde(default = "tolerance")]
     pub open_order_tolerance_days: u32,
-    /// Netting choice (temporary, stage 1).
-    #[serde(default, skip_serializing_if = "Netting::present")]
-    pub netting: Netting,
+    /// Start of each grouping window.
+    #[serde(default)]
+    pub combine_start: CombineStart,
     /// Maximum planned orders plus requirements, including phantom parents and children.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_plan_rows: Option<i64>,
@@ -111,13 +89,6 @@ pub struct PlanningSnapshot {
     /// one whose future lines were omitted. Older snapshots make no such claim.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub retained_orders: BTreeSet<EnabledSupply>,
-    /// Values of earlier plans, only from the simulation.
-    ///
-    /// `None` for a snapshot of the database. An empty history is not the same,
-    /// because it asks for the [origin of each lot](crate::CompactPlanningResult::lot_origin).
-    /// With a history, a part need that rounds to zero is 0.000001 and not an error.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub history: Option<PlanHistory>,
 }
 
 impl PlanningSnapshot {
@@ -519,12 +490,6 @@ pub struct SupplyOccurrence {
     /// the need for which somebody placed it, and MRP plans no second order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wanted_date: Option<NaiveDate>,
-    /// Date on which a late order could be usable without the hours of other work.
-    ///
-    /// Set it only for an order that a plan made for the safety stock. Such an order counts
-    /// for the stock from this date on, so MRP plans no second one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refill_date: Option<NaiveDate>,
     /// Revised receipt estimate, if supplied for an overdue order.
     pub revised_eta_date: Option<NaiveDate>,
     /// Nominal usable date after processing, including a firm planned order's frozen floor.

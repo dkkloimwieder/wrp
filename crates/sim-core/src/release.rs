@@ -11,9 +11,6 @@ use crate::settings::Policy;
 /// The release windows of one policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseRule {
-    #[cfg(feature = "test-util")]
-    pub(crate) first_only: bool,
-    dated: bool,
     replan_days: u32,
     release_days: u32,
     // Only the items with a planning time fence.
@@ -48,9 +45,6 @@ impl ReleaseRule {
                 (node, row.planning_time_fence_days)
             });
         Self {
-            #[cfg(feature = "test-util")]
-            first_only: false,
-            dated: snapshot.netting != mrp_core::Netting::Present,
             replan_days: policy.replan_days,
             release_days: policy.effective_release_days(),
             fences: fences.collect(),
@@ -97,49 +91,30 @@ impl ReleaseRule {
             lots.values()
                 .filter(|lot| lot.order_type != OrderType::Work)
         };
-        let mut groups = BTreeSet::new();
-        let mut alone = BTreeSet::new();
-        for lot in ready().filter(|lot| self.contains(today, lot, lot.release_date)) {
-            match lot.group {
-                Some(group) => groups.insert(group),
-                None => alone.insert(lot.id),
-            };
-        }
-        let chosen = ready().filter(|lot| match lot.group {
-            Some(group) => groups.contains(&group),
-            None => alone.contains(&lot.id),
-        });
-
+        let groups: BTreeSet<_> = ready()
+            .filter(|lot| self.contains(today, lot, lot.release_date))
+            .map(|lot| lot.group)
+            .collect();
+        let chosen = ready().filter(|lot| groups.contains(&lot.group));
         let mut transfers = Vec::new();
         let mut purchases = Vec::new();
         let mut first = BTreeMap::new();
-        #[cfg(feature = "test-util")]
-        let mut seen = BTreeSet::new();
         for lot in chosen {
-            #[cfg(feature = "test-util")]
-            if self.first_only && lot.group.is_some_and(|group| !seen.insert(group)) {
-                continue;
-            }
             match lot.order_type {
                 OrderType::Work => unreachable!("only transfers and purchases remain"),
                 OrderType::Transfer => transfers.push((lot.release_date, lot.id)),
                 OrderType::Purchase => {
                     purchases.push(lot);
-                    if let Some(group) = lot.group {
-                        let date = first.entry(group).or_insert(lot.release_date);
-                        *date = lot.release_date.min(*date);
-                    }
+                    let date = first.entry(lot.group).or_insert(lot.release_date);
+                    *date = lot.release_date.min(*date);
                 }
             }
         }
         // The map already gives planned lot order. Preserve it in real IDs.
-        if !self.dated {
-            transfers.sort_unstable();
-        }
         let next_plan = after(today, self.replan_days);
         let purchases = purchases.into_iter().map(|lot| {
             // The group goes out together on its first release date.
-            let date = lot.group.map_or(lot.release_date, |group| first[&group]);
+            let date = first[&lot.group];
             // The next plan could still change a later purchase.
             let date = if date < next_plan { date } else { today };
             (date.max(today), lot.id)

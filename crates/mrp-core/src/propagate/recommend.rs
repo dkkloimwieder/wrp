@@ -265,10 +265,8 @@ fn reschedule(
         else {
             continue;
         };
-        let dated = !snapshot.netting.present();
         let tolerance = receipt.mrp_dates.filter(|d| {
-            dated
-                && d.due > need
+            d.due > need
                 && (d.due - need).num_days() <= i64::from(snapshot.open_order_tolerance_days)
         });
         if let Some(dates) = tolerance
@@ -291,9 +289,7 @@ fn reschedule(
             continue;
         }
         if available == need
-            || (receipt_route(receipt.supply_type).is_none()
-                && !kept
-                && !(dated && available > need))
+            || (receipt_route(receipt.supply_type).is_none() && !kept && available <= need)
         {
             continue;
         }
@@ -307,7 +303,8 @@ fn reschedule(
         let shift = (suggested - scheduled).num_days();
         let action_type = if available > need
             && (tolerance.is_some()
-                || dated && (receipt.revised_eta_date.is_some() || receipt.wanted_date.is_some())
+                || receipt.revised_eta_date.is_some()
+                || receipt.wanted_date.is_some()
                 || shift < -i64::from(policy.reschedule_in_dampener_days))
         {
             ActionType::RescheduleIn

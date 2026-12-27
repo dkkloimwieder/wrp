@@ -75,13 +75,8 @@ pub(crate) fn run(
             let order = &result.planned_orders[position];
             if rated_route(snapshot, order.source).is_some() {
                 let node = lots[position].node.as_ref();
-                // Dated lots fill the latest shift from the end of the split.
-                let tie = if snapshot.netting.present() {
-                    position
-                } else {
-                    !position
-                };
-                let key = (&node.item_id, &node.site_location_id, tie, position);
+                // Lots fill the latest shift from the end of the split.
+                let key = (&node.item_id, &node.site_location_id, !position, position);
                 queue.push((day, Reverse(key)));
                 continue;
             }

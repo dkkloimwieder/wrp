@@ -445,6 +445,7 @@ async fn columns(db: &mut PgConnection, table: &str) -> sqlx::Result<Vec<Column>
     .bind(table)
     .fetch_all(db)
     .await?;
+    fields.retain(|field| !tables::obsolete(table, &field.name));
     if tables::mrp_load(table) {
         for name in ["work_center.number", "work_center.name"] {
             fields.push(Column {

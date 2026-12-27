@@ -14,22 +14,21 @@ use chrono::{Days, NaiveDate};
 use mrp_core::horizon::calculation_horizon;
 use mrp_core::schedule::{CalendarIndex, add_gr_days, due_date, working_days};
 use mrp_core::{
-    CapacityOperation, CompactPlanningResult, DemandOccurrence, DemandRef, EarlyPart,
-    EnabledSupply, ExistingOrder, ExtKey, ItemPlanningPolicy, ItemSource, LotOrigin, LotSizingRule,
-    OpenPart, OpeningStock, PastGroup, PastOrder, PlanHistory, PlannedOrderView, PlanningSnapshot,
-    PoolNodeKey, ReleasedOperation, RemainingOperation, SupplyOccurrence, SupplyRef, SupplyType,
-    TriggerType, window,
+    CapacityOperation, CompactPlanningResult, DemandOccurrence, DemandRef, EnabledSupply,
+    ExistingOrder, ExtKey, ItemPlanningPolicy, ItemSource, OpeningStock, PlannedOrderView,
+    PlanningSnapshot, PoolNodeKey, ReleasedOperation, RemainingOperation, SupplyOccurrence,
+    SupplyRef, SupplyType, window,
 };
 use rust_decimal::Decimal;
 use sched_core::{SchedTime, TimeInterval};
 
 use crate::assign::{NeedRow, PlannedLot, UNKNOWN_SALE};
 use crate::calendar::SimClock;
-use crate::history::{BookedOperation, LotMemory};
 use crate::ids::{JobId, NeedKey, SaleId, SupplyKey, TransferId};
 use crate::input::{FactoryData, PlanningInputs};
 use crate::settings::{Policy, ReleasedWorkDates};
 use crate::shop::Shop;
+use crate::world::BookedOperation;
 use crate::world::{Job, JobLine, JobOperation, OperationStatus, OrderedTransfer, World};
 use crate::{SimError, error};
 
@@ -70,10 +69,8 @@ impl<'a> PlanInput<'a> {
         {
             capacity.period_days = days;
         }
-        if let (Some(start), mrp_core::Netting::MrpDates { combine_start }) =
-            (policy.combine_start, &mut snapshot.netting)
-        {
-            *combine_start = start;
+        if let Some(start) = policy.combine_start {
+            snapshot.combine_start = start;
         }
         Ok(Self {
             factory,
@@ -104,12 +101,7 @@ impl<'a> PlanInput<'a> {
                 })
                 .collect(),
             work_dates: policy.effective_released_work_dates(),
-            snapshot: PlanningSnapshot {
-                // MRP then returns the group of each lot.
-                history: (inputs.snapshot.netting == mrp_core::Netting::Present)
-                    .then(PlanHistory::default),
-                ..snapshot
-            },
+            snapshot,
             sales: inputs.sales.clone(),
             places: Vec::new(),
             shipped: Vec::new(),
@@ -156,9 +148,6 @@ impl<'a> PlanInput<'a> {
         lots: &mut [PlannedLot],
     ) -> Result<(), SimError> {
         for lot in &mut *lots {
-            if let Some(origin) = result.lot_origin(lot.id) {
-                lot.memory = Some(self.memory(&lot.node, origin)?);
-            }
             // Only a completely rated revision has a route here.
             let capacity = self.snapshot.capacity.as_ref();
             let revision = lot.bom_revision_id.as_ref();
@@ -190,36 +179,6 @@ impl<'a> PlanInput<'a> {
             *booked[step].days.entry(row.load_date).or_default() += row.load_s;
         }
         Ok(())
-    }
-
-    // The dates on which the values of a lot end.
-    fn memory(&self, node: &PoolNodeKey, origin: &LotOrigin) -> Result<LotMemory, SimError> {
-        let key = (node.item_id.0.as_str(), node.site_location_id.0.as_str());
-        let policy = self.policies.get(&key).copied();
-        let policy = policy
-            .ok_or_else(|| error::invalid_plan(format!("{node:?} has no planning policy")))?;
-        let period = match policy.lot_sizing_rule {
-            LotSizingRule::Poq => policy.period_order_days.unwrap_or(0),
-            _ => 0,
-        };
-        let after = |date: NaiveDate, days: u32| {
-            date.checked_add_days(Days::new(days.into()))
-                .ok_or_else(|| error::outside_clock("the end of a group"))
-        };
-        let refill = origin.group.trigger_type == TriggerType::SafetyStockRefill;
-        let units_end = if refill {
-            after(origin.plan_date, policy.combine_days.max(period))?
-        } else {
-            origin.plan_date
-        };
-        Ok(LotMemory {
-            origin: origin.clone(),
-            units_end,
-            group_end: match origin.group.end {
-                Some(end) => end,
-                None => after(origin.group.first_day, period)?,
-            },
-        })
     }
 
     pub(crate) fn source(&self, id: &ExtKey) -> Result<&'a ItemSource, SimError> {
@@ -349,8 +308,6 @@ impl<'a> PlanInput<'a> {
             });
         }
         self.snapshot.demands = demands;
-        self.snapshot.history =
-            (self.snapshot.netting == mrp_core::Netting::Present).then(|| history(world, today));
         self.book_hours(today, now, world)
     }
 
@@ -542,7 +499,6 @@ impl<'a> PlanInput<'a> {
             started: false,
             fixed_receipt_date: Some(receipt_date),
             wanted_date: None,
-            refill_date: None,
             revised_eta_date: None,
             available_date: Some(available_date),
             start_date: None,
@@ -581,8 +537,8 @@ impl<'a> PlanInput<'a> {
             )?;
             row.mrp_dates = purchase.mrp_dates;
             row.received_qty = purchase.received_qty;
-            row.wanted_date = first_date(world, SupplyKey::Purchase(*id), purchase.first_date)
-                .filter(|date| *date < purchase.promised_date);
+            row.wanted_date =
+                Some(purchase.first_date).filter(|date| *date < purchase.promised_date);
             row.start_date = purchase.planned_release.or(purchase.issue_date);
             let vendor = purchase.vendor_id.as_ref();
             row.vendor_calendar_id = vendor
@@ -643,10 +599,7 @@ impl<'a> PlanInput<'a> {
             let mut row = self.receipt(*key, durable_key, &lot.node, lot.quantity, usable, 0)?;
             row.mrp_dates = lot.mrp_dates;
             row.available_date = Some(usable);
-            row.wanted_date = lot
-                .first_date
-                .and_then(|date| first_date(world, *key, date))
-                .filter(|date| *date < usable);
+            row.wanted_date = lot.first_date.filter(|date| *date < usable);
             if row.supply_type == SupplyType::TransferInTransit {
                 // The origin has no meaning after the arrival, but MRP asks for one.
                 row.src_site_location_id = Some(lot.node.site_location_id.clone());
@@ -852,76 +805,4 @@ fn existing_order(
         receipt_date: job.receipt_date,
         operations,
     })
-}
-
-fn path_text(path: &[Arc<str>]) -> Vec<String> {
-    path.iter().map(|key| (**key).to_owned()).collect()
-}
-
-// The values of earlier plans that still count today.
-fn history(world: &World, today: NaiveDate) -> PlanHistory {
-    let orders = world.history().orders().iter().map(|(key, lot)| {
-        let LotMemory {
-            origin, units_end, ..
-        } = &lot.memory;
-        let job = match key {
-            SupplyKey::Job(id) => world.jobs().get(id).map(|job| (id, job)),
-            _ => None,
-        };
-        let open = job.into_iter().flat_map(|(id, job)| {
-            let lines = job.lines.iter().enumerate();
-            lines
-                .filter(|(_, line)| !line.taken)
-                .map(|(index, line)| OpenPart {
-                    demand: DemandRef::WorkOrderOperationLine(id.line_key(index)),
-                    line_path: path_text(&line.path),
-                })
-        });
-        let taken = lot.parts.iter().filter(|_| today < origin.plan_release);
-        PastOrder {
-            supply: supply_ref(*key, world),
-            node: PoolNodeKey::clone(&lot.node),
-            origin: origin.clone(),
-            release_date: lot.release_date,
-            open_parts: open.collect(),
-            early_units: if today < *units_end {
-                lot.units
-            } else {
-                Decimal::ZERO
-            },
-            early_parts: taken
-                .map(|part| EarlyPart {
-                    node: PoolNodeKey::clone(&part.node),
-                    line_path: path_text(&part.path),
-                    quantity: part.quantity,
-                })
-                .collect(),
-        }
-    });
-    let groups = world.history().groups().map(|(node, group)| PastGroup {
-        node: node.clone(),
-        group,
-    });
-    PlanHistory {
-        orders: orders.collect(),
-        groups: groups.collect(),
-    }
-}
-
-// The first date of an order from before the start. For every other order, the history has
-// the date of the need that it covers.
-fn first_date(world: &World, order: SupplyKey, date: NaiveDate) -> Option<NaiveDate> {
-    let known = world.history().orders().contains_key(&order);
-    (!known).then_some(date)
-}
-
-// An ordered transfer has another type until it leaves.
-fn supply_ref(key: SupplyKey, world: &World) -> SupplyRef {
-    match key {
-        SupplyKey::Transfer(id) if world.ordered().contains_key(&id) => SupplyRef::External {
-            supply_type: SupplyType::TransferAwaitingDispatch,
-            id: id.key(),
-        },
-        _ => key.into(),
-    }
 }

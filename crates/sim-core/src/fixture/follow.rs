@@ -59,7 +59,7 @@ pub fn follow_with(
     sales: &BTreeMap<String, String>,
     events: Option<&RandomEvents>,
 ) -> Result<Followed, SimError> {
-    follow_trial(plant, sales, events, false, false, Change::None)
+    follow_trial(plant, sales, events, false, Change::None)
 }
 
 /// Runs a plant with short production. Orders get smaller if units below them are lost.
@@ -72,19 +72,7 @@ pub fn follow_short(
     sales: &BTreeMap<String, String>,
     events: Option<&RandomEvents>,
 ) -> Result<Followed, SimError> {
-    follow_trial(plant, sales, events, true, false, Change::None)
-}
-
-/// Releases only the first lot of each group on each plan.
-///
-/// # Errors
-///
-/// Returns the errors of the simulation.
-pub fn follow_first(
-    plant: &PlantInputs,
-    sales: &BTreeMap<String, String>,
-) -> Result<Followed, SimError> {
-    follow_trial(plant, sales, None, false, true, Change::None)
+    follow_trial(plant, sales, events, true, Change::None)
 }
 
 /// One change in a plant.
@@ -109,7 +97,7 @@ pub fn follow_change(
     sales: &BTreeMap<String, String>,
     change: Change,
 ) -> Result<Followed, SimError> {
-    follow_trial(plant, sales, None, false, false, change)
+    follow_trial(plant, sales, None, false, change)
 }
 
 fn follow_trial(
@@ -117,7 +105,6 @@ fn follow_trial(
     sales: &BTreeMap<String, String>,
     events: Option<&RandomEvents>,
     short_production: bool,
-    first_only: bool,
     change: Change,
 ) -> Result<Followed, SimError> {
     let settings = &plant.settings;
@@ -145,8 +132,7 @@ fn follow_trial(
     };
     let dates: Vec<_> = settings.replan_dates(policy).collect();
     let schedule_dates: Vec<_> = settings.schedule_dates(policy).collect();
-    let mut release = ReleaseRule::new(policy, &plant.inputs.snapshot);
-    release.first_only = first_only;
+    let release = ReleaseRule::new(policy, &plant.inputs.snapshot);
     let outside = || error::outside_clock("the end of the run");
     let trial = TrialPlan {
         scope: policy.material_scope,

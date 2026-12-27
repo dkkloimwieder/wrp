@@ -21,21 +21,15 @@ pub(super) struct Parent {
 }
 pub(super) type Parents = BTreeMap<EnabledSupply, Parent>;
 
-pub(super) fn parents(snapshot: &PlanningSnapshot) -> Result<Option<Parents>, PlanError> {
-    if snapshot.netting.present() {
-        return Ok(None);
-    }
+pub(super) fn parents(snapshot: &PlanningSnapshot) -> Result<Parents, PlanError> {
     let mut parents = Parents::new();
     for s in &snapshot.supplies {
         let (Some(id), Some(scheduled)) = (s.dependent_order(), s.start_date) else {
             continue;
         };
-        let start = s.mrp_dates.map_or(scheduled, |d| d.start);
-        let due = s
-            .mrp_dates
-            .map(|d| d.due)
-            .or(s.available_date)
-            .unwrap_or(start);
+        let Some(crate::MrpDates { start, due }) = s.mrp_dates else {
+            continue;
+        };
         let units = match s.start_qty {
             Some(q) => q,
             None => add(add(s.remaining_qty, s.received_qty)?, s.withheld_qty)?,
@@ -48,7 +42,7 @@ pub(super) fn parents(snapshot: &PlanningSnapshot) -> Result<Option<Parents>, Pl
             },
         );
     }
-    Ok(Some(parents))
+    Ok(parents)
 }
 
 fn parent<'a>(row: &PendingDemand<'_>, parents: &'a Parents) -> Option<&'a Parent> {
@@ -96,9 +90,11 @@ fn peg(
         .ok_or_else(|| crate::error::internal_invariant("a queued supply has a balance"))?;
     s.remaining_qty = sub(s.remaining_qty, units)?;
     pool.open_qty.insert(id, sub(pool.open_qty[&id], units)?);
-    plan.result
-        .peggings
-        .push(soft_peg(id, key.clone(), s.expected_date(), units));
+    let mut peg = soft_peg(id, key.clone(), s.expected_date(), units);
+    peg.late = peg
+        .effective_avail_date
+        .is_some_and(|d| d > plan.result.requirements[id.slot() - plan.completed.len()].need_date);
+    plan.result.peggings.push(peg);
     if let SupplyRef::Planned(lot) = key {
         raise_lot(
             &mut pool.planned_order_priority,
@@ -123,9 +119,113 @@ fn peg(
 
 mod by_day;
 
+// Only a receipt within reach of a retained need or a new lot enters the pool.
+fn horizon(
+    plan: &PlanState<'_>,
+    pool: &mut PoolState<'_>,
+    routes: Option<&Routes<'_>>,
+    safety: Decimal,
+) -> Result<(), PlanError> {
+    if pool.beyond_horizon.is_empty() {
+        return Ok(());
+    }
+    let mut free = Decimal::ZERO;
+    let mut supply = pool
+        .queue
+        .iter()
+        .chain(&pool.beyond_horizon)
+        .map(|k| &pool.supplies[k])
+        .peekable();
+    let mut needs = BTreeMap::new();
+    for row in &plan.result.requirements {
+        let date = pool
+            .real_rows
+            .get(&row.id)
+            .map_or(row.need_date, |r| r.need_date);
+        if date > plan.calc_horizon_date
+            && !matches!(row.enables_supply, Some(EnabledSupply::PlannedOrder(_)))
+        {
+            continue;
+        }
+        let q = needs.entry(date).or_insert(Decimal::ZERO);
+        *q = add(*q, pool.open_qty[&row.id])?;
+    }
+    needs.entry(plan.snapshot_date).or_default();
+    let mut cutoff = plan.calc_horizon_date;
+    for (date, units) in needs {
+        while let Some(s) = supply.next_if(|s| s.netting_date <= Some(date)) {
+            if s.last_usable_date.is_none_or(|end| end >= date) {
+                free = add(free, s.remaining_qty)?;
+            }
+        }
+        if date == plan.snapshot_date && plan.with_capacity && safety > free {
+            let gap = sub(safety, free)?;
+            pool.refill_receipt_date = routes.and_then(|routes| routes.first_refill(date, gap));
+        }
+        if date > cutoff && !units.is_zero() {
+            cutoff = date;
+        }
+        if units > free
+            && let Some(routes) = routes
+            && (plan.with_capacity || routes.group_days() > 0)
+            && let Some(day) = routes.first_new_lot(date, sub(units, free)?)
+        {
+            cutoff = cutoff.max(day);
+        }
+        free = sub(free, units)?.max(Decimal::ZERO);
+    }
+    pool.running_cutoff = Some(cutoff);
+    Ok(())
+}
+
+// A receipt outside the ordinary cutoff can count only for retained inputs
+// that it can reach. Keep the unused balance out of the stock projection.
+struct Distant {
+    key: SupplyRef,
+    units: Decimal,
+    retained_only: bool,
+}
+fn distant(plan: &PlanState<'_>, pool: &PoolState<'_>) -> Result<Vec<Distant>, PlanError> {
+    let mut rows = Vec::new();
+    let cutoff = pool.running_cutoff.max(pool.refill_receipt_date);
+    let mut inputs = pool.future_inputs.iter().peekable();
+    let mut used = Decimal::ZERO;
+    for key in &pool.beyond_horizon {
+        let supply = &pool.supplies[key];
+        let mut units = supply.remaining_qty;
+        if supply.netting_date > cutoff {
+            let mut taken = Decimal::ZERO;
+            while let Some(&id) = inputs.peek() {
+                let row = &plan.result.requirements[id.slot() - plan.completed.len()];
+                if supply.netting_date <= Some(row.need_date) {
+                    let take = units.min(sub(pool.open_qty[id], used)?);
+                    taken = add(taken, take)?;
+                    units = sub(units, take)?;
+                    used = add(used, take)?;
+                    if units.is_zero() {
+                        break;
+                    }
+                }
+                inputs.next();
+                used = Decimal::ZERO;
+            }
+            units = taken;
+        }
+        if !units.is_zero() {
+            rows.push(Distant {
+                key: key.clone(),
+                units,
+                retained_only: supply.netting_date > cutoff,
+            });
+        }
+    }
+    Ok(rows)
+}
+
 fn daily(
     plan: &PlanState<'_>,
     pool: &PoolState<'_>,
+    distant: &[Distant],
     days: i64,
     anchor: CombineStart,
 ) -> Result<by_day::Input, PlanError> {
@@ -142,9 +242,13 @@ fn daily(
     }
     let mut total = Decimal::ZERO;
     let mut external = Decimal::ZERO;
-    for k in pool.queue.iter().chain(&pool.beyond_horizon) {
+    for (k, q) in pool
+        .queue
+        .iter()
+        .map(|k| (k, pool.supplies[k].remaining_qty))
+        .chain(distant.iter().map(|s| (&s.key, s.units)))
+    {
         let s = &pool.supplies[k];
-        let q = s.remaining_qty;
         total = add(total, q)?;
         if !jobs.contains_key(k) {
             external = add(external, q)?;
@@ -194,6 +298,8 @@ pub(super) fn run(
     } else {
         Decimal::ZERO
     };
+    horizon(plan, pool, routes, safety)?;
+    let distant = distant(plan, pool)?;
     if let Some(routes) = routes {
         if policy.mrp_enabled() {
             let days = if policy.lot_sizing_rule == LotSizingRule::Poq {
@@ -201,7 +307,8 @@ pub(super) fn run(
             } else {
                 routes.group_days()
             };
-            let mut input = daily(plan, pool, days, anchor)?;
+
+            let mut input = daily(plan, pool, &distant, days, anchor)?;
             input.safety = safety;
             input.tolerance = tolerance;
             #[cfg(feature = "test-util")]
@@ -213,7 +320,7 @@ pub(super) fn run(
                 |a, b| routes.common_source(a, b),
                 |a, b, q, t| {
                     let i = plan.result.planned_orders.len();
-                    routes.dated_lots(plan, pool, node, a..=b, q, t)?;
+                    routes.group_lots(plan, pool, node, a..=b, q, t)?;
                     Ok(plan.result.planned_orders[i..]
                         .iter()
                         .map(|o| o.quantity)
@@ -234,38 +341,37 @@ pub(super) fn run(
             if order.mrp_due_date.is_none() {
                 routes.date_lot(order, plan.snapshot_date)?;
             }
-            if let Some(parents) = &mut plan.parents {
-                parents.insert(
-                    EnabledSupply::PlannedOrder(order.id),
-                    Parent {
-                        key: (
-                            node.clone(),
-                            order.mrp_due_date.unwrap_or(plan.snapshot_date),
-                            order.mrp_start_date.unwrap_or(order.release_date),
-                            order.start_qty,
-                        ),
-                        scheduled: order.release_date,
-                    },
-                );
-            }
+            plan.parents.insert(
+                EnabledSupply::PlannedOrder(order.id),
+                Parent {
+                    key: (
+                        node.clone(),
+                        order.mrp_due_date.unwrap_or(plan.snapshot_date),
+                        order.mrp_start_date.unwrap_or(order.release_date),
+                        order.start_qty,
+                    ),
+                    scheduled: order.release_date,
+                },
+            );
         }
     }
-    assign(plan, pool, safety)
+    assign(plan, pool, distant, safety)
 }
 
 // Step B. Stock comes first. Real orders win ties on the material date.
 fn assign(
     plan: &mut PlanState<'_>,
     pool: &mut PoolState<'_>,
+    distant: Vec<Distant>,
     mut floor: Decimal,
 ) -> Result<(), PlanError> {
     let mut keys: Vec<_> = pool
         .queue
         .iter()
-        .chain(&pool.beyond_horizon)
-        .cloned()
+        .map(|k| (k, pool.supplies[k].remaining_qty, false))
+        .chain(distant.iter().map(|s| (&s.key, s.units, s.retained_only)))
         .collect();
-    keys.sort_by_key(|k| {
+    keys.sort_by_key(|&(k, _, _)| {
         let s = &pool.supplies[k];
         let date = match k {
             SupplyRef::Planned(id) => {
@@ -286,12 +392,17 @@ fn assign(
         )
     });
     let mut available = Vec::new();
-    for k in keys {
-        let left = pool.supplies[&k].remaining_qty;
-        let keep = floor.min(left);
+    for (k, left, restricted) in keys {
+        let k = k.clone();
+        // Step A uses expiring stock for demand before it expires.
+        let keep = if pool.supplies[&k].last_usable_date.is_some() || restricted {
+            Decimal::ZERO
+        } else {
+            floor.min(left)
+        };
         floor = sub(floor, keep)?;
         if left > keep {
-            available.push((k, sub(left, keep)?));
+            available.push((k, sub(left, keep)?, restricted));
         }
     }
     let mut first = 0;
@@ -299,11 +410,14 @@ fn assign(
         let r = &plan.result.requirements[i];
         let (id, date) = (r.id, r.need_date);
         let mut need = pool.open_qty[&id];
-        for (key, left) in &mut available[first..] {
+        for (key, left, restricted) in &mut available[first..] {
             if need.is_zero() {
                 break;
             }
             if left.is_zero()
+                || (*restricted
+                    && (!pool.future_inputs.contains(&id)
+                        || pool.supplies[key].netting_date > Some(date)))
                 || pool.supplies[key]
                     .last_usable_date
                     .is_some_and(|last| last < date)
@@ -320,6 +434,7 @@ fn assign(
             first += 1;
         }
     }
-    pool.remove_spent_lots(1);
+    pool.queue
+        .retain(|k| !pool.supplies[k].remaining_qty.is_zero());
     Ok(())
 }

@@ -51,7 +51,7 @@ pub async fn cost_snapshot(
     load_components(db, &mut revisions, true).await?;
     Ok(PlanningSnapshot {
         open_order_tolerance_days: 5,
-        netting: Default::default(),
+        combine_start: Default::default(),
         max_plan_rows: None,
         capacity: None,
         snapshot_date: from,
@@ -70,7 +70,6 @@ pub async fn cost_snapshot(
         demands: Vec::new(),
         hard_allocations: Vec::new(),
         retained_orders: Default::default(),
-        history: None,
     })
 }
 

@@ -475,7 +475,7 @@ impl PlantSpec {
         policies.sort_by_key(|row| (row.item_id.clone(), row.site_location_id.clone()));
         PlanningSnapshot {
             open_order_tolerance_days: 5,
-            netting: Default::default(),
+            combine_start: Default::default(),
             max_plan_rows: None,
             capacity: Some(CapacityInput {
                 work_centers: self.work_centers(),
@@ -553,7 +553,6 @@ impl PlantSpec {
                 .collect(),
             hard_allocations: Vec::new(),
             retained_orders: BTreeSet::new(),
-            history: None,
         }
     }
 

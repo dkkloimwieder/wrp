@@ -10,15 +10,15 @@ use std::sync::Arc;
 
 use chrono::{Days, NaiveDate};
 use mrp_core::{
-    CompactPlanningResult, DemandRef, ExtKey, LotGroupId, OrderType, PlannedOrderId,
-    PlannedOrderView, PoolNodeKey, ReqId, RequirementView,
+    CompactPlanningResult, DemandRef, ExtKey, OrderType, PlannedOrderId, PlannedOrderView,
+    PoolNodeKey, ReqId, RequirementView,
 };
 use rust_decimal::Decimal;
 use sched_core::SchedTime;
 
-use crate::history::{BookedOperation, LotMemory};
 use crate::ids::{NeedKey, PegSupply, SaleId, SupplyKey, TransferId, job_line};
 use crate::stock::{Issue, Stock, add, subtract};
+use crate::world::BookedOperation;
 use crate::world::World;
 use crate::{SimError, error};
 
@@ -726,7 +726,7 @@ pub struct PegRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedLot {
     /// Material dates fixed by the plan that created this order.
-    pub mrp_dates: Option<mrp_core::MrpDates>,
+    pub mrp_dates: mrp_core::MrpDates,
     /// Number in the current plan.
     pub id: PlannedOrderId,
     /// Item, receiving site and pool.
@@ -751,13 +751,10 @@ pub struct PlannedLot {
     pub available_date: NaiveDate,
     /// Date on which the units are usable if all parts come as MRP expects. Absent if nobody knows it.
     pub projected_date: Option<NaiveDate>,
-    /// Number of the group of the lot. All lots of a group become real together.
-    /// Absent means that the lot is alone.
-    pub group: Option<LotGroupId>,
+    /// First lot of the split. Purchases and transfers leave together.
+    pub group: PlannedOrderId,
     /// Position in the lots of one split, from one. It gives equal lots their order in the scheduler.
     pub split_index: u32,
-    /// Values that MRP needs after the lot became real. Absent without a history.
-    pub memory: Option<LotMemory>,
     /// Hours of each operation of a work order. Absent if MRP planned it without hours.
     pub booked: Option<Vec<BookedOperation>>,
     /// Days by which missing hours delay the lot, and the first work center without them.
@@ -848,7 +845,7 @@ fn slot(id: u64) -> Result<usize, SimError> {
 /// Returns an error if the plan names a sale, job, order or BOM line that the
 /// factory does not know, or if the caller cannot find a due time.
 ///
-/// The lots have no hours and no values for the history. The planner adds them.
+/// The lots have no hours. The planner adds them.
 pub fn read_plan(
     plan: &CompactPlanningResult<'_>,
     world: &World,
@@ -881,14 +878,12 @@ pub fn read_plan(
             mrp_dates: order
                 .mrp_start_date
                 .zip(order.mrp_due_date)
-                .map(|(start, due)| mrp_core::MrpDates { start, due }),
-            // The first lot ID identifies the entire split for this release only.
-            group: order
-                .mrp_due_date
-                .map(|_| LotGroupId(order.id.0 - u64::from(order.split_index - 1)))
-                .or_else(|| plan.lot_group_id(order.id)),
+                .map(|(start, due)| mrp_core::MrpDates { start, due })
+                .ok_or_else(|| {
+                    error::invalid_plan(format!("missing material dates for {:?}", order.id))
+                })?,
+            group: PlannedOrderId(order.id.0 - u64::from(order.split_index - 1)),
             split_index: order.split_index,
-            memory: None,
             booked: None,
             capacity_delay: None,
             due_at: if work { Some(due_at(&order)?) } else { None },

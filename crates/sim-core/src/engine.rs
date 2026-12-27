@@ -1247,7 +1247,7 @@ impl<'a, P: Planner> Engine<'a, P> {
                 .filter(|s| s.shipped_at.is_none() && self.counted.contains(&s.order.need_date))
                 .count();
         }
-        self.world.forget(date);
+
         let plan = self.planner.plan(date, now, &self.world)?;
         self.world.apply_plan(plan)?;
         self.waits.planned();
@@ -1919,7 +1919,11 @@ impl<'a, P: Planner> Engine<'a, P> {
     ) -> Result<bool, SimError> {
         let (work, operation) = (entry.work, entry.operation);
         if let WorkRef::Planned(id) = work
-            && self.release.applies(&self.world.lots()[&id])
+            && self
+                .world
+                .lots()
+                .get(&id)
+                .is_none_or(|lot| self.release.applies(lot))
         {
             return Ok(false);
         }

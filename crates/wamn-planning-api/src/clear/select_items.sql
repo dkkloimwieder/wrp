@@ -82,7 +82,4 @@ SELECT 'firm', id FROM mrp_firm_planned_order WHERE item_id IN (SELECT id FROM c
     OR bom_id IN (SELECT id FROM clear_bom) OR bom_revision_id IN (SELECT id FROM clear_revision)
 UNION
 SELECT 'firm', firm_planned_order_id FROM mrp_firm_planned_order_line
-WHERE item_id IN (SELECT id FROM clear_item)
-UNION
-SELECT 'firm', firm_planned_order_id FROM mrp_firm_planned_order_load
-WHERE bom_operation_id IN (SELECT id FROM clear_bom_operation);
+WHERE item_id IN (SELECT id FROM clear_item);

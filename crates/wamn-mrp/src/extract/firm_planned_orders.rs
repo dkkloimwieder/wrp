@@ -92,7 +92,6 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
             started: false,
             fixed_receipt_date: Some(row.receipt_date),
             wanted_date: None,
-            refill_date: None,
             revised_eta_date: place.map(|p| p.finish),
             available_date: Some(row.available_date),
             start_date: Some(place.map_or(row.release_date, |p| p.start)),
@@ -109,7 +108,7 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
 
     let lines = sqlx::query_as::<_, Line>(
         "SELECT l.id, l.firm_planned_order_id, l.line_number, l.item_id,
-                l.site_location_id, l.demand_pool_id, l.quantity, coalesce(c.mrp_start_date,c.release_date) AS need_date,
+                l.site_location_id, l.demand_pool_id, l.quantity, coalesce(c.mrp_start_date,l.need_date) AS need_date,
                 l.bom_operation_line_id
          FROM mrp_firm_planned_order_line l
          JOIN mrp_firm_planned_order c ON c.id = l.firm_planned_order_id

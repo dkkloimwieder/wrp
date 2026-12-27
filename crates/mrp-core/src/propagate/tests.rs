@@ -536,8 +536,8 @@ fn firm_planned_orders_use_frozen_floors_and_original_durations() -> Result<(), 
             };
             let delayed = project(&snapshot)?;
             assert_dated(&delayed, &sale, completion, true);
-            assert_eq!(delayed.actions.len(), 2);
-            assert_eq!(delayed.actions_by_type(ActionType::RescheduleIn).count(), 1);
+            assert_eq!(delayed.actions.len(), 3);
+            assert_eq!(delayed.actions_by_type(ActionType::RescheduleIn).count(), 2);
             assert_late_component(
                 &delayed.actions[0],
                 ActionTarget::FirmPlannedOrder(snapshot.supplies[0].id.clone()),

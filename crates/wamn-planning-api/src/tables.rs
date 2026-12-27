@@ -4,15 +4,15 @@ pub(crate) const MRP: &[&str] = &[
     "mrp_planning_control",
     "mrp_firm_planned_order",
     "mrp_firm_planned_order_line",
-    "mrp_firm_planned_order_load",
     "mrp_run",
 ];
 
+pub(crate) fn obsolete(table: &str, field: &str) -> bool {
+    table == "mrp_firm_planned_order" && matches!(field, "first_need_date" | "refill_date")
+}
+
 pub(crate) fn mrp_load(table: &str) -> bool {
-    matches!(
-        table,
-        "mrp_planned_order_load" | "mrp_firm_planned_order_load" | "mrp_capacity_load"
-    )
+    matches!(table, "mrp_planned_order_load" | "mrp_capacity_load")
 }
 
 pub(crate) const MRP_RESULTS: &[&str] = &[

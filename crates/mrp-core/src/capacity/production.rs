@@ -207,23 +207,6 @@ impl Production<'_> {
         Ok((receipt, available))
     }
 
-    /// Returns the date of a new lot in the hours that existing orders leave.
-    pub fn available_beside(
-        &self,
-        start_qty: Decimal,
-        existing: &Bookings,
-    ) -> Result<NaiveDate, PlanError> {
-        match self.place(start_qty, existing)? {
-            Place::Booked(dates, _) => Ok(dates.available_date),
-            Place::Late(mut blocked) => {
-                let release = self.first_release()?;
-                let mut trial = Bookings::default();
-                let dates = self.finish(start_qty, release, existing, &mut trial, &mut blocked)?;
-                Ok(dates.1)
-            }
-        }
-    }
-
     /// Returns the first work center of the route whose other work delays a late lot.
     pub fn first_blocked(&self, blocked: &[bool]) -> Option<&ExtKey> {
         let place = blocked.iter().position(|short| *short)?;

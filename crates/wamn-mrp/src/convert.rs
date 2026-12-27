@@ -201,7 +201,7 @@ async fn receipt_details(db: &mut PgConnection, id: Uuid) -> Result<ReceiptDetai
                  JOIN mrp_requirement r ON r.mrp_run_id = g.mrp_run_id AND r.id = g.requirement_id
                  WHERE s.mrp_run_id = c.origin_run_id
                    AND s.planned_order_id = c.origin_planned_order_id),
-                         c.first_need_date) AS first_need,
+                         c.mrp_due_date) AS first_need,
                 coalesce(p.gr_processing_days, 0) AS gr_processing_days,
                 cal.id AS calendar_id, cal.workday_mask,
                 ARRAY(SELECT (e.exception_date, e.working_day) FROM calendar_exception e

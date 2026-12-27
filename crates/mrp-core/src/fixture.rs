@@ -33,7 +33,7 @@ use crate::{
 
 mod normalize;
 #[doc(inline)]
-pub use crate::net::{day_table, group_cutoffs};
+pub use crate::net::day_table;
 #[doc(inline)]
 pub use normalize::{NormalizedResult, normalize};
 
@@ -116,7 +116,7 @@ impl Default for SnapshotBuilder {
             whole: BTreeSet::new(),
             snapshot: PlanningSnapshot {
                 open_order_tolerance_days: 5,
-                netting: Default::default(),
+                combine_start: Default::default(),
                 max_plan_rows: None,
                 capacity: None,
                 snapshot_date: day(0),
@@ -143,7 +143,6 @@ impl Default for SnapshotBuilder {
                 demands: vec![],
                 hard_allocations: vec![],
                 retained_orders: Default::default(),
-                history: None,
             },
         }
     }
@@ -393,7 +392,6 @@ impl SnapshotBuilder {
             started: false,
             fixed_receipt_date: Some(day(receipt)),
             wanted_date: None,
-            refill_date: None,
             revised_eta_date: None,
             available_date: (receipt >= 0).then(|| day(receipt)),
             start_date: None,
