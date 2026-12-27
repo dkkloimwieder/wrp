@@ -360,6 +360,8 @@ fn check_request(
         return Err(faults.0);
     }
     let mut query = query;
+    // An item with due lines is a unit, also without a line in the selected classes.
+    query.keeps_empty = true;
     if is_late {
         // The days alone do not say whether the line shipped.
         query
@@ -478,6 +480,8 @@ fn check_groups(request: &DistributionRequest, unit: &[Dimension], faults: &mut 
 // ---- The units ----
 
 /// The counted days that the date filters leave.
+///
+/// A large run has no values by day. Then the days come from its settings.
 #[derive(Debug, Clone, Default)]
 struct Calendar {
     /// The counted seconds of each day.
@@ -491,11 +495,24 @@ async fn calendar(
     run: Uuid,
     filters: &MetricFilters,
 ) -> sqlx::Result<Calendar> {
-    let days: Vec<(chrono::NaiveDate, i32)> =
-        sqlx::query_as("SELECT DISTINCT day, seconds FROM sim_daily WHERE sim_run_id = $1")
-            .bind(run)
-            .fetch_all(db)
-            .await?;
+    let days: Vec<(chrono::NaiveDate, i32)> = sqlx::query_as(
+        "SELECT DISTINCT day, seconds FROM sim_daily WHERE sim_run_id = $1
+             UNION ALL
+             SELECT day, extract(epoch FROM (day + 1)::timestamp AT TIME ZONE zone
+                                          - day::timestamp AT TIME ZONE zone)::integer
+             FROM sim_run,
+                  LATERAL (SELECT coalesce(settings->>'timezone', 'UTC') AS zone,
+                                  (settings->>'start_date')::date
+                                      + coalesce((settings->>'warm_up_days')::integer, 0)
+                                      AS first_day) start,
+                  generate_series(0, (settings->>'days')::integer - 1) n,
+                  LATERAL (SELECT first_day + n AS day) counted
+             WHERE id = $1
+               AND NOT EXISTS (SELECT FROM sim_daily WHERE sim_run_id = $1)",
+    )
+    .bind(run)
+    .fetch_all(db)
+    .await?;
     let selected = |filter: &DateFilter, date| filter.contains(date);
     let mut calendar = Calendar::default();
     for (day, seconds) in days {
@@ -536,6 +553,8 @@ struct Unit<'a> {
     week: u32,
     shown: Option<&'a Values>,
     base: Option<&'a Values>,
+    /// Number of trials in which only one side has the unit.
+    without_base: u64,
 }
 
 /// What the calculation reads for each case.
@@ -588,12 +607,17 @@ impl Shape {
             } else {
                 Some(1)
             };
+            let sides = (shown.get(key), base.and_then(|base| base.get(key)));
+            let one_side = sides.0.xor(sides.1).filter(|_| base.is_some());
+            let facts = one_side.into_iter().flat_map(|side| &side.facts);
+            let facts = facts.filter(|fact| **fact).count();
             Unit {
                 row,
                 weight,
                 week: week.map_or(0, |place| key[place]),
-                shown: shown.get(key),
-                base: base.and_then(|base| base.get(key)),
+                shown: sides.0,
+                base: sides.1,
+                without_base: u64::try_from(facts).unwrap_or_default(),
             }
         });
         units.collect()
@@ -665,6 +689,8 @@ struct Counts {
     weight: u64,
     /// The units and their weight at each place of the classes.
     places: Vec<(u32, u64)>,
+    /// The weight at each place and at all later ones.
+    from: Vec<u64>,
     above: u64,
     below: u64,
 }
@@ -675,6 +701,7 @@ impl Counts {
             units: 0,
             weight: 0,
             places: vec![(0, 0); places],
+            from: vec![0; places],
             above: 0,
             below: 0,
         }
@@ -698,8 +725,13 @@ impl Counts {
         }
     }
 
-    fn from(&self, place: usize) -> u64 {
-        self.places[place..].iter().map(|row| row.1).sum()
+    /// Adds the weights from the last place to the first one.
+    fn close(&mut self) {
+        let mut sum = 0;
+        for (from, (_, weight)) in self.from.iter_mut().zip(&self.places).rev() {
+            sum += weight;
+            *from = sum;
+        }
     }
 
     /// Returns a part of the weight in percent. Without a unit there is none.
@@ -798,36 +830,54 @@ fn rows(
     base: Option<&Side>,
 ) -> (Vec<RowShares>, Ends) {
     let trials = plan.trials.len();
-    let by_trial = shape.has(Dimension::Trial);
-    let last = classes.places() - 1;
-    let sides = if by_trial { 1 } else { trials };
-    let empty = || RowCounts {
-        shown: vec![Counts::new(last + 1); sides],
-        base: vec![Counts::new(last + 1); sides],
-        left_out: BTreeSet::new(),
-        without_base: 0,
-    };
-    let mut found = BTreeMap::<Group, RowCounts>::new();
+    let has_base = plan.query.base.is_some();
     let units = shape.units(case, shown, base);
-    if shape
-        .by
-        .iter()
-        .all(|row| matches!(row, Dimension::Policy | Dimension::Condition))
-    {
+    let mut ends = Ends::default();
+    let mut calculate = |group: Group, units: &[Unit<'_>]| {
+        let compared = has_base && !shape.differences;
+        let counts = count(shape, units, classes, trials, compared, &mut ends);
+        RowShares {
+            group,
+            row: finish(shape, &counts, classes, compared, trials),
+        }
+    };
+    // The units of a row follow each other, so only the counters of one row are in memory.
+    let of_rows = units.chunk_by(|a, b| a.row == b.row).take(MAX_GROUPS + 1);
+    let mut rows: Vec<_> = of_rows
+        .map(|units| calculate(units[0].row, units))
+        .collect();
+    let is_case = |row: &Dimension| matches!(row, Dimension::Policy | Dimension::Condition);
+    if rows.is_empty() && shape.by.iter().all(is_case) {
         // A missing row always means a failed case.
         let group = plan.group(|dimension| match dimension {
             Dimension::Policy => case.policy,
             Dimension::Condition => case.condition,
             _ => 0,
         });
-        found.insert(group, empty());
+        rows.push(calculate(group, &[]));
     }
-    let mut ends = Ends::default();
-    for unit in &units {
-        if found.len() > MAX_GROUPS {
-            break;
-        }
-        let row = found.entry(unit.row).or_insert_with(empty);
+    (rows, ends)
+}
+
+/// Counts the units of one row.
+fn count(
+    shape: &Shape,
+    units: &[Unit<'_>],
+    classes: &Classes,
+    trials: usize,
+    compared: bool,
+    ends: &mut Ends,
+) -> RowCounts {
+    let by_trial = shape.has(Dimension::Trial);
+    let last = classes.places() - 1;
+    let sides = if by_trial { 1 } else { trials };
+    let mut row = RowCounts {
+        shown: vec![Counts::new(last + 1); sides],
+        base: vec![Counts::new(last + 1); if compared { sides } else { 0 }],
+        left_out: BTreeSet::new(),
+        without_base: 0,
+    };
+    for unit in units {
         let Some(weight) = unit.weight else {
             row.left_out.insert(unit.week);
             continue;
@@ -855,23 +905,18 @@ fn rows(
                 add(&mut row.base, trial, shape.seen(unit.base, trial, trials));
             }
         }
-        let one_side = unit.shown.xor(unit.base).filter(|_| base.is_some());
-        let facts = one_side.map_or(0, |side| side.facts.iter().filter(|fact| **fact).count());
-        row.without_base += u64::try_from(facts).unwrap_or_default();
+        row.without_base += unit.without_base;
     }
-    let has_base = plan.query.base.is_some();
-    let rows = found.into_iter().map(|(group, counts)| RowShares {
-        group,
-        row: finish(shape, &counts, classes, has_base, trials),
-    });
-    (rows.collect(), ends)
+    row.shown.iter_mut().for_each(Counts::close);
+    row.base.iter_mut().for_each(Counts::close);
+    row
 }
 
 fn finish(
     shape: &Shape,
     counts: &RowCounts,
     classes: &Classes,
-    has_base: bool,
+    compared: bool,
     all_trials: usize,
 ) -> DistributionRow {
     let by_trial = shape.has(Dimension::Trial);
@@ -884,12 +929,11 @@ fn finish(
     };
     // The number of trials is not a mean.
     let divisor = if by_trial { trials.min(1) } else { trials };
-    let compared = has_base && !shape.differences;
     // The last classes of the changes have no order.
     let ordered = !(shape.differences && is_late(shape.metric, shape.unit));
     let shares = (0..classes.places()).map(|place| {
         let [share, base_share, difference] = statistics.sides(|row| row.places[place].1);
-        let above = ordered.then(|| statistics.sides(|row| row.from(place)));
+        let above = ordered.then(|| statistics.sides(|row| row.from[place]));
         let [at_or_above, base_at_or_above, difference_at_or_above] = above.unwrap_or_default();
         ClassShare {
             key: String::new(),
@@ -970,6 +1014,15 @@ pub async fn read_distribution(
     Ok(answer)
 }
 
+fn check_group_count(groups: usize) -> Result<(), Error> {
+    if groups <= MAX_GROUPS {
+        return Ok(());
+    }
+    Err(too_many_rows(format!(
+        "The answer has more than {MAX_GROUPS} groups. Select fewer policies or items."
+    )))
+}
+
 async fn answer(
     db: &mut PgConnection,
     run: &RunRecord,
@@ -1038,12 +1091,24 @@ async fn answer(
         let wide = Arc::new(wide);
         let mut sides = sides(&wide);
         let mut pool = Vec::new();
-        for case in wide.cases_by_base() {
+        // The shown cases come first, so an answer with too many groups ends early.
+        let mut cases = wide.cases_by_base();
+        cases.sort_by_key(|case| !plan.cases.contains(case));
+        let mut groups = 0;
+        for case in cases {
             let (shown, base) = sides.read(db, run.id, case).await?;
             let shape = Arc::clone(&shape);
             let trials = wide.trials.len();
-            pool = blocking(move || {
-                for unit in shape.units(case, &shown, base.as_deref()) {
+            let is_shown = plan.cases.contains(&case);
+            (pool, groups) = blocking(move || {
+                let units = shape.units(case, &shown, base.as_deref());
+                if is_shown {
+                    groups += units.chunk_by(|a, b| a.row == b.row).count();
+                }
+                if groups > MAX_GROUPS {
+                    return (pool, groups);
+                }
+                for unit in units {
                     let trials_of_unit = 0..unit.weight.map_or(0, |_| trials);
                     pool.extend(trials_of_unit.filter_map(|trial| {
                         let seen = if shape.differences {
@@ -1057,9 +1122,10 @@ async fn answer(
                         }
                     }));
                 }
-                pool
+                (pool, groups)
             })
             .await?;
+            check_group_count(groups)?;
         }
         Classes::Limits(blocking(move || ClassLimits::choose(pool, rule)).await?)
     };
@@ -1076,11 +1142,7 @@ async fn answer(
         found.extend(rows);
         ends.start |= of_case.start;
         ends.end |= of_case.end;
-        if found.len() > MAX_GROUPS {
-            return Err(too_many_rows(format!(
-                "The answer has more than {MAX_GROUPS} groups. Select fewer policies or items."
-            )));
-        }
+        check_group_count(found.len())?;
     }
     found.sort_by_key(|row| row.group);
     if let Classes::Limits(limits) = &mut classes {

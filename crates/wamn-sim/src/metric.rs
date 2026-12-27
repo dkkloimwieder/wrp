@@ -1978,6 +1978,8 @@ struct Query {
     /// Absent if each row has the values of a single trial.
     statistics: Option<Vec<MetricStatistic>>,
     filters: MetricFilters,
+    /// Whether a group with due lines stays if no line has a selected class of days late.
+    keeps_empty: bool,
     base: Option<Base>,
     /// Whether the sort goes from high to low.
     sort: Vec<(SortKey, bool)>,
@@ -2256,6 +2258,7 @@ fn check(
         by,
         statistics,
         filters: request.filters.clone(),
+        keeps_empty: false,
         base,
         sort,
         limit: usize::try_from(request.limit).unwrap_or(usize::MAX),

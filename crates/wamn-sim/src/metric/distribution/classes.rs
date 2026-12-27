@@ -208,14 +208,15 @@ fn whole_label(from: Option<Decimal>, to: Option<Decimal>, after_own: bool) -> O
     if from.is_some() && from == to {
         return from.map(text);
     }
-    let low = from.map(|from| {
-        if after_own {
-            from.floor() + Decimal::ONE
-        } else {
-            from.ceil()
-        }
-    });
-    let high = to.map(|to| to.ceil() - Decimal::ONE);
+    // Next to the largest decimal number there is no other one.
+    let low = match from {
+        Some(from) if after_own => Some(from.floor().checked_add(Decimal::ONE)?),
+        from => from.map(|from| from.ceil()),
+    };
+    let high = match to {
+        Some(to) => Some(to.ceil().checked_sub(Decimal::ONE)?),
+        None => None,
+    };
     match (low, high) {
         (Some(low), Some(high)) if low > high => None,
         (Some(low), Some(high)) if low == high => Some(text(low)),
@@ -346,6 +347,17 @@ mod tests {
         );
         let places = ["-1", "0", "1", "4", "5"].map(|value| whole.place(d(value)));
         assert_eq!(places, [0, 1, 3, 3, 4]);
+    }
+
+    #[test]
+    fn the_largest_numbers_are_possible_limits() {
+        let ends = vec![Decimal::MIN, Decimal::MIN, Decimal::MAX, Decimal::MAX];
+        let limits = ClassLimits::new(ends, true, true).unwrap_or_default();
+        let (low, high) = (Decimal::MIN.to_string(), Decimal::MAX.to_string());
+        // No number is below the first class or above the last one.
+        let whole = labels(&limits, true);
+        assert_eq!((whole.len(), &whole[0], &whole[2]), (3, &low, &high));
+        assert_eq!(labels(&limits, false).len(), 5);
     }
 
     #[test]

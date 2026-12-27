@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 use wamn_sim::metric::{
-    ClassLimits, Dimension, DistributionForm, DistributionRequest, MetricRequest,
+    ClassLimits, Dimension, DistributionForm, DistributionRequest, LateClass, MetricRequest,
     read_distribution, read_metrics,
 };
 
@@ -449,4 +449,53 @@ async fn an_impossible_distribution_names_the_reason(pool: PgPool) -> TestResult
 async fn store_item(pool: &PgPool) -> TestResult<Uuid> {
     let id = sqlx::query_scalar("SELECT item_id FROM sim_item_daily LIMIT 1");
     Ok(id.fetch_one(pool).await?)
+}
+
+// A run with many trials stores its lines and items, but no values by day.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_without_values_by_day_keeps_its_weeks(pool: PgPool) -> TestResult {
+    let chart = store(&pool, true).await?;
+    let sql = format!(
+        "UPDATE sim_run SET settings = settings || jsonb_build_object('start_date', '{}',
+             'warm_up_days', 1, 'days', 10, 'timezone', 'America/New_York')",
+        day(-1)
+    );
+    change(&pool, "sim_run", &sql).await?;
+    change(&pool, "sim_daily", "DELETE FROM sim_daily").await?;
+    let answer = read(&pool, chart.run, &of_policy("lines_due", "week", 1)).await?;
+    let row = &answer["rows"][0];
+    // The first week is complete. The second one has only 3 counted days.
+    assert_eq!(
+        (&row["trials"], &row["units"], &row["left_out_weeks"]),
+        (&json!(5), &json!("1"), &json!(1))
+    );
+    let mut stock = of_policy("item_stock_quantity", "week", 1);
+    let item = [chart.items[0]].into();
+    stock.filters.ids.insert(Dimension::Item, item);
+    stock.filters.trial = Some([1].into());
+    // The first week has 11 units on average and the second one 5.
+    stock.target = Some(8.into());
+    let answer = read(&pool, chart.run, &stock).await?;
+    let above = &answer["rows"][0]["target"]["above"];
+    assert_eq!(*above, share("70", "70", "70"));
+    Ok(())
+}
+
+// Both items have due lines. Only one of them has a line that is 8 to 14 days late, in trial 4.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_item_without_a_line_of_the_class_is_a_unit_with_zero(pool: PgPool) -> TestResult {
+    let run = store(&pool, true).await?.run;
+    let mut late = request("lines_due", "item", "policy");
+    late.filters.late_class = Some([LateClass::UpTo14].into());
+    let answer = read(&pool, run, &late).await?;
+    assert_eq!(labels(&answer), ["0", "1"]);
+    for (row, expected) in [["1.8", "0.2"], ["2", "0"]].iter().enumerate() {
+        let of_row = &answer["rows"][row];
+        assert_eq!(
+            (&of_row["trials"], &of_row["units"]),
+            (&json!(5), &json!("2"))
+        );
+        assert_eq!(classes(&answer, row, "units"), *expected);
+    }
+    Ok(())
 }

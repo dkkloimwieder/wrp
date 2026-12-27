@@ -377,7 +377,8 @@ impl Table {
         fact: impl Fn(usize) -> bool,
         value: impl Fn(&Metric, usize) -> Found,
     ) {
-        if !self.trials.iter().any(|trial| fact(*trial)) {
+        let is_empty = !self.trials.iter().any(|trial| fact(*trial));
+        if is_empty && !self.plan.query.keeps_empty {
             return;
         }
         if let Some(side) = &mut self.side {
@@ -1307,6 +1308,12 @@ fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) {
             continue;
         }
         let mut of_row = BTreeMap::<LateClass, Vec<(usize, u32, bool)>>::new();
+        if plan.query.keeps_empty {
+            // Without these zeros, the number of units depends on the results of other trials.
+            let selected = |class: &LateClass| classes.is_none_or(|rows| rows.contains(class));
+            let selected = LateClass::ALL.into_iter().filter(selected);
+            of_row.extend(selected.map(|class| (class, Vec::new())));
+        }
         for (trial, (days, shipped)) in results {
             let class = if shipped {
                 LateClass::of_days(days)

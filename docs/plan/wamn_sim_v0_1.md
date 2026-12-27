@@ -1130,6 +1130,7 @@ Two statistics exist only for the total of a policy in a condition:
 
 - **Range of the mean:** mean -/+ t * s / square root of n. n is the number of trials with a value, s is the standard deviation with n - 1, and t is the value of the t distribution for 97.5 percent and n - 1. Below 5 trials there is no range. With a base, it uses the differences of the trials. The range says how exact the mean is, and not where a single trial lies.
 - **Distance to the best policy:** the amount of the difference between the mean of the policy and the best mean of the selected policies in the same condition. The largest distance over the conditions says how much a policy can lose. It does not use single trials, because the best value of each trial contains luck. If a policy has no mean in one condition, its largest distance is unknown.
+  For the days late, the distance counts a trial with all lines on time as 0 days. This is also the rule for a difference to a base. So a policy that is always on time is the best one.
 
 Example: 10 trials have the mean -6 and s = 4. t is 2.262, so the range is from -8.861 to -3.139.
 
@@ -1157,6 +1158,7 @@ A distribution answers how often a value is high or low, for example on how many
 - Then each trial has the percent of its units in each class. The statistics over the trials come last. The units of all trials are never put together, because the trials are the independent results.
 - For an average over time, a day or a week counts with its length. All other units count one time.
 - For a sum by week, a week with fewer than 7 counted days is left out. The answer has the number of these weeks.
+- With a filter for classes of days late, an item with due lines counts as a unit with 0 if none of its lines is in the classes. So the number of units does not depend on the results.
 - A class contains its lower limit and not its upper limit. A number can also have its own class, and the next class starts above it.
 - The service chooses the limits from the values at 1 and 99 percent of all policies, conditions and trials. For trials, it uses the lowest and the highest value. The step is 1, 2 or 5 times a power of ten. It is the smallest step with at most the requested number of classes. Values outside get an open class.
 - If a value is 0 and none is below 0, 0 has its own class, and the rule for the step uses only the other values.
