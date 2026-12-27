@@ -35,7 +35,7 @@ pub(super) fn run<'a>(
                         origin: Parent::Order(order.id),
                         node: &order.node,
                         basis: order.start_qty.into(),
-                        need_date: order.release_date,
+                        need_date: order.mrp_start_date.unwrap_or(order.release_date),
                         priority,
                     },
                 )?;
@@ -170,7 +170,7 @@ fn dispatch(
         PendingDemand {
             key: Lineage::planned(order.id, None),
             details: None,
-            need_date: order.release_date,
+            need_date: order.mrp_start_date.unwrap_or(order.release_date),
             quantity: order.quantity,
             priority,
         },

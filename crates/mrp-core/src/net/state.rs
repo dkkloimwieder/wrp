@@ -149,7 +149,7 @@ impl PendingDemand<'_> {
         }
     }
 
-    fn ties(&self) -> (Cow<'_, DemandRef>, Option<&ExtKey>, Option<ReqId>) {
+    pub(super) fn ties(&self) -> (Cow<'_, DemandRef>, Option<&ExtKey>, Option<ReqId>) {
         if let Some(d) = &self.details {
             return (Cow::Borrowed(&d.demand), d.line.as_ref(), d.phantom_parent);
         }
@@ -650,7 +650,10 @@ pub(super) fn group<'a>(
             );
         }
     }
-    let history = early::History::new(snapshot);
+    let history = snapshot
+        .netting
+        .present()
+        .then(|| early::History::new(snapshot));
     // Evaluate ETA arithmetic in key order so calendar errors are stable too.
     let mut receipts: Vec<_> = snapshot.supplies.iter().collect();
     receipts.sort_unstable_by_key(|r| (&r.durable_key, r.supply_type, &r.id));
@@ -660,7 +663,7 @@ pub(super) fn group<'a>(
                 supply_type: receipt.supply_type,
                 id: receipt.id.clone(),
             };
-            let past = history.order(&key);
+            let past = history.as_ref().and_then(|h| h.order(&key));
             let balance = receipt_balance(receipt, past, snapshot.snapshot_date, calendars)?;
             pool.supplies.insert(key, balance);
         }
@@ -698,10 +701,15 @@ pub(super) fn group<'a>(
             continue;
         }
         if let Some(pool) = pool_mut(&mut pending, &demand.node) {
-            pool.demands.push(history.demand(demand));
+            pool.demands.push(history.as_ref().map_or_else(
+                || PendingDemand::from((*demand).clone()),
+                |h| h.demand(demand),
+            ));
         }
     }
-    history.add_early_goods(&mut pending)?;
+    if let Some(history) = history {
+        history.add_early_goods(&mut pending)?;
+    }
     for pool in pending.values_mut().flat_map(|pools| pools.values_mut()) {
         // A split hard claim can connect several receipts to one job. Its peg
         // order also determines which dependency propagation visits first.

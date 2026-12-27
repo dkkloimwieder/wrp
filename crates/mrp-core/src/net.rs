@@ -22,6 +22,7 @@ use crate::{
 };
 
 mod actions;
+mod dated;
 mod early;
 mod explode;
 mod forecast;
@@ -42,6 +43,7 @@ pub(crate) use state::{is_overdue, physical_date, receipt_timing};
 /// Run-local output and the pools still waiting for their parents to finish.
 #[derive(Debug)]
 struct PlanState<'a> {
+    parents: Option<dated::Parents>,
     with_capacity: bool,
     // Hours of existing orders, only with capacity.
     existing: Option<Bookings>,
@@ -141,7 +143,7 @@ impl<'a> Catalog<'a> {
             sources,
             components,
             common_pool_id: &snapshot.common_pool_id,
-            simulated: snapshot.history.is_some(),
+            simulated: snapshot.history.is_some() || !snapshot.netting.present(),
         }
     }
 }
@@ -334,7 +336,29 @@ fn net_pools<'a>(
             });
             let common = (protect_floor && pool_node.demand_pool_id == snapshot.common_pool_id)
                 .then(|| (*pool_node).clone());
-            if policy.requires_engineering_def {
+            if let crate::Netting::MrpDates { combine_start } = snapshot.netting
+                && !policy.phantom
+            {
+                if policy.planning_method == PlanningMethod::Rop
+                    && let (Some(routes), Some(common_pool)) = (&routes, &common)
+                {
+                    routes.reorder(plan, &mut pool, requirements.clone(), common_pool)?;
+                }
+                dated::run(
+                    plan,
+                    &mut pool,
+                    &pool_node,
+                    policy,
+                    routes.as_ref(),
+                    common.is_some(),
+                    combine_start,
+                )
+                .map_err(|e| e.at_lot_limit(node, plan.rows.limit, plan.rows.remaining))?;
+                if let Some(routes) = &routes {
+                    places::record(plan, &pool, &pool_node, policy, false);
+                    explode::run(plan, &pool, &catalog, &graph.nodes[node], routes)?;
+                }
+            } else if policy.requires_engineering_def {
                 // Phantoms never consume stock. Other held items can wait for any
                 // eligible receipt.
                 if !policy.phantom {
@@ -388,14 +412,18 @@ fn net_pools<'a>(
                     explode::run(plan, &pool, &catalog, &graph.nodes[node], routes)?;
                 }
             }
-            early::settle(plan, &mut pool, &pool_node, first_action)?;
+            if snapshot.netting.present() {
+                early::settle(plan, &mut pool, &pool_node, first_action)?;
+            }
             requirements.end = plan.result.requirements.len();
             // Netting is over, so the parts of real orders get their real need dates.
             for (id, real) in &pool.real_rows {
                 let row = id.slot() - plan.completed.len();
                 plan.result.requirements[row].need_date = real.need_date;
             }
-            places::prefer_receipts(plan, &mut pool)?;
+            if snapshot.netting.present() {
+                places::prefer_receipts(plan, &mut pool)?;
+            }
             if policy.requires_engineering_def {
                 hold::run(plan, &pool, requirements.clone());
             }
@@ -516,6 +544,7 @@ impl<'a> PlanState<'a> {
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(usize::MAX);
         Ok(Self {
+            parents: dated::parents(snapshot)?,
             with_capacity: snapshot.capacity.is_some(),
             existing: match snapshot.capacity {
                 Some(_) => Some(Bookings::preload(snapshot)?),
@@ -559,7 +588,11 @@ impl<'a> PlanState<'a> {
     ) -> Result<(), PlanError> {
         let (today, horizon) = (self.snapshot_date, self.calc_horizon_date);
         // All parents have now contributed their demands to this pool.
-        pool.sort_demands(self.with_capacity.then_some(&self.lots));
+        if let Some(parents) = &self.parents {
+            dated::sort(pool, parents);
+        } else {
+            pool.sort_demands(self.with_capacity.then_some(&self.lots));
+        }
         forecast::consume(&mut pool.demands, policy)?;
         let first_bucket = today
             .checked_sub_days(Days::new(policy.forecast_consume_back_days.into()))
@@ -625,6 +658,17 @@ impl<'a> PlanState<'a> {
                 },
             );
             let row = &self.result.requirements[id.slot() - self.completed.len()];
+            if let Some(parents) = &self.parents
+                && let Some(parent) = row.enables_supply.as_ref().and_then(|key| parents.get(key))
+            {
+                pool.real_rows.insert(
+                    id,
+                    state::RealRow {
+                        need_date: parent.scheduled,
+                        early: false,
+                    },
+                );
+            }
             if row.need_date > self.calc_horizon_date
                 && row
                     .enables_supply

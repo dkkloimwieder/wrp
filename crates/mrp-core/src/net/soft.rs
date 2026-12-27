@@ -1367,6 +1367,65 @@ impl Replenishment<'_> {
 }
 
 impl Routes<'_> {
+    pub(super) fn dated_lots(
+        &self,
+        plan: &mut PlanState<'_>,
+        pool: &mut PoolState<'_>,
+        node: &PoolNodeKey,
+        day: NaiveDate,
+        last_need: NaiveDate,
+        units: Decimal,
+        trigger_type: TriggerType,
+    ) -> Result<(), PlanError> {
+        self.plan_lots(
+            Trigger {
+                node,
+                trigger_type,
+                day,
+                last_need,
+                target: ReorderTarget::Good(units),
+                cutoff: None,
+                floor: Decimal::ZERO,
+                following: &[],
+                last_choice: None,
+                counted: BTreeSet::new(),
+            },
+            pool,
+            &mut plan.rows,
+            &mut plan.result.planned_orders,
+            &mut plan.places,
+        )
+    }
+
+    pub(super) fn date_lot(
+        &self,
+        order: &mut PlannedOrder,
+        due: NaiveDate,
+    ) -> Result<(), PlanError> {
+        let route = &self.by_id[&order.item_source_id];
+        let day = TargetDay {
+            need: due,
+            schedule: due,
+        };
+        let start = if let Some(shop) = route.production(TriggerType::MrpShortage, day)? {
+            shop.latest_release(order.start_qty, NaiveDate::MIN)?
+        } else {
+            None
+        };
+        order.mrp_start_date = Some(match start {
+            Some(start) => start,
+            None => route
+                .calendars
+                .for_quantity(route.source, order.start_qty)?
+                .backward(due, self.policy.gr_processing_days)?,
+        });
+        order.mrp_due_date = Some(due);
+        if self.snapshot.capacity.is_none() && due != order.release_date {
+            order.set_schedule(self.lot_schedule(order, due)?);
+        }
+        Ok(())
+    }
+
     fn plan_lots(
         &self,
         trigger: Trigger<'_>,
