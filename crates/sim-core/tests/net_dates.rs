@@ -133,3 +133,148 @@ fn daily_release_week() -> Result<(), Box<dyn std::error::Error>> {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
+
+#[path = "net_dates/random.rs"]
+mod random;
+
+#[test]
+fn pump_waits_for_its_motor_purchase() -> Result<(), mrp_core::PlanError> {
+    use mrp_core::{
+        ActionTarget, ActionType, CapacityDay, CapacityInput, CapacityOperation, ExtKey, MrpDates,
+        WorkCenterCapacity,
+        fixture::{SnapshotBuilder, day},
+    };
+    let mut b = SnapshotBuilder::default();
+    let pump = b.item("pump");
+    let motor = b.item("motor");
+    let bom = b.bom(&pump);
+    b.component(&bom, &motor, 1);
+    b.make(&pump, &bom, 1);
+    b.buy(&motor, 1);
+    b.sale(&pump, 8, 10);
+    let job = b.work_order(&pump, 8, 4, 5, Some(1));
+    b.work_order_input(&job, &motor, 8, 4);
+    b.po(&motor, 8, 9);
+    let mut s = b.build();
+    let mut c = CapacityInput::default();
+    let center = ExtKey("mill".into());
+    c.work_centers.insert(
+        center.clone(),
+        WorkCenterCapacity {
+            number: "mill".into(),
+            unlimited: false,
+            weekly: [CapacityDay {
+                station_s: 28800,
+                bucket_s: 28800,
+            }; 7],
+            dates: Default::default(),
+        },
+    );
+    c.routes.insert(
+        s.boms[0].id.clone(),
+        vec![CapacityOperation {
+            bom_operation_id: ExtKey("op".into()),
+            work_center_id: center,
+            setup_s: Decimal::ZERO,
+            run_rate: Decimal::ONE,
+        }],
+    );
+    s.capacity = Some(c);
+    s.supplies[0].bom_id = s.sources[0].bom_id.clone();
+    for mode in [
+        Netting::Present,
+        Netting::MrpDates {
+            combine_start: CombineStart::FirstNeed,
+        },
+        Netting::MrpDates {
+            combine_start: CombineStart::Fixed,
+        },
+    ] {
+        s.netting = mode;
+        if mode != Netting::Present {
+            s.supplies[0].mrp_dates = Some(MrpDates {
+                start: day(9),
+                due: day(10),
+            });
+            s.supplies[1].mrp_dates = Some(MrpDates {
+                start: day(8),
+                due: day(9),
+            });
+            s.demands
+                .iter_mut()
+                .filter(|d| d.node == motor)
+                .for_each(|d| d.need_date = day(9));
+        }
+        let r = plan(&s)?;
+        let target = ActionTarget::PurchaseOrderLine(s.supplies[1].id.clone());
+        let actions: Vec<_> = r
+            .actions
+            .iter()
+            .filter(|a| a.target == target)
+            .map(|a| (a.action_type, a.scheduled_date, a.suggested_date))
+            .collect();
+        println!("{mode:?} lots={} {actions:?}", r.planned_orders.len());
+        assert!(r.planned_orders.is_empty());
+        assert_eq!(
+            actions,
+            [(ActionType::RescheduleIn, Some(day(9)), Some(day(4)))]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn equal_parents_with_one_part_in_stock() -> Result<(), Box<dyn std::error::Error>> {
+    let mut p = PlantSpec::new("two pumps", 12);
+    p.station("bench", "main");
+    p.buy("steel", "main", 1);
+    p.goods[0].stock = 1;
+    p.make("pump", "main", 1, &[("bench", 8)], &[("steel", 2, 0)]);
+    p.sale("pump", 2, 10);
+    for mode in [
+        Netting::Present,
+        Netting::MrpDates {
+            combine_start: CombineStart::FirstNeed,
+        },
+        Netting::MrpDates {
+            combine_start: CombineStart::Fixed,
+        },
+    ] {
+        let mut input = p.inputs()?;
+        input.inputs.snapshot.netting = mode;
+        input.inputs.snapshot.sources[0].max_order_qty = Some(Decimal::TWO);
+        let policy = &mut input.settings.policies[0];
+        policy.replan_days = 1;
+        policy.schedule_days = Some(1);
+        policy.release_days = Some(7);
+        let run = follow(&input, &p.sale_names())?;
+        let changes = all_changes(&run.days);
+        println!(
+            "{mode:?} changes={} ship={:?}",
+            changes.len(),
+            run.world.sales()[0].shipped_at
+        );
+        assert_eq!(
+            run.world.sales()[0].shipped_at,
+            Some(sim_core::fixture::midnight(10))
+        );
+        assert!(!random::late_work(&run));
+        let mut moved = Vec::new();
+        for [a, b] in run.inputs.array_windows() {
+            let i = usize::try_from((b.snapshot_date - run.inputs[0].snapshot_date).num_days())?;
+            let diff = compare((a, &plan(a)?), (b, &plan(b)?), &run.days[i].progress, None)?;
+            assert_eq!(diff.mrp, 0, "{}", diff.table);
+            if diff.scheduled > 0 {
+                println!("{}", diff.table);
+                moved.push((i, diff.scheduled));
+            }
+        }
+        // Reproduce the stage 1 stop. The release changes a purchase but no material date.
+        if mode == Netting::Present {
+            assert!(moved.is_empty());
+        } else {
+            assert_eq!(moved, [(3, 1)]);
+        }
+    }
+    Ok(())
+}
