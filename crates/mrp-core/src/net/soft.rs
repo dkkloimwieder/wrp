@@ -1367,16 +1367,23 @@ impl Replenishment<'_> {
 }
 
 impl Routes<'_> {
+    pub(super) fn common_source(&self, first: NaiveDate, last: NaiveDate) -> bool {
+        let (_, sources) = self.for_schedule(first);
+        let (choice, _) = sources_for(self.sources, last, self.snapshot);
+        sources.iter().any(|source| source.valid_on(choice))
+    }
+
     pub(super) fn dated_lots(
         &self,
         plan: &mut PlanState<'_>,
         pool: &mut PoolState<'_>,
         node: &PoolNodeKey,
-        day: NaiveDate,
-        last_need: NaiveDate,
+        window: std::ops::RangeInclusive<NaiveDate>,
         units: Decimal,
         trigger_type: TriggerType,
     ) -> Result<(), PlanError> {
+        let (day, last_need) = window.into_inner();
+        let (choice, _) = sources_for(self.sources, last_need, self.snapshot);
         self.plan_lots(
             Trigger {
                 node,
@@ -1387,7 +1394,7 @@ impl Routes<'_> {
                 cutoff: None,
                 floor: Decimal::ZERO,
                 following: &[],
-                last_choice: None,
+                last_choice: Some(choice),
                 counted: BTreeSet::new(),
             },
             pool,
@@ -1420,8 +1427,17 @@ impl Routes<'_> {
                 .backward(due, self.policy.gr_processing_days)?,
         });
         order.mrp_due_date = Some(due);
-        if self.snapshot.capacity.is_none() && due != order.release_date {
-            order.set_schedule(self.lot_schedule(order, due)?);
+        if self.snapshot.capacity.is_none() {
+            let (target, _) = self.for_schedule(due);
+            let schedule = self.lot_schedule(order, due)?;
+            order.set_schedule(route.calendars.order_early(
+                route.source,
+                self.policy,
+                order.trigger_type,
+                target.schedule,
+                order.start_qty,
+                schedule,
+            )?);
         }
         Ok(())
     }

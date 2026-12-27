@@ -134,7 +134,7 @@ fn peg(
     let s = pool
         .supplies
         .get_mut(key)
-        .expect("a queued supply has a balance");
+        .ok_or_else(|| crate::error::internal_invariant("a queued supply has a balance"))?;
     s.remaining_qty = sub(s.remaining_qty, units)?;
     pool.open_qty.insert(id, sub(pool.open_qty[&id], units)?);
     plan.result
@@ -150,6 +150,13 @@ fn peg(
             plan.retained_orders
                 .insert(EnabledSupply::PlannedOrder(*lot));
         }
+    }
+    if let SupplyRef::External {
+        supply_type: crate::SupplyType::FirmPlannedOrder,
+        id,
+    } = key
+    {
+        plan.kept_firm_orders.insert(id.clone());
     }
     pool.rework.record(id, key);
     Ok(())
@@ -170,7 +177,7 @@ impl Group {
         pool: &mut PoolState<'_>,
         node: &PoolNodeKey,
         routes: &Routes<'_>,
-        free: &mut Vec<SupplyRef>,
+        free: &mut Vec<(SupplyRef, Decimal)>,
         allowed: &mut Decimal,
     ) -> Result<(), PlanError> {
         let Some(first) = self.needs.first() else {
@@ -186,8 +193,7 @@ impl Group {
             plan,
             pool,
             node,
-            first.day,
-            self.needs[self.needs.len() - 1].day,
+            first.day..=self.needs[self.needs.len() - 1].day,
             self.units,
             trigger,
         )?;
@@ -214,13 +220,14 @@ impl Group {
                 }
             }
             if left > Decimal::ZERO {
-                free.push(key);
+                free.push((key, left));
             }
         }
-        assert!(
-            needs.next().is_none(),
-            "lot sizes must cover the full shortage"
-        );
+        if needs.next().is_some() {
+            return Err(crate::error::internal_invariant(
+                "lot sizes must cover the full shortage",
+            ));
+        }
         self.units = Decimal::ZERO;
         Ok(())
     }
@@ -294,16 +301,21 @@ pub(super) fn run(
     for mut n in needs {
         if let Some(routes) = replenish
             && let Some(first) = group.needs.first()
-            && (first.id.is_none() || !together(first.day, n.day, days, anchor))
+            && (first.id.is_none()
+                || !together(first.day, n.day, days, anchor)
+                || (anchor == CombineStart::FirstNeed
+                    && first.day < plan.snapshot_date
+                    && first.day != n.day)
+                || !routes.common_source(first.day, n.day))
         {
             group.flush(plan, pool, node, routes, &mut surplus, &mut allowed)?;
-            for key in surplus.drain(..) {
+            for (key, units) in surplus.drain(..) {
                 let SupplyRef::Planned(id) = key else {
                     continue;
                 };
                 let i = id.slot() - plan.result.planned_orders[0].id.slot();
                 dates.insert(key.clone(), plan.result.planned_orders[i].mrp_due_date);
-                balances.insert(key.clone(), pool.supplies[&key].remaining_qty);
+                balances.insert(key.clone(), units);
                 let pos = keys.partition_point(|k| dates[k] <= dates[&key]);
                 keys.insert(pos, key);
             }
@@ -314,7 +326,7 @@ pub(super) fn run(
             }
             let left = balances
                 .get_mut(key)
-                .expect("a queued supply has a balance");
+                .ok_or_else(|| crate::error::internal_invariant("a queued supply has a balance"))?;
             if left.is_zero()
                 || pool.supplies[key]
                     .last_usable_date
@@ -353,10 +365,9 @@ pub(super) fn run(
             } else {
                 // The protected units stay unpegged for the floor calculation.
                 reserved.push((key.clone(), units));
-                let s = pool
-                    .supplies
-                    .get_mut(key)
-                    .expect("a queued supply has a balance");
+                let s = pool.supplies.get_mut(key).ok_or_else(|| {
+                    crate::error::internal_invariant("a queued supply has a balance")
+                })?;
                 s.remaining_qty = sub(s.remaining_qty, units)?;
             }
         }
@@ -394,7 +405,11 @@ pub(super) fn run(
                 break;
             }
         }
-        assert!(units.is_zero(), "real supply must cover its netted share");
+        if !units.is_zero() {
+            return Err(crate::error::internal_invariant(
+                "real supply must cover its netted share",
+            ));
+        }
     }
     if let (Some(routes), Some(parents)) = (routes, &mut plan.parents) {
         for order in &mut plan.result.planned_orders {
@@ -419,7 +434,7 @@ pub(super) fn run(
         let s = pool
             .supplies
             .get_mut(&key)
-            .expect("a floor reservation has a supply");
+            .ok_or_else(|| crate::error::internal_invariant("a floor reservation has a supply"))?;
         s.remaining_qty = add(s.remaining_qty, units)?;
     }
     pool.remove_spent_lots(1);
