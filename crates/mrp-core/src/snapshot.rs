@@ -69,6 +69,29 @@ pub struct PlanningSnapshot {
 }
 
 impl PlanningSnapshot {
+    /// Returns the availability date of a future receipt and whether to keep it without a reservation.
+    ///
+    /// Capacity planning needs all such orders. Otherwise a free receipt can
+    /// serve a group only if all its inputs are already within the horizon.
+    pub fn future_receipt(
+        &self,
+        row: &SupplyOccurrence,
+        grouped: bool,
+        missing_inputs: bool,
+    ) -> Option<(NaiveDate, bool)> {
+        let date = row.available_date?;
+        if date <= self.calc_horizon_date
+            || row.fixed_receipt_date? < self.snapshot_date
+            || row.remaining_qty <= Decimal::ZERO
+        {
+            return None;
+        }
+        Some((
+            date,
+            self.capacity.is_some() || (grouped && !missing_inputs),
+        ))
+    }
+
     /// Returns the items whose quantities are whole numbers of base units.
     pub fn whole_items(&self) -> BTreeSet<&ExtKey> {
         let policies = self.policies.iter().filter(|row| row.whole_units);

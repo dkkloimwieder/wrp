@@ -239,10 +239,10 @@ A policy contains only our own decisions. A condition is the world outside of th
 - An entry has 1 to 49 values in the form of the setting.
 - Each value gives one more policy, a copy of the first one with this value. The new policies follow the given ones in the order of `vary`. The example gives five more policies.
 - With the place `conditions`, each value gives one more condition in the same way, for example `{"place": "conditions", "setting": "sales_qty", "values": [{"percent": "-20"}, {"percent": "20"}]}`. Null is the stored value.
-- If `vary_combinations` is true, each pair of values gives one policy. Without it, every new policy differs from the first one in one setting only.
-- The name has the label of the setting, for example "Early start: 14". If a policy has this name already, " (2)" follows.
-- A new policy that is equal to an earlier one is left out. The answers give the number of these entries. An omitted setting is equal to its system setting.
-- All policies together are at most 50. A fault gives the exact number.
+- By default, each new policy or condition changes one setting of the first entry. With `vary_combinations` true, two settings of conditions give one condition for each pair of values. Two policy or item settings work the same way. Every policy runs in every condition, so a mixed pair already gives all combinations.
+- The name lists each changed setting and value, for example "Sales quantity: +10 %". A repeated name gets " (2)".
+- The run skips copies equal to an earlier entry and reports the number skipped. An omitted setting is equal to its system setting.
+- Multiply policies by conditions and event combinations. If the result exceeds 50 cases, the fault gives the exact count.
 - If a rule of the complete run refuses a value, the fault names the value, for example `vary[0].values[1]`.
 
 ### Item settings

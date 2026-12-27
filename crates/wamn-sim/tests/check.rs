@@ -1322,3 +1322,45 @@ async fn a_run_with_too_many_daily_values_cannot_start(pool: PgPool) -> TestResu
     assert!(answer.can_start);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn vary_conditions_counts_single_changes_and_pairs(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?.demand().await?;
+    let mut settings = document(4);
+    settings["vary"] = json!([
+        {"place":"conditions","setting":"supplier_lead_time_days","values":[{"set":3},{"set":4}]},
+        {"place":"conditions","setting":"sales_qty","values":[{"percent":"10"}]}
+    ]);
+    let answer = check_settings(&pool, &settings).await?;
+    assert!(answer.can_start, "{:?}", answer.errors);
+    assert_eq!(
+        names(&answer.conditions),
+        [
+            "stored data",
+            "Supplier lead time: 3",
+            "Supplier lead time: 4",
+            "Sales quantity: +10 %"
+        ]
+    );
+    assert_eq!(answer.replans, Some(16));
+
+    settings["vary_combinations"] = json!(true);
+    let answer = check_settings(&pool, &settings).await?;
+    assert_eq!(
+        names(&answer.conditions),
+        [
+            "stored data",
+            "Supplier lead time: 3; Sales quantity: +10 %",
+            "Supplier lead time: 4; Sales quantity: +10 %"
+        ]
+    );
+    assert_eq!(answer.replans, Some(12));
+
+    settings["vary"][1]["values"] = (1..=25).map(|n| json!({"percent":n.to_string()})).collect();
+    let answer = check_settings(&pool, &settings).await?;
+    assert_eq!(
+        errors(&answer),
+        ["too_many_cases vary gives 1 policy * 51 conditions = 51 cases. The limit is 50."]
+    );
+    Ok(())
+}

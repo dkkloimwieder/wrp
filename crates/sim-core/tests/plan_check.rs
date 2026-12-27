@@ -726,3 +726,17 @@ fn more_seconds_on_a_shared_day_explain_a_moved_order() {
         "{reasons:?}"
     );
 }
+
+#[test]
+fn a_split_across_need_dates_keeps_the_same_total() {
+    let mut one = Plan::new(0);
+    one.lot("1", "pump", "sale", 28, 30);
+    let mut two = Plan::new(1);
+    two.lot("1", "pump", "sale", 12, 9);
+    two.lot("2", "pump", "sale", 16, 30);
+    for (before, after, field) in [(&one, &two, Field::Split), (&two, &one, Field::Joined)] {
+        let found = check(before, after);
+        let change = found.iter().find(|c| c.field == field);
+        assert_eq!(change.map(|c| c.reason), Some(Reason::Group), "{found:?}");
+    }
+}
