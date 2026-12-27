@@ -814,7 +814,7 @@ fn supply_balances<'a>(
     Ok(balances)
 }
 
-fn validate_occurrences(
+pub(crate) fn validate_occurrences(
     snapshot: &PlanningSnapshot,
     calendars: &CalendarIndex<'_>,
 ) -> Result<(), PlanError> {

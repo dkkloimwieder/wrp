@@ -62,6 +62,7 @@ pub(super) async fn load(
     db: &mut PgConnection,
     timezone: &str,
     out: &mut Occurrences<'_>,
+    scheduled: Option<&BTreeSet<Uuid>>,
 ) -> Result<Vec<Input>, Error> {
     let mut pending = Vec::new();
     let jobs_with_inputs = load_inputs(db, timezone, out, &mut pending).await?;
@@ -156,6 +157,10 @@ pub(super) async fn load(
             undated.insert(row.id, (out.supplies.len(), unprocessed));
         }
         out.supplies.push(supply);
+    }
+    // The schedule gives these jobs their times.
+    if let Some(jobs) = scheduled {
+        undated.retain(|id, _| !jobs.contains(id));
     }
     if !undated.is_empty() {
         estimate_durations(

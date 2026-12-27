@@ -23,6 +23,7 @@ pub mod horizon;
 mod ids;
 pub mod lot_sizing;
 mod net;
+pub use net::shared;
 mod pages;
 pub mod pooling;
 mod propagate;

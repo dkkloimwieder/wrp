@@ -344,12 +344,42 @@ pub async fn extract_with_work(
     Ok((data, work))
 }
 
+/// Reads live material for a schedule without estimating new production.
+///
+/// # Errors
+/// Returns catalog, order, inventory and database errors from extraction.
+pub async fn schedule_material(
+    db: &mut PgConnection,
+    options: &ExtractOptions,
+    scheduled: &BTreeSet<Uuid>,
+) -> Result<PlanningSnapshot, Error> {
+    let mut options = options.clone();
+    options.plan_capacity = Some(false);
+    Ok(
+        read_rows(db, &options, &mut None, None, None, Some(scheduled))
+            .await?
+            .0
+            .snapshot,
+    )
+}
+
 async fn read_inputs(
+    db: &mut PgConnection,
+    options: &ExtractOptions,
+    used: &mut Option<UsedSettings>,
+    editing: Option<&mut catalog::Faults>,
+    work: Option<&mut PublishedWork>,
+) -> Result<(Extracted, Option<String>), Error> {
+    read_rows(db, options, used, editing, work, None).await
+}
+
+async fn read_rows(
     db: &mut sqlx::PgConnection,
     options: &ExtractOptions,
     used: &mut Option<UsedSettings>,
     mut editing: Option<&mut catalog::Faults>,
     work: Option<&mut PublishedWork>,
+    scheduled: Option<&BTreeSet<Uuid>>,
 ) -> Result<(Extracted, Option<String>), Error> {
     if let Some(limit) = options.capacity_limit_pct
         && !(Decimal::ONE..=Decimal::ONE_HUNDRED).contains(&limit)
@@ -491,7 +521,9 @@ async fn read_inputs(
         snapshot.capacity = Some(input);
         missing_orders = missing;
     }
-    master::load_durations(db, operations, &replenishing, &mut snapshot).await?;
+    if scheduled.is_none() {
+        master::load_durations(db, operations, &replenishing, &mut snapshot).await?;
+    }
     if let Some(input) = &snapshot.capacity {
         capacity::check(&replenishing, input, missing_orders, &mut warnings)?;
     }
@@ -513,7 +545,7 @@ async fn read_inputs(
             rows.push_demand(orders::given_sale(sale, common_pool));
         }
     } else {
-        pending_inputs = work_orders::load(db, &timezone, &mut rows).await?;
+        pending_inputs = work_orders::load(db, &timezone, &mut rows, scheduled).await?;
         releases = orders::load(db, &timezone, options, &mut rows, &mut data.warnings).await?;
         transfers::load(db, &timezone, &mut rows, &mut data.warnings).await?;
         firm_planned_orders::load(db, &mut rows).await?;
