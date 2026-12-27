@@ -16,11 +16,14 @@ use crate::{
 
 /// Calendar anchor of a group of shortages.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CombineStart {
     /// Count from the first uncovered need.
-    #[default]
+    #[serde(alias = "FirstNeed")]
     FirstNeed,
     /// Count from Monday 1970-01-05.
+    #[default]
+    #[serde(alias = "Fixed")]
     Fixed,
 }
 
@@ -53,9 +56,16 @@ pub struct MrpDates {
     pub due: NaiveDate,
 }
 
+fn tolerance() -> u32 {
+    5
+}
+
 /// All data needed to replay one planning run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanningSnapshot {
+    /// Calendar days to look ahead for open orders.
+    #[serde(default = "tolerance")]
+    pub open_order_tolerance_days: u32,
     /// Netting choice (temporary, stage 1).
     #[serde(default, skip_serializing_if = "Netting::present")]
     pub netting: Netting,

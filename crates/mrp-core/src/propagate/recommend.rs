@@ -261,14 +261,40 @@ fn reschedule(
         // need, so it gets the message too.
         let kept = receipt.supply_type == SupplyType::FirmPlannedOrder
             && kept_firm_orders.contains(&receipt.id);
-        if receipt_route(receipt.supply_type).is_none() && !kept {
-            continue;
-        }
         let Some(&(need, available, reserved)) = earliest.get(&(receipt.supply_type, &receipt.id))
         else {
             continue;
         };
-        if available == need {
+        let dated = !snapshot.netting.present();
+        let tolerance = receipt.mrp_dates.filter(|d| {
+            dated
+                && d.due > need
+                && (d.due - need).num_days() <= i64::from(snapshot.open_order_tolerance_days)
+        });
+        if let Some(dates) = tolerance
+            && available <= need
+        {
+            let days = (dates.due - need).num_days();
+            let reason = format!(
+                "The MRP date is {days} days late for the need on {need}. The expected arrival is {available}."
+            );
+            actions.push(ActionMessage {
+                node: receipt.node.clone(),
+                target: net::receipt_target(receipt)?,
+                action_type: ActionType::RescheduleIn,
+                scheduled_date: Some(dates.due),
+                suggested_date: Some(need),
+                scheduled_qty: Some(receipt.remaining_qty),
+                suggested_qty: None,
+                reason,
+            });
+            continue;
+        }
+        if available == need
+            || (receipt_route(receipt.supply_type).is_none()
+                && !kept
+                && !(dated && available > need))
+        {
             continue;
         }
         let Some((scheduled, suggested, netting_date)) =
@@ -279,59 +305,62 @@ fn reschedule(
         let node = &receipt.node;
         let policy = policies[&(&node.item_id, &node.site_location_id)];
         let shift = (suggested - scheduled).num_days();
-        let action_type =
-            if available > need && shift < -i64::from(policy.reschedule_in_dampener_days) {
-                ActionType::RescheduleIn
-            } else if available < need && shift > i64::from(policy.reschedule_out_dampener_days) {
-                let key = SupplyRef::External {
-                    supply_type: receipt.supply_type,
-                    id: receipt.id.clone(),
-                };
-                if pools
+        let action_type = if available > need
+            && (tolerance.is_some()
+                || dated && (receipt.revised_eta_date.is_some() || receipt.wanted_date.is_some())
+                || shift < -i64::from(policy.reschedule_in_dampener_days))
+        {
+            ActionType::RescheduleIn
+        } else if available < need && shift > i64::from(policy.reschedule_out_dampener_days) {
+            let key = SupplyRef::External {
+                supply_type: receipt.supply_type,
+                id: receipt.id.clone(),
+            };
+            if pools
+                .get(node)
+                .is_some_and(|pool| pool.alternatives.contains_key(&key))
+            {
+                continue;
+            }
+            // Distant receipts support the floor only with their unused balance.
+            let free = if netting_date <= snapshot.calc_horizon_date {
+                qty::checked_sub(receipt.remaining_qty, reserved)?
+            } else {
+                margins
                     .get(node)
-                    .is_some_and(|pool| pool.alternatives.contains_key(&key))
+                    .and_then(|margin| margin.distant.get(&key))
+                    .copied()
+                    .unwrap_or_default()
+            };
+            if free > Decimal::ZERO
+                && let Some(margin) = margins.get_mut(node)
+            {
+                // The rescheduled units can support the floor as soon as processing ends.
+                let Ok(suggested_available) = calendars
+                    .site(&node.site_location_id)
+                    .and_then(|site| add_gr_days(&site, suggested, receipt.gr_processing_days))
+                else {
+                    continue;
+                };
+                let gap = available..suggested_available.max(available);
+                if margin
+                    .by_date
+                    .range(gap.clone())
+                    .any(|(_, &qty)| qty < free)
                 {
                     continue;
                 }
-                // Distant receipts support the floor only with their unused balance.
-                let free = if netting_date <= snapshot.calc_horizon_date {
-                    qty::checked_sub(receipt.remaining_qty, reserved)?
-                } else {
-                    margins
-                        .get(node)
-                        .and_then(|margin| margin.distant.get(&key))
-                        .copied()
-                        .unwrap_or_default()
-                };
-                if free > Decimal::ZERO
-                    && let Some(margin) = margins.get_mut(node)
-                {
-                    // The rescheduled units can support the floor as soon as processing ends.
-                    let Ok(suggested_available) = calendars
-                        .site(&node.site_location_id)
-                        .and_then(|site| add_gr_days(&site, suggested, receipt.gr_processing_days))
-                    else {
-                        continue;
-                    };
-                    let gap = available..suggested_available.max(available);
-                    if margin
-                        .by_date
-                        .range(gap.clone())
-                        .any(|(_, &qty)| qty < free)
-                    {
-                        continue;
-                    }
-                    for (_, qty) in margin.by_date.range_mut(gap) {
-                        *qty = qty::checked_sub(*qty, free)?;
-                    }
-                    if let Some(pool) = pools.get_mut(node) {
-                        pool.rescheduled_out.insert(key, suggested_available);
-                    }
+                for (_, qty) in margin.by_date.range_mut(gap) {
+                    *qty = qty::checked_sub(*qty, free)?;
                 }
-                ActionType::RescheduleOut
-            } else {
-                continue;
-            };
+                if let Some(pool) = pools.get_mut(node) {
+                    pool.rescheduled_out.insert(key, suggested_available);
+                }
+            }
+            ActionType::RescheduleOut
+        } else {
+            continue;
+        };
         actions.push(ActionMessage {
             node: node.clone(),
             target: net::receipt_target(receipt)?,
@@ -340,7 +369,12 @@ fn reschedule(
             suggested_date: Some(suggested),
             scheduled_qty: Some(receipt.remaining_qty),
             suggested_qty: None,
-            reason: format!("The earliest assigned need is on {need}. Receive by {suggested} to allow for goods processing."),
+            reason: if available > need {
+                let days = (available - need).num_days();
+                format!("The order is {days} days late for the need on {need}. Receive by {suggested}.")
+            } else {
+                format!("The earliest assigned need is on {need}. Receive by {suggested} to allow for goods processing.")
+            },
         });
     }
     Ok(())

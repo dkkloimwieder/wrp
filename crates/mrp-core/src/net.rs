@@ -367,7 +367,7 @@ fn net_pools<'a>(
                     policy,
                     routes.as_ref(),
                     common.is_some(),
-                    combine_start,
+                    (combine_start, snapshot.open_order_tolerance_days),
                 )
                 .map_err(|e| e.at_lot_limit(node, plan.rows.limit, plan.rows.remaining))?;
                 if let Some(routes) = &routes {

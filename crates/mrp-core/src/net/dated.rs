@@ -156,7 +156,11 @@ fn daily(
             .and_then(|r| r.mrp_dates.map(|d| d.due).or(r.available_date))
             .or(s.netting_date)
         {
-            &mut input.days.entry(date).or_default().supply
+            let day = input.days.entry(date).or_default();
+            if s.receipt.is_some_and(|r| r.mrp_dates.is_some()) {
+                day.open = add(day.open, q)?;
+            }
+            &mut day.supply
         } else {
             &mut input.stock
         };
@@ -183,7 +187,7 @@ pub(super) fn run(
     policy: &ItemPlanningPolicy,
     routes: Option<&Routes<'_>>,
     common: bool,
-    anchor: CombineStart,
+    (anchor, tolerance): (CombineStart, u32),
 ) -> Result<(), PlanError> {
     let safety = if common && policy.mrp_enabled() {
         policy.safety_stock_qty
@@ -199,6 +203,7 @@ pub(super) fn run(
             };
             let mut input = daily(plan, pool, days, anchor)?;
             input.safety = safety;
+            input.tolerance = tolerance;
             #[cfg(feature = "test-util")]
             if plan.trace.as_ref().is_some_and(|(n, _)| n == node) {
                 input.trace = Some(String::new());
@@ -248,7 +253,7 @@ pub(super) fn run(
     assign(plan, pool, safety)
 }
 
-// Step B. Real supplies precede all new lots, even when a new lot is faster.
+// Step B. Stock comes first. Real orders win ties on the material date.
 fn assign(
     plan: &mut PlanState<'_>,
     pool: &mut PoolState<'_>,
@@ -267,11 +272,14 @@ fn assign(
                 plan.result.planned_orders[id.slot() - plan.result.planned_orders[0].id.slot()]
                     .mrp_due_date
             }
-            _ => s.expected_date(),
+            _ => s
+                .receipt
+                .and_then(|r| r.mrp_dates.map(|d| d.due).or(r.available_date))
+                .or(s.netting_date),
         };
         (
-            matches!(k, SupplyRef::Planned(_)),
             date,
+            matches!(k, SupplyRef::Planned(_)),
             s.last_usable_date.unwrap_or(NaiveDate::MAX),
             s.durable_key,
             k.clone(),

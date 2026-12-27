@@ -210,3 +210,63 @@ fn daily_totals_ignore_input_order_and_priority_does_not_choose_stock() -> Resul
     assert_eq!(result, plan(&s)?);
     Ok(())
 }
+
+#[test]
+fn tolerance_keeps_the_deficit_until_the_order_arrives() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let x = b.item("x");
+    b.buy(&x, 1);
+    let po = b.po(&x, 4, 9);
+    b.sale(&x, 4, 4);
+    b.sale(&x, 2, 6);
+    b.sale(&x, 4, 12);
+    let mut s = b.build();
+    s.netting = DATED;
+    s.policies[0].reschedule_in_dampener_days = 20;
+    s.supplies[0].mrp_dates = Some(MrpDates {
+        start: day(1),
+        due: day(9),
+    });
+    let result = plan(&s)?;
+    let lots: Vec<_> = result
+        .planned_orders
+        .iter()
+        .map(|o| (o.mrp_due_date, o.quantity))
+        .collect();
+    assert_eq!(lots, [(Some(day(6)), 2.into()), (Some(day(12)), 4.into())]);
+    assert_eq!(
+        result.peggings[0].supply,
+        mrp_core::SupplyRef::Planned(result.planned_orders[0].id)
+    );
+    assert_eq!(result.peggings[1].supply, po);
+    assert!(
+        result
+            .actions
+            .iter()
+            .any(|m| m.action_type == mrp_core::ActionType::RescheduleIn
+                && m.reason.contains("5 days late"))
+    );
+    s.open_order_tolerance_days = 4;
+    assert_eq!(plan(&s)?.planned_orders[0].mrp_due_date, Some(day(4)));
+    Ok(())
+}
+
+#[test]
+fn an_earlier_finish_moves_the_peg() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let x = b.item("x");
+    b.buy(&x, 1);
+    b.work_order(&x, 4, 2, 9, Some(7));
+    b.sale(&x, 4, 9);
+    let mut s = b.build();
+    s.netting = DATED;
+    s.supplies[0].mrp_dates = Some(MrpDates {
+        start: day(2),
+        due: day(9),
+    });
+    s.supplies[0].revised_eta_date = Some(day(5));
+    let r = plan(&s)?;
+    assert_eq!(r.peggings[0].effective_avail_date, Some(day(5)));
+    assert!(r.planned_orders.is_empty());
+    Ok(())
+}

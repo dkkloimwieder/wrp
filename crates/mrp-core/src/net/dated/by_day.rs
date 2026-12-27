@@ -7,6 +7,7 @@ mod tests;
 pub(super) struct Day {
     pub need: Decimal,
     pub supply: Decimal,
+    pub open: Decimal,
     expired: Decimal,
     missing: Decimal,
 }
@@ -17,6 +18,7 @@ pub(super) struct Input {
     anchor: CombineStart,
     pub days: BTreeMap<NaiveDate, Day>,
     pub stock: Decimal,
+    pub tolerance: u32,
     pub expiry: BTreeMap<NaiveDate, Decimal>,
     pub safety: Decimal,
     pub rework: Decimal,
@@ -35,6 +37,7 @@ impl Input {
     pub fn new(today: NaiveDate, window: i64, anchor: CombineStart) -> Self {
         Self {
             trace: None,
+            tolerance: 5,
             today,
             window,
             anchor,
@@ -70,6 +73,21 @@ impl Input {
         let balance = sub(stock, self.safety)?;
         self.days.entry(self.today).or_default().missing = (-balance).max(Decimal::ZERO);
         Ok((balance.max(Decimal::ZERO), allowed.max(self.rework)))
+    }
+
+    fn shortage(&self, date: NaiveDate, balance: Decimal) -> Result<Decimal, PlanError> {
+        use std::ops::Bound::{Excluded, Included};
+        let end = date
+            .checked_add_days(chrono::Days::new(self.tolerance.into()))
+            .unwrap_or(NaiveDate::MAX);
+        let mut short = (-balance).max(Decimal::ZERO);
+        for (_, day) in self.days.range((Excluded(date), Included(end))) {
+            if short.is_zero() {
+                break;
+            }
+            short = sub(short, day.open)?.max(Decimal::ZERO);
+        }
+        Ok(short)
     }
 
     fn together(&self, a: NaiveDate, b: NaiveDate) -> bool {
@@ -117,7 +135,8 @@ impl Input {
                         continue;
                     }
                 }
-                let mut short = (-balance)
+                let mut short = self
+                    .shortage(date, balance)?
                     .max(if floor { Decimal::ZERO } else { forced })
                     .min(allowed);
                 if short.is_zero() {
@@ -141,8 +160,9 @@ impl Input {
                             break;
                         }
                         future = sub(add(future, row.supply)?, add(row.need, row.expired)?)?;
-                        if row.need > Decimal::ZERO && -future > short {
-                            short = (-future).min(allowed);
+                        let gap = self.shortage(next, future)?;
+                        if row.need > Decimal::ZERO && gap > short {
+                            short = gap.min(allowed);
                             peaks.push((next, short));
                         }
                     }

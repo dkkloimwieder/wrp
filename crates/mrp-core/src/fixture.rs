@@ -115,6 +115,7 @@ impl Default for SnapshotBuilder {
             sequence: 0,
             whole: BTreeSet::new(),
             snapshot: PlanningSnapshot {
+                open_order_tolerance_days: 5,
                 netting: Default::default(),
                 max_plan_rows: None,
                 capacity: None,

@@ -332,6 +332,7 @@ impl<'a> Routes<'a> {
         Self {
             all: &snapshot.sources,
             snapshot: PlanningSnapshot {
+                open_order_tolerance_days: 5,
                 netting: Default::default(),
                 max_plan_rows: None,
                 capacity: None,
