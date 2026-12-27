@@ -33,7 +33,7 @@ use crate::{
 
 mod normalize;
 #[doc(inline)]
-pub use crate::net::group_cutoffs;
+pub use crate::net::{day_table, group_cutoffs};
 #[doc(inline)]
 pub use normalize::{NormalizedResult, normalize};
 

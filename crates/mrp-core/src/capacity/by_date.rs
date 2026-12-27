@@ -69,7 +69,9 @@ pub(crate) fn run(
     loop {
         let (position, day) = if let Some(position) = ready.pop() {
             // A split can leave a lot without a need. It keeps the day of its group.
-            let day = needs[position].unwrap_or(lots[position].place.first_day);
+            let day = needs[position]
+                .or_else(|| result.planned_orders[position].view(position).mrp_due_date)
+                .unwrap_or(lots[position].place.first_day);
             let order = &result.planned_orders[position];
             if rated_route(snapshot, order.source).is_some() {
                 let node = lots[position].node.as_ref();

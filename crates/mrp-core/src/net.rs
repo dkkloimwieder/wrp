@@ -51,6 +51,8 @@ struct PlanState<'a> {
     calc_horizon_date: NaiveDate,
     pending: state::PendingNodes<'a>,
     #[cfg(feature = "test-util")]
+    trace: Option<(PoolNodeKey, &'a mut String)>,
+    #[cfg(feature = "test-util")]
     cutoffs: Option<&'a mut BTreeMap<ReqId, NaiveDate>>,
     retained_orders: BTreeSet<EnabledSupply>,
     // Latest releases of open orders without the hours of other work.
@@ -258,6 +260,20 @@ pub(crate) fn run<'a>(
         calendars,
         PlanState::new(snapshot, graph, calendars)?,
     )
+}
+
+/// Prints the daily balance of one pool.
+///
+/// # Errors
+/// Returns validation and netting errors.
+#[cfg(feature = "test-util")]
+pub fn day_table(snapshot: &PlanningSnapshot, node: &PoolNodeKey) -> Result<String, PlanError> {
+    let (calendars, graph) = crate::validate::prepare(snapshot)?;
+    let mut text = String::from("day need supply before lots allowed after\n");
+    let mut plan = PlanState::new(snapshot, &graph, &calendars)?;
+    plan.trace = Some((node.clone(), &mut text));
+    net_pools(snapshot, &graph, &calendars, plan)?;
+    Ok(text)
 }
 
 /// Record the free receipt cutoff for each requirement in a shortage group.
@@ -553,6 +569,8 @@ impl<'a> PlanState<'a> {
             snapshot_date: snapshot.snapshot_date,
             calc_horizon_date: snapshot.calc_horizon_date,
             pending,
+            #[cfg(feature = "test-util")]
+            trace: None,
             #[cfg(feature = "test-util")]
             cutoffs: None,
             retained_orders,

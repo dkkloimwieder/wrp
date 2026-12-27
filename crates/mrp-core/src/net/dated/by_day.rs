@@ -1,0 +1,186 @@
+//! Pool balances. Neither order identity nor scheduled arrival enters this calculation.
+use super::{BTreeMap, CombineStart, Decimal, NaiveDate, PlanError, TriggerType, add, sub};
+#[cfg(test)]
+mod tests;
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Day {
+    pub need: Decimal,
+    pub supply: Decimal,
+    expired: Decimal,
+    missing: Decimal,
+}
+
+pub(super) struct Input {
+    today: NaiveDate,
+    window: i64,
+    anchor: CombineStart,
+    pub days: BTreeMap<NaiveDate, Day>,
+    pub stock: Decimal,
+    pub expiry: BTreeMap<NaiveDate, Decimal>,
+    pub safety: Decimal,
+    pub rework: Decimal,
+    pub trace: Option<String>,
+}
+
+#[derive(Debug)]
+pub(super) struct Lot {
+    pub due: NaiveDate,
+    pub units: Decimal,
+    pub trigger: TriggerType,
+    pub group: NaiveDate,
+}
+
+impl Input {
+    pub fn new(today: NaiveDate, window: i64, anchor: CombineStart) -> Self {
+        Self {
+            trace: None,
+            today,
+            window,
+            anchor,
+            days: BTreeMap::new(),
+            stock: Decimal::ZERO,
+            expiry: BTreeMap::new(),
+            safety: Decimal::ZERO,
+            rework: Decimal::ZERO,
+        }
+    }
+
+    // Consume the earliest expiry first. Only actual needs count here.
+    fn prepare(&mut self) -> Result<(Decimal, Decimal), PlanError> {
+        let mut stock = self.stock;
+        let mut allowed = sub(self.safety, stock)?;
+        for d in self.days.values() {
+            allowed = sub(add(allowed, d.need)?, d.supply)?;
+        }
+        let mut eligible = Decimal::ZERO;
+        let mut needs = self.days.clone().into_iter().peekable();
+        for (&last, &q) in &self.expiry {
+            while let Some((_, day)) = needs.next_if(|(date, _)| *date <= last) {
+                eligible = add(eligible, day.need)?;
+            }
+            let used = q.min(eligible);
+            eligible = sub(eligible, used)?;
+            stock = add(stock, q)?;
+            allowed = sub(allowed, used)?;
+            if let Some(date) = last.succ_opt() {
+                self.days.entry(date).or_default().expired = sub(q, used)?;
+            }
+        }
+        let balance = sub(stock, self.safety)?;
+        self.days.entry(self.today).or_default().missing = (-balance).max(Decimal::ZERO);
+        Ok((balance.max(Decimal::ZERO), allowed.max(self.rework)))
+    }
+
+    fn together(&self, a: NaiveDate, b: NaiveDate) -> bool {
+        if self.window == 0 {
+            return false;
+        }
+        match self.anchor {
+            CombineStart::FirstNeed => a >= self.today && (b - a).num_days() < self.window,
+            CombineStart::Fixed => {
+                let block = |d: NaiveDate| {
+                    ((d - chrono::DateTime::UNIX_EPOCH.date_naive()).num_days() - 4)
+                        .div_euclid(self.window)
+                };
+                block(a) == block(b)
+            }
+        }
+    }
+
+    pub fn run(
+        &mut self,
+        common: impl Fn(NaiveDate, NaiveDate) -> bool,
+        mut size: impl FnMut(
+            NaiveDate,
+            NaiveDate,
+            Decimal,
+            TriggerType,
+        ) -> Result<Vec<Decimal>, PlanError>,
+    ) -> Result<Vec<Lot>, PlanError> {
+        let (mut balance, mut allowed) = self.prepare()?;
+        let mut lots = Vec::new();
+        let mut forced = self.rework;
+        for (&date, d) in &self.days {
+            let before = balance;
+            balance = sub(add(balance, d.supply)?, add(d.expired, d.missing)?)?;
+            let refill = (!d.missing.is_zero() || (!d.expired.is_zero() && d.need.is_zero()))
+                && balance < Decimal::ZERO;
+            let mut made = Decimal::ZERO;
+            for floor in [true, false] {
+                if floor && !refill {
+                    continue;
+                }
+                if !floor {
+                    balance = sub(balance, d.need)?;
+                    if d.need.is_zero() {
+                        continue;
+                    }
+                }
+                let mut short = (-balance)
+                    .max(if floor { Decimal::ZERO } else { forced })
+                    .min(allowed);
+                if short.is_zero() {
+                    continue;
+                }
+                let trigger = if floor {
+                    TriggerType::SafetyStockRefill
+                } else {
+                    TriggerType::MrpShortage
+                };
+                let mut peaks = vec![(date, short)];
+                let mut future = balance;
+                if !floor {
+                    use std::ops::Bound::{Excluded, Unbounded};
+                    for (&next, row) in self.days.range((Excluded(date), Unbounded)) {
+                        if short == allowed
+                            || !self.together(date, next)
+                            || !row.missing.is_zero()
+                            || !common(date, next)
+                        {
+                            break;
+                        }
+                        future = sub(add(future, row.supply)?, add(row.need, row.expired)?)?;
+                        if row.need > Decimal::ZERO && -future > short {
+                            short = (-future).min(allowed);
+                            peaks.push((next, short));
+                        }
+                    }
+                }
+                let last = peaks[peaks.len() - 1].0;
+                let mut covered = Decimal::ZERO;
+                for units in size(date, last, short, trigger)? {
+                    let due = peaks
+                        .iter()
+                        .find(|(_, q)| *q > covered)
+                        .map_or(last, |p| p.0);
+                    lots.push(Lot {
+                        due,
+                        units,
+                        trigger,
+                        group: date,
+                    });
+                    covered = add(covered, units)?;
+                }
+                if covered < short {
+                    return Err(crate::error::internal_invariant(
+                        "lot sizes must cover the shortage",
+                    ));
+                }
+                balance = add(balance, covered)?;
+                made = add(made, covered)?;
+                allowed = sub(allowed, covered)?.max(Decimal::ZERO);
+                forced = sub(forced, covered)?.max(Decimal::ZERO);
+            }
+            if let Some(text) = &mut self.trace {
+                use std::fmt::Write;
+                let _ = writeln!(
+                    text,
+                    "{date} {} {} {before} {made} {allowed} {balance}",
+                    d.need, d.supply
+                );
+            }
+        }
+        Ok(lots)
+    }
+}

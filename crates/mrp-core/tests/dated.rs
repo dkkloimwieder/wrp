@@ -61,7 +61,7 @@ fn a_real_refill_protects_the_floor_and_only_its_surplus_is_free() -> Result<(),
 }
 
 #[test]
-fn surplus_of_a_rounded_refill_is_the_only_part_for_sales() -> Result<(), PlanError> {
+fn soft_floor_leaves_the_first_rounded_lot_for_sales() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let x = b.item("x");
     b.buy(&x, 1);
@@ -74,12 +74,13 @@ fn surplus_of_a_rounded_refill_is_the_only_part_for_sales() -> Result<(), PlanEr
     s.sources[0].min_order_qty = Decimal::from(8);
     let result = plan(&s)?;
     assert_eq!(result.planned_orders.len(), 2);
-    assert_eq!(result.peggings.len(), 2);
-    assert!(
-        result
-            .peggings
-            .iter()
-            .all(|p| p.pegged_qty == Decimal::from(3))
+    // A soft floor gets the remainder. Step B can use the entire first lot.
+    assert_eq!(result.planned_orders[0].quantity, Decimal::from(8));
+    assert_eq!(result.peggings.len(), 1);
+    assert_eq!(result.peggings[0].pegged_qty, Decimal::from(6));
+    assert_eq!(
+        result.peggings[0].supply,
+        mrp_core::SupplyRef::Planned(result.planned_orders[0].id)
     );
     Ok(())
 }
@@ -184,6 +185,29 @@ fn two_rework_jobs_cannot_close_a_circle() -> Result<(), PlanError> {
     s.demands.reverse();
     s.supplies.reverse();
     s.sources.reverse();
+    assert_eq!(result, plan(&s)?);
+    Ok(())
+}
+
+#[test]
+fn daily_totals_ignore_input_order_and_priority_does_not_choose_stock() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let x = b.item("steel");
+    b.buy(&x, 1);
+    b.free_stock(&x, 1);
+    let first = b.sale(&x, 1, 2);
+    b.sale(&x, 4, 2);
+    b.sale(&x, 6, 4);
+    b.po(&x, 2, 3);
+    b.po(&x, 3, 4);
+    let mut s = b.build();
+    s.netting = DATED;
+    s.demands[0].priority = 99;
+    s.demands[1].priority = 1;
+    let result = plan(&s)?;
+    assert_eq!(result.requirements[0].demand, first);
+    s.supplies.reverse();
+    s.demands.rotate_left(1);
     assert_eq!(result, plan(&s)?);
     Ok(())
 }
