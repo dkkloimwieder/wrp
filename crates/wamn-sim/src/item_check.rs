@@ -3,6 +3,8 @@
 //! The tables have only numbers that nobody can calculate later. This module calculates the
 //! money, the percents and the problems when somebody reads them.
 
+mod proposals;
+
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
@@ -14,6 +16,7 @@ use sim_core::result::round_stored;
 use sqlx::{FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
+use self::proposals::Settings;
 use crate::store::{READ_ONLY, record as read_record};
 use crate::{Error, RunRecord, RunStatus};
 
@@ -30,6 +33,11 @@ pub struct ItemCheckRequest {
     pub site: Option<Uuid>,
     /// Only items with this problem.
     pub problem: Option<Problem>,
+    /// Only items with this text in their number, in any case.
+    pub search: Option<String>,
+    /// Whether the rows follow the numbers of the items: true for ascending, false for
+    /// descending. Absent means the weight of the problems.
+    pub by_item: Option<bool>,
     /// Also items without a problem.
     pub all: bool,
     /// Most rows of the answer.
@@ -133,13 +141,15 @@ pub async fn read_item_check(
          JOIN location site ON site.id = c.site_location_id
          WHERE c.sim_run_id = $1 AND c.policy_number = $2 AND c.condition_number = $3
              AND ($4::uuid IS NULL OR c.item_id = $4)
-             AND ($5::uuid IS NULL OR c.site_location_id = $5)",
+             AND ($5::uuid IS NULL OR c.site_location_id = $5)
+             AND ($6::text IS NULL OR strpos(lower(item.number), lower($6)) > 0)",
     )
     .bind(run)
     .bind(policy)
     .bind(condition)
     .bind(request.item)
     .bind(request.site)
+    .bind(&request.search)
     .fetch_all(&mut *tx)
     .await?;
     let found: Vec<ReasonRow> = sqlx::query_as(
@@ -155,7 +165,6 @@ pub async fn read_item_check(
     .bind(condition)
     .fetch_all(&mut *tx)
     .await?;
-    tx.commit().await?;
     let mut reasons = BTreeMap::<_, Vec<ReasonRow>>::new();
     for row in found {
         let place = (row.item_id, row.site_location_id);
@@ -201,10 +210,24 @@ pub async fn read_item_check(
         let names = (row.item.clone(), row.site.clone());
         (Reverse(values.late_days), Reverse(*untouched), names)
     });
+    if let Some(ascending) = request.by_item {
+        items.sort_by(|a, b| {
+            let order = (&a.0.item, &a.0.site).cmp(&(&b.0.item, &b.0.site));
+            if ascending { order } else { order.reverse() }
+        });
+    }
     let total = items.len();
     let mean = |sum: Decimal| text(sum / Decimal::from(trials.max(1)));
     let page = items.into_iter().skip(request.offset).take(request.limit);
+    let page: Vec<_> = page.collect();
+    let places = page
+        .iter()
+        .map(|(row, ..)| (row.item_id, row.site_location_id));
+    let places: Vec<_> = places.collect();
+    let settings = Settings::read(&mut tx, &record, request.policy, &places).await?;
+    tx.commit().await?;
     let rows = page
+        .into_iter()
         .map(|(row, values, problems, reasons, untouched)| {
             let stock_value = row.stock_qty * row.standard_cost;
             let average = row.order_qty.checked_div(row.orders.into());
@@ -224,6 +247,12 @@ pub async fn read_item_check(
                 "made": row.made,
                 "problems": problems,
                 "main_problem": problems.first(),
+                "proposals": settings.proposals(
+                    (row.item_id, row.site_location_id),
+                    (&row.item, &row.site),
+                    &values,
+                    &problems,
+                ),
                 "values": {
                     "late_days": mean(values.late_days),
                     "stock_qty": text(row.stock_qty),

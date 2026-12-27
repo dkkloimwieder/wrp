@@ -10,7 +10,8 @@ use sim_core::settings::{EventVariants, Range};
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_sim::{
-    Error, TestRequest, check_test, delete_runs, read_record, read_test, start_run, start_test,
+    Error, ItemCheckRequest, TestRequest, check_test, delete_runs, read_item_check, read_record,
+    read_test, start_run, start_test,
 };
 
 fn request(value: Value) -> TestResult<TestRequest> {
@@ -68,14 +69,14 @@ async fn a_test_has_the_first_run_and_each_change(pool: PgPool) -> TestResult {
 
     let run = start_test(&pool, first, &all).await?;
     let id = run.run_id();
-    let error = read_test(&pool, id, decimal("20")).await.err();
+    let error = read_test(&pool, id).await.err();
     assert!(error.is_some_and(|error| error.is_not_completed()));
     run.complete(|_| {}).await?;
     let record = read_record(&pool, id).await?;
     assert_eq!(record.settings["test"]["first_run_id"], first.to_string());
     assert_eq!(record.settings["seed"], 5);
     assert_eq!(record.start_settings().get("test"), None);
-    let result = read_test(&pool, id, decimal("20")).await?;
+    let result = read_test(&pool, id).await?;
     assert_eq!(
         (result.first_run_exists, result.base_matches_first_run),
         (true, Some(true))
@@ -104,7 +105,7 @@ async fn a_test_has_the_first_run_and_each_change(pool: PgPool) -> TestResult {
     let run = start_test(&pool, first, &request(one)?).await?;
     let other = run.run_id();
     run.complete(|_| {}).await?;
-    let result = read_test(&pool, other, decimal("20")).await?;
+    let result = read_test(&pool, other).await?;
     assert_eq!(result.base_matches_first_run, Some(false));
     assert_eq!(
         (result.policies.len(), result.policies[0].conditions.len()),
@@ -113,7 +114,7 @@ async fn a_test_has_the_first_run_and_each_change(pool: PgPool) -> TestResult {
 
     // The test stays after a delete of the first run.
     delete_runs(&pool, &[first]).await?;
-    let result = read_test(&pool, id, decimal("20")).await?;
+    let result = read_test(&pool, id).await?;
     assert_eq!(
         (result.first_run_exists, result.base_matches_first_run),
         (false, None)
@@ -164,7 +165,7 @@ async fn a_wrong_test_names_its_fault(pool: PgPool) -> TestResult {
     let body = request(json!({"policy": 1, "items": changes()}))?;
     let unknown = check_test(&pool, Uuid::nil(), &body).await.err();
     assert!(unknown.is_some_and(|error| error.is_unknown_run()));
-    let plain = read_test(&pool, first, decimal("20")).await.err();
+    let plain = read_test(&pool, first).await.err();
     assert!(plain.is_some_and(|error| error.is_invalid_settings()));
     // An unknown item is a fault of its case, and the first policy has no such change.
     let nut = json!([{"item": "nut", "site": "test-site", "order_early_days": {"set": 1}}]);
@@ -174,6 +175,76 @@ async fn a_wrong_test_names_its_fault(pool: PgPool) -> TestResult {
     assert!(
         text.contains("item nut at test-site has no planning policy"),
         "{text}"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_proposal_of_the_list_starts_a_test(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    // Nobody can use so many shells, and the safety stock asks for 30 of them.
+    f.west.stock("many", f.shell, 500).await?;
+    sqlx::query("UPDATE item_planning_policy SET safety_stock_qty = 30 WHERE item_id = $1")
+        .bind(f.shell)
+        .execute(&pool)
+        .await?;
+    let first = first(&pool).await?;
+    let request = ItemCheckRequest {
+        policy: 1,
+        condition: 1,
+        search: Some("SHELL".into()),
+        by_item: Some(true),
+        limit: 10,
+        ..ItemCheckRequest::default()
+    };
+    let list = read_item_check(&pool, first, &request).await?;
+    assert_eq!(list["total"], 1, "{list}");
+    let proposals = list["rows"][0]["proposals"].as_array().ok_or("proposals")?;
+    let much = proposals
+        .iter()
+        .find(|row| row["problem"] == "too_much_stock");
+    let much = much.ok_or("no proposal")?;
+    assert_eq!(
+        (
+            &much["setting"],
+            &much["mode"],
+            &much["value"],
+            &much["reason"]
+        ),
+        (
+            &json!("safety_stock_qty"),
+            &json!("set"),
+            &json!("0"),
+            &Value::Null
+        )
+    );
+    // The list shows the change in the form that the test accepts.
+    let test = self::request(json!({"policy": 1, "condition": 1, "items": [much["change"]]}))?;
+    let run = start_test(&pool, first, &test).await?;
+    let id = run.run_id();
+    run.complete(|_| {}).await?;
+    let result = read_test(&pool, id).await?;
+    assert_eq!(result.holding_cost_pct, Some(decimal("20")));
+    assert_eq!(result.policies[0].change.as_ref(), Some(&much["change"]));
+
+    // The present value has the changes of the policy of the run.
+    let request = ItemCheckRequest {
+        policy: 2,
+        condition: 1,
+        limit: 10,
+        search: request.search,
+        ..ItemCheckRequest::default()
+    };
+    let list = read_item_check(&pool, id, &request).await?;
+    let proposals = list["rows"][0]["proposals"].as_array().ok_or("proposals")?;
+    let much = proposals
+        .iter()
+        .find(|row| row["problem"] == "too_much_stock");
+    let reason = much.map(|row| row["reason"].clone()).ok_or("no reason")?;
+    assert_eq!(
+        reason,
+        "This item has no safety stock. Fewer units in stock need smaller orders."
     );
     Ok(())
 }

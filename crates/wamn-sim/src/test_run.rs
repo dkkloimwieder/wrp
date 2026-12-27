@@ -7,7 +7,7 @@
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sim_core::proposals::holding_cost;
+use sim_core::problems::holding_cost;
 use sim_core::registry::{self, Place};
 use sim_core::report::{Summary, differences};
 use sim_core::result::{CaseTrials, TrialValues, round_stored};
@@ -268,9 +268,9 @@ pub struct TestResult {
     /// Whether the policy without a change has the results of the first run. False means that
     /// somebody changed the data in between. Null if nobody can compare them.
     pub base_matches_first_run: Option<bool>,
-    /// Cost of holding stock for one year, in percent of its value.
-    #[serde(with = "rust_decimal::serde::str")]
-    pub holding_cost_pct: Decimal,
+    /// Cost of holding stock for one year in percent of its value, as the settings have it.
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub holding_cost_pct: Option<Decimal>,
     /// One entry for each change, then all changes together.
     pub policies: Vec<TestPolicy>,
 }
@@ -278,7 +278,7 @@ pub struct TestResult {
 fn compare(
     case: &CaseTrials,
     base: Option<&CaseTrials>,
-    (percent, days): (Decimal, u32),
+    (percent, days): (Option<Decimal>, u32),
 ) -> TestCase {
     let failure = |case: &CaseTrials| case.outcome.as_ref().err().cloned();
     let base_trials = base.map(CaseTrials::trials).unwrap_or_default();
@@ -293,24 +293,18 @@ fn compare(
         late_days: change(&|trial| Some(trial.late_days_total())),
         lines_on_time: change(&|trial| Some(trial.lines_on_time.into())),
         stock_value: change(&|trial| Some(trial.stock_value_avg)),
-        holding_cost: change(&|trial| holding_cost(trial.stock_value_avg, percent, days)),
+        holding_cost: change(&|trial| holding_cost(trial.stock_value_avg, percent?, days).ok()),
     }
 }
 
-/// Reads the results of a completed test.
-///
-/// `holding_cost_pct` is the cost of holding stock for one year in percent of its value.
+/// Reads the results of a completed test. The holding cost uses the percent of its settings.
 ///
 /// # Errors
 ///
 /// Returns [an unknown run](Error::is_unknown_run), [a run without
 /// results](Error::is_not_completed), and [invalid settings](Error::is_invalid_settings) for a
 /// run that is no test.
-pub async fn read_test(
-    pool: &PgPool,
-    id: Uuid,
-    holding_cost_pct: Decimal,
-) -> Result<TestResult, Error> {
+pub async fn read_test(pool: &PgPool, id: Uuid) -> Result<TestResult, Error> {
     let stored = read_run(pool, id).await?;
     let record = &stored.record;
     let test = &record.settings["test"];
@@ -324,6 +318,8 @@ pub async fn read_test(
         .results
         .as_ref()
         .ok_or_else(|| error::not_completed(id, record.status))?;
+    let percent = record.settings["holding_cost_pct"].as_str();
+    let holding_cost_pct: Option<Decimal> = percent.and_then(|text| text.parse().ok());
     let days = record.settings["days"].as_u64();
     let days = days.and_then(|days| u32::try_from(days).ok()).unwrap_or(0);
     let mut policies = Vec::<TestPolicy>::new();

@@ -6,6 +6,7 @@
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
+use crate::problems::{Problem, holding_cost};
 use crate::settings::{Change, ItemEntry};
 
 /// Longest order period of an item setting.
@@ -46,13 +47,15 @@ pub struct ItemFacts {
     /// Present working days that a purchase arrives before its need.
     pub order_early_days: u32,
     /// Average demand of one day.
-    pub daily_demand: Decimal,
+    ///
+    /// Absent if the run did not store it, as the next two values.
+    pub daily_demand: Option<Decimal>,
     /// Lowest stock at p10 of the trials.
     pub untouched_units: Decimal,
     /// Late days that this item caused in one line, at p90 of the lines, rounded up.
-    pub late_days_p90: u32,
+    pub late_days_p90: Option<u32>,
     /// Days late of its late deliveries at p90, rounded up.
-    pub delivery_days_late_p90: u32,
+    pub delivery_days_late_p90: Option<u32>,
     /// Average units of an order.
     pub average_order_qty: Decimal,
     /// Days that an average order covers.
@@ -80,6 +83,10 @@ pub enum NoProposal {
     LargestOrder,
     /// The proposal is the present value.
     Unchanged,
+    /// The run did not store the late days of the single lines or deliveries.
+    DaysNotStored,
+    /// The policy changes the setting, and nobody knows its present value.
+    PresentUnknown,
     /// A value is missing or too large for the calculation.
     Unknown,
 }
@@ -101,24 +108,31 @@ impl NoProposal {
             Self::NotBought => "Only purchases can be ordered early, and nobody buys this item.",
             Self::LargestOrder => "The largest order of the source is already used.",
             Self::Unchanged => "The proposal is equal to the present value.",
+            Self::DaysNotStored => {
+                "The run does not store the late days of single lines and deliveries that this proposal needs."
+            }
+            Self::PresentUnknown => {
+                "The policy already changes this setting, so the present value of the item is not known."
+            }
             Self::Unknown => "The values of this item give no proposal.",
         }
     }
 }
 
-type Proposal = Result<ItemEntry, NoProposal>;
+/// The entry of a test, or the reason why there is none.
+pub type Proposal = Result<ItemEntry, NoProposal>;
 
-/// Returns the cost of holding a stock value for some days.
-///
-/// `percent` is the cost of one year in percent of the value. The answer is absent if it is
-/// too large.
+/// Returns the proposal for a problem. A problem without a change to try has none.
 #[must_use]
-pub fn holding_cost(value: Decimal, percent: Decimal, days: u32) -> Option<Decimal> {
-    let year = Decimal::from(100 * DAYS_OF_YEAR);
-    value
-        .checked_mul(percent)?
-        .checked_mul(days.into())?
-        .checked_div(year)
+pub fn propose(problem: Problem, item: &ItemFacts, holding_cost_pct: Decimal) -> Option<Proposal> {
+    Some(match problem {
+        Problem::TooLittleStock => too_little_stock(item),
+        Problem::SupplyRisk => supply_risk(item),
+        Problem::TooMuchStock => too_much_stock(item),
+        Problem::LotSize => lot_size(item, holding_cost_pct),
+        Problem::UnstablePlan => unstable_plan(item),
+        Problem::NotEnoughData => return None,
+    })
 }
 
 /// Too little stock: the safety stock grows by the demand of the late days.
@@ -127,7 +141,10 @@ pub fn holding_cost(value: Decimal, percent: Decimal, days: u32) -> Option<Decim
 ///
 /// Returns the reason why there is no proposal.
 pub fn too_little_stock(item: &ItemFacts) -> Proposal {
-    let more = item.daily_demand.checked_mul(item.late_days_p90.into());
+    let (Some(demand), Some(days)) = (item.daily_demand, item.late_days_p90) else {
+        return Err(NoProposal::DaysNotStored);
+    };
+    let more = demand.checked_mul(days.into());
     let units = more.and_then(|more| item.safety_stock_qty.checked_add(more));
     safety_stock(item, units.ok_or(NoProposal::Unknown)?)
 }
@@ -157,7 +174,8 @@ pub fn supply_risk(item: &ItemFacts) -> Proposal {
     if item.reorder_point {
         return Err(NoProposal::ReorderPoint);
     }
-    let days = item.delivery_days_late_p90.min(MAX_PERIOD);
+    let days = item.delivery_days_late_p90;
+    let days = days.ok_or(NoProposal::DaysNotStored)?.min(MAX_PERIOD);
     if days == item.order_early_days {
         return Err(NoProposal::Unchanged);
     }
@@ -180,7 +198,7 @@ pub fn lot_size(item: &ItemFacts, holding_cost_pct: Decimal) -> Proposal {
     let half = item.average_order_qty / Decimal::TWO;
     let value = half.checked_mul(item.unit_cost).ok_or(unknown)?;
     // The holding cost of this value for the days of an order grows with the square of them.
-    let yearly = holding_cost(value, holding_cost_pct, DAYS_OF_YEAR).ok_or(unknown)?;
+    let yearly = holding_cost(value, holding_cost_pct, DAYS_OF_YEAR).map_err(|_| unknown)?;
     let holding = yearly
         .checked_mul(item.days_of_order)
         .ok_or(unknown)?

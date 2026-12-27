@@ -713,7 +713,6 @@ fn a_result_needs_every_policy_in_every_condition() {
     );
 }
 
-#[expect(clippy::expect_used, reason = "The values have a range.")]
 #[test]
 fn the_range_of_the_mean_needs_five_values_and_uses_the_t_distribution() {
     // The mean is -6 and the standard deviation is 4. t is 2.262 for 10 values.

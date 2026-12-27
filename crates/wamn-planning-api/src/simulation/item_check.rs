@@ -31,6 +31,8 @@ pub(crate) struct Items {
     item: Option<String>,
     site: Option<String>,
     problem: Option<Problem>,
+    search: Option<String>,
+    sort: Option<String>,
     #[serde(default)]
     all: bool,
     limit: Option<u32>,
@@ -62,6 +64,12 @@ pub(crate) async fn items(
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err(invalid("limit"));
     }
+    let by_item = match query.sort.as_deref() {
+        None => None,
+        Some("item") => Some(true),
+        Some("-item") => Some(false),
+        Some(_) => return Err(invalid("sort")),
+    };
     let size = |number: u32| usize::try_from(number).unwrap_or(usize::MAX);
     let request = ItemCheckRequest {
         policy: query.policy,
@@ -69,6 +77,8 @@ pub(crate) async fn items(
         item: id("item", query.item)?,
         site: id("site", query.site)?,
         problem: query.problem,
+        search: query.search,
+        by_item,
         all: query.all,
         limit: size(limit),
         offset: size(query.offset),

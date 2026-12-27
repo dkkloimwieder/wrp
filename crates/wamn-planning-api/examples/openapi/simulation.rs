@@ -1024,16 +1024,12 @@ fn test_result() -> Value {
             "first_run_id":{"type":"string","format":"uuid"},
             "first_run_exists":{"type":"boolean"},
             "base_matches_first_run":{"type":["boolean","null"],"description":"Whether policy 1 has the results of the first run. False means that somebody changed the data since then. Null if the first run is deleted or has another engine version."},
-            "holding_cost_pct":{"type":"string"},
+            "holding_cost_pct":{"type":["string","null"],"description":"Percent of the stock value for one year, from the settings of the test."},
             "policies":array(policy)
         })),
         &[400, 404, 409, 422, 500],
     );
-    let mut parameters = test_parameter();
-    if let Some(list) = parameters.as_array_mut() {
-        list.push(json!({"in":"query","name":"holding_cost_pct","schema":{"type":"string","default":"20"},"description":"Cost of holding stock for one year in percent of its value, from 0 to 1000."}));
-    }
-    get["parameters"] = parameters;
+    get["parameters"] = test_parameter();
     get["description"] = json!(
         "Each value is a policy of the test minus policy 1, first in each trial and then over the trials. 409 means that the test has no results yet. 422 means that the run is no test."
     );
