@@ -172,6 +172,7 @@ async fn partial_job_uses_site_workdays_and_input_line_pool(pool: PgPool) -> Tes
     assert_eq!(
         s.supplies,
         [SupplyOccurrence {
+            mrp_dates: None,
             durable_key: format!("order:{}", job.id),
             supply_type: SupplyType::WorkOrder,
             id: key(job.id),
