@@ -19,6 +19,8 @@ const SIMULATIONS: &[&str] = &[
     "sim_item_stock",
     "sim_item_daily",
     "sim_center_daily",
+    "sim_late_reason",
+    "sim_late_line",
 ];
 
 /// Uploaded orders and stock. They have only business numbers, so a clear of items keeps them.

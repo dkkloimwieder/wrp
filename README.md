@@ -1131,7 +1131,13 @@ curl -fsS "$api/simulation/$run_id" |
   jq '.policies[] | {name, results: [.results[] | {condition_number, missed: .values.missed_lines, stock: .values.stock_value_avg}]}'
 curl -fsS "$api/simulation/table/sim_result?run=$run_id&sort=policy_number,trial" | jq '.total'
 curl -fsS "$api/simulation/table/sim_item_cost?run=$run_id&sort=-cost_difference&limit=5" | jq '.rows'
+curl -fsS "$api/simulation/table/sim_late_reason?run=$run_id&policy_number=1&sort=-late_days&limit=10" | jq '.rows'
+curl -fsS "$api/simulation/table/sim_late_line?run=$run_id&policy_number=1&sort=-late_days&limit=1" | jq '.rows'
 ```
+
+- `sim_late_reason` has the late days of the sales lines by reason, and by item, vendor or work center. The sum of a policy is the sum of all its late days, over all trials.
+- `sim_late_line` has the worst trial of each late line with the steps from the first order to the sale.
+- Both show only the last thing that blocked. After its correction another one can appear. They are empty for a run from before migration 0031, and this does not mean that no line was late.
 
 #### Simulate your own orders and stock
 
@@ -1366,6 +1372,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0027](migrations/0027_firm_order_first_dates.sql) adds `first_need_date` and `refill_date` to firm planned orders. A clear fills them before it deletes the runs, so that MRP does not order the same units again.
 - [0028](migrations/0028_simulation_data_set.sql) creates `sim_data_set` for uploaded orders and stock of simulations.
 - [0029](migrations/0029_simulation_stop_open_hours.sql) adds the nullable `stop_open_hours` to `sim_result`.
+- [0031](migrations/0031_simulation_late_days.sql) creates `sim_late_reason` with the late days of a simulation by reason and `sim_late_line` with the steps of each late sales line in its worst trial.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

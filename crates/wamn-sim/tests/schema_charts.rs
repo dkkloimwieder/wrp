@@ -4,14 +4,23 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use chrono::NaiveDate;
 use common::{Keys, TestResult, keys, new_run, result, result_rows, trial};
-use mrp_core::ExtKey;
+use mrp_core::{ExtKey, PoolNodeKey};
 use rust_decimal::Decimal;
+use sched_core::SchedTime;
+use serde_json::{Value, json};
 use sim_core::charts::{
     CenterRow, Charts, DayRow, LineResult, LineRow, SalesLineOwner, SiteDayRow, StockRow,
 };
 use sim_core::fixture::date;
+use sim_core::ids::{JobId, SupplyKey};
+use sim_core::late_days::{
+    LateKey, LateLine, LateLineRow, LateReason, LateReasonRow, LateRest, LateStep, ReasonDays,
+    StepType,
+};
 use sim_core::result::SimulationResult;
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
@@ -25,7 +34,7 @@ const DONE: Counters = Counters {
     open_replans: None,
 };
 
-const TABLES: [&str; 7] = [
+const TABLES: [&str; 9] = [
     "sim_result",
     "sim_item_cost",
     "sim_daily",
@@ -33,6 +42,8 @@ const TABLES: [&str; 7] = [
     "sim_line_result",
     "sim_item_daily",
     "sim_center_daily",
+    "sim_late_reason",
+    "sim_late_line",
 ];
 
 fn key(id: Uuid) -> ExtKey {
@@ -95,6 +106,116 @@ fn line(keys: Keys, policy_number: u32, results: Vec<LineResult>) -> LineRow {
     }
 }
 
+fn late_reason(keys: Keys, policy_number: u32) -> LateReasonRow {
+    LateReasonRow {
+        policy_number,
+        condition_number: 1,
+        key: LateKey {
+            reason: LateReason::StartedTooLate,
+            item_id: Some(key(keys.item)),
+            site_location_id: Some(key(keys.site)),
+            vendor_id: None,
+            origin_site_location_id: None,
+            work_center_id: None,
+        },
+        late_days: Decimal::new(2_142_857, 6),
+        late_lines: 3,
+        trials: 2,
+    }
+}
+
+fn late_line(keys: Keys, policy_number: u32) -> LateLineRow {
+    let node = Arc::new(PoolNodeKey {
+        item_id: key(keys.item),
+        site_location_id: key(keys.site),
+        demand_pool_id: ExtKey("common".into()),
+    });
+    let step = LateStep {
+        step: StepType::Wait,
+        order: SupplyKey::Job(JobId(7)),
+        node: node.clone(),
+        vendor_id: None,
+        origin_site_location_id: None,
+        operation: None,
+        work_center_id: Some(key(keys.work_center)),
+        start_at: Some(SchedTime(3_600)),
+        end_at: SchedTime(129_600),
+        normal_end_at: Some(SchedTime(3_600)),
+        reasons: vec![ReasonDays {
+            reason: LateReason::StationWait,
+            micros: 857_143,
+        }],
+    };
+    let rest = LateRest {
+        days: ReasonDays {
+            reason: LateReason::StartedTooLate,
+            micros: 2_142_857,
+        },
+        node: Some(node),
+        work_center_id: None,
+    };
+    LateLineRow {
+        policy_number,
+        condition_number: 1,
+        trial: 2,
+        line: LateLine {
+            line: key(Uuid::from_u128(3)),
+            late_days: 3,
+            shipped_at: Some(SchedTime(5 * 86_400)),
+            steps: vec![step],
+            rest: vec![rest],
+        },
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_late_line_has_its_steps_with_real_times(pool: PgPool) -> TestResult {
+    let keys = keys(&pool).await?;
+    let [item, site, center] = [keys.item, keys.site, keys.work_center].map(|id| id.to_string());
+    let mut new = new_run();
+    new.settings["start_date"] = json!("2026-01-05");
+    new.settings["timezone"] = json!("America/New_York");
+    let mut run = admit(&pool, &new).await?;
+    run.finish(&with_charts(keys), DONE).await?;
+    let (trial, days, shipped_at, steps, rest): (i32, i32, String, Value, Value) = sqlx::query_as(
+        "SELECT trial, late_days, to_json(shipped_at AT TIME ZONE 'UTC') #>> '{}', steps, rest
+         FROM sim_late_line WHERE policy_number = 2",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((trial, days, &*shipped_at), (2, 3, "2026-01-10T05:00:00"));
+    assert_eq!(
+        steps,
+        json!([{
+            "type": "wait", "order_type": "work_order", "order_number": 7,
+            "item_id": item, "site_location_id": site, "vendor_id": null,
+            "origin_site_location_id": null, "work_center_id": center,
+            "start_at": "2026-01-05T06:00:00Z", "end_at": "2026-01-06T17:00:00Z",
+            "normal_end_at": "2026-01-05T06:00:00Z",
+            "reasons": [{"reason": "station_wait", "late_days": "0.857143"}]
+        }])
+    );
+    assert_eq!(
+        rest,
+        json!([{
+            "reason": "started_too_late", "late_days": "2.142857", "item_id": item,
+            "site_location_id": site, "work_center_id": null
+        }])
+    );
+    let sums: Vec<(i32, i32, String, Decimal, i32, i32)> = sqlx::query_as(
+        "SELECT policy_number, row_number, reason, late_days, late_lines, trials
+         FROM sim_late_reason ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await?;
+    let sum = |number| {
+        let days = Decimal::new(2_142_857, 6);
+        (number, 1, "started_too_late".to_owned(), days, 3, 2)
+    };
+    assert_eq!(sums, [sum(1), sum(2)]);
+    Ok(())
+}
+
 fn with_charts(keys: Keys) -> SimulationResult {
     let results = vec![
         LineResult::Shipped { days_late: 3 },
@@ -136,6 +257,8 @@ fn with_charts(keys: Keys) -> SimulationResult {
             site_days: vec![site_day(keys, 1), site_day(keys, 2)],
             lines: vec![line(keys, 1, results.clone()), line(keys, 2, results)],
             item_stock: vec![stock(1), stock(2)],
+            late_reasons: vec![late_reason(keys, 1), late_reason(keys, 2)],
+            late_lines: vec![late_line(keys, 1), late_line(keys, 2)],
         },
         ..result(keys)
     }
@@ -465,6 +588,10 @@ async fn arrays_with_other_lengths_and_repeated_rows_are_refused(pool: PgPool) -
         ("sim_center_daily SET open_seconds = '{1,2,3}'", "23514"),
         ("sim_center_daily SET run_seconds = '{}'", "23514"),
         ("sim_center_daily SET standard_seconds = '{1}'", "23514"),
+        ("sim_late_reason SET reason = 'other'", "23514"),
+        ("sim_late_reason SET item_id = NULL", "23514"),
+        ("sim_late_reason SET late_lines = 1", "23514"),
+        ("sim_late_line SET steps = '{}'", "23514"),
     ] {
         let table = sql.split(' ').next().unwrap_or_default();
         let off = format!("ALTER TABLE {table} DISABLE TRIGGER {table}_write_guard");

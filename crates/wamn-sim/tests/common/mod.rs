@@ -26,7 +26,7 @@ pub fn millionths(value: i64) -> Decimal {
 /// Settings of two policies with two trials.
 pub fn new_run() -> NewRun {
     NewRun {
-        settings: json!({"note": "invented", "seed": 7, "days": 10, "policies": [{"name": "base"}, {"name": "combine 30"}]}),
+        settings: json!({"note": "invented", "seed": 7, "days": 10, "start_date": "2026-01-05", "timezone": "UTC", "policies": [{"name": "base"}, {"name": "combine 30"}]}),
         trials_total: 4,
         replans_total: 40,
     }

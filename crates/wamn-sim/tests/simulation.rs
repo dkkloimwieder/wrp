@@ -306,6 +306,27 @@ async fn the_charts_of_a_real_run_agree_with_its_report(pool: PgPool) -> TestRes
     .await?;
     assert!(late > 0);
 
+    // The booked days of each policy are the late and open days of its lines.
+    let days: Vec<(i32, Decimal, i64, i64)> = sqlx::query_as(
+        "SELECT policy_number, (
+                    SELECT coalesce(sum(late_days), 0) FROM sim_late_reason r
+                    WHERE (r.sim_run_id, r.policy_number) = (l.sim_run_id, l.policy_number)
+                ), sum(days)::bigint, (
+                    SELECT count(*) FROM sim_late_line s
+                    WHERE (s.sim_run_id, s.policy_number) = (l.sim_run_id, l.policy_number)
+                ) - count(DISTINCT sales_order_line_id) FILTER (WHERE days > 0)
+         FROM sim_line_result l, unnest(days_late || open_days) days
+         WHERE sim_run_id = $1 GROUP BY sim_run_id, policy_number ORDER BY 1",
+    )
+    .bind(run)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(days.len(), 2);
+    for (policy, booked, late, lines) in days {
+        assert!(late > 0);
+        assert_eq!((booked, lines), (late.into(), 0), "policy {policy}");
+    }
+
     // Every item at each site with a source, also those without sales or stock.
     let odd: Vec<(i32, String)> = sqlx::query_as(
         "WITH place AS (

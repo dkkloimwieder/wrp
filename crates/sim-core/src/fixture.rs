@@ -149,6 +149,7 @@ pub fn lot(
         split_index: 1,
         memory: None,
         booked: None,
+        capacity_delay: None,
         due_at: work.then(|| midnight(0)),
         operations: 0,
         lines: Vec::new(),

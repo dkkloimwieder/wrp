@@ -320,9 +320,22 @@ impl LineEnd {
     }
 }
 
-fn days_after(date: NaiveDate, need_date: NaiveDate) -> u32 {
+pub(crate) fn days_after(date: NaiveDate, need_date: NaiveDate) -> u32 {
     let days = date.signed_duration_since(need_date).num_days();
     u32::try_from(days).unwrap_or_default()
+}
+
+/// Returns the date of a shipment after the need date. A shipment at midnight belongs to the
+/// day before. Absent means on time.
+pub(crate) fn shipped_late_on(
+    clock: &SimClock,
+    need_date: NaiveDate,
+    at: SchedTime,
+) -> Result<Option<NaiveDate>, SimError> {
+    if at <= clock.day(need_date)?.first_midnight_at {
+        return Ok(None);
+    }
+    clock.date_at(SchedTime(at.0 - 1)).map(Some)
 }
 
 /// Counts the sales lines with a need date in the counted days, and the extra days.
@@ -353,8 +366,10 @@ pub(crate) fn count_sales(
         }
         let line = lines.entry(&sale.order.line).or_default();
         match sale.shipped_at {
-            Some(at) if at > clock.day(need_date)?.first_midnight_at => {
-                let shipped_on = clock.date_at(SchedTime(at.0 - 1))?;
+            Some(at) => {
+                let Some(shipped_on) = shipped_late_on(clock, need_date, at)? else {
+                    continue;
+                };
                 extra_days = extra_days.max(days_after(shipped_on, last_counted_day));
                 let days_late = days_after(shipped_on, need_date);
                 if open_at_end.contains(&position) {
@@ -364,7 +379,6 @@ pub(crate) fn count_sales(
                 }
                 line.days_late = line.days_late.max(days_late);
             }
-            Some(_) => {}
             None => {
                 extra_days = extra_days.max(days_after(last_day, last_counted_day));
                 line.age = line.age.max(Some(days_after(last_day, need_date)));

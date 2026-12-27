@@ -391,6 +391,15 @@ fn a_late_lot_books_nothing_and_expects_the_first_free_hours() {
         .unwrap();
     assert_eq!(delay.suggested_date, Some(day(2)));
     assert_eq!(delay.reason, "Insufficient capacity at Mill.");
+    // The lot is ready on day 4 and not on day 2.
+    let compact = mrp_core::plan_compact(&s).unwrap();
+    let [delay] = compact.capacity_delays() else {
+        unreachable!("one late lot")
+    };
+    assert_eq!(
+        (delay.planned_order_id, delay.days, &delay.work_center_id),
+        (late, 2, &center)
+    );
     // Three hours of a past day move only the finish of the late lot.
     s.capacity
         .as_mut()

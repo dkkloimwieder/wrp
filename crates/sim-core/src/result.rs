@@ -703,6 +703,9 @@ fn validate_charts(result: &SimulationResult) -> Result<(), String> {
         lines,
         item_stock,
         centers,
+        // The runner makes them from the lines of the completed cases.
+        late_reasons: _,
+        late_lines: _,
     } = &result.charts;
     let mut keys = BTreeSet::new();
     for row in days {

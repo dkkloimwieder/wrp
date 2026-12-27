@@ -263,6 +263,8 @@ fn check(result: &SimulationResult) {
         lines,
         item_stock,
         centers,
+        late_reasons,
+        late_lines,
     } = &result.charts;
     for row in &result.cases {
         let case = row.case.numbers();
@@ -287,6 +289,32 @@ fn check(result: &SimulationResult) {
             .iter()
             .filter(|r| of_case(r.policy_number, r.condition_number));
         let centers: Vec<_> = centers.collect();
+        let days_of = |result: &LineResult| match result {
+            LineResult::Shipped { days_late: days }
+            | LineResult::NotShipped { open_days: days } => *days,
+        };
+        let late = late_reasons
+            .iter()
+            .filter(|r| of_case(r.policy_number, r.condition_number));
+        let all = lines.iter().flat_map(|line| &line.results);
+        let all = all.map(|result| Decimal::from(days_of(result)));
+        assert_eq!(sum(late.map(|r| r.late_days)), sum(all));
+        // The worst trial of a line has its most late days.
+        for line in &lines {
+            let worst = line.results.iter().map(days_of).max().unwrap();
+            let row = late_lines.iter().find(|r| {
+                of_case(r.policy_number, r.condition_number)
+                    && r.line.line == line.sales_order_line_id
+            });
+            assert_eq!(row.map_or(0, |row| row.line.late_days), worst.into());
+            if let Some(row) = row {
+                let trial = usize::try_from(row.trial).unwrap() - 1;
+                assert_eq!(days_of(&line.results[trial]), worst);
+                let steps = row.line.steps.iter();
+                let mut steps = steps.filter(|step| step.operation.is_some());
+                assert!(steps.all(|step| step.work_center_id.is_some()));
+            }
+        }
         for (trial, values) in row.trials().iter().enumerate() {
             check_centers(&centers, row.trials().len(), trial, values);
             check_days(&days, trial, values);
@@ -499,6 +527,18 @@ fn every_condition_has_its_own_rows() {
             row.condition_number = 1;
         }
         charts.centers.retain(|row| row.condition_number == number);
+        charts
+            .late_reasons
+            .retain(|row| row.condition_number == number);
+        charts
+            .late_lines
+            .retain(|row| row.condition_number == number);
+        for row in &mut charts.late_reasons {
+            row.condition_number = 1;
+        }
+        for row in &mut charts.late_lines {
+            row.condition_number = 1;
+        }
         for row in &mut charts.item_stock {
             row.condition_number = 1;
         }

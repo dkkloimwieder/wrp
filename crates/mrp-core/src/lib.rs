@@ -43,7 +43,9 @@ pub use capacity::{
     ReleasedOperation, RemainingOperation, StoredOperation, WorkCenterCapacity,
 };
 #[doc(inline)]
-pub use compact::{CompactPlanningResult, PeggingView, PlannedOrderView, RequirementView};
+pub use compact::{
+    CapacityDelay, CompactPlanningResult, PeggingView, PlannedOrderView, RequirementView,
+};
 #[doc(inline)]
 pub use error::PlanError;
 #[doc(inline)]

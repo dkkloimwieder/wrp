@@ -70,6 +70,10 @@ pub struct OperationRecord {
     pub end_without_stop_at: SchedTime,
     /// Real end, absent if it is after the run.
     pub ended_at: Option<SchedTime>,
+    /// Units that the operation worked on.
+    pub units: Decimal,
+    /// Seconds of run without random events.
+    pub normal_s: u64,
 }
 
 impl OperationRecord {
@@ -106,6 +110,10 @@ pub struct JobRecord {
     pub node: Arc<PoolNodeKey>,
     /// Source, which gives the work centers of the operations.
     pub item_source_id: ExtKey,
+    /// BOM revision, which gives the route.
+    pub bom_revision_id: ExtKey,
+    /// Days by which missing hours delayed the planned lot, and their work center.
+    pub capacity_delay: Option<(u32, ExtKey)>,
     /// First time at which a plan allowed the start.
     pub released_at: SchedTime,
     /// Operations that started in the run, in route order.
@@ -136,6 +144,8 @@ pub struct TransferRecord {
     pub origin_site_location_id: ExtKey,
     /// Scheduled departure. Absent for a transfer from before the start.
     pub planned_at: Option<SchedTime>,
+    /// Days of the trip. Absent for a transfer from before the start.
+    pub transit_days: Option<u32>,
     /// The last goods that it took. Absent for a transfer from before the start.
     pub goods: Option<Goods>,
     /// Departure.
@@ -224,17 +234,25 @@ impl Waits {
             ..Self::default()
         };
         for id in world.jobs().keys() {
-            waits.add_job(world, *id, SchedTime(0));
+            waits.add_job(world, *id, SchedTime(0), None);
         }
         waits
     }
 
     /// Adds a job that can start from this time on.
-    pub(crate) fn add_job(&mut self, world: &World, id: JobId, released_at: SchedTime) {
+    pub(crate) fn add_job(
+        &mut self,
+        world: &World,
+        id: JobId,
+        released_at: SchedTime,
+        capacity_delay: Option<(u32, ExtKey)>,
+    ) {
         let job = &world.jobs()[&id];
         let record = JobRecord {
             node: job.node.clone(),
             item_source_id: job.item_source_id.clone(),
+            bom_revision_id: job.bom_revision_id.clone(),
+            capacity_delay,
             released_at,
             operations: Vec::new(),
         };
@@ -348,6 +366,24 @@ impl Waits {
             }
         }
         Ok(last)
+    }
+
+    /// Returns the units of some needs that came last, without taking them.
+    pub(crate) fn newest(
+        &self,
+        world: &World,
+        needs: &[(NeedKey, Decimal)],
+    ) -> Result<Option<Goods>, SimError> {
+        let nodes = needs.iter().filter_map(|(key, _)| {
+            let node = world.assignments().need(*key)?.shared_node();
+            let layers = self.layers.get(&node)?.clone();
+            Some((node, layers))
+        });
+        let mut copy = Self {
+            layers: nodes.collect(),
+            ..Self::default()
+        };
+        copy.take(world, needs)
     }
 
     fn take_one(

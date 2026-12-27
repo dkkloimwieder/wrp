@@ -20,6 +20,17 @@ use crate::{
     net::Lineage, pages::Pages,
 };
 
+/// A lot that is late because other work has the hours of a work center.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapacityDelay {
+    /// The delayed lot.
+    pub planned_order_id: PlannedOrderId,
+    /// Calendar days after the date of the lot without other work.
+    pub days: u32,
+    /// First work center of the route without enough free hours.
+    pub work_center_id: ExtKey,
+}
+
 /// Ordered plan borrowing source and component keys from its snapshot.
 ///
 /// Serializes in the same order as [PlanningResult].
@@ -36,6 +47,9 @@ pub struct CompactPlanningResult<'a> {
     pub(crate) planned_order_loads: Vec<PlannedOrderLoad>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) capacity_loads: Vec<CapacityLoad>,
+    // Not in the stored result. The messages have the same lots and dates.
+    #[serde(skip)]
+    pub(crate) capacity_delays: Vec<CapacityDelay>,
     // One row for each lot, only for a snapshot with a history.
     #[serde(skip)]
     pub(crate) lot_origins: Option<Vec<(LotOrigin, LotGroupId)>>,
@@ -104,6 +118,10 @@ impl CompactPlanningResult<'_> {
     /// Messages in planner order.
     pub fn actions(&self) -> &[ActionMessage] {
         &self.actions
+    }
+    /// Lots with a message about missing hours, in ID order.
+    pub fn capacity_delays(&self) -> &[CapacityDelay] {
+        &self.capacity_delays
     }
     /// Seconds booked by planned order, operation and day.
     pub fn planned_order_loads(&self) -> &[PlannedOrderLoad] {

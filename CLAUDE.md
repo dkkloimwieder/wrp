@@ -163,6 +163,8 @@ The repository separates planning, database access, and migrations.
   `crates/wamn-sim/src/message.rs` replaces IDs by business numbers in the message of a failed run. If an error can name another table, add the table there.
 - `crates/sim-core/src/waits.rs` records what each operation, transfer and sale waited for. The main loop writes the records, and no decision may read them.
   If a new event makes units usable, call `Waits::arrived`. If it takes units out of the stock, call `Waits::take` before the world does. A debug build compares the records with the stock after each pass.
+- `crates/sim-core/src/engine/late.rs` goes back from each late sale to its first order, and `late_days.rs` divides the late days between the steps. The booked days of a line are always its late days. An assertion checks each line.
+  If you add a step, give it a rule in `normal_end`. An earlier input must never give a later end.
 - `crates/sim-core/src/world/short.rs` has the rules for lost units. Only a lost unit can make a real order smaller, never a late date.
   Read the units of a job with `Job::units()` and never with `start_qty`.
   `FactoryData.whole_items` has the items with whole units and `FactoryData.made_items` the items that a site makes. A new calculation of a quantity must keep whole items whole. The `Log` of the sim-core tests checks it.
@@ -199,6 +201,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0026_simulation_live_order_numbers.sql` fills the numbers of 0023 for stored runs. A run now stores them for each order, so that they stay after a clear of orders.
 - `migrations/0027_firm_order_first_dates.sql` adds `first_need_date` and `refill_date` to firm planned orders. A clear fills them from the run before it deletes the run. Read them where the run can be gone.
 - `migrations/0028_simulation_data_set.sql` creates `sim_data_set` for uploaded orders and stock. It has the rows of a set as one JSON document with business numbers, and no foreign key.
+- `migrations/0031_simulation_late_days.sql` creates `sim_late_reason` with sums over all trials and `sim_late_line` with the steps of the worst trial of each line. A step has the ID of its work center without a foreign key.
 
 ### Scheduling milestone 3
 

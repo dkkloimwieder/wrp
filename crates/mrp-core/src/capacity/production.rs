@@ -5,7 +5,7 @@ use super::{
     place::{Direction, Shop, Slice},
 };
 use crate::{
-    Calendar, ItemPlanningPolicy, PlanError, PlanningSnapshot, TriggerType, error,
+    Calendar, ExtKey, ItemPlanningPolicy, PlanError, PlanningSnapshot, TriggerType, error,
     schedule::{self, Schedule},
 };
 use chrono::{Days, NaiveDate};
@@ -221,6 +221,12 @@ impl Production<'_> {
                 Ok(dates.1)
             }
         }
+    }
+
+    /// Returns the first work center of the route whose other work delays a late lot.
+    pub fn first_blocked(&self, blocked: &[bool]) -> Option<&ExtKey> {
+        let place = blocked.iter().position(|short| *short)?;
+        Some(&self.route.get(place)?.work_center_id)
     }
 
     /// Names the work centers whose other work delays a late lot.

@@ -475,6 +475,7 @@ fn net_pools<'a>(
             actions: plan.result.actions,
             planned_order_loads: plan.result.planned_order_loads,
             capacity_loads: plan.result.capacity_loads,
+            capacity_delays: Vec::new(),
             lot_origins: None,
         },
         ProjectionInputs {

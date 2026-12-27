@@ -545,6 +545,13 @@ impl CostBasis {
         &self.work_centers
     }
 
+    /// Returns the work center of an operation of a make source.
+    pub(crate) fn work_center_of(&self, source: &ExtKey, operation: usize) -> Option<&ExtKey> {
+        let make = self.sources.get(source)?.make.as_ref()?;
+        let rates = make.operations.get(operation)?;
+        Some(&self.work_centers[rates.work_center].id)
+    }
+
     /// Returns the positions of the work centers that use a station.
     pub(crate) fn centers_of(&self, station: &sched_core::ExtKey) -> &[usize] {
         self.stations.get(station).map_or(&[], |row| &row.centers)

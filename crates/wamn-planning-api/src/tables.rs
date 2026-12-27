@@ -46,4 +46,9 @@ pub(crate) const SCHEDULING_DETAILS: &[&str] = &[
     "sched_holder_sale",
 ];
 
-pub(crate) const SIMULATION_RESULTS: &[&str] = &["sim_result", "sim_item_cost"];
+pub(crate) const SIMULATION_RESULTS: &[&str] = &[
+    "sim_result",
+    "sim_item_cost",
+    "sim_late_reason",
+    "sim_late_line",
+];

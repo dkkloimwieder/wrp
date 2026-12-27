@@ -17257,6 +17257,168 @@
         ],
         "type": "object"
       },
+      "sim_late_line": {
+        "additionalProperties": false,
+        "properties": {
+          "condition_number": {
+            "description": "Number of the condition from 1. A condition is one entry of the world outside of the policies with one variant of each random event. Each policy runs in each condition. A run without a list of conditions and without several variants of an event has only number 1.",
+            "type": "integer"
+          },
+          "late_days": {
+            "description": "Days from the need date to the shipment, or to the last day of the trial for a line that was not shipped.",
+            "type": "integer"
+          },
+          "policy_number": {
+            "type": "integer"
+          },
+          "rest": {
+            "description": "The late days that no step has. Each entry has reason (no_free_hours or started_too_late), late_days, item_id, site_location_id and work_center_id. All late_days of steps and rest together are the late_days of the line.",
+            "items": {
+              "$ref": "#/components/schemas/SimulationWorkCenterHours"
+            },
+            "type": "array"
+          },
+          "sales_order_line_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "shipped_at": {
+            "description": "Time of the shipment. Null for a line that was not shipped.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sim_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "steps": {
+            "description": "The way from the first order to the sale. Each step has type (purchase, transfer, processing, wait or work), order_type, order_number, item_id, site_location_id, vendor_id, origin_site_location_id, work_center_id, start_at, end_at, normal_end_at and reasons. Each entry of reasons has reason and late_days. order_number is the number of the simulated order in its trial. normal_end_at is null for processing. An open step ends at the end of the trial.",
+            "items": {
+              "$ref": "#/components/schemas/SimulationWorkCenterHours"
+            },
+            "type": "array"
+          },
+          "trial": {
+            "description": "The worst trial of the line: the one with the most late days. With equal days, one in which the line was not shipped comes first.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "condition_number",
+          "late_days",
+          "policy_number",
+          "rest",
+          "sales_order_line_id",
+          "shipped_at",
+          "sim_run_id",
+          "steps",
+          "trial"
+        ],
+        "type": "object"
+      },
+      "sim_late_reason": {
+        "additionalProperties": false,
+        "properties": {
+          "condition_number": {
+            "description": "Number of the condition from 1. A condition is one entry of the world outside of the policies with one variant of each random event. Each policy runs in each condition. A run without a list of conditions and without several variants of an event has only number 1.",
+            "type": "integer"
+          },
+          "item_id": {
+            "description": "Item of a late_delivery, a late_transfer or a first order that started too late. Otherwise null.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "late_days": {
+            "description": "Sum over all trials. The sum of all rows of a policy and condition is the sum of the days late and of the days of the open lines. Divide it by the trials of the run for the mean of a trial.",
+            "type": "string"
+          },
+          "late_lines": {
+            "description": "Late lines with this reason, over all trials. A line can have several reasons and counts again in each trial.",
+            "type": "integer"
+          },
+          "origin_site_location_id": {
+            "description": "Site that sent a late_transfer. Otherwise null.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy_number": {
+            "type": "integer"
+          },
+          "reason": {
+            "description": "late_delivery: a purchase came after its first promised date. late_transfer: a transfer came after its first promised arrival. station_wait: ready work waited for its station or for its planned start. stop: a station stopped during the work. slow_work: setup and run took longer than planned. no_free_hours: MRP moved a lot because of missing hours. started_too_late: the first order of the path started too late.",
+            "enum": [
+              "late_delivery",
+              "late_transfer",
+              "station_wait",
+              "stop",
+              "slow_work",
+              "no_free_hours",
+              "started_too_late"
+            ],
+            "type": "string"
+          },
+          "row_number": {
+            "description": "Number of the row in its policy and condition. It has no other meaning.",
+            "type": "integer"
+          },
+          "sim_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "site_location_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trials": {
+            "description": "Trials with such a line.",
+            "type": "integer"
+          },
+          "vendor_id": {
+            "description": "Vendor of a late_delivery. Null for the other reasons and for a purchase without a vendor.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "work_center_id": {
+            "description": "Work center of station_wait, stop, slow_work and no_free_hours. Otherwise null.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "condition_number",
+          "item_id",
+          "late_days",
+          "late_lines",
+          "origin_site_location_id",
+          "policy_number",
+          "reason",
+          "row_number",
+          "sim_run_id",
+          "site_location_id",
+          "trials",
+          "vendor_id",
+          "work_center_id"
+        ],
+        "type": "object"
+      },
       "sim_result": {
         "additionalProperties": false,
         "properties": {
@@ -37666,7 +37828,9 @@
             "schema": {
               "enum": [
                 "sim_result",
-                "sim_item_cost"
+                "sim_item_cost",
+                "sim_late_reason",
+                "sim_late_line"
               ],
               "type": "string"
             }
@@ -37765,6 +37929,12 @@
                             "$ref": "#/components/schemas/sim_item_cost"
                           },
                           {
+                            "$ref": "#/components/schemas/sim_late_reason"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sim_late_line"
+                          },
+                          {
                             "additionalProperties": true,
                             "description": "Each group includes its keys and count. Other numeric and integer columns give sum_COLUMN as a decimal string without trailing fractional zeros. Other dates and timestamps give min_COLUMN and max_COLUMN in the original format. An aggregate is null when no values are present.",
                             "properties": {
@@ -37848,6 +38018,20 @@
           "item.name",
           "site_location.number",
           "site_location.name"
+        ],
+        "sim_late_line": [
+          "sales_order_line.number"
+        ],
+        "sim_late_reason": [
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "vendor.number",
+          "vendor.name",
+          "work_center.number",
+          "work_center.name"
         ]
       },
       "x-search-columns": {
@@ -37859,6 +38043,21 @@
           "item.name",
           "site_location.number",
           "site_location.name"
+        ],
+        "sim_late_line": [
+          "sales_order_line.number"
+        ],
+        "sim_late_reason": [
+          "reason",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "vendor.number",
+          "vendor.name",
+          "work_center.number",
+          "work_center.name"
         ],
         "sim_result": [
           "condition_name",

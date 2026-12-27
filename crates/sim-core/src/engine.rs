@@ -23,6 +23,8 @@
 //! After the counted days the factory works on until every counted sale is
 //! shipped. The [Observer] does not see these extra days.
 
+mod late;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -42,6 +44,7 @@ use crate::events::{
     StationStops, TransferKey,
 };
 use crate::ids::{JobId, NeedKey, PurchaseId, SaleId, SupplyKey, TransferId, WorkRef};
+use crate::late_days::LateLine;
 use crate::random::Trial;
 use crate::release::ReleaseRule;
 use crate::settings::{self, EventKey, Events, LateVariant, SettingFault, StopVariant};
@@ -652,8 +655,15 @@ pub fn simulate(
             });
         }
     }
+    let mut last_date = trial.last_date;
+    if let Some(end) = &ended_early {
+        last_date = end.date;
+        end_at = engine.clock.day(last_date)?.first_midnight_at;
+    }
     engine.record_open_work(end_at)?;
+    engine.trial_end = end_at;
     Ok(Ended {
+        late_lines: engine.late_lines(end_at, last_date)?,
         waits: engine.waits,
         world: engine.world,
         ended_early,
@@ -667,6 +677,8 @@ pub struct Ended {
     pub world: World,
     /// What each order and each sale waited for, also in the extra days.
     pub waits: Waits,
+    /// Each late or open sales line of the counted days with its path, by line.
+    pub late_lines: Vec<LateLine>,
     /// Absent if the trial shipped every counted sale or used all extra days.
     pub ended_early: Option<EarlyEnd>,
 }
@@ -798,6 +810,8 @@ struct Engine<'a, P> {
     dispatches: BTreeMap<TransferId, ScheduledDispatch>,
     // No decision reads these records.
     waits: Waits,
+    // Set before the walk over the late sales.
+    trial_end: SchedTime,
 }
 
 impl<'a, P: Planner> Engine<'a, P> {
@@ -905,6 +919,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             plan_events,
             schedules: schedules.into_iter().collect(),
             waits: Waits::new(&world),
+            trial_end: end_at,
             world,
             planner,
             observer,
@@ -1396,13 +1411,14 @@ impl<'a, P: Planner> Engine<'a, P> {
             self.wake(trip.dispatch_at, check);
             return Ok(());
         }
-        let planned_at = row.dispatch_at;
+        let (planned_at, transit_days) = (row.dispatch_at, row.transit_days);
         let needs = self.world.assignments().of_transfer(id);
         let goods = self.waits.take(&self.world, &needs)?;
         self.observer.dispatch(&mut self.world, id, trip)?;
         self.expect_transfer(now, id)?;
         if let Some(record) = self.waits.transfers.get_mut(&id) {
             record.planned_at = Some(planned_at);
+            record.transit_days = Some(transit_days);
             record.goods = goods;
         }
         Ok(())
@@ -1443,6 +1459,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             node: row.node.clone(),
             origin_site_location_id: row.origin_site_location_id.clone(),
             planned_at: None,
+            transit_days: None,
             goods: None,
             departed_at: row.dispatched_at,
             promised_at: expected,
@@ -1884,6 +1901,8 @@ impl<'a, P: Planner> Engine<'a, P> {
             normal_end_at: begin_at(started_at).map_or(run.end_at, |run| run.end_at),
             end_without_stop_at: run.end_at,
             ended_at: None,
+            units: step.remaining_qty,
+            normal_s,
         });
     }
 
@@ -1905,8 +1924,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         };
         let mut open = BTreeMap::new();
         for (id, job) in world.jobs() {
-            let waits = |row: &crate::world::JobOperation| row.status == OperationStatus::Waiting;
-            let Some(next) = job.operations.iter().position(waits) else {
+            let Some(next) = job.first_waiting() else {
                 continue;
             };
             let work = WorkRef::Job(*id);
@@ -2080,8 +2098,10 @@ impl<'a, P: Planner> Engine<'a, P> {
 
     fn create_job(&mut self, now: SchedTime, lot: PlannedOrderId) -> Result<JobId, SimError> {
         let released_at = self.waits.release(lot, now);
+        let delay = self.world.lots().get(&lot);
+        let delay = delay.and_then(|lot| lot.capacity_delay.clone());
         let id = self.observer.create_job(&mut self.world, lot)?;
-        self.waits.add_job(&self.world, id, released_at);
+        self.waits.add_job(&self.world, id, released_at, delay);
         for operation in 0..self.world.jobs()[&id].operations.len() {
             if let Some(place) = self.places.remove(&(WorkRef::Planned(lot), operation)) {
                 self.places.insert((WorkRef::Job(id), operation), place);
