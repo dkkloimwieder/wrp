@@ -15,6 +15,7 @@ use crate::settings::Policy;
 /// The release windows of one policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseRule {
+    dated: bool,
     replan_days: u32,
     release_days: u32,
     // Only the items with a planning time fence.
@@ -51,6 +52,7 @@ impl ReleaseRule {
                 (node, row.planning_time_fence_days)
             });
         Self {
+            dated: snapshot.netting != mrp_core::Netting::Present,
             replan_days: policy.replan_days,
             release_days: policy.effective_release_days(),
             fences: fences.collect(),
@@ -128,8 +130,11 @@ impl ReleaseRule {
                 }
             }
         }
-        jobs.sort_unstable();
-        transfers.sort_unstable();
+        // The map already gives planned lot order. Preserve it in real IDs.
+        if !self.dated {
+            jobs.sort_unstable();
+            transfers.sort_unstable();
+        }
         let next_plan = after(today, self.replan_days);
         let purchases = purchases.into_iter().map(|lot| {
             // The group goes out together on its first release date.

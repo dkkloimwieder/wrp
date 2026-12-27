@@ -66,7 +66,15 @@ pub(super) fn sort(pool: &mut PoolState<'_>, parents: &Parents) {
         }
     }
     pool.demands.sort_unstable_by(|a, b| {
-        let key = |row: &PendingDemand<'_>| parent(row, parents).map(|p| &p.key);
+        let key = |row: &PendingDemand<'_>| {
+            parent(row, parents).map(|p| {
+                let planned = matches!(row.key, Lineage::Planned(..))
+                    || row.details.as_ref().is_some_and(|d| {
+                        matches!(d.enables_supply, Some(EnabledSupply::PlannedOrder(_)))
+                    });
+                (&p.key, planned)
+            })
+        };
         (a.need_date, a.priority, key(a))
             .cmp(&(b.need_date, b.priority, key(b)))
             .then_with(|| a.key.below_order().cmp(&b.key.below_order()))
@@ -342,7 +350,9 @@ pub(super) fn run(
                 if gap > Decimal::ZERO
                     && routes
                         .first_new_lot(plan.snapshot_date, gap)
-                        .is_some_and(|day| Some(day) < pool.supplies[key].expected_date())
+                        .is_some_and(|day| {
+                            day <= n.day || Some(day) < pool.supplies[key].expected_date()
+                        })
                 {
                     group.needs.push(Need { units: gap, ..n });
                     group.units = add(group.units, gap)?;
