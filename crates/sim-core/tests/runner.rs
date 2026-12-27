@@ -729,6 +729,10 @@ fn a_sum_that_overflows_names_its_trial_for_every_number_of_threads() {
     });
     let mut settings = settings(8, &["x"]);
     settings.trials = 8;
+    // The checks add up the planned units of all plans, so a trial has only one plan.
+    for policy in &mut settings.policies {
+        policy.replan_days = 8;
+    }
     let mut input = CostInput::default();
     input
         .unit_costs
@@ -736,7 +740,7 @@ fn a_sum_that_overflows_names_its_trial_for_every_number_of_threads() {
     let basis = plant.costs_from(&settings, input);
     let mut data = plant.start(settings, basis);
     // Two trials fit into the sum, and the third one does not.
-    let expected = "policy \"x\", trial 3, plan of 2026-01-12: ";
+    let expected = "policy \"x\", trial 3, plan of 2026-01-05: ";
     data.settings.threads = Some(1);
     let text = run(&data, &NoRunWatch).unwrap_err().to_string();
     assert!(text.starts_with(expected), "{text}");
@@ -759,6 +763,10 @@ fn overflow() -> StartData {
     let plant = b.build(large);
     let mut settings = settings(8, &["small", "large"]);
     settings.trials = 8;
+    // The checks add up the planned units of all plans, so a trial has only one plan.
+    for policy in &mut settings.policies {
+        policy.replan_days = 8;
+    }
     let mut input = CostInput::default();
     input
         .unit_costs
@@ -814,7 +822,7 @@ fn a_panic_after_a_failed_trial_of_the_same_case_does_not_count() {
         let result = run(&data, &watch(&[5], held)).unwrap();
         let message = result.cases[1].outcome.as_ref().unwrap_err();
         assert!(
-            message.starts_with("trial 3, plan of 2026-01-12: "),
+            message.starts_with("trial 3, plan of 2026-01-05: "),
             "{message}"
         );
         assert_eq!(result.cases[0].trials().len(), 8);
