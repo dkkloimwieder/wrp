@@ -102,3 +102,62 @@ fn buying_early_changes_only_scheduled_dates() -> Result<(), PlanError> {
     assert_eq!(lot.release_date, day(5));
     Ok(())
 }
+
+const DATED: Netting = Netting::MrpDates {
+    combine_start: CombineStart::Fixed,
+};
+
+#[test]
+fn a_rework_job_cannot_supply_itself() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let x = b.item("x");
+    b.buy(&x, 1);
+    let job = b.work_order(&x, 5, 2, 4, Some(1));
+    b.work_order_input(&job, &x, 5, 2);
+    let mut s = b.build();
+    s.netting = DATED;
+    let result = plan(&s)?;
+    assert_eq!(result.requirements[0].uncovered_qty, Decimal::ZERO);
+    assert_eq!(result.planned_orders[0].quantity, Decimal::from(5));
+    Ok(())
+}
+
+#[test]
+fn only_a_hard_floor_makes_the_sale_wait() -> Result<(), PlanError> {
+    use mrp_core::SafetyStockPolicy::{Hard, Soft};
+    let mut b = SnapshotBuilder::default();
+    let x = b.item("x");
+    b.buy(&x, 1);
+    let stock = b.free_stock(&x, 5);
+    let po = b.po(&x, 3, 6);
+    b.sale(&x, 3, 2);
+    let mut s = b.build();
+    s.netting = DATED;
+    s.policies[0].safety_stock_qty = Decimal::from(5);
+    for (policy, key) in [(Soft, stock), (Hard, po)] {
+        s.policies[0].safety_stock_policy = policy;
+        let result = plan(&s)?;
+        assert!(result.planned_orders.is_empty());
+        assert_eq!(result.peggings[0].supply, key);
+        assert_eq!(result.peggings[0].late, policy == Hard);
+    }
+    Ok(())
+}
+
+#[test]
+fn stock_precedes_an_overdue_purchase() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let x = b.item("x");
+    b.buy(&x, 1);
+    let stock = b.free_stock(&x, 2);
+    let po = b.po(&x, 2, -1);
+    b.sale(&x, 2, 1);
+    let mut s = b.build();
+    s.netting = DATED;
+    assert_eq!(plan(&s)?.peggings[0].supply, stock);
+    // Hard floor takes the first supply in rule 2. Rule 5 gets only the other one.
+    s.policies[0].safety_stock_qty = Decimal::TWO;
+    s.policies[0].safety_stock_policy = mrp_core::SafetyStockPolicy::Hard;
+    assert_eq!(plan(&s)?.peggings[0].supply, po);
+    Ok(())
+}

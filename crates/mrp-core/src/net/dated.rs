@@ -362,8 +362,8 @@ pub(super) fn run(
                     let share = real.entry((id, n.day)).or_insert(Decimal::ZERO);
                     *share = add(*share, units)?;
                 }
-            } else {
-                // The protected units stay unpegged for the floor calculation.
+            } else if policy.safety_stock_policy == crate::SafetyStockPolicy::Hard {
+                // A soft floor gets what remains after real needs take the earliest supply.
                 reserved.push((key.clone(), units));
                 let s = pool.supplies.get_mut(key).ok_or_else(|| {
                     crate::error::internal_invariant("a queued supply has a balance")
@@ -372,11 +372,10 @@ pub(super) fn run(
             }
         }
         if n.units > Decimal::ZERO && replenish.is_some() {
-            let units = n.units.min(sub(allowed, group.units)?.max(Decimal::ZERO));
-            if units > Decimal::ZERO {
-                group.needs.push(Need { units, ..n });
-                group.units = add(group.units, units)?;
-            }
+            // No usable supply remains. A rework job can count in the total
+            // without being able to supply its own input.
+            group.units = add(group.units, n.units)?;
+            group.needs.push(n);
         }
     }
     if let Some(routes) = replenish {
