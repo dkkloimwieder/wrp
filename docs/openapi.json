@@ -4737,6 +4737,13 @@
               "null"
             ]
           },
+          "holding_cost_pct": {
+            "description": "Holding cost of one year in percent of the stock value, a decimal string from 0 to 1000. It changes no decision. The default is the system setting.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "max_extra_days": {
             "description": "Most calendar days after the counted days in which a trial waits for its open lines. The factory works on with the same plans, events and later sales. A trial ends as soon as each due line is shipped. 0 ends each trial with the last counted day. One value for all policies. Default 180.",
             "maximum": 366,
@@ -6744,6 +6751,13 @@
             "required": [],
             "type": [
               "object",
+              "null"
+            ]
+          },
+          "holding_cost_pct": {
+            "description": "Holding cost of one year in percent of the stock value, a decimal string from 0 to 1000. It changes no decision. The default is the system setting.",
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -18164,6 +18178,10 @@
               "null"
             ]
           },
+          "holding_cost_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
           "max_plan_rows": {
             "type": [
               "integer",
@@ -18184,6 +18202,7 @@
           "capacity_buffer_days",
           "capacity_limit_pct",
           "combine_days",
+          "holding_cost_pct",
           "max_plan_rows",
           "plan_capacity",
           "singleton_key",
@@ -33496,6 +33515,113 @@
         "summary": "Set the MRP defaults for capacity, the plan row limit and combined days."
       }
     },
+    "/api/setting/holding-cost": {
+      "put": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "holding_cost_pct": {
+                    "description": "Percent of the stock value for one year, from 0 to 1000 with at most 6 decimal places.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "holding_cost_pct"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "holding_cost_pct": {
+                      "description": "Percent of the stock value for one year, from 0 to 1000 with at most 6 decimal places.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "holding_cost_pct"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Set the holding cost for new simulations. MRP does not use it."
+      }
+    },
     "/api/setting/timezone": {
       "put": {
         "requestBody": {
@@ -38070,6 +38196,10 @@
                       },
                       "type": "array"
                     },
+                    "holding_cost_pct": {
+                      "description": "The present default of the start field with this name.",
+                      "type": "string"
+                    },
                     "presets": {
                       "description": "Choices for the complete start. A null means that the value follows another setting, for example the counted days.",
                       "items": {
@@ -38336,6 +38466,58 @@
                       },
                       "type": "array"
                     },
+                    "problems": {
+                      "description": "The rules of GET /api/simulation/{id}/item-check in the order of their weight.",
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "help": {
+                            "type": "string"
+                          },
+                          "label": {
+                            "type": "string"
+                          },
+                          "limit": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "unit": {
+                            "enum": [
+                              "percent",
+                              "factor",
+                              "orders",
+                              null
+                            ],
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "value": {
+                            "enum": [
+                              "too_little_stock",
+                              "supply_risk",
+                              "too_much_stock",
+                              "lot_size",
+                              "unstable_plan",
+                              "not_enough_data"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "help",
+                          "label",
+                          "limit",
+                          "unit",
+                          "value"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
                     "settings": {
                       "items": {
                         "oneOf": [
@@ -38585,7 +38767,9 @@
                   "required": [
                     "distributions",
                     "groups",
+                    "holding_cost_pct",
                     "presets",
+                    "problems",
                     "settings"
                   ],
                   "type": "object"
@@ -41599,6 +41783,666 @@
           }
         },
         "summary": "Cancel a simulation."
+      }
+    },
+    "/api/simulation/{id}/center-check": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Number of the policy. An unknown number gives 404.",
+            "in": "query",
+            "name": "policy",
+            "schema": {
+              "default": 1,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Number of the condition. An unknown number gives 404.",
+            "in": "query",
+            "name": "condition",
+            "schema": {
+              "default": 1,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "recorded": {
+                      "description": "False for a run from before these values. Then only the load and the open hours are known, and all other values are null.",
+                      "type": "boolean"
+                    },
+                    "trials": {
+                      "type": "integer"
+                    },
+                    "weeks": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "load_pct": {
+                            "additionalProperties": false,
+                            "description": "Setup and run hours in percent of the open hours. Null without open hours.",
+                            "properties": {
+                              "mean": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "p90": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "mean",
+                              "p90"
+                            ],
+                            "type": "object"
+                          },
+                          "open_hours": {
+                            "description": "Open hours of its stations in the counted days of the week.",
+                            "type": "string"
+                          },
+                          "stop_open_hours": {
+                            "additionalProperties": false,
+                            "description": "Open hours in which its stations were stopped.",
+                            "properties": {
+                              "mean": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "p90": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "mean",
+                              "p90"
+                            ],
+                            "type": "object"
+                          },
+                          "waiting_hours": {
+                            "additionalProperties": false,
+                            "description": "Open hours in which ready work waited while its station was busy or stopped, summed over the waiting operations. So it can be above the open hours.",
+                            "properties": {
+                              "mean": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "p90": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "mean",
+                              "p90"
+                            ],
+                            "type": "object"
+                          },
+                          "week": {
+                            "description": "The Monday of the week.",
+                            "format": "date",
+                            "type": "string"
+                          },
+                          "work_center_id": {
+                            "format": "uuid",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "load_pct",
+                          "open_hours",
+                          "stop_open_hours",
+                          "waiting_hours",
+                          "week",
+                          "work_center_id"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "work_centers": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "bottleneck": {
+                            "description": "True if the work center caused late days and ready work waited for it. High load alone is no bottleneck.",
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "late_days": {
+                            "description": "Late days that belong to the work center, mean of a trial.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "site": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "waiting_hours": {
+                            "description": "Sum of all weeks, mean of a trial.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "work_center": {
+                            "description": "Number in the present catalog. Null if the work center no longer exists.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "work_center_id": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "work_center_name": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "bottleneck",
+                          "late_days",
+                          "site",
+                          "waiting_hours",
+                          "work_center",
+                          "work_center_id",
+                          "work_center_name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "recorded",
+                    "trials",
+                    "weeks",
+                    "work_centers"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Read the work centers of a simulation by week, and the bottlenecks."
+      }
+    },
+    "/api/simulation/{id}/item-check": {
+      "get": {
+        "description": "One policy in one condition. The order is late days, then the value of the untouched stock, then the numbers of the item and the site. The rules and limits of the problems are in problems of GET /api/simulation/setting. Without problem and all, the answer has only items with a problem other than not_enough_data.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Number of the policy. An unknown number gives 404.",
+            "in": "query",
+            "name": "policy",
+            "schema": {
+              "default": 1,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Number of the condition. An unknown number gives 404.",
+            "in": "query",
+            "name": "condition",
+            "schema": {
+              "default": 1,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "item",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "site",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only items with this problem.",
+            "in": "query",
+            "name": "problem",
+            "schema": {
+              "enum": [
+                "too_little_stock",
+                "supply_risk",
+                "too_much_stock",
+                "lot_size",
+                "unstable_plan",
+                "not_enough_data"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Also items without a problem.",
+            "in": "query",
+            "name": "all",
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "days": {
+                      "type": "integer"
+                    },
+                    "holding_cost_pct": {
+                      "description": "Percent of the stock value for one year that the run stored.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "recorded": {
+                      "description": "False for a run from before these values. Its rows are empty, and this does not mean that no item has a problem.",
+                      "type": "boolean"
+                    },
+                    "rows": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "item": {
+                            "type": "string"
+                          },
+                          "item_id": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "item_name": {
+                            "type": "string"
+                          },
+                          "made": {
+                            "description": "Whether the site makes the item. Otherwise it buys it or gets it by transfer.",
+                            "type": "boolean"
+                          },
+                          "main_problem": {
+                            "enum": [
+                              "too_little_stock",
+                              "supply_risk",
+                              "too_much_stock",
+                              "lot_size",
+                              "unstable_plan",
+                              "not_enough_data",
+                              null
+                            ],
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "problems": {
+                            "items": {
+                              "enum": [
+                                "too_little_stock",
+                                "supply_risk",
+                                "too_much_stock",
+                                "lot_size",
+                                "unstable_plan",
+                                "not_enough_data"
+                              ],
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "reasons": {
+                            "items": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "late_days": {
+                                  "description": "Mean of a trial.",
+                                  "type": "string"
+                                },
+                                "late_lines": {
+                                  "description": "Mean of a trial.",
+                                  "type": "string"
+                                },
+                                "reason": {
+                                  "enum": [
+                                    "late_delivery",
+                                    "late_transfer",
+                                    "started_too_late"
+                                  ],
+                                  "type": "string"
+                                },
+                                "trials": {
+                                  "description": "Trials with such a line.",
+                                  "minimum": 0,
+                                  "type": "integer"
+                                },
+                                "vendor": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "vendor_id": {
+                                  "format": "uuid",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "late_days",
+                                "late_lines",
+                                "reason",
+                                "trials",
+                                "vendor",
+                                "vendor_id"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "site": {
+                            "type": "string"
+                          },
+                          "site_location_id": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "values": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "average_order_qty": {
+                                "description": "Units of one order. Null without an order.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "delaying_deliveries_total": {
+                                "description": "Those of them that delayed a sale.",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "holding_cost": {
+                                "description": "Holding cost of this stock for the counted days. A year has 365 days.",
+                                "type": "string"
+                              },
+                              "late_days": {
+                                "description": "Late days of sales that belong to this item, mean of a trial.",
+                                "type": "string"
+                              },
+                              "late_deliveries_total": {
+                                "description": "Late purchases and transfers with a promised date on a counted day, in all trials.",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "orders": {
+                                "description": "Orders that became real on a counted day, mean of a trial.",
+                                "type": "string"
+                              },
+                              "orders_total": {
+                                "description": "The same orders of all trials.",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "plan_change_pct": {
+                                "description": "Units with a receipt in the next 28 days that changed from one plan to the next, in percent of the planned units. An order that becomes real is no change. Do not compare policies with other replan_days. Null without planned units.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "setup_cost": {
+                                "description": "Cost of these hours at the rates of the work centers.",
+                                "type": "string"
+                              },
+                              "setup_hours": {
+                                "description": "Setup of the operations that started on a counted day, mean of a trial.",
+                                "type": "string"
+                              },
+                              "stock_qty": {
+                                "description": "Average usable stock in units.",
+                                "type": "string"
+                              },
+                              "stock_value": {
+                                "description": "Its value at estimated cost.",
+                                "type": "string"
+                              },
+                              "untouched_qty": {
+                                "description": "The lowest stock of each trial, then the value at 10 percent of the trials.",
+                                "type": "string"
+                              },
+                              "untouched_value": {
+                                "description": "Its value at estimated cost.",
+                                "type": "string"
+                              },
+                              "waiting_days": {
+                                "description": "Dates on which work, a transfer or a sale waited for the item, mean of a trial.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "average_order_qty",
+                              "delaying_deliveries_total",
+                              "holding_cost",
+                              "late_days",
+                              "late_deliveries_total",
+                              "orders",
+                              "orders_total",
+                              "plan_change_pct",
+                              "setup_cost",
+                              "setup_hours",
+                              "stock_qty",
+                              "stock_value",
+                              "untouched_qty",
+                              "untouched_value",
+                              "waiting_days"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "item",
+                          "item_id",
+                          "item_name",
+                          "made",
+                          "main_problem",
+                          "problems",
+                          "reasons",
+                          "site",
+                          "site_location_id",
+                          "values"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "total": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "trials": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "days",
+                    "holding_cost_pct",
+                    "recorded",
+                    "rows",
+                    "total",
+                    "trials"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "List the items of a simulation that need a check."
       }
     },
     "/api/simulation/{id}/metric": {

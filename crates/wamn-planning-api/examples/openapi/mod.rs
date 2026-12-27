@@ -441,24 +441,6 @@ fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
                 "The late days that no step has. Each entry has reason (no_free_hours or started_too_late), late_days, item_id, site_location_id and work_center_id. All late_days of steps and rest together are the late_days of the line.",
             ),
         ],
-        "sim_item_check" => &[
-            ("condition_number", CONDITION),
-            (
-                "stock_qty",
-                "Average usable stock, the mean of the trials. GET /api/simulation/{id}/item-check has the values and the problems that come from this table.",
-            ),
-            (
-                "orders",
-                "Orders that became real on a counted day. This and the numbers after it are sums over all trials.",
-            ),
-        ],
-        "sim_center_week" => &[
-            ("condition_number", CONDITION),
-            (
-                "waiting_seconds",
-                "Open seconds in which ready work waited while its station was busy or stopped, one element for each trial. A week without a wait and a stop has no row.",
-            ),
-        ],
         "sched_exception_message" => &[(
             "sched_transfer_id",
             "The transfer that the message is about. The order, operation, resource and group are then null.",
