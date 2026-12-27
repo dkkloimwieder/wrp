@@ -528,3 +528,30 @@ fn a_second_look_at_the_same_plan_finds_nothing() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn a_canceled_order_frees_part_of_a_shared_day() -> TestResult {
+    use sim_core::fixture::changes::Reason;
+    let mut plant = PlantSpec::new("shared", 14);
+    plant.station("machine", "main");
+    plant.make("gate", "main", 1, &[("machine", 4)], &[]);
+    plant.make("pump", "main", 1, &[("machine", 8)], &[]);
+    plant.sale("pump", 1, 10);
+    plant.sale("gate", 1, 10);
+    let first = |plant: &PlantSpec| -> TestResult<PlanView> {
+        let mut inputs = plant.inputs()?;
+        daily(0).set(&mut inputs);
+        Ok(follow(&inputs, &plant.sale_names())?.days.remove(0).view)
+    };
+    let before = first(&plant)?;
+    plant.sales.pop();
+    let after = first(&plant)?;
+    let found = changes(&before, &after, &Progress::default());
+    let change = found
+        .iter()
+        .find(|c| c.place.0 == "pump" && c.field == Field::Release)
+        .ok_or("missing pump release")?;
+    assert_eq!(change.reason, Reason::OtherOrder, "{change}");
+    assert!(change.detail.contains("gate"));
+    Ok(())
+}

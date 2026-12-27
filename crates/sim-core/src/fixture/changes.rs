@@ -793,7 +793,7 @@ impl<'a> Check<'a> {
                     main.needed + others.iter().map(|order| order.needed).sum::<Decimal>()
                 };
                 let needed = (total(old, joined), total(new, split));
-                self.add(old, field, value, new_quantity(old, new, needed));
+                self.add(old, field, value, new_quantity(old, new, needed, field));
             }
             let why = self.moves.get(new.id.as_str()).cloned();
             if (old.order_type, &old.source) != (new.order_type, &new.source) {
@@ -918,6 +918,17 @@ impl<'a> Check<'a> {
                     let text = minutes(order, (a, b), slot);
                     return Some(Why::linked(Reason::OtherOrder, text, order));
                 }
+            }
+            // A lot can gain seconds on a day it already shared with an
+            // order that no longer works there. The second plan cannot name it.
+            if own > 0
+                && let Some((_, order)) = self.giver(&[slot], |_| true)
+            {
+                let text = minutes(order, (seconds(order, slot), 0), slot);
+                return Some(Why {
+                    link: self.partners.get(order.id.as_str()).copied(),
+                    ..Why::new(Reason::OtherOrder, text)
+                });
             }
         }
         None
@@ -1093,7 +1104,12 @@ fn is_smaller(field: Field, old: &OrderView, new: &OrderView) -> bool {
     }
 }
 
-fn new_quantity<'a>(old: &OrderView, new: &OrderView, needed: (Decimal, Decimal)) -> Why<'a> {
+fn new_quantity<'a>(
+    old: &OrderView,
+    new: &OrderView,
+    needed: (Decimal, Decimal),
+    field: Field,
+) -> Why<'a> {
     let list = |rows: Vec<&Arc<str>>| {
         let rows: Vec<_> = rows.into_iter().map(|need| &**need).collect();
         rows.join(", ")
@@ -1109,6 +1125,14 @@ fn new_quantity<'a>(old: &OrderView, new: &OrderView, needed: (Decimal, Decimal)
     } else if needed.0 != needed.1 {
         let text = format!("the needs took {} and now take {}", needed.0, needed.1);
         Why::new(Reason::Units, text)
+    } else if matches!(field, Field::Split | Field::Joined)
+        && let (Some(a), Some(b)) = (old.group_need, new.group_need)
+        && a != b
+    {
+        Why::new(
+            Reason::Group,
+            format!("the first need of its group was {a} and is now {b}"),
+        )
     } else {
         Why::new(Reason::Unknown, "the needs are the same")
     }
