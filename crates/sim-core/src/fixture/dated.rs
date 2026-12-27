@@ -17,6 +17,12 @@ pub struct Difference {
     pub mrp: usize,
     /// Different scheduled dates for otherwise identical orders.
     pub scheduled: usize,
+    /// Sum of the larger absolute shift of release or receipt per moved lot.
+    pub days: i64,
+    /// Largest such shift in days.
+    pub largest: i64,
+    /// Pools with different quantities, source sets, split sizes or MRP date pairs.
+    pub changed: [usize; 4],
     /// The two plans, with a star next to each unmatched row.
     pub table: String,
 }
@@ -130,11 +136,11 @@ pub fn table(before: Plan<'_>, after: Plan<'_>, node: &PoolNodeKey) -> String {
     let a = rows(before, node);
     let b = rows(after, node);
     let mut out = format!("{node:?}\n");
-    for (date, these, other) in [
-        (before.0.snapshot_date, &a, &b),
-        (after.0.snapshot_date, &b, &a),
-    ] {
-        let _ = writeln!(out, "{date}");
+    for (snapshot, these, other) in [(before.0, &a, &b), (after.0, &b, &a)] {
+        let _ = writeln!(out, "{}", snapshot.snapshot_date);
+        if let Ok(text) = mrp_core::fixture::day_table(snapshot, node) {
+            out.push_str(&text);
+        }
         for line in these {
             let mark = if other.contains(line) { " " } else { "*" };
             let _ = writeln!(out, "{mark} {line}");
@@ -174,6 +180,37 @@ pub fn compare(
         })
     });
     for node in nodes {
+        // Strip released members before comparing the remaining groups.
+        let shape = |r: &PlanningResult, prior: bool| {
+            let mut groups = BTreeMap::<_, usize>::new();
+            let mut dates = Vec::new();
+            let mut sources = Vec::new();
+            let mut units = Vec::new();
+            for o in r.planned_orders.iter().filter(|o| &o.node == node) {
+                if prior && progress.released.contains_key(&format!("PLAN-{}", o.id.0)) {
+                    continue;
+                }
+                sources.push(o.item_source_id.clone());
+                units.push(o.quantity);
+                dates.push((o.mrp_start_date, o.mrp_due_date));
+                *groups
+                    .entry(o.id.0 - u64::from(o.split_index - 1))
+                    .or_default() += 1;
+            }
+            let mut groups: Vec<_> = groups.into_values().collect();
+            groups.sort();
+            units.sort();
+            sources.sort();
+            sources.dedup();
+            dates.sort();
+            (units, sources, groups, dates)
+        };
+        let a = shape(before.1, true);
+        let b = shape(after.1, false);
+        let different = [a.0 != b.0, a.1 != b.1, a.2 != b.2, a.3 != b.3];
+        for (sum, change) in diff.changed.iter_mut().zip(different) {
+            *sum += usize::from(change);
+        }
         let old = orders(before, node, Some(progress));
         let mut new = orders(after, node, None);
         let mut removed = 0;
@@ -181,14 +218,26 @@ pub fn compare(
         let mut moved = 0;
         for (key, dates) in old {
             let mut next = new.remove(&key).unwrap_or_default();
-            let mut missing = 0;
+            let mut missing = Vec::new();
             for d in dates {
                 if let Some(i) = next.iter().position(|v| *v == d) {
                     next.swap_remove(i);
                 } else {
-                    missing += 1
+                    missing.push(d);
                 }
             }
+            missing.sort();
+            next.sort();
+            for (a, b) in missing.iter().zip(&next) {
+                let shift = |x: Option<NaiveDate>, y| {
+                    x.zip(y)
+                        .map_or(0, |(a, b): (NaiveDate, NaiveDate)| (a - b).num_days().abs())
+                };
+                let days = shift(a.0, b.0).max(shift(a.1, b.1));
+                diff.days += days;
+                diff.largest = diff.largest.max(days);
+            }
+            let missing = missing.len();
             let changes = missing.min(next.len());
             moved += changes;
             removed += missing - changes;
@@ -197,7 +246,9 @@ pub fn compare(
         added += new.values().map(Vec::len).sum::<usize>();
         diff.mrp += removed.max(added);
         diff.scheduled += moved;
-        if diff.table.is_empty() && (added + removed + moved > 0 || bad == Some(node)) {
+        if diff.table.is_empty()
+            && (added + removed + moved > 0 || different.contains(&true) || bad == Some(node))
+        {
             diff.table = table(before, after, node);
         }
     }

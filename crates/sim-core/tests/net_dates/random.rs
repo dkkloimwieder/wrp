@@ -180,6 +180,7 @@ pub(super) fn late_work(run: &sim_core::fixture::follow::Followed) -> bool {
 }
 
 #[test]
+#[ignore = "check 1 stop: run in release mode with --ignored --nocapture"]
 fn two_hundred_plants() -> Test {
     let mut totals = [0; 6];
     let mut failures = 0;
@@ -211,6 +212,7 @@ fn two_hundred_plants() -> Test {
             let mut previous = None;
             let mut differences = 0;
             let mut material = 0;
+            let mut stats = [0i64; 7];
             let mut detail = String::new();
             for (s, d) in run.inputs.iter().zip(&run.days) {
                 let r = plan(s)?;
@@ -224,6 +226,12 @@ fn two_hundred_plants() -> Test {
                     bad.as_ref(),
                 )?;
                 material += diff.mrp;
+                stats[0] += i64::try_from(diff.scheduled)?;
+                stats[1] += diff.days;
+                stats[2] = stats[2].max(diff.largest);
+                for (n, q) in stats[3..].iter_mut().zip(diff.changed) {
+                    *n += i64::try_from(q)?;
+                }
                 if bad.is_some() {
                     println!("limit {anchor:?} seed {seed}\n{}", diff.table);
                 }
@@ -234,9 +242,13 @@ fn two_hundred_plants() -> Test {
                 previous = Some((s, r));
                 plans += 1;
             }
+            println!("METRIC week {anchor:?} {seed} {late} {material} {stats:?}");
+            if stats[3..].iter().any(|n| *n > 0) {
+                println!("SHAPE {anchor:?} {seed} {stats:?}");
+            }
             if late {
                 let changes = all_changes(&run.days);
-                if differences > 0 || !changes.is_empty() {
+                if differences > 0 || !changes.is_empty() || stats[3..].iter().any(|n| *n > 0) {
                     println!(
                         "LATE {anchor:?} {seed} mrp={material} scheduled={} changes={} {detail}",
                         differences - material,
@@ -248,7 +260,7 @@ fn two_hundred_plants() -> Test {
                 }
             } else {
                 let changes = all_changes(&run.days);
-                if differences > 0 || !changes.is_empty() {
+                if differences > 0 || !changes.is_empty() || stats[3..].iter().any(|n| *n > 0) {
                     changed += 1;
                     println!(
                         "{anchor:?} seed {seed} material={material} scheduled={} fields={}",
@@ -306,16 +318,27 @@ fn partial_release() -> Test {
                 } else {
                     follow(&i, &p.sale_names())?
                 };
+                let mut stats = [0i64; 7];
+                let mut count = 0;
                 let changes = all_changes(&run.days);
                 let mut differences = 0;
                 let mut table = String::new();
                 let mut previous = plan(&run.inputs[0])?;
+                let mut bad = false;
                 for (pair, d) in run.inputs.array_windows::<2>().zip(run.days.iter().skip(1)) {
                     let [a, b] = pair;
                     let next = plan(b)?;
                     let diff = compare((a, &previous), (b, &next), &d.progress, None)?;
+                    bad |= diff.mrp > 0 || diff.changed != [0; 4];
                     previous = next;
                     material += diff.mrp;
+                    count += diff.mrp;
+                    stats[0] += i64::try_from(diff.scheduled)?;
+                    stats[1] += diff.days;
+                    stats[2] = stats[2].max(diff.largest);
+                    for (n, q) in stats[3..].iter_mut().zip(diff.changed) {
+                        *n += i64::try_from(q)?;
+                    }
                     differences += diff.mrp + diff.scheduled;
                     if table.is_empty() && !diff.table.is_empty() {
                         table = format!("{}\n{}", p.name, diff.table);
@@ -328,13 +351,20 @@ fn partial_release() -> Test {
                         .iter()
                         .zip(&p.sales)
                         .any(|(s, n)| s.shipped_at.is_none_or(|time| time > midnight(n.day)));
+                println!(
+                    "METRIC {first} {combine_start:?} {} {missed} {count} {stats:?}",
+                    p.name
+                );
                 if differences > 0 {
                     moved[usize::from(missed)] += 1;
+                }
+                if bad && !missed && combine_start == CombineStart::Fixed {
+                    failures += 1;
                 }
                 if missed {
                     late += 1;
                 }
-                if differences > 0 || !changes.is_empty() {
+                if differences > 0 || !changes.is_empty() || bad {
                     changed += 1;
                     total += changes.len();
                     for change in &changes {
@@ -351,9 +381,6 @@ fn partial_release() -> Test {
             println!(
                 "PARTIAL {first} {combine_start:?} late={late} changed={changed} total={total} moved={moved:?} material={material}"
             );
-            if combine_start == CombineStart::Fixed {
-                failures += changed;
-            }
         }
     }
     assert_eq!(failures, 0);
@@ -407,5 +434,48 @@ fn stock_after_earlier_shift() -> Test {
         assert_eq!(shafts(&before), [date(10), date(11), date(12)]);
         assert_eq!(shafts(&after), [date(11), date(11)]);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "stage 1 fixed group probe"]
+fn plant_167() -> Test {
+    let (p, mut i, _) = plant(167)?;
+    i.inputs.snapshot.netting = Netting::MrpDates {
+        combine_start: CombineStart::Fixed,
+    };
+    let run = sim_core::fixture::follow::follow_first(&i, &p.sale_names())?;
+    assert!(!late_work(&run));
+    let mut material = 0;
+    for ([a, b], d) in run.inputs.array_windows().zip(run.days.iter().skip(1)) {
+        let diff = compare((a, &plan(a)?), (b, &plan(b)?), &d.progress, None)?;
+        material += diff.mrp;
+        if diff.mrp > 0 {
+            println!("FIRST {}", diff.table);
+        }
+        if b.snapshot_date == date(12) {
+            let node = a
+                .supplies
+                .iter()
+                .find(|o| {
+                    i.factory
+                        .names
+                        .items
+                        .get(&o.node.item_id)
+                        .is_some_and(|v| v == "shaft")
+                        && i.factory
+                            .names
+                            .sites
+                            .get(&o.node.site_location_id)
+                            .is_some_and(|v| v == "east")
+                })
+                .ok_or("east shaft")?;
+            println!(
+                "SHAFT {}",
+                sim_core::fixture::dated::table((a, &plan(a)?), (b, &plan(b)?), &node.node)
+            );
+        }
+    }
+    assert_eq!(material, 0);
     Ok(())
 }

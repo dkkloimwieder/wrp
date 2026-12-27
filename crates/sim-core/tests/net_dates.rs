@@ -107,6 +107,7 @@ fn daily_release_week() -> Result<(), Box<dyn std::error::Error>> {
                     bad.as_ref(),
                 )?;
                 mrp += diff.mrp;
+                assert_eq!(diff.changed, [0; 4], "{}", diff.table);
                 scheduled += diff.scheduled;
                 if !diff.table.is_empty() && first.is_none() {
                     first = Some(diff.table);
