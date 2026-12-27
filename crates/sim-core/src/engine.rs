@@ -44,6 +44,7 @@ use crate::events::{
     StationStops, TransferKey, VendorDelay, VendorOutages,
 };
 use crate::ids::{JobId, NeedKey, PurchaseId, SaleId, SupplyKey, TransferId, WorkRef};
+use crate::item_check::OrderBook;
 use crate::late_days::LateLine;
 use crate::random::Trial;
 use crate::release::ReleaseRule;
@@ -738,6 +739,8 @@ pub fn simulate(
     Ok(Ended {
         late_lines: engine.late_lines(end_at, last_date)?,
         waits: engine.waits,
+        orders: engine.orders,
+        end_at,
         world: engine.world,
         ended_early,
     })
@@ -750,6 +753,10 @@ pub struct Ended {
     pub world: World,
     /// What each order and each sale waited for, also in the extra days.
     pub waits: Waits,
+    /// The real orders and the changes between the plans.
+    pub orders: OrderBook,
+    /// End of the last second.
+    pub end_at: SchedTime,
     /// Each late or open sales line of the counted days with its path, by line.
     pub late_lines: Vec<LateLine>,
     /// Absent if the trial shipped every counted sale or used all extra days.
@@ -883,6 +890,7 @@ struct Engine<'a, P> {
     dispatches: BTreeMap<TransferId, ScheduledDispatch>,
     // No decision reads these records.
     waits: Waits,
+    orders: OrderBook,
     // Set before the walk over the late sales.
     trial_end: SchedTime,
 }
@@ -992,6 +1000,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             plan_events,
             schedules: schedules.into_iter().collect(),
             waits: Waits::new(&world),
+            orders: OrderBook::new(&world),
             trial_end: end_at,
             world,
             planner,
@@ -1047,6 +1056,9 @@ impl<'a, P: Planner> Engine<'a, P> {
                         PlanEvent::PlacePurchase(lot) => {
                             let today = self.clock.date_at(now)?;
                             let id = self.observer.place_purchase(&mut self.world, lot, today)?;
+                            let row = &self.world.purchases()[&id];
+                            self.orders
+                                .add(&row.node, Some(today), row.receipt_date, row.quantity);
                             self.expect_purchase(now, id)?;
                         }
                     }
@@ -1167,6 +1179,8 @@ impl<'a, P: Planner> Engine<'a, P> {
         let plan = self.planner.plan(date, now, &self.world)?;
         self.world.apply_plan(plan)?;
         self.waits.planned();
+        self.orders
+            .planned(date, self.world.lots(), &self.counted)?;
         self.observer.planned(&self.world);
         self.plan_events
             .retain(|(_, event)| !matches!(event, PlanEvent::PlacePurchase(_)));
@@ -1182,6 +1196,9 @@ impl<'a, P: Planner> Engine<'a, P> {
         for lot in releases.transfers {
             if self.world.can_order(lot) {
                 let id = self.observer.order_transfer(&mut self.world, lot)?;
+                let row = &self.world.ordered()[&id];
+                self.orders
+                    .add(&row.node, Some(date), row.receipt_date, row.quantity);
                 let needs = self.world.assignments().of_transfer(id);
                 let keys = needs.iter().map(|(key, _)| *key);
                 self.waits.rename(keys, &self.world);
@@ -1595,6 +1612,7 @@ impl<'a, P: Planner> Engine<'a, P> {
                 .insert((run.end_at, Event::OperationEnds(job, operation)));
             self.world.change_run(job, operation, run);
         }
+        self.waits.stops.push((id.clone(), stop));
         self.observer
             .stop_station(&mut self.world, id, stop.end_at)?;
         self.events.insert((stop.end_at, Event::RepairEnds(index)));
@@ -1976,6 +1994,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             ended_at: None,
             units: step.remaining_qty,
             normal_s,
+            setup_s: run.setup_s,
         });
     }
 
@@ -1983,16 +2002,18 @@ impl<'a, P: Planner> Engine<'a, P> {
     fn record_open_work(&mut self, now: SchedTime) -> Result<(), SimError> {
         let world = &self.world;
         let assignments = world.assignments();
-        let wait = |reason| OpenWait {
+        let wait = |reason, since| OpenWait {
             reason,
             part: None,
             order: None,
+            since,
+            station: None,
         };
-        let part = |needs: &[_]| {
+        let part = |needs: &[_], since| {
             missing_part(world, needs).map(|(node, order)| OpenWait {
-                reason: WaitReason::Part,
                 part: Some(node),
                 order,
+                ..wait(WaitReason::Part, since)
             })
         };
         let mut open = BTreeMap::new();
@@ -2001,27 +2022,38 @@ impl<'a, P: Planner> Engine<'a, P> {
                 continue;
             };
             let work = WorkRef::Job(*id);
-            let found = match part(&world.parts(work, next, self.scope)) {
+            let released_at = self.waits.jobs[id].released_at;
+            let previous_at = self.after_predecessor(work, next)?;
+            let since = previous_at.map_or(now, |at| at.max(released_at));
+            let parts = world.parts(work, next, self.scope);
+            let mut found = match part(&parts, since) {
                 Some(found) => found,
-                None => match self.after_predecessor(work, next)? {
-                    Some(at) if at <= now => wait(WaitReason::Station),
-                    _ => wait(WaitReason::PreviousOperation),
-                },
+                None if previous_at.is_some_and(|at| at <= now) => {
+                    let last = self.waits.newest(world, &parts)?;
+                    let since = last.map_or(since, |goods| goods.usable_at.max(since));
+                    wait(WaitReason::Station, since)
+                }
+                None => wait(WaitReason::PreviousOperation, since),
             };
+            if let Some(Place::Station(index)) = self.places.get(&(work, next)) {
+                found.station = Some((self.stations[*index].id.clone(), next));
+            }
             open.insert(Waiting::Job(*id), found);
         }
-        for id in world.ordered().keys() {
-            let found = part(&assignments.of_transfer(*id));
-            let found = found.unwrap_or_else(|| wait(WaitReason::ReleaseDate));
+        for (id, row) in world.ordered() {
+            let since = self.clock.midnight(row.release_date);
+            let found = part(&assignments.of_transfer(*id), since);
+            let found = found.unwrap_or_else(|| wait(WaitReason::ReleaseDate, since));
             open.insert(Waiting::Transfer(*id), found);
         }
         let today = self.clock.date_at(now)?;
         for (index, sale) in world.sales().iter().enumerate() {
             if sale.shipped_at.is_none() && sale.order.need_date < today {
                 let id = SaleId(index);
+                let since = self.clock.midnight(sale.order.need_date);
                 // Without a missing part, no plan knows the sale.
-                let found = part(&assignments.of_sale(id));
-                let found = found.unwrap_or_else(|| wait(WaitReason::ReleaseDate));
+                let found = part(&assignments.of_sale(id), since);
+                let found = found.unwrap_or_else(|| wait(WaitReason::ReleaseDate, since));
                 open.insert(Waiting::Sale(id), found);
             }
         }
@@ -2175,6 +2207,10 @@ impl<'a, P: Planner> Engine<'a, P> {
         let delay = delay.and_then(|lot| lot.capacity_delay.clone());
         let id = self.observer.create_job(&mut self.world, lot)?;
         self.waits.add_job(&self.world, id, released_at, delay);
+        let today = self.clock.date_at(now)?;
+        let row = &self.world.jobs()[&id];
+        self.orders
+            .add(&row.node, Some(today), row.receipt_date, row.quantity);
         for operation in 0..self.world.jobs()[&id].operations.len() {
             if let Some(place) = self.places.remove(&(WorkRef::Planned(lot), operation)) {
                 self.places.insert((WorkRef::Job(id), operation), place);

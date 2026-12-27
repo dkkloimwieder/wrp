@@ -484,6 +484,7 @@ impl<P: Planner> Engine<'_, P> {
             ended_at: None,
             units: job.units(),
             normal_s: 0,
+            setup_s: 0,
         });
         Ok(self.job_steps(path, id, &rows, Some(end_at)))
     }

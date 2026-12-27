@@ -18,6 +18,7 @@ use serde::Serialize;
 use crate::basis::{CostBasis, Period, Place, WorkCenter, per, plus, times};
 use crate::calendar::SimClock;
 use crate::input::Case;
+use crate::item_check::{CenterWeekRow, ItemCheckRow};
 use crate::late_days::{LateLineRow, LateReasonRow};
 use crate::result::round_stored;
 use crate::settings::{FaultCode, SettingFault};
@@ -71,6 +72,10 @@ pub struct Charts {
     pub item_stock: Vec<StockRow>,
     /// One row for each case and work center.
     pub centers: Vec<CenterRow>,
+    /// One row for each case, item and site with stock, an order or a wait.
+    pub item_checks: Vec<ItemCheckRow>,
+    /// One row for each case, work center and week with waiting work or a stop.
+    pub center_weeks: Vec<CenterWeekRow>,
     /// Late days of each case by reason and place.
     pub late_reasons: Vec<LateReasonRow>,
     /// The worst trial of each case and late sales line. Empty if the charts have no lines.
@@ -292,6 +297,8 @@ pub struct TrialCharts {
     pub centers: Vec<CenterValues>,
     /// One entry for each vendor.
     pub vendors: Vec<VendorValues>,
+    /// Lowest usable units of each item and site in the counted days.
+    pub lowest_stock: Vec<Decimal>,
 }
 
 /// Purchases from one vendor in one trial. The names are those of [VendorRow].
@@ -633,6 +640,8 @@ impl ChartPlan {
             lines,
             item_stock: item_stock.collect(),
             centers: centers.collect(),
+            item_checks: Vec::new(),
+            center_weeks: Vec::new(),
             late_reasons: Vec::new(),
             late_lines: Vec::new(),
             vendors: vendors.collect(),
@@ -839,6 +848,8 @@ impl Charts {
         self.lines.append(&mut other.lines);
         self.item_stock.append(&mut other.item_stock);
         self.centers.append(&mut other.centers);
+        self.item_checks.append(&mut other.item_checks);
+        self.center_weeks.append(&mut other.center_weeks);
         self.late_reasons.append(&mut other.late_reasons);
         self.late_lines.append(&mut other.late_lines);
         self.vendors.append(&mut other.vendors);
@@ -905,6 +916,8 @@ pub(crate) struct Recorder<'a> {
     items: Vec<Cursor>,
     // The days of one place after those of the other.
     stock: Vec<StockValues>,
+    // The lowest units of each place. Absent before the counted days.
+    lowest: Vec<Option<Decimal>>,
     // The days of one work center of the basis after those of the other.
     centers: Vec<CenterValues>,
     sites: Vec<SiteTrack>,
@@ -923,6 +936,7 @@ impl<'a> Recorder<'a> {
             plan,
             items: vec![Cursor::START; places],
             stock: vec![StockValues::default(); places * plan.days.len()],
+            lowest: vec![None; places],
             centers: vec![CenterValues::default(); centers * plan.days.len()],
             sites: plan.sites.iter().map(site).collect(),
         }
@@ -951,7 +965,9 @@ impl<'a> Recorder<'a> {
         let days = self.plan.days.len();
         let days = &mut self.stock[place * days..][..days];
         let from = self.plan.period.counted_from();
+        let lowest = &mut self.lowest[place];
         self.items[place].move_to(now, from, &self.plan.day_ends, |day, seconds| {
+            *lowest = Some(lowest.map_or(units, |known| known.min(units)));
             let day = &mut days[day];
             if units.is_zero() {
                 day.empty_seconds += seconds;
@@ -1117,6 +1133,11 @@ impl<'a> Recorder<'a> {
             item_stock: self.stock,
             centers: self.centers,
             vendors: Vec::new(),
+            lowest_stock: self
+                .lowest
+                .into_iter()
+                .map(Option::unwrap_or_default)
+                .collect(),
         })
     }
 }

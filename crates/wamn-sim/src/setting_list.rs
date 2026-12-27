@@ -2,6 +2,7 @@
 
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use sim_core::problems::PROBLEMS;
 use sim_core::registry::{DISTRIBUTIONS, DefaultValue, EVENTS, Place, SETTINGS, Setting};
 use sim_core::settings::{DEFAULT_DAYS, GeneratedOrders, GeneratedStock, ItemGroup, StartPreset};
 use sqlx::PgPool;
@@ -42,8 +43,9 @@ fn preset(preset: StartPreset) -> Value {
 ///
 /// Returns an error for a database failure.
 pub async fn setting_list(pool: &PgPool) -> Result<Value, Error> {
-    let system: (bool, Decimal, i32, Option<i32>) = sqlx::query_as(
-        "SELECT plan_capacity, capacity_limit_pct, capacity_buffer_days, combine_days
+    let system: (bool, Decimal, i32, Option<i32>, Decimal) = sqlx::query_as(
+        "SELECT plan_capacity, capacity_limit_pct, capacity_buffer_days, combine_days,
+                holding_cost_pct
          FROM system_setting WHERE singleton_key",
     )
     .fetch_one(pool)
@@ -54,7 +56,7 @@ pub async fn setting_list(pool: &PgPool) -> Result<Value, Error> {
     .fetch_all(pool)
     .await?;
     let sites = catalog::sites(&mut *pool.acquire().await?, None, None).await?;
-    let (plan_capacity, limit, buffer, combine_days) = system;
+    let (plan_capacity, limit, buffer, combine_days, holding_cost_pct) = system;
     let default = |setting: &Setting| match setting.default {
         DefaultValue::Stored => Value::Null,
         DefaultValue::Whole(number) => json!(number),
@@ -92,6 +94,9 @@ pub async fn setting_list(pool: &PgPool) -> Result<Value, Error> {
         "groups": groups.collect::<Vec<_>>(),
         "distributions": DISTRIBUTIONS,
         "presets": StartPreset::ALL.map(preset),
+        // The default of the start field holding_cost_pct.
+        "holding_cost_pct": holding_cost_pct.normalize().to_string(),
+        "problems": PROBLEMS,
         "settings": settings
     }))
 }

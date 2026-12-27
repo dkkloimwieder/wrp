@@ -51,4 +51,6 @@ pub(crate) const SIMULATION_RESULTS: &[&str] = &[
     "sim_item_cost",
     "sim_late_reason",
     "sim_late_line",
+    "sim_item_check",
+    "sim_center_week",
 ];

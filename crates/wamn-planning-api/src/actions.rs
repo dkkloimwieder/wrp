@@ -221,6 +221,30 @@ pub(crate) async fn capacity(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct HoldingCost {
+    holding_cost_pct: String,
+}
+
+/// Sets the default of the holding cost for new simulations.
+pub(crate) async fn holding_cost(
+    State(pool): State<PgPool>,
+    JsonBody(input): JsonBody<HoldingCost>,
+) -> Response {
+    let limits = Decimal::ZERO..=Decimal::ONE_THOUSAND;
+    let pct = decimal_string(&input.holding_cost_pct).map(|pct| pct.normalize());
+    let pct = pct.filter(|pct| limits.contains(pct) && pct.scale() <= 6);
+    let pct = pct.ok_or_else(|| {
+        invalid("holding_cost_pct must be a decimal string from 0 to 1000 with at most 6 decimal places.")
+    })?;
+    sqlx::query("UPDATE system_setting SET holding_cost_pct = $1 WHERE singleton_key")
+        .bind(pct)
+        .execute(&pool)
+        .await?;
+    Ok(Json(json!({"holding_cost_pct": pct.to_string()})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Mrp {
     snapshot_at: Option<DateTime<Utc>>,
     horizon_days: Option<i64>,

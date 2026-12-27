@@ -704,6 +704,8 @@ fn validate_charts(result: &SimulationResult) -> Result<(), String> {
         item_stock,
         centers,
         // The runner makes them from the lines of the completed cases.
+        item_checks: _,
+        center_weeks: _,
         late_reasons: _,
         late_lines: _,
         vendors,

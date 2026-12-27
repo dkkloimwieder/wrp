@@ -21,6 +21,8 @@ const SIMULATIONS: &[&str] = &[
     "sim_center_daily",
     "sim_late_reason",
     "sim_late_line",
+    "sim_item_check",
+    "sim_center_week",
     "sim_vendor_result",
 ];
 

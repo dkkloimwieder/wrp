@@ -16,17 +16,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chrono::NaiveDate;
+use rust_decimal::Decimal;
 
+use crate::basis::{per, plus};
 use crate::charts::{ChartPlan, Charts};
 use crate::engine::{EarlyEnd, RandomEvents, TrialPlan, simulate};
 use crate::input::{Case, CaseStart, StartData};
+use crate::item_check::{CheckSums, TrialCheck, TrialRecords};
 use crate::late_days::{LateLine, LateSums};
 use crate::ledger::{ItemSums, Ledger, TrialResult};
 use crate::planner::{PlanWatch, PolicyPlanner, Stage};
 use crate::random::Trial;
 use crate::release::ReleaseRule;
 use crate::report::case_name;
-use crate::result::{CaseTrials, SimulationResult, TrialValues};
+use crate::result::{CaseTrials, SimulationResult, TrialValues, round_stored};
 use crate::settings::{RunSettings, VendorChoice};
 use crate::vendors::sold_items;
 use crate::world::World;
@@ -162,6 +165,7 @@ struct Results {
     // Has a place for each trial from the start.
     charts: Charts,
     late: LateSums,
+    checks: CheckSums,
     // Number of trials with an early end, and the earliest one.
     ended_early: usize,
     earliest: Option<(usize, EarlyEnd)>,
@@ -199,7 +203,10 @@ impl Results {
         trial: usize,
         result: TrialResult,
         late: Vec<LateLine>,
+        (check, trials): (TrialCheck, usize),
     ) -> Result<(), (usize, SimError)> {
+        let added = self.checks.add((trial, trials), check);
+        added.map_err(|error| (trial, error))?;
         self.late
             .add(number(trial), late, !self.charts.lines.is_empty());
         self.charts.record(trial, result.charts);
@@ -377,7 +384,7 @@ impl Run<'_> {
         &self,
         index: usize,
         trial: usize,
-        (result, late, end): TrialEnd,
+        (result, late, check, end): TrialEnd,
         last: Option<Work>,
     ) -> bool {
         let case = &self.cases[index];
@@ -385,7 +392,8 @@ impl Run<'_> {
         if !case.has_use(trial) {
             return false;
         }
-        if let Err((failed, error)) = state.results.add(trial, result, late) {
+        let check = (check, self.trials);
+        if let Err((failed, error)) = state.results.add(trial, result, late, check) {
             self.fail(index, &mut state, (failed, last), Reason::Error(error));
             return false;
         }
@@ -470,6 +478,9 @@ impl Run<'_> {
                     result.item_costs.extend(costs);
                     let mut charts = state.results.charts;
                     (charts.late_reasons, charts.late_lines) = state.results.late.rows(case);
+                    let checks = state.results.checks;
+                    (charts.item_checks, charts.center_weeks) =
+                        checks.rows(&self.data.basis, case, self.trials)?;
                     let inputs = self.data.inputs(start)?;
                     let sold = sold_items(&inputs);
                     for row in &mut charts.vendors {
@@ -574,8 +585,8 @@ impl<W: RunWatch> PlanWatch for &PairWatch<'_, W> {
     }
 }
 
-/// The values, the late lines and an early end of a trial.
-type TrialEnd = (TrialResult, Vec<LateLine>, Option<EarlyEnd>);
+/// The values, the late lines, the checks and an early end of a trial.
+type TrialEnd = (TrialResult, Vec<LateLine>, TrialCheck, Option<EarlyEnd>);
 
 fn run_trial(
     data: &StartData,
@@ -622,8 +633,32 @@ fn run_trial(
         ledger.end_early(end.date);
     }
     let result = ledger.finish(&ended.world, &factory.clock)?;
+    let records = TrialRecords {
+        basis: &data.basis,
+        clock: &factory.clock,
+        waits: &ended.waits,
+        orders: &ended.orders,
+        sales: ended.world.sales(),
+        late_lines: &ended.late_lines,
+        end_at: ended.end_at,
+    };
+    let mut check = records.check()?;
+    let charts = &result.charts;
+    let days = charts.item_stock.len() / charts.lowest_stock.len().max(1);
+    let seconds = Decimal::from(data.basis.period().seconds());
+    for (days, lowest) in charts
+        .item_stock
+        .chunks(days.max(1))
+        .zip(&charts.lowest_stock)
+    {
+        let mut days = days.iter();
+        let area = days.try_fold(Decimal::ZERO, |sum, day| plus(sum, day.unit_seconds))?;
+        check
+            .stock
+            .push((round_stored(per(area, seconds)?), *lowest));
+    }
     for line in &mut ended.late_lines {
         line.name_work_centers(&data.basis);
     }
-    Ok((result, ended.late_lines, ended.ended_early))
+    Ok((result, ended.late_lines, check, ended.ended_early))
 }

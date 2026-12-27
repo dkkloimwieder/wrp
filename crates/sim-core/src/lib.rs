@@ -16,6 +16,7 @@ pub mod fixture;
 pub mod history;
 pub mod ids;
 pub mod input;
+pub mod item_check;
 pub mod item_settings;
 pub mod late_days;
 pub mod ledger;
@@ -39,6 +40,7 @@ pub mod warm_up;
 pub mod world;
 
 pub mod events;
+pub mod problems;
 pub mod random;
 pub mod release;
 pub mod report;

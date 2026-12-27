@@ -14,6 +14,7 @@ mod estimate;
 mod fingerprint;
 pub mod generate;
 mod given;
+mod item_check;
 mod launch;
 mod manage;
 mod message;
@@ -43,6 +44,7 @@ pub use data_set::{
 };
 pub use error::Error;
 pub use estimate::{Speed, last_speed};
+pub use item_check::{ItemCheckRequest, read_center_check, read_item_check};
 pub use launch::{StartedRun, start_run};
 pub use manage::{MAX_DELETED_RUNS, cancel_run, delete_runs};
 pub use problems::{DataProblem, DataProblemCode};

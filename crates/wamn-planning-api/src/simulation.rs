@@ -1,5 +1,6 @@
 //! Start, list, detail, cancel, delete and metrics of factory simulations.
 pub(crate) mod data_set;
+pub(crate) mod item_check;
 pub(crate) mod metric;
 
 use std::{
