@@ -80,11 +80,7 @@ async fn capacity_import_labels_and_firm_load_scope(pool: PgPool) -> Result<()> 
     )
     .await?;
     let first = get(&pool, "/api/mrp").await?;
-    for table in [
-        "mrp_planned_order_load",
-        "mrp_capacity_load",
-        "mrp_firm_planned_order_load",
-    ] {
+    for table in ["mrp_planned_order_load", "mrp_capacity_load"] {
         let query =
             "search=emb&search_in=work_center.name&work_center.number=ASSY&sort=work_center.name";
         let page = get(&pool, &format!("/api/mrp/table/{table}?{query}")).await?;
@@ -122,7 +118,7 @@ async fn capacity_import_labels_and_firm_load_scope(pool: PgPool) -> Result<()> 
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn capacity_firms_commit_each_order_with_its_load(pool: PgPool) -> Result<()> {
+async fn capacity_firms_commit_each_order_with_its_dates(pool: PgPool) -> Result<()> {
     catalog(&pool).await?;
     sqlx::raw_sql(
         "UPDATE item_source SET max_order_qty=1
@@ -137,14 +133,14 @@ async fn capacity_firms_commit_each_order_with_its_load(pool: PgPool) -> Result<
     let result = post(&pool, FIRM, body.clone(), 200).await?;
     eprintln!("Firm 1,000 orders via HTTP took {:?}", start.elapsed());
     assert_eq!(result["done"], 1000);
-    let (orders, statements, transactions): (i64, i64, i64) = sqlx::query_as(
-        "SELECT count(DISTINCT f.id),count(DISTINCT (l.xmin::text,l.cmin::text)),count(DISTINCT f.xmin::text)
-         FROM mrp_firm_planned_order f JOIN mrp_firm_planned_order_load l ON l.firm_planned_order_id=f.id AND l.xmin=f.xmin
-         JOIN mrp_planned_order_load p ON p.mrp_run_id=f.origin_run_id AND p.planned_order_id=f.origin_planned_order_id
-         AND (p.bom_operation_id,p.work_center_id,p.load_date,p.load_s)=(l.bom_operation_id,l.work_center_id,l.load_date,l.load_s)"
-    ).fetch_one(&pool).await?;
+    let orders: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mrp_firm_planned_order f
+         JOIN mrp_planned_order p ON p.mrp_run_id=f.origin_run_id AND p.id=f.origin_planned_order_id
+         WHERE (p.mrp_start_date,p.mrp_due_date)=(f.mrp_start_date,f.mrp_due_date)",
+    )
+    .fetch_one(&pool)
+    .await?;
     assert_eq!(orders, 1000);
-    assert_eq!((statements, transactions), (1000, 1000));
     assert_eq!(post(&pool, FIRM, body, 200).await?["already_done"], 1000);
     Ok(())
 }

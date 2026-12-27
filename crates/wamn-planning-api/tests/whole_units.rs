@@ -399,9 +399,9 @@ async fn wait_for_locks(pool: &PgPool, expected: i64) -> Result<()> {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_change_to_whole_units_waits_for_a_running_firming(pool: PgPool) -> Result<()> {
     let order = fractional_plan(&pool).await?;
-    // Firming writes the hours last, so it already checked the unit type.
+    // Firming advances the sequence after checking the unit type.
     let mut blocker = pool.begin().await?;
-    sqlx::query("LOCK TABLE mrp_firm_planned_order_load IN SHARE MODE")
+    sqlx::query("LOCK TABLE mrp_planning_control IN SHARE MODE")
         .execute(&mut *blocker)
         .await?;
     let firming = tokio::spawn({
@@ -558,7 +558,7 @@ async fn a_new_unit_type_of_an_item_waits_for_a_running_firming(pool: PgPool) ->
     let order = fractional_plan(&pool).await?;
     let document = piece(&pool).await?;
     let mut blocker = pool.begin().await?;
-    sqlx::query("LOCK TABLE mrp_firm_planned_order_load IN SHARE MODE")
+    sqlx::query("LOCK TABLE mrp_planning_control IN SHARE MODE")
         .execute(&mut *blocker)
         .await?;
     let firming = tokio::spawn({

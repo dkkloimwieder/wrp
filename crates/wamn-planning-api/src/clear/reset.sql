@@ -8,5 +8,7 @@ VALUES ('COMMON', 'Common',
         (SELECT id FROM demand_pool_status WHERE code = 'active'), true);
 -- Only the time zone stays.
 UPDATE system_setting SET plan_capacity = DEFAULT, capacity_limit_pct = DEFAULT,
+    firm_window_days = DEFAULT, open_order_tolerance_days = DEFAULT,
+    capacity_period_days = DEFAULT, combine_start = DEFAULT,
     capacity_buffer_days = DEFAULT, max_plan_rows = DEFAULT, combine_days = DEFAULT,
     holding_cost_pct = DEFAULT;

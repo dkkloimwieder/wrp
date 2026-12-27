@@ -1928,9 +1928,23 @@
             "format": "uuid",
             "type": "string"
           },
+          "mrp_due_date": {
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "mrp_run_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "mrp_start_date": {
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "order_type": {
             "enum": [
@@ -2017,7 +2031,9 @@
           "intercompany",
           "item_id",
           "item_source_id",
+          "mrp_due_date",
           "mrp_run_id",
+          "mrp_start_date",
           "order_type",
           "past_due",
           "projected_available_date",
@@ -14588,6 +14604,20 @@
             "format": "uuid",
             "type": "string"
           },
+          "mrp_due_date": {
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mrp_start_date": {
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "order_type": {
             "enum": [
               "purchase",
@@ -14667,6 +14697,8 @@
           "intercompany",
           "item_id",
           "item_source_id",
+          "mrp_due_date",
+          "mrp_start_date",
           "order_type",
           "origin_planned_order_id",
           "origin_run_id",
@@ -14890,9 +14922,23 @@
             "format": "uuid",
             "type": "string"
           },
+          "mrp_due_date": {
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "mrp_run_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "mrp_start_date": {
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "order_type": {
             "enum": [
@@ -14971,7 +15017,9 @@
           "intercompany",
           "item_id",
           "item_source_id",
+          "mrp_due_date",
           "mrp_run_id",
+          "mrp_start_date",
           "order_type",
           "past_due",
           "projected_available_date",
@@ -15228,9 +15276,26 @@
             "format": "date",
             "type": "string"
           },
+          "capacity_period_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "combine_days": {
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "combine_start": {
+            "enum": [
+              "first_need",
+              "fixed",
+              null
+            ],
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -15259,6 +15324,12 @@
           "id": {
             "format": "uuid",
             "type": "string"
+          },
+          "open_order_tolerance_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "plan_capacity": {
             "type": "boolean"
@@ -15295,13 +15366,16 @@
           "admission_seq",
           "base_firming_seq",
           "calc_horizon_date",
+          "capacity_period_days",
           "combine_days",
+          "combine_start",
           "completed_at",
           "display_horizon_days",
           "engine_version",
           "error_message",
           "forecast_scenario",
           "id",
+          "open_order_tolerance_days",
           "plan_capacity",
           "simulation",
           "snapshot_at",
@@ -17818,6 +17892,18 @@
           "fail_fast": {
             "type": "boolean"
           },
+          "firm_window_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "firmed_orders": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "horizon_end_at": {
             "format": "date-time",
             "type": "string"
@@ -17934,6 +18020,8 @@
           "error_message",
           "explained",
           "fail_fast",
+          "firm_window_days",
+          "firmed_orders",
           "horizon_end_at",
           "id",
           "lookahead_s",
@@ -19293,7 +19381,23 @@
             "description": "Decimal without trailing fractional zeros.",
             "type": "string"
           },
+          "capacity_period_days": {
+            "type": "integer"
+          },
           "combine_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "combine_start": {
+            "enum": [
+              "first_need",
+              "fixed"
+            ],
+            "type": "string"
+          },
+          "firm_window_days": {
             "type": [
               "integer",
               "null"
@@ -19309,6 +19413,9 @@
               "null"
             ]
           },
+          "open_order_tolerance_days": {
+            "type": "integer"
+          },
           "plan_capacity": {
             "type": "boolean"
           },
@@ -19322,9 +19429,13 @@
         "required": [
           "capacity_buffer_days",
           "capacity_limit_pct",
+          "capacity_period_days",
           "combine_days",
+          "combine_start",
+          "firm_window_days",
           "holding_cost_pct",
           "max_plan_rows",
+          "open_order_tolerance_days",
           "plan_capacity",
           "singleton_key",
           "timezone"
@@ -24770,6 +24881,7 @@
           "name"
         ],
         "system_setting": [
+          "combine_start",
           "timezone"
         ],
         "transfer_order_line_status": [
@@ -28450,6 +28562,7 @@
           "demand_work_order.number"
         ],
         "mrp_run": [
+          "combine_start",
           "engine_version",
           "error_message",
           "forecast_scenario",
@@ -28678,6 +28791,24 @@
                           },
                           "item_source_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_due_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_due_date_from": {
+                            "type": "string"
+                          },
+                          "mrp_due_date_to": {
+                            "type": "string"
+                          },
+                          "mrp_start_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_start_date_from": {
+                            "type": "string"
+                          },
+                          "mrp_start_date_to": {
+                            "type": "string"
                           },
                           "order_type": {
                             "$ref": "#/components/schemas/OrderStringFilter"
@@ -29147,6 +29278,24 @@
                           },
                           "item_source_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_due_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_due_date_from": {
+                            "type": "string"
+                          },
+                          "mrp_due_date_to": {
+                            "type": "string"
+                          },
+                          "mrp_start_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_start_date_from": {
+                            "type": "string"
+                          },
+                          "mrp_start_date_to": {
+                            "type": "string"
                           },
                           "order_type": {
                             "$ref": "#/components/schemas/OrderStringFilter"
@@ -29688,8 +29837,26 @@
                           "item_source_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
+                          "mrp_due_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_due_date_from": {
+                            "type": "string"
+                          },
+                          "mrp_due_date_to": {
+                            "type": "string"
+                          },
                           "mrp_run_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_start_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_start_date_from": {
+                            "type": "string"
+                          },
+                          "mrp_start_date_to": {
+                            "type": "string"
                           },
                           "order_type": {
                             "$ref": "#/components/schemas/OrderStringFilter"
@@ -30083,6 +30250,20 @@
                       "format": "uuid",
                       "type": "string"
                     },
+                    "mrp_due_date": {
+                      "format": "date",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "mrp_start_date": {
+                      "format": "date",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
                     "order_type": {
                       "enum": [
                         "purchase",
@@ -30162,6 +30343,8 @@
                     "intercompany",
                     "item_id",
                     "item_source_id",
+                    "mrp_due_date",
+                    "mrp_start_date",
                     "order_type",
                     "origin_planned_order_id",
                     "origin_run_id",
@@ -30969,6 +31152,7 @@
           "demand_work_order.number"
         ],
         "mrp_run": [
+          "combine_start",
           "engine_version",
           "error_message",
           "forecast_scenario",
@@ -33353,6 +33537,9 @@
                         "exceptions": {
                           "type": "integer"
                         },
+                        "firmed_orders": {
+                          "type": "integer"
+                        },
                         "late_transfers": {
                           "type": "integer"
                         },
@@ -33372,6 +33559,7 @@
                       "required": [
                         "bookings",
                         "exceptions",
+                        "firmed_orders",
                         "late_transfers",
                         "load_rows",
                         "operations",
@@ -34491,8 +34679,31 @@
                       "string"
                     ]
                   },
+                  "capacity_period_days": {
+                    "enum": [
+                      1,
+                      7
+                    ],
+                    "type": "integer"
+                  },
                   "combine_days": {
                     "description": "Calendar days of needs that MRP combines into one lot for items with only make sources and the rule l4l or poq. Zero keeps every need separate. Null uses the policy of each item. Omit to keep the current setting.",
+                    "maximum": 2147483647,
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "combine_start": {
+                    "enum": [
+                      "first_need",
+                      "fixed"
+                    ],
+                    "type": "string"
+                  },
+                  "firm_window_days": {
+                    "description": "Firm work starting in this many calendar days. Zero means today. Null means all scheduled work.",
                     "maximum": 2147483647,
                     "minimum": 0,
                     "type": [
@@ -34508,6 +34719,12 @@
                       "integer",
                       "null"
                     ]
+                  },
+                  "open_order_tolerance_days": {
+                    "description": "Days an open order can arrive late and still cover a need.",
+                    "maximum": 2147483647,
+                    "minimum": 0,
+                    "type": "integer"
                   },
                   "plan_capacity": {
                     "type": "boolean"
@@ -34539,7 +34756,30 @@
                       "description": "Decimal percentage without trailing fractional zeros.",
                       "type": "string"
                     },
+                    "capacity_period_days": {
+                      "enum": [
+                        1,
+                        7
+                      ],
+                      "type": "integer"
+                    },
                     "combine_days": {
+                      "maximum": 2147483647,
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "combine_start": {
+                      "enum": [
+                        "first_need",
+                        "fixed"
+                      ],
+                      "type": "string"
+                    },
+                    "firm_window_days": {
+                      "description": "Firm work starting in this many calendar days. Zero means today. Null means all scheduled work.",
                       "maximum": 2147483647,
                       "minimum": 0,
                       "type": [
@@ -34555,6 +34795,12 @@
                         "null"
                       ]
                     },
+                    "open_order_tolerance_days": {
+                      "description": "Days an open order can arrive late and still cover a need.",
+                      "maximum": 2147483647,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
                     "plan_capacity": {
                       "type": "boolean"
                     }
@@ -34562,8 +34808,12 @@
                   "required": [
                     "capacity_buffer_days",
                     "capacity_limit_pct",
+                    "capacity_period_days",
                     "combine_days",
+                    "combine_start",
+                    "firm_window_days",
                     "max_plan_rows",
+                    "open_order_tolerance_days",
                     "plan_capacity"
                   ],
                   "type": "object"
