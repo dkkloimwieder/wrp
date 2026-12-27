@@ -93,7 +93,8 @@ impl<'a> PlanInput<'a> {
             work_dates: policy.effective_released_work_dates(),
             snapshot: PlanningSnapshot {
                 // MRP then returns the group of each lot.
-                history: Some(PlanHistory::default()),
+                history: (inputs.snapshot.netting == mrp_core::Netting::Present)
+                    .then(PlanHistory::default),
                 ..inputs.snapshot.clone()
             },
             sales: inputs.sales.clone(),
@@ -305,7 +306,8 @@ impl<'a> PlanInput<'a> {
             });
         }
         self.snapshot.demands = demands;
-        self.snapshot.history = Some(history(world, today));
+        self.snapshot.history =
+            (self.snapshot.netting == mrp_core::Netting::Present).then(|| history(world, today));
         self.book_hours(today, now, world)
     }
 
@@ -533,6 +535,7 @@ impl<'a> PlanInput<'a> {
                 purchase.promised_date,
                 self.processing_days(&purchase.node),
             )?;
+            row.mrp_dates = purchase.mrp_dates;
             row.received_qty = purchase.received_qty;
             row.wanted_date = first_date(world, SupplyKey::Purchase(*id), purchase.first_date)
                 .filter(|date| *date < purchase.promised_date);
@@ -555,6 +558,7 @@ impl<'a> PlanInput<'a> {
                 self.processing_days(&transfer.node),
             )?;
             row.supply_type = SupplyType::TransferAwaitingDispatch;
+            row.mrp_dates = transfer.mrp_dates;
             row.src_site_location_id = Some(transfer.origin_site_location_id.clone());
             row.start_date = Some(transfer.release_date);
             let transit = (transfer.receipt_date - transfer.release_date).num_days();
@@ -570,6 +574,7 @@ impl<'a> PlanInput<'a> {
                 self.date_at(transfer.promised_arrival_at)?,
                 self.processing_days(&transfer.node),
             )?;
+            row.mrp_dates = transfer.mrp_dates;
             row.src_site_location_id = Some(transfer.origin_site_location_id.clone());
             rows.push(row);
         }
@@ -585,6 +590,7 @@ impl<'a> PlanInput<'a> {
             // The date is already the usable one, so no processing days follow.
             let usable = self.date_at(lot.usable_at)?;
             let mut row = self.receipt(*key, durable_key, &lot.node, lot.quantity, usable, 0)?;
+            row.mrp_dates = lot.mrp_dates;
             row.available_date = Some(usable);
             row.wanted_date = lot
                 .first_date
@@ -624,6 +630,7 @@ impl<'a> PlanInput<'a> {
             job.receipt_date,
             self.processing_days(&job.node),
         )?;
+        row.mrp_dates = job.mrp_dates;
         row.start_qty = Some(job.units()).filter(|units| *units != job.quantity);
         row.started = job.started_before || job.lines.iter().any(has_units);
         row.wanted_date = job.wanted_date;
@@ -668,10 +675,19 @@ fn job_parts(
             ))
         })?;
         demands.push(DemandOccurrence {
-            durable_key: id.line_durable_key(number, index),
+            durable_key: if job.mrp_dates.is_some() {
+                let mut key = id.line_durable_key(number, index);
+                for part in &line.path {
+                    key.push_str("\0component:");
+                    key.push_str(part);
+                }
+                key
+            } else {
+                id.line_durable_key(number, index)
+            },
             demand: DemandRef::WorkOrderOperationLine(id.line_key(index)),
             node: PoolNodeKey::clone(&line.node),
-            need_date: line.need_date,
+            need_date: job.mrp_dates.map_or(line.need_date, |d| d.start),
             quantity: line.needed,
             fulfilled_qty: Decimal::ZERO,
             priority: 0,
@@ -697,7 +713,9 @@ fn transfer_goods(id: TransferId, transfer: &OrderedTransfer) -> DemandOccurrenc
             site_location_id: transfer.origin_site_location_id.clone(),
             ..PoolNodeKey::clone(&transfer.node)
         },
-        need_date: transfer.release_date,
+        need_date: transfer
+            .mrp_dates
+            .map_or(transfer.release_date, |d| d.start),
         quantity: transfer.quantity,
         fulfilled_qty: Decimal::ZERO,
         priority: 0,

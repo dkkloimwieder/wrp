@@ -105,6 +105,8 @@ pub struct Sale {
 /// A real purchase whose goods have not arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Purchase {
+    /// Material dates fixed by the plan that created this order.
+    pub mrp_dates: Option<mrp_core::MrpDates>,
     /// Place among the real purchases of this item and site, from one.
     pub count: u32,
     /// Item, site and pool that get the goods.
@@ -137,6 +139,8 @@ pub struct Purchase {
 /// [Assignments], so a plan can still give it other units.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderedTransfer {
+    /// Material dates fixed by the plan that created this order.
+    pub mrp_dates: Option<mrp_core::MrpDates>,
     /// Place among the real transfers of this item between both sites, from one.
     pub count: u32,
     /// Source of the plan.
@@ -158,6 +162,8 @@ pub struct OrderedTransfer {
 /// A transfer on its way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transfer {
+    /// Material dates fixed by the plan that created this order.
+    pub mrp_dates: Option<mrp_core::MrpDates>,
     /// Place among the real transfers of this item between both sites, from one.
     pub count: u32,
     /// Source of the plan.
@@ -185,6 +191,8 @@ pub struct Transfer {
 /// Goods that arrived or were made but are not usable yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessingLot {
+    /// Material dates fixed by the plan that created this order.
+    pub mrp_dates: Option<mrp_core::MrpDates>,
     /// Item, site and pool that get the goods.
     pub node: Arc<PoolNodeKey>,
     /// Units in the lot.
@@ -200,6 +208,8 @@ pub struct ProcessingLot {
 /// A real work order until its last operation ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
+    /// Material dates fixed by the plan that created this order.
+    pub mrp_dates: Option<mrp_core::MrpDates>,
     /// Place among the real jobs of this item and site, from one.
     pub count: u32,
     /// Item, site and pool that get the good units.
@@ -499,6 +509,7 @@ impl World {
             open.insert(
                 id,
                 Purchase {
+                    mrp_dates: None,
                     count: count(&mut counters.purchases, item_site(&row.node)),
                     node: Arc::new(row.node),
                     item_source_id: row.item_source_id,
@@ -922,6 +933,7 @@ impl World {
         self.purchases.insert(
             id,
             Purchase {
+                mrp_dates: row.mrp_dates,
                 count: count(&mut self.counters.purchases, item_site(&row.node)),
                 node: row.node,
                 item_source_id: Some(row.item_source_id),
@@ -987,6 +999,7 @@ impl World {
     ) -> Result<Purchase, SimError> {
         let purchase = found(self.purchases.remove(&id), "purchase", id);
         let lot = ProcessingLot {
+            mrp_dates: purchase.mrp_dates,
             node: purchase.node.clone(),
             quantity: purchase.quantity,
             first_date: Some(purchase.first_date),
@@ -1063,6 +1076,7 @@ impl World {
         self.ordered.insert(
             id,
             OrderedTransfer {
+                mrp_dates: row.mrp_dates,
                 count: count(&mut self.counters.transfers, lane),
                 item_source_id: row.item_source_id,
                 origin_site_location_id: origin,
@@ -1128,6 +1142,7 @@ impl World {
         self.transfers.insert(
             id,
             Transfer {
+                mrp_dates: row.mrp_dates,
                 count: row.count,
                 item_source_id: row.item_source_id,
                 origin_site_location_id: row.origin_site_location_id,
@@ -1175,6 +1190,7 @@ impl World {
     ) -> Result<Transfer, SimError> {
         let transfer = found(self.transfers.remove(&id), "transfer", id);
         let lot = ProcessingLot {
+            mrp_dates: transfer.mrp_dates,
             node: transfer.node.clone(),
             quantity: transfer.quantity,
             first_date: None,
@@ -1232,6 +1248,7 @@ impl World {
         self.jobs.insert(
             id,
             Job {
+                mrp_dates: row.mrp_dates,
                 count: count(&mut self.counters.jobs, item_site(&row.node)),
                 node: row.node,
                 item_source_id: row.item_source_id,
@@ -1463,6 +1480,7 @@ impl World {
                 .arrive(&mut self.stock, supply, &job.node, good)?;
         } else {
             let lot = ProcessingLot {
+                mrp_dates: job.mrp_dates,
                 node: job.node.clone(),
                 quantity: good,
                 first_date: job.wanted_date,

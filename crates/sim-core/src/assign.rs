@@ -725,6 +725,8 @@ pub struct PegRow {
 /// A planned order with everything that the factory needs to make it real.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedLot {
+    /// Material dates fixed by the plan that created this order.
+    pub mrp_dates: Option<mrp_core::MrpDates>,
     /// Number in the current plan.
     pub id: PlannedOrderId,
     /// Item, receiving site and pool.
@@ -876,7 +878,15 @@ pub fn read_plan(
             receipt_date: order.receipt_date,
             available_date: order.available_date,
             projected_date: order.projected_available_date,
-            group: plan.lot_group_id(order.id),
+            mrp_dates: order
+                .mrp_start_date
+                .zip(order.mrp_due_date)
+                .map(|(start, due)| mrp_core::MrpDates { start, due }),
+            // The first lot ID identifies the entire split for this release only.
+            group: order
+                .mrp_due_date
+                .map(|_| LotGroupId(order.id.0 - u64::from(order.split_index - 1)))
+                .or_else(|| plan.lot_group_id(order.id)),
             split_index: order.split_index,
             memory: None,
             booked: None,

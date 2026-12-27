@@ -236,6 +236,7 @@ impl<'a> Loader<'a> {
         };
         let overdue_s = date.signed_duration_since(promised).num_seconds();
         Ok(Ok(Transfer {
+            mrp_dates: row.mrp_dates,
             count: 0,
             item_source_id,
             origin_site_location_id,
@@ -261,6 +262,7 @@ impl<'a> Loader<'a> {
         Ok(self
             .lane(row)
             .map(|(item_source_id, origin)| OrderedTransfer {
+                mrp_dates: row.mrp_dates,
                 count: 0,
                 item_source_id,
                 origin_site_location_id: origin,
@@ -497,6 +499,7 @@ impl<'a> Loader<'a> {
             });
         }
         Ok(Ok(Some(Job {
+            mrp_dates: row.mrp_dates,
             count: 0,
             node: Arc::new(node.clone()),
             item_source_id: source.id.clone(),

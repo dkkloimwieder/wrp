@@ -135,6 +135,7 @@ pub fn lot(
     let quantity = quantity.into();
     let work = order_type == OrderType::Work;
     PlannedLot {
+        mrp_dates: None,
         id: PlannedOrderId(id),
         node: Arc::new(node.clone()),
         item_source_id: ExtKey(format!("source {}", node.item_id.0)),
