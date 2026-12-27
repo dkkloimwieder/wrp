@@ -484,6 +484,7 @@ impl<'a> PlanInput<'a> {
         let site = self.calendars.site(&node.site_location_id)?;
         let available_date = add_gr_days(&site, receipt_date, gr_processing_days)?;
         Ok(SupplyOccurrence {
+            mrp_dates: None,
             durable_key,
             supply_type,
             id,

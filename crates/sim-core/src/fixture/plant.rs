@@ -471,6 +471,7 @@ impl PlantSpec {
         let mut policies: Vec<_> = self.goods.iter().map(|good| self.policy(good)).collect();
         policies.sort_by_key(|row| (row.item_id.clone(), row.site_location_id.clone()));
         PlanningSnapshot {
+            netting: Default::default(),
             max_plan_rows: None,
             capacity: Some(CapacityInput {
                 work_centers: self.work_centers(),

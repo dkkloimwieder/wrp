@@ -14,9 +14,51 @@ use crate::{
     DemandRef, EnabledSupply, ExtKey, OrderType, PlanHistory, PoolNodeKey, SupplyRef, SupplyType,
 };
 
+/// Calendar anchor of a group of shortages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CombineStart {
+    /// Count from the first uncovered need.
+    #[default]
+    FirstNeed,
+    /// Count from Monday 1970-01-05.
+    Fixed,
+}
+
+/// Temporary selection for stage 1.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Netting {
+    /// Existing planner.
+    #[default]
+    Present,
+    /// Net independently of capacity placement.
+    MrpDates {
+        /// How to start a grouping window.
+        #[serde(default)]
+        combine_start: CombineStart,
+    },
+}
+
+impl Netting {
+    pub(crate) fn present(&self) -> bool {
+        *self == Self::Present
+    }
+}
+
+/// Dates fixed when a planned lot becomes real.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MrpDates {
+    /// Empty shop release.
+    pub start: NaiveDate,
+    /// First need.
+    pub due: NaiveDate,
+}
+
 /// All data needed to replay one planning run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanningSnapshot {
+    /// Netting choice (temporary, stage 1).
+    #[serde(default, skip_serializing_if = "Netting::present")]
+    pub netting: Netting,
     /// Maximum planned orders plus requirements, including phantom parents and children.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_plan_rows: Option<i64>,
@@ -432,6 +474,9 @@ pub struct BlockedInventory {
 /// depend on inputs through [DemandOccurrence::enables_supply].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupplyOccurrence {
+    /// Original MRP dates, if this order came from a dated plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrp_dates: Option<MrpDates>,
     /// Business key for ordering ties. Equal or empty keys fall back to the reference.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub durable_key: String,

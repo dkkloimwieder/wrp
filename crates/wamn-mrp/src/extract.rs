@@ -215,6 +215,7 @@ impl<'a> Occurrences<'a> {
             .transpose()
             .map_err(error::receipt_schedule)?;
         Ok(SupplyOccurrence {
+            mrp_dates: None,
             durable_key,
             supply_type,
             id: key(id),
@@ -389,6 +390,7 @@ async fn read_inputs(
         .checked_add_days(Days::new(options.display_horizon_days.into()))
         .ok_or_else(error::horizon)?;
     let mut snapshot = PlanningSnapshot {
+        netting: Default::default(),
         max_plan_rows,
         capacity: None,
         snapshot_date,

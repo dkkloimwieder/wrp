@@ -1415,6 +1415,8 @@ impl Routes<'_> {
                 split_index,
                 quantity: size.good,
                 start_qty: size.start,
+                mrp_start_date: None,
+                mrp_due_date: None,
                 required_release_date: schedule.required_release_date,
                 release_date: schedule.release_date,
                 receipt_date: schedule.receipt_date,

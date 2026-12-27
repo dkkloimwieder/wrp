@@ -199,6 +199,12 @@ pub struct PlannedOrder {
     /// Units started, at least the good units and equal to them without a yield loss.
     #[serde(default)]
     pub start_qty: Decimal,
+    /// Empty shop start before scheduling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrp_start_date: Option<NaiveDate>,
+    /// First MRP need of this lot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrp_due_date: Option<NaiveDate>,
     /// Ideal release computed backward from need.
     pub required_release_date: NaiveDate,
     /// Attainable release on or after day zero.

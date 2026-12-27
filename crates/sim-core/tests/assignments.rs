@@ -57,6 +57,7 @@ fn supply_row(
     receipt: chrono::NaiveDate,
 ) -> SupplyOccurrence {
     SupplyOccurrence {
+        mrp_dates: None,
         durable_key,
         supply_type,
         id,

@@ -332,6 +332,7 @@ impl<'a> Routes<'a> {
         Self {
             all: &snapshot.sources,
             snapshot: PlanningSnapshot {
+                netting: Default::default(),
                 max_plan_rows: None,
                 capacity: None,
                 snapshot_date: snapshot.snapshot_date,

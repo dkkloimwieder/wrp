@@ -19,6 +19,8 @@ pub(crate) struct Order<'a> {
     intercompany: bool,
     split_index: u32,
     pub(crate) start_qty: Decimal,
+    mrp_start_date: Option<NaiveDate>,
+    mrp_due_date: Option<NaiveDate>,
     required_release_date: NaiveDate,
     pub(crate) release_date: NaiveDate,
     receipt_date: NaiveDate,
@@ -28,7 +30,7 @@ pub(crate) struct Order<'a> {
     trigger_type: TriggerType,
 }
 
-const _: () = assert!(size_of::<Order>() <= 64);
+const _: () = assert!(size_of::<Order>() <= 72);
 
 impl<'a> Order<'a> {
     pub(crate) fn new(
@@ -45,6 +47,8 @@ impl<'a> Order<'a> {
             intercompany: r.intercompany,
             split_index: r.split_index,
             start_qty: r.start_qty,
+            mrp_start_date: r.mrp_start_date,
+            mrp_due_date: r.mrp_due_date,
             required_release_date: r.required_release_date,
             release_date: r.release_date,
             receipt_date: r.receipt_date,
@@ -97,6 +101,8 @@ impl<'a> Order<'a> {
             split_index: self.split_index,
             quantity: self.quantity(),
             start_qty: self.start_qty,
+            mrp_start_date: self.mrp_start_date,
+            mrp_due_date: self.mrp_due_date,
             required_release_date: self.required_release_date,
             release_date: self.release_date,
             receipt_date: self.receipt_date,
@@ -135,6 +141,12 @@ pub struct PlannedOrderView<'a> {
     pub quantity: Decimal,
     /// Units started, at least the good units and equal to them without a yield loss.
     pub start_qty: Decimal,
+    /// Empty shop start before scheduling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrp_start_date: Option<NaiveDate>,
+    /// First MRP need of this lot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrp_due_date: Option<NaiveDate>,
     /// Ideal release computed backward from need.
     pub required_release_date: NaiveDate,
     /// Attainable release on or after day zero.
@@ -166,6 +178,8 @@ impl<'a> From<&'a PlannedOrder> for PlannedOrderView<'a> {
             split_index: r.split_index,
             quantity: r.quantity,
             start_qty: r.start_qty,
+            mrp_start_date: r.mrp_start_date,
+            mrp_due_date: r.mrp_due_date,
             required_release_date: r.required_release_date,
             release_date: r.release_date,
             receipt_date: r.receipt_date,
@@ -192,6 +206,8 @@ impl From<PlannedOrderView<'_>> for PlannedOrder {
             split_index: r.split_index,
             quantity: r.quantity,
             start_qty: r.start_qty,
+            mrp_start_date: r.mrp_start_date,
+            mrp_due_date: r.mrp_due_date,
             required_release_date: r.required_release_date,
             release_date: r.release_date,
             receipt_date: r.receipt_date,

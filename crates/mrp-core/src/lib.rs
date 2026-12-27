@@ -64,9 +64,10 @@ pub use result::{
 };
 #[doc(inline)]
 pub use snapshot::{
-    BlockedInventory, BomComponentLine, BomRevisionDef, CalendarDef, DemandOccurrence,
-    ExpiringStock, HardAllocation, ItemPlanningPolicy, ItemSource, LotSizingRule, OpeningStock,
-    PlanningMethod, PlanningSnapshot, SafetyStockPolicy, SiteDef, SourceType, SupplyOccurrence,
+    BlockedInventory, BomComponentLine, BomRevisionDef, CalendarDef, CombineStart,
+    DemandOccurrence, ExpiringStock, HardAllocation, ItemPlanningPolicy, ItemSource, LotSizingRule,
+    MrpDates, Netting, OpeningStock, PlanningMethod, PlanningSnapshot, SafetyStockPolicy, SiteDef,
+    SourceType, SupplyOccurrence,
 };
 #[doc(inline)]
 pub use sourcing::sources_for;

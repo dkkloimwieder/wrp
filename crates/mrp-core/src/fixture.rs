@@ -115,6 +115,7 @@ impl Default for SnapshotBuilder {
             sequence: 0,
             whole: BTreeSet::new(),
             snapshot: PlanningSnapshot {
+                netting: Default::default(),
                 max_plan_rows: None,
                 capacity: None,
                 snapshot_date: day(0),
@@ -379,6 +380,7 @@ impl SnapshotBuilder {
         receipt: i32,
     ) -> &mut SupplyOccurrence {
         self.snapshot.supplies.push_mut(SupplyOccurrence {
+            mrp_dates: None,
             durable_key: String::new(),
             supply_type,
             id,

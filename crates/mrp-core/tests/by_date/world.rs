@@ -662,6 +662,7 @@ fn view(
 fn supply(real: &Real) -> SupplyOccurrence {
     let order = &real.lot.order;
     SupplyOccurrence {
+        mrp_dates: None,
         durable_key: format!("order:{}", real.id),
         supply_type: match order.order_type {
             OrderType::Purchase => SupplyType::PurchaseOrderLine,
