@@ -6749,7 +6749,7 @@
             ]
           },
           "vary_combinations": {
-            "description": "Whether the run has every pair of values of the two entries of vary. Default false.",
+            "description": "Pair all values of two settings on the same policy or condition. Default false changes one setting at a time. Every policy runs in every condition. The limit is 50 cases including event combinations.",
             "type": [
               "boolean",
               "null"
@@ -8841,7 +8841,7 @@
             ]
           },
           "vary_combinations": {
-            "description": "Whether the run has every pair of values of the two entries of vary. Default false.",
+            "description": "Pair all values of two settings on the same policy or condition. Default false changes one setting at a time. Every policy runs in every condition. The limit is 50 cases including event combinations.",
             "type": [
               "boolean",
               "null"

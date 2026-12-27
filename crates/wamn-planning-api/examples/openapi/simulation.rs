@@ -309,7 +309,7 @@ fn settings() -> Value {
             "conditions":conditions,
             "event_variants":event_variants(),
             "vary":vary,
-            "vary_combinations":nullable(json!({"type":"boolean","description":"Whether the run has every pair of values of the two entries of vary. Default false."}))
+            "vary_combinations":nullable(json!({"type":"boolean","description":"Pair all values of two settings on the same policy or condition. Default false changes one setting at a time. Every policy runs in every condition. The limit is 50 cases including event combinations."}))
         }),
         &["start_date", "policies"],
     );
