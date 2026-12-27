@@ -284,12 +284,9 @@ impl Reservations<'_> {
                 supply_type: row.supply_type,
                 id: row.id.clone(),
             };
-            if let Some(date) = row.available_date
-                && date > snapshot.calc_horizon_date
-                && row
-                    .fixed_receipt_date
-                    .is_some_and(|d| d >= snapshot.snapshot_date)
-                && row.remaining_qty > Decimal::ZERO
+            let grouped = groups.contains(&(&row.node.item_id, &row.node.site_location_id));
+            if let Some((date, keep)) =
+                snapshot.future_receipt(row, grouped, missing.contains(&order))
             {
                 // Follow committed production and transfers like hard matches.
                 // Planned descendants can need them after extraction.
@@ -300,9 +297,7 @@ impl Reservations<'_> {
                     .get(&id)
                     .is_some_and(|(_, free)| *free > Decimal::ZERO)
                 {
-                    if groups.contains(&(&row.node.item_id, &row.node.site_location_id))
-                        && !missing.contains(&order)
-                    {
+                    if keep {
                         required.insert(order.clone());
                     }
                     candidates

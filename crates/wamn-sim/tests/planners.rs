@@ -1171,3 +1171,64 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_24_orders_beyond_the_calculation_horizon(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    let sale = f.west.sales_order("pumps").await?;
+    f.west.sales_line(sale, 1, f.pump, 4, 0, 12).await?;
+    let mut settings = settings(20, &["plain", "capacity"]);
+    let at = midnight(&pool, day(0)).await?;
+    let run = wamn_mrp::run(&pool, &mrp_options(&settings.policies[0], at)).await?;
+    let order: Uuid = sqlx::query_scalar(
+        "SELECT id FROM mrp_planned_order WHERE mrp_run_id=$1 AND item_id=$2 LIMIT 1",
+    )
+    .bind(run.run_id)
+    .bind(f.pump)
+    .fetch_one(&pool)
+    .await?;
+    let firm = wamn_mrp::firm_planned_order(&pool, order).await?;
+    wamn_mrp::convert_firm_planned_order(&pool, firm.id).await?;
+    sqlx::query("UPDATE work_order SET planned_start_at = $1, planned_end_at = $2, required_completion_at = $2")
+        .bind(midnight(&pool, day(512)).await?)
+        .bind(midnight(&pool, day(514)).await?)
+        .execute(&pool).await?;
+    sqlx::query("UPDATE work_order_operation SET planned_start_at = NULL, planned_end_at = NULL")
+        .execute(&pool)
+        .await?;
+    let trip = f
+        .west
+        .transfer_order("later", f.east.site.id, 490, 500)
+        .await?;
+    f.west.transfer_line(trip, 1, f.motor, 2, 0, 0).await?;
+    settings.policies[0].plan_capacity = Some(false);
+    settings.policies[1].plan_capacity = Some(true);
+    let settings = factory::prepare(&pool, settings).await?;
+    let data = start_data(&pool, &settings).await?;
+    for (index, policy) in data.settings.policies.iter().enumerate() {
+        let inputs = data.inputs(&data.cases[index])?;
+        let watch = Snapshots::default();
+        let mut planner = PolicyPlanner::new(
+            &data.conditions[0].factory,
+            &inputs,
+            &data.cases[index].horizons,
+            None,
+            policy,
+            &watch,
+        )?;
+        planner.plan(day(0), SchedTime(0), &World::new(inputs.opening.clone())?)?;
+        let simulated = watch.mrp.take().ok_or("no MRP input")?;
+        let stored = wamn_mrp::extract(&pool, &mrp_options(policy, at).extract)
+            .await?
+            .snapshot;
+        let orders = |snapshot: &PlanningSnapshot| -> TestResult<Vec<_>> {
+            Ok(mrp_core::plan(snapshot)?
+                .planned_orders
+                .into_iter()
+                .map(|o| (o.node, o.quantity, o.release_date, o.receipt_date))
+                .collect())
+        };
+        assert_eq!(orders(&simulated)?, orders(&stored)?, "{}", policy.name);
+    }
+    Ok(())
+}

@@ -7,7 +7,7 @@
 //! the planned interval of the job.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use chrono::{Days, NaiveDate};
@@ -262,11 +262,47 @@ impl<'a> PlanInput<'a> {
             &self.snapshot.policies,
             horizon,
         );
+        let first_input = demands.len();
         for (id, job) in world.jobs() {
             job_parts(shop, *id, job, &mut demands)?;
         }
         for (id, transfer) in world.ordered() {
             demands.push(transfer_goods(*id, transfer));
+        }
+        // The world has no reservations. Only retained receipts bring their
+        // future parts or dispatches into this day's plan.
+        let missing: BTreeSet<_> = demands[first_input..]
+            .iter()
+            .filter(|d| d.need_date > horizon)
+            .filter_map(|d| d.enables_supply.as_ref())
+            .collect();
+        self.snapshot.retained_orders.clear();
+        for row in &self.snapshot.supplies {
+            if row.available_date <= Some(horizon) {
+                continue;
+            }
+            let Some(order) = row.dependent_order() else {
+                continue;
+            };
+            let key = (
+                row.node.item_id.0.as_str(),
+                row.node.site_location_id.0.as_str(),
+            );
+            let grouped = self.policies.get(&key).is_some_and(|p| p.combines_needs());
+            if let Some((_, true)) =
+                self.snapshot
+                    .future_receipt(row, grouped, missing.contains(&order))
+            {
+                self.snapshot.retained_orders.insert(order);
+            }
+        }
+        if !missing.is_empty() {
+            demands.retain(|d| {
+                d.need_date <= horizon
+                    || d.enables_supply
+                        .as_ref()
+                        .is_none_or(|order| self.snapshot.retained_orders.contains(order))
+            });
         }
         self.snapshot.demands = demands;
         self.snapshot.history = Some(history(world, today));
