@@ -249,11 +249,12 @@ impl<'a> Shop<'a> {
         for good in &self.plant.goods {
             let item = key(Row::Item, self.plant.item(&good.item));
             sqlx::query(
-                "INSERT INTO item_planning_policy (item_id, site_location_id, planning_method)
-                 VALUES ($1, $2, 'mrp')",
+                "INSERT INTO item_planning_policy (item_id, site_location_id, planning_method, safety_stock_qty)
+                 VALUES ($1, $2, 'mrp', $3)",
             )
             .bind(item)
             .bind(key(Row::Site, good.site))
+            .bind(units(good.safety_stock))
             .execute(self.pool)
             .await?;
             if good.stock > 0 {

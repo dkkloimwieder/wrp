@@ -155,6 +155,8 @@ pub struct Good {
     pub yield_pct: u32,
     /// Units in stock at the start.
     pub stock: u32,
+    /// Units to keep in stock.
+    pub safety_stock: u32,
 }
 
 /// One sales order with one line.
@@ -262,6 +264,7 @@ impl PlantSpec {
             lot,
             yield_pct: 100,
             stock: 0,
+            safety_stock: 0,
         });
     }
 
@@ -471,6 +474,7 @@ impl PlantSpec {
         let mut policies: Vec<_> = self.goods.iter().map(|good| self.policy(good)).collect();
         policies.sort_by_key(|row| (row.item_id.clone(), row.site_location_id.clone()));
         PlanningSnapshot {
+            open_order_tolerance_days: 5,
             netting: Default::default(),
             max_plan_rows: None,
             capacity: Some(CapacityInput {
@@ -618,7 +622,7 @@ impl PlantSpec {
                 _ => 1,
             },
             order_early_days: 0,
-            safety_stock_qty: Decimal::ZERO,
+            safety_stock_qty: good.safety_stock.into(),
             safety_stock_policy: SafetyStockPolicy::Soft,
             reorder_point_qty: None,
             max_stock_qty: None,
@@ -899,6 +903,21 @@ pub fn case_c() -> PlantSpec {
         &[("shaft", 1, 0), ("wire", 3, 0)],
     );
     products(&mut plant);
+    plant
+}
+
+/// Case C with opening stock at the soft floor.
+pub fn case_c_with_safety_stock() -> PlantSpec {
+    let mut plant = case_c();
+    for good in &mut plant.goods {
+        good.safety_stock = match good.item.as_str() {
+            "bolt" => 8,
+            "wire" => 6,
+            "steel" | "plate" | "frame" | "shaft" | "motor" => 4,
+            _ => 0,
+        };
+        good.stock = good.safety_stock;
+    }
     plant
 }
 
