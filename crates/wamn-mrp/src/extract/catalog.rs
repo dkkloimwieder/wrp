@@ -266,6 +266,7 @@ async fn collect(
         db,
         &current.options,
         &timezone,
+        &Default::default(),
         centers,
         &mut input,
         Some(faults),

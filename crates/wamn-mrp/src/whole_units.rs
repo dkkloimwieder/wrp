@@ -572,25 +572,31 @@ pub(crate) async fn lock_types(db: &mut PgConnection, items: &[Uuid]) -> Result<
 /// # Errors
 ///
 /// Returns [a fractional plan](Error::is_fractional_plan) or a database failure.
-pub(crate) async fn check_firm_order(db: &mut PgConnection, id: Uuid) -> Result<(), Error> {
-    let (planned_order, items): (Uuid, Vec<Uuid>) = sqlx::query_as(
-        "SELECT c.origin_planned_order_id, array_append(ARRAY(
-             SELECT l.item_id FROM mrp_firm_planned_order_line l
-             WHERE l.firm_planned_order_id = c.id), c.item_id)
-         FROM mrp_firm_planned_order c WHERE c.id = $1",
+pub(crate) async fn check_firm_orders(db: &mut PgConnection, ids: &[Uuid]) -> Result<(), Error> {
+    let items = sqlx::query_scalar(
+        "SELECT item_id FROM mrp_firm_planned_order WHERE id=ANY($1)
+         UNION SELECT item_id FROM mrp_firm_planned_order_line WHERE firm_planned_order_id=ANY($1)",
     )
-    .bind(id)
-    .fetch_one(&mut *db)
+    .bind(ids)
+    .fetch_all(&mut *db)
     .await?;
     lock_types(db, &items).await?;
     let entries = vec![
-        (&FIRM_ORDER, "q.id = $1"),
-        (&FIRM_LINE, "q.firm_planned_order_id = $1"),
+        (&FIRM_ORDER, "q.id = ANY($1)"),
+        (&FIRM_LINE, "q.firm_planned_order_id = ANY($1)"),
     ];
-    match find(db, entries, Some(id)).await?.first() {
-        Some(found) => Err(error::fractional_plan(planned_order, found)),
-        None => Ok(()),
+    if let Some(found) = find(db, entries, Some(ids)).await?.first() {
+        let planned_order = sqlx::query_scalar(
+            "SELECT origin_planned_order_id FROM mrp_firm_planned_order
+             WHERE id=$1::text::uuid OR id=(SELECT firm_planned_order_id
+                 FROM mrp_firm_planned_order_line WHERE id=$1::text::uuid)",
+        )
+        .bind(&found.links[0].id)
+        .fetch_one(db)
+        .await?;
+        return Err(error::fractional_plan(planned_order, found));
     }
+    Ok(())
 }
 
 #[derive(FromRow)]
@@ -613,7 +619,7 @@ struct Row {
 async fn find(
     db: &mut PgConnection,
     entries: Vec<(&Quantities, &str)>,
-    id: Option<Uuid>,
+    id: Option<&[Uuid]>,
 ) -> Result<Vec<Fraction>, Error> {
     let whole: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT FROM unit_of_measure_type WHERE whole_units)")

@@ -75,7 +75,7 @@ pub struct FirmPlannedOrder {
 /// or removed. Only the snapshot timestamp depends on retaining that run.
 ///
 /// If the firm planned order is cancelled, the call firms the same row again. It keeps
-/// its ID, lines and hours. This has the same conditions as a first claim.
+/// its ID and lines. This has the same conditions as a first claim.
 ///
 /// # Errors
 ///
@@ -96,124 +96,118 @@ pub async fn firm_planned_order(
     )
     .fetch_one(&mut *tx)
     .await?;
-    let existing: Option<FirmPlannedOrder> = sqlx::query_as(
+    let mut orders = firm_in_transaction(&mut tx, authority, &[planned_order_id]).await?;
+    tx.commit().await?;
+    Ok(orders.remove(0))
+}
+
+/// Firms a set under the caller's MRP control lock.
+///
+/// Pass the authoritative run ID from the locked row. Roll back on any error.
+pub async fn firm_in_transaction(
+    db: &mut PgConnection,
+    authority: Option<Uuid>,
+    ids: &[Uuid],
+) -> Result<Vec<FirmPlannedOrder>, Error> {
+    let mut orders = sqlx::query_as::<_, FirmPlannedOrder>(
         "SELECT c.*, r.snapshot_at AS origin_snapshot_at, false AS created
          FROM mrp_firm_planned_order c LEFT JOIN mrp_run r ON r.id = c.origin_run_id
-         WHERE c.origin_planned_order_id = $1",
+         WHERE c.origin_planned_order_id = ANY($1) ORDER BY c.id FOR NO KEY UPDATE OF c",
     )
-    .bind(planned_order_id)
-    .fetch_optional(&mut *tx)
+    .bind(ids)
+    .fetch_all(&mut *db)
     .await?;
-    let cancelled = match existing {
-        Some(order) if order.status == "cancelled" => Some(order.id),
-        Some(order) => {
-            tx.commit().await?;
-            return Ok(order);
+    let mut pending: std::collections::BTreeSet<_> = ids.iter().copied().collect();
+    orders.retain(|order| {
+        if order.status == "cancelled" {
+            return false;
         }
-        None => None,
-    };
-
-    let run_id: Uuid = sqlx::query_scalar("SELECT mrp_run_id FROM mrp_planned_order WHERE id = $1")
-        .bind(planned_order_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| error::unknown("planned order", planned_order_id))?;
-    if authority != Some(run_id) {
-        return Err(error::stale_planned_order(planned_order_id));
+        pending.remove(&order.origin_planned_order_id);
+        true
+    });
+    if pending.is_empty() {
+        return Ok(orders);
     }
-
-    let firm_planned_order = match cancelled {
-        Some(id) => firm_again(&mut tx, id).await?,
-        None => claim(&mut tx, planned_order_id, run_id).await?,
-    };
-    control::advance_firming_seq(&mut tx).await?;
-    tx.commit().await?;
-    Ok(firm_planned_order)
-}
-
-/// Sets a cancelled firm order back to firmed.
-///
-/// The rows of a published plan never change, so the frozen values are still those of
-/// the planned order.
-async fn firm_again(db: &mut PgConnection, id: Uuid) -> Result<FirmPlannedOrder, Error> {
-    // A cancelled order does not count when an item gets whole units.
-    whole_units::check_firm_order(db, id).await?;
-    let order = sqlx::query_as(
-        "UPDATE mrp_firm_planned_order SET status = 'firmed'
-         WHERE id = $1 AND status = 'cancelled'
-         RETURNING *, (SELECT snapshot_at FROM mrp_run r WHERE r.id = origin_run_id) AS origin_snapshot_at,
-                   true AS created",
+    let ids: Vec<_> = pending.into_iter().collect();
+    let invalid: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT i.id,p.mrp_run_id FROM unnest($1::uuid[]) i(id)
+         LEFT JOIN mrp_planned_order p ON p.id=i.id
+         WHERE p.id IS NULL OR p.mrp_run_id IS DISTINCT FROM $2 ORDER BY i.id LIMIT 1",
     )
-    .bind(id)
-    .fetch_one(db)
+    .bind(&ids)
+    .bind(authority)
+    .fetch_optional(&mut *db)
     .await?;
-    Ok(order)
-}
-
-/// Copies a planned order with its inputs and hours to a new firm order.
-async fn claim(
-    db: &mut PgConnection,
-    planned_order_id: Uuid,
-    run_id: Uuid,
-) -> Result<FirmPlannedOrder, Error> {
-    let firm_planned_order = sqlx::query_as::<_, FirmPlannedOrder>(
+    if let Some((id, run)) = invalid {
+        return Err(if run.is_none() {
+            error::unknown("planned order", id)
+        } else {
+            error::stale_planned_order(id)
+        });
+    }
+    let new = sqlx::query_as::<_, FirmPlannedOrder>(
         "INSERT INTO mrp_firm_planned_order (
              id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
              item_source_id, order_type, intercompany, vendor_id, src_site_location_id,
-             bom_id, bom_revision_id, quantity, start_qty, release_date, receipt_date, available_date)
+             bom_id, bom_revision_id, quantity, start_qty, release_date, receipt_date, available_date,
+             mrp_start_date, mrp_due_date)
          SELECT uuidv7(), mrp_run_id, id, item_id, site_location_id, demand_pool_id,
                 item_source_id, order_type, intercompany, vendor_id, src_site_location_id,
-                bom_id, bom_revision_id, quantity, start_qty, release_date, receipt_date, available_date
-         FROM mrp_planned_order WHERE id = $1 AND mrp_run_id = $2
+                bom_id, bom_revision_id, quantity, start_qty, release_date, receipt_date, available_date,
+                coalesce(mrp_start_date,release_date), coalesce(mrp_due_date,available_date)
+         FROM mrp_planned_order WHERE id = ANY($1) AND mrp_run_id = $2 ORDER BY id
+         ON CONFLICT (origin_planned_order_id) DO NOTHING
          RETURNING *, (SELECT snapshot_at FROM mrp_run WHERE id = $2) AS origin_snapshot_at,
                    true AS created",
     )
-    .bind(planned_order_id)
-    .bind(run_id)
-    .fetch_one(&mut *db)
+    .bind(&ids)
+    .bind(authority)
+    .fetch_all(&mut *db)
     .await?;
-    if firm_planned_order.order_type != "purchase" {
-        freeze_lines(&mut *db, &firm_planned_order).await?;
+    let fresh: Vec<_> = new
+        .iter()
+        .filter(|o| o.order_type != "purchase")
+        .map(|o| o.id)
+        .collect();
+    if !fresh.is_empty() {
+        freeze_lines(db, &fresh).await?;
     }
-    whole_units::check_firm_order(&mut *db, firm_planned_order.id).await?;
-    // A late lot has no hours, so the next run looks for free hours for the firm order.
-    // A plan of an older version can have hours for a past due lot. They overlap the hours
-    // of other lots, so leave them out.
-    sqlx::query(
-        "INSERT INTO mrp_firm_planned_order_load
-             (firm_planned_order_id, bom_operation_id, work_center_id, load_date, load_s)
-         SELECT $1, l.bom_operation_id, l.work_center_id, l.load_date, l.load_s
-         FROM mrp_planned_order_load l
-         JOIN mrp_planned_order p ON p.mrp_run_id = l.mrp_run_id AND p.id = l.planned_order_id
-         WHERE l.mrp_run_id = $2 AND l.planned_order_id = $3 AND NOT p.past_due",
-    )
-    .bind(firm_planned_order.id)
-    .bind(run_id)
-    .bind(planned_order_id)
-    .execute(db)
-    .await?;
-    Ok(firm_planned_order)
+    let mut changed = new;
+    if changed.len() < ids.len() {
+        changed.extend(sqlx::query_as::<_, FirmPlannedOrder>(
+            "UPDATE mrp_firm_planned_order SET status='firmed'
+             WHERE origin_planned_order_id=ANY($1) AND status='cancelled'
+             RETURNING *, (SELECT snapshot_at FROM mrp_run WHERE id=$2) AS origin_snapshot_at, true AS created"
+        )
+        .bind(&ids)
+        .bind(authority)
+        .fetch_all(&mut *db)
+        .await?);
+    }
+    let firm_ids: Vec<_> = changed.iter().map(|o| o.id).collect();
+    whole_units::check_firm_orders(db, &firm_ids).await?;
+    control::advance_firming_seq(db).await?;
+    orders.extend(changed);
+    Ok(orders)
 }
 
-async fn freeze_lines(
-    db: &mut PgConnection,
-    firm_planned_order: &FirmPlannedOrder,
-) -> Result<(), Error> {
+async fn freeze_lines(db: &mut PgConnection, ids: &[Uuid]) -> Result<(), Error> {
     // Phantom expansion preserves the enabled lot at every depth. Exclude
     // intermediaries using only that lot's lineage, even if the BOM has changed.
     // An empty expansion has no children, no pegs and zero uncovered_qty.
     // A real leaf has a peg in this run or a positive uncovered_qty.
     sqlx::query(
         "WITH inputs AS (
-             SELECT r.*, o.order_type FROM mrp_requirement r
+             SELECT r.*, o.order_type, f.id AS firm_id FROM mrp_requirement r
              JOIN mrp_supply s ON s.mrp_run_id = r.mrp_run_id AND s.id = r.enables_supply_id
              JOIN mrp_planned_order o ON o.mrp_run_id = r.mrp_run_id AND o.id = r.demand_planned_order_id
-             WHERE r.mrp_run_id = $1 AND s.planned_order_id = $2
+             JOIN mrp_firm_planned_order f ON f.origin_run_id=s.mrp_run_id AND f.origin_planned_order_id=s.planned_order_id
+             WHERE f.id=ANY($1)
          )
          INSERT INTO mrp_firm_planned_order_line (
              id, firm_planned_order_id, line_number, line_type, item_id, site_location_id,
              demand_pool_id, bom_operation_line_id, quantity, need_date)
-         SELECT uuidv7(), $3, row_number() OVER (ORDER BY r.id),
+         SELECT uuidv7(), r.firm_id, row_number() OVER (PARTITION BY r.firm_id ORDER BY r.id),
                 CASE r.order_type
                     WHEN 'work' THEN 'component'
                     WHEN 'transfer' THEN 'transfer_dispatch'
@@ -221,15 +215,13 @@ async fn freeze_lines(
                 r.item_id, r.site_location_id, r.demand_pool_id, r.bom_operation_line_id,
                 r.required_qty, r.need_date
          FROM inputs r
-         WHERE NOT EXISTS (SELECT 1 FROM inputs child WHERE child.parent_requirement_id = r.id)
+         WHERE NOT EXISTS (SELECT 1 FROM inputs child WHERE child.firm_id = r.firm_id AND child.parent_requirement_id = r.id)
            AND (r.uncovered_qty > 0 OR EXISTS (
                SELECT 1 FROM mrp_pegging p
                WHERE p.mrp_run_id = r.mrp_run_id AND p.requirement_id = r.id
            ))",
     )
-    .bind(firm_planned_order.origin_run_id)
-    .bind(firm_planned_order.origin_planned_order_id)
-    .bind(firm_planned_order.id)
+    .bind(ids)
     .execute(db)
     .await?;
     Ok(())

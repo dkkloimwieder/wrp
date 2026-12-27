@@ -13,6 +13,8 @@ use crate::{Error, base_quantity, error};
 
 #[derive(sqlx::FromRow)]
 struct Transfer {
+    mrp_start: Option<NaiveDate>,
+    mrp_due: Option<NaiveDate>,
     transfer_order_id: Uuid,
     line_number: i32,
     id: Uuid,
@@ -35,12 +37,15 @@ pub(super) async fn load(
     warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
     let rows = sqlx::query_as::<_, Transfer>(
-        "SELECT l.transfer_order_id, l.line_number, l.id, l.item_id, h.src_site_location_id, h.dst_site_location_id, l.demand_pool_id,
+        "SELECT coalesce(f.mrp_start_date, f.release_date) AS mrp_start,
+                coalesce(f.mrp_due_date, f.available_date) AS mrp_due,
+                l.transfer_order_id, l.line_number, l.id, l.item_id, h.src_site_location_id, h.dst_site_location_id, l.demand_pool_id,
                 l.fulfilled_quantity - l.received_quantity AS in_transit, l.fulfilled_quantity,
                 greatest(0, l.quantity - l.fulfilled_quantity) AS awaiting, u.conversion_rate,
                 (h.dispatch_at AT TIME ZONE $1::text)::date AS dispatch_date,
                 (h.delivery_at AT TIME ZONE $1::text)::date AS delivery_date
          FROM transfer_order_line l
+         LEFT JOIN mrp_firm_planned_order f ON f.converted_transfer_order_id=l.transfer_order_id AND l.line_number=1 AND l.item_id=f.item_id
          JOIN transfer_order h ON h.id = l.transfer_order_id
          JOIN transfer_order_status hs ON hs.id = h.status_id
          JOIN transfer_order_line_status ls ON ls.id = l.status_id
@@ -85,6 +90,10 @@ pub(super) async fn load(
                 base_quantity(row.in_transit, rate)?,
                 row.delivery_date,
             )?;
+            leg.mrp_dates = row
+                .mrp_start
+                .zip(row.mrp_due)
+                .map(|(start, due)| mrp_core::MrpDates { start, due });
             leg.src_site_location_id = Some(origin.clone());
             out.supplies.push(leg);
         }
@@ -113,6 +122,10 @@ pub(super) async fn load(
                 row.delivery_date,
             )?;
             leg.received_qty = base_quantity(row.fulfilled_quantity, rate)?;
+            leg.mrp_dates = row
+                .mrp_start
+                .zip(row.mrp_due)
+                .map(|(start, due)| mrp_core::MrpDates { start, due });
             leg.src_site_location_id = Some(origin);
             leg.start_date = row.dispatch_date;
             leg.remaining_run_days = days;
@@ -121,7 +134,7 @@ pub(super) async fn load(
                 durable_key,
                 demand: DemandRef::TransferOrderLine(key(row.id)),
                 node: node(row.item_id, row.src_site_location_id, row.demand_pool_id),
-                need_date: row.dispatch_date.unwrap_or(today),
+                need_date: row.mrp_start.or(row.dispatch_date).unwrap_or(today),
                 quantity,
                 fulfilled_qty: Decimal::ZERO,
                 priority: 0,
