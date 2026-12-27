@@ -23,6 +23,8 @@ pub enum RunStatus {
 /// Committed outcome of a scheduling run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOutcome {
+    /// Orders made firm at publication.
+    pub firmed_orders: i32,
     /// Ledger entry for the run.
     pub run_id: Uuid,
     /// Status at completion of the run.

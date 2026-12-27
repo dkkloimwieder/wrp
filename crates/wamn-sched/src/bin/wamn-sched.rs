@@ -155,6 +155,7 @@ async fn main() -> Result<()> {
         "Run {}  status {status}  admission {}",
         result.run_id, result.admission_seq
     );
+    println!("Firmed orders {}", result.firmed_orders);
     let counts = result.counts;
     println!(
         "Operations {}  Bookings {}  Load rows {}  Exceptions {}  Orders {}  Warnings {}",
