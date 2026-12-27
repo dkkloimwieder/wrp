@@ -30,7 +30,7 @@ enum Event {
     Late,
     Scrap,
     Add(u32),
-    Cancel,
+    Cancel(usize, NaiveDate),
 }
 
 type Units = BTreeMap<String, Decimal>;
@@ -51,7 +51,7 @@ fn run(event: Event) -> Run {
             plant.sale("pump", 4, d);
             Change::Add(date(7))
         }
-        Event::Cancel => Change::Cancel(date(7)),
+        Event::Cancel(i, due) => Change::Cancel(date(u32::try_from(i).unwrap()), due),
         Event::Move(days) => Change::Move(days),
         Event::Early => {
             random.early_job = Some("shaft".into());
@@ -175,7 +175,7 @@ impl Run {
             }
             for (item, q) in expected {
                 let units = self.totals[i].get(&item).copied().unwrap_or_default();
-                if units != q && !(matches!(event, Event::Cancel) && units < q) {
+                if units != q && !(matches!(event, Event::Cancel(..)) && units < q) {
                     self.fail(
                         i,
                         &item,
@@ -228,7 +228,25 @@ impl Run {
                 }
             }
         }
-        println!("{event:?} moved preview dates {moved}");
+        let late: Vec<_> = self
+            .log
+            .world
+            .sales()
+            .iter()
+            .filter_map(|s| {
+                let shipped = date(u32::try_from(s.shipped_at.unwrap().0 / 86400).unwrap());
+                (shipped > s.order.need_date).then_some((s.order.need_date, shipped))
+            })
+            .collect();
+        println!(
+            "{event:?} orders {} moved preview dates {moved} late {late:?} first {:?}",
+            self.counts.last().unwrap().values().sum::<usize>(),
+            self.plans
+                .iter()
+                .enumerate()
+                .skip(from)
+                .find_map(|(i, p)| p.actions.first().map(|a| (i, &a.reason)))
+        );
     }
 }
 
@@ -324,6 +342,7 @@ fn b() {
         };
         assert_eq!(hours(&r, after) - hours(base(), after), 14400);
         assert_eq!(hours(base(), before) - hours(&r, before), 14400);
+        r.arrival(i, s, after);
         r.check(event, i, &[]);
     }
 }
@@ -342,12 +361,24 @@ fn c() {
 #[test]
 fn d() {
     let r = run(Event::Late);
-    assert!(r.log.inputs.iter().any(|s| s.supplies.iter().any(|o| {
-        o.node == r.nodes["steel"]
-            && o.wanted_date
-                .zip(o.fixed_receipt_date)
-                .is_some_and(|(a, b)| (b - a).num_days() == 5)
-    })));
+    let (i, o) = r
+        .log
+        .inputs
+        .iter()
+        .enumerate()
+        .find_map(|(i, s)| {
+            s.supplies
+                .iter()
+                .find(|o| {
+                    o.node == r.nodes["steel"]
+                        && o.wanted_date
+                            .zip(o.fixed_receipt_date)
+                            .is_some_and(|(a, b)| (b - a).num_days() == 5)
+                })
+                .map(|o| (i, o))
+        })
+        .unwrap();
+    r.arrival(i, o, o.fixed_receipt_date.unwrap());
     r.check(Event::Late, 0, &[]);
 }
 #[test]
@@ -399,39 +430,161 @@ fn f1() {
 fn f2() {
     sale(39)
 }
-#[test]
-fn g() {
-    let r = run(Event::Cancel);
-    r.check(Event::Cancel, 7, &[]);
-    println!(
-        "Cancellation day messages {}. Baseline {}",
-        r.plans[7].actions.len(),
-        base().plans[7].actions.len()
-    );
-    // Run-local IDs change when the last sale disappears.
-    let first = r.plans.iter().enumerate().skip(7).find_map(|(i, p)| {
-        p.actions
+
+use mrp_core::{
+    ActionTarget, ActionType, DemandRef, EnabledSupply, Requirement, SupplyOccurrence, SupplyRef,
+};
+impl Run {
+    fn arrival(&self, i: usize, o: &SupplyOccurrence, arrival: NaiveDate) {
+        let p = &self.plans[i];
+        let supply = SupplyRef::External {
+            supply_type: o.supply_type,
+            id: o.id.clone(),
+        };
+        let (req, available) = p
+            .peggings
             .iter()
-            .find(|m| {
-                !base().plans[i].actions.iter().any(|old| {
-                    old.action_type == m.action_type
-                        && old.node == m.node
-                        && old.reason == m.reason
-                        && old.scheduled_date == m.scheduled_date
-                        && old.suggested_date == m.suggested_date
-                        && old.scheduled_qty == m.scheduled_qty
-                        && old.suggested_qty == m.suggested_qty
-                })
+            .filter(|peg| peg.supply == supply)
+            .map(|peg| {
+                let r = p
+                    .requirements
+                    .iter()
+                    .find(|r| r.id == peg.requirement_id)
+                    .unwrap();
+                (r, peg.effective_avail_date.unwrap())
             })
-            .map(|m| (i, m))
-    });
-    let Some((day, message)) = first else {
-        r.fail(7, "pump", "no message after cancellation")
-    };
-    println!(
-        "First different message on day {day} {:?} {}",
-        message.action_type, message.reason
-    );
+            .min_by_key(|(r, _)| r.need_date)
+            .unwrap();
+        assert!(available >= arrival);
+        let need = req.need_date;
+        let arrival = available;
+        let days = (arrival - need).num_days();
+        if days <= 0 {
+            assert!(arrival <= need);
+            println!("day {i} arrival {arrival} slack {}", -days);
+            return;
+        }
+        let msg = p.actions.iter().find(|m| {
+            let related = match &m.target {
+                ActionTarget::WorkOrder(id) => {
+                    o.supply_type == SupplyType::WorkOrder && *id == o.id
+                }
+                ActionTarget::PurchaseOrderLine(id) => {
+                    o.supply_type == SupplyType::PurchaseOrderLine && *id == o.id
+                }
+                ActionTarget::PlannedOrder(id) => {
+                    req.enables_supply == Some(EnabledSupply::PlannedOrder(*id))
+                }
+                ActionTarget::Requirement(id) => req.id == *id,
+                _ => false,
+            };
+            related && m.reason.contains(&format!("{days} days"))
+        });
+        println!("day {i} need {need} arrival {arrival} {msg:?}");
+        if msg.is_none() {
+            self.fail(
+                i,
+                self.nodes.iter().find(|(_, n)| **n == o.node).unwrap().0,
+                "missing late message",
+            )
+        }
+    }
+}
+fn chain(p: &PlanningResult, r: &Requirement, items: &mut Vec<PoolNodeKey>) -> bool {
+    items.push(r.node.clone());
+    let mut real = false;
+    for peg in p.peggings.iter().filter(|x| x.requirement_id == r.id) {
+        let supply = match &peg.supply {
+            SupplyRef::External {
+                supply_type: SupplyType::WorkOrder,
+                id,
+            } => {
+                real = true;
+                EnabledSupply::WorkOrder(id.clone())
+            }
+            SupplyRef::Planned(id) => EnabledSupply::PlannedOrder(*id),
+            _ => continue,
+        };
+        for part in p
+            .requirements
+            .iter()
+            .filter(|x| x.enables_supply.as_ref() == Some(&supply))
+        {
+            real |= chain(p, part, items);
+        }
+    }
+    real
+}
+fn cancel(real: bool) {
+    for (i, p) in base().plans.iter().enumerate().skip(7) {
+        let mut sales: Vec<_> = p
+            .requirements
+            .iter()
+            .filter(|r| matches!(r.demand, DemandRef::SalesOrderLine(_)))
+            .collect();
+        sales.sort_by_key(|r| r.need_date);
+        for sale in sales.into_iter().rev() {
+            let mut items = vec![];
+            let has_job = chain(p, sale, &mut items);
+            if !real {
+                assert!(!has_job)
+            }
+            if has_job != real {
+                continue;
+            }
+            let event = Event::Cancel(i, sale.need_date);
+            let r = run(event);
+            r.check(event, i, &[]);
+            let item = r.nodes.iter().find(|(_, n)| **n == sale.node).unwrap().0;
+            if !real {
+                assert_eq!(
+                    base().totals[i][item] - r.totals[i][item],
+                    sale.required_qty
+                );
+                assert!(
+                    !r.plans[i]
+                        .requirements
+                        .iter()
+                        .any(|x| x.demand == sale.demand)
+                );
+                return;
+            }
+            let message = r.plans[i].actions.iter().find(|m| {
+                items.contains(&m.node)
+                    && matches!(
+                        m.action_type,
+                        ActionType::RescheduleOut
+                            | ActionType::ExcessWithinHorizon
+                            | ActionType::Cancel
+                            | ActionType::DecreaseQty
+                    )
+                    && matches!(
+                        m.target,
+                        ActionTarget::WorkOrder(_) | ActionTarget::PurchaseOrderLine(_)
+                    )
+                    && !p.actions.contains(m)
+            });
+            if let Some(m) = message {
+                println!("day {i} {m:?}");
+                return;
+            }
+            println!("actions {:?}", r.plans[i].actions);
+            r.fail(
+                i,
+                item,
+                "no new message for a real order in the canceled chain",
+            )
+        }
+    }
+    panic!("no sale with a real job")
+}
+#[test]
+fn g1() {
+    cancel(false)
+}
+#[test]
+fn g2() {
+    cancel(true)
 }
 #[test]
 fn h() {

@@ -640,17 +640,25 @@ impl World {
     }
 
     #[cfg(feature = "test-util")]
-    pub(crate) fn change_last_sale(&mut self, order: Option<OpenSale>) {
-        if let Some(order) = order {
-            self.sale_ids
-                .insert(order.demand.clone(), SaleId(self.sales.len()));
-            self.sales.push(Sale {
-                order,
-                shipped_at: None,
-            });
-        } else if let Some(sale) = self.sales.pop() {
-            self.sale_ids.remove(&sale.order.demand);
-        }
+    pub(crate) fn add_sale(&mut self, order: OpenSale) {
+        self.sale_ids
+            .insert(order.demand.clone(), SaleId(self.sales.len()));
+        self.sales.push(Sale {
+            order,
+            shipped_at: None,
+        });
+    }
+
+    #[cfg(feature = "test-util")]
+    pub(crate) fn cancel_sale(&mut self, due: NaiveDate) {
+        let index = self.sales.iter().position(|s| s.order.need_date == due);
+        self.sales.remove(found(index, "sale due on", due));
+        self.sale_ids = self
+            .sales
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.order.demand.clone(), SaleId(i)))
+            .collect();
     }
 
     #[cfg(feature = "test-util")]

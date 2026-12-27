@@ -94,8 +94,8 @@ pub enum Change {
     None,
     /// Add the last sale on this date.
     Add(NaiveDate),
-    /// Cancel the last sale on this date.
-    Cancel(NaiveDate),
+    /// Cancel on the first date the sale due on the second.
+    Cancel(NaiveDate, NaiveDate),
     /// Shift one released job in the schedule read by MRP.
     Move(i64),
 }
@@ -614,12 +614,17 @@ impl Reporter<'_> {
 
 impl Observer for Reporter<'_> {
     fn change_sales(&mut self, date: NaiveDate, world: &mut World) -> bool {
-        if matches!(self.2,Change::Add(d)|Change::Cancel(d) if d==date) {
-            world.change_last_sale(self.3.take());
-            true
-        } else {
-            false
+        match self.2 {
+            Change::Add(d) if d == date => {
+                let Some(order) = self.3.take() else {
+                    return false;
+                };
+                world.add_sale(order);
+            }
+            Change::Cancel(d, due) if d == date => world.cancel_sale(due),
+            _ => return false,
         }
+        true
     }
     fn reduced(&mut self, order: SupplyKey) {
         self.0.borrow_mut().reduced.insert(real(order));
