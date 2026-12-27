@@ -478,6 +478,23 @@ pub struct World {
 }
 
 impl World {
+    /// Models manual orders without a source plan or a published schedule.
+    #[cfg(feature = "test-util")]
+    pub fn manual_orders(&mut self) {
+        self.set_queues(BTreeMap::new(), Vec::new());
+        for job in self.jobs.values_mut() {
+            job.mrp_dates = None;
+            for op in &mut job.operations {
+                op.scheduled_start_at = None;
+                op.scheduled_end_at = None;
+            }
+        }
+        for transfer in self.transfers.values_mut() {
+            transfer.mrp_dates = None;
+            transfer.scheduled = None;
+        }
+    }
+
     /// Builds the factory at the start of a trial.
     ///
     /// # Errors

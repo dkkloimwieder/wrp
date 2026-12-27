@@ -208,7 +208,10 @@ async fn run_with_losses(
                 same(&date.to_string(), &own, &stored);
                 days.push(day);
             }
-            Event::Schedule(_) => {}
+            Event::Schedule(_) => {
+                shop.schedule(days.last().ok_or("a plan before the schedule")?.view.date)
+                    .await?;
+            }
             event => {
                 found += usize::from(matches!(event, Event::Scrapped(_)));
                 shop.repeat(&event).await?;

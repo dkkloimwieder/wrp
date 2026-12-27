@@ -652,14 +652,19 @@ impl<'a> PlanInput<'a> {
         row.remaining_run_days = Some(working_days(&calendar, from, to)?);
         if self.work_dates == ReleasedWorkDates::Schedule {
             // Without a place in the schedule, the planned date counts.
-            let end = job.operations.last().and_then(|row| match &row.status {
-                OperationStatus::Running(run) => Some(run.end_at),
-                _ => row.scheduled_end_at,
-            });
-            if let Some(start) = job.operations.first().and_then(|op| op.scheduled_start_at) {
+            let open = job
+                .operations
+                .iter()
+                .filter(|op| !matches!(op.status, OperationStatus::Done(_)));
+            if open
+                .clone()
+                .all(|op| op.scheduled_start_at.is_some() && op.scheduled_end_at.is_some())
+                && let Some(start) = open.clone().filter_map(|op| op.scheduled_start_at).min()
+                && let Some(end) = open.filter_map(|op| op.scheduled_end_at).max()
+            {
                 row.start_date = Some(self.date_at(start)?);
+                row.revised_eta_date = Some(self.date_at(end)?);
             }
-            row.revised_eta_date = end.map(|at| self.date_at(at)).transpose()?;
         }
         Ok(row)
     }

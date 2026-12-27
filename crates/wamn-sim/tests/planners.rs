@@ -486,6 +486,11 @@ fn has(rows: &[String], text: &str) -> bool {
 async fn row_23_the_first_plan_equals_the_runs_on_the_database(pool: PgPool) -> TestResult {
     let f = Factory::new(&pool, "America/New_York").await?;
     f.demand().await?;
+    // Two equal lots must have different schedule keys.
+    sqlx::query("UPDATE item_source SET max_order_qty = 2 WHERE item_id = $1")
+        .bind(f.pump)
+        .execute(&pool)
+        .await?;
     let names = [
         "operation",
         "operation early",
@@ -930,6 +935,7 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
         }
         let transfer = world.order_transfer(trip_lot);
         world.dispatch(transfer, trip, none)?;
+        world.manual_orders();
         world.check();
         Ok((world, id, transfer))
     };
