@@ -68,6 +68,34 @@ fn only_a_history_asks_for_the_origins() -> Result<(), PlanError> {
 }
 
 #[test]
+fn with_a_history_a_very_small_need_is_one_millionth() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let [pump, kit, grease] = ["pump", "kit", "grease"].map(|name| b.item(name));
+    for (item, part) in [(&pump, &kit), (&kit, &grease)] {
+        let bom = b.bom(item);
+        b.component(&bom, part, Decimal::new(1, 3));
+        b.make(item, &bom, 1);
+    }
+    b.buy(&grease, 1);
+    // 0.02 kg need 0.00002 kits and 0.00000002 kg of grease.
+    b.sale(&pump, Decimal::new(2, 2), 9);
+    let mut s = b.build();
+    for phantom in [false, true] {
+        s.policies[1].phantom = phantom;
+        s.history = None;
+        let error = plan_compact(&s).expect_err("a run on the database refuses the need");
+        assert!(error.is_requirement_rounded_to_zero());
+
+        s.history = Some(PlanHistory::default());
+        let result = plan_compact(&s)?.into_owned();
+        let bought: Vec<_> = result.planned_orders_for_node(&grease).collect();
+        assert_eq!(bought.len(), 1);
+        assert_eq!(bought[0].quantity, Decimal::new(1, 6));
+    }
+    Ok(())
+}
+
+#[test]
 fn lots_with_one_group_number_belong_together() -> Result<(), PlanError> {
     let mut s = purchases();
     s.sources[0].max_order_qty = Some(Decimal::from(4));

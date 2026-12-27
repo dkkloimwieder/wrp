@@ -415,7 +415,8 @@ fn supplies_and_needs(
         }
     }
     let mut needs = Vec::new();
-    for row in &plan.result.requirements {
+    let rows = plan.result.requirements.iter();
+    for row in rows.filter(|row| !pool.own_inputs.contains_key(&row.id)) {
         let day = row.need_date.max(plan.snapshot_date);
         needs.push(Need {
             id: row.id,
@@ -543,7 +544,8 @@ pub(super) fn add_pegs(
         sooner.free.insert((day, key.clone()));
     }
     for (i, peg) in pegs.iter().enumerate() {
-        if peg.pegging_type == PeggingType::Soft {
+        let own_input = pool.own_inputs.contains_key(&peg.requirement_id);
+        if peg.pegging_type == PeggingType::Soft && !own_input {
             let day = arrival(pool, &peg.supply);
             let used = sooner.used.entry(day).or_default();
             used.insert((day_of(peg.requirement_id), i));

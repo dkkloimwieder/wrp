@@ -1044,15 +1044,15 @@ fn check_new_orders(run: &Run, name: &str) -> usize {
 
 // ---- Rests in kilograms ----
 
-/// The scrap in percent of a rest gets smaller and smaller. It must end, because MRP refuses a
-/// part need that rounds to zero.
+/// The scrap in percent of a rest gets smaller and smaller. It must end, also if the need of a
+/// rest for a part rounds to zero.
 #[test]
 fn a_chain_in_kilograms_makes_all_its_sales() {
     let scrap = Events {
         assembly_scrap_pct: Some(Range::normal(units(0), units(4))),
         ..Events::default()
     };
-    for ratio in ["0.1", "0.25", "0.4"].map(decimal) {
+    for ratio in ["0.001", "0.1", "0.25", "0.4"].map(decimal) {
         for seed in 0..20 {
             let mut random = Generator::new(seed);
             let mut below = |limit: u64| u32::try_from(random.next_u64() % limit).unwrap();

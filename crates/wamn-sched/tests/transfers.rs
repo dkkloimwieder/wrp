@@ -472,6 +472,44 @@ async fn test_05_closed_days_move_dispatch_and_arrival(pool: PgPool) -> Result<(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_can_start_in_each_pass_of_a_repeated_midnight_hour(pool: PgPool) -> Result<()> {
+    // The clock goes back from 01:00 to 00:00 on October 25, at 01:00 UTC. This is Day 293.
+    wamn_mrp::set_planning_timezone(&pool, "Atlantic/Azores").await?;
+    Shop::with(&pool, Source::Stock, 1, 2, 296).await?;
+    let second: DateTime<Utc> = "2026-10-25T01:00:00Z".parse()?;
+    for (minutes, first_midnight, change) in [(-30, -30, Some(30)), (30, -30, None)] {
+        let start = second + Duration::minutes(minutes);
+        let plan = wamn_mrp::RunOptions {
+            extract: wamn_mrp::ExtractOptions::new(start),
+            run_type: wamn_mrp::RunType::Authoritative,
+            snapshot_uri: None,
+        };
+        let mut options = options(wamn_mrp::run(&pool, &plan).await?.run_id);
+        options.extract.snapshot_at = start;
+        options.extract.horizon_end_at = start + Duration::days(10);
+        let snapshot = extract(&pool, &options.extract).await?.snapshot;
+        let day = snapshot.local_days[0];
+        let minute = |at: SchedTime| at.0 / 60;
+        // Only the first pass sees the hour that occurs twice.
+        assert_eq!(minute(day.start_at), first_midnight, "{start}");
+        assert_eq!(day.clock_change_at.map(minute), change, "{start}");
+        for site in &snapshot.site_day_tables {
+            let open = site.working_days[0];
+            assert_eq!(
+                (open.day_start_at, open.day_end_at),
+                (day.start_at, day.end_at)
+            );
+        }
+        let id = run(&pool, &options).await?.run_id;
+        let rows = transfers(&pool, id).await?;
+        let trip = (rows[0].dispatch_at, rows[0].arrival_at);
+        let leaves = start.max(second);
+        assert_eq!(trip, (Some(leaves), Some(leaves + Duration::days(2))));
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn test_06_zero_transit_days_need_a_day_open_at_both_sites(pool: PgPool) -> Result<()> {
     let shop = Shop::with(&pool, Source::Make(5), 1, 0, 5).await?;
     let options = options(mrp(&pool).await?);

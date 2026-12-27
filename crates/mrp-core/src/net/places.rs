@@ -130,7 +130,8 @@ fn assign_again(plan: &mut PlanState<'_>, pool: &mut PoolState<'_>) -> Result<()
         .collect();
     let mut pegs = Vec::with_capacity(result.peggings.len());
     for peg in std::mem::take(&mut result.peggings) {
-        if peg.pegging_type == PeggingType::Hard {
+        let fixed = pool.own_inputs.contains_key(&peg.requirement_id);
+        if peg.pegging_type == PeggingType::Hard || fixed {
             pegs.push(peg);
             continue;
         }
@@ -196,6 +197,9 @@ fn assign_again(plan: &mut PlanState<'_>, pool: &mut PoolState<'_>) -> Result<()
             let expected = pool.supplies[key].expected_date();
             pegs.push(soft_peg(row.id, key.clone(), expected, take));
         }
+    }
+    if !pool.own_inputs.is_empty() {
+        merge_pegs(&mut pegs)?;
     }
     result.peggings = pegs;
     let rest: Vec<_> = order
@@ -401,13 +405,16 @@ pub(super) fn prefer_receipts(
         SupplyRef::Planned(id) => Some(orders[id.slot() - orders[0].id.slot()].available_date),
         key => pool.supplies[key].expected_date(),
     };
+    let soft = |peg: &Pegging| {
+        peg.pegging_type == PeggingType::Soft && !pool.own_inputs.contains_key(&peg.requirement_id)
+    };
     let pegs = &mut plan.result.peggings;
     let late: Vec<_> = (0..pegs.len())
         .filter_map(|i| {
             let peg = &pegs[i];
             let ready = arrival(&peg.supply);
             let refill = reserve(&peg.supply);
-            let late = peg.pegging_type == PeggingType::Soft
+            let late = soft(peg)
                 && (refill || pool.supplies[&peg.supply].later_date.is_some())
                 && ready > Some(need(peg.requirement_id));
             late.then_some((i, ready, refill))
@@ -422,8 +429,8 @@ pub(super) fn prefer_receipts(
         (real && !reserve(key)).then(|| pool.supplies[key].expected_date())?
     };
     let used = pegs.iter().enumerate().filter_map(|(i, peg)| {
-        let soft = peg.pegging_type == PeggingType::Soft;
-        soft.then(|| receipt(&peg.supply))
+        soft(peg)
+            .then(|| receipt(&peg.supply))
             .flatten()
             .map(|date| (date, peg.supply.clone(), Some(i)))
     });

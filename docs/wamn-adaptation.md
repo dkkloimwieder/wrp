@@ -518,7 +518,7 @@ if an internal check fails. Use `PlanError::is_internal_invariant()` to identify
 
 Preserve intermediate precision. Round each final component requirement half-up once to six decimal places. For an item with whole units, round it up once to a whole number.
 For work orders, apply the scrap allowance once in the line unit. Subtract actual consumption before conversion to base units.
-If the initial positive requirement rounds to zero in base units, reject it.
+If the initial positive requirement rounds to zero in base units, reject it. A simulation goes on with 0.000001 instead, because scrap can leave very small orders.
 If the gross input rounds to a positive quantity and the balance rounds to zero, the job has no remaining demand for that input.
 Material issues can precede production. Never rebuild existing work order inputs from the BOM or infer consumption from remaining output.
 If unfinished output needs more material, record the extra requirement on the work order.

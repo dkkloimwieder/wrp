@@ -843,6 +843,7 @@ impl Need<'_> {
         };
         let day = self.requirement.need_date;
         let mut attainable_day = None;
+        let own_output = pool.own_inputs.get(&self.requirement.id);
         while self.open > Decimal::ZERO {
             let Some(key) = queue.get(*index) else { break };
             let Some(balance) = pool.supplies.get_mut(key) else {
@@ -855,7 +856,9 @@ impl Need<'_> {
                 queue.remove(*index);
                 continue;
             }
-            if balance.is_refill(self.refills_before) {
+            let is_own =
+                own_output.is_some_and(|output| output == pool.free_parts.get(key).unwrap_or(key));
+            if is_own || balance.is_refill(self.refills_before) {
                 *index += 1;
                 continue;
             }
@@ -901,6 +904,8 @@ impl Need<'_> {
                 // After skipping an older receipt, compact the queue once at the end.
                 if *index == 0 {
                     queue.pop_front();
+                } else if matches!(pass, SupplyPass::Beyond(_)) {
+                    queue.remove(*index);
                 } else {
                     *index += 1;
                 }
