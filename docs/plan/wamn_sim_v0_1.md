@@ -1290,7 +1290,6 @@ Ctrl-C during `run` cancels the run. After a cancel, also from another process, 
 - The due time of a late planned lot can change after the release of other late lots. MRP can then give the lot another need. This changes only the order of late work.
 - With `schedule_days` below `replan_days`, the schedule of the simulation knows running work and the present dates of the supplies. The scheduler of the database does not.
 - With `release_days` 0, the lots of a group become real one after the other. The plan of the others can change then.
-  This happens if purchases always come late. It also happens without a forecast if the notice of sales is shorter than the purchase lead time. Use a release window, a forecast or `combine_days` 0.
 - The calculated reorder point and the safety stock in days use the average of all sales of the simulated days, also of sales that no plan knows yet.
 - With `replan_days` above 1, a sale cannot take units that the plan assigned to a forecast before the next replan.
 - Unfinished work at T has no labor for its running operation yet.

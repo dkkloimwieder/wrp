@@ -29,6 +29,8 @@ pub(crate) struct Validated<'a> {
     pub(crate) capabilities: BTreeMap<ExtKey, &'a Capability>,
     /// Individual resources by resource identifier.
     pub(crate) resources: BTreeMap<ExtKey, &'a Resource>,
+    /// Sorted members of each group without duplicates.
+    pub(crate) group_members: BTreeMap<&'a ExtKey, Vec<&'a ExtKey>>,
     /// Groups by group identifier.
     pub(crate) resource_groups: BTreeMap<ExtKey, &'a ResourceGroup>,
     /// Orders by source-qualified identity.
@@ -85,6 +87,7 @@ pub(crate) fn validate(snapshot: &SchedulingSnapshot) -> Result<Validated<'_>, S
         load_buckets: index(&snapshot.load_buckets, |b| &b.bucket_id, "bucket_id")?,
         capabilities: index(&snapshot.capabilities, |c| &c.id, "capability id")?,
         resources: index(&snapshot.resources, |r| &r.id, "resource id")?,
+        group_members: BTreeMap::new(),
         resource_groups: index(&snapshot.resource_groups, |g| &g.id, "group id")?,
         orders: index(&snapshot.orders, |o| &o.order_ref, "order reference")?,
         operations: BTreeMap::new(),
@@ -119,6 +122,7 @@ pub(crate) fn validate(snapshot: &SchedulingSnapshot) -> Result<Validated<'_>, S
     check_durable_keys(&snapshot.capabilities, |c| &c.durable_key)?;
     check_times(&view, snapshot.config.horizon_end_at)?;
     check_resources(snapshot, &view)?;
+    view.group_members = crate::crp::group_members(&view);
     check_transfers(&view, snapshot.config.horizon_end_at)?;
     compile_graph(&mut view, &snapshot.precedence_edges)?;
     view.topological_order = topological_order(&view)?;

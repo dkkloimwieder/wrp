@@ -285,14 +285,17 @@ fn primary_target(op: &SchedOperation) -> LoadTarget {
     }
 }
 
-fn group_members<'a>(view: &Validated<'a>, group: &ExtKey) -> Vec<&'a ExtKey> {
-    let mut ids: Vec<_> = view.resource_groups[group]
-        .member_resource_ids
-        .iter()
-        .collect();
-    ids.sort_unstable_by_key(|id| &view.resources[*id].durable_key);
-    ids.dedup();
-    ids
+/// Sort each group once for placement and load accounting.
+pub(crate) fn group_members<'a>(view: &Validated<'a>) -> BTreeMap<&'a ExtKey, Vec<&'a ExtKey>> {
+    view.resource_groups
+        .values()
+        .map(|group| {
+            let mut ids: Vec<_> = group.member_resource_ids.iter().collect();
+            ids.sort_unstable_by_key(|id| &view.resources[*id].durable_key);
+            ids.dedup();
+            (&group.id, ids)
+        })
+        .collect()
 }
 
 /// A primary resource and its calendar and run duration for one operation.
@@ -385,12 +388,12 @@ pub(crate) fn projections<'a>(
     let op = view.operations[key];
     let selector = &op.requirements[0].selector;
     let members = match selector {
-        ResourceSelector::Specific(id) => vec![id],
-        ResourceSelector::Group { group_id, .. } => group_members(view, group_id),
+        ResourceSelector::Specific(id) => &[id][..],
+        ResourceSelector::Group { group_id, .. } => view.group_members[group_id].as_slice(),
     };
     let order = order_sort_key(view, &key.order_ref);
     let mut candidates = Vec::with_capacity(members.len());
-    for id in members {
+    for &id in members {
         let resource = view.resources[id];
         let calendar = &view.calendars[&resource.calendar_id].intervals;
         // Even zero work needs a group member with open time.
@@ -913,8 +916,8 @@ fn aggregate_load(view: &Validated<'_>, result: &mut SchedulingResult) -> Result
     }
     for (target, bookings) in by_target {
         let members = match target {
-            LoadTarget::Resource(id) => vec![id],
-            LoadTarget::Group { group_id, .. } => group_members(view, group_id),
+            LoadTarget::Resource(id) => &[id][..],
+            LoadTarget::Group { group_id, .. } => view.group_members[group_id].as_slice(),
         };
         for bucket in view.load_buckets.values() {
             let span = TimeInterval {
@@ -936,7 +939,7 @@ fn aggregate_load(view: &Validated<'_>, result: &mut SchedulingResult) -> Result
             if load_s == 0 {
                 continue;
             }
-            let capacity_s = capacity(view, &members, span)?;
+            let capacity_s = capacity(view, members, span)?;
             if load_s > capacity_s {
                 result.exceptions.push(SchedExceptionMessage {
                     exception_type: ExceptionType::CapacityOverload,
@@ -1176,6 +1179,7 @@ mod tests {
         group.member_resource_ids.push(member);
         let mut view = crate::validate::validate(&s)?;
         view.resource_groups.insert(group.id.clone(), &group);
+        view.group_members = super::group_members(&view);
         let r = super::schedule(&s, &view)?;
         assert_eq!((r.load_buckets[0].capacity_s, r.exceptions.len()), (1, 1));
         assert_eq!(exceptions(&r), [(ExceptionType::CapacityOverload, Some(0))]);
