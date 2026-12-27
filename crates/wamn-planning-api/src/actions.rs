@@ -129,6 +129,11 @@ pub(crate) struct Capacity {
     plan_capacity: bool,
     capacity_limit_pct: Value,
     capacity_buffer_days: Option<i32>,
+    #[serde(default, deserialize_with = "present")]
+    firm_window_days: Option<Value>,
+    open_order_tolerance_days: Option<i32>,
+    capacity_period_days: Option<i32>,
+    combine_start: Option<String>,
     // Preserve explicit null so callers can clear a previously configured limit.
     #[serde(default, deserialize_with = "present")]
     max_plan_rows: Option<Value>,
@@ -141,14 +146,14 @@ fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Value>, D::
 }
 
 // The database stores a 32-bit integer.
-fn combine_days(value: &Value, other: &str) -> Result<i32, Error> {
+fn setting_days(name: &str, value: &Value, other: &str) -> Result<i32, Error> {
     value
         .as_i64()
         .and_then(|days| i32::try_from(days).ok())
         .filter(|&days| days >= 0)
         .ok_or_else(|| {
             invalid(format!(
-                "combine_days must be an integer between 0 and {} or {other}.",
+                "{name} must be an integer between 0 and {} or {other}.",
                 i32::MAX
             ))
         })
@@ -190,16 +195,37 @@ pub(crate) async fn capacity(
     };
     let combined = match &input.combine_days {
         None | Some(Value::Null) => None,
-        Some(value) => Some(combine_days(value, "null")?),
+        Some(value) => Some(setting_days("combine_days", value, "null")?),
     };
-    let (saved, days, max_plan_rows, combined): (Decimal, i32, Option<i64>, Option<i32>) =
+    let window = match &input.firm_window_days {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(setting_days("firm_window_days", v, "null")?),
+    };
+    if input.open_order_tolerance_days.is_some_and(|days| days < 0) {
+        return Err(invalid("open_order_tolerance_days must be nonnegative."));
+    }
+    if !matches!(input.capacity_period_days, None | Some(1 | 7)) {
+        return Err(invalid("capacity_period_days must be 1 or 7."));
+    }
+    if !matches!(
+        input.combine_start.as_deref(),
+        None | Some("first_need" | "fixed")
+    ) {
+        return Err(invalid("combine_start must be first_need or fixed."));
+    }
+    let (saved, days, max_plan_rows, combined, window, tolerance, period, start): (Decimal, i32, Option<i64>, Option<i32>, Option<i32>, i32, i32, String) =
         sqlx::query_as(
             "UPDATE system_setting SET plan_capacity=$1, capacity_limit_pct=$2,
              capacity_buffer_days=coalesce($3,capacity_buffer_days),
              max_plan_rows=CASE WHEN $4 THEN $5 ELSE max_plan_rows END,
-             combine_days=CASE WHEN $6 THEN $7 ELSE combine_days END
+             combine_days=CASE WHEN $6 THEN $7 ELSE combine_days END,
+             firm_window_days=CASE WHEN $8 THEN $9 ELSE firm_window_days END,
+             open_order_tolerance_days=coalesce($10,open_order_tolerance_days),
+             capacity_period_days=coalesce($11,capacity_period_days),
+             combine_start=coalesce($12,combine_start)
          WHERE singleton_key
-         RETURNING capacity_limit_pct, capacity_buffer_days, max_plan_rows, combine_days",
+         RETURNING capacity_limit_pct, capacity_buffer_days, max_plan_rows, combine_days,
+                   firm_window_days, open_order_tolerance_days, capacity_period_days, combine_start",
         )
         .bind(input.plan_capacity)
         .bind(limit)
@@ -208,6 +234,11 @@ pub(crate) async fn capacity(
         .bind(rows)
         .bind(input.combine_days.is_some())
         .bind(combined)
+        .bind(input.firm_window_days.is_some())
+        .bind(window)
+        .bind(input.open_order_tolerance_days)
+        .bind(input.capacity_period_days)
+        .bind(input.combine_start)
         .fetch_one(&pool)
         .await?;
     Ok(Json(json!({
@@ -216,6 +247,8 @@ pub(crate) async fn capacity(
         "capacity_buffer_days": days,
         "max_plan_rows": max_plan_rows,
         "combine_days": combined,
+        "firm_window_days":window,"open_order_tolerance_days":tolerance,
+        "capacity_period_days":period,"combine_start":start,
     })))
 }
 
@@ -262,7 +295,9 @@ pub(crate) async fn mrp(State(pool): State<PgPool>, JsonBody(input): JsonBody<Mr
         extract.combine_days = Some(if value == "item" {
             wamn_mrp::CombineDays::Item
         } else {
-            wamn_mrp::CombineDays::Days(combine_days(value, "\"item\"")?.unsigned_abs())
+            wamn_mrp::CombineDays::Days(
+                setting_days("combine_days", value, "\"item\"")?.unsigned_abs(),
+            )
         });
     }
     if let Some(days) = input.horizon_days {
@@ -513,7 +548,7 @@ pub(crate) async fn scheduling(
         "admission_seq": run.admission_seq, "warnings": run.warnings,
         "counts": {
             "operations": counts.operations, "bookings": counts.bookings, "load_rows": counts.load_rows,
-            "exceptions": counts.exceptions, "orders": counts.orders,
+            "exceptions": counts.exceptions, "orders": counts.orders,"firmed_orders":run.firmed_orders,
             "transfers": counts.transfers, "late_transfers": counts.late_transfers
         }
     })))

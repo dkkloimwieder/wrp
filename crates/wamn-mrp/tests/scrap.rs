@@ -969,24 +969,20 @@ async fn hours(pool: &PgPool) -> TestResult<CapacityInput> {
     Ok(input.ok_or("missing capacity")?)
 }
 
-fn booked(input: &CapacityInput) -> Vec<i64> {
-    let steps = input.stored_operations.iter();
-    steps.map(|step| step.days.values().sum()).collect()
+fn remaining(input: &CapacityInput) -> Vec<i64> {
+    input.existing_orders[0]
+        .operations
+        .iter()
+        .map(|op| op.remaining_s)
+        .collect()
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn booked_days_of_a_converted_order_stay_valid_after_a_loss(pool: PgPool) -> TestResult {
+async fn hours_of_a_converted_order_follow_a_loss(pool: PgPool) -> TestResult {
     let (p, _, before) = converted(&pool, 16).await?;
-    assert!(before.existing_orders.is_empty());
-    assert_eq!(booked(&before), [16 * 3600, 16 * 3600]);
+    assert_eq!(remaining(&before), [16 * 3600, 16 * 3600]);
     post_scrap(&pool, p.scrap(p.job, 2)).await?;
-    let after = hours(&pool).await?;
-    assert!(
-        after.existing_orders.is_empty(),
-        "the days are placed again"
-    );
-    assert_eq!(booked(&after), [14 * 3600, 14 * 3600]);
-    // Somebody changed the quantity by hand. Then the days do not count any more.
+    assert_eq!(remaining(&hours(&pool).await?), [14 * 3600, 14 * 3600]);
     sqlx::query("UPDATE work_order SET quantity = 12")
         .execute(&pool)
         .await?;

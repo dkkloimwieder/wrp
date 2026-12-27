@@ -24,6 +24,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Firm work starting within this many days, or all scheduled work.
+    SetFirmWindowDays { days: String },
+    /// Set the tolerance for late open orders.
+    SetOpenOrderToleranceDays { days: i32 },
+    /// Plan capacity by day or week.
+    SetCapacityPeriodDays { days: i32 },
+    /// Start grouping on fixed dates or the first need.
+    SetCombineStart { start: String },
     /// Apply pending database migrations.
     Migrate,
     /// Set the database planning timezone using a PostgreSQL timezone name.
@@ -189,6 +197,37 @@ async fn main() -> Result<()> {
                 .execute(&pool)
                 .await?;
             println!("Maximum plan rows  {limit}");
+        }
+        Command::SetFirmWindowDays { days } => {
+            let days = if days == "all" {
+                None
+            } else {
+                Some(days.parse::<i32>()?)
+            };
+            sqlx::query("UPDATE system_setting SET firm_window_days=$1 WHERE singleton_key")
+                .bind(days)
+                .execute(&pool)
+                .await?;
+        }
+        Command::SetOpenOrderToleranceDays { days } => {
+            sqlx::query(
+                "UPDATE system_setting SET open_order_tolerance_days=$1 WHERE singleton_key",
+            )
+            .bind(days)
+            .execute(&pool)
+            .await?;
+        }
+        Command::SetCapacityPeriodDays { days } => {
+            sqlx::query("UPDATE system_setting SET capacity_period_days=$1 WHERE singleton_key")
+                .bind(days)
+                .execute(&pool)
+                .await?;
+        }
+        Command::SetCombineStart { start } => {
+            sqlx::query("UPDATE system_setting SET combine_start=$1 WHERE singleton_key")
+                .bind(start)
+                .execute(&pool)
+                .await?;
         }
         Command::SetCombineDays { days } => {
             let days = match days {

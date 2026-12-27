@@ -22,6 +22,8 @@ struct FirmPlannedOrder {
     src_site_location_id: Option<Uuid>,
     quantity: Decimal,
     start_qty: Decimal,
+    mrp_start: NaiveDate,
+    mrp_due: NaiveDate,
     release_date: NaiveDate,
     receipt_date: NaiveDate,
     available_date: NaiveDate,
@@ -43,7 +45,9 @@ struct Line {
 pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Result<(), Error> {
     let rows = sqlx::query_as::<_, FirmPlannedOrder>(
         "SELECT id, item_id, site_location_id, demand_pool_id, item_source_id, order_type, src_site_location_id,
-                quantity, start_qty, release_date, receipt_date, available_date
+                quantity, start_qty, release_date, receipt_date, available_date,
+                coalesce(mrp_start_date, release_date) AS mrp_start,
+                coalesce(mrp_due_date, available_date) AS mrp_due
          FROM mrp_firm_planned_order WHERE status = 'firmed' ORDER BY id",
     )
     .fetch_all(&mut *db)
@@ -66,11 +70,17 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
             ),
             other => return Err(error::unknown("type of firm planned order", other)),
         };
-        // The frozen dates also retain the original processing interval if
-        // the site's item policy has changed since the order was firmed.
-        let gr_processing_days = working_days(&calendar, row.receipt_date, row.available_date)?;
+        let place = out.schedule.get(&key(row.id));
+        let gr_processing_days = if place.is_some() {
+            out.processing_days(&node)
+        } else {
+            working_days(&calendar, row.receipt_date, row.available_date)?
+        };
         out.supplies.push(SupplyOccurrence {
-            mrp_dates: None,
+            mrp_dates: Some(mrp_core::MrpDates {
+                start: row.mrp_start,
+                due: row.mrp_due,
+            }),
             durable_key: format!("order:{}", row.id),
             supply_type: SupplyType::FirmPlannedOrder,
             id: key(row.id),
@@ -83,9 +93,9 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
             fixed_receipt_date: Some(row.receipt_date),
             wanted_date: None,
             refill_date: None,
-            revised_eta_date: None,
+            revised_eta_date: place.map(|p| p.finish),
             available_date: Some(row.available_date),
-            start_date: Some(row.release_date),
+            start_date: Some(place.map_or(row.release_date, |p| p.start)),
             remaining_run_days,
             gr_processing_days,
             firm_planned_order_type: Some(order_type),
@@ -99,7 +109,7 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
 
     let lines = sqlx::query_as::<_, Line>(
         "SELECT l.id, l.firm_planned_order_id, l.line_number, l.item_id,
-                l.site_location_id, l.demand_pool_id, l.quantity, l.need_date,
+                l.site_location_id, l.demand_pool_id, l.quantity, coalesce(c.mrp_start_date,c.release_date) AS need_date,
                 l.bom_operation_line_id
          FROM mrp_firm_planned_order_line l
          JOIN mrp_firm_planned_order c ON c.id = l.firm_planned_order_id

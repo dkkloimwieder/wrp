@@ -118,3 +118,30 @@ async fn a_run_reports_the_days_that_it_used(pool: PgPool) -> Result<()> {
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_setting_saves_scheduling_and_netting_defaults(pool: PgPool) -> Result<()> {
+    let body = json!({"plan_capacity":true,"capacity_limit_pct":80,"firm_window_days":null,"open_order_tolerance_days":3,"capacity_period_days":7,"combine_start":"first_need"});
+    let saved = call(&pool, "PUT", SETTING, &serde_json::to_vec(&body)?, 200).await?;
+    let catalog = get(&pool, "/api/catalog").await?;
+    for key in [
+        "firm_window_days",
+        "open_order_tolerance_days",
+        "capacity_period_days",
+        "combine_start",
+    ] {
+        assert_eq!(saved.get(key), body.get(key));
+        assert_eq!(catalog["system_setting"][0].get(key), body.get(key));
+    }
+    for (key, value) in [
+        ("firm_window_days", json!(-1)),
+        ("capacity_period_days", json!(3)),
+        ("open_order_tolerance_days", json!(-1)),
+        ("combine_start", json!("other")),
+    ] {
+        let mut bad = body.clone();
+        bad[key] = value;
+        call(&pool, "PUT", SETTING, &serde_json::to_vec(&bad)?, 422).await?;
+    }
+    Ok(())
+}

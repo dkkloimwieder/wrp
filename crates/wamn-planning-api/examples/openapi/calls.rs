@@ -135,6 +135,7 @@ fn runs(paths: &mut Value) {
                 "exceptions",
                 "orders",
                 "transfers",
+                "firmed_orders",
                 "late_transfers",
             ],
         )),
@@ -1211,6 +1212,11 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
         "plan_capacity":{"type":"boolean"},
         "capacity_limit_pct":{"type":["number","string"],"minimum":1,"maximum":100,"description":"Percentage from 1 to 100 inclusive, as a number or decimal string."}
     });
+    let mut capacity = capacity;
+    capacity["firm_window_days"] = json!({"type":["integer","null"],"minimum":0,"maximum":i32::MAX,"description":"Firm work starting in this many calendar days. Zero means today. Null means all scheduled work."});
+    capacity["open_order_tolerance_days"] = json!({"type":"integer","minimum":0,"maximum":i32::MAX,"description":"Days an open order can arrive late and still cover a need."});
+    capacity["capacity_period_days"] = json!({"type":"integer","enum":[1,7]});
+    capacity["combine_start"] = json!({"type":"string","enum":["first_need","fixed"]});
     let mut saved = capacity.clone();
     saved["capacity_buffer_days"] = json!({"type":"integer","minimum":0,"maximum":i32::MAX});
     saved["capacity_limit_pct"] = json!({"type":"string","description":"Decimal percentage without trailing fractional zeros."});

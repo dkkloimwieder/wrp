@@ -7,10 +7,12 @@ mod catalog;
 pub use catalog::{Catalog, CatalogFault, CatalogFaults, catalog_faults};
 mod duration;
 mod firm_planned_orders;
+#[expect(dead_code, reason = "Kept until the old planner is removed")]
 mod first_needs;
 mod forecasts;
 mod horizon;
 mod master;
+mod published;
 pub use master::cost::{cost_input, cost_snapshot};
 mod orders;
 mod stock;
@@ -149,6 +151,9 @@ pub struct Extracted {
 pub(crate) struct UsedSettings {
     pub(crate) plan_capacity: bool,
     pub(crate) combine_days: Option<u32>,
+    pub(crate) tolerance: i32,
+    pub(crate) period: i32,
+    pub(crate) start: &'static str,
 }
 
 pub(crate) fn key(id: Uuid) -> ExtKey {
@@ -165,6 +170,7 @@ pub(crate) fn node(item: Uuid, site: Uuid, pool: Uuid) -> PoolNodeKey {
 
 // Collect orders separately while their calendars and policies borrow the snapshot.
 struct Occurrences<'a> {
+    schedule: published::Schedule,
     snapshot: &'a PlanningSnapshot,
     calendars: schedule::CalendarIndex<'a>,
     processing: BTreeMap<(&'a ExtKey, &'a ExtKey), u32>,
@@ -174,9 +180,10 @@ struct Occurrences<'a> {
 }
 
 impl<'a> Occurrences<'a> {
-    fn new(snapshot: &'a PlanningSnapshot) -> Result<Self, Error> {
+    fn new(snapshot: &'a PlanningSnapshot, schedule: published::Schedule) -> Result<Self, Error> {
         Ok(Self {
             snapshot,
+            schedule,
             calendars: schedule::CalendarIndex::new(snapshot).map_err(error::receipt_schedule)?,
             processing: snapshot
                 .policies
@@ -345,10 +352,14 @@ async fn read_inputs(
         buffer_days,
         max_plan_rows,
         combine_days,
-    ) = sqlx::query_as::<_, (i64, Uuid, String, Option<String>, i32, Option<i64>, Option<i32>)>(
+        tolerance,
+        period,
+        start,
+    ) = sqlx::query_as::<_, (i64, Uuid, String, Option<String>, i32, Option<i64>, Option<i32>, i32, i32, String)>(
         "SELECT c.last_firming_seq, p.id, s.timezone,
                 CASE WHEN coalesce($1, s.plan_capacity) THEN trim_scale(s.capacity_limit_pct)::text END,
-                s.capacity_buffer_days, s.max_plan_rows, s.combine_days
+                s.capacity_buffer_days, s.max_plan_rows, s.combine_days,
+                s.open_order_tolerance_days, s.capacity_period_days, s.combine_start
          FROM mrp_planning_control c JOIN system_setting s USING (singleton_key)
          CROSS JOIN demand_pool p
          WHERE c.singleton_key AND p.is_default
@@ -369,7 +380,15 @@ async fn read_inputs(
             .map(|days| master::days("combine_days", days))
             .transpose()?,
     };
+    let (start, combine_start) = match start.as_str() {
+        "fixed" => ("fixed", mrp_core::CombineStart::Fixed),
+        "first_need" => ("first_need", mrp_core::CombineStart::FirstNeed),
+        _ => return Err(error::unknown("combine_start", start)),
+    };
     *used = Some(UsedSettings {
+        tolerance,
+        period,
+        start,
         plan_capacity,
         combine_days,
     });
@@ -390,7 +409,8 @@ async fn read_inputs(
         .checked_add_days(Days::new(options.display_horizon_days.into()))
         .ok_or_else(error::horizon)?;
     let mut snapshot = PlanningSnapshot {
-        netting: Default::default(),
+        netting: mrp_core::Netting::MrpDates { combine_start },
+        // TODO(wrp-btb.7) open_order_tolerance_days: master::days("open_order_tolerance_days", tolerance)?,
         max_plan_rows,
         capacity: None,
         snapshot_date,
@@ -432,6 +452,7 @@ async fn read_inputs(
     let operations = master::operations(db, revisions).await?;
     let mut replenishing = BTreeSet::new();
     let mut missing_orders = 0;
+    let schedule = published::load(db, options, &timezone).await?;
     if plan_capacity {
         replenishing = capacity::replenishing_revisions(&snapshot);
         let centers = operations
@@ -445,8 +466,10 @@ async fn read_inputs(
             snapshot.calc_horizon_date,
             centers,
             &mut warnings,
+            &schedule,
         )
         .await?;
+        // TODO(wrp-btb.7) input.period_days = master::days("capacity_period_days", period)?;
         input.capacity_buffer_days = match options.capacity_buffer_days {
             Some(days) => days,
             None => u32::try_from(buffer_days)
@@ -470,7 +493,7 @@ async fn read_inputs(
     } else {
         stock::load(db, options.snapshot_at, &timezone, snapshot_date).await?
     };
-    let mut rows = Occurrences::new(&data.snapshot)?;
+    let mut rows = Occurrences::new(&data.snapshot, schedule)?;
     let (mut pending_inputs, mut releases) = (Vec::new(), orders::Releases::default());
     if let Some(sales) = &options.rows.sales {
         for sale in sales.iter() {
@@ -481,7 +504,6 @@ async fn read_inputs(
         releases = orders::load(db, &timezone, options, &mut rows, &mut data.warnings).await?;
         transfers::load(db, &timezone, &mut rows, &mut data.warnings).await?;
         firm_planned_orders::load(db, &mut rows).await?;
-        first_needs::load(db, &mut rows).await?;
     }
     let Occurrences {
         supplies,

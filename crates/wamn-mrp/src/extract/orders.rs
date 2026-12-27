@@ -13,6 +13,8 @@ use crate::{Error, base_quantity, error};
 
 #[derive(sqlx::FromRow)]
 struct ScheduleRow {
+    mrp_start: Option<NaiveDate>,
+    mrp_due: Option<NaiveDate>,
     purchase: bool,
     vendor_id: Option<Uuid>,
     vendor_calendar_id: Option<Uuid>,
@@ -151,7 +153,9 @@ pub(super) async fn load(
              JOIN sales_order_line_release_status s ON s.id = r.status_id
              WHERE s.open OR s.closed
          )
-         SELECT l.purchase, l.order_key, l.line_number, r.release_number, l.line_id, l.item_id, l.site_location_id, l.demand_pool_id,
+         SELECT coalesce(f.mrp_start_date, f.release_date) AS mrp_start,
+                coalesce(f.mrp_due_date, f.available_date) AS mrp_due,
+                l.purchase, l.order_key, l.line_number, r.release_number, l.line_id, l.item_id, l.site_location_id, l.demand_pool_id,
                 l.vendor_id, l.vendor_calendar_id, u.conversion_rate, l.cumulative,
                 a.line_id IS NOT NULL AS line_eligible, b.release_id IS NOT NULL AS release_eligible,
                 CASE WHEN l.ordered_quantity IS NOT NULL
@@ -165,6 +169,7 @@ pub(super) async fn load(
                 coalesce(r.mismatched_receipt_lines, '{}') AS mismatched_receipt_lines,
                 coalesce(r.open, false) AS open, coalesce(r.closed, false) AS closed
          FROM lines l
+         LEFT JOIN mrp_firm_planned_order f ON l.purchase AND f.converted_purchase_order_id=l.purchase_order_id AND l.line_number=1 AND l.item_id=f.item_id
          JOIN item i ON i.id = l.item_id
          LEFT JOIN unit_of_measure u ON u.id = l.uom_id AND u.uom_type_id = i.uom_type_id
          LEFT JOIN releases r ON r.purchase = l.purchase AND r.line_id = l.line_id
@@ -336,6 +341,10 @@ fn emit(
             // A release has only one date. The line keeps the date of the request.
             supply.wanted_date = before(line.wanted_date, date);
         }
+        supply.mrp_dates = line
+            .mrp_start
+            .zip(line.mrp_due)
+            .map(|(start, due)| mrp_core::MrpDates { start, due });
         supply.received_qty = fulfilled_qty;
         // Only conversion defines the PO issue date as the frozen release date.
         supply.start_date = line.start_date;
