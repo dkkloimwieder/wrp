@@ -514,19 +514,7 @@ pub(super) async fn load_capacity(
                 let (Some(center), Some(op)) = (step.work_center_id, step.operation_id) else {
                     continue;
                 };
-                let mut days = place.operations.get(&op).cloned().unwrap_or_default();
-                if step.rated {
-                    let mut timing = step.timing(center, op)?;
-                    if !step.needs_setup {
-                        timing.setup_s = Decimal::ZERO;
-                    }
-                    let mut left = timing.required_s(step.remaining)?;
-                    for seconds in days.values_mut().rev() {
-                        *seconds = (*seconds).min(left);
-                        left -= *seconds;
-                    }
-                    days.retain(|_, s| *s > 0);
-                }
+                let days = place.operations.get(&op).cloned().unwrap_or_default();
                 if !days.is_empty() {
                     input.stored_operations.push(StoredOperation {
                         work_center_id: key(center),

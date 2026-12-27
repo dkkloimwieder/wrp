@@ -225,3 +225,82 @@ async fn unscheduled_jobs_stay_planned(pool: PgPool) -> Result<()> {
     assert_eq!(state(&pool).await?, (0, 0, 2));
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn stale_preview_rolls_back(pool: PgPool) -> Result<()> {
+    let mut options = setup(&pool).await?;
+    options.extract.horizon_end_at = at(1);
+    let mut handle = test_util::admit(&pool, &options).await?;
+    let data = wamn_sched::extract(&pool, &options.extract).await?;
+    let result = sched_core::schedule(&data.snapshot)?;
+    plan(&pool).await?;
+    let error = test_util::complete(&pool, &mut handle, &data, &result)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Run the scheduler again"));
+    assert_eq!(state(&pool).await?, (0, 0, 0));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn slow_resource_books_the_whole_slot(pool: PgPool) -> Result<()> {
+    let options = setup(&pool).await?;
+    sqlx::query("UPDATE sched_resource SET efficiency_factor=0.5")
+        .execute(&pool)
+        .await?;
+    run(&pool, &options).await?;
+    let mut extract = wamn_mrp::ExtractOptions::new(at(0));
+    extract.plan_capacity = Some(true);
+    let data = wamn_mrp::extract(&pool, &extract).await?.snapshot;
+    let seconds: i64 = data
+        .capacity
+        .unwrap()
+        .stored_operations
+        .iter()
+        .flat_map(|o| o.days.values())
+        .sum();
+    assert_eq!(seconds, 10 * 3600);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_changed_center_loses_the_published_slot(pool: PgPool) -> Result<()> {
+    let options = setup(&pool).await?;
+    run(&pool, &options).await?;
+    let id = sqlx::query_scalar("SELECT id FROM mrp_firm_planned_order WHERE quantity=2")
+        .fetch_one(&pool)
+        .await?;
+    let job = wamn_mrp::convert_firm_planned_order(&pool, id)
+        .await?
+        .order_id;
+    sqlx::query("INSERT INTO work_center (site_location_id,number,name,type_id,status_id) SELECT site_location_id,'new',name,type_id,status_id FROM work_center LIMIT 1").execute(&pool).await?;
+    sqlx::query("UPDATE work_order_operation SET work_center_id=(SELECT id FROM work_center WHERE number='new') WHERE work_order_id=$1").bind(job).execute(&pool).await?;
+    let data = wamn_mrp::extract(&pool, &wamn_mrp::ExtractOptions::new(at(0)))
+        .await?
+        .snapshot;
+    assert_eq!(
+        data.supplies
+            .iter()
+            .find(|s| s.id.0 == job.to_string())
+            .unwrap()
+            .revised_eta_date,
+        None
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn migration_keeps_the_first_need(pool: PgPool) -> Result<()> {
+    let options = setup(&pool).await?;
+    run(&pool, &options).await?;
+    sqlx::raw_sql("UPDATE mrp_firm_planned_order SET mrp_due_date=NULL,mrp_start_date=NULL,first_need_date=available_date-1").execute(&pool).await?;
+    for statement in include_str!("../../../migrations/0035_scheduled_means_firm.sql")
+        .split(';')
+        .filter(|s| s.trim_start().starts_with("UPDATE mrp_firm_planned_order"))
+    {
+        sqlx::query(statement).execute(&pool).await?;
+    }
+    let count:i64=sqlx::query_scalar("SELECT count(*) FROM mrp_firm_planned_order WHERE mrp_due_date=first_need_date AND mrp_start_date=release_date").fetch_one(&pool).await?;
+    assert_eq!(count, 2);
+    Ok(())
+}

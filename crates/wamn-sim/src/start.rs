@@ -269,6 +269,31 @@ struct Given {
     stock: Vec<OpeningStock>,
 }
 
+fn published_slot(
+    slot: wamn_mrp::extract::PublishedOperation,
+    start_at: DateTime<Utc>,
+) -> sim_core::open_orders::PublishedSlot {
+    sim_core::open_orders::PublishedSlot {
+        start: SchedTime((slot.start.max(start_at) - start_at).num_seconds()),
+        end: SchedTime((slot.end - start_at).num_seconds()),
+        days: slot.days,
+    }
+}
+
+#[test]
+fn a_slot_crossing_midnight_keeps_its_finish() {
+    let start = DateTime::UNIX_EPOCH;
+    let slot = published_slot(
+        wamn_mrp::extract::PublishedOperation {
+            start: start - chrono::TimeDelta::hours(2),
+            end: start + chrono::TimeDelta::hours(1),
+            days: Default::default(),
+        },
+        start,
+    );
+    assert_eq!((slot.start, slot.end), (SchedTime(0), SchedTime(3600)));
+}
+
 async fn read(
     db: &mut PgConnection,
     complete: &CompleteSettings,
@@ -344,14 +369,9 @@ async fn read(
     for (job, operations) in std::mem::take(&mut longs[0].published) {
         let progress = work.progress.entry(job).or_default();
         for (line, slot) in operations {
-            progress.scheduled.insert(
-                line,
-                sim_core::open_orders::PublishedSlot {
-                    start: SchedTime((slot.start - start_at).num_seconds()),
-                    end: SchedTime((slot.end - start_at).num_seconds()),
-                    days: slot.days,
-                },
-            );
+            progress
+                .scheduled
+                .insert(line, published_slot(slot, start_at));
         }
     }
     facts.extend(late_purchases(db, &longs[0].snapshot).await?);

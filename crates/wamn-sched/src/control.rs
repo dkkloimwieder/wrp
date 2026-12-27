@@ -240,6 +240,13 @@ pub(crate) async fn finish(
             )
             .fetch_one(&mut *tx)
             .await?;
+            if run.options.extract.mrp_run_id.is_some()
+                && run.options.extract.mrp_run_id != authority
+            {
+                return Err(error::invalid_result(
+                    "The MRP plan changed. Run the scheduler again.",
+                ));
+            }
             let prior = sqlx::query_scalar(
                 "SELECT authoritative_run_id FROM sched_planning_control
                  WHERE singleton_key ORDER BY singleton_key FOR UPDATE",

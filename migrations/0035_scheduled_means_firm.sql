@@ -1,6 +1,9 @@
 ALTER TABLE mrp_planned_order ADD COLUMN mrp_start_date date, ADD COLUMN mrp_due_date date;
 ALTER TABLE mrp_firm_planned_order ADD COLUMN mrp_start_date date, ADD COLUMN mrp_due_date date;
 
+UPDATE mrp_firm_planned_order
+SET mrp_start_date = release_date, mrp_due_date = coalesce(first_need_date, available_date);
+
 ALTER TABLE system_setting
     ADD COLUMN firm_window_days integer DEFAULT 7 CHECK (firm_window_days >= 0),
     ADD COLUMN open_order_tolerance_days integer NOT NULL DEFAULT 5 CHECK (open_order_tolerance_days >= 0),
