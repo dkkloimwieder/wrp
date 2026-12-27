@@ -397,8 +397,8 @@ fn add_rows(digest: &mut u64, rows: &[String]) {
     }
 }
 
-// Recorded on b28538a, before a job could lose units at each operation and before an order
-// could get smaller. Without scrap and without a random use of parts, nothing may change.
+// First recorded on b28538a to check runs without scrap or random part use.
+// Separating overdue needs from later dates creates more lots even without losses.
 #[test]
 fn runs_without_a_loss_keep_their_digest() {
     let no_loss = Events {
@@ -449,7 +449,7 @@ fn runs_without_a_loss_keep_their_digest() {
     }
     assert_eq!(
         (counts, digest),
-        ([1_054, 448, 7_174, 874], 6_557_222_911_154_684_981)
+        ([1_060, 454, 7_204, 874], 9_716_028_801_993_878_322)
     );
 }
 
@@ -457,7 +457,8 @@ fn runs_without_a_loss_keep_their_digest() {
 // Recorded again when a job began to lose its units at each operation. Such a loss gives the
 // later operations less time and fewer parts. Recorded again when only bought parts kept
 // their random use. Recorded again when the scrap of a lot with a fraction got three decimal
-// places. runs_without_a_loss_keep_their_digest shows that nothing else changed.
+// places. Separating overdue needs from later dates also changed which jobs
+// finished, which parts they took and which sales shipped.
 #[test]
 fn runs_with_all_events_keep_their_digest() {
     let mut digest = 0xcbf2_9ce4_8422_2325_u64;
@@ -493,7 +494,7 @@ fn runs_with_all_events_keep_their_digest() {
     }
     assert_eq!(
         (counts, digest),
-        ([386, 998, 253], 13_484_121_896_998_301_634)
+        ([403, 1_020, 254], 4_083_025_931_292_085_280)
     );
 }
 
