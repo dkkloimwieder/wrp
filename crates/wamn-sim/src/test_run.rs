@@ -4,20 +4,25 @@
 //! first policy has no change. One policy follows for each change, and a last one has all
 //! changes together.
 
+use std::collections::BTreeSet;
+
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sim_core::matrix::unique_name;
 use sim_core::problems::holding_cost;
 use sim_core::registry::{self, Place};
 use sim_core::report::{Summary, differences};
 use sim_core::result::{CaseTrials, TrialValues, round_stored};
-use sim_core::settings::SettingFault;
+use sim_core::settings::{Policy, SettingFault};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::check::check_after;
+use crate::store::decode;
 use crate::{
-    CheckAnswer, Error, RunRecord, RunStatus, SimulationSettings, StartedRun, check_settings,
-    error, parse_settings, read_record, read_run, start_run,
+    CheckAnswer, Error, RunRecord, RunStatus, SimulationSettings, StartedRun, error,
+    parse_settings, read_record, read_run, start_run,
 };
 
 /// Most changes of one test.
@@ -164,6 +169,15 @@ fn keep_condition(document: &mut Value, stored: &Value, number: u32) -> Option<(
     Some(())
 }
 
+/// Writes the rules of an old policy into it. A start would fill in the defaults of a new run.
+fn keep_old_rules(policy: &mut Value) -> Result<(), Error> {
+    let old: Policy = serde_json::from_value(policy.clone()).map_err(decode)?;
+    policy["schedule_days"] = json!(old.effective_schedule_days());
+    policy["release_days"] = json!(old.effective_release_days());
+    policy["allow_short_production"] = json!(old.effective_short_production());
+    Ok(())
+}
+
 /// Returns the settings of a test. The faults name the entries as `items[0].order_early_days`.
 fn document(first: &RunRecord, request: &TestRequest) -> Result<Value, Error> {
     let mut document = first.start_settings();
@@ -173,9 +187,10 @@ fn document(first: &RunRecord, request: &TestRequest) -> Result<Value, Error> {
     let base = policies
         .zip(position)
         .and_then(|(all, index)| all.get(index));
-    let Some(base) = base.cloned() else {
+    let Some(mut base) = base.cloned() else {
         return Err(invalid("policy", "is not a policy of the first run"));
     };
+    keep_old_rules(&mut base)?;
     if let Some(number) = request.condition
         && keep_condition(&mut document, &first.settings, number).is_none()
     {
@@ -186,9 +201,21 @@ fn document(first: &RunRecord, request: &TestRequest) -> Result<Value, Error> {
         return Err(invalid("items", message));
     }
     document["note"] = json!(request.note);
+    // A null is an omitted setting.
+    let mut requested = request.items.clone();
+    for (index, entry) in requested.iter_mut().enumerate() {
+        let Some(fields) = entry.as_object_mut() else {
+            continue;
+        };
+        fields.retain(|_, value| !value.is_null());
+        if fields.contains_key("work_center") && fields.contains_key("hours") {
+            let field = format!("items[{index}].hours");
+            return Err(invalid(&field, "is not a known setting"));
+        }
+    }
     // One policy with only the entries gives each fault once, with its place in the request.
     let of = |entry: &Value| entry.as_object().and_then(center);
-    let rows = request.items.iter().enumerate();
+    let rows = requested.iter().enumerate();
     let (centers, items): (Vec<_>, Vec<_>) = rows.partition(|(_, entry)| of(entry).is_some());
     let positions = |rows: &[(usize, _)]| rows.iter().map(|row| row.0).collect::<Vec<_>>();
     let (item_at, center_at) = (positions(&items), positions(&centers));
@@ -201,18 +228,21 @@ fn document(first: &RunRecord, request: &TestRequest) -> Result<Value, Error> {
         let faults = faults.map(|fault| at_entry(fault, &item_at, &center_at));
         return Err(error::invalid_settings(faults.collect()));
     }
-    let entries: Vec<_> = request.items.iter().filter_map(Value::as_object).collect();
+    let entries: Vec<_> = requested.iter().filter_map(Value::as_object).collect();
+    // The policy can have such a name itself, if the first run is a test.
+    let own = base["name"].as_str().unwrap_or_default();
+    let mut names = BTreeSet::from([own.to_owned()]);
     let mut policies = vec![base.clone()];
     for entry in &entries {
         let mut policy = base.clone();
-        policy["name"] = json!(name(entry));
+        policy["name"] = json!(unique_name(name(entry), &mut names));
         put(&mut policy, entry);
         policies.push(policy);
     }
     // With one change, the last policy would be equal to the second one.
     if entries.len() > 1 {
         let mut all = base;
-        all["name"] = json!("All changes");
+        all["name"] = json!(unique_name("All changes".to_owned(), &mut names));
         for entry in &entries {
             put(&mut all, entry);
         }
@@ -222,13 +252,27 @@ fn document(first: &RunRecord, request: &TestRequest) -> Result<Value, Error> {
     Ok(document)
 }
 
-async fn first_run(pool: &PgPool, id: Uuid) -> Result<RunRecord, Error> {
+async fn first_run(pool: &PgPool, id: Uuid, request: &TestRequest) -> Result<RunRecord, Error> {
     let first = read_record(pool, id).await?;
-    if first.status == RunStatus::Completed {
-        Ok(first)
-    } else {
-        Err(error::not_completed(id, first.status))
+    if first.status != RunStatus::Completed {
+        return Err(error::not_completed(id, first.status));
     }
+    // The policy is the first one of the test, and its failure ends a run.
+    let failed: Option<i32> = sqlx::query_scalar(
+        "SELECT min(condition_number) FROM sim_case
+         WHERE sim_run_id = $1 AND policy_number = $2 AND status = 'failed'
+             AND ($3::bigint IS NULL OR condition_number = $3)",
+    )
+    .bind(id)
+    .bind(i64::from(request.policy))
+    .bind(request.condition.map(i64::from))
+    .fetch_one(pool)
+    .await?;
+    failed.map_or(Ok(first), |number| {
+        let message =
+            format!("must be one with results, because the policy failed in condition {number}");
+        Err(invalid("condition", message))
+    })
 }
 
 /// Checks a test and returns its cases and the estimated time. It stores nothing.
@@ -243,8 +287,8 @@ pub async fn check_test(
     first: Uuid,
     request: &TestRequest,
 ) -> Result<CheckAnswer, Error> {
-    let first = first_run(pool, first).await?;
-    check_settings(pool, &document(&first, request)?).await
+    let run = first_run(pool, first, request).await?;
+    check_after(pool, &document(&run, request)?, Some(first)).await
 }
 
 /// Starts a test. Its settings have the ID of the first run and the changes.
@@ -257,7 +301,7 @@ pub async fn start_test(
     first: Uuid,
     request: &TestRequest,
 ) -> Result<StartedRun, Error> {
-    let run = first_run(pool, first).await?;
+    let run = first_run(pool, first, request).await?;
     let settings = SimulationSettings {
         test: Some(json!({
             "first_run_id": first.to_string(),

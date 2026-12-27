@@ -98,6 +98,11 @@ fn a_purchase_with_late_deliveries_is_ordered_earlier() {
         ..risky.clone()
     };
     assert_eq!(supply_risk(&same), Err(NoProposal::Unchanged));
+    let earlier = ItemFacts {
+        order_early_days: 8,
+        ..risky.clone()
+    };
+    assert_eq!(supply_risk(&earlier), Err(NoProposal::EarlyEnough));
     for supply in [SupplyType::Made, SupplyType::Transferred] {
         let other = ItemFacts {
             supply,

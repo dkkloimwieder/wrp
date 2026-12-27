@@ -328,6 +328,7 @@ order quantity = average daily demand * the longer of the order period and 2 * r
 ### Test of changes
 
 A test starts from a policy of a completed run. It has the same seed, trials, events, conditions and data setup. It can also have only one of the conditions.
+The selected policy must have results in each of these conditions. A policy of an old run keeps its old rules for schedules, releases and short production.
 Its first policy is the selected policy without a change. One policy follows for each change, at most 10, and a last policy has all changes together. With one change there is no last policy.
 
 - `settings.test` has the ID of the first run and the changes. A delete of the first run does not delete the test.

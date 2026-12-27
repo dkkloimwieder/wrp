@@ -31,6 +31,7 @@ struct Present {
     site_location_id: Uuid,
     whole_units: bool,
     planning_method: String,
+    pool_isolated: bool,
     lot_sizing_rule: String,
     safety_stock_qty: Decimal,
     period_order_days: Option<i32>,
@@ -141,7 +142,13 @@ impl Settings {
             Some("transfer") => SupplyType::Transferred,
             _ => SupplyType::Bought,
         };
-        let method = change(entry.planning_method, &settings.planning_method, supply)?;
+        // Only a purchased item of the common pool with a demand can get a reorder point. An
+        // item that another pool also needs has none, but the run does not store that.
+        let no_demand = item.daily_demand.is_some_and(|units| units.is_zero());
+        let gets_point = supply == SupplyType::Bought
+            && !row.pool_isolated
+            && !no_demand
+            && change(entry.planning_method, &settings.planning_method, supply)?.is_some();
         let orders = Decimal::from(values.orders);
         let days = Decimal::from(values.days) * Decimal::from(values.trials);
         let average = |sum: Decimal| sum.checked_div(orders).unwrap_or_default();
@@ -150,8 +157,7 @@ impl Settings {
             site: item.site.clone(),
             supply,
             whole_units: row.whole_units,
-            reorder_point: row.planning_method == "rop"
-                || supply == SupplyType::Bought && method.is_some(),
+            reorder_point: row.planning_method == "rop" || gets_point,
             daily_demand: item.daily_demand,
             late_days_p90: days_of(item.late_days_p90),
             delivery_days_late_p90: days_of(item.delivery_days_late_p90),

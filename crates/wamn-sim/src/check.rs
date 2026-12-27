@@ -12,6 +12,7 @@ use sim_core::input::StartData;
 use sim_core::item_settings::ItemChange;
 use sim_core::settings::DEFAULT_DAYS;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use crate::run::StopOnDrop;
 use crate::settings::document as complete_document;
@@ -191,6 +192,15 @@ impl CheckAnswer {
 ///
 /// Returns an error for a database failure.
 pub async fn check_settings(pool: &PgPool, document: &Value) -> Result<CheckAnswer, Error> {
+    check_after(pool, document, None).await
+}
+
+/// Does the work of [check_settings]. The expected time comes from the first run, if given.
+pub(crate) async fn check_after(
+    pool: &PgPool,
+    document: &Value,
+    first: Option<Uuid>,
+) -> Result<CheckAnswer, Error> {
     let mut answer = CheckAnswer::new(document);
     let prepare = async {
         let mut settings = parse_settings(document)?;
@@ -266,7 +276,7 @@ pub async fn check_settings(pool: &PgPool, document: &Value) -> Result<CheckAnsw
     answer.stock = Some(start.stock);
     let units = schedules.zip(mrp_runs);
     let units = units.map(|(schedules, mrp_runs)| estimate::units(schedules, mrp_runs));
-    if let (Some(speed), Some(units)) = (estimate::last_speed(pool).await?, units) {
+    if let (Some(speed), Some(units)) = (estimate::speed(pool, first).await?, units) {
         let threads = settings.run.threads.unwrap_or(1);
         answer.estimate = speed.seconds(units).map(|seconds| Estimate {
             seconds,

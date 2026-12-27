@@ -1,5 +1,5 @@
 -- The present settings of items at sites, and the source that MRP prefers on the first day.
-SELECT p.item_id, p.site_location_id, t.whole_units, p.planning_method, p.lot_sizing_rule,
+SELECT p.item_id, p.site_location_id, t.whole_units, p.planning_method, p.pool_isolated, p.lot_sizing_rule,
        p.safety_stock_qty, p.period_order_days, p.combine_days, s.source_type, s.max_order_qty,
        coalesce((SELECT bool_and(o.source_type = 'make') FROM item_source o
                  WHERE o.item_id = p.item_id AND o.site_location_id = p.site_location_id

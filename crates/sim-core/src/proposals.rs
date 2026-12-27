@@ -83,6 +83,8 @@ pub enum NoProposal {
     LargestOrder,
     /// The proposal is the present value.
     Unchanged,
+    /// Purchases already arrive earlier than the proposal asks for.
+    EarlyEnough,
     /// The item also has too little stock, and that proposal asks for more safety stock.
     TooLittleStock,
     /// The run did not store the late days of the single lines or deliveries.
@@ -110,6 +112,9 @@ impl NoProposal {
             Self::NotBought => "Only purchases can be ordered early, and nobody buys this item.",
             Self::LargestOrder => "The largest order of the source is already used.",
             Self::Unchanged => "The proposal is equal to the present value.",
+            Self::EarlyEnough => {
+                "This item is already ordered more days early than its late deliveries need."
+            }
             Self::TooLittleStock => {
                 "This item also has too little stock, so less safety stock is no proposal."
             }
@@ -183,6 +188,9 @@ pub fn supply_risk(item: &ItemFacts) -> Proposal {
     let days = days.ok_or(NoProposal::DaysNotStored)?.min(MAX_PERIOD);
     if days == item.order_early_days {
         return Err(NoProposal::Unchanged);
+    }
+    if days < item.order_early_days {
+        return Err(NoProposal::EarlyEnough);
     }
     Ok(ItemEntry {
         order_early_days: Some(Change::Set(days)),
