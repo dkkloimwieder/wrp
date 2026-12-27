@@ -43270,6 +43270,26 @@
             }
           },
           {
+            "description": "Only items with this text in their number.",
+            "in": "query",
+            "name": "search",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "By the numbers of the item and the site. Omit it for the weight of the problems.",
+            "in": "query",
+            "name": "sort",
+            "schema": {
+              "enum": [
+                "item",
+                "-item"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "description": "Only items with this problem.",
             "in": "query",
             "name": "problem",
@@ -43379,6 +43399,78 @@
                                 "not_enough_data"
                               ],
                               "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "proposals": {
+                            "description": "One entry for each problem except not_enough_data. The present settings come from the catalog of today and from the policy of the run.",
+                            "items": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "change": {
+                                  "description": "The complete change. Send it unchanged in items of POST /api/simulation/{id}/test.",
+                                  "oneOf": [
+                                    {
+                                      "$ref": "#/components/schemas/SimulationItemChange"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
+                                "mode": {
+                                  "enum": [
+                                    "set",
+                                    null
+                                  ],
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "problem": {
+                                  "enum": [
+                                    "too_little_stock",
+                                    "supply_risk",
+                                    "too_much_stock",
+                                    "lot_size",
+                                    "unstable_plan",
+                                    "not_enough_data"
+                                  ],
+                                  "type": "string"
+                                },
+                                "reason": {
+                                  "description": "Why there is no proposal. Then all other fields except problem are null.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "setting": {
+                                  "description": "Key of the item setting.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "value": {
+                                  "description": "Units as decimal text, or whole days.",
+                                  "type": [
+                                    "string",
+                                    "integer",
+                                    "null"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "change",
+                                "mode",
+                                "problem",
+                                "reason",
+                                "setting",
+                                "value"
+                              ],
+                              "type": "object"
                             },
                             "type": "array"
                           },
@@ -43540,6 +43632,7 @@
                           "made",
                           "main_problem",
                           "problems",
+                          "proposals",
                           "reasons",
                           "site",
                           "site_location_id",
@@ -44677,15 +44770,6 @@
               "format": "uuid",
               "type": "string"
             }
-          },
-          {
-            "description": "Cost of holding stock for one year in percent of its value, from 0 to 1000.",
-            "in": "query",
-            "name": "holding_cost_pct",
-            "schema": {
-              "default": "20",
-              "type": "string"
-            }
           }
         ],
         "responses": {
@@ -44710,7 +44794,11 @@
                       "type": "string"
                     },
                     "holding_cost_pct": {
-                      "type": "string"
+                      "description": "Percent of the stock value for one year, from the settings of the test.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     },
                     "policies": {
                       "items": {
