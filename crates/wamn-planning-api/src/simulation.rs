@@ -23,7 +23,7 @@ use uuid::Uuid;
 use wamn_sim::{ListOptions, MAX_DELETED_RUNS, RunRecord, RunSort, RunStatus, TestRequest};
 
 use crate::{
-    actions::{action, decimal_string},
+    actions::action,
     clear,
     error::{Error, JsonBody},
 };
@@ -213,31 +213,13 @@ pub(crate) async fn check_test(
     Ok(Json(json!(answer)))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TestParameters {
-    holding_cost_pct: Option<String>,
-}
-
-/// Holding cost of a test that names none, in percent of the stock value for one year.
-const HOLDING_COST_PCT: u32 = 20;
-
 /// Reads the results of a test against its policy without a change.
 pub(crate) async fn test_result(
     State(pool): State<PgPool>,
     path: Result<Path<String>, PathRejection>,
-    uri: Uri,
 ) -> Result<Json<Value>, Error> {
     let id = run_id(path)?;
-    let Query(params) =
-        Query::<TestParameters>::try_from_uri(&uri).map_err(|_| invalid("holding_cost_pct"))?;
-    let percent = match params.holding_cost_pct {
-        None => HOLDING_COST_PCT.into(),
-        Some(text) => decimal_string(&text)
-            .filter(|percent| (Decimal::ZERO..=Decimal::ONE_THOUSAND).contains(percent))
-            .ok_or_else(|| invalid("holding_cost_pct"))?,
-    };
-    let result = wamn_sim::read_test(&pool, id, percent).await?;
+    let result = wamn_sim::read_test(&pool, id).await?;
     Ok(Json(json!(result)))
 }
 

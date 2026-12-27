@@ -91,8 +91,6 @@ async fn a_test_of_changes_needs_a_completed_run(pool: PgPool) -> TestResult {
     }
     call(&pool, "POST", &test, &json!({"policy": 1}), 400).await?;
     call(&pool, "GET", &test, &Value::Null, 422).await?;
-    let wrong = format!("{test}?holding_cost_pct=-1");
-    call(&pool, "GET", &wrong, &Value::Null, 400).await?;
     let list = get(&pool, "/api/simulation").await?;
     assert_eq!(list["simulations"][0]["first_run_id"], Value::Null);
     Ok(())

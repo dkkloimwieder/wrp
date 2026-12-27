@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use sim_core::problems::PROBLEMS;
 
 use super::calls::{operation, write};
-use super::{array, complete, nullable};
+use super::{array, complete, nullable, reference};
 
 fn note(mut schema: Value, text: &str) -> Value {
     schema["description"] = json!(text);
@@ -73,11 +73,20 @@ fn items() -> Value {
         "late_days":decimal("Mean of a trial."),"late_lines":decimal("Mean of a trial."),
         "trials":count("Trials with such a line.")
     }));
+    let proposal = complete(json!({
+        "problem":problems(),
+        "setting":{"type":["string","null"],"description":"Key of the item setting."},
+        "mode":{"type":["string","null"],"enum":["set",null]},
+        "value":{"type":["string","integer","null"],"description":"Units as decimal text, or whole days."},
+        "change":{"oneOf":[reference("SimulationItemChange"),{"type":"null"}],"description":"The complete change. Send it unchanged in items of POST /api/simulation/{id}/test."},
+        "reason":{"type":["string","null"],"description":"Why there is no proposal. Then all other fields except problem are null."}
+    }));
     let row = complete(json!({
         "item_id":id,"item":text,"item_name":text,"site_location_id":id,"site":text,
         "made":{"type":"boolean","description":"Whether the site makes the item. Otherwise it buys it or gets it by transfer."},
         "problems":array(problems()),
         "main_problem":nullable(problems()),
+        "proposals":note(array(proposal), "One entry for each problem except not_enough_data. The present settings come from the catalog of today and from the policy of the run."),
         "values":values,"reasons":array(reason)
     }));
     let mut get = operation(
@@ -98,6 +107,8 @@ fn items() -> Value {
         json!([
             {"in":"query","name":"item","schema":{"type":"string","format":"uuid"}},
             {"in":"query","name":"site","schema":{"type":"string","format":"uuid"}},
+            {"in":"query","name":"search","schema":{"type":"string"},"description":"Only items with this text in their number."},
+            {"in":"query","name":"sort","schema":{"type":"string","enum":["item","-item"]},"description":"By the numbers of the item and the site. Omit it for the weight of the problems."},
             {"in":"query","name":"problem","schema":problems(),"description":"Only items with this problem."},
             {"in":"query","name":"all","schema":{"type":"boolean","default":false},"description":"Also items without a problem."},
             {"in":"query","name":"limit","schema":{"type":"integer","minimum":1,"maximum":1000,"default":100}},

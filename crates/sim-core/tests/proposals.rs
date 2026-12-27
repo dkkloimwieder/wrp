@@ -3,9 +3,10 @@
 #![expect(clippy::unwrap_used, reason = "a failed step stops the test")]
 
 use rust_decimal::Decimal;
+use sim_core::problems::holding_cost;
 use sim_core::proposals::{
-    ItemFacts, NoProposal, SupplyType, holding_cost, lot_size, supply_risk, too_little_stock,
-    too_much_stock, unstable_plan,
+    ItemFacts, NoProposal, SupplyType, lot_size, supply_risk, too_little_stock, too_much_stock,
+    unstable_plan,
 };
 use sim_core::settings::{Change, ItemEntry};
 
@@ -18,7 +19,7 @@ fn item() -> ItemFacts {
         item: "P".into(),
         site: "S".into(),
         whole_units: true,
-        daily_demand: dec("1.2"),
+        daily_demand: Some(dec("1.2")),
         order_period_days: Some(7),
         ..ItemFacts::default()
     }
@@ -60,7 +61,7 @@ fn period(days: u32) -> Result<ItemEntry, NoProposal> {
 fn a_safety_stock_covers_the_late_days_or_loses_its_untouched_units() {
     let late = |units: &str, days| ItemFacts {
         safety_stock_qty: dec(units),
-        late_days_p90: days,
+        late_days_p90: Some(days),
         ..item()
     };
     assert_eq!(too_little_stock(&late("0", 8)), stock("10"));
@@ -87,7 +88,7 @@ fn a_safety_stock_covers_the_late_days_or_loses_its_untouched_units() {
 #[test]
 fn a_purchase_with_late_deliveries_is_ordered_earlier() {
     let risky = ItemFacts {
-        delivery_days_late_p90: 7,
+        delivery_days_late_p90: Some(7),
         ..item()
     };
     let early = supply_risk(&risky).unwrap().order_early_days;
@@ -133,6 +134,17 @@ fn the_order_period_makes_setup_and_holding_cost_equal() {
 }
 
 #[test]
+fn a_value_that_the_run_did_not_store_has_its_own_reason() {
+    let item = ItemFacts {
+        daily_demand: None,
+        ..item()
+    };
+    for proposal in [too_little_stock(&item), supply_risk(&item)] {
+        assert_eq!(proposal, Err(NoProposal::DaysNotStored));
+    }
+}
+
+#[test]
 fn an_unstable_plan_gets_twice_the_period() {
     let present = |days| ItemFacts {
         order_period_days: days,
@@ -154,8 +166,8 @@ fn an_unstable_plan_gets_twice_the_period() {
 fn a_reorder_point_ignores_every_proposed_setting() {
     let reorders = ItemFacts {
         reorder_point: true,
-        late_days_p90: 3,
-        delivery_days_late_p90: 3,
+        late_days_p90: Some(3),
+        delivery_days_late_p90: Some(3),
         ..made()
     };
     let bought = ItemFacts {
