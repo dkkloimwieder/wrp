@@ -150,7 +150,7 @@ For the run, MRP plans such an item as `l4l` with this number as `combine_days`.
 Other items keep their own settings, including items that you can make or buy. The stored policies do not change.
 A purchased item can still get other orders, because other lots of its parent need components on other dates.
 
-A value of 1 combines the needs of one calendar day. A value of 7 combines the needs of seven days. Zero gives each need its own lot.
+A value of 1 combines the needs of one calendar day. A value of 7 combines the needs of seven days. Zero limits netting to each day.
 
 ```bash
 wamn-mrp set-combine-days 7
@@ -162,7 +162,7 @@ The first command changes the setting. The second and third commands override it
 `mrp_run.combine_days` stores the value that the run used. It is empty for the item settings.
 
 - `item_source.max_order_qty` still splits a combined lot. Each lot has its own setup. A longer window then saves less setup time.
-- A `poq` item adds its safety stock to its lots. With this setting, the item uses `l4l` and gets separate lots to refill the safety stock.
+- Each safety stock refill has its own lots.
 - The setting does not change `reschedule_out_dampener_days`. For values above 1 with a maximum order quantity, set it to the number of days minus one. Otherwise split lots can get `reschedule_out` advice after conversion.
 - A longer window extends the calculation horizon at each level of made items. A run with many levels then reads more demand and takes longer.
 
@@ -240,6 +240,9 @@ Planned orders 4  Requirements 7  Pegs 9  Actions 5  Warnings 0
 
 `wamn-sched` reads `DATABASE_URL` or accepts `--database-url`.
 `run` publishes a finite schedule and prints its run ID. Publication leaves work orders and their operations unchanged.
+Publishing a schedule firms planned work that starts within `firm_window_days` (default 7). An empty value firms all scheduled work.
+MRP uses the hours, start and finish of firm and open jobs from the last published schedule. Jobs without a slot use their own dates.
+Set `capacity_period_days` to 1 for daily capacity (default) or 7 for weekly capacity. Jobs keep their dates if the period has enough hours.
 Use `--simulation` to save a schedule without publishing it.
 Use `--mrp-run ID` to include material pegs and advisory orders from MRP.
 
@@ -449,7 +452,7 @@ They exist only in the simulation. The MRP and scheduler commands and the system
 | `replan_days` | Days between MRP runs | 1 | Calendar days from one MRP run to the next. |
 | `schedule_days` | Days between schedules | 1 | Calendar days from one schedule to the next, at most `replan_days`. Each MRP run also makes a new schedule. |
 | `release_days` | Release window | 7, or `replan_days` if it is more | Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Any other value is at least `replan_days`. The released work then lasts until the next MRP run. |
-| `released_work_dates` | Dates of released work | `planned` | Finish dates and hours that MRP uses for released jobs: `planned` for those of the release, `schedule` for those of the last schedule. |
+| `released_work_dates` | Dates of released work | `schedule` | Finish dates and hours that MRP uses for released jobs: `planned` for those of the release, `schedule` for those of the last schedule. |
 | `allow_short_production` | Short production | `true` | If units are lost, each released order that waits for them runs with fewer units, and MRP plans the missing units as new orders. With `false`, the order waits until the units are made again. |
 
 With `release_days` above 0, released jobs start as early as possible, so `max_days_early` has no effect. The check gives a warning.
@@ -800,7 +803,7 @@ All three summaries round each positive delay up to whole 24-hour days, even whe
 Without a linked MRP run, `mrp_run_id`, `plan_capacity` and `sales_lines` return `null`.
 
 Use the [table reads](#read-one-table) or [CSV exports](#export-a-table-as-csv) for `mrp_planned_order_load` and `mrp_capacity_load` with the MRP run ID.
-Both show seconds and the work center number and name. `mrp_firm_planned_order_load` keeps firm bookings independently of the run.
+Both show seconds and the work center number and name.
 A late lot has no rows in `mrp_planned_order_load`, because it books no hours. `mrp_capacity_load` does not count it either.
 Look for `capacity_delay` in `mrp_action_message` when other work delays a lot past its need or refill day.
 
@@ -879,7 +882,7 @@ Each entry of `failures` has `id`, `code`, `message` and one of these reasons.
 | `unknown` | `not_found` | No firm order has this ID. |
 | `converted` | `conflict` | The firm order already has a purchase, work or transfer order. The message names it. |
 
-- The firm order stays in the database with the status `cancelled`. Its lines and hours stay too.
+- The firm order stays in the database with the status `cancelled`.
 - Stored MRP runs, schedules and their summaries do not change.
 - Run MRP next, then the schedule. The new plan has the need again. An MRP run that is in progress ends as stale.
 - Compare `last_firming_seq` of `GET /api/mrp/table/mrp_planning_control` with `base_firming_seq` of `GET /api/mrp/table/mrp_run?status=published`. If the first number is greater, the published plan is out of date.
@@ -1420,7 +1423,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0024](migrations/0024_simulation_days.sql) creates `sim_item_daily` with the stock of every item at every site for each counted day of a simulation. New runs write it in place of the weekly `sim_item_stock`. It also creates `sim_center_daily` with the seconds of every work center for each counted day.
 - [0025](migrations/0025_clear_order_indexes.sql) adds indexes for the foreign keys to orders, operations and receipts, so that a deletion does not read complete tables.
 - [0026](migrations/0026_simulation_live_order_numbers.sql) fills the numbers of the sales orders of stored simulations. A run now stores these numbers for each order.
-- [0027](migrations/0027_firm_order_first_dates.sql) adds `first_need_date` and `refill_date` to firm planned orders. A clear fills them before it deletes the runs, so that MRP does not order the same units again.
+- [0027](migrations/0027_firm_order_first_dates.sql) added two dates that are no longer used.
 - [0028](migrations/0028_simulation_data_set.sql) creates `sim_data_set` for uploaded orders and stock of simulations.
 - [0029](migrations/0029_simulation_stop_open_hours.sql) adds the nullable `stop_open_hours` to `sim_result`.
 - [0030](migrations/0030_vendors.sql) adds a price and four values of the reliability to `item_source`, and creates `vendor_performance` with the same four values for each vendor. It creates `sim_vendor_result` with the purchases of a simulation by vendor.
@@ -1428,6 +1431,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0032](migrations/0032_simulation_item_check.sql) adds `holding_cost_pct` to `system_setting` and creates `sim_item_check` and `sim_center_week` with the values of items and work centers to check.
 - [0033](migrations/0033_simulation_held_hours.sql) adds the nullable `held_seconds`, `gap_seconds` and `late_days_behind` to `sim_center_week`.
 - [0034](migrations/0034_simulation_proposal_values.sql) adds the average daily demand, the late days and the days late of deliveries at 90 percent to `sim_item_check`. They are null for an older run.
+- [0035](migrations/0035_scheduled_means_firm.sql) adds MRP dates, the firm window, tolerance, capacity periods and the grouping anchor.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.
@@ -1520,14 +1524,12 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Reservations. A hard allocation reserves supply for specific demand. Even during inspection or a delivery delay, active and unexpired reservations take precedence.
 - Future reservations. Extraction records receipt units reserved for demand outside the calculation horizon in `withheld_qty` and excludes them from `remaining_qty`. Reservations for retained demand stay in hard allocations.
 - Allocation order. Named releases take precedence over parent line claims. Other claims use remaining quantities in schedule order, with goods in transit first for transfers.
-- Netting. The planner matches supply to demand in date order.
-  After using stock and on-time receipts, MRP sizes legal lots for each valid source.
-  For lot-for-lot (L4L) and POQ with capacity off, test one lot up to the effective maximum.
-  With capacity on, test all lots for the open quantity together. Exclude later POQ needs.
-  For FOQ, it repeats the full fixed quantity split until the lots cover the shortage.
-  Take the latest available date for each source. The earliest of these dates sets the cutoff.
-  Late receipts through that date count even if a different source has higher priority.
-  The cutoff stays fixed as receipts reduce the shortage.
+- Netting. MRP nets by day. It orders at most total demand plus safety stock less usable stock and eligible orders, subject to lot sizes.
+  An open order due up to `open_order_tolerance_days` late (default 5) covers the need with a message.
+  Stock comes first. Real orders and new lots follow in `mrp_due_date` order. Real orders win ties.
+  The MRP dates stay fixed when a job moves. Its finish sets the receipt date.
+  With `combine_start` set to `fixed` (default), windows start at multiples of the window length from Monday 1970-01-05.
+  With `first_need`, each window starts at the first uncovered need.
 - Purchases. The vendor calendar controls lead time (time from release to receipt). If the vendor lacks a calendar, the destination site supplies one.
 - Make lead time. For each lot, add setup time and run time for its quantity across all active BOM operations. Use each work center's weekly shift hours per plant working day. Count overlaps once. Round the total up to whole working days. If the revision has no active operations or any rate is missing, use `lead_time_days`.
 - Production. Each new order creates component demand at its attainable start on the plant calendar. Isolated components retain the parent pool. Other components use the common pool.
@@ -1545,8 +1547,8 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Availability. The physical receipt date marks arrival. Stock becomes usable after the destination calendar allows the required processing days.
 - Missing dates. Undated demand uses Day 0. For reservation transfers to stock, the local posting date serves as Day 0. Missing receipt dates stay unknown.
 - Lot sizes. For order sizing, a lot is one order quantity. Lot-for-lot (`l4l`) covers the remaining shortage subject to minimum, maximum and multiple constraints.
-- Combined needs. For L4L and POQ, `combine_days` groups shortages for the same item, site, pool and source.
-  The default of 1 combines same-day needs and counts overdue needs on Day 0. Zero switches it off.
+- Combined needs. The engine nets each day. L4L uses `combine_days` to group days. Zero and one both keep days separate.
+  The default `combine_start` is `fixed`. Choose `first_need` to start a window at the first shortage.
   `system_setting.combine_days` or a run option can [replace this value for made items](#combine-the-needs-of-made-items).
   Groups use the ordinary queue first, then eligible receipts beyond the calculation horizon through the latest group cutoff or lot availability so far.
   A combined work order takes longer because production time grows with quantity. Set `max_order_qty` on the source to limit each order.
@@ -1564,12 +1566,8 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Overdue orders. MRP expects an open work order, purchase or transfer past its receipt date on Day 0. The order covers its need, and MRP plans no second order for that need.
   `late_component` reports the overdue receipt with its projected date. The remaining work of a started work order comes from its rates, or from its planned interval if rates are missing.
   MRP waits for an order that never comes. Cancel such an order, so that MRP can replace it.
-- Late orders. An order that comes after its need keeps this need, also after its conversion. For a firm or converted order, the need comes from the pegs of the run that planned it.
-  Another order keeps its first date: `requested_at` of a purchase line and `required_completion_at` of a work order.
-- Needs that hours moved. The hours of a station can move a released job to an earlier day. MRP then keeps the open orders for its parts, advises to expedite them and plans no second order.
-  If a later need uses such a purchase too, this need gets the new lot, but only if the lot comes in time. If nobody follows the advice, the job can start late.
-  A job over several days can then also end after its need.
-  A part with another source than a purchase stays with the later need. Goods in transit count like a work order in process. See section 4.3 of the MRP document.
+- Late orders. The MRP due date tells which need the order covers. It survives firming, conversion and changes to the schedule.
+  MRP reports a delay and counts the open units toward total demand.
 - Uncertain supply. A missing date prevents
   dependable coverage. A hard reservation still blocks replacement, and reserved inspection stock
   triggers `blocked_allocation`.
@@ -1596,21 +1594,8 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   An undated line counts fulfilled units on Day 0 only if the header and line are open and no release exists.
 - Forecast boundaries. Older buckets and sales beyond the calculation cutoff can affect matching. Extraction withholds reserved supply for those later sales, and the planner creates no requirements for them.
 - Fixed order quantity (FOQ). The engine repeats the legal split of one fixed quantity until supply covers the shortage. The fixed quantity counts units started, so a yield of 80 turns a batch of 10 into 8 good units. Later demand can use the surplus.
-- Period order quantity (POQ). The first need or refill triggers the period.
-  The engine first sizes each candidate for the largest cumulative deficit in its window. Each eligible receipt counts once.
-  Each source's window stops before the first need whose source list excludes it
-  after the gap rule. The planner sizes and schedules these lots and chooses one source.
-  The latest available date of the chosen splits determines which later needs stay in the window.
-  If the lots are available by a later need's date, the planner skips that need's cutoff check.
-  Otherwise, it checks the cutoff for any quantity still open after free supply through the need date.
-  It stops before the first need that fails this check.
-  The planner sizes the shorter window on the same source and checks every remaining cutoff, including the first.
-  If it misses any cutoff, it tries the trigger alone once on the same source.
-  It keeps the floor for a shortage. A refill already includes the gap below the floor.
-  Even with no change to the window, the planner checks the final availability date.
-  If it falls after both the trigger day and its cutoff, the planner compares all valid sources again.
-  It uses only the remaining shortage or refill gap, without later needs or an extra floor.
-  Receipts already matched through the attainable date still reduce the shortage.
+- Period order quantity (POQ). The window uses `period_order_days` and `combine_start`.
+  Order for the largest shortage in the window that shares a source. Count each receipt once and keep the limit on total units.
 - Reorder point (ROP). This threshold triggers one common pool decision after hard allocations and before free supply assignment. Inventory position equals free stock plus dependable open supply minus remaining demand due through Day 0.
   Free stock includes all lot lines usable on Day 0. Source selection starts on Day 0.
   An ROP lot has no need date, so the planner skips the on-time check. The lowest
@@ -2057,7 +2042,7 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 - `reschedule_in` and `reschedule_out` show eligible outstanding supply in `scheduled_qty`. This
   excludes quantities reserved beyond the horizon and can differ from the full open receipt. Date advice
   leaves `suggested_qty` empty.
-- The engine omits rescheduling advice for uncertain, dispatched, frozen or entirely unassigned receipts. Only a firm planned order that MRP keeps for a need that hours moved gets `reschedule_in`. The engine also omits date advice without a working receipt date on or after Day 0.
+- The engine omits rescheduling advice for uncertain, dispatched, frozen or entirely unassigned receipts. The engine also omits date advice without a working receipt date on or after Day 0.
 - A planner can still firm a planned order after someone cancels the original demand. Run planning
   again to see operational changes before firming.
 - The stand-ins lack revised arrival estimates and a full inventory ledger. After conversion, a policy change can shift usable availability.

@@ -175,8 +175,8 @@ The repository separates planning, database access, and migrations.
 
 - `crates/mrp-core/` is the pure planning library. It has no database, no network, no clock, and no async code.
 - `crates/mrp-core/src/capacity.rs` and its submodules reserve existing hours and place make lots by work center and day when capacity planning is on.
-  `capacity/by_date.rs` gives hours to the lots after netting, the latest need first. Netting must not read the hours of other work. `history.rs` has the values that the simulation keeps from one plan to the next.
-  `net/moved.rs` keeps the open orders for needs that hours moved to an earlier day. It takes their units out of the netting, so the netting has only real dates.
+  `capacity/by_date.rs` gives hours to the lots after netting, the latest need first. Netting must not read the hours of other work.
+  `net/material.rs` nets by day and assigns stock and orders by MRP due date.
 - `crates/mrp-core/src/pooling.rs` decides which items get the grouping window of a run. The extraction and the item settings of the simulation use this one rule.
 - `crates/wamn-mrp/` is the Postgres layer and the `wamn-mrp` command.
 - `crates/wamn-mrp/src/whole_units.rs` lists the stored quantities of items. Add each new column with a quantity of an item there, or to the list of columns that its test leaves out.
@@ -271,7 +271,6 @@ The repository separates planning, database access, and migrations.
 - `migrations/0024_simulation_days.sql` creates `sim_item_daily` with one row for each item, site and case. Its arrays have all counted days. `sim_center_daily` has the same form for the hours of a work center. Nobody writes `sim_item_stock` any more. It keeps the weekly rows of old runs, and the metrics still read them.
 - `migrations/0025_clear_order_indexes.sql` adds the indexes that a clear of orders needs for the foreign keys to orders, operations and receipt lines.
 - `migrations/0026_simulation_live_order_numbers.sql` fills the numbers of 0023 for stored runs. A run now stores them for each order, so that they stay after a clear of orders.
-- `migrations/0027_firm_order_first_dates.sql` adds `first_need_date` and `refill_date` to firm planned orders. A clear fills them from the run before it deletes the run. Read them where the run can be gone.
 - `migrations/0028_simulation_data_set.sql` creates `sim_data_set` for uploaded orders and stock. It has the rows of a set as one JSON document with business numbers, and no foreign key.
 - `migrations/0030_vendors.sql` adds the price and the reliability of a vendor to `item_source`, and creates `vendor_performance` and `sim_vendor_result`.
   Read the price of a purchase only with `CostInput::price` or `CostBasis::price`. `sim-core/src/vendors.rs` has the choice between vendors and their values in a run. The choice changes only the planning inputs of a policy, never the estimated cost.
@@ -280,6 +279,8 @@ The repository separates planning, database access, and migrations.
   `crates/sim-core/src/problems.rs` has all rules and limits of the problems. `crates/wamn-sim/src/item_check.rs` calculates the money and the problems at each read, so never store them.
 - `migrations/0033_simulation_held_hours.sql` adds the nullable `held_seconds`, `gap_seconds` and `late_days_behind` to `sim_center_week`.
 - `migrations/0034_simulation_proposal_values.sql` adds three nullable values to `sim_item_check` that two proposals need. Null means an older run, never 0.
+- `migrations/0035_scheduled_means_firm.sql` adds MRP dates and the settings for grouping, tolerance, capacity periods and firming.
+  Publication firms scheduled planned work within the firm window. MRP reads the hours, start and finish of firm and open jobs from the last published schedule.
 
 ### Scheduling milestone 3
 
@@ -342,7 +343,7 @@ The rule ids refer to the Pragmatic Rust Guidelines.
 - In the stand-in tables, keep the names, types, and lookup conventions of the base catalog.
 - Take row locks in one fixed order. An MRP coordination transaction (admission, publication, firming, conversion) locks `mrp_planning_control` first. The operational stand-in transactions in `ops.rs` do not take that lock.
 - Unfirming (`undo.rs`) also locks `mrp_planning_control` first. The save of a run holds `FOR KEY SHARE` on the firm orders that it names, so lock them `FOR NO KEY UPDATE` there.
-- Lock `sched_planning_control` first for authoritative scheduling admission and publication.
+- Scheduling admission locks `sched_planning_control` first. Publication locks `mrp_planning_control`, then `sched_planning_control`, then the `mrp_run` table and the `sched_run` row.
 - Each read of start data begins with `LOCK TABLE mrp_run IN ACCESS SHARE MODE`, before its first query. A clear uses TRUNCATE and takes the exclusive lock on `mrp_run` first, so no read sees a mix of old and empty tables. Use `wamn_mrp::extract::begin_read`. `wamn-sched` repeats the statement.
 - A clear takes its locks in this order: the advisory lock of the import, `mrp_planning_control`, `sched_planning_control`, the tables `mrp_run`, `sched_run` and `sim_run`, then `item_source`.
 - Lock rows within each table in ascending UUID order.

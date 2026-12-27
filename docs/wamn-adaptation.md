@@ -187,19 +187,15 @@ Join `production_execution_operation.production_execution_id` to `production_exe
 Count an operation as running when its execution step starts by the snapshot and neither row has an `ended_at` value.
 Convert quantities to base units before comparing completed units with built output.
 Reject incompatible units even when no quantity remains.
-Keep `bom_operation_id` and the work center link through conversion so MRP can match the original bookings.
-Compare the full duration of each outstanding operation with its own stored seconds, even if several operations share a center.
-Check stored dates in `work_order_operation.line_number` order, including closed operations. Ignore the current BOM sequence.
-Consecutive operations can share a day.
-If one operation's last booked day follows the next operation's first booked day, reconstruct the whole order.
-The catalog permits manual operations without BOM links. Reconstruct hours when operations no longer match.
+Publishing a schedule firms planned work that starts within `firm_window_days` (default 7). An empty value firms all scheduled work.
+MRP uses the hours, start and finish of firm and open jobs from the last published schedule. Jobs without a slot use their own dates.
+Set `capacity_period_days` to 1 for daily capacity (default) or 7 for weekly capacity. Jobs keep their dates if the period has enough hours.
 
-Keep three load tables. Each `load_date` uses the planning time zone. Store durations as whole seconds in `bigint` columns.
+Keep two load tables. Each `load_date` uses the planning time zone. Store durations as whole seconds in `bigint` columns.
 
 * `mrp_planned_order_load` records `load_s` by planned order, BOM operation and date. Keep `work_center_id` and the foreign key to the order within its run.
   Before writing, check `release_date <= load_date < receipt_date` and require positive seconds.
   Check each operation's work center and total seconds against the route, even when the daily totals agree.
-* `mrp_firm_planned_order_load` copies those bookings under the firm planned order ID in the firming transaction. An order from a late lot has no rows there. Keep them through conversion independently of run retention.
 * `mrp_capacity_load` records only days with load by run and finite work center. `capacity_s` applies the percentage. `existing_s` counts earlier commitments and `load_s` includes new lots.
   A late lot reserves no hours, so neither table has rows for it. Its receipt date is only an expected finish.
   Keep `0 <= existing_s <= load_s <= greatest(existing_s, capacity_s)`.
@@ -361,36 +357,12 @@ The planner cannot recover rows that the caller omits.
   both immediate and later refills.
 - Phantoms. Apply the date and gap rules to make sources alone. Choose by lowest priority
   number, then lowest source ID. Expand that BOM on the original need date.
-- Late receipts. Only `planning_method = 'mrp'` uses the fastest source to set a cutoff.
-  Methods `none` and `rop` have no attainable-day cutoff.
-  For a separate need or refill, use the gap after supply through its own day.
-  For L4L and POQ with `combine_days` above zero, the first shortage starts a group.
-  Count overdue dates as Day 0 for grouping. Combine needs for the same item, site and pool
-  within that many calendar days while they share a valid source and fit the split limit.
-  Add the open quantities of all members after supply through
-  the first day only. Later receipts cannot reduce this quantity, even if on time for another member.
-  For each valid source, size legal lots with its own minimum, multiple and maximum.
-  With capacity on, size all lots for the open quantity together. Exclude later POQ needs.
-  With capacity off, L4L and POQ use one lot for the smaller of the open quantity and the effective maximum.
-  Without a maximum, use the open quantity.
-  For FOQ, repeat the full legal split of the fixed quantity until the lots cover the open quantity.
-  With capacity on, place fully rated make lots with the shift hours alone. Count no hours of other work.
-  Schedule other lots with their own lead times and calendars. Apply the fence and goods processing in both cases.
-  Take the latest available date per source. The earliest of these dates sets the cutoff once per group, separate need or refill.
-  Keep it fixed as late receipts reduce the gap.
-- Group receipts. Keep the latest group cutoff so far for each item, site and pool.
-  Raise this running cutoff to the availability date of any later lot ordered for the group.
-  Each member can take supply through its own day and late receipts through the running cutoff.
-  Size new lots for the remaining gap. Use the group's own cutoff for POQ and source selection.
-  For safety stock, count on-time supply before testing the remaining gap. Count each free receipt once through the later of the attainable refill date and the running cutoff.
-  With capacity on, apply this rule to eligible receipts beyond the calculation horizon too.
-  With capacity off, limit those receipts to the running cutoff.
-  The future supply rules below specify which receipts qualify.
-- First dates. `SupplyOccurrence.wanted_date` keeps a late order for its first need. No column stores it.
-  Read `requested_at` of the purchase line and `required_completion_at` of the work order.
-  For a firm planned order and its converted order, also read the first need from the pegs of the run that planned it. Keep that run as long as the order is open. If you delete it, first copy both dates to `first_need_date` and `refill_date` of the firm order, as a clear does.
-  Without a first date, an order counts from its expected date, and MRP can order again for an earlier need.
-  For a refill of the safety stock, also read `suggested_date` of its `capacity_delay` message into `SupplyOccurrence.refill_date`. Without it, MRP orders a late refill again on each day.
+- Netting. MRP nets by day. It orders at most total demand plus safety stock less usable stock and eligible orders, subject to lot sizes.
+  An open order due up to `open_order_tolerance_days` late (default 5) covers the need with a message.
+  Stock comes first. Real orders and new lots follow in `mrp_due_date` order. Real orders win ties.
+  The MRP dates stay fixed when a job moves. Its finish sets the receipt date.
+  With `combine_start` set to `fixed` (default), windows start at multiples of the window length from Monday 1970-01-05.
+  With `first_need`, each window starts at the first uncovered need.
 - Overdue receipts. Every open order past its receipt date counts on Day 0. MRP waits for an order that never comes, so somebody must cancel it.
 - Firm planned orders. Copy `mrp_firm_planned_order.item_source_id` to `SupplyOccurrence.item_source_id`.
   Include the source for the same item and site even after expiry or deactivation.
@@ -400,24 +372,8 @@ The planner cannot recover rows that the caller omits.
   without a lot or with no expiry. Put each expiring lot in `OpeningStock.expiring` by lot ID.
   Give it a positive `free_qty` in base units and the same `last_usable_date` across all pools and sites.
   Version 2 snapshots can omit the map when empty. Receipts and planned orders never expire.
-- POQ. A group, separate need or refill triggers a window of `W` calendar days.
-  For a group, start the window on the first need date and look ahead after the last member.
-  Apply the gap rule to each later need. Stop each candidate's window before the first
-  need that excludes it. Size and schedule each candidate and choose a source.
-  Use the latest available date of the chosen splits.
-  If that date falls on or before a later need's date, keep the need without checking its cutoff.
-  Otherwise, check the cutoff for any quantity still open after free supply through the need date.
-  Stop before the first need that fails this check. Keep earlier needs
-  on the same date. Size and schedule the shorter window with the same source.
-  Check the latest available date against every cutoff in the shorter window, including the trigger's cutoff.
-  If the lots miss any cutoff, size once for the trigger alone on the same source.
-  Keep the floor for a shortage. A refill already accounts for the floor.
-  Check the final lots even if the window stays the same.
-  If availability falls after both the trigger day and its cutoff, compare all valid sources again.
-  Size and schedule only the remaining shortage or refill gap. Exclude later needs and add no floor.
-  See rows 137 through 140, 146, 147, 153 and 154 in
-  [the regression suite](plan/wamn_mrp_v2_3.md#5-phased-delivery-sequence--mandatory-regression-suite).
-  Refill sizing counts stock on the check day and misses any loss from expiry later in the window.
+- POQ. Use `period_order_days` for the window and `combine_start` for its start.
+  Size the lots for the largest shortage in the window. Keep refills separate.
 - Receipts. Set `SupplyOccurrence.received_qty` in base units. Count each purchase receipt once.
   Give each release its named receipts and its share of unnamed receipts. Leave the rest on the line.
   Use built output for work orders and the quantity already dispatched for transfers awaiting dispatch.
@@ -469,9 +425,8 @@ The planner cannot recover rows that the caller omits.
   and transfer dispatches. With capacity on, also follow open work orders and transfers awaiting dispatch beyond the calculation horizon.
   Include firm planned production and transfer orders. For transfers, require both sites in scope and keep the origin dispatch requirement.
   Keep all open inputs, reservations and supplying orders at each level even when a later sale reserves the whole output.
-  Include the inputs of planned orders that supply these needs. For each
-  retained need, use eligible receipts after the cutoff before free stock or other ordinary supply.
-  Use only dependable free receipts available by the need date.
+  Include the inputs of planned orders that supply these needs.
+  Count only dependable free receipts available by the retained need date.
   Purchase receipts, firm planned purchase orders and goods in transit qualify.
   For production receipts and transfers awaiting dispatch, verify that the snapshot includes all open inputs.
   Include firm planned production and transfer orders in this check.
@@ -634,7 +589,7 @@ A future retention feature must meet four conditions.
 
 1. Purge one whole run and its output in a single controlled, atomic transaction.
 2. Exclude any run in the `running` state and the current authoritative run.
-3. Preserve firm planned orders, their frozen lines, their daily bookings and their original planned order identifiers.
+3. Preserve firm planned orders, their frozen lines and their original planned order identifiers.
 4. After actual deletion, test that firming retries return the original firm planned order without
    creating a duplicate. This applies to firmed and converted orders. A cancelled order becomes firm
    again only while its run is the published one, so its retry fails after the deletion.
