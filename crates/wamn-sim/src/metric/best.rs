@@ -1,7 +1,8 @@
 //! The distance of each policy to the best one.
 //!
 //! The best policy of a condition has the best mean and not the best single
-//! trials, because the best value of each trial contains luck.
+//! trials, because the best value of each trial contains luck. For the days late, a
+//! trial with all lines on time counts as 0 days.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,7 +34,7 @@ pub struct BestPolicy {
     pub condition: u32,
     /// The number of the policy, the lowest one if several have this mean.
     pub policy: u32,
-    /// Its mean.
+    /// Its mean, with 0 days late for each trial with all lines on time.
     pub mean: Cell,
 }
 

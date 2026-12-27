@@ -98,10 +98,27 @@ fn range(query: &Query, values: &[Decimal]) -> Option<(Decimal, Decimal)> {
     wanted.then(|| mean_range(values)).flatten()
 }
 
+/// Returns the mean for the distance to the best policy if the request needs it.
+///
+/// A trial with all lines on time counts as 0 days, as in a difference. Otherwise
+/// the best policy has no mean. If no line of a policy shipped late but a trial has an
+/// unknown value, a line did not ship. Then the mean is unknown.
+fn distance_mean(query: &Query, side: &[Found]) -> Option<Decimal> {
+    let mut statistics = query.statistics.iter().flatten();
+    let wanted = statistics.any(|row| *row == MetricStatistic::DistanceToBest);
+    let has_value = side.iter().any(|found| found.value().is_some());
+    if !wanted || (!has_value && side.contains(&Found::Missing)) {
+        return None;
+    }
+    let values = side.iter().filter_map(|found| found.compared());
+    summary(values.collect()).mean
+}
+
 fn statistics(
     query: &Query,
     summary: &Summary,
     range: Option<(Decimal, Decimal)>,
+    distance: Option<Decimal>,
 ) -> Vec<Option<Decimal>> {
     let Some(statistics) = &query.statistics else {
         // A row of a single trial has only this value.
@@ -109,8 +126,9 @@ fn statistics(
     };
     let statistics = statistics.iter();
     let cells = statistics.map(|statistic| match statistic {
+        MetricStatistic::Mean => summary.mean,
         // The distance needs the means of all policies, so it replaces them later.
-        MetricStatistic::Mean | MetricStatistic::DistanceToBest => summary.mean,
+        MetricStatistic::DistanceToBest => distance,
         MetricStatistic::MeanLow => range.map(|ends| ends.0),
         MetricStatistic::MeanHigh => range.map(|ends| ends.1),
         MetricStatistic::Min => summary.min,
@@ -138,7 +156,7 @@ pub(super) fn cells(
     let of_side = |side: &[Found]| {
         let values: Vec<_> = side.iter().filter_map(|found| found.value()).collect();
         let range = range(query, &values);
-        statistics(query, &summary(values), range)
+        statistics(query, &summary(values), range, distance_mean(query, side))
     };
     let mut cells = of_side(shown);
     let (Some(request), Some(base)) = (&query.base, base) else {
@@ -158,7 +176,7 @@ pub(super) fn cells(
                 base_total,
             } = differences(pairs);
             cells.extend(of_base);
-            cells.extend(statistics(query, &summary, range));
+            cells.extend(statistics(query, &summary, range, None));
             cells.extend([summary.sum, base_total, Some(summary.count.into())]);
         }
         DifferenceType::OfStatistics => {

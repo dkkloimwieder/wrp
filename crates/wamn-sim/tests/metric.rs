@@ -1586,3 +1586,46 @@ async fn the_distance_to_the_best_policy_uses_the_means_of_a_condition(pool: PgP
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_policy_that_is_always_on_time_is_the_best_one(pool: PgPool) -> TestResult {
+    let run = store(&pool, true).await?.run;
+    let days_late = |filter: &str, days: u32| {
+        format!(
+            "UPDATE sim_result SET lines_on_time = 0, lines_late = 3, average_days_late = {days},
+                 max_days_late = {days} WHERE {filter}"
+        )
+    };
+    change(&pool, "sim_result", &days_late("policy_number = 2", 3)).await?;
+    let metrics = "average_days_late,max_days_late,average_days_late_all";
+    let wanted = request(metrics, "policy", "mean,distance_to_best");
+    let largest = |policy: u32, distance: Option<&str>| json!({"policy": policy, "distance": distance, "condition": distance.map(|_| 1)});
+    let check = async |mean: &str, distances: [Value; 2]| -> TestResult {
+        let answer = read(&pool, run, &wanted).await?;
+        let best = answer["best"].as_array().ok_or("best")?;
+        assert_eq!(best.len(), 3);
+        for row in best {
+            let expected =
+                json!([{"condition": 1, "policy": distances[0]["policy"], "mean": mean}]);
+            assert_eq!(row["best"], expected, "{row}");
+            assert_eq!(row["largest"], json!(distances), "{row}");
+        }
+        Ok(())
+    };
+    // Policy 1 has no average, because all its lines are on time.
+    check("0", [largest(1, Some("0")), largest(2, Some("3"))]).await?;
+    let answer = read(&pool, run, &wanted).await?;
+    assert_eq!(
+        answer["rows"][0]["values"]["average_days_late"],
+        json!({"mean": null, "distance_to_best": "0"})
+    );
+    // One late trial does not make it worse than a policy that is late in each trial.
+    let one = days_late("policy_number = 1 AND trial = 5", 5);
+    change(&pool, "sim_result", &one).await?;
+    check("1", [largest(1, Some("0")), largest(2, Some("2"))]).await?;
+    // Without due lines nobody knows the days.
+    let none = "UPDATE sim_result SET lines_due = 0, lines_on_time = 0, lines_late = 0,
+                    average_days_late = NULL, max_days_late = NULL WHERE policy_number = 1";
+    change(&pool, "sim_result", none).await?;
+    check("3", [largest(2, Some("0")), largest(1, None)]).await
+}
