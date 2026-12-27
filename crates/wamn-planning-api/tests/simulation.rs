@@ -17,6 +17,7 @@ use client::{RUN, call, get, post, service, stop, wait_for_end};
 use fake::{TestResult, keys, new_run, result, result_rows};
 use matrix::{matrix_result, matrix_run};
 use serde_json::{Value, json};
+use sim_core::late_days::{LateKey, LateLine, LateLineRow, LateReason, LateReasonRow, days};
 use sqlx::{Connection, PgConnection, PgPool};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -936,5 +937,65 @@ async fn the_detail_and_the_list_show_the_rest_time(pool: PgPool) -> TestResult 
         .execute(&pool)
         .await?;
     assert_eq!(read().await?, (json!(15), json!(15)));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_tables_of_the_late_days_can_be_read(pool: PgPool) -> TestResult {
+    let keys = keys(&pool).await?;
+    let mut found = result(keys);
+    let key = |id: Uuid| mrp_core::ExtKey(id.to_string());
+    found.charts.late_reasons.push(LateReasonRow {
+        policy_number: 1,
+        condition_number: 1,
+        key: LateKey {
+            reason: LateReason::StartedTooLate,
+            item_id: Some(key(keys.item)),
+            site_location_id: Some(key(keys.site)),
+            vendor_id: None,
+            origin_site_location_id: None,
+            work_center_id: None,
+        },
+        late_days: days(4_500_000),
+        late_lines: 2,
+        trials: 1,
+    });
+    found.charts.late_lines.push(LateLineRow {
+        policy_number: 1,
+        condition_number: 1,
+        trial: 2,
+        line: LateLine {
+            line: key(keys.item),
+            late_days: 4,
+            shipped_at: None,
+            steps: Vec::new(),
+            rest: Vec::new(),
+        },
+    });
+    let mut run = admit(&pool, &new_run()).await?;
+    run.finish(&found, Counters::default()).await?;
+    let id = run.run_id();
+    let read = async |table: &str| {
+        let path = {
+            let mark = if table.contains('?') { '&' } else { '?' };
+            format!("/api/simulation/table/{table}{mark}run={id}&policy_number=1&sort=-late_days")
+        };
+        get(&pool, &path).await
+    };
+    let answer = read("sim_late_reason").await?;
+    let row = &answer["rows"][0];
+    assert_eq!(
+        (&answer["total"], &row["reason"]),
+        (&json!(1), &json!("started_too_late"))
+    );
+    assert_eq!(
+        (&row["late_days"], &row["trials"]),
+        (&json!("4.5"), &json!(1))
+    );
+    let other = read("sim_late_reason?search=other&search_in=item.number").await?;
+    assert_eq!(other["total"], 0);
+    let answer = read("sim_late_line").await?;
+    let row = &answer["rows"][0];
+    assert_eq!((&row["late_days"], &row["steps"]), (&json!(4), &json!([])));
     Ok(())
 }
