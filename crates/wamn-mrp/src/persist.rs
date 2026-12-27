@@ -277,7 +277,7 @@ fn lookup<K: Ord + std::fmt::Debug, V: Clone>(map: &BTreeMap<K, V>, id: K) -> Re
 // Production streams compact rows. Test callers may supply arbitrary IDs,
 // including sparse or reordered rows, through the same validation and inserts.
 pub(crate) enum Plan<'a> {
-    Compact(CompactPlanningResult<'a>),
+    Compact(Box<CompactPlanningResult<'a>>),
     #[cfg(feature = "test-util")]
     Owned(&'a mrp_core::PlanningResult),
 }

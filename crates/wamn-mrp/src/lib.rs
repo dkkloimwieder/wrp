@@ -47,7 +47,7 @@ pub mod test_util {
         run: &RunHandle,
         result: mrp_core::CompactPlanningResult<'_>,
     ) -> Result<crate::PersistSummary, crate::Error> {
-        crate::persist::persist(pool, run, crate::persist::Plan::Compact(result)).await
+        crate::persist::persist(pool, run, crate::persist::Plan::Compact(result.into())).await
     }
 
     /// Writes caller-supplied output to exercise ledger checks and rollback.

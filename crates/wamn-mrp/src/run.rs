@@ -110,7 +110,7 @@ async fn run_admitted(pool: &PgPool, handle: &mut RunHandle) -> Result<RunOutcom
         .map(|c| c.capacity_buffer_days);
     let result = plan_compact(&extracted.snapshot)?;
     let plan_capacity = extracted.snapshot.capacity.is_some();
-    let counts = persist(pool, handle, Plan::Compact(result)).await?;
+    let counts = persist(pool, handle, Plan::Compact(result.into())).await?;
     drop(extracted.snapshot);
     let status = match handle.options().run_type {
         RunType::Authoritative => match control::publish(pool, handle).await? {
