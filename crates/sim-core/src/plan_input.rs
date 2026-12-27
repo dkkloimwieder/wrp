@@ -347,6 +347,14 @@ impl<'a> PlanInput<'a> {
             .is_none_or(|days| (need_date - today).num_days() <= i64::from(days))
     }
 
+    /// Returns the last day on which a plan of this date shows every order. Absent if it does
+    /// not know all sales.
+    pub(crate) fn shows_until(&self, date: NaiveDate) -> Option<NaiveDate> {
+        let days = self.display_days.saturating_sub(1);
+        let last = date.checked_add_days(Days::new(days)).unwrap_or(date);
+        self.sales_known_days.is_none().then_some(last)
+    }
+
     /// Returns the needs of sales that are due before the next plan, but that today's plan does not know.
     ///
     /// The plan gives them no units, so they can take only free ones. The parts of a

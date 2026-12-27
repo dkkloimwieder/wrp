@@ -137,6 +137,14 @@ pub trait Planner {
         world: &World,
     ) -> Result<Schedule, SimError>;
 
+    /// Returns the last day on which a plan of this date shows every order.
+    ///
+    /// Absent if later sales are unknown to it. Then each item ends at another day, and the
+    /// plan shows it only up to its last order.
+    fn shows_until(&self, _date: NaiveDate) -> Option<NaiveDate> {
+        Some(NaiveDate::MAX)
+    }
+
     /// Returns the units of a part for one started unit of a make source.
     ///
     /// The path has the BOM line keys from the product to the part. The engine asks only
@@ -1175,8 +1183,9 @@ impl<'a, P: Planner> Engine<'a, P> {
         let plan = self.planner.plan(date, now, &self.world)?;
         self.world.apply_plan(plan)?;
         self.waits.planned();
+        let shown = self.planner.shows_until(date);
         self.orders
-            .planned(date, self.world.lots(), &self.counted)?;
+            .planned(date, self.world.lots(), &self.counted, shown)?;
         self.observer.planned(&self.world);
         self.plan_events
             .retain(|(_, event)| !matches!(event, PlanEvent::PlacePurchase(_)));
@@ -2040,6 +2049,33 @@ impl<'a, P: Planner> Engine<'a, P> {
             }
             open.insert(Waiting::Job(*id), found);
         }
+        let mut sources = BTreeMap::new();
+        let ready = world.lots().values();
+        for lot in ready.filter(|lot| !self.release.applies(lot)) {
+            let Some(released_at) = self.waits.allowed_since(lot.id) else {
+                continue;
+            };
+            let work = WorkRef::Planned(lot.id);
+            let parts = world.parts(work, 0, self.scope);
+            // Before the planned start, a missing part is no wait.
+            let planned_at = self.clock.midnight(lot.release_date);
+            let found = if let Some(found) = part(&parts, released_at.max(planned_at)) {
+                Some(found).filter(|found| found.since < now)
+            } else if let Some(Place::Station(index)) = self.places.get(&(work, 0)) {
+                let last = self.waits.newest(world, &parts)?;
+                let since = last.map_or(released_at, |goods| goods.usable_at.max(released_at));
+                Some(OpenWait {
+                    station: Some((self.stations[*index].id.clone(), 0)),
+                    ..wait(WaitReason::Station, since)
+                })
+            } else {
+                None
+            };
+            if let Some(found) = found {
+                open.insert(Waiting::Lot(lot.id), found);
+                sources.insert(lot.id, lot.item_source_id.clone());
+            }
+        }
         for (id, row) in world.ordered() {
             let since = self.clock.midnight(row.release_date);
             let found = part(&assignments.of_transfer(*id), since);
@@ -2058,6 +2094,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             }
         }
         self.waits.open = open;
+        self.waits.lots = sources;
         Ok(())
     }
 

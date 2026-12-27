@@ -92,7 +92,7 @@ fn items() -> Value {
     let mut get = operation(
         "List the items of a simulation that need a check.",
         complete(json!({
-            "recorded":{"type":"boolean","description":"False for a run from before these values. Its rows are empty, and this does not mean that no item has a problem."},
+            "recorded":{"type":"boolean","description":"False for a run from before these values and for a policy that failed in this condition. Its rows are empty, and this does not mean that no item has a problem."},
             "trials":{"type":"integer"},"days":{"type":"integer"},
             "holding_cost_pct":{"type":["string","null"],"description":"Percent of the stock value for one year that the run stored."},
             "rows":array(row),"total":{"type":"integer","minimum":0}
@@ -145,7 +145,7 @@ fn centers() -> Value {
     let get = operation(
         "Read the work centers of a simulation by week, and the bottlenecks.",
         complete(json!({
-            "recorded":{"type":"boolean","description":"False for a run from before these values. Then only the load and the open hours are known, and all other values are null."},
+            "recorded":{"type":"boolean","description":"False for a run from before these values and for a policy that failed in this condition. An old run has only the load and the open hours, and all other values are null. A failed policy has no rows."},
             "trials":{"type":"integer"},"work_centers":array(center),"weeks":array(week)
         })),
         &[400, 404, 409, 500],

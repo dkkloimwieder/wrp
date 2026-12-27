@@ -11,10 +11,11 @@ use common::{TestResult, keys, new_run, result, result_rows};
 use matrix::{matrix_result, matrix_run};
 use rust_decimal::Decimal;
 use serde_json::json;
+use sim_core::item_check::ItemCheckRow;
 use sqlx::{AssertSqlSafe, PgPool};
 use wamn_sim::{
-    Counters, ListOptions, RunSort, RunStatus, StartFacts, admit, format_run, list_runs,
-    read_record, read_run,
+    Counters, ItemCheckRequest, ListOptions, RunSort, RunStatus, StartFacts, admit, format_run,
+    list_runs, read_center_check, read_item_check, read_record, read_run,
 };
 
 const DONE: Counters = Counters {
@@ -72,6 +73,51 @@ async fn a_failed_case_keeps_the_results_of_the_others(pool: PgPool) -> TestResu
         let row = |policy, condition, name: &str| (policy, condition, name.to_owned());
         let expected = [row(1, 1, "today"), row(1, 2, "slow"), row(2, 1, "today")];
         assert_eq!(rows, expected, "{table}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_policy_has_no_recorded_items_to_check(pool: PgPool) -> TestResult {
+    let keys = keys(&pool).await?;
+    let mut result = matrix_result(result(keys));
+    let cost = result.item_costs[0].clone();
+    result.charts.item_checks.push(ItemCheckRow {
+        policy_number: 1,
+        condition_number: 1,
+        item_id: cost.item_id,
+        site_location_id: cost.site_location_id,
+        made: true,
+        standard_cost: Decimal::ONE,
+        stock_qty: Decimal::ONE,
+        untouched_qty: Decimal::ZERO,
+        waiting_days: 0,
+        orders: 10,
+        order_qty: Decimal::TEN,
+        setup_seconds: 0,
+        setup_cost: Decimal::ZERO,
+        late_deliveries: 0,
+        delaying_deliveries: 0,
+        planned_qty: Decimal::ZERO,
+        changed_qty: Decimal::ZERO,
+        daily_demand: Decimal::ZERO,
+        late_days_p90: 0,
+        delivery_days_late_p90: 0,
+    });
+    let mut run = admit(&pool, &matrix_run()).await?;
+    run.finish(&result, DONE).await?;
+    // Only the second policy fails, and only in the second condition.
+    for (policy, condition, recorded) in [(1, 1, true), (2, 1, true), (2, 2, false)] {
+        let request = ItemCheckRequest {
+            policy,
+            condition,
+            limit: 10,
+            ..ItemCheckRequest::default()
+        };
+        let items = read_item_check(&pool, run.run_id(), &request).await?;
+        assert_eq!(items["recorded"], recorded, "{policy} {condition}");
+        let centers = read_center_check(&pool, run.run_id(), (policy, condition)).await?;
+        assert_eq!(centers["recorded"], recorded, "{policy} {condition}");
     }
     Ok(())
 }

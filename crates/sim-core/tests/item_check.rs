@@ -5,22 +5,26 @@
 mod common;
 
 use common::{HOUR, Plant, PlantBuilder, step, units};
-use mrp_core::PoolNodeKey;
+use mrp_core::{ExtKey, PoolNodeKey};
 use rust_decimal::Decimal;
 use sim_core::charts::Charts;
 use sim_core::fixture::{DAY_S, date, purchase, sale, settings};
 use sim_core::item_check::ItemCheckRow;
+use sim_core::late_days::LateReason;
 use sim_core::matrix::matrix;
 use sim_core::problems::{ItemValues, Problem, holding_cost};
 use sim_core::runner::{NoRunWatch, run};
-use sim_core::settings::{LateVariant, Range};
+use sim_core::settings::{Change, LateVariant, Range, RunSettings};
 use sim_core::world::Opening;
 
 const ALL_DAY: &[(i64, i64)] = &[(0, DAY_S)];
 
 /// Runs ten days with two equal or random trials.
 fn charts(plant: &Plant, late_days: Option<i64>) -> Charts {
-    let mut settings = settings(10, &["base"]);
+    charts_with(plant, settings(10, &["base"]), late_days)
+}
+
+fn charts_with(plant: &Plant, mut settings: RunSettings, late_days: Option<i64>) -> Charts {
     settings.trials = 2;
     let late = late_days.map(|days| LateVariant {
         percent: Decimal::ONE_HUNDRED,
@@ -229,6 +233,81 @@ fn a_late_sale_counts_at_each_station_whose_jobs_held_it_up() {
     assert_eq!(behind("M1").held_seconds[0], 34 * 3_600);
     assert_eq!(behind("M2").held_seconds[0], 60 * 3_600);
     assert_eq!(behind("M3").gap_seconds[0], 7 * 86_400);
+}
+
+#[test]
+fn ready_work_that_is_no_job_yet_waits_too() {
+    let mut b = PlantBuilder::new(60);
+    let [k, c] = ["K", "C"].map(|name| b.item(name));
+    b.station("M1", &k.site_location_id, ALL_DAY, &[]);
+    // K works on M1 until after the last day. Without a release ahead, C stays a planned order.
+    b.make(&k, 1, vec![step(10, "M1", 0, 300 * 3_600)], &[]);
+    b.make(&c, 1, vec![step(10, "M1", 0, 3_600)], &[]);
+    let plant = b.build(Opening {
+        sales: vec![sale("1", &k, 1, 1), sale("2", &c, 1, 4)],
+        ..Opening::default()
+    });
+    let charts = charts(&plant, None);
+    let booked = charts.late_reasons.iter();
+    let booked = booked.filter(|row| row.key.reason == LateReason::StationWait);
+    assert_eq!(booked.count(), 1, "{:?}", charts.late_reasons);
+    let rows = charts.center_weeks.iter();
+    let waited: u64 = rows.clone().map(|row| row.waiting_seconds[0]).sum();
+    let held: u64 = rows.clone().map(|row| row.held_seconds[0]).sum();
+    // C can start on day 3, and the run ends with day 9.
+    assert_eq!((waited, held), (7 * 86_400, 7 * 86_400));
+    let behind: u64 = rows.map(|row| row.late_days_behind[0]).sum();
+    // The sale of C is due on day 4.
+    assert_eq!(behind, 5);
+}
+
+#[test]
+fn a_site_that_only_gets_a_made_item_does_not_make_it() {
+    let mut b = PlantBuilder::new(60);
+    let a = b.item("A");
+    let origin = b.site(&[], 0);
+    let there = b.catalog.item_at("A", &origin);
+    b.station("M1", &origin, ALL_DAY, &[]);
+    b.make(&there, 1, vec![step(10, "M1", 0, 3_600)], &[]);
+    b.catalog.transfer(&a, &origin, 1);
+    let charts = charts(
+        &b.build(Opening {
+            sales: vec![sale("1", &a, 4, 6)],
+            ..Opening::default()
+        }),
+        None,
+    );
+    let made = |site: &ExtKey| {
+        let mut rows = charts.item_checks.iter();
+        let row = rows.find(|row| row.site_location_id == *site).unwrap();
+        (row.orders, row.made)
+    };
+    assert_eq!(made(&a.site_location_id), (2, false));
+    assert_eq!(made(&origin), (2, true));
+}
+
+#[test]
+fn sales_that_the_last_plan_did_not_know_are_no_change_of_the_plan() {
+    let mut b = PlantBuilder::new(60);
+    let [a, p] = ["A", "P"].map(|name| b.item(name));
+    b.station("M1", &a.site_location_id, ALL_DAY, &[]);
+    b.make(&a, 4, vec![step(10, "M1", 0, 60)], &[(&p, units(1), 0)]);
+    b.catalog.buy(&p, 0);
+    let sales = (8..60).map(|day| sale(&day.to_string(), &a, 10, day));
+    let plant = b.build(Opening {
+        sales: sales.collect(),
+        ..Opening::default()
+    });
+    let mut settings = settings(28, &["base"]);
+    settings.max_extra_days = 0;
+    settings.policies[0].replan_days = 7;
+    settings.conditions[0].sales_known_days = Some(Change::Set(14));
+    let charts = charts_with(&plant, settings, None);
+    for node in [&a, &p] {
+        let row = of(&charts, node);
+        assert_eq!(row.changed_qty, Decimal::ZERO, "{row:?}");
+        assert!(row.planned_qty > Decimal::ZERO);
+    }
 }
 
 /// 30 orders of 300 units in 10 trials of 90 days, with 2 hours of setup at 80.

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use mrp_core::{CapacityDay, ExtKey};
 use rust_decimal::Decimal;
-use sched_core::{PreExpandedCalendar, SchedTime, TimeInterval, longer_shifts};
+use sched_core::{PreExpandedCalendar, SchedTime, StoredShifts, TimeInterval, longer_shifts};
 
 use crate::basis::CostBasis;
 use crate::input::{FactoryData, PlanningInputs, StartData};
@@ -29,6 +29,15 @@ pub struct CenterFacts {
     pub id: ExtKey,
     /// Its own usable percent of the open hours. It wins over the policy.
     pub limit_pct: Option<Decimal>,
+}
+
+/// The stored shifts of all calendars.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShiftCalendars {
+    /// The shifts of each calendar of the schedule.
+    pub by_calendar: BTreeMap<sched_core::ExtKey, StoredShifts>,
+    /// End of the open time that the schedule has. The clock can go on after it.
+    pub end_at: SchedTime,
 }
 
 /// The factory, the open hours and the hours of MRP of a policy with extra hours.
@@ -120,6 +129,7 @@ impl StartData {
     pub fn add_extra_hours(
         &mut self,
         centers: &BTreeMap<CenterName, CenterFacts>,
+        shifts: &ShiftCalendars,
         limit_pct: Decimal,
     ) -> Result<(), SimError> {
         let mut warnings = Vec::new();
@@ -131,7 +141,7 @@ impl StartData {
             let Some(first) = self.conditions.first() else {
                 continue;
             };
-            let longer = self.longer(policy, centers, &first.factory, &mut warnings)?;
+            let longer = self.longer(policy, (centers, shifts), &first.factory, &mut warnings)?;
             let basis = Arc::new(self.basis.with_open_time(&longer.open));
             let own = |id: &ExtKey| centers.values().find(|center| center.id == *id)?.limit_pct;
             let limit_of = |id: &ExtKey| {
@@ -171,7 +181,7 @@ impl StartData {
     fn longer(
         &self,
         policy: &Policy,
-        centers: &BTreeMap<CenterName, CenterFacts>,
+        (centers, shifts): (&BTreeMap<CenterName, CenterFacts>, &ShiftCalendars),
         factory: &FactoryData,
         warnings: &mut Vec<String>,
     ) -> Result<Longer, SimError> {
@@ -207,9 +217,18 @@ impl StartData {
             added: BTreeMap::new(),
         };
         let mut cut = Vec::new();
+        let resources = factory.schedule.resources.iter();
+        let calendars: BTreeMap<_, _> = resources.map(|row| (&row.id, &row.calendar_id)).collect();
         for (station, seconds) in wanted {
             let open = self.basis.open_of(&station);
-            let more = longer_shifts(open, &midnights, factory.clock.end_at(), seconds);
+            let stored = calendars
+                .get(&station)
+                .and_then(|id| shifts.by_calendar.get(*id));
+            let stored = stored.ok_or_else(|| {
+                error::invalid_start(format!("station {} has no stored shifts", station.0))
+            })?;
+            let end_at = shifts.end_at;
+            let more = longer_shifts(open, stored, &midnights, end_at, seconds);
             if more.cut {
                 cut.push(station.clone());
             }

@@ -106,6 +106,26 @@ async fn completed(
     Ok(known.then_some(record))
 }
 
+/// Whether the values of a case are known. A run from before them and a failed case have none.
+///
+/// The table of the items came together with the one of the weeks, and it is never empty.
+async fn is_recorded(
+    db: &mut PgConnection,
+    run: Uuid,
+    (policy, condition): (u32, u32),
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM sim_item_check WHERE sim_run_id = $1)
+            AND NOT EXISTS (SELECT FROM sim_case WHERE sim_run_id = $1 AND policy_number = $2
+                                AND condition_number = $3 AND status = 'failed')",
+    )
+    .bind(run)
+    .bind(i64::from(policy))
+    .bind(i64::from(condition))
+    .fetch_one(db)
+    .await
+}
+
 fn setting(record: &RunRecord, name: &str) -> u32 {
     let number = record.settings[name].as_u64();
     number
@@ -116,7 +136,8 @@ fn setting(record: &RunRecord, name: &str) -> u32 {
 /// Reads the items of one policy and condition with their values and problems.
 ///
 /// The order is late days, then the value of the untouched stock, then the numbers of the item
-/// and the site. `recorded` is false for a run from before these values. Nothing is known then.
+/// and the site. `recorded` is false for a run from before these values and for a failed policy. Nothing is
+/// known then.
 ///
 /// # Errors
 ///
@@ -132,11 +153,7 @@ pub async fn read_item_check(
     let Some(record) = completed(&mut tx, run, case).await? else {
         return Err(crate::error::unknown_run(run));
     };
-    let recorded: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT FROM sim_item_check WHERE sim_run_id = $1)")
-            .bind(run)
-            .fetch_one(&mut *tx)
-            .await?;
+    let recorded = is_recorded(&mut tx, run, case).await?;
     let (policy, condition) = (i64::from(case.0), i64::from(case.1));
     let rows: Vec<ItemRow> = sqlx::query_as(
         "SELECT c.*, item.number AS item, item.name AS item_name, site.number AS site
@@ -321,12 +338,7 @@ pub async fn read_center_check(pool: &PgPool, run: Uuid, case: (u32, u32)) -> Re
     let Some(record) = completed(&mut tx, run, case).await? else {
         return Err(crate::error::unknown_run(run));
     };
-    // The table of the items came together with the one of the weeks, and it is never empty.
-    let recorded: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT FROM sim_item_check WHERE sim_run_id = $1)")
-            .bind(run)
-            .fetch_one(&mut *tx)
-            .await?;
+    let recorded = is_recorded(&mut tx, run, case).await?;
     let (policy, condition) = (i64::from(case.0), i64::from(case.1));
     let weeks: Vec<WeekRow> = sqlx::query_as(include_str!("item_check/weeks.sql"))
         .bind(run)

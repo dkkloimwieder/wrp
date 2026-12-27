@@ -383,7 +383,7 @@ Its first policy is the selected policy without a change. One policy follows for
 
 - A shift that starts today and ends tomorrow belongs to today. A day without a shift stays closed.
 - The extra time ends at the start of the next shift at the latest. If hours are lost by this, the run has a warning.
-- A closure in the middle or at the end of a shift ends the open time there, so the extra hours start at that time.
+- The extra time starts at the end of the shift. A closed time stays closed, also in the extra time. If a closure takes all shifts of a day, the day gets no extra time.
 - One function gives the longer intervals. The scheduler, the factory, the hours of MRP and the open hours of the results use it.
 - MRP gets the hours of the longest station, and the hours of all stations multiplied by the usable percent. Time after midnight counts on the next date.
 - If `plan_capacity` is off, MRP has no hours, and only the other three change.
@@ -1065,6 +1065,7 @@ The late days that a vendor caused are in `sim_late_reason`. The holding cost of
 ### Items and work centers to check
 
 `GET /api/simulation/{id}/item-check` shows one policy in one condition. The run stores only numbers that nobody can calculate later. The money, the percents and the problems come from them at each read.
+Only a site with a make source as its first source makes the item. A site that gets a made item by transfer has no setup, so it has no problem with the size of its orders.
 
 | Value of an item at a site | Definition |
 | --- | --- |
@@ -1073,7 +1074,7 @@ The late days that a vendor caused are in `sim_late_reason`. The holding cost of
 | Waiting days | Dates on which an operation, a transfer or a sale waited for the item. Each date counts once. Of several missing parts, the last one counts. |
 | Orders | Purchases, work orders and transfers that became real on a counted day |
 | Late deliveries | Purchases and transfers with a first promised date on a counted day that came later. They delayed a sale if they have late days of it. |
-| Plan change | For each plan after the first one: the units with a receipt in the next 28 days that changed since the plan before, divided by the units of that plan. A real order counts with the date and the units of its plan, so an order that becomes real is no change. |
+| Plan change | For each plan after the first one: the units with a receipt in the next 28 days that changed since the plan before, divided by the units of that plan. A real order counts with the date and the units of its plan, so an order that becomes real is no change. Only days that the plan before shows count: the days of its display horizon, or with `sales_known_days` the days up to its last receipt of the item. |
 
 `holding_cost_pct` is a system setting with the default 20, a placeholder of the owner. A run can replace it. It changes no decision.
 Example: a stock value of 10,000 for 90 days at 20 percent costs 493.150685.
@@ -1092,13 +1093,13 @@ Do not compare the plan change of policies with different `replan_days`.
 
 `GET /api/simulation/{id}/center-check` shows each work center by calendar week: load, open hours, stop hours in open hours and waiting hours, as mean and at 90 percent of the trials.
 
-- Waiting hours: open hours in which released work with all parts and a finished previous operation waited while its station was busy or stopped. Each waiting operation counts, so the sum can be above the open hours. A wait for a planned start at an idle station does not count.
+- Waiting hours: open hours in which released work with all parts and a finished previous operation waited while its station was busy or stopped. Each waiting operation counts, so the sum can be above the open hours. A wait for a planned start at an idle station does not count. With `release_days` 0, a planned work order that is ready and never starts counts too.
 - Hours held: the part of the waiting hours in which another job was on the station. The other part is a stop.
 - Gap hours: open hours of the stations without work and without a stop. A station of two work centers gives them to both.
 - Late days behind: for each late or open sales line, the way back follows the job that was last on the station during a wait, and then what this job waited for. Each work center at which the way waits behind another job gets the late days of the line once, in the week of the need date.
   A line counts at several work centers, so nobody can add these values.
 - A work center is a bottleneck if it caused late days and ready work waited for it. A high load alone is no bottleneck.
-- The answer of a run from before these values has `recorded` false. The missing values are not zero.
+- The answer of a run from before these values has `recorded` false, and so has the answer of a failed policy in its condition. The missing values are not zero.
 
 ### Metrics
 

@@ -163,6 +163,8 @@ pub struct TransferRecord {
 pub enum Waiting {
     /// The next operation of a job.
     Job(JobId),
+    /// The first operation of a planned work order, which is a job only from its start on.
+    Lot(PlannedOrderId),
     /// A transfer that did not leave.
     Transfer(TransferId),
     /// A sale that is due.
@@ -211,6 +213,8 @@ pub struct Waits {
     pub sales: BTreeMap<SaleId, Goods>,
     /// Work that waits at the end.
     pub open: BTreeMap<Waiting, OpenWait>,
+    /// Source of each planned work order in [Self::open].
+    pub lots: BTreeMap<PlannedOrderId, ExtKey>,
     /// Stops of the stations until the end of each repair.
     pub stops: Vec<(sched_core::ExtKey, TimeInterval)>,
     // Oldest units first.

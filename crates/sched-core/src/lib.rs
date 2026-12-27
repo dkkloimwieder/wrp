@@ -44,7 +44,7 @@ pub use ids::{
     ResourceType, SchedTime, SetupFrom, TimeInterval, TransferRef,
 };
 #[doc(inline)]
-pub use longer::{LongerShifts, longer_shifts};
+pub use longer::{LongerShifts, StoredShifts, longer_shifts};
 #[doc(inline)]
 pub use result::{
     ExceptionType, OperationScheduleStatus, ResourceBooking, ResourceLoadBucket,

@@ -79,7 +79,7 @@ impl ReleaseRule {
     }
 
     // Without a release ahead, a work order becomes a job at its start.
-    fn applies(&self, lot: &PlannedLot) -> bool {
+    pub(crate) fn applies(&self, lot: &PlannedLot) -> bool {
         self.release_days > 0 || lot.order_type != OrderType::Work
     }
 
