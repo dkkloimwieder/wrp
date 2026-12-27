@@ -1229,15 +1229,19 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
         complete(json!({"timezone":{"type":"string","description":"PostgreSQL time zone name."}}));
     paths["/api/setting/timezone"]["put"] =
         write("Set the planning time zone.", timezone.clone(), timezone);
-    let mut catalog = operation(
-        "Generate an import document with 50 to 10,000 items, one or two sites and no demand. This writes nothing.",
-        complete(demo_tables(
+    let mut tables = complete(demo_tables(
             "subsidiary location unit_of_measure_type unit_of_measure calendar location_calendar
              vendor vendor_calendar customer shift_calendar shift_calendar_window work_center
              work_center_shift_calendar sched_resource_group sched_resource sched_resource_group_member
              item item_planning_policy inventory bom bom_item bom_site bom_revision item_source
              bom_operation bom_operation_line"
-        )),
+    ));
+    let mut reliability = array(reference("import_vendor_performance"));
+    reliability["description"] = json!("Only with vendors=varied.");
+    tables["properties"]["vendor_performance"] = reliability;
+    let mut catalog = operation(
+        "Generate an import document with 50 to 10,000 items, one or two sites and no demand. This writes nothing.",
+        tables,
         &[422, 500],
     );
     catalog["parameters"] = json!([{
@@ -1260,6 +1264,10 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
         "in":"query","name":"scrap_allowance_pct",
         "schema":{"type":"string","default":"0"},
         "description":"Extra share of each BOM line with a bought component in percent, as a decimal number from 0 to 100 with up to four decimal places."
+    }, {
+        "in":"query","name":"vendors",
+        "schema":{"type":"string","enum":["equal","varied"],"default":"equal"},
+        "description":"With varied, the 20 vendors take four invented profiles in turn: normal, cheap, reliable and fast. The profile decides the price, the lead time and the late orders. Every third purchased part gets a second source with priority 2 from the next vendor. Each part has the same sources with every value of items. Supply the parameter at most once."
     }]);
     costs(&mut paths, schemas);
     super::simulation::add(&mut paths, schemas, types);

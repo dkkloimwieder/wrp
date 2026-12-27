@@ -31,6 +31,84 @@ struct Parameters {
     sites: Option<u32>,
     yield_pct: Option<String>,
     scrap_allowance_pct: Option<String>,
+    #[serde(default)]
+    vendors: Vendors,
+}
+
+/// How the vendors differ.
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Vendors {
+    /// All vendors are alike, and each part has one of them.
+    #[default]
+    Equal,
+    /// The vendors have the four profiles, and every third part has two of them.
+    Varied,
+}
+
+/// Invented values of a vendor.
+struct Profile {
+    /// Price in percent of the unit cost of the item.
+    price_pct: u32,
+    half_lead_time: bool,
+    on_time_pct: u32,
+    days_late: [u32; 3],
+}
+
+/// The profiles normal, cheap, reliable and fast. The vendors take them in turn.
+const PROFILES: [Profile; 4] = [
+    Profile {
+        price_pct: 100,
+        half_lead_time: false,
+        on_time_pct: 90,
+        days_late: [1, 3, 10],
+    },
+    Profile {
+        price_pct: 92,
+        half_lead_time: false,
+        on_time_pct: 70,
+        days_late: [3, 7, 25],
+    },
+    Profile {
+        price_pct: 106,
+        half_lead_time: false,
+        on_time_pct: 98,
+        days_late: [1, 1, 3],
+    },
+    Profile {
+        price_pct: 112,
+        half_lead_time: true,
+        on_time_pct: 95,
+        days_late: [1, 2, 5],
+    },
+];
+const VENDORS: usize = 20;
+
+fn vendor_number(vendor: usize) -> String {
+    format!("D10-V{vendor:02}")
+}
+
+/// Finds the position of a vendor, which decides its profile.
+fn vendor_position(number: &str) -> Result<usize, Error> {
+    let found = (0..VENDORS).find(|vendor| vendor_number(*vendor) == number);
+    found.ok_or_else(|| Error::from_source("Demo vendor is unknown."))
+}
+
+/// Gives a purchase source the vendor, the lead time and the price of a profile.
+fn vary(source: &mut Value, item: &Item, vendor: usize) -> Result<(), Error> {
+    let profile = &PROFILES[vendor % PROFILES.len()];
+    source["vendor"] = json!(vendor_number(vendor));
+    if profile.half_lead_time {
+        source["lead_time_days"] = json!(item.lead_time_days.div_ceil(2));
+    }
+    if profile.price_pct != 100 {
+        let cost = item.unit_cost.as_deref().and_then(decimal_string);
+        let cost = cost.ok_or_else(|| Error::from_source("Demo part has no unit cost."))?;
+        let price = cost * Decimal::new(profile.price_pct.into(), 2);
+        let price = price.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
+        source["unit_cost"] = json!(price.to_string());
+    }
+    Ok(())
 }
 
 /// Percentages for the simulation, each absent for its default value.
@@ -147,12 +225,21 @@ fn document(
     max_order_factor: u32,
     two_sites: bool,
     losses: &Losses,
+    vendors: Vendors,
 ) -> Result<Value, Error> {
     let mut items: Vec<Item> = read(include_str!("../demo/item.csv"))?;
     let mut lines: Vec<Line> = read(include_str!("../demo/bom.csv"))?;
     let made = items.iter().filter(|item| item.vendor.is_none());
     if let (Some(percent), Some(least)) = (losses.yield_pct, made.map(|i| i.max_order_qty).min()) {
         check_yield(percent, least, max_order_factor)?;
+    }
+    // The complete list decides, so a part has the same sources in each catalog.
+    let parts = items.iter().filter(|item| item.vendor.is_some());
+    let parts = parts.step_by(3).filter(|_| vendors == Vendors::Varied);
+    let mut second_vendors = BTreeMap::new();
+    for item in parts {
+        let first = vendor_position(item.vendor.as_deref().unwrap_or_default())?;
+        second_vendors.insert(item.number.clone(), (first + 1) % VENDORS);
     }
     if count < items.len() {
         let chosen = choose(&items, &lines, count);
@@ -192,10 +279,14 @@ fn document(
             SITE
         }
     };
-    let used_vendors: BTreeSet<String> = items
-        .iter()
-        .filter_map(|item| item.vendor.clone())
-        .collect();
+    let used_vendors = items.iter().flat_map(|item| {
+        let second = second_vendors.get(&item.number).copied();
+        item.vendor
+            .clone()
+            .into_iter()
+            .chain(second.map(vendor_number))
+    });
+    let used_vendors: BTreeSet<String> = used_vendors.collect();
     let used_centers: BTreeSet<_> = lines
         .iter()
         .map(|line| (home(&line.parent), line.work_center.clone()))
@@ -238,9 +329,18 @@ fn document(
             json!({"site_location":site,"calendar":CALENDAR}),
         );
     }
-    for i in 0..20 {
-        let vendor = format!("D10-V{i:02}");
+    for i in 0..VENDORS {
+        let vendor = vendor_number(i);
         if used_vendors.contains(&vendor) {
+            if vendors == Vendors::Varied {
+                let profile = &PROFILES[i % PROFILES.len()];
+                let [low, likely, high] = profile.days_late.map(|days| days.to_string());
+                add(
+                    "vendor_performance",
+                    json!({"vendor":vendor,"on_time_pct":profile.on_time_pct.to_string(),
+                           "days_late_low":low,"days_late_likely":likely,"days_late_high":high}),
+                );
+            }
             add(
                 "vendor",
                 json!({"number":vendor,"name":format!("Vendor {i}"),"type":"standard","status":"active"}),
@@ -314,18 +414,18 @@ fn document(
         }
     }
     for item in items {
-        let number = item.number;
-        let made_at = home(&number);
+        let number = &item.number;
+        let made_at = home(number);
         // Every product also sells at the second site.
         let at_second_site = two_sites
             && (made_at == SECOND_SITE
-                || moved_parts.contains(&number)
+                || moved_parts.contains(number)
                 || number.starts_with("D10-F"));
         let mut row = json!({
             "number":number,"name":item.name,"type":"inventory","status":"active",
             "uom_type":FAMILY,"stock_uom":UNIT,"purchase_uom":UNIT,"sales_uom":UNIT,"consumption_uom":UNIT
         });
-        if let Some(cost) = item.unit_cost {
+        if let Some(cost) = &item.unit_cost {
             row["unit_cost"] = json!(cost);
         }
         add("item", row);
@@ -362,13 +462,30 @@ fn document(
             "item":number,"site_location":made_at,"lead_time_days":item.lead_time_days,
             "max_order_qty":max_order_qty.to_string()
         });
-        if let Some(vendor) = item.vendor {
+        if let Some(vendor) = &item.vendor {
             source["source_type"] = json!("buy");
             source["vendor"] = json!(vendor);
-            if at_second_site {
-                let mut second = source.clone();
+            let mut others = Vec::new();
+            if let Some(second) = second_vendors.get(&item.number) {
+                let mut other = source.clone();
+                other["priority"] = json!(2);
+                vary(&mut other, &item, *second)?;
+                others.push(other);
+            }
+            if vendors == Vendors::Varied {
+                vary(&mut source, &item, vendor_position(vendor)?)?;
+            }
+            for row in std::iter::once(&source)
+                .chain(&others)
+                .filter(|_| at_second_site)
+            {
+                let mut second = row.clone();
                 second["site_location"] = json!(SECOND_SITE);
                 add("item_source", second);
+            }
+            add("item_source", source);
+            for other in others {
+                add("item_source", other);
             }
         } else {
             let bom = format!("{number}-B");
@@ -400,8 +517,8 @@ fn document(
                     json!({"item":number,"site_location":to,"source_type":"transfer","src_site_location":made_at,"lead_time_days":days}),
                 );
             }
+            add("item_source", source);
         }
-        add("item_source", source);
     }
     // The generator groups components by parent and operation.
     let mut previous = String::new();
@@ -483,7 +600,7 @@ pub(crate) async fn get(uri: Uri) -> Result<Json<Value>, Error> {
     let invalid = || {
         Error::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Supply each parameter once: items as a whole number from 50 to 10000, max_order_factor as a whole number from 1 to 1000, sites as 1 or 2, yield_pct and scrap_allowance_pct as decimal numbers.",
+            "Supply each parameter once: items as a whole number from 50 to 10000, max_order_factor as a whole number from 1 to 1000, sites as 1 or 2, yield_pct and scrap_allowance_pct as decimal numbers, vendors as equal or varied.",
         )
     };
     let Query(params) = Query::<Parameters>::try_from_uri(&uri).map_err(|_| invalid())?;
@@ -500,5 +617,5 @@ pub(crate) async fn get(uri: Uri) -> Result<Json<Value>, Error> {
         2 => true,
         _ => return Err(invalid()),
     };
-    document(items, factor, two_sites, &losses(&params)?).map(Json)
+    document(items, factor, two_sites, &losses(&params)?, params.vendors).map(Json)
 }

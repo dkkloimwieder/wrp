@@ -26055,6 +26055,19 @@
               "default": "0",
               "type": "string"
             }
+          },
+          {
+            "description": "With varied, the 20 vendors take four invented profiles in turn: normal, cheap, reliable and fast. The profile decides the price, the lead time and the late orders. Every third purchased part gets a second source with priority 2 from the next vendor. Each part has the same sources with every value of items. Supply the parameter at most once.",
+            "in": "query",
+            "name": "vendors",
+            "schema": {
+              "default": "equal",
+              "enum": [
+                "equal",
+                "varied"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -26205,6 +26218,13 @@
                     "vendor_calendar": {
                       "items": {
                         "$ref": "#/components/schemas/import_vendor_calendar"
+                      },
+                      "type": "array"
+                    },
+                    "vendor_performance": {
+                      "description": "Only with vendors=varied.",
+                      "items": {
+                        "$ref": "#/components/schemas/import_vendor_performance"
                       },
                       "type": "array"
                     },

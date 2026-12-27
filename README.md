@@ -692,6 +692,28 @@ curl -fsS "$api/demo/catalog?sites=2&max_order_factor=5&yield_pct=95&scrap_allow
 
 A later import with the defaults does not reset these fields. To return to them, first [clear all items](#clear-and-start-again).
 
+### Give the vendors different prices and reliability
+
+`GET /api/demo/catalog` accepts `vendors` once as `equal` or `varied`. The default is `equal`. Any other value gives HTTP 422.
+With `varied`, the 20 vendors take four profiles in turn, so each profile has five vendors. All numbers are invented.
+
+| Profile | Vendors | Price | Lead time | On time | Days late: low, likely, high |
+| --- | --- | --- | --- | ---: | --- |
+| Normal | D10-V00, V04, V08, V12, V16 | `unit_cost` of the item | as stored | 90 percent | 1, 3, 10 |
+| Cheap | D10-V01, V05, V09, V13, V17 | 8 percent less | as stored | 70 percent | 3, 7, 25 |
+| Reliable | D10-V02, V06, V10, V14, V18 | 6 percent more | as stored | 98 percent | 1, 1, 3 |
+| Fast | D10-V03, V07, V11, V15, V19 | 12 percent more | half, rounded up | 95 percent | 1, 2, 5 |
+
+Every third purchased part gets a second source with priority 2 from the next vendor, which has the next profile. Each site that buys the part has both sources.
+`vendors` works together with the other parameters of the catalog. A part has the same sources with each value of `items`.
+Compare the values of `vendor_choice` in a [simulation](#simulate-the-factory) with these vendors, and turn on the event `vendor_performance`.
+
+```bash
+curl -fsS "$api/demo/catalog?items=300&vendors=varied" | curl -fsS --json @- "$api/import" | jq '.item'
+```
+
+A later import with `equal` does not remove the second sources, the prices and the reliability. To return to equal vendors, first [clear everything](#clear-and-start-again).
+
 ### Compare two schedules
 
 Use `PUT /api/setting/capacity` to change the system defaults. The API accepts percentages from 1 through 100 and returns HTTP 422 outside that range.
