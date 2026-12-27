@@ -1717,18 +1717,29 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
   Skip this step if the run fails.
 * **Idempotent Firming of Planned Orders (`mrp_planned_order` $\to$ `mrp_firm_planned_order`):**
   1. Acquire `mrp_planning_control FOR UPDATE`.
-  2. Look up `mrp_firm_planned_order` by `origin_planned_order_id = planned_order_id` **under the
-     lock**; if found, return it immediately (handling concurrent retries and post-supersession
-     retries without error; independent of run retention).
-  3. Verify `planned_order.mrp_run_id = control.authoritative_run_id`, insert
-     `mrp_firm_planned_order` + frozen `mrp_firm_planned_order_line` rows copied from the run's
-     derived `mrp_requirement` rows (phantom leaves only), and increment `last_firming_seq`.
+  2. Look up `mrp_firm_planned_order` by `origin_planned_order_id = planned_order_id` under the lock.
+     Return a `firmed` or `converted` claim immediately. This also works for concurrent retries and after the run was superseded or removed.
+     For a `cancelled` claim, continue with step 3.
+  3. Verify `planned_order.mrp_run_id = control.authoritative_run_id`.
+     For a cancelled claim, perform step 4 first. Set the same row back to `firmed` and increment `last_firming_seq`.
+     Keep its ID, lines and daily operation rows. Insert no second claim.
+     For a new claim, insert `mrp_firm_planned_order` and frozen `mrp_firm_planned_order_line` rows from the run's
+     derived `mrp_requirement` rows (phantom leaves only). Increment `last_firming_seq`.
      In the same transaction, copy the order's daily operation rows to `mrp_firm_planned_order_load`. A late lot has no rows to copy.
      These rows survive conversion and do not depend on the original run.
      Copy the planned order's `item_source_id` and route fields. Conversion uses the frozen
      route even after a change of source.
   4. Lock the unit types of the item and of the frozen parts in share mode, in the order of their IDs. Then lock the rows of these items.
      If one of them has whole units and its quantity in the plan is a fraction, firming fails and writes nothing. The planner runs MRP again.
+* **Unfirming of Firm Planned Orders**
+  1. In one transaction, lock `mrp_planning_control` with `FOR UPDATE`.
+     Lock the target firm orders in ascending ID order with `FOR NO KEY UPDATE`.
+     This allows a run to save its results while it holds `FOR KEY SHARE` on these orders.
+  2. Set each `firmed` order to `cancelled`. Leave cancelled orders unchanged.
+     Refuse converted and unknown orders. A refusal does not stop the other orders.
+  3. If any order changed, increment `last_firming_seq` once. An authoritative run with an older snapshot ends as `stale`.
+  4. Delete no rows. Stored runs still refer to the orders. Keep the frozen lines and hours.
+     Clearing a purchase, work or transfer order is a separate action. It also deletes the firm claim that produced it.
 * **Guarded Conversion of Firm Planned Orders (`mrp_firm_planned_order` $\to$ Operational PO/WO/TO):**
   1. Lock the `mrp_planning_control` row first, then the target `mrp_firm_planned_order` row.
      Use `SELECT ... FOR UPDATE` for both locks.
@@ -2153,6 +2164,10 @@ The rest has two known reasons. The check of the safety stock can plan a refill 
 | 325. In row 300, the PO has 5 motors. A firm purchase of 8 on D5 is late for a sale on D3, and motors take 6 days to buy. `a_firm_purchase_for_a_sale_that_did_not_move_has_no_message` | Give no message for the firm purchase. |
 | 326. Hours moved a job for 80 pumps from D12 to D2. 40 frames are in stock, and an open job makes 40 for D9. Repeat with 16 pumps. `stock_for_a_part_of_the_job_gives_no_second_order` | Plan no new frames. Recommend `reschedule_in` for the frame job. |
 | 327. Two sales need 8 frames each on D0, and an open job makes 16 for D2. Hours moved a pump job from D21 to D20, and its frames come on D21. `needs_of_one_day_leave_the_job_its_order` | Plan no new frames and cancel no job. |
+| 900. Unfirm all orders and plan again. `after_all_orders_are_unfirmed_the_first_plan_comes_back` | The first plan returns. |
+| 901. Unfirm an order and firm it again. `a_new_firming_uses_the_same_row_lines_and_hours` | Keep the same ID, lines and hours. |
+| 902. Unfirm a batch that includes a converted order. `refused_orders_do_not_stop_the_others` | Refuse the converted order and unfirm the firmed orders. |
+| 903. Unfirm after extraction. `unfirming_after_the_extraction_makes_the_run_stale` | The authoritative run ends as `stale`. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the
