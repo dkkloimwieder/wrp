@@ -294,6 +294,17 @@ async fn split_keys_follow_split_index_after_swapping_ids(pool: PgPool) -> TestR
 async fn swapping_firm_ids_keeps_each_assembly_and_its_component_on_schedule(
     pool: PgPool,
 ) -> TestResult {
+    swap_orders(pool, false).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn swapping_split_firm_ids_keeps_each_assembly_and_its_component_on_schedule(
+    pool: PgPool,
+) -> TestResult {
+    swap_orders(pool, true).await
+}
+
+async fn swap_orders(pool: PgPool, split: bool) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
     let s = SchedFixture { base: &f };
     let calendar = s.calendar("shift").await?;
@@ -309,38 +320,47 @@ async fn swapping_firm_ids_keeps_each_assembly_and_its_component_on_schedule(
         let assembly = f.work_order(name, product, 1, 0, 1, 2).await?;
         f.work_order_input(assembly, 1, part, 1, 0, 0).await?;
     }
-    // The swap needs two separate component orders on one day.
+    // Build the two unit supplies with their own pegs, then publish either
+    // two independent first lots or the two halves of one shortage.
     sqlx::query("UPDATE item_source SET max_order_qty = 1 WHERE item_id = $1")
         .bind(part)
         .execute(&pool)
         .await?;
-    let mrp = wamn_mrp::run(
-        &pool,
-        &wamn_mrp::RunOptions {
-            extract: wamn_mrp::ExtractOptions::new(at(0)),
-            run_type: wamn_mrp::RunType::Authoritative,
-            snapshot_uri: None,
-        },
+    use wamn_mrp::test_util::{admit, extract_for_run, persist, publish};
+    let options = wamn_mrp::RunOptions {
+        extract: wamn_mrp::ExtractOptions::new(at(0)),
+        run_type: wamn_mrp::RunType::Authoritative,
+        snapshot_uri: None,
+    };
+    let mut run = admit(&pool, &options).await?;
+    let mut result = mrp_core::plan(&extract_for_run(&pool, &run).await?.snapshot)?;
+    assert_eq!(result.planned_orders.len(), 2);
+    if !split {
+        for lot in &mut result.planned_orders {
+            lot.split_index = 1;
+        }
+    }
+    persist(&pool, &run, &result).await?;
+    publish(&pool, &mut run).await?;
+    let orders: Vec<(Uuid, i32)> = sqlx::query_as(
+        "SELECT id, split_index FROM mrp_planned_order WHERE mrp_run_id = $1 AND item_id = $2
+         AND quantity = 1 ORDER BY split_index, id",
     )
-    .await?;
-    let orders: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 AND item_id = $2
-         AND quantity = 1 ORDER BY split_index",
-    )
-    .bind(mrp.run_id)
+    .bind(run.run_id())
     .bind(part)
     .fetch_all(&pool)
     .await?;
-    let [first, second] = orders.as_slice() else {
+    let [(first, 1), (second, index)] = orders.as_slice() else {
         return Err("expected two identical component orders".into());
     };
+    assert_eq!(*index, if split { 2 } else { 1 });
     sqlx::raw_sql(
         "UPDATE bom_operation SET run_rate = 1; UPDATE work_order_operation SET run_rate = 1",
     )
     .execute(&pool)
     .await?;
     let options = ExtractOptions {
-        mrp_run_id: Some(mrp.run_id),
+        mrp_run_id: Some(run.run_id()),
         material_mode: MaterialConstraintMode::On,
         ..s.options()
     };
