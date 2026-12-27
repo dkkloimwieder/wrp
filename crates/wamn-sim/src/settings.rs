@@ -238,6 +238,14 @@ const POLICY: &[Field] = &[
         "vendor_choice",
         Shape::OneOf(&["stored", "cheapest", "fastest", "most_reliable"]),
     ),
+    optional(
+        "extra_hours",
+        Shape::List(&Shape::Object(&[
+            required("work_center", Shape::Text),
+            required("site", Shape::Text),
+            required("hours", Shape::Decimal),
+        ])),
+    ),
 ];
 
 const CONDITION: &[Field] = &[required("name", Shape::Text), OLD_EVENTS];

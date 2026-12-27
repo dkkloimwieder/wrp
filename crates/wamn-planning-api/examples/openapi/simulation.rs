@@ -6,7 +6,9 @@ use sim_core::registry::{
     self, DISTRIBUTIONS, EVENTS, Mode, Place, SETTINGS, Setting, ValueType as SettingType,
 };
 use sim_core::result::{TRIAL_VALUES, Unit, ValueInfo, ValueType, WORK_CENTER_VALUES};
-use sim_core::settings::{DEFAULT_PRIORITY_RULE, FaultCode, MAX_ITEM_ENTRIES, StartPreset};
+use sim_core::settings::{
+    DEFAULT_PRIORITY_RULE, FaultCode, MAX_EXTRA_HOURS, MAX_ITEM_ENTRIES, StartPreset,
+};
 use wamn_sim::{DataProblemCode, MAX_CHANGES, MAX_DELETED_RUNS};
 
 use super::calls::{JSON, error, error_schema, operation, response, table_read, write};
@@ -196,6 +198,20 @@ fn policy_paths() -> Value {
     paths
 }
 
+fn extra_hours() -> Value {
+    let entry = complete(json!({
+        "work_center":{"type":"string","description":"Number of the work center."},
+        "site":{"type":"string","description":"Number of its site."},
+        "hours":{"type":"string","description":"Decimal string from 0 to 24 with at most 2 decimal places. Each station works these hours longer after its last shift of each day with a shift. The extra time ends at the start of the next shift at the latest."}
+    }));
+    let mut list = nullable(array(entry));
+    list["maxItems"] = json!(MAX_EXTRA_HOURS);
+    list["description"] = json!(
+        "Work centers with longer days in the factory, in the plans and in the open hours of the results. The stored shifts never change. A job costs only its working hours, so the results have no price of the extra hours. Omitted without an entry."
+    );
+    list
+}
+
 fn policy() -> Value {
     let system = "Omit or send null for the system setting.";
     json!({
@@ -214,7 +230,8 @@ fn policy() -> Value {
         "priority_policy":nullable(json!({"type":"string","enum":["due_date","priority_due_date","critical_ratio","latest_start"],"description":format!("Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default {}.", DEFAULT_PRIORITY_RULE.name())})),
         "forecast_scenario":nullable(json!({"type":"string","description":"Default baseline. Every other scenario needs at least one forecast row."})),
         "item_settings":with_note(nullable(object(item_settings(), &[])), "Changes of the stored item settings that only the planner of this policy sees."),
-        "vendor_choice":nullable(json!({"type":"string","enum":["stored","cheapest","fastest","most_reliable"],"description":"Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored."}))
+        "vendor_choice":nullable(json!({"type":"string","enum":["stored","cheapest","fastest","most_reliable"],"description":"Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored."})),
+        "extra_hours":extra_hours()
     })
 }
 

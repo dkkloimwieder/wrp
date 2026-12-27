@@ -613,6 +613,7 @@ impl Plant {
                 horizons: horizons.clone(),
                 item_changes: Vec::new(),
                 fault: None,
+                longer: None,
             });
         StartData {
             owners,

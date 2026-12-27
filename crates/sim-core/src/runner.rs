@@ -134,7 +134,9 @@ pub fn run(data: &StartData, watch: &impl RunWatch) -> Result<SimulationResult, 
         .clamp(1, pairs.max(1));
 
     let mut charts = data.chart_plan()?;
-    let rows = charts.take_rows(&data.basis).into_iter();
+    let rows = charts
+        .take_rows_of(|index| data.basis_of(&data.cases[index]))
+        .into_iter();
     let cases = rows.map(|charts| CaseRun::new(trials, charts));
     let run = Run {
         data,
@@ -597,11 +599,11 @@ fn run_trial(
 ) -> Result<TrialEnd, SimError> {
     let settings = &data.settings;
     let policy = &settings.policies[id.case.policy];
-    let factory = &data.conditions[id.case.condition].factory;
+    let (factory, basis) = (data.factory_of(start), data.basis_of(start));
     let known_days = settings.conditions[id.case.condition].known_days();
     let inputs = &data.inputs(start)?;
     let world = World::new(inputs.opening.clone())?;
-    let mut ledger = Ledger::recording(&data.basis, &world, charts)?;
+    let mut ledger = Ledger::recording(basis, &world, charts)?;
     if policy.vendor_choice != VendorChoice::Stored {
         ledger.choose_vendors(&inputs.snapshot);
     }
@@ -634,7 +636,7 @@ fn run_trial(
     }
     let result = ledger.finish(&ended.world, &factory.clock)?;
     let records = TrialRecords {
-        basis: &data.basis,
+        basis,
         clock: &factory.clock,
         waits: &ended.waits,
         orders: &ended.orders,
@@ -645,7 +647,7 @@ fn run_trial(
     let mut check = records.check()?;
     let charts = &result.charts;
     let days = charts.item_stock.len() / charts.lowest_stock.len().max(1);
-    let seconds = Decimal::from(data.basis.period().seconds());
+    let seconds = Decimal::from(basis.period().seconds());
     for (days, lowest) in charts
         .item_stock
         .chunks(days.max(1))
@@ -658,7 +660,7 @@ fn run_trial(
             .push((round_stored(per(area, seconds)?), *lowest));
     }
     for line in &mut ended.late_lines {
-        line.name_work_centers(&data.basis);
+        line.name_work_centers(basis);
     }
     Ok((result, ended.late_lines, check, ended.ended_early))
 }

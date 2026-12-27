@@ -135,6 +135,7 @@ pub(crate) async fn prepare(
     let mut prepared = complete(db, settings).await?;
     prepared.settings.data_sets.clone_from(&read.sets);
     let mut faults = unknown_scenarios(db, &prepared.settings.run).await?;
+    faults.extend(unknown_centers(db, &prepared.settings.run).await?);
     faults.extend(given::site_fault(db, &prepared.settings.run).await?);
     if faults.is_empty() {
         Ok(prepared)
@@ -155,6 +156,32 @@ fn new_run(settings: &CompleteSettings, document: Value) -> NewRun {
         trials_total: cases.saturating_mul(run.trials),
         replans_total: replans.unwrap_or(u32::MAX),
     }
+}
+
+async fn unknown_centers(
+    db: &mut PgConnection,
+    settings: &RunSettings,
+) -> Result<Vec<SettingFault>, Error> {
+    let mut faults = Vec::new();
+    for (policy, row) in settings.policies.iter().enumerate() {
+        for (index, entry) in row.extra_hours.iter().enumerate() {
+            let known: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT FROM work_center w JOIN location s ON s.id = w.site_location_id
+                     WHERE w.number = $1 AND s.number = $2)",
+            )
+            .bind(&entry.work_center)
+            .bind(&entry.site)
+            .fetch_one(&mut *db)
+            .await?;
+            if !known {
+                let field = format!("policies[{policy}].extra_hours[{index}].work_center");
+                let message = "names no work center of this site";
+                faults.push(SettingFault::new(field, message));
+            }
+        }
+    }
+    Ok(faults)
 }
 
 // A name without a forecast is more likely a mistake. Only the default name may have none.

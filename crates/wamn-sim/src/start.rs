@@ -27,6 +27,7 @@ use sim_core::calendar::{ClockDay, SimClock};
 use sim_core::charts::SalesLineOwner;
 use sim_core::demand::{AverageDemand, average_demand};
 use sim_core::engine::Names;
+use sim_core::extra_hours::{CenterFacts, CenterName};
 use sim_core::input::{
     Case, CaseStart, ConditionStart, FactoryData, PlanningInputs, SalesDetails, StartData,
     changed_inputs, changes_inputs,
@@ -427,6 +428,15 @@ async fn read(
         Some(orders) => orders.owners.clone(),
         None => owners(db, &longs, &details).await?,
     };
+    let centers = if settings
+        .policies
+        .iter()
+        .any(|policy| !policy.extra_hours.is_empty())
+    {
+        Some(center_facts(db).await?)
+    } else {
+        None
+    };
     let pools = pools(db).await?;
     let lines = route_lines(db, &longs, &schedule).await?;
     let sold = match &orders {
@@ -535,6 +545,7 @@ async fn read(
                     horizons: changed.horizons,
                     item_changes: changed.item_changes,
                     fault: changed.fault,
+                    longer: None,
                 });
             }
         }
@@ -570,6 +581,9 @@ async fn read(
             vendors,
             warnings: facts.into_iter().chain(warnings).collect(),
         };
+        if let Some((centers, limit_pct)) = centers {
+            data.add_extra_hours(&centers, limit_pct)?;
+        }
         // The run makes the same plan again. The user learns now what it leaves out.
         let charts = data.chart_plan()?;
         data.warnings.extend_from_slice(charts.warnings());
@@ -1816,6 +1830,26 @@ async fn clock(
         days.collect(),
         cutoffs.collect(),
     )?)
+}
+
+/// Reads the work centers by number and site, and the usable percent of the system.
+async fn center_facts(
+    db: &mut PgConnection,
+) -> Result<(BTreeMap<CenterName, CenterFacts>, Decimal), Error> {
+    let rows: Vec<(String, String, Uuid, Option<Decimal>)> = sqlx::query_as(
+        "SELECT w.number, s.number, w.id, w.capacity_limit_pct
+         FROM work_center w JOIN location s ON s.id = w.site_location_id",
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    let limit_pct = sqlx::query_scalar("SELECT capacity_limit_pct FROM system_setting")
+        .fetch_one(db)
+        .await?;
+    let rows = rows.into_iter().map(|(number, site, id, limit_pct)| {
+        let id = ExtKey(id.to_string());
+        ((number, site), CenterFacts { id, limit_pct })
+    });
+    Ok((rows.collect(), limit_pct))
 }
 
 /// Open time of each station for each work center that uses it.

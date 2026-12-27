@@ -235,7 +235,7 @@ pub(crate) fn sold_items(inputs: &PlanningInputs) -> BTreeMap<&ExtKey, u32> {
 }
 
 /// A purchase source with its price.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Offer {
     vendor: Option<usize>,
     source: ItemSource,
@@ -243,7 +243,7 @@ struct Offer {
 }
 
 /// The vendors of a run and their offers.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct VendorBasis {
     vendors: Vec<ExtKey>,
     // One entry for each place of the cost basis.

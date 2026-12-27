@@ -41,6 +41,7 @@ pub mod warm_up;
 pub mod world;
 
 pub mod events;
+pub mod extra_hours;
 pub mod problems;
 pub mod random;
 pub mod release;
