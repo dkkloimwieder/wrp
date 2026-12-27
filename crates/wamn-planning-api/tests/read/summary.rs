@@ -385,7 +385,7 @@ async fn row_212_capacity_releases_and_direct_production_lateness(pool: PgPool) 
     lines.sort();
     sqlx::raw_sql(
         "UPDATE calendar SET workday_mask=31;
-         UPDATE system_setting SET capacity_limit_pct=100;
+         UPDATE system_setting SET capacity_limit_pct=100, firm_window_days=1;
          UPDATE bom_operation SET run_rate=1, setup_time=0;
          INSERT INTO work_center_shift_calendar SELECT w.id,c.id FROM work_center w CROSS JOIN shift_calendar c;
          INSERT INTO shift_calendar_window SELECT uuidv7(),id,d,'06:00','22:00',NULL

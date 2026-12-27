@@ -31,7 +31,7 @@ const OPERATIONS: &str = "
     lot inventory allocation allocation_line demand_forecast production_execution
     production_execution_operation";
 const MRP: &str = "
-    mrp_planning_control mrp_run mrp_firm_planned_order mrp_firm_planned_order_line mrp_firm_planned_order_load";
+    mrp_planning_control mrp_run mrp_firm_planned_order mrp_firm_planned_order_line";
 const SCHEDULING: &str = "
     equipment sched_site_policy sched_resource sched_resource_group sched_resource_group_member
     sched_capability sched_resource_capability sched_setup_family sched_setup_matrix
@@ -57,7 +57,7 @@ async fn all_tables_and_values(pool: PgPool) -> Result {
         "SELECT tablename::text FROM pg_tables
          WHERE schemaname=current_schema AND tablename <> '_sqlx_migrations'
            -- tests/simulation.rs and tests/explain.rs cover these tables. No whole read returns them.
-           AND tablename NOT IN ('sched_start_reason', 'sched_gap', 'sched_center_day',
+           AND tablename NOT IN ('mrp_firm_planned_order_load', 'sched_start_reason', 'sched_gap', 'sched_center_day',
                                  'sched_sale', 'sched_holder', 'sched_holder_sale',
                                  'sim_run', 'sim_result', 'sim_item_cost',
                                  'sim_daily', 'sim_site_daily', 'sim_line_result',
@@ -304,13 +304,12 @@ async fn selected_runs(pool: PgPool) -> Result {
                 .ok_or("Expected array")?;
             assert_eq!(ids(headers)?, expected, "{path}");
             if prefix == "mrp" {
-                assert_eq!(data["mrp_firm_planned_order_load"], json!([]));
                 assert_eq!(
                     data["mrp_firm_planned_order"]
                         .as_array()
                         .ok_or("Expected array")?
                         .len(),
-                    1
+                    2
                 );
             }
             check_results(&pool, &data, prefix, tables, run).await?;

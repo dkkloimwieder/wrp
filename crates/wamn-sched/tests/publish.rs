@@ -196,18 +196,21 @@ async fn publishing_supersedes_the_previous_run(pool: PgPool) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn authoritative_run_never_locks_mrp_control(pool: PgPool) -> TestResult {
+async fn publication_waits_for_mrp_control(pool: PgPool) -> TestResult {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT singleton_key FROM mrp_planning_control ORDER BY singleton_key FOR UPDATE")
         .fetch_one(&mut *tx)
         .await?;
-    let outcome = timeout(
-        Duration::from_secs(3),
-        run(&pool, &options(RunType::Authoritative)),
-    )
-    .await??;
-    assert_eq!(outcome.status, RunStatus::Published);
+    let opts = options(RunType::Authoritative);
+    let mut publication = std::pin::pin!(run(&pool, &opts));
+    assert!(
+        timeout(Duration::from_secs(1), &mut publication)
+            .await
+            .is_err()
+    );
     tx.rollback().await?;
+    let outcome = timeout(Duration::from_secs(3), publication).await??;
+    assert_eq!(outcome.status, RunStatus::Published);
     Ok(())
 }
 

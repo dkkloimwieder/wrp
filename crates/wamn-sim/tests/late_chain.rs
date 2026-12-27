@@ -41,6 +41,7 @@ impl Default for Case {
 
 #[derive(Debug, sqlx::FromRow)]
 struct Scheduled {
+    firm: Option<Uuid>,
     item_id: Uuid,
     release_date: NaiveDate,
     due_at: DateTime<Utc>,
@@ -171,10 +172,12 @@ impl Shop {
         };
         let run = wamn_sched::run(pool, &options).await?.run_id;
         Ok(sqlx::query_as(
-            "SELECT p.item_id, p.release_date, o.due_at, s.scheduled_start_at
+            "SELECT f.id AS firm, p.item_id, p.release_date, o.due_at, s.scheduled_start_at
              FROM sched_operation_schedule s
              JOIN sched_order o ON o.id = s.sched_order_id
-             JOIN mrp_planned_order p ON p.id = o.planned_order_id
+             LEFT JOIN mrp_firm_planned_order f ON f.id = o.firm_planned_order_id
+                OR f.origin_planned_order_id = o.planned_order_id
+             JOIN mrp_planned_order p ON p.id = coalesce(o.planned_order_id, f.origin_planned_order_id)
              WHERE s.sched_run_id = $1 ORDER BY s.scheduled_start_at, p.id",
         )
         .bind(run)
@@ -222,6 +225,9 @@ async fn produce(shop: &Shop, case: Case) -> TestResult<Option<i32>> {
             if starts != Some(day(today)) || case.stop == Some(today) {
                 continue;
             }
+            // Replace the firm supply with the stock that the shop just made.
+            let firm = lot.firm.ok_or("the lot starting today must be firm")?;
+            wamn_mrp::unfirm_planned_orders(&shop.base.pool, &[firm]).await?;
             shop.make(lot.item_id, today).await?;
             if lot.item_id == shop.pump {
                 return Ok(Some(today));
@@ -274,7 +280,7 @@ async fn a_chain_that_starts_too_late_takes_its_two_days(pool: PgPool) -> TestRe
 async fn each_later_plan_keeps_the_first_due_time(pool: PgPool) -> TestResult {
     let shop = Shop::new(&pool, 5).await?;
     // The factory does nothing. The sale needs the pump on day 5. The motor is
-    // due when the pump is released, which is today for a past due pump.
+    // due on the original release date of the pump.
     for today in 0..9 {
         let lots = shop.plan(today, Case::default()).await?;
         assert_eq!(lots.len(), 2);
@@ -282,12 +288,10 @@ async fn each_later_plan_keeps_the_first_due_time(pool: PgPool) -> TestResult {
             let mut rows = lots.iter().filter(|lot| lot.item_id == item);
             rows.next().expect("one lot for each item").due_at
         };
-        assert_eq!(due(shop.motor), at(today.max(4)), "motor on day {today}");
+        assert_eq!(due(shop.motor), at(4), "motor on day {today}");
         assert_eq!(due(shop.pump), at(5), "pump on day {today}");
-        // A late lot can start at once, also with zero days early.
-        if today > 4 {
-            assert!(lots.iter().all(|lot| lot.release_date == day(today)));
-        }
+        assert_eq!(lots[0].release_date, day(3));
+        assert_eq!(lots[1].release_date, day(4));
         let first = lots[0].scheduled_start_at.map(|at| at.date_naive());
         assert_eq!(lots[0].item_id, shop.motor);
         assert_eq!(first, Some(day(today.max(3))));
@@ -429,12 +433,14 @@ async fn row_268_firm_past_due_lots_share_the_hours_of_the_machine(pool: PgPool)
             let lots = shop.plan(today, Case::default()).await?;
             let lot = lots.iter().find(|lot| lot.item_id == other);
             let release = lot.map(|lot| lot.release_date);
-            // On day 0 the orders still have their receipt on the next day, so all hours are
-            // on day 0. On day 1 they are overdue and go forward, eight hours on each day.
-            let expected = match today {
-                0 => vec![(day(0), 24)],
-                _ => [1, 2, 3].map(|date| (day(date), 8)).to_vec(),
+            // Each published slot reserves one shift. Conversion starts from
+            // the day 1 schedule, which includes the fourth job.
+            let dates = match (converted, today) {
+                (false, 0) => 0..=2,
+                (true, 0) => 1..=4,
+                _ => 1..=3,
             };
+            let expected: Vec<_> = dates.map(|d| (day(d), 8)).collect();
             assert_eq!(
                 shop.existing_hours().await?,
                 expected,
@@ -464,16 +470,13 @@ async fn row_269_closed_days_do_not_move_the_due_time(pool: PgPool) -> TestResul
             assert_eq!(shop.due_times_of_the_pump().await?, [at(3)], "day {today}");
         }
     }
-    let lot: Uuid = sqlx::query_scalar(
-        "SELECT p.id FROM mrp_planned_order p
-         JOIN mrp_planning_control c ON c.authoritative_run_id = p.mrp_run_id
-         WHERE p.item_id = $1",
+    let firm: Uuid = sqlx::query_scalar(
+        "SELECT id FROM mrp_firm_planned_order WHERE item_id=$1 AND status='firmed'",
     )
     .bind(shop.pump)
     .fetch_one(&pool)
     .await?;
-    let firm = wamn_mrp::firm_planned_order(&pool, lot).await?;
-    let job = wamn_mrp::convert_firm_planned_order(&pool, firm.id).await?;
+    let job = wamn_mrp::convert_firm_planned_order(&pool, firm).await?;
     let due: DateTime<Utc> =
         sqlx::query_scalar("SELECT required_completion_at FROM work_order WHERE id = $1")
             .bind(job.order_id)

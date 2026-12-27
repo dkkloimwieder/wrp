@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use common::{HOUR, Options, Plant, PlantBuilder, Run, hour, step, units};
-use mrp_core::{ExtKey, LotGroupId, OrderType, PlannedOrderId, PoolNodeKey, SupplyType};
+use mrp_core::{ExtKey, OrderType, PlannedOrderId, PoolNodeKey, SupplyType};
 use rust_decimal::Decimal;
 use sched_core::material::MaterialScope;
 use sched_core::{BookingPhase, MaterialStatus, SchedTime};
@@ -243,7 +243,13 @@ fn known(run: &Run, day: usize) -> (NaiveDate, MaterialStatus) {
         unreachable!("one supply on day {day}, got {supplies:?}")
     };
     let status = plan.sched_input().orders[0].operations[0].material_status;
-    (supply.fixed_receipt_date.unwrap(), status)
+    (
+        supply
+            .revised_eta_date
+            .or(supply.fixed_receipt_date)
+            .unwrap(),
+        status,
+    )
 }
 
 fn ready(day: i64, from: i64) -> MaterialStatus {
@@ -360,7 +366,9 @@ fn a_transfer_that_is_later_than_the_clock_does_not_stop_the_run() {
                 .iter()
                 .filter(|row| row.supply_type == SupplyType::TransferInTransit);
             let first = sent.next();
-            let receipt = first.unwrap().fixed_receipt_date;
+            let sent = first.unwrap();
+            assert_eq!(sent.fixed_receipt_date, Some(date(3)));
+            let receipt = sent.revised_eta_date.or(sent.fixed_receipt_date);
             let expected = if day < 3 { date(3) } else { date(60) };
             assert_eq!(
                 receipt,
@@ -405,7 +413,10 @@ fn row_37_an_order_that_is_due_today_shows_its_delay_at_once() {
     assert_eq!(run.plan_of(0).plan.lots.len(), 2);
     // The next plan knows the real dates. A promise in the past would not count.
     let supplies = &run.plan_of(1).input.supplies;
-    let dates: Vec<_> = supplies.iter().map(|row| row.fixed_receipt_date).collect();
+    let dates: Vec<_> = supplies
+        .iter()
+        .map(|row| row.revised_eta_date.or(row.fixed_receipt_date))
+        .collect();
     assert_eq!(dates, [Some(date(3)); 2]);
     assert_eq!([run.shipped(0), run.shipped(1)], [Some(hour(3, 0)); 2]);
 }
@@ -476,7 +487,7 @@ fn a_job_that_needs_fewer_parts_gives_the_others_back() {
         ..Events::default()
     });
     let (mut plant, [a, p, _]) = two_steps(10);
-    // The last two units of P are free as soon as the job starts.
+    // The sale takes two units first. The job waits for the purchase.
     plant.opening.sales.push(sale("2", &p, 2, 0));
     let run = plant.run(&Options {
         days: 3,
@@ -484,10 +495,10 @@ fn a_job_that_needs_fewer_parts_gives_the_others_back() {
         events: Some(&events),
         ..Options::default()
     });
-    assert_eq!(run.work(&a)[0].1, hour(0, 0));
+    assert_eq!(run.work(&a)[0].1, hour(2, 0));
     assert_eq!(
         [run.shipped(0), run.shipped(1)],
-        [Some(hour(0, 2)), Some(hour(0, 0))]
+        [Some(hour(2, 2)), Some(hour(0, 0))]
     );
 }
 
@@ -1083,7 +1094,7 @@ impl Planner for TwoOrders {
             let mut row = lot(id, self.order_type, &self.here, 10);
             row.release_date = date(day);
             row.receipt_date = date(day + 2);
-            row.group = Some(LotGroupId(1));
+            row.group = PlannedOrderId(1);
             if self.order_type == OrderType::Transfer {
                 let goods = NeedKey::PlannedTransfer(row.id, 0);
                 plan.needs.push(need(goods, id, &self.there, 10));

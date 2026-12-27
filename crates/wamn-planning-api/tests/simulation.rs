@@ -881,7 +881,7 @@ async fn the_settings_list_has_every_setting_and_the_present_defaults(pool: PgPo
     let rows = list["settings"].as_array().context("settings")?;
     let count = |place: &str| rows.iter().filter(|row| row["place"] == place).count();
     let places = ["policy", "item_settings", "conditions", "event_variants"];
-    assert_eq!(places.map(count), [15, 11, 5, 9]);
+    assert_eq!(places.map(count), [18, 11, 5, 9]);
     let find = |key: &str| {
         let row = rows.iter().find(|row| row["key"] == key);
         row.with_context(|| format!("no {key}"))
@@ -893,7 +893,10 @@ async fn the_settings_list_has_every_setting_and_the_present_defaults(pool: PgPo
         ("combine_days", json!(14)),
         ("schedule_days", json!(1)),
         ("release_days", json!(7)),
-        ("released_work_dates", json!("planned")),
+        ("released_work_dates", json!("schedule")),
+        ("capacity_period_days", json!(1)),
+        ("combine_start", json!("fixed")),
+        ("open_order_tolerance_days", json!(5)),
         ("allow_short_production", json!(true)),
         ("max_days_early", json!(0)),
         ("material_scope", json!("operation")),

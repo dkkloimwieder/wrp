@@ -163,6 +163,7 @@ async fn run(pool: PgPool, event: Event) -> TestResult {
         spec.sale("pump", 4, d)
     }
     let mut shop = Shop::with_sales(&pool, &spec, 10).await?;
+    let mut shipped = BTreeMap::new();
     let mut changed = false;
     let mut stop: Option<(Uuid, Time, Uuid)> = None;
     let mut g2 = None;
@@ -281,7 +282,7 @@ async fn run(pool: PgPool, event: Event) -> TestResult {
         for (n, s) in spec.sales.iter().enumerate() {
             if s.day <= day
                 && !matches!(event,G(k,_) if k==n)
-                && !shop.shipped.contains_key(&n)
+                && !shipped.contains_key(&n)
                 && shop.ship(key(Row::SalesLine, n)).await?
             {
                 if matches!(event, F(_)) && n < 10 {
@@ -290,7 +291,7 @@ async fn run(pool: PgPool, event: Event) -> TestResult {
                 if day > s.day {
                     println!("{event:?} sale {n} due {} shipped {day}", s.day)
                 }
-                shop.shipped.insert(n, at(date(day)));
+                shipped.insert(n, at(date(day)));
             }
         }
     }
@@ -317,9 +318,9 @@ async fn run(pool: PgPool, event: Event) -> TestResult {
         counts.values().map(|v| v.0).sum::<i64>(),
         started.elapsed()
     );
-    println!("{event:?} first {first:?} shipped {}", shop.shipped.len());
+    println!("{event:?} first {first:?} shipped {}", shipped.len());
     assert_eq!(
-        shop.shipped.len() + usize::from(matches!(event, G(..))),
+        shipped.len() + usize::from(matches!(event, G(..))),
         spec.sales.len()
     );
     Ok(())

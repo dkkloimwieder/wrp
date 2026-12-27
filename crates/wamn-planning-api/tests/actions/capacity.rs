@@ -110,10 +110,7 @@ async fn capacity_import_labels_and_firm_load_scope(pool: PgPool) -> Result<()> 
     let next = get(&pool, "/api/mrp").await?;
     assert_eq!(next["mrp_planned_order_load"], json!([]));
     assert_eq!(next["mrp_capacity_load"], json!([]));
-    assert_eq!(
-        next["mrp_firm_planned_order_load"],
-        first["mrp_firm_planned_order_load"]
-    );
+    assert!(next.get("mrp_firm_planned_order_load").is_none());
     Ok(())
 }
 

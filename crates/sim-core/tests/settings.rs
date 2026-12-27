@@ -302,14 +302,14 @@ fn policies_need_different_names_and_a_plan_past_the_next_plan() {
 }
 
 #[test]
-fn a_policy_without_the_release_settings_means_the_behavior_of_an_old_run() {
+fn a_policy_without_release_settings_uses_the_schedule() {
     let mut policy = Policy::new("old");
     policy.replan_days = 7;
     assert_eq!(policy.effective_schedule_days(), 7);
     assert_eq!(policy.effective_release_days(), 0);
     assert_eq!(
         policy.effective_released_work_dates(),
-        ReleasedWorkDates::Planned
+        ReleasedWorkDates::Schedule
     );
     let json = serde_json::to_value(&policy).unwrap();
     for key in ["schedule_days", "release_days", "released_work_dates"] {

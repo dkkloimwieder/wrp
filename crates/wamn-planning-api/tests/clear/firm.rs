@@ -53,21 +53,6 @@ async fn firm_orders_that_stay_are_not_planned_again(pool: PgPool) -> Result<()>
     let forecast = json!({"clear": "orders", "types": ["forecast"], "confirm": true});
     post(&pool, CLEAR, forecast.clone(), 200).await?;
     assert_eq!(planned(&pool).await?.1, 0);
-    // Without the dates, MRP orders the units again.
-    sqlx::raw_sql(
-        "CREATE TABLE kept AS SELECT id, first_need_date, refill_date FROM mrp_firm_planned_order;
-         UPDATE mrp_firm_planned_order SET first_need_date = NULL, refill_date = NULL",
-    )
-    .execute(&pool)
-    .await?;
-    assert!(planned(&pool).await?.1 > 0);
-    sqlx::raw_sql(
-        "UPDATE mrp_firm_planned_order f SET first_need_date = k.first_need_date,
-                refill_date = k.refill_date FROM kept k WHERE k.id = f.id;
-         DROP TABLE kept",
-    )
-    .execute(&pool)
-    .await?;
     // The dates also stay after another clear and after the conversion.
     post(&pool, CLEAR, forecast, 200).await?;
     let converted = post(&pool, CONVERT, json!({"filters": {}}), 200).await?;

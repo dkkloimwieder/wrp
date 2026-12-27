@@ -6,9 +6,7 @@
 )]
 
 use chrono::NaiveDate;
-use mrp_core::{
-    CombineStart, Netting, PlanningResult, PoolNodeKey, SupplyType, fixture::day_table, plan,
-};
+use mrp_core::{CombineStart, PlanningResult, PoolNodeKey, SupplyType, fixture::day_table, plan};
 use rust_decimal::Decimal;
 use sim_core::{
     engine::{Loss, RandomEvents},
@@ -74,9 +72,7 @@ fn run(event: Event) -> Run {
         Event::Quiet => Change::None,
     };
     let mut input = plant.inputs().unwrap();
-    input.inputs.snapshot.netting = Netting::MrpDates {
-        combine_start: CombineStart::Fixed,
-    };
+    input.inputs.snapshot.combine_start = CombineStart::Fixed;
     let p = &mut input.settings.policies[0];
     p.replan_days = 1;
     p.schedule_days = Some(1);

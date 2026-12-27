@@ -106,8 +106,8 @@ async fn a_run_reports_the_days_that_it_used(pool: PgPool) -> Result<()> {
         assert_eq!(work_orders(&pool, &again).await?, orders);
         lots.push(orders.len());
     }
-    // Each lot of pumps also needs its own lot of rotors.
-    assert_eq!(lots, [2, 2, 4, 4]);
+    // The two sales fall in different fixed periods. Each pump lot needs rotors.
+    assert_eq!(lots, [4, 4, 4, 4]);
     for bad in [json!(-1), json!(1.5), json!("x"), json!("7"), json!([1])] {
         let error = run(&pool, Some(bad), 422).await?;
         let message = error["message"].as_str().context("message")?;

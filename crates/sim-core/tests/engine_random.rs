@@ -323,7 +323,7 @@ impl Observer for Unchanged<'_> {
 }
 
 #[test]
-fn a_schedule_changes_only_scheduled_times() {
+fn without_release_a_schedule_changes_only_scheduled_times() {
     let (mut plans, mut schedules) = (0, 0);
     for seed in 0..60 {
         let (mut plant, mut options) = plant(seed);
@@ -333,6 +333,7 @@ fn a_schedule_changes_only_scheduled_times() {
         let events = events(seed);
         options.events = Some(&events);
         (options.replan_days, options.schedule_days) = (4, Some(1));
+        options.release_days = 0;
         let before = Before::default();
         let prepared = plant.prepare(&options);
         let mut planner = Watched {
@@ -449,7 +450,7 @@ fn runs_without_a_loss_keep_their_digest() {
     }
     assert_eq!(
         (counts, digest),
-        ([1_060, 454, 7_204, 874], 9_716_028_801_993_878_322)
+        ([1_278, 559, 8_282, 874], 15_139_515_815_749_409_737)
     );
 }
 
@@ -494,7 +495,7 @@ fn runs_with_all_events_keep_their_digest() {
     }
     assert_eq!(
         (counts, digest),
-        ([403, 1_020, 254], 4_083_025_931_292_085_280)
+        ([450, 1_142, 257], 13_149_978_407_900_708_360)
     );
 }
 

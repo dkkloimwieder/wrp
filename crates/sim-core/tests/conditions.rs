@@ -815,7 +815,7 @@ fn a_job_gets_its_place_although_an_unknown_sale_can_take_the_same_free_units() 
         .iter()
         .map(|row| row.schedule.operations.len())
         .collect();
-    assert_eq!(placed[1..4], [0, 0, 1]);
+    assert_eq!(placed[1..4], [1, 0, 1]);
     assert_eq!(run.work(&a), [(0, hour(3, 0), hour(3, 1))]);
     // Nothing is left for the sale.
     assert_eq!((run.shipped(0), run.shipped(1)), (Some(hour(4, 0)), None));

@@ -9,10 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Days, NaiveDate, NaiveTime, TimeDelta, Utc};
-use mrp_core::{
-    DemandRef, ExtKey, OrderType, PlannedOrderId, PlanningSnapshot, ReleasedOperation, SupplyRef,
-    SupplyType, plan_compact,
-};
+use mrp_core::{OrderType, PlannedOrderId};
 use rust_decimal::Decimal;
 use sched_core::material::MaterialScope;
 use sched_core::{
@@ -27,9 +24,8 @@ use sim_core::ids::{JobId, PurchaseId, TransferId, WorkRef};
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_mrp::ops::{PostScrap, ReceivePoLine, post_scrap, receive_po_line};
-use wamn_mrp::test_util::{PublishOutcome, admit, extract_for_run, persist_compact, publish};
 
-use crate::record::{BookedDays, Event, Loss, Placed};
+use crate::record::{Event, Loss, Placed};
 
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -57,8 +53,6 @@ pub struct Shop<'a> {
     /// Planned orders of the last plan in the order of their numbers.
     lots: Vec<Uuid>,
     jobs: BTreeMap<JobId, Uuid>,
-    /// Shipping time of each sale of a shop that works alone.
-    pub shipped: BTreeMap<usize, DateTime<Utc>>,
     /// Order and line of each purchase.
     purchases: BTreeMap<PurchaseId, (Uuid, Uuid)>,
     /// Order and line of each transfer.
@@ -85,7 +79,6 @@ impl<'a> Shop<'a> {
             progress: Progress::default(),
             lots: Vec::new(),
             jobs: BTreeMap::new(),
-            shipped: BTreeMap::new(),
             purchases: BTreeMap::new(),
             transfers: BTreeMap::new(),
         };
@@ -593,92 +586,19 @@ impl<'a> Shop<'a> {
         }
     }
 
-    /// Plans one day with the plain command, which has no memory. Nobody publishes the plan.
-    pub async fn plain_plan(&self, today: NaiveDate) -> TestResult<PlanView> {
-        let options = self.mrp_options(today, wamn_mrp::RunType::Simulation);
-        let run = wamn_mrp::run(self.pool, &options).await?.run_id;
-        self.view(today, run).await
-    }
-
-    /// Plans one day with the memory of the simulation and publishes the plan.
-    ///
-    /// `simulated` is the MRP input of the simulation on this day.
-    pub async fn plan(
-        &mut self,
-        today: NaiveDate,
-        simulated: &PlanningSnapshot,
-        finished: &[BookedDays],
-    ) -> TestResult<Day> {
+    pub async fn plan(&mut self, today: NaiveDate) -> TestResult<Day> {
         let options = self.mrp_options(today, wamn_mrp::RunType::Authoritative);
-        let mut run = admit(self.pool, &options).await?;
-        let mut snapshot = extract_for_run(self.pool, &run).await?.snapshot;
-        self.remember(&mut snapshot, simulated, finished).await?;
-        persist_compact(self.pool, &run, plan_compact(&snapshot)?).await?;
-        let outcome = publish(self.pool, &mut run).await?;
-        assert_eq!(outcome, PublishOutcome::Published);
+        let run = wamn_mrp::run(self.pool, &options).await?;
         self.lots = sqlx::query_scalar(
             "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 ORDER BY id",
         )
-        .bind(run.run_id())
+        .bind(run.run_id)
         .fetch_all(self.pool)
         .await?;
         Ok(Day {
-            view: self.view(today, run.run_id()).await?,
+            view: self.view(today, run.run_id).await?,
             progress: std::mem::take(&mut self.progress),
         })
-    }
-
-    /// Adds what only the simulation remembers to the input of MRP, with the keys of the database.
-    ///
-    /// This is the history of the orders, and the booked days of finished operations. The
-    /// database stores neither of them.
-    async fn remember(
-        &self,
-        snapshot: &mut PlanningSnapshot,
-        simulated: &PlanningSnapshot,
-        finished: &[BookedDays],
-    ) -> TestResult {
-        assert_eq!(snapshot.history, None);
-        let mut history = simulated.history.clone().ok_or("a history")?;
-        for order in &mut history.orders {
-            let SupplyRef::External { supply_type, id } = &mut order.supply else {
-                return Err(format!("{:?} is not a real order", order.supply).into());
-            };
-            let own = match supply_type {
-                SupplyType::WorkOrder => self.jobs[&JobId::from_key(id).ok_or("a job")?],
-                SupplyType::PurchaseOrderLine => {
-                    self.purchases[&PurchaseId::from_key(id).ok_or("a purchase")?].1
-                }
-                SupplyType::TransferAwaitingDispatch | SupplyType::TransferInTransit => {
-                    self.transfers[&TransferId::from_key(id).ok_or("a transfer")?].1
-                }
-                other => return Err(format!("no key for {other:?}").into()),
-            };
-            for part in &mut order.open_parts {
-                let line: Uuid = sqlx::query_scalar(
-                    "SELECT l.id FROM work_order_operation_line l
-                     JOIN work_order_operation o ON o.id = l.work_order_operation_id
-                     JOIN bom_operation_line b ON b.id = l.bom_operation_line_id
-                     WHERE o.work_order_id = $1 AND b.number = $2",
-                )
-                .bind(own)
-                .bind(part.line_path.last().ok_or("a line")?)
-                .fetch_one(self.pool)
-                .await?;
-                part.demand = DemandRef::WorkOrderOperationLine(ExtKey(line.to_string()));
-            }
-            *id = ExtKey(own.to_string());
-        }
-        snapshot.history = Some(history);
-        let today = snapshot.snapshot_date;
-        let capacity = snapshot.capacity.as_mut().ok_or("a plan with hours")?;
-        let rows = finished.iter().map(|(center, days)| ReleasedOperation {
-            work_center_id: center,
-            open_s: 0,
-            booked: days,
-        });
-        capacity.add_released_order(rows, today)?;
-        Ok(())
     }
 
     /// Runs the scheduler for a plan and returns its operations.
@@ -725,97 +645,6 @@ impl<'a> Shop<'a> {
         rows.collect()
     }
 
-    /// Runs one day with the plain commands, as a person who confirms orders on each day.
-    ///
-    /// The person makes every work order real that starts in the next days, and every
-    /// purchase of today. No table tells which lots belong to one group. The work then
-    /// follows the schedule on time.
-    pub async fn day_alone(&mut self, today: NaiveDate, release_days: u32) -> TestResult<Day> {
-        let arrived: Vec<(Uuid, Uuid)> = sqlx::query_as(
-            "SELECT purchase_order_id, id FROM purchase_order_line
-             WHERE received_quantity = 0 AND promised_at <= $1 ORDER BY id",
-        )
-        .bind(at(today))
-        .fetch_all(self.pool)
-        .await?;
-        for (order, line) in arrived {
-            self.receive(order, line).await?;
-        }
-        let options = self.mrp_options(today, wamn_mrp::RunType::Authoritative);
-        let mrp = wamn_mrp::run(self.pool, &options).await?.run_id;
-        let day = Day {
-            view: self.view(today, mrp).await?,
-            progress: std::mem::take(&mut self.progress),
-        };
-        let confirmed: Vec<(Uuid, String)> = sqlx::query_as(
-            "SELECT id, order_type FROM mrp_planned_order
-             WHERE mrp_run_id = $1
-               AND release_date < CASE order_type WHEN 'work' THEN $2 ELSE $3 END
-             ORDER BY id",
-        )
-        .bind(mrp)
-        .bind(today + Days::new(release_days.into()))
-        .bind(today + Days::new(1))
-        .fetch_all(self.pool)
-        .await?;
-        for (lot, order_type) in confirmed {
-            let prefix = if order_type == "work" { "WO" } else { "PO" };
-            self.convert(lot, prefix).await?;
-        }
-        self.ship_due(at(today)).await?;
-        self.work(today, mrp).await?;
-        Ok(day)
-    }
-
-    /// Ships every due sale that the stock covers completely, the oldest need first.
-    async fn ship_due(&mut self, now: DateTime<Utc>) -> TestResult {
-        let mut due: Vec<_> = self.plant.sales.iter().enumerate().collect();
-        due.retain(|(n, sale)| at(date(sale.day)) <= now && !self.shipped.contains_key(n));
-        due.sort_by_key(|(n, sale)| (sale.day, *n));
-        for (n, _) in due {
-            if self.ship(key(Row::SalesLine, n)).await? {
-                self.shipped.insert(n, now);
-            }
-        }
-        Ok(())
-    }
-
-    /// Starts and ends the operations that the schedule has for this day.
-    async fn work(&mut self, today: NaiveDate, mrp: Uuid) -> TestResult {
-        let tomorrow = at(today + Days::new(1));
-        let mut events = Vec::new();
-        for row in self.operations(today, mrp).await? {
-            let (Some(start), Some(end)) = (row.start_at, row.end_at) else {
-                return Err(format!("no time for {row:?}").into());
-            };
-            if start >= tomorrow {
-                continue;
-            }
-            assert!(
-                end <= tomorrow,
-                "work over midnight is not supported: {row:?}"
-            );
-            let order = row
-                .work_order
-                .ok_or("the person confirmed the work of today")?;
-            // At one instant, all work ends before other work starts.
-            events.extend([
-                (start, true, order, row.line_number),
-                (end, false, order, row.line_number),
-            ]);
-        }
-        events.sort_unstable();
-        for (now, starts, order, line) in events {
-            if starts {
-                self.start(order, line, now).await?;
-            } else {
-                self.end(order, line, now).await?;
-                self.ship_due(now).await?;
-            }
-        }
-        Ok(())
-    }
-
     /// Runs MRP and the scheduler once with the plain commands, and returns both runs.
     pub async fn run_commands(&self, today: NaiveDate) -> TestResult<(Uuid, Uuid)> {
         let options = self.mrp_options(today, wamn_mrp::RunType::Authoritative);
@@ -831,7 +660,10 @@ impl<'a> Shop<'a> {
     pub(super) async fn convert(&mut self, lot: Uuid, prefix: &str) -> TestResult<Uuid> {
         let firm = wamn_mrp::firm_planned_order(self.pool, lot).await?;
         let order = wamn_mrp::convert_firm_planned_order(self.pool, firm.id).await?;
-        assert!(firm.created && order.created, "the order was real before");
+        if prefix != "WO" {
+            assert!(firm.created, "only scheduled jobs are firm at publication");
+        }
+        assert!(order.created, "the order was real before");
         self.progress.released.insert(
             format!("PLAN-{lot}"),
             format!("{prefix}-{}", order.order_id),

@@ -69,7 +69,6 @@ fn supply_row(
         started: false,
         fixed_receipt_date: Some(receipt),
         wanted_date: None,
-        refill_date: None,
         revised_eta_date: None,
         available_date: Some(receipt),
         start_date: None,
@@ -249,7 +248,7 @@ fn row_26_a_sale_never_takes_the_parts_of_a_waiting_job() {
 }
 
 #[test]
-fn a_short_arrival_serves_date_then_priority_then_key() {
+fn a_short_arrival_serves_date_then_key() {
     let mut catalog = SnapshotBuilder::default();
     let p = catalog.item("P");
     catalog.buy(&p, 9);
@@ -277,7 +276,7 @@ fn a_short_arrival_serves_date_then_priority_then_key() {
         .collect();
     assert_eq!(
         line,
-        [3, 1, 2, 0].map(|index| NeedKey::Sale(SaleId(index), 0))
+        [1, 2, 3, 0].map(|index| NeedKey::Sale(SaleId(index), 0))
     );
 
     // A job is the only supply that can bring fewer units than planned.

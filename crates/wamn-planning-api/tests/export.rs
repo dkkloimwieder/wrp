@@ -105,6 +105,9 @@ async fn every_export_has_the_documented_headers_and_the_table_rows_in_order(
             .bind(table)
             .fetch_all(&pool)
             .await?;
+            if table == "mrp_firm_planned_order" {
+                names.retain(|field| !matches!(field.as_str(), "first_need_date" | "refill_date"));
+            }
             let width = names.len();
             let extra =
                 &doc["paths"][format!("/api/{path}/export/{{table}}")]["x-readable-columns"][table];

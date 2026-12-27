@@ -310,7 +310,7 @@ async fn swapping_firm_ids_keeps_each_assembly_and_its_component_on_schedule(
         f.work_order_input(assembly, 1, part, 1, 0, 0).await?;
     }
     // The swap needs two separate component orders on one day.
-    sqlx::query("UPDATE item_planning_policy SET combine_days = 0 WHERE item_id = $1")
+    sqlx::query("UPDATE item_source SET max_order_qty = 1 WHERE item_id = $1")
         .bind(part)
         .execute(&pool)
         .await?;
@@ -325,7 +325,7 @@ async fn swapping_firm_ids_keeps_each_assembly_and_its_component_on_schedule(
     .await?;
     let orders: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 AND item_id = $2
-         AND quantity = 1 AND split_index = 1 ORDER BY id",
+         AND quantity = 1 ORDER BY split_index",
     )
     .bind(mrp.run_id)
     .bind(part)

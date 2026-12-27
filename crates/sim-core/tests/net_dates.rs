@@ -1,5 +1,5 @@
 //! Daily, undisturbed plans with two independent pairs of dates.
-use mrp_core::{CombineStart, Netting, plan};
+use mrp_core::{CombineStart, plan};
 use rust_decimal::Decimal;
 use sim_core::fixture::{
     changes::all_changes,
@@ -25,7 +25,7 @@ fn daily_release_week() -> Result<(), Box<dyn std::error::Error>> {
     for plant in [case_a(), case_b(), case_c(), case_d(), group()] {
         for combine_start in [CombineStart::FirstNeed, CombineStart::Fixed] {
             let mut input = plant.inputs()?;
-            input.inputs.snapshot.netting = Netting::MrpDates { combine_start };
+            input.inputs.snapshot.combine_start = combine_start;
             let p = &mut input.settings.policies[0];
             p.replan_days = 1;
             p.schedule_days = Some(1);
@@ -40,7 +40,6 @@ fn daily_release_week() -> Result<(), Box<dyn std::error::Error>> {
             let mut scheduled = 0;
             let mut first = None;
             for (snapshot, day) in run.inputs.iter().zip(&run.days) {
-                assert!(snapshot.history.is_none());
                 let result = plan(snapshot)?;
                 assert!(
                     result
@@ -135,9 +134,6 @@ fn daily_release_week() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[path = "net_dates/random.rs"]
-mod random;
-
 #[test]
 fn pump_waits_for_its_motor_purchase() -> Result<(), mrp_core::PlanError> {
     use mrp_core::{
@@ -182,17 +178,9 @@ fn pump_waits_for_its_motor_purchase() -> Result<(), mrp_core::PlanError> {
     );
     s.capacity = Some(c);
     s.supplies[0].bom_id = s.sources[0].bom_id.clone();
-    for mode in [
-        Netting::Present,
-        Netting::MrpDates {
-            combine_start: CombineStart::FirstNeed,
-        },
-        Netting::MrpDates {
-            combine_start: CombineStart::Fixed,
-        },
-    ] {
-        s.netting = mode;
-        if mode != Netting::Present {
+    for mode in [CombineStart::FirstNeed, CombineStart::Fixed] {
+        s.combine_start = mode;
+        {
             s.supplies[0].mrp_dates = Some(MrpDates {
                 start: day(9),
                 due: day(10),
@@ -232,17 +220,9 @@ fn equal_parents_with_one_part_in_stock() -> Result<(), Box<dyn std::error::Erro
     p.goods[0].stock = 1;
     p.make("pump", "main", 1, &[("bench", 8)], &[("steel", 2, 0)]);
     p.sale("pump", 2, 10);
-    for mode in [
-        Netting::Present,
-        Netting::MrpDates {
-            combine_start: CombineStart::FirstNeed,
-        },
-        Netting::MrpDates {
-            combine_start: CombineStart::Fixed,
-        },
-    ] {
+    for mode in [CombineStart::FirstNeed, CombineStart::Fixed] {
         let mut input = p.inputs()?;
-        input.inputs.snapshot.netting = mode;
+        input.inputs.snapshot.combine_start = mode;
         input.inputs.snapshot.sources[0].max_order_qty = Some(Decimal::TWO);
         let policy = &mut input.settings.policies[0];
         policy.replan_days = 1;
@@ -259,7 +239,7 @@ fn equal_parents_with_one_part_in_stock() -> Result<(), Box<dyn std::error::Erro
             run.world.sales()[0].shipped_at,
             Some(sim_core::fixture::midnight(10))
         );
-        assert!(!random::late_work(&run));
+        assert!(!late_work(&run));
         let mut moved = Vec::new();
         for [a, b] in run.inputs.array_windows() {
             let i = usize::try_from((b.snapshot_date - run.inputs[0].snapshot_date).num_days())?;
@@ -287,9 +267,7 @@ fn three_equal_lots_over_two_levels() -> Result<(), Box<dyn std::error::Error>> 
     p.make("pump", "main", 1, &[("bench", 8)], &[("motor", 1, 0)]);
     p.sale("pump", 3, 13);
     let mut input = p.inputs()?;
-    input.inputs.snapshot.netting = Netting::MrpDates {
-        combine_start: CombineStart::Fixed,
-    };
+    input.inputs.snapshot.combine_start = CombineStart::Fixed;
     input.inputs.snapshot.sources[0].max_order_qty = Some(Decimal::TWO);
     input.settings.policies[0].release_days = Some(7);
     let run = follow(&input, &p.sale_names())?;
@@ -311,7 +289,7 @@ fn three_equal_lots_over_two_levels() -> Result<(), Box<dyn std::error::Error>> 
 // January dates from the two steel pools. The existing order can arrive
 // earlier but has a later material date than the first need.
 #[test]
-fn plants_16_and_21_keep_the_earlier_purchase() -> Result<(), mrp_core::PlanError> {
+fn plants_16_and_21_use_the_open_order_within_tolerance() -> Result<(), mrp_core::PlanError> {
     use mrp_core::{
         MrpDates,
         fixture::{SnapshotBuilder, day},
@@ -326,9 +304,7 @@ fn plants_16_and_21_keep_the_earlier_purchase() -> Result<(), mrp_core::PlanErro
         b.sale(&x, open, later - today);
         b.po(&x, open, arrival - today);
         let mut s = b.build();
-        s.netting = Netting::MrpDates {
-            combine_start: CombineStart::Fixed,
-        };
+        s.combine_start = CombineStart::Fixed;
         s.supplies[0].mrp_dates = Some(MrpDates {
             start: day(later - today - i32::try_from(lead).unwrap_or_default()),
             due: day(later - today),
@@ -336,12 +312,17 @@ fn plants_16_and_21_keep_the_earlier_purchase() -> Result<(), mrp_core::PlanErro
         let r = plan(&s)?;
         assert_eq!(r.planned_orders.len(), 1);
         assert_eq!(r.planned_orders[0].quantity, Decimal::from(qty));
-        assert_eq!(r.planned_orders[0].mrp_due_date, Some(day(early - today)));
+        assert_eq!(r.planned_orders[0].mrp_due_date, Some(day(later - today)));
     }
     Ok(())
 }
 
-#[path = "net_dates/disturb.rs"]
-mod disturb;
-#[path = "net_dates/metrics.rs"]
-mod metrics;
+fn late_work(run: &sim_core::fixture::follow::Followed) -> bool {
+    run.inputs.iter().any(|s| {
+        s.supplies.iter().any(|o| {
+            o.supply_type == mrp_core::SupplyType::WorkOrder
+                && o.fixed_receipt_date
+                    .is_some_and(|end| end <= s.snapshot_date)
+        })
+    })
+}

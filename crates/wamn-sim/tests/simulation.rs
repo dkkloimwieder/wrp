@@ -102,7 +102,8 @@ async fn one_call_runs_and_stores_a_complete_simulation(pool: PgPool) -> TestRes
     let policy = &record.settings["policies"][0];
     let expected = json!({
         "name": "base", "replan_days": 1, "schedule_days": 1, "release_days": 7,
-        "released_work_dates": "planned", "allow_short_production": true,
+        "released_work_dates": "schedule", "allow_short_production": true,
+        "capacity_period_days":1, "combine_start":"fixed","open_order_tolerance_days":5,
         "display_horizon_days": factory::DISPLAY,
         "combine_days": "item", "plan_capacity": true, "capacity_limit_pct": "85",
         "capacity_buffer_days": 0, "max_days_early": 0, "material_scope": "operation",
@@ -1034,7 +1035,7 @@ async fn work_that_fits_no_shift_names_the_order_and_the_hours(pool: PgPool) -> 
     assert_eq!(
         message,
         "policy \"base\", trial 1, plan of 2026-01-05: the plan does not fit the factory: \
-         operation test-cap-test-site-A-10 of the work order for 2 of item test-cap at site \
+         operation test-cap-test-site-A-10 of the planned order for 2 of item test-cap at site \
          test-site, planned for 2028-05-31, needs 10000.5 hours, but station \
          test-site/test-site-center has 4324 hours of shifts from 2026-01-05 until the \
          calendars end on 2027-01-19"
@@ -1055,7 +1056,7 @@ async fn work_that_fits_no_shift_names_the_order_and_the_hours(pool: PgPool) -> 
     assert_eq!(
         message,
         "policy \"base\", trial 1, plan of 2026-01-05: the plan does not fit the factory: \
-         operation test-cap-test-site-A-10 of the work order for 2 of item test-cap at site \
+         operation test-cap-test-site-A-10 of the planned order for 2 of item test-cap at site \
          test-site, planned for 2026-01-13, needs 1800 seconds of setup \
          and 72000 seconds of run, but no shift of its stations is long enough from now on"
     );

@@ -254,7 +254,9 @@ fn only_a_job_or_an_ordered_transfer_of_a_random_plant_has_a_receipt_in_the_past
                 let job = row.supply_type == SupplyType::WorkOrder;
                 let waits = row.supply_type == SupplyType::TransferAwaitingDispatch;
                 assert!(
-                    job || waits || row.fixed_receipt_date >= Some(plan.input.snapshot_date),
+                    job || waits
+                        || row.revised_eta_date.or(row.fixed_receipt_date)
+                            >= Some(plan.input.snapshot_date),
                     "plant {seed}: {row:?}"
                 );
                 assert!(row.available_date >= row.fixed_receipt_date);
@@ -609,7 +611,7 @@ fn a_job_keeps_the_days_that_mrp_booked_until_they_are_over() {
     for day in release + 1..12 {
         let today = date(u32::try_from(day).unwrap());
         let mut open = planned.clone();
-        open.retain(|(_, date), _| *date >= today);
+        open.retain(|(_, date), _| *date >= today && plant.midnight(today) < finished);
         assert_eq!(booked(&run, day), open, "day {day}");
         // Nobody works on a day that is over, so nothing is late.
         let capacity = run.plan_of(day).input.capacity.as_ref().unwrap();
@@ -680,28 +682,33 @@ fn hours_of_past_days_that_are_still_open_have_their_own_place() {
 fn mrp_can_use_the_dates_of_the_last_schedule() {
     let (plant, a) = three_stations();
     let run = plant.run(&Options {
-        days: 6,
+        days: 12,
         release_days: 14,
         work_dates: ReleasedWorkDates::Schedule,
         ..Options::default()
     });
-    // The schedule begins with 6 hours on day 0, then come 30 hours and 5 hours.
+    // The preview reserves day 7 and day 8. The next schedule can start the real job earlier.
     assert_eq!(run.log.created, [(hour(0, 0), JobId(1))]);
     let row = |station: &str, day, hours| ((station.to_owned(), date(day)), hours * HOUR);
     assert_eq!(
         booked(&run, 1),
-        BTreeMap::from([row("M2", 1, 12), row("M3", 1, 5)])
+        BTreeMap::from([
+            row("M1", 7, 6),
+            row("M2", 7, 18),
+            row("M2", 8, 12),
+            row("M3", 8, 5)
+        ])
     );
     let supply = supply_of(&run, 1, &a);
-    assert_eq!(supply.revised_eta_date, Some(date(1)));
+    assert_eq!(supply.revised_eta_date, Some(date(8)));
     // The planned date stays in the row.
     assert_eq!(
         supply.fixed_receipt_date,
         Some(run.plans[0].plan.lots[0].receipt_date)
     );
-    assert_eq!(run.log.finished[0].0, hour(1, 17));
+    assert_eq!(run.log.finished[0].0, hour(2, 17));
     // Finished work uses no hours.
-    assert!(booked(&run, 2).is_empty());
+    assert!(booked(&run, 3).is_empty());
 }
 
 #[test]
