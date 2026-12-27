@@ -39,7 +39,7 @@ use sim_core::vendors::VendorData;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 use wamn_mrp::extract::{cost_input, cost_snapshot};
-use wamn_mrp::{ExtractOptions, Extracted, Rows, extract_on};
+use wamn_mrp::{ExtractOptions, Extracted, Rows};
 use wamn_sched::{static_on, stored_shifts};
 
 use crate::check::release_warnings;
@@ -249,6 +249,7 @@ struct Group {
 
 /// A long snapshot with the calculation horizon of each planning day.
 struct Long {
+    published: wamn_mrp::extract::PublishedWork,
     snapshot: PlanningSnapshot,
     horizons: Arc<BTreeMap<NaiveDate, NaiveDate>>,
     /// Each planning day with the end of its display horizon.
@@ -336,10 +337,23 @@ async fn read(
     .await?;
     let mut facts = known.facts.clone();
     facts.extend(problems::freed(db, &settings, &timezone).await?);
-    let work = match &orders {
+    let mut work = match &orders {
         Some(_) => OpenWork::default(),
         None => open_orders::read(db, &timezone, settings.start_date, &known.from_bom).await?,
     };
+    for (job, operations) in std::mem::take(&mut longs[0].published) {
+        let progress = work.progress.entry(job).or_default();
+        for (line, slot) in operations {
+            progress.scheduled.insert(
+                line,
+                sim_core::open_orders::PublishedSlot {
+                    start: SchedTime((slot.start - start_at).num_seconds()),
+                    end: SchedTime((slot.end - start_at).num_seconds()),
+                    days: slot.days,
+                },
+            );
+        }
+    }
     facts.extend(late_purchases(db, &longs[0].snapshot).await?);
     let needs_stock = settings.generated_stock.is_some();
     let measured = if measure || needs_stock {
@@ -1106,6 +1120,7 @@ fn check_case(
     let counted = days.partition_point(|(day, _)| *day < end_date);
     let dates = days.iter().map(|(day, _)| *day);
     let mut case = Long {
+        published: Default::default(),
         snapshot: inputs.snapshot,
         horizons: Arc::new(dates.zip(horizons).collect()),
         days: Arc::clone(&long.days),
@@ -1180,14 +1195,17 @@ async fn read_long(
     let mut options = group.settings.options(start_at, given.rows.clone());
     options.read_through = days.last().map(|(_, shown)| *shown).max(through);
     loop {
-        let mut read = extract_on(db, &options).await?;
+        let (mut read, published) = wamn_mrp::extract::extract_with_work(db, &options).await?;
         if options.rows.without_stock {
             read.snapshot.opening_stock.clone_from(&given.stock);
         }
         let shared = days.clone();
         let step = move |progress: &Progress| check_range(read, &shared, end_date, progress);
         match progress.blocking(step).await?? {
-            Range::Covered(long) => return Ok(*long),
+            Range::Covered(mut long) => {
+                long.published = published;
+                return Ok(*long);
+            }
             Range::TooShort(needed) => options.read_through = Some(needed),
         }
     }
@@ -1207,6 +1225,7 @@ fn check_range(
     progress: &Progress,
 ) -> Result<Range, SimError> {
     let mut long = Long {
+        published: Default::default(),
         snapshot: read.snapshot,
         horizons: Arc::default(),
         days: Arc::clone(days),

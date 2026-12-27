@@ -2,11 +2,26 @@
 
 use super::{ExtractOptions, key};
 use crate::Error;
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
+
 use mrp_core::ExtKey;
 use sqlx::PgConnection;
 use std::collections::BTreeMap;
 use uuid::Uuid;
+
+/// A published operation of an open job.
+#[derive(Debug)]
+pub struct PublishedOperation {
+    /// Start of the slot.
+    pub start: DateTime<Utc>,
+    /// End of the slot.
+    pub end: DateTime<Utc>,
+    /// Remaining seconds by local date.
+    pub days: BTreeMap<NaiveDate, i64>,
+}
+
+/// Operations by order and line number.
+pub type PublishedWork = BTreeMap<ExtKey, BTreeMap<i32, PublishedOperation>>;
 
 pub(super) type Schedule = BTreeMap<ExtKey, Place>;
 
@@ -20,6 +35,7 @@ pub(super) async fn load(
     db: &mut PgConnection,
     options: &ExtractOptions,
     timezone: &str,
+    mut work: Option<&mut PublishedWork>,
 ) -> Result<Schedule, Error> {
     let mut schedule = Schedule::new();
     if options.rows.sales.is_some() {
@@ -43,6 +59,9 @@ pub(super) async fn load(
             NaiveDate,
             Option<NaiveDate>,
             Option<i64>,
+            i32,
+            DateTime<Utc>,
+            DateTime<Utc>,
         ),
     >(concat!(
         include_str!("capacity_steps.sql"),
@@ -54,7 +73,23 @@ pub(super) async fn load(
     .bind(run)
     .fetch_all(db)
     .await?;
-    for (id, operation, start, finish, day, seconds) in rows {
+    for (id, operation, start, finish, day, seconds, line, from, to) in rows {
+        if let Some(work) = work.as_deref_mut() {
+            let slot = work
+                .entry(key(id))
+                .or_default()
+                .entry(line)
+                .or_insert_with(|| PublishedOperation {
+                    start: from,
+                    end: to,
+                    days: BTreeMap::new(),
+                });
+            if let Some((day, seconds)) = day.zip(seconds)
+                && seconds > 0
+            {
+                slot.days.insert(day, seconds);
+            }
+        }
         let place = schedule.entry(key(id)).or_insert_with(|| Place {
             start,
             finish,

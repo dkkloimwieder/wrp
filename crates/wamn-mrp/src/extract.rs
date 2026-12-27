@@ -14,6 +14,7 @@ mod horizon;
 mod master;
 mod published;
 pub use master::cost::{cost_input, cost_snapshot};
+pub use published::{PublishedOperation, PublishedWork};
 mod orders;
 mod stock;
 mod transfers;
@@ -297,7 +298,7 @@ pub async fn extract_on(
     db: &mut PgConnection,
     options: &ExtractOptions,
 ) -> Result<Extracted, Error> {
-    Ok(read_inputs(db, options, &mut None, None).await?.0)
+    Ok(read_inputs(db, options, &mut None, None, None).await?.0)
 }
 
 /// Opens a read-only, repeatable-read transaction for the inputs of a plan.
@@ -327,9 +328,23 @@ pub(crate) async fn extract_snapshot(
     used: &mut Option<UsedSettings>,
 ) -> Result<(Extracted, Option<String>), Error> {
     let mut tx = begin_read(pool).await?;
-    let result = read_inputs(&mut tx, options, used, None).await?;
+    let result = read_inputs(&mut tx, options, used, None, None).await?;
     tx.commit().await?;
     Ok(result)
+}
+
+/// Reads a simulation start with the bookings behind the MRP dates.
+///
+/// # Errors
+///
+/// Returns the same errors as [extract_on].
+pub async fn extract_with_work(
+    db: &mut PgConnection,
+    options: &ExtractOptions,
+) -> Result<(Extracted, PublishedWork), Error> {
+    let mut work = PublishedWork::new();
+    let (data, _) = read_inputs(db, options, &mut None, None, Some(&mut work)).await?;
+    Ok((data, work))
 }
 
 async fn read_inputs(
@@ -337,6 +352,7 @@ async fn read_inputs(
     options: &ExtractOptions,
     used: &mut Option<UsedSettings>,
     mut editing: Option<&mut catalog::Faults>,
+    work: Option<&mut PublishedWork>,
 ) -> Result<(Extracted, Option<String>), Error> {
     if let Some(limit) = options.capacity_limit_pct
         && !(Decimal::ONE..=Decimal::ONE_HUNDRED).contains(&limit)
@@ -410,7 +426,7 @@ async fn read_inputs(
         .ok_or_else(error::horizon)?;
     let mut snapshot = PlanningSnapshot {
         netting: mrp_core::Netting::MrpDates { combine_start },
-        // TODO(wrp-btb.7) open_order_tolerance_days: master::days("open_order_tolerance_days", tolerance)?,
+        open_order_tolerance_days: master::days("open_order_tolerance_days", tolerance)?,
         max_plan_rows,
         capacity: None,
         snapshot_date,
@@ -452,7 +468,7 @@ async fn read_inputs(
     let operations = master::operations(db, revisions).await?;
     let mut replenishing = BTreeSet::new();
     let mut missing_orders = 0;
-    let schedule = published::load(db, options, &timezone).await?;
+    let schedule = published::load(db, options, &timezone, work).await?;
     if plan_capacity {
         replenishing = capacity::replenishing_revisions(&snapshot);
         let centers = operations
@@ -469,7 +485,7 @@ async fn read_inputs(
             &schedule,
         )
         .await?;
-        // TODO(wrp-btb.7) input.period_days = master::days("capacity_period_days", period)?;
+        input.period_days = master::days("capacity_period_days", period)?;
         input.capacity_buffer_days = match options.capacity_buffer_days {
             Some(days) => days,
             None => u32::try_from(buffer_days)

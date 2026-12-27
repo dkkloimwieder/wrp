@@ -19,7 +19,7 @@
     JOIN bom_operation_status st ON st.id=b.status_id
     WHERE f.status='firmed' AND st.code='active'
 ), placed AS (
-    SELECT n.id, n.operation, a.id AS slot, a.scheduled_start_at, a.scheduled_end_at,
+    SELECT n.id, n.operation, a.id AS slot, a.line_number, a.scheduled_start_at, a.scheduled_end_at,
            bool_and(a.id IS NOT NULL AND a.scheduled_start_at IS NOT NULL
                     AND a.scheduled_end_at IS NOT NULL) OVER (PARTITION BY n.id) AS complete
     FROM needed n LEFT JOIN sched_operation_schedule a
@@ -43,6 +43,6 @@
     GROUP BY slot,d
 )
 SELECT id, operation, (scheduled_start_at AT TIME ZONE $1)::date,
-       (scheduled_end_at AT TIME ZONE $1)::date, day, seconds
+       (scheduled_end_at AT TIME ZONE $1)::date, day, seconds, line_number, scheduled_start_at, scheduled_end_at
 FROM placed LEFT JOIN days USING (slot)
 WHERE complete

@@ -213,7 +213,17 @@ pub(crate) async fn capacity(
     ) {
         return Err(invalid("combine_start must be first_need or fixed."));
     }
-    let (saved, days, max_plan_rows, combined, window, tolerance, period, start): (Decimal, i32, Option<i64>, Option<i32>, Option<i32>, i32, i32, String) =
+    type SavedCapacity = (
+        Decimal,
+        i32,
+        Option<i64>,
+        Option<i32>,
+        Option<i32>,
+        i32,
+        i32,
+        String,
+    );
+    let (saved, days, max_plan_rows, combined, window, tolerance, period, start): SavedCapacity =
         sqlx::query_as(
             "UPDATE system_setting SET plan_capacity=$1, capacity_limit_pct=$2,
              capacity_buffer_days=coalesce($3,capacity_buffer_days),

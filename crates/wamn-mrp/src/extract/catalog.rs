@@ -365,7 +365,8 @@ impl Catalog {
         options: ExtractOptions,
         mut faults: Faults,
     ) -> Result<Self, Error> {
-        let (data, capacity) = read_inputs(db, &options, &mut None, Some(&mut faults)).await?;
+        let (data, capacity) =
+            read_inputs(db, &options, &mut None, Some(&mut faults), None).await?;
         Ok(Self {
             options,
             snapshot: data.snapshot,

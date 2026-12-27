@@ -26,6 +26,8 @@ use crate::world::{
 /// What the planning data does not say about an open work order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkProgress {
+    /// The last published slots by operation number.
+    pub scheduled: BTreeMap<i32, PublishedSlot>,
     /// BOM revision, if the order names one.
     pub bom_revision_id: Option<ExtKey>,
     /// Date on which the order must be complete, if it has one.
@@ -39,6 +41,17 @@ pub struct WorkProgress {
     pub operations: Vec<OperationProgress>,
     /// Parts of all operations.
     pub parts: Vec<PartProgress>,
+}
+
+/// The slot of an operation at the start of a simulation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedSlot {
+    /// Start relative to the start of the trial.
+    pub start: SchedTime,
+    /// Finish in the same clock.
+    pub end: SchedTime,
+    /// Seconds by local date.
+    pub days: BTreeMap<NaiveDate, i64>,
 }
 
 /// One operation of an open work order.
@@ -485,7 +498,12 @@ impl<'a> Loader<'a> {
             } else {
                 OperationStatus::Waiting
             };
+            let slot = order.scheduled.get(&step.line_number);
             operations.push(JobOperation {
+                scrapped: Decimal::ZERO,
+                scheduled_start_at: slot.map(|s| s.start),
+                scheduled_end_at: slot.map(|s| s.end),
+                scheduled: slot.map(|s| s.days.clone()).unwrap_or_default(),
                 before_s: if before.remaining_qty.is_zero() {
                     (0, 0)
                 } else {
@@ -496,7 +514,6 @@ impl<'a> Loader<'a> {
                 },
                 done_qty,
                 status,
-                ..JobOperation::default()
             });
         }
         Ok(Ok(Some(Job {

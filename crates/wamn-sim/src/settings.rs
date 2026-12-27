@@ -727,16 +727,29 @@ pub(crate) async fn complete(
 ) -> Result<Prepared, Error> {
     // Not every caller gets its settings from parse_settings.
     settings.run.validate(processors())?;
-    let (timezone, plan_capacity, limit, buffer, combine_days, holding_cost_pct): (
+    let (
+        timezone,
+        plan_capacity,
+        limit,
+        buffer,
+        combine_days,
+        holding_cost_pct,
+        tolerance,
+        period,
+        start,
+    ): (
         String,
         bool,
         Decimal,
         i32,
         Option<i32>,
         Decimal,
+        i32,
+        i32,
+        String,
     ) = sqlx::query_as(
         "SELECT timezone, plan_capacity, capacity_limit_pct, capacity_buffer_days, combine_days,
-                holding_cost_pct
+                holding_cost_pct, open_order_tolerance_days, capacity_period_days, combine_start
          FROM system_setting WHERE singleton_key",
     )
     .fetch_one(db)
@@ -775,6 +788,17 @@ pub(crate) async fn complete(
                 .get_or_insert(StartPreset::PLAN_CAPACITY);
             policy.combine_days.get_or_insert(StartPreset::COMBINE_DAYS);
         }
+        policy
+            .open_order_tolerance_days
+            .get_or_insert(tolerance.unsigned_abs());
+        policy
+            .capacity_period_days
+            .get_or_insert(period.unsigned_abs());
+        policy.combine_start.get_or_insert(if start == "fixed" {
+            mrp_core::CombineStart::Fixed
+        } else {
+            mrp_core::CombineStart::FirstNeed
+        });
         policy.plan_capacity.get_or_insert(plan_capacity);
         policy.capacity_limit_pct.get_or_insert(limit.normalize());
         policy
