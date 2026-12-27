@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::NaiveDate;
-use mrp_core::{ExtKey, OrderType, PoolNodeKey};
-use sched_core::{SchedTime, TransferRoute, material::MaterialScope};
+use mrp_core::{ExtKey, OrderType, PlannedOrderId, PoolNodeKey};
+use rust_decimal::Decimal;
+use sched_core::{SchedTime, TransferRoute};
 
 use super::{Engine, Place, Planner};
 use crate::ids::{JobId, PurchaseId, SaleId, SupplyKey, TransferId, WorkRef};
@@ -83,6 +84,24 @@ impl Path {
             shown: Some(shown),
             normal,
         });
+    }
+
+    /// Adds a wait of an operation for its station.
+    fn wait(
+        &mut self,
+        order: SupplyKey,
+        node: &Arc<PoolNodeKey>,
+        operation: (ExtKey, usize),
+        from: SchedTime,
+        until: SchedTime,
+    ) {
+        let mut row = step(StepType::Wait, order, node, until);
+        row.operation = Some(operation);
+        row.start_at = Some(from);
+        row.normal_end_at = Some(from);
+        let wait = extra(LateReason::StationWait, seconds(from, until));
+        row.reasons = wait.into_iter().collect();
+        self.push(row, Normal::Nothing);
     }
 
     fn processing(
@@ -296,7 +315,7 @@ impl<P: Planner> Engine<'_, P> {
         let goods = row
             .goods
             .as_ref()
-            .filter(|goods| goods.usable_at > start_at);
+            .filter(|goods| goods.usable_at >= start_at);
         goods.map(|goods| (goods.clone(), row.node.clone()))
     }
 
@@ -315,14 +334,13 @@ impl<P: Planner> Engine<'_, P> {
         path.moved.extend(job.capacity_delay.clone());
         path.first = (job.node.clone(), job.released_at);
         for (place, row) in rows.iter().enumerate().rev() {
-            let operation = Some((job.item_source_id.clone(), row.operation));
             let waits = waits_until.filter(|_| place + 1 == rows.len());
             if waits.is_none() {
                 let end_at = row.ended_at.unwrap_or(self.trial_end);
                 let total = seconds(row.normal_end_at, end_at);
                 let stop = total.min(seconds(row.end_without_stop_at, end_at));
                 let mut shown = step(StepType::Work, order, &job.node, end_at);
-                shown.operation.clone_from(&operation);
+                shown.operation = Some((job.item_source_id.clone(), row.operation));
                 shown.start_at = Some(row.started_at);
                 shown.normal_end_at = Some(row.normal_end_at);
                 let slow = extra(LateReason::SlowWork, total - stop);
@@ -333,13 +351,8 @@ impl<P: Planner> Engine<'_, P> {
                 path.push(shown, Normal::Work(id, place));
             }
             if row.started_at > row.open_at {
-                let mut shown = step(StepType::Wait, order, &job.node, row.started_at);
-                shown.operation = operation;
-                shown.start_at = Some(row.open_at);
-                shown.normal_end_at = Some(row.open_at);
-                let wait = seconds(row.open_at, row.started_at);
-                shown.reasons = extra(LateReason::StationWait, wait).into_iter().collect();
-                path.push(shown, Normal::Nothing);
+                let operation = (job.item_source_id.clone(), row.operation);
+                path.wait(order, &job.node, operation, row.open_at, row.started_at);
             }
             path.first.1 = row.released_at;
             match (row.ready_reason(), &row.part, row.previous_at) {
@@ -413,11 +426,13 @@ impl<P: Planner> Engine<'_, P> {
                             OrderType::Purchase => Vec::new(),
                             OrderType::Transfer => self.world.assignments().of_planned_transfer(id),
                             OrderType::Work => {
-                                let work = WorkRef::Planned(id);
-                                self.world.parts(work, 0, MaterialScope::Order)
+                                self.world.parts(WorkRef::Planned(id), 0, self.scope)
                             }
                         };
                         missing = missing_part(&self.world, &needs);
+                        if missing.is_none() && lot.order_type == OrderType::Work {
+                            goods = self.open_lot(path, id, end_at)?;
+                        }
                     }
                 }
             }
@@ -461,15 +476,8 @@ impl<P: Planner> Engine<'_, P> {
         let part_at = part.as_ref().map(|part| part.usable_at);
         let ready_at = Some(released_at).max(previous_at).max(part_at);
         let ready_at = ready_at.unwrap_or(released_at).min(end_at);
-        let mut open_at = ready_at;
-        if let Some(Place::Station(index)) = self.places.get(&(work, next)) {
-            let station = &self.stations[*index];
-            let mut step = self.step(&job.bom_revision_id, next)?.clone();
-            step.remaining_qty = job.operations[next].open_units(job.units());
-            let run_s = sched_core::run_s(&format!("{id:?}"), &step, station.efficiency)?;
-            let run = begin(station.id, station.calendar, &step, run_s, ready_at);
-            open_at = run.map_or(end_at, |run| run.start_at.min(end_at));
-        }
+        let units = job.operations[next].open_units(job.units());
+        let open_at = self.open_at((work, next), &job.bom_revision_id, units, ready_at, end_at)?;
         let mut rows = rows.clone();
         rows.push(OperationRecord {
             operation: next,
@@ -486,6 +494,62 @@ impl<P: Planner> Engine<'_, P> {
             normal_s: 0,
         });
         Ok(self.job_steps(path, id, &rows, Some(end_at)))
+    }
+
+    /// Goes back from a planned lot that has the parts of its first operation.
+    ///
+    /// Without a release ahead, a lot is a job only from its start on. So ready work that waits
+    /// for its station can still be a lot.
+    fn open_lot(
+        &self,
+        path: &mut Path,
+        id: PlannedOrderId,
+        end_at: SchedTime,
+    ) -> Result<Option<(Goods, Arc<PoolNodeKey>)>, SimError> {
+        let lot = &self.world.lots()[&id];
+        let (Some(released_at), Some(revision)) =
+            (self.waits.allowed_since(id), &lot.bom_revision_id)
+        else {
+            return Ok(None);
+        };
+        let work = WorkRef::Planned(id);
+        let parts = self.world.parts(work, 0, self.scope);
+        let part = self.waits.newest(&self.world, &parts)?;
+        let part = part.filter(|part| part.usable_at >= released_at);
+        let ready_at = part.as_ref().map_or(released_at, |part| part.usable_at);
+        let open_at = self.open_at((work, 0), revision, lot.start_qty, ready_at, end_at)?;
+        path.first.1 = released_at;
+        if open_at < end_at {
+            let operation = (lot.item_source_id.clone(), 0);
+            path.wait(
+                SupplyKey::Planned(id),
+                &lot.node,
+                operation,
+                open_at,
+                end_at,
+            );
+        }
+        Ok(part.map(|part| (part, lot.node.clone())))
+    }
+
+    /// Returns when an empty and open station can begin an operation that is ready.
+    fn open_at(
+        &self,
+        place: (WorkRef, usize),
+        revision: &ExtKey,
+        units: Decimal,
+        ready_at: SchedTime,
+        end_at: SchedTime,
+    ) -> Result<SchedTime, SimError> {
+        let Some(Place::Station(index)) = self.places.get(&place) else {
+            return Ok(ready_at);
+        };
+        let station = &self.stations[*index];
+        let mut step = self.step(revision, place.1)?.clone();
+        step.remaining_qty = units;
+        let run_s = sched_core::run_s(&format!("{:?}", place.0), &step, station.efficiency)?;
+        let run = begin(station.id, station.calendar, &step, run_s, ready_at);
+        Ok(run.map_or(end_at, |run| run.start_at.min(end_at)))
     }
 
     /// Returns the end of a step if the step before it ends at this time. Absent if no

@@ -142,7 +142,7 @@ pub struct TransferRecord {
     pub node: Arc<PoolNodeKey>,
     /// Site that sent the goods.
     pub origin_site_location_id: ExtKey,
-    /// Scheduled departure. Absent for a transfer from before the start.
+    /// Planned departure of the order, which never changes. Absent for a transfer from before the start.
     pub planned_at: Option<SchedTime>,
     /// Days of the trip. Absent for a transfer from before the start.
     pub transit_days: Option<u32>,
@@ -313,6 +313,20 @@ impl Waits {
             }
             self.allowed.insert(lot.id, (lot.node.clone(), at));
         }
+    }
+
+    /// Keeps the time of the plan before for a lot that becomes real ahead of its schedule.
+    ///
+    /// The rule is the one of [Self::scheduled].
+    pub(crate) fn keep_time(&mut self, lot: PlannedOrderId, node: &Arc<PoolNodeKey>) {
+        if let Some(at) = self.overdue.get_mut(node).and_then(Vec::pop) {
+            self.allowed.insert(lot, (node.clone(), at));
+        }
+    }
+
+    /// Returns since when a planned work order can start, if it is before the next schedule.
+    pub(crate) fn allowed_since(&self, lot: PlannedOrderId) -> Option<SchedTime> {
+        self.allowed.get(&lot).map(|(_, at)| *at)
     }
 
     /// Returns since when a planned work order could start, and forgets the order.

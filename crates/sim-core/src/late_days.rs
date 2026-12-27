@@ -167,7 +167,7 @@ pub(crate) struct RestInput<'a> {
 }
 
 fn micros(seconds: u64) -> u64 {
-    // Half up. The longest run has fewer than 2^29 seconds.
+    // Half up. The oldest date is fewer than 2^43 seconds before the start.
     (seconds * MICROS * 2 + DAY_S) / (DAY_S * 2)
 }
 

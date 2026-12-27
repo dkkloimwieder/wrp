@@ -227,12 +227,14 @@ impl<'a> Loader<'a> {
             Err(reason) => return Ok(Err(reason)),
         };
         let clock = &self.factory.clock;
-        let date = date.max(clock.start_date());
+        let promised = date;
+        let date = promised.max(clock.start_date());
         // After the calendars, the goods never arrive in the run.
         let arrival_at = match clock.day(date) {
             Ok(_) => clock.cutoff(&row.node.site_location_id, date)?,
             Err(_) => clock.end_at(),
         };
+        let overdue_s = date.signed_duration_since(promised).num_seconds();
         Ok(Ok(Transfer {
             count: 0,
             item_source_id,
@@ -240,6 +242,7 @@ impl<'a> Loader<'a> {
             node: Arc::new(row.node.clone()),
             quantity: row.remaining_qty,
             dispatched_at: SchedTime(0),
+            first_promised_at: SchedTime(arrival_at.0 - overdue_s),
             promised_arrival_at: arrival_at,
             arrival_at,
             value: self.basis.value_at_standard(&row.node, row.remaining_qty)?,

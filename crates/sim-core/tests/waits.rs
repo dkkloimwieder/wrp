@@ -9,7 +9,7 @@ use common::{HOUR, Options, PlantBuilder, Run, hour, step, units};
 use mrp_core::PoolNodeKey;
 use rust_decimal::Decimal;
 use sched_core::SchedTime;
-use sim_core::engine::RandomEvents;
+use sim_core::engine::{Loss, RandomEvents};
 use sim_core::fixture::{DAY_S, date, purchase, sale};
 use sim_core::ids::{JobId, PurchaseId, SaleId, SupplyKey};
 use sim_core::random::Trial;
@@ -156,6 +156,41 @@ fn a_planned_lot_waits_for_its_release_date() {
     let row = &operations(&run, &a)[0];
     assert_eq!(row.reason(), WaitReason::ReleaseDate);
     assert_eq!((row.released_at, row.started_at), (hour(3, 0), hour(3, 0)));
+}
+
+/// Two of 10 units of P are lost, and new ones take 3 days. The next plan makes A real for 8
+/// units.
+#[test]
+fn a_lot_that_runs_without_lost_units_keeps_its_first_time() {
+    let events = random(&Events::default()).with_losses(vec![Loss {
+        item: "number P".into(),
+        site: "number site".into(),
+        job: 1,
+        operation: 0,
+        units: units(2),
+    }]);
+    let mut b = PlantBuilder::new(60);
+    let [a, p] = ["A", "P"].map(|name| b.item(name));
+    b.station("M1", &a.site_location_id, ALL_DAY, &[]);
+    b.station("M2", &a.site_location_id, ALL_DAY, &[]);
+    b.make(&p, 3, vec![step(10, "M1", 0, 10 * 3_600)], &[]);
+    b.make(&a, 0, vec![step(10, "M2", 0, 3_600)], &[(&p, units(1), 0)]);
+    let run = b
+        .build(Opening {
+            sales: vec![sale("1", &a, 10, 0)],
+            ..Opening::default()
+        })
+        .run(&Options {
+            events: Some(&events),
+            short_production: true,
+            ..Options::default()
+        });
+    let job = run.waits.jobs.values().find(|job| *job.node == a).unwrap();
+    let row = &job.operations[0];
+    let part = row.part.as_ref().unwrap();
+    assert_eq!((row.units, part.usable_at), (units(8), hour(0, 10)));
+    assert_eq!((row.released_at, row.started_at), (hour(0, 0), hour(1, 0)));
+    assert_eq!(row.ready_reason(), WaitReason::Part);
 }
 
 #[test]

@@ -1219,6 +1219,7 @@ impl<'a, P: Planner> Engine<'a, P> {
                     {
                         continue;
                     }
+                    self.waits.keep_time(id, &lot.node);
                     SupplyKey::Job(self.create_job(now, id)?)
                 }
                 order => order,
@@ -1370,7 +1371,8 @@ impl<'a, P: Planner> Engine<'a, P> {
             node: purchase.node.clone(),
             vendor_id: purchase.vendor_id.clone(),
             ordered_on: purchase.issue_date,
-            promised_on: promised,
+            // The planner of an overdue purchase knows only the start date.
+            promised_on: purchase.receipt_date,
             arrives_on: arrival,
         };
         self.waits.purchases.insert(id, record);
@@ -1484,7 +1486,9 @@ impl<'a, P: Planner> Engine<'a, P> {
             self.wake(trip.dispatch_at, check);
             return Ok(());
         }
-        let (planned_at, transit_days) = (row.dispatch_at, row.transit_days);
+        // The departure of the last schedule already waits for late goods.
+        let planned_at = self.clock.midnight(plan.release_date);
+        let transit_days = row.transit_days;
         let needs = self.world.assignments().of_transfer(id);
         let goods = self.waits.take(&self.world, &needs)?;
         self.observer.dispatch(&mut self.world, id, trip)?;
@@ -1535,7 +1539,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             transit_days: None,
             goods: None,
             departed_at: row.dispatched_at,
-            promised_at: expected,
+            promised_at: row.first_promised_at,
             arrives_at: arrival,
         };
         self.waits.transfers.insert(id, record);

@@ -779,7 +779,7 @@ Units in stock have no origin. For the records, the units of an item stay in the
 Limits of the records:
 
 - Units in stock can belong to another need. A later plan can give them to this one. The record then has the time at which they came, and the rest of the wait counts for the station.
-- Without a release ahead, each plan makes new lots. The first lot of an item that can start at once gets the time of the lot that waited longest in the plan before. So with several lots of one item, two of them can exchange their times.
+- Without a release ahead, each plan makes new lots. The first lot of an item that can start at once gets the time of the lot that waited longest in the plan before. So with several lots of one item, two of them can exchange their times. The same rule applies to a lot that becomes real because it runs without lost units.
 
 ## 9. Values and costs
 
@@ -971,6 +971,8 @@ For each late or open sales line of the counted days, the run goes back from the
 | Goods processing | None | | |
 
 - The way ends at a purchase, at stock from the start of the run, at a transfer that waited for its planned departure and at work that waited for its release.
+  The planned departure is the release date of the order. The departure in a schedule can be later, because the schedule waits for late goods. If the goods came on or after the planned departure, the way goes on with them.
+- If an order was overdue at the start, its first promised date is before the start. Its extra time counts from this date.
 - After a wait for a station, the way goes on with the reason why the work was not ready before.
 - Rest = late days - sum of the extra times, but not below 0. If the goods were there and no plan gave them to the sale, this time comes first in the rest. It is `started_too_late` on the sold item.
   Then each lot that MRP moved because of missing hours takes its moved days as `no_free_hours` on the first work center without free hours. What is left is `started_too_late` on the item of the first order.
@@ -979,6 +981,7 @@ For each late or open sales line of the counted days, the run goes back from the
 - The extra times share the other late days in proportion. A delivery that is 5 days late for a sale that is 3 days late has 3 days.
 - **The booked days of a line are always its late days.** The run counts them in whole millionths of a day, so the sums have no rounding error.
 - For open work, the time of the steps that did not start is in the rest.
+- Without a release ahead, a lot is a real order only from its start on. If such a lot has its parts at the end of the trial and waits for its station, this wait is a step too. The step has the number of the planned order.
 
 This shows only the last thing that blocked. After its correction another one can appear. Only a new run with the correction is a proof.
 

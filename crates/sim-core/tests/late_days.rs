@@ -5,6 +5,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use common::random_plant::{all_events, all_variants, plant, whole_plant, with_capacity};
 use common::{HOUR, Options, PlantBuilder, Run, hour, step, units};
@@ -18,7 +19,7 @@ use sim_core::matrix::matrix;
 use sim_core::random::Trial;
 use sim_core::runner::{NoRunWatch, run};
 use sim_core::settings::{Events, LateVariant, Range};
-use sim_core::world::Opening;
+use sim_core::world::{Opening, Transfer};
 
 const ALL_DAY: &[(i64, i64)] = &[(0, DAY_S)];
 const DAY: u64 = 1_000_000;
@@ -254,6 +255,144 @@ fn a_late_transfer_belongs_to_its_item_and_origin() {
     assert_eq!((key.reason, *micros), (LateReason::LateTransfer, 3 * DAY));
     assert_eq!(key.origin_site_location_id, Some(origin));
     assert_eq!((booked.len(), &key.item_id), (1, &Some(p.item_id)));
+}
+
+#[test]
+fn a_transfer_that_waits_for_late_goods_is_not_the_first_order() {
+    let events = late_purchases(3);
+    let mut b = PlantBuilder::new(60);
+    let p = b.item("P");
+    let origin = b.site(&[], 0);
+    let there = b.catalog.item_at("P", &origin);
+    b.catalog.transfer(&p, &origin, 2);
+    b.catalog.buy(&there, 9);
+    // The plan of day 1 knows that the goods come on day 4, so the schedule sends them then.
+    let run = b
+        .build(Opening {
+            purchases: vec![purchase("1", &there, 1, 1)],
+            sales: vec![sale("1", &p, 1, 3)],
+            ..Opening::default()
+        })
+        .run(&Options {
+            events: Some(&events),
+            ..Options::default()
+        });
+    let line = of(&run, "1");
+    assert_eq!((line.late_days, line.shipped_at), (2, Some(hour(6, 0))));
+    assert_eq!(
+        reasons(line),
+        [(LateReason::LateDelivery, "P".into(), 2 * DAY)]
+    );
+    let booked = line.booked();
+    let key = booked.keys().next().unwrap();
+    assert_eq!(key.site_location_id, Some(origin));
+    let steps: Vec<_> = line.steps.iter().map(|row| row.step).collect();
+    assert_eq!(steps, [StepType::Purchase, StepType::Transfer]);
+}
+
+/// The work takes two days and one hour, so the sale of day 0 is 2 days late. The goods were
+/// due 4 days before the start.
+#[test]
+fn an_order_that_was_overdue_at_the_start_keeps_its_first_promised_date() {
+    let before = date(0) - chrono::Days::new(4);
+    for (reason, item) in [
+        (LateReason::LateDelivery, "P"),
+        (LateReason::LateTransfer, "P"),
+    ] {
+        let mut b = PlantBuilder::new(60);
+        let [a, p] = ["A", "P"].map(|name| b.item(name));
+        b.station("M1", &a.site_location_id, ALL_DAY, &[]);
+        b.make(
+            &a,
+            0,
+            vec![step(10, "M1", 0, 49 * 3_600)],
+            &[(&p, units(1), 0)],
+        );
+        b.catalog.buy(&p, 9);
+        let mut opening = Opening {
+            sales: vec![sale("1", &a, 1, 0)],
+            ..Opening::default()
+        };
+        if reason == LateReason::LateDelivery {
+            let mut row = purchase("1", &p, 1, 0);
+            row.receipt_date = before;
+            opening.purchases.push(row);
+        } else {
+            let row = Transfer {
+                count: 0,
+                item_source_id: ExtKey("lane".into()),
+                origin_site_location_id: ExtKey("origin".into()),
+                node: Arc::new(p),
+                quantity: units(1),
+                dispatched_at: SchedTime(0),
+                first_promised_at: SchedTime(-4 * DAY_S),
+                promised_arrival_at: SchedTime(0),
+                arrival_at: SchedTime(0),
+                value: Decimal::ZERO,
+            };
+            opening.transfers.push(("1".into(), row));
+        }
+        let run = b.build(opening).run(&Options::default());
+        let line = of(&run, "1");
+        assert_eq!((line.late_days, line.shipped_at), (2, Some(hour(2, 1))));
+        assert_eq!(reasons(line), [(reason, item.into(), 2 * DAY)]);
+        let first = &line.steps[0];
+        assert_eq!(
+            (first.normal_end_at, first.end_at),
+            (Some(SchedTime(-4 * DAY_S)), hour(0, 0))
+        );
+    }
+}
+
+/// Without a release ahead, a lot is a real order only from its start on.
+#[test]
+fn a_lot_that_still_waits_for_its_station_has_the_days_at_the_station() {
+    for (purchases, expected) in [
+        (vec![], vec![(LateReason::StationWait, 2 * DAY)]),
+        // The goods are 1 day late, and then the lot waits 3 days.
+        (
+            vec![1],
+            vec![
+                (LateReason::LateDelivery, DAY / 2),
+                (LateReason::StationWait, DAY + DAY / 2),
+            ],
+        ),
+    ] {
+        let events = late_purchases(1);
+        let mut b = PlantBuilder::new(60);
+        let [a, c, p] = ["A", "C", "P"].map(|name| b.item(name));
+        b.station("M1", &a.site_location_id, ALL_DAY, &[]);
+        let work = || vec![step(10, "M1", 0, 120 * 3_600)];
+        b.make(&a, 2, work(), &[]);
+        let parts = [(&p, units(1), 0)];
+        b.make(
+            &c,
+            2,
+            work(),
+            if purchases.is_empty() { &[] } else { &parts },
+        );
+        b.catalog.buy(&p, 9);
+        let purchases = purchases.iter().map(|day| purchase("1", &p, 1, *day));
+        let run = b
+            .build(Opening {
+                purchases: purchases.collect(),
+                sales: vec![sale("1", &a, 1, 2), sale("2", &c, 1, 2)],
+                ..Opening::default()
+            })
+            .run(&Options {
+                days: 5,
+                events: Some(&events),
+                ..Options::default()
+            });
+        let line = of(&run, "2");
+        assert_eq!((line.late_days, line.shipped_at), (2, None));
+        let found = line.booked().into_iter();
+        let found: Vec<_> = found.map(|(key, days)| (key.reason, days)).collect();
+        assert_eq!(found, expected);
+        let wait = line.steps.last().unwrap();
+        assert_eq!((wait.step, wait.end_at), (StepType::Wait, hour(5, 0)));
+        assert!(wait.operation.is_some());
+    }
 }
 
 // Test 10.

@@ -170,6 +170,9 @@ pub struct Transfer {
     pub quantity: Decimal,
     /// Time of the departure.
     pub dispatched_at: SchedTime,
+    /// First promised arrival, also if it is before the start. It never changes, and the late
+    /// days of the sales use it.
+    pub first_promised_at: SchedTime,
     /// Arrival that the planner knows, before goods processing.
     pub promised_arrival_at: SchedTime,
     /// Real arrival, or the end of the clock if it is later. The planner must
@@ -1131,6 +1134,7 @@ impl World {
                 node: row.node,
                 quantity: row.quantity,
                 dispatched_at: trip.dispatch_at,
+                first_promised_at: trip.arrival_at,
                 promised_arrival_at: trip.arrival_at,
                 arrival_at: trip.arrival_at,
                 value: total,
