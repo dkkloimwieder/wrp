@@ -269,12 +269,73 @@ fn equal_parents_with_one_part_in_stock() -> Result<(), Box<dyn std::error::Erro
                 moved.push((i, diff.scheduled));
             }
         }
-        // Reproduce the stage 1 stop. The release changes a purchase but no material date.
-        if mode == Netting::Present {
-            assert!(moved.is_empty());
-        } else {
-            assert_eq!(moved, [(3, 1)]);
-        }
+        assert!(moved.is_empty());
+        assert!(changes.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn three_equal_lots_over_two_levels() -> Result<(), Box<dyn std::error::Error>> {
+    let mut p = PlantSpec::new("three", 16);
+    p.station("bench", "main");
+    p.station("mill", "main");
+    p.buy("steel", "main", 1);
+    p.goods[0].stock = 1;
+    p.make("motor", "main", 1, &[("mill", 8)], &[("steel", 2, 0)]);
+    p.make("pump", "main", 1, &[("bench", 8)], &[("motor", 1, 0)]);
+    p.sale("pump", 3, 13);
+    let mut input = p.inputs()?;
+    input.inputs.snapshot.netting = Netting::MrpDates {
+        combine_start: CombineStart::Fixed,
+    };
+    input.inputs.snapshot.sources[0].max_order_qty = Some(Decimal::TWO);
+    input.settings.policies[0].release_days = Some(7);
+    let run = follow(&input, &p.sale_names())?;
+    let r = plan(&run.inputs[0])?;
+    for source in &run.inputs[0].sources[1..] {
+        let starts: Vec<_> = r
+            .planned_orders
+            .iter()
+            .filter(|o| o.item_source_id == source.id)
+            .map(|o| o.release_date)
+            .collect();
+        assert_eq!(starts.len(), 3);
+        assert!(starts.is_sorted(), "{starts:?}");
+    }
+    assert!(all_changes(&run.days).is_empty());
+    Ok(())
+}
+
+// January dates from the two steel pools. The existing order can arrive
+// earlier but has a later material date than the first need.
+#[test]
+fn plants_16_and_21_keep_the_earlier_purchase() -> Result<(), mrp_core::PlanError> {
+    use mrp_core::{
+        MrpDates,
+        fixture::{SnapshotBuilder, day},
+    };
+    for (today, lead, early, qty, later, open, arrival) in
+        [(11, 2, 14, 8, 15, 12, 12), (9, 3, 12, 6, 13, 18, 11)]
+    {
+        let mut b = SnapshotBuilder::default();
+        let x = b.item("steel");
+        b.buy(&x, lead);
+        b.sale(&x, qty, early - today);
+        b.sale(&x, open, later - today);
+        b.po(&x, open, arrival - today);
+        let mut s = b.build();
+        s.netting = Netting::MrpDates {
+            combine_start: CombineStart::Fixed,
+        };
+        s.supplies[0].mrp_dates = Some(MrpDates {
+            start: day(later - today - i32::try_from(lead).unwrap_or_default()),
+            due: day(later - today),
+        });
+        let r = plan(&s)?;
+        assert_eq!(r.planned_orders.len(), 1);
+        assert_eq!(r.planned_orders[0].quantity, Decimal::from(qty));
+        assert_eq!(r.planned_orders[0].mrp_due_date, Some(day(early - today)));
     }
     Ok(())
 }

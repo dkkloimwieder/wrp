@@ -77,7 +77,8 @@ fn plant(seed: u64) -> Test<(PlantSpec, PlantInputs, [usize; 6])> {
     }
     let safety = draw(2) == 1;
     if safety {
-        let i = usize::try_from(draw(u32::try_from(s.policies.len())?))?;
+        // Avoid a day-zero production order before its inputs can arrive.
+        let i = usize::try_from(draw(2))?;
         s.policies[i].safety_stock_qty = (1 + draw(3)).into();
     }
     let minimum = draw(2) == 1;
@@ -179,7 +180,6 @@ pub(super) fn late_work(run: &sim_core::fixture::follow::Followed) -> bool {
 }
 
 #[test]
-#[ignore = "stage 1 stop: run this 8000-plan proof explicitly in release mode"]
 fn two_hundred_plants() -> Test {
     let mut totals = [0; 6];
     let mut failures = 0;
@@ -234,7 +234,19 @@ fn two_hundred_plants() -> Test {
                 previous = Some((s, r));
                 plans += 1;
             }
-            if !late {
+            if late {
+                let changes = all_changes(&run.days);
+                if differences > 0 || !changes.is_empty() {
+                    println!(
+                        "LATE {anchor:?} {seed} mrp={material} scheduled={} changes={} {detail}",
+                        differences - material,
+                        changes.len()
+                    );
+                    for c in changes {
+                        println!("{c}");
+                    }
+                }
+            } else {
                 let changes = all_changes(&run.days);
                 if differences > 0 || !changes.is_empty() {
                     changed += 1;
