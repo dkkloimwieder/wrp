@@ -290,6 +290,8 @@ impl Job {
 /// One operation of a job.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobOperation {
+    /// Original local date of a slot imported at the start of the trial.
+    pub published_start: Option<NaiveDate>,
     /// Start in the current schedule. Absent if the schedule has no place for it.
     pub scheduled_start_at: Option<SchedTime>,
     /// End in the current schedule. A running operation keeps the end known at the last schedule.
@@ -485,6 +487,7 @@ impl World {
         for job in self.jobs.values_mut() {
             job.mrp_dates = None;
             for op in &mut job.operations {
+                op.published_start = None;
                 op.scheduled_start_at = None;
                 op.scheduled_end_at = None;
             }
@@ -863,6 +866,7 @@ impl World {
         for operation in self.jobs.values_mut().flat_map(|job| &mut job.operations) {
             match &operation.status {
                 OperationStatus::Waiting => {
+                    operation.published_start = None;
                     operation.scheduled_start_at = None;
                     operation.scheduled_end_at = None;
                 }

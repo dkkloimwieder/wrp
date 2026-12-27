@@ -662,9 +662,14 @@ impl<'a> PlanInput<'a> {
                 .clone()
                 .all(|op| op.scheduled_start_at.is_some() && op.scheduled_end_at.is_some())
                 && let Some(start) = open.clone().filter_map(|op| op.scheduled_start_at).min()
-                && let Some(end) = open.filter_map(|op| op.scheduled_end_at).max()
+                && let Some(end) = open.clone().filter_map(|op| op.scheduled_end_at).max()
             {
-                row.start_date = Some(self.date_at(start)?);
+                let start = self.date_at(start)?;
+                row.start_date = Some(
+                    open.filter_map(|op| op.published_start)
+                        .min()
+                        .map_or(start, |date| date.min(start)),
+                );
                 row.revised_eta_date = Some(self.date_at(end)?.max(today));
             }
         }

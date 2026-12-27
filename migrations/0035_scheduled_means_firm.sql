@@ -18,3 +18,8 @@ ALTER TABLE mrp_run
 ALTER TABLE sched_run
     ADD COLUMN firm_window_days integer CHECK (firm_window_days >= 0),
     ADD COLUMN firmed_orders integer CHECK (firmed_orders >= 0);
+
+-- Work orders can have different progress at each operation. Keep the
+-- quantity used to size this slot, in the operation's unit.
+ALTER TABLE sched_operation_schedule
+    ADD COLUMN remaining_qty numeric CHECK (remaining_qty >= 0 AND remaining_qty < 'Infinity');

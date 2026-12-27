@@ -12,6 +12,8 @@ use uuid::Uuid;
 /// A published operation of an open job.
 #[derive(Debug)]
 pub struct PublishedOperation {
+    /// Local date of the published start.
+    pub start_date: NaiveDate,
     /// Start of the slot.
     pub start: DateTime<Utc>,
     /// End of the slot.
@@ -80,6 +82,7 @@ pub(super) async fn load(
                 .or_default()
                 .entry(line)
                 .or_insert_with(|| PublishedOperation {
+                    start_date: start,
                     start: from,
                     end: to,
                     days: BTreeMap::new(),

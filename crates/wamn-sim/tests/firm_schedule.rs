@@ -597,12 +597,7 @@ async fn moved(pool: &PgPool, run: Uuid, old: Uuid, quiet: bool) -> TestResult<i
 async fn yesterday_scheduled_four_hours_of_open_work(pool: PgPool) -> TestResult {
     let spec = sim_core::fixture::plant::short_job();
     let mut shop = Shop::new(&pool, &spec).await?;
-    shop.plan(date(0)).await?;
-    shop.schedule(date(0)).await?;
-    let firm: Uuid = sqlx::query_scalar("SELECT id FROM mrp_firm_planned_order")
-        .fetch_one(&pool)
-        .await?;
-    wamn_mrp::convert_firm_planned_order(&pool, firm).await?;
+    publish_job(&mut shop, &pool).await?;
     let mut partial = shop
         .mrp_options(date(3), wamn_mrp::RunType::Authoritative)
         .extract;
@@ -613,5 +608,75 @@ async fn yesterday_scheduled_four_hours_of_open_work(pool: PgPool) -> TestResult
     let s = wamn_mrp::extract(&pool, &options.extract).await?.snapshot;
     assert_eq!(s.supplies[0].start_date, Some(date(3)));
     sim_core::fixture::plant::check_open_job(&s)?;
+    let mut settings = spec.settings();
+    settings.start_date = date(4);
+    settings.policies[0].released_work_dates =
+        Some(sim_core::settings::ReleasedWorkDates::Schedule);
+    wamn_sim::start_run(&pool, settings.into())
+        .await?
+        .complete(|_| {})
+        .await?;
+    Ok(())
+}
+
+async fn publish_job(shop: &mut Shop<'_>, pool: &PgPool) -> TestResult {
+    shop.plan(date(0)).await?;
+    shop.schedule(date(0)).await?;
+    let firm: Uuid = sqlx::query_scalar("SELECT id FROM mrp_firm_planned_order")
+        .fetch_one(pool)
+        .await?;
+    wamn_mrp::convert_firm_planned_order(pool, firm).await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn running_slot_counts_only_future_seconds(pool: PgPool) -> TestResult {
+    let mut spec = sim_core::fixture::plant::short_job();
+    spec.shift = (8, 16);
+    let mut shop = Shop::new(&pool, &spec).await?;
+    publish_job(&mut shop, &pool).await?;
+    let (job, line, start): (Uuid, i32, Time) = sqlx::query_as(
+        "SELECT w.work_order_id, w.line_number, s.scheduled_start_at
+         FROM work_order_operation w CROSS JOIN sched_operation_schedule s",
+    )
+    .fetch_one(&pool)
+    .await?;
+    shop.start(job, line, start).await?;
+    let mut options = shop
+        .mrp_options(date(3), wamn_mrp::RunType::Authoritative)
+        .extract;
+    options.snapshot_at = start + TimeDelta::hours(2);
+    let s = wamn_mrp::extract(&pool, &options).await?.snapshot;
+    assert_eq!(mrp_core::plan(&s)?.capacity_loads[0].existing_s, 7200);
+    options.snapshot_at = at(date(4));
+    sim_core::fixture::plant::check_open_job(&wamn_mrp::extract(&pool, &options).await?.snapshot)?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn published_slot_already_excludes_prior_progress(pool: PgPool) -> TestResult {
+    let mut spec = sim_core::fixture::plant::PlantSpec::new("progress", 8);
+    spec.station("machine", "main");
+    spec.make("pump", "main", 8, &[("machine", 8)], &[]);
+    spec.sale("pump", 8, 4);
+    let mut shop = Shop::new(&pool, &spec).await?;
+    publish_job(&mut shop, &pool).await?;
+    sqlx::query("UPDATE work_order SET built_quantity=4")
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE sales_order_line SET ordered_quantity=4")
+        .execute(&pool)
+        .await?;
+    shop.run_commands(date(1)).await?;
+    let options = shop
+        .mrp_options(date(4), wamn_mrp::RunType::Authoritative)
+        .extract;
+    let s = wamn_mrp::extract(&pool, &options).await?.snapshot;
+    assert_eq!(mrp_core::plan(&s)?.capacity_loads[0].existing_s, 14400);
+    sqlx::query("UPDATE work_order SET built_quantity=6")
+        .execute(&pool)
+        .await?;
+    let s = wamn_mrp::extract(&pool, &options).await?.snapshot;
+    assert_eq!(mrp_core::plan(&s)?.capacity_loads[0].existing_s, 7200);
     Ok(())
 }

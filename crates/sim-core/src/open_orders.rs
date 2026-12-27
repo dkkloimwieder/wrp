@@ -46,6 +46,8 @@ pub struct WorkProgress {
 /// The slot of an operation at the start of a simulation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedSlot {
+    /// Local start date, even before the trial clock.
+    pub start_date: NaiveDate,
     /// Start relative to the start of the trial.
     pub start: SchedTime,
     /// Finish in the same clock.
@@ -501,6 +503,7 @@ impl<'a> Loader<'a> {
             let slot = order.scheduled.get(&step.line_number);
             operations.push(JobOperation {
                 scrapped: Decimal::ZERO,
+                published_start: slot.map(|s| s.start_date),
                 scheduled_start_at: slot.map(|s| s.start),
                 scheduled_end_at: slot.map(|s| s.end),
                 scheduled: slot.map(|s| s.days.clone()).unwrap_or_default(),

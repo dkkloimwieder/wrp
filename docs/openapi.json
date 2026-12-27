@@ -6603,7 +6603,7 @@
                   ]
                 },
                 "released_work_dates": {
-                  "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default schedule.",
+                  "description": "MRP uses the dates and hours at release (planned) or from the last schedule (schedule, the default). With schedule, the published start stays visible. The finish is no earlier than today. MRP books overdue open hours today and counts only the remaining part of a running slot.",
                   "enum": [
                     "planned",
                     "schedule",
@@ -8726,7 +8726,7 @@
                   ]
                 },
                 "released_work_dates": {
-                  "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default schedule.",
+                  "description": "MRP uses the dates and hours at release (planned) or from the last schedule (schedule, the default). With schedule, the published start stays visible. The finish is no earlier than today. MRP books overdue open hours today and counts only the remaining part of a running slot.",
                   "enum": [
                     "planned",
                     "schedule",
@@ -17446,6 +17446,13 @@
           "line_number": {
             "type": "integer"
           },
+          "remaining_qty": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "run_s": {
             "type": "integer"
           },
@@ -17500,6 +17507,7 @@
           "id",
           "late_s",
           "line_number",
+          "remaining_qty",
           "run_s",
           "sched_order_id",
           "sched_run_id",
@@ -37242,7 +37250,7 @@
                                 ]
                               },
                               "released_work_dates": {
-                                "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default schedule.",
+                                "description": "MRP uses the dates and hours at release (planned) or from the last schedule (schedule, the default). With schedule, the published start stays visible. The finish is no earlier than today. MRP books overdue open hours today and counts only the remaining part of a running slot.",
                                 "enum": [
                                   "planned",
                                   "schedule",
@@ -38093,7 +38101,7 @@
                                 ]
                               },
                               "released_work_dates": {
-                                "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default schedule.",
+                                "description": "MRP uses the dates and hours at release (planned) or from the last schedule (schedule, the default). With schedule, the published start stays visible. The finish is no earlier than today. MRP books overdue open hours today and counts only the remaining part of a running slot.",
                                 "enum": [
                                   "planned",
                                   "schedule",
@@ -41695,7 +41703,7 @@
                                 ]
                               },
                               "released_work_dates": {
-                                "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default schedule.",
+                                "description": "MRP uses the dates and hours at release (planned) or from the last schedule (schedule, the default). With schedule, the published start stays visible. The finish is no earlier than today. MRP books overdue open hours today and counts only the remaining part of a running slot.",
                                 "enum": [
                                   "planned",
                                   "schedule",
@@ -43009,7 +43017,7 @@
                                 ]
                               },
                               "released_work_dates": {
-                                "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default schedule.",
+                                "description": "MRP uses the dates and hours at release (planned) or from the last schedule (schedule, the default). With schedule, the published start stays visible. The finish is no earlier than today. MRP books overdue open hours today and counts only the remaining part of a running slot.",
                                 "enum": [
                                   "planned",
                                   "schedule",
@@ -47579,7 +47587,7 @@
                                 ]
                               },
                               "released_work_dates": {
-                                "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default schedule.",
+                                "description": "MRP uses the dates and hours at release (planned) or from the last schedule (schedule, the default). With schedule, the published start stays visible. The finish is no earlier than today. MRP books overdue open hours today and counts only the remaining part of a running slot.",
                                 "enum": [
                                   "planned",
                                   "schedule",
@@ -48430,7 +48438,7 @@
                                 ]
                               },
                               "released_work_dates": {
-                                "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default schedule.",
+                                "description": "MRP uses the dates and hours at release (planned) or from the last schedule (schedule, the default). With schedule, the published start stays visible. The finish is no earlier than today. MRP books overdue open hours today and counts only the remaining part of a running slot.",
                                 "enum": [
                                   "planned",
                                   "schedule",

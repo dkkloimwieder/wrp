@@ -274,8 +274,9 @@ fn published_slot(
     start_at: DateTime<Utc>,
 ) -> sim_core::open_orders::PublishedSlot {
     sim_core::open_orders::PublishedSlot {
+        start_date: slot.start_date,
         start: SchedTime((slot.start.max(start_at) - start_at).num_seconds()),
-        end: SchedTime((slot.end - start_at).num_seconds()),
+        end: SchedTime((slot.end.max(start_at) - start_at).num_seconds()),
         days: slot.days,
     }
 }
@@ -285,6 +286,7 @@ fn a_slot_crossing_midnight_keeps_its_finish() {
     let start = DateTime::UNIX_EPOCH;
     let slot = published_slot(
         wamn_mrp::extract::PublishedOperation {
+            start_date: (start - chrono::TimeDelta::days(1)).date_naive(),
             start: start - chrono::TimeDelta::hours(2),
             end: start + chrono::TimeDelta::hours(1),
             days: Default::default(),
@@ -292,6 +294,23 @@ fn a_slot_crossing_midnight_keeps_its_finish() {
         start,
     );
     assert_eq!((slot.start, slot.end), (SchedTime(0), SchedTime(3600)));
+}
+
+#[test]
+fn published_work_before_the_trial_has_a_valid_finish() {
+    let start = DateTime::UNIX_EPOCH;
+    let slot = published_slot(
+        wamn_mrp::extract::PublishedOperation {
+            start_date: (start - chrono::TimeDelta::days(1)).date_naive(),
+            start: start - chrono::TimeDelta::hours(18),
+            end: start - chrono::TimeDelta::hours(14),
+            days: std::collections::BTreeMap::from([(start.date_naive(), 14400)]),
+        },
+        start,
+    );
+    assert_eq!(slot.start_date.succ_opt(), Some(start.date_naive()));
+    assert_eq!(slot.end, SchedTime(0));
+    assert_eq!(slot.days[&start.date_naive()], 14400);
 }
 
 async fn read(

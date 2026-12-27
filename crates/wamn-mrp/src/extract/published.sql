@@ -9,18 +9,28 @@
 ), needed AS (
     SELECT j.*, j.job AS id, s.work_operation_id AS operation,
            s.bom_operation_id AS bom, s.work_center_id,
-           p.remaining / nullif(p.target_base - p.before_base, 0) AS share
+           p.remaining, p.target_base - p.before_base AS target, u.conversion_rate,
+           EXISTS (
+               SELECT FROM production_execution_operation e
+               JOIN production_execution h ON h.id=e.production_execution_id
+               WHERE e.work_order_operation_id=s.work_operation_id
+                 AND h.ended_at IS NULL AND e.ended_at IS NULL AND e.started_at <= $2
+           ) AS running
     FROM jobs j JOIN steps s ON s.work_order_id=j.job
     JOIN progress p USING (work_operation_id)
+    JOIN unit_of_measure u ON u.id=s.unit
     WHERE p.remaining > 0
     UNION ALL
-    SELECT j.*, f.id, b.id, b.id, b.work_center_id, 1
+    SELECT j.*, f.id, b.id, b.id, b.work_center_id, 1, 1, 1, false
     FROM jobs j JOIN mrp_firm_planned_order f ON f.id=j.firm_id
     JOIN bom_operation b ON b.bom_revision_id=f.bom_revision_id
     JOIN bom_operation_status st ON st.id=b.status_id
     WHERE f.status='firmed' AND st.code='active'
 ), placed AS (
-    SELECT n.id, n.operation, n.share, a.id AS slot, a.line_number, a.scheduled_start_at, a.scheduled_end_at,
+    SELECT n.id, n.operation,
+           least(1, n.remaining / nullif(coalesce(a.remaining_qty * n.conversion_rate, n.target), 0)) AS share,
+           n.running AND a.scheduled_end_at > $2 AS in_progress,
+           a.id AS slot, a.line_number, a.scheduled_start_at, a.scheduled_end_at,
            bool_and(a.id IS NOT NULL AND a.scheduled_start_at IS NOT NULL
                     AND a.scheduled_end_at IS NOT NULL) OVER (PARTITION BY n.id) AS complete
     FROM needed n LEFT JOIN sched_operation_schedule a
@@ -46,17 +56,19 @@
     -- Keep the latest seconds first. Open work from earlier days belongs to today.
     SELECT slot, greatest(d::date, ($2::timestamptz AT TIME ZONE $1)::date) AS day,
            sum(extract(epoch FROM least(upper(span),(d+interval '1 day') AT TIME ZONE $1)
-                                 - greatest(lower(span),d AT TIME ZONE $1)))::bigint AS seconds
-    FROM spans CROSS JOIN LATERAL generate_series(
+                                 - greatest(lower(span),d AT TIME ZONE $1,
+                                            CASE WHEN in_progress THEN $2 END)))::bigint AS seconds
+    FROM spans JOIN placed USING (slot) CROSS JOIN LATERAL generate_series(
         (lower(span) AT TIME ZONE $1)::date::timestamp,
         (upper(span) AT TIME ZONE $1)::date::timestamp,interval '1 day') d
+    WHERE NOT in_progress OR least(upper(span),(d+interval '1 day') AT TIME ZONE $1) > $2
     GROUP BY slot, day
 )
 SELECT id, operation, (scheduled_start_at AT TIME ZONE $1)::date,
        (greatest(scheduled_end_at, $2) AT TIME ZONE $1)::date, day,
-       least(seconds, greatest(0, round(sum(seconds) OVER (PARTITION BY slot) * share)
+       CASE WHEN in_progress THEN seconds ELSE least(seconds, greatest(0, round(sum(seconds) OVER (PARTITION BY slot) * share)
            - coalesce(sum(seconds) OVER
-           (PARTITION BY slot ORDER BY day DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0)))::bigint,
+           (PARTITION BY slot ORDER BY day DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0)))::bigint END,
        line_number, scheduled_start_at, scheduled_end_at
 FROM placed LEFT JOIN days USING (slot)
 WHERE complete

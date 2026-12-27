@@ -341,6 +341,7 @@ fn opening_work_keeps_the_published_slot() {
     orders.progress[1].scheduled.insert(
         20,
         sim_core::open_orders::PublishedSlot {
+            start_date: date(1),
             start: SchedTime(86400),
             end: SchedTime(90000),
             days: BTreeMap::from([(date(1), 3600)]),
