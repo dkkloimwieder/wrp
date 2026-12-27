@@ -81,6 +81,10 @@ impl ReleaseRule {
         self.release_days > 0 || lot.order_type != OrderType::Work
     }
 
+    pub(crate) fn starts_before_next_plan(&self, today: NaiveDate, lot: &PlannedLot) -> bool {
+        lot.order_type == OrderType::Work && lot.mrp_dates.start < after(today, self.replan_days)
+    }
+
     /// Finds the orders that become real between the plan of today and the next one.
     pub(crate) fn releases(
         &self,

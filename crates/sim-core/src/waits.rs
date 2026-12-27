@@ -327,6 +327,12 @@ impl Waits {
         }
     }
 
+    pub(crate) fn keep_time(&mut self, lot: PlannedOrderId, node: &Arc<PoolNodeKey>) {
+        if let Some(at) = self.overdue.get_mut(node).and_then(Vec::pop) {
+            self.allowed.insert(lot, (node.clone(), at));
+        }
+    }
+
     /// Returns since when a planned work order can start, if it is before the next schedule.
     pub(crate) fn allowed_since(&self, lot: PlannedOrderId) -> Option<SchedTime> {
         self.allowed.get(&lot).map(|(_, at)| *at)

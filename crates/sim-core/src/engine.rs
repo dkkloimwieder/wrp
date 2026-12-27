@@ -1107,6 +1107,7 @@ impl<'a, P: Planner> Engine<'a, P> {
                         PlanEvent::Replan(date) => {
                             self.take_plan(now, date)?;
                             self.release_orders(now, date)?;
+                            self.leave_out_losses(now, Some(date))?;
 
                             self.follow_schedule(now, date)?;
                         }
@@ -1289,14 +1290,35 @@ impl<'a, P: Planner> Engine<'a, P> {
     }
 
     // Lets the orders of the window run without the lost units that come too late for them.
-    fn leave_out_losses(&mut self, now: SchedTime) -> Result<(), SimError> {
+    fn leave_out_losses(
+        &mut self,
+        now: SchedTime,
+        plan: Option<NaiveDate>,
+    ) -> Result<(), SimError> {
         if !self.short_production {
             return Ok(());
         }
         for order in self.world.orders_behind_losses() {
-            if matches!(order, SupplyKey::Planned(_)) {
-                continue;
-            }
+            let order = match order {
+                // The lot becomes real now, because the schedule
+                // would let it wait for all its parts.
+                SupplyKey::Planned(id) => {
+                    let Some(date) = plan else {
+                        continue;
+                    };
+                    let lot = &self.world.lots()[&id];
+                    if !self.release.starts_before_next_plan(date, lot)
+                        || !self
+                            .world
+                            .can_start_short(id, &needs_of(self.planner, self.whole_items))?
+                    {
+                        continue;
+                    }
+                    self.waits.keep_time(id, &lot.node);
+                    SupplyKey::Job(self.create_job(now, id)?)
+                }
+                order => order,
+            };
             let effects = self
                 .world
                 .leave_out_losses(order, &needs_of(self.planner, self.whole_items))?;
@@ -1310,7 +1332,21 @@ impl<'a, P: Planner> Engine<'a, P> {
         let next = self.schedules.partition_point(|(at, _)| *at <= now);
         let end = (self.end_at, self.end_date);
         self.until = self.schedules.get(next).copied().unwrap_or(end);
-        let schedule = self.planner.schedule(date, now, &self.world)?;
+        let mut schedule = self.planner.schedule(date, now, &self.world)?;
+        let mut counts = BTreeMap::new();
+        for row in &schedule.operations {
+            if let WorkRef::Planned(id) = row.work {
+                *counts.entry(id).or_insert(0usize) += 1;
+            }
+        }
+        schedule.operations.retain(|row| match row.work {
+            WorkRef::Planned(id) => self
+                .world
+                .lots()
+                .get(&id)
+                .is_none_or(|lot| counts[&id] >= lot.operations),
+            WorkRef::Job(_) => true,
+        });
         self.wakes.clear();
         self.waiting.clear();
         self.overdue.clear();
@@ -1331,7 +1367,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         for id in jobs {
             self.create_job(now, id)?;
         }
-        self.leave_out_losses(now)?;
+        self.leave_out_losses(now, None)?;
         for (rank, id) in self.sales.iter().enumerate() {
             let sale = &self.world.sales()[id.0];
             if sale.order.need_date > self.until.1 {
@@ -1941,27 +1977,6 @@ impl<'a, P: Planner> Engine<'a, P> {
             }
             Some(at) => at,
             None => return Ok(false),
-        };
-        // At a zero window, even a short job becomes real only at its start.
-        let work = if self.short_production
-            && let WorkRef::Planned(id) = work
-            && self
-                .world
-                .orders_behind_losses()
-                .contains(&SupplyKey::Planned(id))
-            && self
-                .world
-                .can_start_short(id, &needs_of(self.planner, self.whole_items))?
-        {
-            let job = self.create_job(now, id)?;
-            let effects = self.world.leave_out_losses(
-                SupplyKey::Job(job),
-                &needs_of(self.planner, self.whole_items),
-            )?;
-            self.follow_loss(now, effects)?;
-            WorkRef::Job(job)
-        } else {
-            work
         };
         if !self.has_parts(work, operation, check)? {
             return Ok(false);

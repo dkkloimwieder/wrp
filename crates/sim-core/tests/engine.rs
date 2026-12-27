@@ -726,6 +726,17 @@ fn row(item: &str, operation: usize, from: i64, to: i64) -> (String, usize, i64,
 }
 
 #[test]
+fn an_incomplete_schedule_leaves_the_lot_planned() {
+    let mut bench = Bench::default();
+    bench.lot(vec![
+        (work(4), Some("M1"), 0, 4),
+        (work(4), Some("M1"), 4, 8),
+    ]);
+    bench.schedule.operations.pop();
+    assert!(bench.run(None).created.is_empty());
+}
+
+#[test]
 fn an_early_end_lets_only_the_next_operation_start_early() {
     let mut bench = Bench::default();
     bench.lot(vec![(work(4), Some("M1"), 0, 4)]);

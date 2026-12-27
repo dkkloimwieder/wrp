@@ -1035,3 +1035,25 @@ fn the_start_splits_master_data_and_the_state_of_the_factory() {
     });
     refused(&|s| s.demands[1].demand = DemandRef::SalesOrderLineRelease(key("unknown")));
 }
+
+#[test]
+fn a_long_slot_reserves_more_than_the_nominal_hours() {
+    let (mut plant, _) = three_stations();
+    plant
+        .catalog
+        .capacity
+        .as_mut()
+        .unwrap()
+        .routes
+        .values_mut()
+        .next()
+        .unwrap()[0]
+        .setup_s = Decimal::ZERO;
+    let run = plant.run(&Options {
+        days: 12,
+        release_days: 14,
+        work_dates: ReleasedWorkDates::Schedule,
+        ..Options::default()
+    });
+    assert_eq!(booked(&run, 1)[&("M1".into(), date(7))], 6 * HOUR);
+}

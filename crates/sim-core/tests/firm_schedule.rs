@@ -368,13 +368,13 @@ fn d() {
                 .find(|o| {
                     o.node == r.nodes["steel"]
                         && o.wanted_date
-                            .zip(o.fixed_receipt_date)
+                            .zip(o.revised_eta_date.or(o.fixed_receipt_date))
                             .is_some_and(|(a, b)| (b - a).num_days() == 5)
                 })
                 .map(|o| (i, o))
         })
         .unwrap();
-    r.arrival(i, o, o.fixed_receipt_date.unwrap());
+    r.arrival(i, o, o.revised_eta_date.or(o.fixed_receipt_date).unwrap());
     r.check(Event::Late, 0, &[]);
 }
 #[test]

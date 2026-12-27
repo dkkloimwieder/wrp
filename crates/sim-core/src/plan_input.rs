@@ -62,6 +62,7 @@ impl<'a> PlanInput<'a> {
     ) -> Result<Self, SimError> {
         let days = factory.processing_days.iter();
         let mut snapshot = inputs.snapshot.clone();
+        snapshot.round_up_small_needs = true;
         if let Some(days) = policy.open_order_tolerance_days {
             snapshot.open_order_tolerance_days = days;
         }
@@ -532,10 +533,12 @@ impl<'a> PlanInput<'a> {
                 id.durable_key(),
                 &purchase.node,
                 purchase.quantity,
-                purchase.promised_date,
+                purchase.receipt_date,
                 self.processing_days(&purchase.node),
             )?;
             row.mrp_dates = purchase.mrp_dates;
+            row.revised_eta_date =
+                (purchase.promised_date != purchase.receipt_date).then_some(purchase.promised_date);
             row.received_qty = purchase.received_qty;
             row.wanted_date =
                 Some(purchase.first_date).filter(|date| *date < purchase.promised_date);

@@ -477,7 +477,9 @@ fn a_loss_reaches_the_planned_lots_of_each_level() {
     let [_, pump, gate] = &tower.items[..] else {
         unreachable!("three made items")
     };
-    for (release_days, start) in [(7, 11), (10, 8), (0, 17)] {
+    // The gate needs pumps on D17. With ten days ahead, the D24 slot
+    // enters the window on D15. The other lots start short on D17.
+    for (release_days, start) in [(7, 17), (10, 15), (0, 17)] {
         let run = tower.run(release_days);
         let gates = run.work(gate);
         println!("release {release_days}: {gates:?} {:?}", run.shipped(0));
@@ -505,7 +507,18 @@ fn a_loss_reaches_a_planned_lot_through_real_orders() {
         for item in &tower.items[1..] {
             assert_eq!(jobs(&run, item), [98, 2].map(units), "{name} {item:?}");
         }
-        assert_eq!(run.shipped(0), Some(hour(22, 0)), "{name}");
+        // The gate, frame, house and tower can start short at successive plans.
+        // With nine days ahead and plans every two days they release in pairs.
+        let start = match (replan_days, release_days) {
+            (1, _) | (2, 9) => None,
+            (2, _) => Some(24), // D18, 20, 22, 24
+            (3, _) => Some(27), // D18, 21, 24, 27
+            (4, _) => Some(28), // D16, 20, 24, 28
+            (7, _) => Some(35), // D14, 21, 28, 35
+            _ => unreachable!("known plan interval"),
+        };
+        let ship = start.map_or(hour(22, 0), |d| SchedTime(hour(d, 0).0 + 98 * 3600 / 25));
+        assert_eq!(run.shipped(0), Some(ship), "{name}");
         assert_eq!(canceled(&run), 0, "{name}");
     }
 }
@@ -513,7 +526,9 @@ fn a_loss_reaches_a_planned_lot_through_real_orders() {
 /// The other part of the pumps comes late too, for its own reason.
 #[test]
 fn an_order_above_keeps_its_units_if_all_its_parts_come_together() {
-    for (seals, gates) in [(22, &[98, 2][..]), (28, &[100]), (32, &[100])] {
+    // Replacement motors finish on D26 or D23. D33 first enters the
+    // seven or ten day window on D27 or D24, with all motors in stock.
+    for (seals, gates) in [(22, &[98, 2][..]), (33, &[100]), (34, &[100])] {
         let tower = tower(&["motor", "pump", "gate"], 18, Some(seals));
         for release_days in [7, 10] {
             let run = tower.run(release_days);
