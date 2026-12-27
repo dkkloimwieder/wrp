@@ -282,7 +282,8 @@ async fn an_open_purchase_without_a_source_and_a_unit_cost_can_start(pool: PgPoo
         .execute(&pool)
         .await?;
     let run = settings(14, &["one"]);
-    let mut document = json!({"start_date": run.start_date, "days": 14, "max_extra_days": 0});
+    let mut document =
+        json!({"start_date": run.start_date, "warm_up_days": 0, "days": 14, "max_extra_days": 0});
     document["policies"] = json!(run.policies);
     let answer = check_settings(&pool, &document).await?;
     assert!(answer.can_start, "{:?}", answer.errors);
