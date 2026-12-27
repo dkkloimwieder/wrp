@@ -249,6 +249,33 @@ impl<'a> PlanInput<'a> {
                 hard_inventory: BTreeMap::new(),
             })
             .collect();
+        // Small test plants can mark their opening units as one expiring lot.
+        // They issue these units first and consume them before the last usable day.
+        #[cfg(feature = "test-util")]
+        for opening in &self.inputs.snapshot.opening_stock {
+            let Some((id, lot)) = opening.expiring.first_key_value() else {
+                continue;
+            };
+            let balance = world.stock().balance(&opening.node);
+            let f = balance.flows();
+            let left = lot.free_qty - f.used - f.sent - f.shipped;
+            if left > Decimal::ZERO
+                && let Some(row) = self
+                    .snapshot
+                    .opening_stock
+                    .iter_mut()
+                    .find(|r| r.node == opening.node)
+            {
+                row.free_qty -= left;
+                row.expiring.insert(
+                    id.clone(),
+                    mrp_core::ExpiringStock {
+                        free_qty: left,
+                        ..*lot
+                    },
+                );
+            }
+        }
         self.snapshot.supplies = self.supplies(shop, today, now, world)?;
 
         self.ship(world);

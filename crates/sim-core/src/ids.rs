@@ -224,7 +224,9 @@ impl PegSupply {
     /// Reads the supply of a peg, or returns `None` for a type that the simulation never makes.
     pub fn from_ref(supply: &SupplyRef) -> Option<Self> {
         Some(Self::Order(match supply {
-            SupplyRef::AggregatedInventory(_) => return Some(Self::Stock),
+            SupplyRef::AggregatedInventory(_) | SupplyRef::LotInventory { .. } => {
+                return Some(Self::Stock);
+            }
             SupplyRef::Planned(id) => SupplyKey::Planned(*id),
             SupplyRef::External { supply_type, id } => match supply_type {
                 SupplyType::PurchaseOrderLine => SupplyKey::Purchase(PurchaseId::from_key(id)?),
