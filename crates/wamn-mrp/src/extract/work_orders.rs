@@ -415,7 +415,17 @@ impl Input {
 }
 
 #[derive(sqlx::FromRow)]
+struct Booking {
+    firm_id: Uuid,
+    job: Option<Uuid>,
+    bom_operation_id: Uuid,
+    work_center_id: Uuid,
+    days: Vec<(NaiveDate, i64)>,
+}
+
+#[derive(sqlx::FromRow)]
 struct Step {
+    bom_operation_id: Option<Uuid>,
     firm: bool,
     id: Uuid,
     subsidiary_id: Uuid,
@@ -424,7 +434,7 @@ struct Step {
     work_center_id: Option<Uuid>,
     number: String,
     bad_unit: bool,
-
+    target_base: Decimal,
     remaining: Decimal,
     needs_setup: bool,
     rated: bool,
@@ -444,6 +454,72 @@ impl Step {
     }
 }
 
+type BookedDays = BTreeMap<Uuid, BTreeMap<NaiveDate, i64>>;
+
+async fn load_bookings(
+    db: &mut PgConnection,
+    timezone: &str,
+    scope: Option<&BTreeSet<Uuid>>,
+    input: &mut CapacityInput,
+    hours: &mut super::WorkHours<'_>,
+    firms: &mut Vec<Uuid>,
+) -> Result<BTreeMap<Uuid, BookedDays>, Error> {
+    let mut converted = BTreeMap::<Uuid, BookedDays>::new();
+    let bookings = sqlx::query_as::<_, Booking>(include_str!("capacity_stored.sql"))
+        .bind(timezone)
+        .fetch_all(&mut *db)
+        .await?;
+    for rows in bookings.chunk_by(|a, b| a.firm_id == b.firm_id) {
+        let id = key(rows[0].job.unwrap_or(rows[0].firm_id));
+        if hours.schedule.contains_key(&id) {
+            continue;
+        }
+        // Converted jobs are selected below by their outstanding steps.
+        if rows[0].job.is_none()
+            && let Some(centers) = scope
+            && !rows.iter().any(|s| centers.contains(&s.work_center_id))
+        {
+            continue;
+        }
+        // Even closed steps must agree with the original dates.
+        if rows[0].job.is_some()
+            && rows.windows(2).any(|pair| {
+                pair[0]
+                    .days
+                    .last()
+                    .zip(pair[1].days.first())
+                    .is_some_and(|(end, start)| end.0 > start.0)
+            })
+        {
+            continue;
+        }
+        if rows[0].job.is_none() {
+            firms.push(rows[0].firm_id);
+        }
+        for booking in rows {
+            let days = booking.days.iter().copied().collect();
+            if let Some(job) = booking.job {
+                converted
+                    .entry(job)
+                    .or_default()
+                    .insert(booking.bom_operation_id, days);
+            } else {
+                let op = StoredOperation {
+                    work_center_id: key(booking.work_center_id),
+                    days,
+                };
+                if let Some(work) = &mut hours.stored {
+                    work.entry(id.clone())
+                        .or_default()
+                        .insert(key(booking.bom_operation_id), op.clone());
+                }
+                input.stored_operations.push(op);
+            }
+        }
+    }
+    Ok(converted)
+}
+
 // Keep progress separate from the receipt and material calculations. The
 // scheduler omits running steps, but their remaining time still occupies MRP
 // capacity. A job can have work even when it supplies no more stock.
@@ -451,7 +527,7 @@ pub(super) async fn load_capacity(
     db: &mut PgConnection,
     options: &ExtractOptions,
     timezone: &str,
-    schedule: &super::published::Schedule,
+    mut hours: super::WorkHours<'_>,
     mut route_centers: BTreeSet<Uuid>,
     input: &mut CapacityInput,
     mut faults: Option<&mut Vec<super::CatalogFault>>,
@@ -477,6 +553,9 @@ pub(super) async fn load_capacity(
         return Ok((0, calendars.map(|ids| ids.into_iter().collect())));
     }
 
+    let mut firms = Vec::new();
+    let mut converted =
+        load_bookings(db, timezone, scope.as_ref(), input, &mut hours, &mut firms).await?;
     let steps = sqlx::query_as::<_, Step>(concat!(
         include_str!("capacity_steps.sql"),
         include_str!("operation_progress.sql"),
@@ -484,6 +563,7 @@ pub(super) async fn load_capacity(
     ))
     .bind(timezone)
     .bind(options.snapshot_at)
+    .bind(firms)
     .fetch_all(db)
     .await?;
 
@@ -509,7 +589,7 @@ pub(super) async fn load_capacity(
                 "incompatible quantity unit",
             ));
         }
-        if let Some(place) = schedule.get(&key(first.id)) {
+        if let Some(place) = hours.schedule.get(&key(first.id)) {
             for step in rows {
                 let (Some(center), Some(op)) = (step.work_center_id, step.operation_id) else {
                     continue;
@@ -528,12 +608,34 @@ pub(super) async fn load_capacity(
             missing += 1;
             return Ok(());
         };
+        let mut stored = if first.firm {
+            None
+        } else {
+            converted.remove(&first.id)
+        };
         let mut operations = Vec::new();
+        let mut days = Vec::new();
         for step in rows {
             let (Some(center), Some(operation)) = (step.work_center_id, step.operation_id) else {
                 unreachable!("a rated operation has an identity and work center");
             };
             let mut timing = step.timing(center, operation)?;
+            if let Some(bookings) = &mut stored {
+                let mut booked = bookings
+                    .remove(&step.bom_operation_id.unwrap_or(operation))
+                    .unwrap_or_default();
+                let total = booked
+                    .values()
+                    .try_fold(0_i64, |a, b| a.checked_add(*b))
+                    .ok_or_else(|| {
+                        error::invalid_duration(&step.number, center, "duration out of range")
+                    })?;
+                // Compare the full duration before removing setup or progress.
+                if timing.required_s(step.target_base)? != total {
+                    booked.clear();
+                }
+                days.push(booked);
+            }
             if !step.needs_setup {
                 timing.setup_s = Decimal::ZERO;
             }
@@ -549,8 +651,25 @@ pub(super) async fn load_capacity(
             receipt_date,
             operations,
         };
-        input.existing_orders.push(order);
-        if let Some(ids) = &mut calendars {
+        let before = input.existing_orders.len();
+        if stored.is_some() {
+            let start = input.stored_operations.len();
+            input.add_started_order(order, days);
+            if let Some(work) = &mut hours.stored {
+                for (step, op) in rows.iter().zip(&input.stored_operations[start..]) {
+                    if let Some(bom) = step.bom_operation_id {
+                        work.entry(key(first.id))
+                            .or_default()
+                            .insert(key(bom), op.clone());
+                    }
+                }
+            }
+        } else {
+            input.existing_orders.push(order);
+        }
+        if let Some(ids) = &mut calendars
+            && input.existing_orders.len() > before
+        {
             ids.extend(rows.iter().filter_map(|s| s.work_center_id));
         }
         Ok(())

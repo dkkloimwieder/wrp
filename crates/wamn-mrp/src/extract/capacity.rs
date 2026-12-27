@@ -123,14 +123,14 @@ pub(super) async fn load(
     horizon: NaiveDate,
     route_centers: BTreeSet<Uuid>,
     warnings: &mut Vec<String>,
-    schedule: &super::published::Schedule,
+    hours: super::WorkHours<'_>,
 ) -> Result<(CapacityInput, usize), Error> {
     let mut input = CapacityInput::default();
     let (missing, centers) = work_orders::load_capacity(
         db,
         options,
         timezone,
-        schedule,
+        hours,
         route_centers,
         &mut input,
         None,

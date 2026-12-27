@@ -336,15 +336,18 @@ impl<'a> PlanInput<'a> {
                     route.len()
                 )));
             }
-            if job.booked.is_none()
-                && (self.work_dates == ReleasedWorkDates::Planned
-                    || job.operations.iter().all(|op| {
-                        op.scheduled.is_empty() && !matches!(op.status, OperationStatus::Running(_))
-                    }))
-            {
-                capacity
-                    .existing_orders
-                    .push(existing_order(*id, job, route, now)?);
+            let use_dates = match self.work_dates {
+                ReleasedWorkDates::Planned => job.booked.is_none(),
+                ReleasedWorkDates::Schedule => job.operations.iter().any(|op| {
+                    matches!(op.status, OperationStatus::Waiting) && op.scheduled_start_at.is_none()
+                }),
+            };
+            if use_dates {
+                // Progress consumes the earliest booked seconds first. Missing or
+                // insufficient bookings fall back to the job's own receipt date.
+                let mut days = Vec::new();
+                let order = existing_order(*id, job, route, now, &mut days)?;
+                capacity.add_started_order(order, days);
                 continue;
             }
             let mut rows = Vec::with_capacity(route.len());
@@ -360,7 +363,7 @@ impl<'a> PlanInput<'a> {
                     ReleasedWorkDates::Planned => (open_s, Cow::Borrowed(booked)),
                     ReleasedWorkDates::Schedule => {
                         let clock = &self.factory.clock;
-                        let days = scheduled_days(clock, operation, booked, now, open_s)?;
+                        let days = scheduled_days(clock, operation, now, open_s)?;
                         // A station can finish the job in fewer hours than MRP planned.
                         (open_s.min(days.values().sum()), Cow::Owned(days))
                     }
@@ -764,11 +767,10 @@ fn open_s(
     })
 }
 
-// Days of one operation in the last schedule. An operation without a place keeps its booked days.
+// Days of one operation in the last schedule.
 fn scheduled_days(
     clock: &SimClock,
     operation: &JobOperation,
-    booked: &BTreeMap<NaiveDate, i64>,
     now: SchedTime,
     open_s: i64,
 ) -> Result<BTreeMap<NaiveDate, i64>, SimError> {
@@ -786,7 +788,6 @@ fn scheduled_days(
             }
             days
         }
-        OperationStatus::Waiting if operation.scheduled.is_empty() => booked.clone(),
         OperationStatus::Waiting => {
             let today = clock.date_at(now)?;
             let mut past = operation.scheduled.clone();
@@ -800,26 +801,31 @@ fn scheduled_days(
     })
 }
 
-// Work of a job that MRP planned without hours, or that was open at the start. MRP places it.
+// Unscheduled work and its booked days in the same operation order.
 fn existing_order(
     id: JobId,
     job: &Job,
     route: &[CapacityOperation],
     now: SchedTime,
+    days: &mut Vec<BTreeMap<NaiveDate, i64>>,
 ) -> Result<ExistingOrder, SimError> {
     let mut operations = Vec::new();
-    for (operation, step) in job.operations.iter().zip(route) {
+    for (index, (operation, step)) in job.operations.iter().zip(route).enumerate() {
         let remaining_s = open_s(operation, step, operation.open_units(job.units()), now)?;
         if remaining_s > 0 {
+            if let Some(op) = job.booked.as_ref().and_then(|booked| booked.get(index)) {
+                days.push(op.days.clone());
+            }
             operations.push(RemainingOperation {
                 work_center_id: step.work_center_id.clone(),
                 remaining_s,
             });
         }
     }
-    Ok(ExistingOrder {
+    let order = ExistingOrder {
         id: ExtKey(format!("work:{id}")),
         receipt_date: job.receipt_date,
         operations,
-    })
+    };
+    Ok(order)
 }

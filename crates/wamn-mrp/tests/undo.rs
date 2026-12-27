@@ -276,7 +276,7 @@ async fn the_next_run_plans_the_need_of_an_unfirmed_order_once(pool: PgPool) -> 
 
 // Test 3 of the design.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_new_firming_uses_the_same_row_and_lines(pool: PgPool) -> TestResult {
+async fn a_new_firming_uses_the_same_row_lines_and_hours(pool: PgPool) -> TestResult {
     plant(&pool).await?;
     plan_capacity(&pool, true).await?;
     let run_id = published(&pool).await?;
@@ -286,7 +286,7 @@ async fn a_new_firming_uses_the_same_row_and_lines(pool: PgPool) -> TestResult {
         let first = firm_planned_order(&pool, planned).await?;
         let rows = frozen(&pool, first.id).await?;
         assert_eq!(rows["lines"].is_null(), order_type == "purchase");
-        assert!(rows["hours"].is_null());
+        assert_eq!(rows["hours"].is_null(), order_type != "work");
         assert_eq!(firming_seq(&pool).await?, seq + 1);
 
         unfirm_planned_orders(&pool, &[first.id]).await?;

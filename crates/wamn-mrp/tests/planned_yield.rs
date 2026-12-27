@@ -1,7 +1,7 @@
 //! Units started and good units from the source to the converted work order.
 mod common;
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use anyhow::{Context, Result};
 use common::{Fixture, at};
@@ -93,17 +93,19 @@ async fn firm_gears(pool: &PgPool) -> Result<Uuid> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn firming_and_conversion_keep_both_quantities_and_the_hours(pool: PgPool) -> Result<()> {
+async fn firming_and_conversion_keep_both_quantities_and_the_booked_days(
+    pool: PgPool,
+) -> Result<()> {
     let firm = firm_gears(&pool).await?;
     // The released lot must not follow a later edit of its source.
     sqlx::query("UPDATE item_source SET yield_pct=50 WHERE source_type='make'")
         .execute(&pool)
         .await?;
     let before = capacity(&pool).await?;
-    assert_eq!(
-        before.existing_orders[0].operations[0].remaining_s,
-        3600 + 125 * 360
-    );
+    assert!(before.existing_orders.is_empty());
+    let days: BTreeMap<_, i64> = before.stored_operations[0].days.clone();
+    assert_eq!(days.values().sum::<i64>(), 3600 + 125 * 360);
+
     let job = convert_firm_planned_order(&pool, firm).await?.order_id;
     let row: (Decimal, Decimal, Decimal, Decimal) = sqlx::query_as(
         "SELECT w.quantity,w.start_qty,o.quantity,l.expected_quantity FROM work_order w
@@ -115,10 +117,8 @@ async fn firming_and_conversion_keep_both_quantities_and_the_hours(pool: PgPool)
     .await?;
     assert_eq!(row, (100.into(), 125.into(), 125.into(), 250.into()));
     let after = capacity(&pool).await?;
-    assert_eq!(
-        after.existing_orders[0].operations,
-        before.existing_orders[0].operations
-    );
+    assert_eq!(after.stored_operations, before.stored_operations);
+    assert!(after.existing_orders.is_empty());
 
     let supply = snapshot(&pool).await?.supplies.remove(0);
     assert_eq!(supply.remaining_qty, 100.into());
@@ -132,6 +132,7 @@ async fn firming_and_conversion_keep_both_quantities_and_the_hours(pool: PgPool)
     .await?;
     assert_eq!(work, 0);
 
+    // An edit of the units started alone invalidates the bookings.
     sqlx::query("UPDATE work_order SET start_qty=130")
         .execute(&pool)
         .await?;
@@ -199,6 +200,9 @@ async fn whole_units_stay_whole_from_the_plan_to_the_work_order(pool: PgPool) ->
 #[sqlx::test(migrations = "../../migrations")]
 async fn hours_without_bookings_use_the_units_started(pool: PgPool) -> Result<()> {
     let firm = firm_gears(&pool).await?;
+    sqlx::query("DELETE FROM mrp_firm_planned_order_load")
+        .execute(&pool)
+        .await?;
     let seconds = |input: CapacityInput| input.existing_orders[0].operations[0].remaining_s;
     assert_eq!(seconds(capacity(&pool).await?), 3600 + 125 * 360);
     convert_firm_planned_order(&pool, firm).await?;

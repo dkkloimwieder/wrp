@@ -139,6 +139,7 @@ fn untouched(plant: &Plant, node: &PoolNodeKey) -> WorkProgress {
         from_bom: None,
         operations: operations.collect(),
         parts: parts.collect(),
+        stored: BTreeMap::new(),
         scheduled: BTreeMap::new(),
     }
 }

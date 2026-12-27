@@ -249,7 +249,7 @@ struct Group {
 
 /// A long snapshot with the calculation horizon of each planning day.
 struct Long {
-    published: wamn_mrp::extract::PublishedWork,
+    hours: wamn_mrp::extract::OpeningHours,
     snapshot: PlanningSnapshot,
     horizons: Arc<BTreeMap<NaiveDate, NaiveDate>>,
     /// Each planning day with the end of its display horizon.
@@ -366,7 +366,16 @@ async fn read(
         Some(_) => OpenWork::default(),
         None => open_orders::read(db, &timezone, settings.start_date, &known.from_bom).await?,
     };
-    for (job, operations) in std::mem::take(&mut longs[0].published) {
+    // All groups see the same orders, but only a capacity plan reads stored days.
+    let group = longs
+        .iter()
+        .position(|long| long.snapshot.capacity.is_some())
+        .unwrap_or(0);
+    let hours = std::mem::take(&mut longs[group].hours);
+    for (job, stored) in hours.stored {
+        work.progress.entry(job).or_default().stored = stored;
+    }
+    for (job, operations) in hours.published {
         let progress = work.progress.entry(job).or_default();
         for (line, slot) in operations {
             progress
@@ -1140,7 +1149,7 @@ fn check_case(
     let counted = days.partition_point(|(day, _)| *day < end_date);
     let dates = days.iter().map(|(day, _)| *day);
     let mut case = Long {
-        published: Default::default(),
+        hours: Default::default(),
         snapshot: inputs.snapshot,
         horizons: Arc::new(dates.zip(horizons).collect()),
         days: Arc::clone(&long.days),
@@ -1215,7 +1224,7 @@ async fn read_long(
     let mut options = group.settings.options(start_at, given.rows.clone());
     options.read_through = days.last().map(|(_, shown)| *shown).max(through);
     loop {
-        let (mut read, published) = wamn_mrp::extract::extract_with_work(db, &options).await?;
+        let (mut read, hours) = wamn_mrp::extract::extract_with_work(db, &options).await?;
         if options.rows.without_stock {
             read.snapshot.opening_stock.clone_from(&given.stock);
         }
@@ -1223,7 +1232,7 @@ async fn read_long(
         let step = move |progress: &Progress| check_range(read, &shared, end_date, progress);
         match progress.blocking(step).await?? {
             Range::Covered(mut long) => {
-                long.published = published;
+                long.hours = hours;
                 return Ok(*long);
             }
             Range::TooShort(needed) => options.read_through = Some(needed),
@@ -1245,7 +1254,7 @@ fn check_range(
     progress: &Progress,
 ) -> Result<Range, SimError> {
     let mut long = Long {
-        published: Default::default(),
+        hours: Default::default(),
         snapshot: read.snapshot,
         horizons: Arc::default(),
         days: Arc::clone(days),

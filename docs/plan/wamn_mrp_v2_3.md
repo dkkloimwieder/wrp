@@ -1131,7 +1131,9 @@ Use the first start, the last finish and the hours on each booked day.
 Keep open work in the remaining slot. Book the remaining open hours today if they no longer fit in the slot.
 An open job with a past slot finishes no earlier than today.
 Supply arrives at the finish. Apply goods processing before use.
-A job without a slot keeps its own dates.
+Firming copies the planned daily hours in the same transaction, including when publication firms the job.
+A job with a slot uses only the slot. A job without a slot keeps its own dates.
+Use its valid stored days first, including after conversion. Otherwise reconstruct its hours as in section 4.2.
 
 With capacity on, place new lots in the remaining hours, latest need first.
 `capacity_period_days` checks each day by default. Set it to 7 to check
