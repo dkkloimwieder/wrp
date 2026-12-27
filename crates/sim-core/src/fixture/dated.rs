@@ -145,14 +145,14 @@ pub fn table(before: Plan<'_>, after: Plan<'_>, node: &PoolNodeKey) -> String {
 
 /// Matches equal lots regardless of their run-local numbers.
 ///
-/// # Panics
-/// The snapshots must already have passed planning.
+/// # Errors
+/// Returns a graph error if either snapshot has invalid sources.
 pub fn compare(
     before: Plan<'_>,
     after: Plan<'_>,
     progress: &Progress,
     bad: Option<&PoolNodeKey>,
-) -> Difference {
+) -> Result<Difference, mrp_core::PlanError> {
     let mut diff = Difference::default();
     let mut nodes = BTreeSet::new();
     for (s, r) in [before, after] {
@@ -161,10 +161,7 @@ pub fn compare(
     }
     let mut rank = BTreeMap::new();
     for s in [after.0, before.0] {
-        for node in graph::build(s)
-            .expect("a planned snapshot has a valid graph")
-            .order
-        {
+        for node in graph::build(s)?.order {
             let n = rank.len();
             rank.entry(node).or_insert(n);
         }
@@ -204,5 +201,5 @@ pub fn compare(
             diff.table = table(before, after, node);
         }
     }
-    diff
+    Ok(diff)
 }
