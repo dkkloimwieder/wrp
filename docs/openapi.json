@@ -1922,6 +1922,7 @@
             "type": "string"
           },
           "mrp_due_date": {
+            "description": "Date of the need covered by the order. A later finish does not change this date.",
             "format": "date",
             "type": [
               "string",
@@ -1933,6 +1934,7 @@
             "type": "string"
           },
           "mrp_start_date": {
+            "description": "Original start date in MRP. The schedule can move the actual start.",
             "format": "date",
             "type": [
               "string",
@@ -14653,6 +14655,7 @@
             "type": "string"
           },
           "mrp_due_date": {
+            "description": "Date of the need covered by the order. A later finish does not change this date.",
             "format": "date",
             "type": [
               "string",
@@ -14660,6 +14663,7 @@
             ]
           },
           "mrp_start_date": {
+            "description": "Original start date in MRP. The schedule can move the actual start.",
             "format": "date",
             "type": [
               "string",
@@ -14922,6 +14926,7 @@
             "type": "string"
           },
           "mrp_due_date": {
+            "description": "Date of the need covered by the order. A later finish does not change this date.",
             "format": "date",
             "type": [
               "string",
@@ -14933,6 +14938,7 @@
             "type": "string"
           },
           "mrp_start_date": {
+            "description": "Original start date in MRP. The schedule can move the actual start.",
             "format": "date",
             "type": [
               "string",
@@ -30199,6 +30205,7 @@
                       "type": "string"
                     },
                     "mrp_due_date": {
+                      "description": "Date of the need covered by the order. A later finish does not change this date.",
                       "format": "date",
                       "type": [
                         "string",
@@ -30206,6 +30213,7 @@
                       ]
                     },
                     "mrp_start_date": {
+                      "description": "Original start date in MRP. The schedule can move the actual start.",
                       "format": "date",
                       "type": [
                         "string",

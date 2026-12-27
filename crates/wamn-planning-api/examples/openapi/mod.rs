@@ -82,6 +82,16 @@ fn column(ty: &str) -> Result<Value> {
 /// Explains columns whose meaning the name does not give.
 fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
     match table {
+        "mrp_planned_order" | "mrp_firm_planned_order" => &[
+            (
+                "mrp_start_date",
+                "Original start date in MRP. The schedule can move the actual start.",
+            ),
+            (
+                "mrp_due_date",
+                "Date of the need covered by the order. A later finish does not change this date.",
+            ),
+        ],
         "sched_transfer" => &[
             (
                 "qty",

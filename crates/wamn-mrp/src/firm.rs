@@ -52,6 +52,10 @@ pub struct FirmPlannedOrder {
     pub receipt_date: NaiveDate,
     /// Nominal availability after receipt processing.
     pub available_date: NaiveDate,
+    /// Original start date in MRP.
+    pub mrp_start_date: Option<NaiveDate>,
+    /// Original due date in MRP.
+    pub mrp_due_date: Option<NaiveDate>,
     /// Current firm planned order status (`firmed`, `converted` or `cancelled`).
     pub status: String,
     /// Purchase order created on conversion.

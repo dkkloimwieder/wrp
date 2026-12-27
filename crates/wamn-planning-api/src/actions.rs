@@ -383,6 +383,8 @@ pub(crate) async fn firm(
         "release_date": order.release_date,
         "receipt_date": order.receipt_date,
         "available_date": order.available_date,
+        "mrp_start_date": order.mrp_start_date,
+        "mrp_due_date": order.mrp_due_date,
         "status": order.status,
         "converted_purchase_order_id": order.converted_purchase_order_id.map(text),
         "converted_work_order_id": order.converted_work_order_id.map(text),
