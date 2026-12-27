@@ -697,7 +697,7 @@ fn v1_later_purchase_cannot_replace_an_ordinary_refill() -> Result<(), PlanError
         result
             .planned_orders
             .iter()
-            .all(|lot| lot.trigger_type == TriggerType::SafetyStockRefill)
+            .all(|lot| lot.trigger_type == TriggerType::MrpShortage)
     );
     let row = result.requirement(&last).expect("D4 retained input");
     assert_eq!(result.pegs(row.id).next().expect("D3 receipt").supply, po);

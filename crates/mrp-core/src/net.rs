@@ -481,7 +481,7 @@ impl<'a> PlanState<'a> {
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(usize::MAX);
         Ok(Self {
-            parents: material::parents(snapshot)?,
+            parents: material::parents(snapshot),
             with_capacity: snapshot.capacity.is_some(),
             existing: match snapshot.capacity {
                 Some(_) => Some(Bookings::preload(snapshot)?),

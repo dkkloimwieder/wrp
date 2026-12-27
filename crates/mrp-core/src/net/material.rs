@@ -16,12 +16,12 @@ use std::collections::BTreeMap;
 
 #[derive(Debug)]
 pub(super) struct Parent {
-    key: (PoolNodeKey, NaiveDate, NaiveDate, Decimal),
+    key: (PoolNodeKey, NaiveDate, NaiveDate),
     pub scheduled: NaiveDate,
 }
 pub(super) type Parents = BTreeMap<EnabledSupply, Parent>;
 
-pub(super) fn parents(snapshot: &PlanningSnapshot) -> Result<Parents, PlanError> {
+pub(super) fn parents(snapshot: &PlanningSnapshot) -> Parents {
     let mut parents = Parents::new();
     for s in &snapshot.supplies {
         let (Some(id), Some(scheduled)) = (s.dependent_order(), s.start_date) else {
@@ -30,19 +30,15 @@ pub(super) fn parents(snapshot: &PlanningSnapshot) -> Result<Parents, PlanError>
         let Some(crate::MrpDates { start, due }) = s.mrp_dates else {
             continue;
         };
-        let units = match s.start_qty {
-            Some(q) => q,
-            None => add(add(s.remaining_qty, s.received_qty)?, s.withheld_qty)?,
-        };
         parents.insert(
             id,
             Parent {
-                key: (s.node.clone(), due, start, units),
+                key: (s.node.clone(), due, start),
                 scheduled,
             },
         );
     }
-    Ok(parents)
+    parents
 }
 
 fn parent<'a>(row: &PendingDemand<'_>, parents: &'a Parents) -> Option<&'a Parent> {
@@ -184,6 +180,7 @@ struct Distant {
     key: SupplyRef,
     units: Decimal,
     retained_only: bool,
+    reserved: Vec<(NaiveDate, Decimal)>,
 }
 fn distant(plan: &PlanState<'_>, pool: &PoolState<'_>) -> Result<Vec<Distant>, PlanError> {
     let mut rows = Vec::new();
@@ -193,12 +190,14 @@ fn distant(plan: &PlanState<'_>, pool: &PoolState<'_>) -> Result<Vec<Distant>, P
     for key in &pool.beyond_horizon {
         let supply = &pool.supplies[key];
         let mut units = supply.remaining_qty;
+        let mut reserved = Vec::new();
         if supply.netting_date > cutoff {
             let mut taken = Decimal::ZERO;
             while let Some(&id) = inputs.peek() {
                 let row = &plan.result.requirements[id.slot() - plan.completed.len()];
                 if supply.netting_date <= Some(row.need_date) {
                     let take = units.min(sub(pool.open_qty[id], used)?);
+                    reserved.push((row.need_date, take));
                     taken = add(taken, take)?;
                     units = sub(units, take)?;
                     used = add(used, take)?;
@@ -215,6 +214,7 @@ fn distant(plan: &PlanState<'_>, pool: &PoolState<'_>) -> Result<Vec<Distant>, P
             rows.push(Distant {
                 key: key.clone(),
                 units,
+                reserved,
                 retained_only: supply.netting_date > cutoff,
             });
         }
@@ -240,13 +240,25 @@ fn daily(
             *total = add(*total, q)?;
         }
     }
+    // A distant receipt covers only its retained inputs.
+    for receipt in distant {
+        for &(date, units) in &receipt.reserved {
+            let day = input.days.entry(date).or_default();
+            day.need = sub(day.need, units)?;
+        }
+    }
     let mut total = Decimal::ZERO;
     let mut external = Decimal::ZERO;
     for (k, q) in pool
         .queue
         .iter()
         .map(|k| (k, pool.supplies[k].remaining_qty))
-        .chain(distant.iter().map(|s| (&s.key, s.units)))
+        .chain(
+            distant
+                .iter()
+                .filter(|s| !s.retained_only)
+                .map(|s| (&s.key, s.units)),
+        )
     {
         let s = &pool.supplies[k];
         total = add(total, q)?;
@@ -348,7 +360,6 @@ pub(super) fn run(
                         node.clone(),
                         order.mrp_due_date.unwrap_or(plan.snapshot_date),
                         order.mrp_start_date.unwrap_or(order.release_date),
-                        order.start_qty,
                     ),
                     scheduled: order.release_date,
                 },
