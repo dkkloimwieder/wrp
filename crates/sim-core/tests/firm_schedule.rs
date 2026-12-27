@@ -623,3 +623,20 @@ fn yesterday_scheduled_four_hours_of_open_work() {
     assert_eq!(input.supplies[0].start_date, Some(date(0)));
     sim_core::fixture::plant::check_open_job(input).unwrap();
 }
+
+#[test]
+#[should_panic(expected = "open orders cover")]
+fn rejects_unnecessary_second_split() {
+    let mut b = mrp_core::fixture::SnapshotBuilder::default();
+    let item = b.item("steel");
+    b.buy(&item, 10);
+    b.sale(&item, 10, 0);
+    b.sale(&item, 4, 20);
+    b.po(&item, 6, 6);
+    let s = b.build();
+    let mut result = plan(&s).unwrap();
+    assert_eq!(result.planned_orders.len(), 2);
+    result.planned_orders[1].mrp_due_date = result.planned_orders[0].mrp_due_date;
+    result.planned_orders[1].available_date = result.planned_orders[0].available_date;
+    sim_core::fixture::plant::check_open_orders(&s, &result);
+}

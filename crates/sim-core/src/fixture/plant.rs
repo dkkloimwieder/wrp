@@ -1022,7 +1022,7 @@ pub fn check_open_orders(s: &PlanningSnapshot, result: &mrp_core::PlanningResult
         let earlier: Decimal = result
             .planned_orders
             .iter()
-            .filter(|o| o.node == lot.node && o.mrp_due_date < Some(due))
+            .filter(|o| o.node == lot.node && (o.mrp_due_date, o.id) < (Some(due), lot.id))
             .map(|o| o.quantity)
             .sum();
         let needs: Decimal = result
