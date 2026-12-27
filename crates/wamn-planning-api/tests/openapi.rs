@@ -211,6 +211,9 @@ impl Api {
                 "/api/simulation/{id}/cancel"
             }
             _ if path.starts_with("/api/simulation/metric") => "/api/simulation/metric",
+            _ if path.contains("/metric/distribution") => {
+                "/api/simulation/{id}/metric/distribution"
+            }
             _ if path.starts_with("/api/simulation/") && path.contains("/metric") => {
                 "/api/simulation/{id}/metric"
             }
@@ -856,9 +859,26 @@ async fn simulation_answers_match_the_document(pool: PgPool) -> fake::TestResult
             422,
         ),
         ("metric=stock_value&by=policy&limit=x", 400),
+        (
+            "metric=stock_value&by=policy&stat=mean_low,mean_high,distance_to_best",
+            200,
+        ),
     ] {
         api.call("GET", &format!("{path}/metric?{query}"), "", status)
             .await?;
+    }
+    for (query, status) in [
+        ("count_by=trial&by=policy", 200),
+        ("count_by=trial&policy=2&base_policy=1&target=5", 200),
+        (
+            "count_by=trial&policy=2&base_policy=1&form=differences",
+            200,
+        ),
+        ("count_by=item&policy=1", 422),
+        ("count_by=trial&policy=1&classes=3", 400),
+    ] {
+        let path = format!("{path}/metric/distribution?metric=stock_value&{query}");
+        api.call("GET", &path, "", status).await?;
     }
 
     let route = "/api/simulation/table/{table}";

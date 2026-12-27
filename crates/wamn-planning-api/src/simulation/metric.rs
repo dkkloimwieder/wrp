@@ -14,11 +14,13 @@ use axum::{
     http::Uri,
 };
 use chrono::{Datelike, NaiveDate};
+use rust_decimal::Decimal;
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_sim::metric::{
-    DEFAULT_METRIC_LIMIT, DifferenceType, Dimension, LateClass, MAX_METRIC_LIMIT, MetricAnswer,
-    MetricList, MetricRequest,
+    ClassLimits, DEFAULT_METRIC_LIMIT, DifferenceType, Dimension, DistributionAnswer,
+    DistributionForm, DistributionRequest, LateClass, MAX_CLASSES, MAX_METRIC_LIMIT, MIN_CLASSES,
+    MetricAnswer, MetricFilters, MetricList, MetricRequest,
 };
 
 use super::{invalid, run_id};
@@ -69,13 +71,37 @@ fn date(text: &str) -> Option<NaiveDate> {
     ((1..=9999).contains(&date.year()) && date.to_string() == text).then_some(date)
 }
 
-fn read_filter(
-    request: &mut MetricRequest,
-    dimension: Dimension,
-    name: &str,
-    text: &str,
-) -> Result<(), Error> {
-    let filters = &mut request.filters;
+// Digits with a minus sign and one point, because the parser also accepts 1_000 and +5.
+fn decimal(text: &str) -> Option<Decimal> {
+    let plain = |byte: u8| byte.is_ascii_digit() || matches!(byte, b'-' | b'.');
+    text.parse().ok().filter(|_| text.bytes().all(plain))
+}
+
+// Numbers with commas. The word open at an end adds a class without a limit there.
+fn limits(text: &str) -> Option<ClassLimits> {
+    let mut words: Vec<_> = text.split(',').collect();
+    let open_start = words.first() == Some(&"open");
+    if open_start {
+        words.remove(0);
+    }
+    let open_end = words.last() == Some(&"open");
+    if open_end {
+        words.pop();
+    }
+    let numbers = words.into_iter().map(decimal).collect::<Option<_>>()?;
+    ClassLimits::new(numbers, open_start, open_end)
+}
+
+// The number of the policy or the condition that is the base.
+fn base(name: &str, text: &str) -> Result<Option<u32>, Error> {
+    let number = number(text).filter(|number| *number > 0);
+    number.map(Some).ok_or_else(|| invalid(name))
+}
+
+fn read_filter(filters: &mut MetricFilters, name: &str, text: &str) -> Result<(), Error> {
+    let mut dimensions = Dimension::ALL.into_iter();
+    let dimension = dimensions.find(|row| row.filters().contains(&name));
+    let dimension = dimension.ok_or_else(|| invalid(name))?;
     let numbers = || values(name, text, |word| number(word).filter(|n| *n > 0));
     match dimension {
         Dimension::Policy => filters.policy = Some(numbers()?),
@@ -123,26 +149,39 @@ fn request(uri: &Uri) -> Result<MetricRequest, Error> {
                 let limit = number(&text).filter(|limit| (1..=MAX_METRIC_LIMIT).contains(limit));
                 request.limit = limit.ok_or_else(|| invalid(&name))?;
             }
-            "base_policy" | "base_condition" => {
-                let number = number(&text).filter(|number| *number > 0);
-                let number = Some(number.ok_or_else(|| invalid(&name))?);
-                if name == "base_policy" {
-                    request.base_policy = number;
-                } else {
-                    request.base_condition = number;
-                }
-            }
+            "base_policy" => request.base_policy = base(&name, &text)?,
+            "base_condition" => request.base_condition = base(&name, &text)?,
             "difference" => {
                 let difference = DifferenceType::from_key(&text);
                 request.difference = Some(difference.ok_or_else(|| invalid(&name))?);
             }
             "offset" => request.offset = number(&text).ok_or_else(|| invalid(&name))?,
-            _ => {
-                let mut dimensions = Dimension::ALL.into_iter();
-                let dimension = dimensions.find(|row| row.filters().contains(&name.as_str()));
-                let dimension = dimension.ok_or_else(|| invalid(&name))?;
-                read_filter(&mut request, dimension, &name, &text)?;
+            _ => read_filter(&mut request.filters, &name, &text)?,
+        }
+    }
+    Ok(request)
+}
+
+fn distribution_request(uri: &Uri) -> Result<DistributionRequest, Error> {
+    let mut request = DistributionRequest::default();
+    for (name, text) in parameters(uri)? {
+        let wrong = || invalid(&name);
+        match name.as_str() {
+            "metric" => request.metric.clone_from(&text),
+            "count_by" => request.count_by = words(&name, &text)?,
+            "by" => request.by = words(&name, &text)?,
+            "base_policy" => request.base_policy = base(&name, &text)?,
+            "base_condition" => request.base_condition = base(&name, &text)?,
+            "form" => {
+                request.form = Some(DistributionForm::from_key(&text).ok_or_else(wrong)?);
             }
+            "classes" => {
+                let classes = number(&text).filter(|n| (MIN_CLASSES..=MAX_CLASSES).contains(n));
+                request.classes = Some(classes.ok_or_else(wrong)?);
+            }
+            "limits" => request.limits = Some(limits(&text).ok_or_else(wrong)?),
+            "target" => request.target = Some(decimal(&text).ok_or_else(wrong)?),
+            _ => read_filter(&mut request.filters, &name, &text)?,
         }
     }
     Ok(request)
@@ -168,5 +207,17 @@ pub(crate) async fn read(
     let request = request(&uri)?;
     Ok(Json(
         wamn_sim::metric::read_metrics(&pool, id, &request).await?,
+    ))
+}
+
+pub(crate) async fn distribution(
+    State(pool): State<PgPool>,
+    path: Result<Path<String>, PathRejection>,
+    uri: Uri,
+) -> Result<Json<DistributionAnswer>, Error> {
+    let id = run_id(path)?;
+    let request = distribution_request(&uri)?;
+    Ok(Json(
+        wamn_sim::metric::read_distribution(&pool, id, &request).await?,
     ))
 }
