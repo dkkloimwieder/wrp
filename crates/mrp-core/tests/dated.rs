@@ -161,3 +161,29 @@ fn stock_precedes_an_overdue_purchase() -> Result<(), PlanError> {
     assert_eq!(plan(&s)?.peggings[0].supply, po);
     Ok(())
 }
+
+#[test]
+fn two_rework_jobs_cannot_close_a_circle() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let x = b.item("x");
+    b.buy(&x, 1);
+    for _ in 0..2 {
+        let job = b.work_order(&x, 5, 2, 4, Some(1));
+        b.work_order_input(&job, &x, 5, 2);
+    }
+    let mut s = b.build();
+    s.netting = DATED;
+    let result = plan(&s)?;
+    assert!(
+        result
+            .requirements
+            .iter()
+            .all(|r| r.uncovered_qty.is_zero())
+    );
+    assert_eq!(result.planned_orders[0].quantity, Decimal::from(5));
+    s.demands.reverse();
+    s.supplies.reverse();
+    s.sources.reverse();
+    assert_eq!(result, plan(&s)?);
+    Ok(())
+}

@@ -73,11 +73,14 @@ pub(crate) fn run(
             let order = &result.planned_orders[position];
             if rated_route(snapshot, order.source).is_some() {
                 let node = lots[position].node.as_ref();
-                // The heap fills the latest shift first. In dated mode the
-                // smallest business key must get the earliest shift.
-                let key = (&node.item_id, &node.site_location_id, position);
-                let legacy = snapshot.netting.present().then_some(Reverse(key));
-                queue.push((day, legacy, key));
+                // Dated lots fill the latest shift from the end of the split.
+                let tie = if snapshot.netting.present() {
+                    position
+                } else {
+                    !position
+                };
+                let key = (&node.item_id, &node.site_location_id, tie, position);
+                queue.push((day, Reverse(key)));
                 continue;
             }
             // Lots without hours take their place at once, so the order of the lots
@@ -85,7 +88,7 @@ pub(crate) fn run(
             let dates = shop.by_lead_time(order, day)?;
             result.planned_orders[position].set_schedule(dates);
             (position, day)
-        } else if let Some((day, _, (_, _, position))) = queue.pop() {
+        } else if let Some((day, Reverse((_, _, _, position)))) = queue.pop() {
             (position, day)
         } else {
             break;
