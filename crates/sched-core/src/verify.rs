@@ -79,6 +79,13 @@ pub(crate) fn verify_schedule(
     if config.horizon_end_at <= SchedTime(0) {
         return Err(error::invalid_snapshot("nonpositive scheduling horizon"));
     }
+    let shared =
+        finite && config.material_mode == MaterialConstraintMode::On && !snapshot.pools.is_empty();
+    let replay = if shared {
+        crate::shared::replay(snapshot, result)?
+    } else {
+        Default::default()
+    };
     let buckets = index(&snapshot.load_buckets, |b| &b.bucket_id, "bucket")?;
     if buckets.values().any(|b| b.start_at >= b.end_at) {
         return Err(error::invalid_snapshot("empty or reversed load bucket"));
@@ -103,7 +110,15 @@ pub(crate) fn verify_schedule(
     check_precedence(config.horizon_end_at, &ops, &mut transfers, edges)?;
     for op in ops.values() {
         if config.material_mode == MaterialConstraintMode::On {
-            op.check_material()?;
+            if !op.blocked_by(ExceptionType::MaterialUnavailable)
+                || !snapshot.pools.iter().any(|p| {
+                    p.needs
+                        .iter()
+                        .any(|(k, _, _)| k.as_operation() == Some(&op.row.op_key))
+                })
+            {
+                op.check_material()?;
+            }
         } else if op.blocked_by(ExceptionType::MaterialUnavailable) {
             return Err(error::invalid_result(format!(
                 "material unavailable with material constraints off for {:?}",
@@ -111,7 +126,20 @@ pub(crate) fn verify_schedule(
             )));
         }
     }
-    for transfer in transfers.values() {
+    for (id, transfer) in &mut transfers {
+        if let Some(t) = replay.dispatch.get(*id) {
+            transfer.wait_for(Some(*t));
+        }
+        if shared
+            && transfer.blocked_by(ExceptionType::MaterialUnavailable)
+            && snapshot.pools.iter().any(|p| {
+                p.needs
+                    .iter()
+                    .any(|(k, _, _)| matches!(k,NodeKey::Transfer(t) if t==*id))
+            })
+        {
+            continue;
+        }
         transfer.check_material(config.material_mode)?;
     }
     transfers::check_first_trips(snapshot, &transfers)?;

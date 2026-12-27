@@ -341,6 +341,7 @@ async fn swapping_firm_ids_keeps_each_assembly_and_its_component_on_schedule(
     .await?;
     let options = ExtractOptions {
         mrp_run_id: Some(mrp.run_id),
+        supply_links: Some(sched_core::shared::SupplyLinks::Fixed),
         material_mode: MaterialConstraintMode::On,
         ..s.options()
     };

@@ -164,7 +164,7 @@ pub(crate) fn material_rows(
 }
 
 // Returns nothing for a need outside the schedule, such as a sale.
-fn consumer_of(
+pub(crate) fn consumer_of(
     need: NeedKey,
     world: &World,
     shop: &Shop<'_>,
@@ -198,7 +198,7 @@ fn consumer_of(
 }
 
 // Goods of an order that is not in the schedule count with their time.
-fn supply_of(supply: SupplyKey, world: &World) -> Supply {
+pub(crate) fn supply_of(supply: SupplyKey, world: &World) -> Supply {
     match supply {
         SupplyKey::Planned(id) => match world.lots().get(&id).map(|lot| lot.order_type) {
             Some(OrderType::Work) => Supply::Order(WorkRef::Planned(id).order_ref()),

@@ -119,6 +119,7 @@ fn runs(paths: &mut Value) {
     options["material_mode"] =
         json!({"type":["string","null"],"enum":["on","off",null],"default":"on"});
     options["material_scope"] = json!({"type":["string","null"],"enum":["operation","order",null],"default":"operation","description":"Each operation waits for its own parts. With order, an unstarted job waits for all parts before it starts. Order requires material_mode on."});
+    options["supply_links"] = json!({"type":"string","enum":["shared","fixed"],"description":"Defaults to the system setting."});
     options["max_days_early"] = json!({"type":["integer","null"],"minimum":-1,"maximum":2147483647,"default":0,"description":"Allow planned and firm planned orders to start this many calendar days before the MRP release date. Use -1 to remove the limit. Any value other than zero requires material_mode on.","examples":[0,2,-1]});
     options["priority_policy"] = json!({"type":["string","null"],"enum":["due_date","priority_due_date","critical_ratio","latest_start","setup_aware_due_date",null],"default":"due_date","description":"Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Days that pass do not change its order. Finite capacity does not support setup_aware_due_date."});
     options["lookahead_s"] = json!({"type":["integer","null"],"minimum":0,"maximum":2147483647,"description":"Supply seconds only for setup_aware_due_date. That policy requires this value."});
@@ -1213,6 +1214,7 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     capacity["open_order_tolerance_days"] = json!({"type":"integer","minimum":0,"maximum":i32::MAX,"description":"Days an open order can arrive late and still cover a need."});
     capacity["capacity_period_days"] = json!({"type":"integer","enum":[1,7]});
     capacity["combine_start"] = json!({"type":"string","enum":["first_need","fixed"]});
+    capacity["supply_links"] = json!({"type":"string","enum":["shared","fixed"]});
     let mut saved = capacity.clone();
     saved["capacity_buffer_days"] = json!({"type":"integer","minimum":0,"maximum":i32::MAX});
     saved["capacity_limit_pct"] = json!({"type":"string","description":"Decimal percentage without trailing fractional zeros."});

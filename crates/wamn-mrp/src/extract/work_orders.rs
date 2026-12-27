@@ -78,9 +78,12 @@ pub(super) async fn load(
                     JOIN work_order_operation_line_type t ON t.id = l.type_id
                     WHERE o.work_order_id = w.id AND t.code = 'input' AND l.consumed_quantity > 0
                 ) AS unstarted,
-                (w.planned_start_at AT TIME ZONE $1::text)::date AS planned_start_date,
-                (w.planned_end_at AT TIME ZONE $1::text)::date AS planned_end_date,
-                (w.required_completion_at AT TIME ZONE $1::text)::date AS required_completion_date
+                CASE WHEN NOT (w.id = ANY($2)) OR isfinite(w.planned_start_at)
+                     THEN (w.planned_start_at AT TIME ZONE $1::text)::date END AS planned_start_date,
+                CASE WHEN NOT (w.id = ANY($2)) OR isfinite(w.planned_end_at)
+                     THEN (w.planned_end_at AT TIME ZONE $1::text)::date END AS planned_end_date,
+                CASE WHEN NOT (w.id = ANY($2)) OR isfinite(w.required_completion_at)
+                     THEN (w.required_completion_at AT TIME ZONE $1::text)::date END AS required_completion_date
          FROM work_order w
          LEFT JOIN mrp_firm_planned_order f ON f.converted_work_order_id=w.id AND f.item_id=w.item_id
          JOIN work_order_status s ON s.id = w.status_id
@@ -89,6 +92,7 @@ pub(super) async fn load(
          WHERE s.open ORDER BY w.id",
     )
     .bind(timezone)
+    .bind(scheduled.into_iter().flatten().copied().collect::<Vec<_>>())
     .fetch_all(&mut *db)
     .await?;
 

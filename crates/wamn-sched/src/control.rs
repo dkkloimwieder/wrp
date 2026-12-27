@@ -120,13 +120,13 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
         check_mrp_run(&mut tx, id, options.run_type).await?;
     }
     let run_id = Uuid::now_v7();
-    sqlx::query(
+    let links: String = sqlx::query_scalar(
         "INSERT INTO sched_run
             (id, mrp_run_id, admission_seq, simulation, status, engine_version, planning_timezone,
              capacity_mode, direction, material_mode, priority_policy, lookahead_s, fail_fast,
-             snapshot_at, horizon_end_at, max_days_early, material_scope, firm_window_days)
-         SELECT $1, $2, $3, $4, 'running', $5, timezone, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, firm_window_days
-         FROM system_setting WHERE singleton_key ORDER BY singleton_key RETURNING id",
+             snapshot_at, horizon_end_at, max_days_early, material_scope, firm_window_days, supply_links)
+         SELECT $1, $2, $3, $4, 'running', $5, timezone, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, firm_window_days, coalesce($16, supply_links)
+         FROM system_setting WHERE singleton_key ORDER BY singleton_key RETURNING supply_links",
     )
     .bind(run_id)
     .bind(extract.mrp_run_id)
@@ -143,13 +143,22 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     .bind(clock.to_utc(horizon)?)
     .bind(extract.max_days_early)
     .bind(extract.material_scope.code())
+    .bind(extract.supply_links.map(|v| v.code()))
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(RunHandle {
         run_id,
         admission_seq,
-        options: options.clone(),
+        options: {
+            let mut o = options.clone();
+            o.extract.supply_links = Some(if links == "fixed" {
+                sched_core::shared::SupplyLinks::Fixed
+            } else {
+                sched_core::shared::SupplyLinks::Shared
+            });
+            o
+        },
         // Free the pool slot while the session holds the lock.
         session: (!simulation).then(|| conn.detach()),
     })

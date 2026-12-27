@@ -1,5 +1,6 @@
 WITH run AS (
-    SELECT id, mrp_run_id, planning_timezone, material_scope, max_days_early FROM sched_run WHERE id = $1
+    SELECT id, mrp_run_id, planning_timezone, material_scope, max_days_early,
+           explained AND supply_links='shared' AND material_mode='on' AS shared FROM sched_run WHERE id = $1
 ), operations AS (
     -- Filter both tables through run so PostgreSQL estimates an average run size.
     -- Before ANALYZE, seeing the new ID at planning time can make it estimate
@@ -111,9 +112,22 @@ WITH run AS (
     LEFT JOIN mrp_pegging peg ON peg.mrp_run_id = r.mrp_run_id AND peg.requirement_id = r.id
     LEFT JOIN supplies p ON p.mrp_run_id = peg.mrp_run_id AND p.id = peg.supply_id
     -- Phantom components inherit the sale but their supply is indirect.
-    WHERE r.parent_requirement_id IS NULL
+    WHERE NOT run.shared AND r.parent_requirement_id IS NULL
       AND (r.demand_sales_order_line_id IS NOT NULL OR r.demand_sales_order_line_release_id IS NOT NULL)
     GROUP BY coalesce(r.demand_sales_order_line_id, rel.sales_order_line_id)
+    UNION ALL
+    SELECT s.last_operation_id IS NOT NULL OR s.last_order_id IS NOT NULL,
+           s.last_transfer_id IS NOT NULL, s.status='scheduled', s.late_s * interval '1 second'
+    FROM run JOIN sched_sale s ON s.sched_run_id=run.id WHERE run.shared
+    UNION ALL
+    SELECT NULL,NULL,NULL,NULL
+    FROM run JOIN mrp_requirement r ON r.mrp_run_id=run.mrp_run_id
+    LEFT JOIN sales_order_line_release rel ON rel.id=r.demand_sales_order_line_release_id
+    WHERE run.shared AND r.parent_requirement_id IS NULL
+      AND coalesce(r.demand_sales_order_line_id,rel.sales_order_line_id) IS NOT NULL
+      AND NOT EXISTS(SELECT FROM sched_sale s WHERE s.sched_run_id=run.id
+          AND s.sales_order_line_id=coalesce(r.demand_sales_order_line_id,rel.sales_order_line_id))
+    GROUP BY coalesce(r.demand_sales_order_line_id,rel.sales_order_line_id)
 ), sales_summary AS (
     SELECT count(*) AS total, count(*) FILTER (WHERE made) AS made,
            count(*) FILTER (WHERE transferred) AS transferred,

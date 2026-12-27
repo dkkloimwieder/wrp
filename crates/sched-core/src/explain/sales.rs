@@ -21,6 +21,7 @@ pub(super) fn all(supplies: &Supplies<'_>) -> Vec<SaleResult> {
 pub(super) struct Supplies<'a> {
     shop: &'a Shop<'a>,
     context: &'a ExplainContext<'a>,
+    processing: HashMap<&'a OrderRef, &'a crate::EdgeLag>,
     // Only lookups use these maps, so their order does not matter.
     orders: HashMap<&'a OrderRef, usize>,
     transfers: HashMap<&'a TransferRef, usize>,
@@ -33,6 +34,13 @@ impl<'a> Supplies<'a> {
         let transfers = shop.transfers.iter().enumerate();
         let ejected = shop.ejected.iter().enumerate();
         Self {
+            processing: shop
+                .snapshot
+                .pools
+                .iter()
+                .flat_map(|p| p.outputs.iter())
+                .filter_map(|(k, _, lag)| Some((&k.as_operation()?.order_ref, lag.as_ref()?)))
+                .collect(),
             orders: orders
                 .map(|o| (&o.input.order_ref, o.operations.end - 1))
                 .collect(),
@@ -54,7 +62,7 @@ impl<'a> Supplies<'a> {
 
     /// Returns when the goods of a supply are usable.
     ///
-    /// Production has no goods processing here, as in the summary of a schedule. Give the end
+    /// Apply goods processing for shared production. Give the end
     /// of work by its position.
     fn usable_at(
         &self,
@@ -62,7 +70,16 @@ impl<'a> Supplies<'a> {
         end: impl Fn(usize) -> Option<SchedTime>,
     ) -> Option<SchedTime> {
         match holder {
-            Holder::Operation(index) => end(index),
+            Holder::Operation(index) => {
+                let order = &self.shop.orders[self.shop.operations[index].order]
+                    .input
+                    .order_ref;
+                crate::shared::usable(
+                    self.shop.snapshot,
+                    end(index)?,
+                    self.processing.get(order).copied(),
+                )
+            }
             Holder::Transfer(index) => {
                 let arrival_at = end(self.shop.operations.len() + index)?;
                 let transfer = self.shop.transfers[index];

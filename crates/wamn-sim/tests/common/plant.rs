@@ -578,6 +578,7 @@ impl<'a> Shop<'a> {
             capacity_mode: CapacityMode::Finite,
             direction: Direction::Forward,
             material_mode: MaterialConstraintMode::On,
+            supply_links: None,
             material_scope: MaterialScope::Operation,
             max_days_early: 0,
             priority_policy: PriorityPolicy::DueDate,

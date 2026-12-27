@@ -106,6 +106,8 @@ pub(crate) struct Placement {
 /// Deadline and infinite-capacity cause of one operation or transfer (K20).
 #[derive(Debug)]
 pub(crate) struct Baseline {
+    /// Earliest finish before resource conflicts.
+    pub(crate) earliest_end: Option<SchedTime>,
     /// Latest finish from section 4.3 step 3, or the due time of a transfer.
     latest_finish_at: SchedTime,
     /// Cause if the material-constrained infinite finish is late.
@@ -736,6 +738,7 @@ fn baseline<'a>(
         baselines.insert(
             key,
             Baseline {
+                earliest_end: finish(plans, key),
                 latest_finish_at,
                 cause: None,
             },

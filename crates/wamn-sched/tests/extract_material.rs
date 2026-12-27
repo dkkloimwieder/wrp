@@ -68,6 +68,7 @@ impl Job {
     fn options(&self) -> ExtractOptions {
         ExtractOptions {
             mrp_run_id: Some(self.run),
+            supply_links: Some(sched_core::shared::SupplyLinks::Fixed),
             material_mode: MaterialConstraintMode::On,
             ..SchedFixture { base: &self.f }.options()
         }
@@ -336,6 +337,7 @@ async fn converted_input_blocks_only_when_a_base_unit_balance_remains(pool: PgPo
             &pool,
             &ExtractOptions {
                 mrp_run_id: Some(mrp.run_id),
+                supply_links: Some(sched_core::shared::SupplyLinks::Fixed),
                 material_mode: MaterialConstraintMode::On,
                 ..SchedFixture { base: &f }.options()
             },
@@ -1339,6 +1341,7 @@ async fn stocked_input(pool: &PgPool, reserved: i32) -> TestResult<(Fixture, Uui
         run_type: RunType::Authoritative,
         extract: ExtractOptions {
             mrp_run_id: Some(run_mrp(pool).await?.run_id),
+            supply_links: Some(sched_core::shared::SupplyLinks::Fixed),
             material_mode: MaterialConstraintMode::On,
             horizon_end_at: at(9),
             ..SchedFixture { base: &f }.options()
@@ -1610,7 +1613,8 @@ async fn row_17_material_off_ignores_expiry(pool: PgPool) -> TestResult {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn only_growth_blocks_an_empty_phantom(pool: PgPool) -> TestResult {
-    let (_, options) = phantom_assembly(&pool, false).await?;
+    let (_, mut options) = phantom_assembly(&pool, false).await?;
+    options.supply_links = Some(sched_core::shared::SupplyLinks::Fixed);
     for quantity in [Decimal::new(5, 1), Decimal::ONE, Decimal::TWO] {
         sqlx::query("UPDATE work_order_operation_line SET expected_quantity = $1")
             .bind(quantity)
@@ -1707,6 +1711,7 @@ async fn kit_schedule(pool: &PgPool, convert: bool) -> TestResult<(RunOptions, U
             run_type: RunType::Authoritative,
             extract: ExtractOptions {
                 mrp_run_id: Some(mrp.run_id),
+                supply_links: Some(sched_core::shared::SupplyLinks::Fixed),
                 material_mode: MaterialConstraintMode::On,
                 horizon_end_at: at(8),
                 ..s.options()
@@ -1752,6 +1757,7 @@ async fn early_schedule(f: &Fixture) -> TestResult<RunOptions> {
         run_type: RunType::Simulation,
         extract: ExtractOptions {
             mrp_run_id: Some(mrp.run_id),
+            supply_links: Some(sched_core::shared::SupplyLinks::Fixed),
             material_mode: MaterialConstraintMode::On,
             max_days_early: -1,
             horizon_end_at: at(8),
@@ -1944,3 +1950,27 @@ async fn early_start_waits_for_both_dated_stock_and_transfer(pool: PgPool) -> Te
 
 #[path = "extract_material/scope.rs"]
 mod scope;
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn shared_reads_stock_added_after_mrp(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    job.f.buy(job.part, 1).await?;
+    let mut options = job.options();
+    options.supply_links = None;
+    let before = extract(&pool, &options).await?;
+    let result = schedule(&before.snapshot)?;
+    assert!(result.exceptions.iter().any(|e| e.exception_type
+        == ExceptionType::MaterialUnavailable
+        && e.reason.contains("part")));
+    job.f.stock("new", job.part, 2).await?;
+    let after = extract(&pool, &options).await?;
+    let result = schedule(&after.snapshot)?;
+    sched_core::verify_schedule(&after.snapshot, &result)?;
+    assert!(
+        result
+            .operations
+            .iter()
+            .all(|o| o.scheduled_start_at.is_some())
+    );
+    Ok(())
+}

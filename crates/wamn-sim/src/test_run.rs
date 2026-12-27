@@ -173,6 +173,7 @@ fn keep_condition(document: &mut Value, stored: &Value, number: u32) -> Option<(
 fn an_old_policy_keeps_its_work_dates_and_netting() {
     let mut p = json!({"name":"old"});
     keep_old_rules(&mut p).unwrap();
+    assert_eq!(p["supply_links"], "fixed");
     assert_eq!(p["released_work_dates"], "planned");
     assert_eq!(p["combine_start"], "first_need");
     assert_eq!(p["open_order_tolerance_days"], 0);
@@ -181,6 +182,9 @@ fn an_old_policy_keeps_its_work_dates_and_netting() {
 
 /// Writes the rules of an old policy into it. A start would fill in the defaults of a new run.
 fn keep_old_rules(policy: &mut Value) -> Result<(), Error> {
+    if policy.get("supply_links").is_none() {
+        policy["supply_links"] = json!("fixed");
+    }
     let old: Policy = serde_json::from_value(policy.clone()).map_err(decode)?;
     policy["released_work_dates"] = json!(
         old.released_work_dates

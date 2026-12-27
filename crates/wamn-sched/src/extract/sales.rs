@@ -129,3 +129,31 @@ pub(super) async fn load(
     }
     Ok(lines)
 }
+
+/// Indexes live sales and their releases by demand for the shared balance.
+pub(super) async fn live(
+    db: &mut PgConnection,
+) -> Result<std::collections::BTreeMap<mrp_core::DemandRef, (Uuid, Uuid, Uuid)>, Error> {
+    let mut lines = std::collections::BTreeMap::new();
+    let rows: Vec<(Uuid, Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT l.id,l.sales_order_id,h.customer_id,r.id FROM sales_order_line l
+ JOIN sales_order h ON h.id=l.sales_order_id
+ LEFT JOIN sales_order_line_release r ON r.sales_order_line_id=l.id",
+    )
+    .fetch_all(db)
+    .await?;
+    for (id, order, customer, release) in rows {
+        let row = (id, order, customer);
+        lines.insert(
+            mrp_core::DemandRef::SalesOrderLine(mrp_core::ExtKey(id.to_string())),
+            row,
+        );
+        if let Some(r) = release {
+            lines.insert(
+                mrp_core::DemandRef::SalesOrderLineRelease(mrp_core::ExtKey(r.to_string())),
+                row,
+            );
+        }
+    }
+    Ok(lines)
+}

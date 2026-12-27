@@ -63,6 +63,8 @@ pub struct ExtractOptions {
     pub material_mode: MaterialConstraintMode,
     /// Parts that constrain the first operation.
     pub material_scope: MaterialScope,
+    /// Override the system rule for supply assignments.
+    pub supply_links: Option<sched_core::shared::SupplyLinks>,
     /// Calendar days before the MRP release date. Use -1 to remove the limit.
     pub max_days_early: i32,
     /// Selection rule for ready operations.
@@ -270,6 +272,7 @@ pub(crate) async fn extract_for_run(
     let planning_timezone = fixed.planning_timezone;
     let horizon_end_at = clock.to_utc(fixed.horizon_end_at)?;
     let snapshot = SchedulingSnapshot {
+        pools: Vec::new(),
         config: ScheduleConfig {
             capacity_mode: options.capacity_mode,
             direction: options.direction,
@@ -313,15 +316,7 @@ pub(crate) async fn extract_for_run(
         if !data.snapshot.transfers.is_empty() {
             data.snapshot.local_days = local_days;
         }
-        material::load(
-            &mut tx,
-            clock,
-            run,
-            options.material_scope,
-            options.fail_fast,
-            &mut data,
-        )
-        .await?;
+        material::load(&mut tx, clock, run, options, &mut data).await?;
         receiving_days(&mut tx, clock, horizon_end_at, &mut data).await?;
     } else if options.material_mode == MaterialConstraintMode::On {
         data.warnings

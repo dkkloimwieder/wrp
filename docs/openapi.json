@@ -6632,6 +6632,14 @@
                     "null"
                   ]
                 },
+                "supply_links": {
+                  "default": "shared",
+                  "enum": [
+                    "shared",
+                    "fixed"
+                  ],
+                  "type": "string"
+                },
                 "vendor_choice": {
                   "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
                   "enum": [
@@ -8754,6 +8762,14 @@
                     "integer",
                     "null"
                   ]
+                },
+                "supply_links": {
+                  "default": "shared",
+                  "enum": [
+                    "shared",
+                    "fixed"
+                  ],
+                  "type": "string"
                 },
                 "vendor_choice": {
                   "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
@@ -18001,6 +18017,13 @@
           "status": {
             "type": "string"
           },
+          "supply_links": {
+            "enum": [
+              "shared",
+              "fixed"
+            ],
+            "type": "string"
+          },
           "transfer_holders": {
             "description": "Number of transfers with a value above zero. Null without an explanation.",
             "type": [
@@ -18045,6 +18068,7 @@
           "snapshot_uri",
           "started_at",
           "status",
+          "supply_links",
           "transfer_holders",
           "work_center_holders"
         ],
@@ -19427,6 +19451,13 @@
           "singleton_key": {
             "type": "boolean"
           },
+          "supply_links": {
+            "enum": [
+              "shared",
+              "fixed"
+            ],
+            "type": "string"
+          },
           "timezone": {
             "type": "string"
           }
@@ -19443,6 +19474,7 @@
           "open_order_tolerance_days",
           "plan_capacity",
           "singleton_key",
+          "supply_links",
           "timezone"
         ],
         "type": "object"
@@ -24887,6 +24919,7 @@
         ],
         "system_setting": [
           "combine_start",
+          "supply_links",
           "timezone"
         ],
         "transfer_order_line_status": [
@@ -32862,7 +32895,8 @@
           "planning_timezone",
           "priority_policy",
           "snapshot_uri",
-          "status"
+          "status",
+          "supply_links"
         ],
         "sched_sale": [
           "reason",
@@ -33450,6 +33484,14 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "supply_links": {
+                    "description": "Defaults to the system setting.",
+                    "enum": [
+                      "shared",
+                      "fixed"
+                    ],
+                    "type": "string"
                   }
                 },
                 "required": [],
@@ -34511,7 +34553,8 @@
           "planning_timezone",
           "priority_policy",
           "snapshot_uri",
-          "status"
+          "status",
+          "supply_links"
         ],
         "sched_sale": [
           "reason",
@@ -34670,6 +34713,13 @@
                   },
                   "plan_capacity": {
                     "type": "boolean"
+                  },
+                  "supply_links": {
+                    "enum": [
+                      "shared",
+                      "fixed"
+                    ],
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -34745,6 +34795,13 @@
                     },
                     "plan_capacity": {
                       "type": "boolean"
+                    },
+                    "supply_links": {
+                      "enum": [
+                        "shared",
+                        "fixed"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -34756,7 +34813,8 @@
                     "firm_window_days",
                     "max_plan_rows",
                     "open_order_tolerance_days",
-                    "plan_capacity"
+                    "plan_capacity",
+                    "supply_links"
                   ],
                   "type": "object"
                 }
@@ -37271,6 +37329,14 @@
                                   "null"
                                 ]
                               },
+                              "supply_links": {
+                                "default": "shared",
+                                "enum": [
+                                  "shared",
+                                  "fixed"
+                                ],
+                                "type": "string"
+                              },
                               "vendor_choice": {
                                 "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
                                 "enum": [
@@ -38121,6 +38187,14 @@
                                   "integer",
                                   "null"
                                 ]
+                              },
+                              "supply_links": {
+                                "default": "shared",
+                                "enum": [
+                                  "shared",
+                                  "fixed"
+                                ],
+                                "type": "string"
                               },
                               "vendor_choice": {
                                 "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
@@ -41724,6 +41798,14 @@
                                   "null"
                                 ]
                               },
+                              "supply_links": {
+                                "default": "shared",
+                                "enum": [
+                                  "shared",
+                                  "fixed"
+                                ],
+                                "type": "string"
+                              },
                               "vendor_choice": {
                                 "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
                                 "enum": [
@@ -43037,6 +43119,14 @@
                                   "integer",
                                   "null"
                                 ]
+                              },
+                              "supply_links": {
+                                "default": "shared",
+                                "enum": [
+                                  "shared",
+                                  "fixed"
+                                ],
+                                "type": "string"
                               },
                               "vendor_choice": {
                                 "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
@@ -47608,6 +47698,14 @@
                                   "null"
                                 ]
                               },
+                              "supply_links": {
+                                "default": "shared",
+                                "enum": [
+                                  "shared",
+                                  "fixed"
+                                ],
+                                "type": "string"
+                              },
                               "vendor_choice": {
                                 "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
                                 "enum": [
@@ -48458,6 +48556,14 @@
                                   "integer",
                                   "null"
                                 ]
+                              },
+                              "supply_links": {
+                                "default": "shared",
+                                "enum": [
+                                  "shared",
+                                  "fixed"
+                                ],
+                                "type": "string"
                               },
                               "vendor_choice": {
                                 "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",

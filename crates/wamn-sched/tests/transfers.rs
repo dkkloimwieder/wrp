@@ -137,6 +137,7 @@ fn options(mrp_run: Uuid) -> RunOptions {
             capacity_mode: CapacityMode::Infinite,
             direction: sched_core::Direction::Forward,
             material_mode: MaterialConstraintMode::On,
+            supply_links: None,
             material_scope: MaterialScope::Operation,
             max_days_early: 0,
             priority_policy: sched_core::PriorityPolicy::DueDate,
@@ -317,6 +318,15 @@ async fn test_01_late_production_moves_the_transfer_and_the_receiving_job(
     let mrp_run = mrp(&pool).await?;
     let mut options = options(mrp_run);
     options.extract.capacity_mode = CapacityMode::Finite;
+    let mut shared = Row::delayed(14);
+    shared.status_reason = Some("predecessor_delayed".into());
+    let outcome = shop
+        .check(&options, &shared, at(4) + Duration::hours(14))
+        .await?;
+    sqlx::query("SELECT id FROM sched_transfer WHERE sched_run_id=$1
+        AND supplying_operation_schedule_id IS NOT NULL AND receiving_operation_schedule_id IS NOT NULL")
+        .bind(outcome.run_id).fetch_one(&pool).await?;
+    options.extract.supply_links = Some(sched_core::shared::SupplyLinks::Fixed);
     let row = Row::delayed(14);
     let start = at(4) + Duration::hours(14);
     let outcome = shop.check(&options, &row, start).await?;

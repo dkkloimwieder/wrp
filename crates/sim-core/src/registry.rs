@@ -669,6 +669,19 @@ pub const SETTINGS: &[Setting] = &[
     },
     Setting {
         value_type: ValueType::Choice,
+        default: DefaultValue::Text("shared"),
+        choices: Some(&[
+            choice("shared", "Shared supply"),
+            choice("fixed", "Fixed assignments"),
+        ]),
+        ..policy(
+            "supply_links",
+            "Supply links",
+            "Choose which MRP assignments bind the schedule.",
+        )
+    },
+    Setting {
+        value_type: ValueType::Choice,
         default: DefaultValue::Text(DEFAULT_PRIORITY_RULE.name()),
         choices: Some(&[
             choice("due_date", "Due date"),

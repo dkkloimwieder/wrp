@@ -15,7 +15,7 @@ use mrp_core::{
 };
 use rust_decimal::Decimal;
 use sched_core::material::MaterialScope;
-use sched_core::{MaterialStatus, ResourceGroup, ResourceSelector, RunDuration};
+use sched_core::{ResourceGroup, ResourceSelector, RunDuration};
 use sim_core::assign::NewPlan;
 use sim_core::engine::{NoObserver, Planner, RandomEvents};
 use sim_core::fixture::{DAY_S, date, lot, part, peg, purchase, sale};
@@ -225,9 +225,15 @@ fn goods_in_processing_stay_a_supply_until_they_are_usable() {
         assert_eq!(row.gr_processing_days, 0);
         assert_eq!(run.plan_of(day).ordered(&p), units(0));
         // The scheduler knows the second.
-        let status = run.plan_of(day).sched_input().orders[0].operations[0].material_status;
+        let pools = &run.plan_of(day).sched_input().pools;
         let ready = hour(4 - u32::try_from(day).unwrap(), 9);
-        assert_eq!(status, MaterialStatus::ReadyAt(ready));
+        assert!(
+            pools
+                .iter()
+                .filter(|pool| pool.item_id.0 == p.item_id.0)
+                .flat_map(|pool| &pool.receipts)
+                .any(|r| r.qty == units(4) && r.at == ready)
+        );
     }
     assert_eq!(run.work(&a)[0].1, hour(5, 0));
     // The made units are in processing on day 6.

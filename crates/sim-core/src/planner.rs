@@ -155,7 +155,7 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
     }
 
     fn schedule_with(
-        &self,
+        &mut self,
         date: NaiveDate,
         now: SchedTime,
         world: &World,
@@ -163,6 +163,9 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
     ) -> Result<Schedule, SimError> {
         self.go_on()?;
         self.watch.stage(date, Stage::ScheduleInput);
+        if self.policy.supply_links == sched_core::shared::SupplyLinks::Shared {
+            self.input.update(&self.shop, date, now, world)?;
+        }
         let input = self.sched_input(now, world, times)?;
         let snapshot = input.build()?;
         self.watch.stage(date, Stage::Schedule(&snapshot));

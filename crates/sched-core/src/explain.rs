@@ -427,6 +427,8 @@ pub struct Explanation {
     pub center_days: Vec<CenterDay>,
     /// One entry for each sale, in the order of the input.
     pub sales: Vec<SaleResult>,
+    /// Original line and release for each explained sale.
+    pub sale_rows: Vec<(usize, Vec<usize>)>,
     /// Holders by type, each with the largest values first.
     pub holders: Vec<HolderSums>,
     /// Sales behind the parts and orders with saved values, by holder and sale.
@@ -446,13 +448,49 @@ pub(crate) fn explain(
     result: &SchedulingResult,
     sequence: Vec<&NodeKey>,
     context: &ExplainContext<'_>,
+    makers: &BTreeMap<NodeKey, (NodeKey, EdgeLag)>,
 ) -> Result<Explanation, SchedError> {
-    if let Some(index) = context.sales.iter().position(|s| s.supplies.is_empty()) {
+    if snapshot.pools.is_empty()
+        && let Some(index) = context.sales.iter().position(|s| s.supplies.is_empty())
+    {
         return Err(error::invalid_snapshot(format!(
             "sale {index} has no supply"
         )));
     }
-    let shop = Shop::new(snapshot, view, result, sequence, context);
+    let mut sale_rows = Vec::new();
+    let mut lines = Vec::new();
+    let shared = snapshot.pools.iter().any(|p| !p.sales.is_empty());
+    if shared {
+        let replay = crate::shared::replay(snapshot, result)?;
+        for (i, line) in context.sales.iter().enumerate() {
+            let mut sale = Sale::default();
+            let mut positions = Vec::new();
+            for (j, row) in line.supplies.iter().enumerate() {
+                let supply = if row.supply == Supply::Inventory {
+                    let Some(supply) = replay.sales.get(&(i, j)) else {
+                        continue;
+                    };
+                    supply.clone()
+                } else {
+                    row.supply.clone()
+                };
+                sale.supplies.push(SaleSupply {
+                    supply,
+                    need_end_at: row.need_end_at,
+                });
+                positions.push(j);
+            }
+            if !positions.is_empty() {
+                sale_rows.push((i, positions));
+                lines.push(sale);
+            }
+        }
+    }
+    let context = &ExplainContext {
+        sales: if shared { &lines } else { context.sales },
+        ..*context
+    };
+    let shop = Shop::new(snapshot, view, result, sequence, context, makers);
     let mut reasons = reasons::all(&shop);
     let mut gaps = gaps::all(&shop, &reasons);
     let supplies = sales::Supplies::new(&shop, context);
@@ -477,6 +515,7 @@ pub(crate) fn explain(
         gaps,
         center_days,
         sales,
+        sale_rows,
         holders,
         holder_sales,
         counts,

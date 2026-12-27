@@ -282,6 +282,11 @@ The repository separates planning, database access, and migrations.
 - `migrations/0035_scheduled_means_firm.sql` adds MRP dates and the settings for grouping, tolerance, capacity periods and firming.
   Publication firms scheduled planned work within the firm window. MRP reads the hours, start and finish of firm and open jobs from the last published schedule.
 
+- `migrations/0036_supply_links.sql` stores `supply_links` on the system and the schedule.
+  Use `mrp_core::shared::pools` for live balances after hard allocations.
+  In `sched-core`, `shared.rs` tracks free units by item, site and pool.
+  Use `material::resolve` for hard links and for all links in fixed mode.
+
 ### Scheduling milestone 3
 
 `wamn-sched run` publishes a finite schedule without changing work orders or their operations.

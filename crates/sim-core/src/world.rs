@@ -760,7 +760,7 @@ impl World {
             .iter()
             .filter(|row| matches!(row.key, NeedKey::PlannedLine(..)))
             .count();
-        if parts != self.lots.values().map(|lot| lot.lines.len()).sum() {
+        if parts != self.lots.values().map(|lot| lot.lines.len()).sum::<usize>() {
             return Err(error::invalid_plan(
                 "a part of a planned lot has no requirement",
             ));

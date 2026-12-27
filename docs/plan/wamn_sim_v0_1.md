@@ -82,11 +82,15 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | `name` | text, at most 200 characters, different for each policy | required |
 | `replan_days` | from 1 | 1 |
 | `schedule_days` | from 1 to `replan_days` | 1 |
-| `release_days` | 0, or from `replan_days` | the larger of 7 and `replan_days` |
-| `released_work_dates` | `planned`, `schedule` | `planned` |
+| `release_days` | 0 for release at start, or at least `replan_days` | the larger of 7 and `replan_days` |
+| `released_work_dates` | `planned`, `schedule` | `schedule` |
 | `allow_short_production` | true, false. See section 6. | true |
 | `display_horizon_days` | from `replan_days` | 180 |
 | `combine_days` | from 0, or `"item"` for the policy of each item | system setting |
+| `combine_start` | `first_need`, `fixed` | system setting |
+| `open_order_tolerance_days` | from 0 | system setting |
+| `capacity_period_days` | 1 or 7 | system setting |
+| `supply_links` | `shared`, `fixed` | `shared` for new policies. Old policies keep `fixed`. |
 | `plan_capacity` | true, false | system setting |
 | `capacity_limit_pct` | 1 to 100 | system setting |
 | `capacity_buffer_days` | from 0 | system setting |

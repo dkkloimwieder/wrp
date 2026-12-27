@@ -212,6 +212,9 @@ pub struct Policy {
     /// Parts that a job needs before it starts.
     #[serde(default)]
     pub material_scope: MaterialScope,
+    /// Which MRP assignments bind a schedule.
+    #[serde(default)]
+    pub supply_links: sched_core::shared::SupplyLinks,
     /// Order in which the scheduler places work.
     #[serde(default = "default_priority_rule")]
     pub priority_policy: PriorityRule,
@@ -841,6 +844,7 @@ impl Policy {
             capacity_buffer_days: None,
             max_days_early: 0,
             material_scope: MaterialScope::default(),
+            supply_links: Default::default(),
             priority_policy: PriorityRule::default(),
             forecast_scenario: default_scenario(),
             item_settings: ItemSettings::default(),

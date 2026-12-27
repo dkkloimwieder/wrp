@@ -342,6 +342,7 @@ fn prepare_transfers(
     {
         return Ok(Vec::new());
     }
+    let shared = sched_core::shared::replay(&extracted.snapshot, result)?;
     let suppliers = suppliers(extracted);
     // Equal times need an order that does not depend on identifiers.
     let orders = extracted.snapshot.orders.iter();
@@ -386,6 +387,8 @@ fn prepare_transfers(
                 .get(id)
                 .into_iter()
                 .flatten()
+                .copied()
+                .chain(shared.suppliers.get(id).into_iter().flatten())
                 .filter_map(|op| operations.get(op))
                 .filter(|op| op.scheduled_end_at.is_some())
                 .max_by_key(|op| {
@@ -397,6 +400,7 @@ fn prepare_transfers(
             let receiving = receipt
                 .users
                 .iter()
+                .chain(shared.users.get(id).into_iter().flatten())
                 .filter_map(|op| operations.get(op))
                 .filter(|op| op.scheduled_start_at.is_some())
                 .min_by_key(|op| (op.scheduled_start_at, names.get(&op.op_key.order_ref)));

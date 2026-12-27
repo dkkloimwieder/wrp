@@ -162,6 +162,7 @@ impl Shop {
                 capacity_mode: CapacityMode::Finite,
                 direction: Direction::Forward,
                 material_mode: MaterialConstraintMode::On,
+                supply_links: None,
                 material_scope: MaterialScope::Operation,
                 max_days_early: case.max_days_early,
                 priority_policy: PriorityPolicy::DueDate,

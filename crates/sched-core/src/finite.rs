@@ -11,6 +11,12 @@ use crate::{
     ScheduleConfig, SchedulingResult, SchedulingSnapshot, TimeInterval, crp,
 };
 
+#[derive(Default)]
+pub(crate) struct Limits {
+    pub parts: BTreeMap<NodeKey, crate::material::PartDates>,
+    pub makers: BTreeMap<NodeKey, (NodeKey, crate::EdgeLag)>,
+}
+
 /// Places ready work in priority order.
 ///
 /// A ready transfer precedes every pick, because it uses no resource. Its
@@ -26,6 +32,7 @@ use crate::{
 pub(crate) fn schedule<'v>(
     snapshot: &SchedulingSnapshot,
     view: &'v Validated<'_>,
+    mut limits: Option<&mut Limits>,
 ) -> Result<(SchedulingResult, Vec<&'v NodeKey>), SchedError> {
     let config = &snapshot.config;
     let mut placements = BTreeMap::new();
@@ -45,14 +52,258 @@ pub(crate) fn schedule<'v>(
         }
     }
 
-    while let Some((_, key)) = ready.pop_first() {
-        let placement = place(view, config, key, &placements, &mut occupied)?;
+    let mut profiles = Vec::new();
+    let mut consumers = Vec::new();
+    let mut needs: BTreeMap<&NodeKey, BTreeMap<usize, (rust_decimal::Decimal, SchedTime)>> =
+        BTreeMap::new();
+    let mut outputs = BTreeMap::new();
+    if config.material_mode == MaterialConstraintMode::On {
+        for (i, p) in snapshot.pools.iter().enumerate() {
+            profiles.push(crate::shared::Profile::new(p, config.horizon_end_at)?);
+            let mut ranks = BTreeMap::new();
+            for (k, q, t) in &p.needs {
+                let Some(&(rank, _)) = pending.get(k) else {
+                    return Err(crate::error::missing_reference("unknown shared consumer"));
+                };
+                ranks.insert(rank, k);
+                let row = needs
+                    .entry(k)
+                    .or_default()
+                    .entry(i)
+                    .or_insert((rust_decimal::Decimal::ZERO, *t));
+                row.0 = row
+                    .0
+                    .checked_add(*q)
+                    .ok_or_else(|| crate::error::invalid_snapshot("shared need overflow"))?;
+                row.1 = row.1.min(*t);
+            }
+            consumers.push(ranks);
+            for (k, q, lag) in &p.outputs {
+                outputs
+                    .entry(k)
+                    .or_insert_with(Vec::new)
+                    .push((i, *q, lag.as_ref()));
+            }
+        }
+    }
+    let mut arrivals: BTreeMap<_, (&str, &NodeKey, Option<&crate::EdgeLag>)> = BTreeMap::new();
+    let mut waits = BTreeMap::new();
+    let mut waiting = BTreeMap::new();
+    let mut blocked = vec![std::collections::BTreeSet::new(); profiles.len()];
+    let mut reasons = BTreeMap::new();
+    let mut retry = false;
+    // Every placement removes a node. Without a placement each ready node
+    // waits once, then the first retry places a node or reports its shortage.
+    'pick: while !ready.is_empty() || !waiting.is_empty() {
+        if ready.is_empty() {
+            retry = true;
+            ready.append(&mut waiting);
+        }
+        let Some((rank, key)) = ready.pop_first() else {
+            break;
+        };
+        let mut at = SchedTime(0);
+        let mut limit_by = None;
+        let placement = loop {
+            let from = at;
+            let mut shortage = None;
+            if let Some(parts) = needs.get(key) {
+                let status = match key {
+                    NodeKey::Operation(k) => view.operations[k].material_status,
+                    NodeKey::Transfer(k) => view.transfers[k].material_status,
+                };
+                if let MaterialStatus::ReadyAt(t) = status {
+                    at = at.max(t);
+                }
+                if let Some(t) =
+                    crp::earliest_without_material(view, key, config.horizon_end_at, |k| {
+                        placements
+                            .get(k)
+                            .and_then(|p: &Placement| p.window.ok().map(|w| w.1))
+                    })
+                {
+                    at = at.max(t);
+                }
+                for (&i, &(q, _)) in parts {
+                    let mut held = Vec::new();
+                    if !retry {
+                        for &other in consumers[i].range(..rank).map(|(_, k)| k) {
+                            let (units, date) = needs[other][&i];
+                            let mut limit = date;
+                            let status = match other {
+                                NodeKey::Operation(k) => view.operations[k].material_status,
+                                NodeKey::Transfer(k) => view.transfers[k].material_status,
+                            };
+                            match status {
+                                MaterialStatus::UnknownBlocked => continue,
+                                MaterialStatus::ReadyAt(t) => limit = limit.max(t),
+                                MaterialStatus::NotRequired => {}
+                            }
+                            let Some(t) = crp::earliest_without_material(
+                                view,
+                                other,
+                                config.horizon_end_at,
+                                |k| match placements.get(k) {
+                                    Some(p) => p.window.ok().map(|w| w.1),
+                                    None => baselines.get(k)?.earliest_end,
+                                },
+                            ) else {
+                                continue;
+                            };
+                            limit = limit.max(t);
+                            for (&j, &(amount, _)) in &needs[other] {
+                                if j != i {
+                                    limit = profiles[j]
+                                        .first(limit, amount)?
+                                        .unwrap_or(SchedTime(i64::MAX));
+                                }
+                            }
+                            if limit <= config.horizon_end_at {
+                                held.push((limit, units));
+                            }
+                        }
+                    }
+                    for &(t, u) in &held {
+                        profiles[i].take(t, u)?;
+                    }
+                    let first = profiles[i].first(at, q)?;
+                    for (t, u) in held {
+                        profiles[i].take(t, -u)?;
+                    }
+                    match first {
+                        Ok(t) => {
+                            if t > at {
+                                limit_by = Some((i, Some(t)));
+                            }
+                            at = t;
+                        }
+                        Err(missing) => {
+                            limit_by = Some((i, None));
+                            blocked[i].insert(rank);
+                            shortage = Some(format!(
+                                "{} missing {missing} units",
+                                snapshot.pools[i].item
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+            let placement = if let Some(reason) = shortage {
+                if !retry {
+                    waiting.insert(rank, key);
+                    continue 'pick;
+                }
+                reasons.insert(key, reason);
+                unscheduled(view, key, ExceptionType::MaterialUnavailable)?
+            } else {
+                place(view, config, key, &placements, &occupied, at)?
+            };
+            // Another part or a closed shift can move the start past expiry.
+            // Every retry moves the lower bound strictly forward.
+            if let Ok((start, _)) = placement.window
+                && start > from
+                && needs.get(key).is_some_and(|parts| {
+                    parts
+                        .keys()
+                        .any(|&i| profiles[i].expires_between(from, start))
+                })
+            {
+                at = start;
+                continue;
+            }
+            break placement;
+        };
+        if let Some((i, ready)) = limit_by {
+            let pool = &snapshot.pools[i];
+            if let Some(trace) = limits.as_mut() {
+                if let Some((_, maker, lag)) = ready.and_then(|t| arrivals.get(&(i, t))) {
+                    trace.makers.insert(
+                        key.clone(),
+                        (
+                            (*maker).clone(),
+                            lag.cloned().unwrap_or(crate::EdgeLag::WallSeconds(0)),
+                        ),
+                    );
+                } else {
+                    let item = std::sync::Arc::new(crate::material::PartItem {
+                        number: pool.item.clone(),
+                        id: pool.item_id.clone(),
+                    });
+                    trace
+                        .parts
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(item, ready);
+                }
+            }
+            if let Some(t) = ready {
+                let name = arrivals.get(&(i, t)).map(|r| r.0).or_else(|| {
+                    pool.receipts
+                        .iter()
+                        .find(|r| r.at == t)
+                        .map(|r| r.name.as_str())
+                });
+                if let Some(name) = name {
+                    waits.insert(key, format!("{} ready from {name}", pool.item));
+                }
+            }
+        }
+        if let Some(parts) = needs.get(key) {
+            for &i in parts.keys() {
+                consumers[i].remove(&rank);
+            }
+        }
+        if let Ok((start, end)) = placement.window {
+            if start < end
+                && let Some(LoadTarget::Resource(id)) =
+                    placement.bookings.first().map(|b| &b.target)
+            {
+                let busy = occupied.entry(id.clone()).or_default();
+                // Merge touching neighbors so a run of consecutive jobs costs one retry.
+                let first = busy.partition_point(|i| i.end_at < start);
+                let limit = busy.partition_point(|i| i.start_at <= end);
+                let mut span = TimeInterval {
+                    start_at: start,
+                    end_at: end,
+                };
+                for neighbor in &busy[first..limit] {
+                    span.start_at = span.start_at.min(neighbor.start_at);
+                    span.end_at = span.end_at.max(neighbor.end_at);
+                }
+                busy.splice(first..limit, [span]);
+            }
+
+            if let Some(parts) = needs.get(key) {
+                for (&i, &(q, _)) in parts {
+                    profiles[i].take(start, q)?;
+                }
+            }
+            if let Some(rows) = outputs.get(key) {
+                for &(i, q, lag) in rows {
+                    if let Some(t) = crate::shared::usable(snapshot, end, lag) {
+                        profiles[i].change(t, q)?;
+                        let name = match key {
+                            NodeKey::Operation(k) => view.orders[&k.order_ref].durable_key.as_str(),
+                            NodeKey::Transfer(id) => view.transfers[id].durable_key.as_str(),
+                        };
+                        arrivals.insert((i, t), (name, key, lag));
+                        for rank in std::mem::take(&mut blocked[i]) {
+                            if let Some(k) = waiting.remove(&rank) {
+                                ready.insert(rank, k);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let scheduled = placement.window.is_ok();
         placements.insert(key, placement);
         sequence.push(key);
         if !scheduled {
             continue;
         }
+        retry = false;
         for (succ, _) in &view.successors[key] {
             let Some((rank, count)) = pending.get_mut(succ) else {
                 unreachable!("every successor has a rank");
@@ -82,7 +333,26 @@ pub(crate) fn schedule<'v>(
             sequence.push(key);
         }
     }
-    Ok((crp::report(view, placements, &baselines)?, sequence))
+    let mut result = crp::report(view, placements, &baselines)?;
+    for e in &mut result.exceptions {
+        let Some(k) = e
+            .op_key
+            .clone()
+            .map(NodeKey::Operation)
+            .or_else(|| e.transfer_ref.clone().map(NodeKey::Transfer))
+        else {
+            continue;
+        };
+        if e.exception_type == ExceptionType::MaterialUnavailable
+            && let Some(reason) = reasons.get(&k)
+        {
+            e.reason.clone_from(reason);
+        } else if let Some(wait) = waits.get(&k) {
+            e.reason.push_str(". ");
+            e.reason.push_str(wait);
+        }
+    }
+    Ok((result, sequence))
 }
 
 // One operation with every value of its rank. Lookups in the maps of the view
@@ -198,7 +468,8 @@ fn place(
     config: &ScheduleConfig,
     node: &NodeKey,
     placements: &BTreeMap<&NodeKey, Placement>,
-    occupied: &mut Occupancy,
+    occupied: &Occupancy,
+    shared: SchedTime,
 ) -> Result<Placement, SchedError> {
     let finish = |pred: &NodeKey| placements[pred].window.ok().map(|(_, end)| end);
     let material = config.material_mode == MaterialConstraintMode::On;
@@ -206,7 +477,11 @@ fn place(
     let key = match node {
         NodeKey::Operation(key) => key,
         NodeKey::Transfer(id) => {
-            let input = view.transfers[id];
+            let mut input = view.transfers[id].clone();
+            if shared > SchedTime(0) && input.material_status != MaterialStatus::UnknownBlocked {
+                input.material_status = MaterialStatus::ReadyAt(shared);
+            }
+            let input = &input;
             return match crp::place_transfer(view, node, input, horizon, material, finish) {
                 Ok((trip, delayed_by)) => Ok(Placement {
                     window: Ok((trip.dispatch_at, trip.arrival_at)),
@@ -233,6 +508,7 @@ fn place(
     if material && let MaterialStatus::ReadyAt(ready) = op.material_status {
         start = start.max(ready);
     }
+    start = start.max(shared);
     if start > horizon {
         return unscheduled(view, node, ExceptionType::NoFitInHorizon);
     }
@@ -262,21 +538,6 @@ fn place(
     let Some((winner, w)) = best else {
         return unscheduled(view, node, ExceptionType::NoFitInHorizon);
     };
-    if w.start_at < w.end_at {
-        let busy = occupied.entry(winner.resource_id.clone()).or_default();
-        // Merge touching neighbors so a run of consecutive jobs costs one retry.
-        let first = busy.partition_point(|i| i.end_at < w.start_at);
-        let limit = busy.partition_point(|i| i.start_at <= w.end_at);
-        let mut span = TimeInterval {
-            start_at: w.start_at,
-            end_at: w.end_at,
-        };
-        for neighbor in &busy[first..limit] {
-            span.start_at = span.start_at.min(neighbor.start_at);
-            span.end_at = span.end_at.max(neighbor.end_at);
-        }
-        busy.splice(first..limit, [span]);
-    }
     let mut bookings = Vec::new();
     for (phase, segments) in [(BookingPhase::Setup, w.setup), (BookingPhase::Run, w.run)] {
         bookings.extend(segments.into_iter().map(|segment| ResourceBooking {

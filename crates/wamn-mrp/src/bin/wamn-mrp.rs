@@ -26,6 +26,11 @@ struct Cli {
 enum Command {
     /// Firm work starting within this many days, or all scheduled work.
     SetFirmWindowDays { days: String },
+    /// Choose how schedules use MRP assignments.
+    SetSupplyLinks {
+        #[arg(value_parser=["shared","fixed"])]
+        links: String,
+    },
     /// Set the tolerance for late open orders.
     SetOpenOrderToleranceDays { days: i32 },
     /// Plan capacity by day or week.
@@ -197,6 +202,12 @@ async fn main() -> Result<()> {
                 .execute(&pool)
                 .await?;
             println!("Maximum plan rows  {limit}");
+        }
+        Command::SetSupplyLinks { links } => {
+            sqlx::query("UPDATE system_setting SET supply_links=$1 WHERE singleton_key")
+                .bind(links)
+                .execute(&pool)
+                .await?;
         }
         Command::SetFirmWindowDays { days } => {
             let days = if days == "all" {
