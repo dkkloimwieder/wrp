@@ -76,6 +76,26 @@ async fn a_test_has_the_first_run_and_each_change(pool: PgPool) -> TestResult {
     assert_eq!(record.settings["test"]["first_run_id"], first.to_string());
     assert_eq!(record.settings["seed"], 5);
     assert_eq!(record.start_settings().get("test"), None);
+    // A test can start from each policy of a test. The time comes from its first run.
+    let again = |policy| request(json!({"policy": policy, "items": changes()}));
+    for (policy, expected) in [
+        (
+            4,
+            "All changes, Safety stock test-shell at test-site, Order period test-pump at test-site, All changes (2)",
+        ),
+        (
+            2,
+            "Safety stock test-shell at test-site, Safety stock test-shell at test-site (2), Order period test-pump at test-site, All changes",
+        ),
+    ] {
+        let check = check_test(&pool, id, &again(policy)?).await?;
+        assert!(check.can_start, "{:?}", check.errors);
+        let names = check.policies.iter().filter_map(|row| row["name"].as_str());
+        assert_eq!(names.collect::<Vec<_>>().join(", "), expected);
+    }
+    let check = check_test(&pool, first, &all).await?;
+    let from = check.estimate.map(|estimate| estimate.from_run);
+    assert_eq!(from, Some(first.to_string()));
     let result = read_test(&pool, id).await?;
     assert_eq!(
         (result.first_run_exists, result.base_matches_first_run),
@@ -189,6 +209,13 @@ async fn a_wrong_test_names_its_fault(pool: PgPool) -> TestResult {
         (
             json!({"policy": 1, "items": [
                 {"item": "a", "site": "b", "order_early_days": {"set": 1}},
+                {"work_center": "a", "site": "b", "extra_hours": "3", "hours": "2"}
+            ]}),
+            "items[1].hours is not a known setting",
+        ),
+        (
+            json!({"policy": 1, "items": [
+                {"item": "a", "site": "b", "order_early_days": {"set": 1}},
                 {"work_center": "a", "site": "b", "extra_hours": "2"},
                 {"work_center": "a", "site": "b", "extra_hours": "3"}
             ]}),
@@ -211,6 +238,57 @@ async fn a_wrong_test_names_its_fault(pool: PgPool) -> TestResult {
         text.contains("item nut at test-site has no planning policy"),
         "{text}"
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_test_keeps_the_rules_of_its_policy(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let first = first(&pool).await?;
+    // The second policy is one of an old run, and the first one has no results in condition 2.
+    sqlx::raw_sql(
+        r#"ALTER TABLE sim_run DISABLE TRIGGER sim_run_update_guard;
+           UPDATE sim_run SET settings = jsonb_set(settings, '{policies,1}',
+               (settings #> '{policies,1}') - 'schedule_days' - 'release_days'
+                   - 'allow_short_production'
+               || '{"item_settings": {"items": [{"item": "test-shell", "site": "test-site",
+                    "safety_stock_days": {"set": 5}}]}}');
+           ALTER TABLE sim_case DISABLE TRIGGER USER;
+           UPDATE sim_case SET status = 'failed', error_message = 'x'
+           WHERE policy_number = 1 AND condition_number = 2"#,
+    )
+    .execute(&pool)
+    .await?;
+    let entry = json!({"item": "test-shell", "site": "test-site", "safety_stock_qty": null,
+        "order_early_days": {"set": 7}});
+    let body = request(json!({"policy": 2, "items": [entry]}))?;
+    let check = check_test(&pool, first, &body).await?;
+    assert!(check.can_start, "{:?}", check.errors);
+    for policy in &check.policies {
+        let settings = &policy["settings"];
+        assert_eq!(settings["schedule_days"], 7);
+        assert_eq!(settings["release_days"], 0);
+        assert_eq!(settings["allow_short_production"], false);
+    }
+    // A null is no change, so the item keeps its safety stock.
+    let changed = &check.policies[1];
+    assert_eq!(changed["name"], "Order early test-shell at test-site");
+    assert_eq!(
+        changed["settings"]["item_settings"]["items"],
+        json!([{"item": "test-shell", "site": "test-site", "safety_stock_days": {"set": 5},
+            "order_early_days": {"set": 7}}])
+    );
+
+    let mut body = request(json!({"policy": 1, "items": changes()}))?;
+    let error = check_test(&pool, first, &body).await.err();
+    let error = error.ok_or("no error")?;
+    assert_eq!(
+        error.setting_faults()[0].to_string(),
+        "condition must be one with results, because the policy failed in condition 2"
+    );
+    body.condition = Some(1);
+    assert!(check_test(&pool, first, &body).await?.can_start);
     Ok(())
 }
 

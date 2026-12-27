@@ -54,13 +54,19 @@ impl Speed {
 ///
 /// Returns an error for a database failure.
 pub async fn last_speed(pool: &PgPool) -> Result<Option<Speed>, Error> {
+    speed(pool, None).await
+}
+
+/// Returns the speed of this run, or that of the last completed run if it has none.
+pub(crate) async fn speed(pool: &PgPool, run: Option<Uuid>) -> Result<Option<Speed>, Error> {
     let row: Option<(Uuid, Decimal, i32)> = sqlx::query_as(
         "SELECT id, seconds_per_replan, coalesce((settings->>'threads')::integer, 1)
          FROM sim_run
          WHERE status = 'completed' AND engine_version = $1 AND seconds_per_replan IS NOT NULL
-         ORDER BY completed_at DESC, id DESC LIMIT 1",
+         ORDER BY id IS NOT DISTINCT FROM $2 DESC, completed_at DESC, id DESC LIMIT 1",
     )
     .bind(env!("CARGO_PKG_VERSION"))
+    .bind(run)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|(run_id, seconds_per_replan, threads)| Speed {
