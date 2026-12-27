@@ -22,8 +22,8 @@ use crate::demand::{AverageDemand, in_range, round_quantity, round_up};
 use crate::input::{CaseStart, ConditionStart, PlanningInputs};
 use crate::registry::{self, Place};
 use crate::settings::{
-    ByGroup, Change, CombineDays, ItemChanges, ItemGroup, ItemSettings, PlanningChoice, Policy,
-    RunSettings,
+    ByGroup, Change, CombineDays, ItemChanges, ItemEntry, ItemGroup, ItemSettings, PlanningChoice,
+    Policy, RunSettings,
 };
 use crate::vendors::first_sources;
 use crate::warm_up::own_days;
@@ -253,10 +253,71 @@ struct Sums {
     after: Decimal,
 }
 
+/// The own change of one item for a setting.
+#[derive(Debug, Clone, Copy)]
+struct Own<T> {
+    /// Absent if another setting of the entry replaces the change of the group.
+    change: Option<Change<T>>,
+    used: bool,
+}
+
+/// The entries of single items of a policy.
+struct Entries<'a>(BTreeMap<NodeKey, &'a ItemEntry>);
+
+impl<'a> Entries<'a> {
+    /// Finds the item of each entry by its number.
+    fn new(settings: &'a ItemSettings, snapshot: &PlanningSnapshot) -> Result<Self, SimError> {
+        let mut open: BTreeMap<_, _> = settings
+            .items
+            .iter()
+            .map(|entry| (format!("{}\0{}", entry.item, entry.site), entry))
+            .collect();
+        let mut found = BTreeMap::new();
+        for row in &snapshot.policies {
+            if let Some(entry) = open.remove(&row.durable_key) {
+                found.insert(place(&row.item_id, &row.site_location_id), entry);
+            }
+        }
+        match open.keys().next() {
+            Some(name) => Err(error::invalid_start(format!(
+                "item {} has no planning policy",
+                name.replace('\0', " at ")
+            ))),
+            None => Ok(Self(found)),
+        }
+    }
+
+    /// Returns the own changes of one setting.
+    fn of<T>(&self, read: impl Fn(&ItemEntry) -> Option<Change<T>>) -> BTreeMap<NodeKey, Own<T>> {
+        self.without_group(read, |_| false)
+    }
+
+    /// Does the same, and the items that fit get no change of their group.
+    fn without_group<T>(
+        &self,
+        read: impl Fn(&ItemEntry) -> Option<Change<T>>,
+        fits: impl Fn(&ItemEntry) -> bool,
+    ) -> BTreeMap<NodeKey, Own<T>> {
+        let rows = self.0.iter().filter_map(|(node, entry)| {
+            let change = read(entry);
+            let used = false;
+            (change.is_some() || fits(entry)).then(|| (node.clone(), Own { change, used }))
+        });
+        rows.collect()
+    }
+
+    fn name(&self, node: &NodeKey) -> String {
+        let entry = self.0.get(node);
+        entry.map_or_else(String::new, |row| format!("{} at {}", row.item, row.site))
+    }
+}
+
 /// The changes of one setting and what they did.
 struct Setting<'a, T> {
     key: &'static str,
-    changes: &'a ByGroup<Change<T>>,
+    changes: Option<&'a ByGroup<Change<T>>>,
+    /// They win over the changes of the groups.
+    own: BTreeMap<NodeKey, Own<T>>,
     groups: BTreeMap<ItemGroup, Sums>,
 }
 
@@ -271,27 +332,51 @@ fn sum(values: impl IntoIterator<Item = Decimal>) -> Result<Decimal, SimError> {
 
 impl<'a, T: Copy> Setting<'a, T> {
     /// Returns nothing if the policy does not have the setting.
-    fn new(key: &'static str, changes: &'a ItemChanges<T>) -> Option<Self> {
-        let changes = changes.as_ref()?;
-        let setting = registry::setting(Place::ItemSettings, key);
+    fn new(
+        key: &'static str,
+        changes: &'a ItemChanges<T>,
+        own: BTreeMap<NodeKey, Own<T>>,
+    ) -> Option<Self> {
+        let changes = changes.as_ref();
+        if changes.is_none() && own.values().all(|own| own.change.is_none()) {
+            return None;
+        }
         let groups = ItemGroup::ALL.into_iter().filter(|group| {
-            let known = setting.is_some_and(|setting| setting.group_fault(*group).is_none());
-            known && changes.get(*group).is_some()
+            Self::is_possible(key, *group)
+                && changes.is_some_and(|changes| changes.get(*group).is_some())
         });
         Some(Self {
             key,
             changes,
+            own,
             groups: groups.map(|group| (group, Sums::default())).collect(),
         })
     }
 
-    fn change(&self, group: Option<ItemGroup>) -> Option<(ItemGroup, Change<T>)> {
-        let group = group.filter(|group| self.groups.contains_key(group))?;
-        Some((group, *self.changes.get(group)?))
+    fn is_possible(key: &str, group: ItemGroup) -> bool {
+        let setting = registry::setting(Place::ItemSettings, key);
+        setting.is_some_and(|setting| setting.group_fault(group).is_none())
+    }
+
+    fn change(&self, node: &NodeKey, group: Option<ItemGroup>) -> Option<(ItemGroup, Change<T>)> {
+        let group = group.filter(|group| Self::is_possible(self.key, *group))?;
+        let change = match self.own.get(node) {
+            Some(own) => own.change,
+            None => self.changes.and_then(|changes| changes.get(group)).copied(),
+        };
+        Some((group, change?))
     }
 
     /// Counts one item at a site with its values before and after the change.
-    fn count(&mut self, group: ItemGroup, values: &[(Decimal, Decimal)]) -> Result<(), SimError> {
+    fn count(
+        &mut self,
+        node: &NodeKey,
+        group: ItemGroup,
+        values: &[(Decimal, Decimal)],
+    ) -> Result<(), SimError> {
+        if let Some(own) = self.own.get_mut(node) {
+            own.used = true;
+        }
         let sums = self.groups.entry(group).or_default();
         sums.items += 1;
         sums.changed += u32::from(values.iter().any(|(before, after)| before != after));
@@ -305,7 +390,17 @@ impl<'a, T: Copy> Setting<'a, T> {
         Ok(())
     }
 
-    fn finish(self, rows: &mut Vec<ItemChange>) -> Result<(), SimError> {
+    /// Adds the rows of the groups. Refuses a change of an item that cannot have it.
+    fn finish(self, entries: &Entries<'_>, rows: &mut Vec<ItemChange>) -> Result<(), SimError> {
+        let unused = |(_, own): &(&NodeKey, &Own<T>)| own.change.is_some() && !own.used;
+        if let Some((node, _)) = self.own.iter().find(unused) {
+            let label = registry::setting(Place::ItemSettings, self.key);
+            let label = label.map_or(self.key, |row| row.label);
+            let name = entries.name(node);
+            return Err(error::invalid_start(format!(
+                "{label} has no effect on item {name}"
+            )));
+        }
         for (group, sums) in self.groups {
             let average = |sum| -> Result<_, SimError> {
                 Ok(if sums.numbers > 0 {
@@ -359,6 +454,9 @@ fn rate(stored: Decimal, change: Change<Decimal>) -> Result<Decimal, SimError> {
     })
 }
 
+/// The key of a setting, its changes of the groups and its own changes of single items.
+type Parts<'a, T> = (&'static str, &'a ItemChanges<T>, BTreeMap<NodeKey, Own<T>>);
+
 /// The policies of a snapshot with their items and groups.
 struct Items<'a> {
     policies: &'a mut [ItemPlanningPolicy],
@@ -373,29 +471,29 @@ impl Items<'_> {
     /// apply to the policy.
     fn change<T: Copy>(
         &mut self,
-        (key, changes): (&'static str, &ItemChanges<T>),
-        rows: &mut Vec<ItemChange>,
+        (key, changes, own): Parts<'_, T>,
+        (entries, rows): (&Entries<'_>, &mut Vec<ItemChange>),
         mut edit: impl FnMut(
             &mut ItemPlanningPolicy,
             &NodeKey,
             Change<T>,
         ) -> Result<Option<(Decimal, Decimal)>, SimError>,
     ) -> Result<(), SimError> {
-        let Some(mut setting) = Setting::new(key, changes) else {
+        let Some(mut setting) = Setting::new(key, changes, own) else {
             return Ok(());
         };
         for (policy, (node, group)) in self.policies.iter_mut().zip(&self.places) {
-            let Some((group, change)) = setting.change(*group) else {
+            let Some((group, change)) = setting.change(node, *group) else {
                 continue;
             };
             let values = match edit(policy, node, change) {
                 Ok(None) => continue,
-                Ok(Some(values)) => setting.count(group, &[values]),
+                Ok(Some(values)) => setting.count(node, group, &[values]),
                 Err(error) => Err(error),
             };
             values.map_err(|error| of_item(key, &policy.durable_key, &error))?;
         }
-        setting.finish(rows)
+        setting.finish(entries, rows)
     }
 }
 
@@ -414,6 +512,9 @@ fn of_item(key: &str, durable_key: &str, error: &SimError) -> SimError {
 /// The inputs already have the changes of their condition. The combined days of the policy
 /// must be in its settings, because they replace the period of some items.
 ///
+/// An entry of a single item wins over its group, for each setting alone. Its order period also
+/// wins over the combined days of the policy.
+///
 /// The settings act in a fixed order. First come the yield, the allowance and the forecast,
 /// then the safety stock, the period and the planning method. The order quantity, the
 /// reorder point and the maximum follow, so they also change calculated values. The answer
@@ -421,8 +522,9 @@ fn of_item(key: &str, durable_key: &str, error: &SimError) -> SimError {
 ///
 /// # Errors
 ///
-/// Returns an error if a changed value is outside the numbers of MRP, or if one BOM
-/// revision needs two different allowances.
+/// Returns an error if a changed value is outside the numbers of MRP, if one BOM
+/// revision needs two different allowances, or if an entry names an unknown item or a
+/// setting without an effect on it.
 pub fn apply(
     inputs: &mut PlanningInputs,
     policy: &Policy,
@@ -434,9 +536,16 @@ pub fn apply(
     if settings.is_empty() {
         return Ok(rows);
     }
-    change_yields(inputs, &settings.planned_yield_pct, context, &mut rows)?;
-    change_allowances(inputs, &settings.scrap_allowance_pct, context, &mut rows)?;
-    change_forecasts(inputs, &settings.forecast_qty, context, &mut rows)?;
+    let entries = Entries::new(settings, &inputs.snapshot)?;
+    let own = entries.of(|entry| entry.planned_yield_pct);
+    let changes = (&settings.planned_yield_pct, own);
+    change_yields(inputs, changes, context, (&entries, &mut rows))?;
+    let own = entries.of(|entry| entry.scrap_allowance_pct);
+    let changes = (&settings.scrap_allowance_pct, own);
+    change_allowances(inputs, changes, context, (&entries, &mut rows))?;
+    let own = entries.of(|entry| entry.forecast_qty);
+    let changes = (&settings.forecast_qty, own);
+    change_forecasts(inputs, changes, context, (&entries, &mut rows))?;
 
     let snapshot = &mut inputs.snapshot;
     let mut replaced = BTreeSet::new();
@@ -446,9 +555,11 @@ pub fn apply(
         let items = items.filter(|row| only_made.replaces_period(row));
         replaced.extend(items.map(|row| place(&row.item_id, &row.site_location_id)));
     }
-    let purchases = match settings.planning_method {
-        Some(_) => purchases(snapshot, context)?,
-        None => BTreeMap::new(),
+    let methods = entries.of(|entry| entry.planning_method);
+    let purchases = if settings.planning_method.is_some() || !methods.is_empty() {
+        purchases(snapshot, context)?
+    } else {
+        BTreeMap::new()
     };
     let places = snapshot.policies.iter().map(|row| {
         let node = place(&row.item_id, &row.site_location_id);
@@ -459,19 +570,31 @@ pub fn apply(
         places: places.collect(),
         policies: &mut snapshot.policies,
     };
-    let stock = ("safety_stock_qty", &settings.safety_stock_qty);
-    items.change(stock, &mut rows, |row, _, change| {
+    // One form of the safety stock replaces the other form of the group.
+    let own = entries.without_group(
+        |entry| entry.safety_stock_qty,
+        |entry| entry.safety_stock_days.is_some(),
+    );
+    let stock = ("safety_stock_qty", &settings.safety_stock_qty, own);
+    items.change(stock, (&entries, &mut rows), |row, _, change| {
         edit_stock(row, |stored| quantity(stored, change))
     })?;
-    let stock = ("safety_stock_days", &settings.safety_stock_days);
-    items.change(stock, &mut rows, |row, node, change| {
+    let own = entries.without_group(
+        |entry| entry.safety_stock_days,
+        |entry| entry.safety_stock_qty.is_some(),
+    );
+    let stock = ("safety_stock_days", &settings.safety_stock_days, own);
+    items.change(stock, (&entries, &mut rows), |row, node, change| {
         edit_stock(row, |stored| match change {
             Change::Set(days) => demand.units(node, days.into()),
             Change::Percent(_) => Ok(stored),
         })
     })?;
-    let period = ("order_period_days", &settings.order_period_days);
-    items.change(period, &mut rows, |row, node, change| {
+    let own = entries.of(|entry| entry.order_period_days);
+    // Only an entry also wins over the combined days of the policy.
+    replaced.retain(|node| !own.contains_key(node));
+    let period = ("order_period_days", &settings.order_period_days, own);
+    items.change(period, (&entries, &mut rows), |row, node, change| {
         if row.phantom || !row.mrp_enabled() || replaced.contains(node) {
             return Ok(None);
         }
@@ -487,26 +610,29 @@ pub fn apply(
             (before.into(), (*days).into())
         }))
     })?;
-    let methods = &settings.planning_method;
+    let methods = (&settings.planning_method, methods);
     let replan_days = policy.replan_days;
     use_reorder_points(
         &mut items,
         methods,
         (demand, &purchases, replan_days),
-        &mut rows,
+        (&entries, &mut rows),
     )?;
-    let fixed = ("fixed_order_qty", &settings.fixed_order_qty);
-    items.change(fixed, &mut rows, |row, _, change| {
+    let own = entries.of(|entry| entry.fixed_order_qty);
+    let fixed = ("fixed_order_qty", &settings.fixed_order_qty, own);
+    items.change(fixed, (&entries, &mut rows), |row, _, change| {
         let used = row.replenishes_stock() && row.lot_sizing_rule == LotSizingRule::Foq;
         edit_optional(row.fixed_order_qty.as_mut().filter(|_| used), change)
     })?;
-    let point = ("reorder_point_qty", &settings.reorder_point_qty);
-    items.change(point, &mut rows, |row, _, change| {
+    let own = entries.of(|entry| entry.reorder_point_qty);
+    let point = ("reorder_point_qty", &settings.reorder_point_qty, own);
+    items.change(point, (&entries, &mut rows), |row, _, change| {
         let used = row.replenishes_stock() && row.planning_method == PlanningMethod::Rop;
         edit_optional(row.reorder_point_qty.as_mut().filter(|_| used), change)
     })?;
-    let maximum = ("max_stock_qty", &settings.max_stock_qty);
-    items.change(maximum, &mut rows, |row, _, change| {
+    let own = entries.of(|entry| entry.max_stock_qty);
+    let maximum = ("max_stock_qty", &settings.max_stock_qty, own);
+    items.change(maximum, (&entries, &mut rows), |row, _, change| {
         let used = row.replenishes_stock() && row.lot_sizing_rule == LotSizingRule::MinMax;
         edit_optional(row.max_stock_qty.as_mut().filter(|_| used), change)
     })?;
@@ -515,8 +641,9 @@ pub fn apply(
     let bought: BTreeSet<_> = bought
         .map(|row| place(&row.item_id, &row.site_location_id))
         .collect();
-    let early = ("order_early_days", &settings.order_early_days);
-    items.change(early, &mut rows, |row, node, change| {
+    let own = entries.of(|entry| entry.order_early_days);
+    let early = ("order_early_days", &settings.order_early_days, own);
+    items.change(early, (&entries, &mut rows), |row, node, change| {
         if row.phantom || !row.mrp_enabled() || !bought.contains(node) {
             return Ok(None);
         }
@@ -569,11 +696,11 @@ fn makes<'a>(
 
 fn change_yields(
     inputs: &mut PlanningInputs,
-    changes: &ItemChanges<Decimal>,
+    (changes, own): (&ItemChanges<Decimal>, BTreeMap<NodeKey, Own<Decimal>>),
     context: &ItemContext,
-    rows: &mut Vec<ItemChange>,
+    (entries, rows): (&Entries<'_>, &mut Vec<ItemChange>),
 ) -> Result<(), SimError> {
-    let Some(mut setting) = Setting::new("planned_yield_pct", changes) else {
+    let Some(mut setting) = Setting::new("planned_yield_pct", changes, own) else {
         return Ok(());
     };
     let snapshot = &mut inputs.snapshot;
@@ -587,7 +714,7 @@ fn change_yields(
         if phantoms.contains(&node) {
             continue;
         }
-        if let Some((group, change)) = setting.change(Some(group)) {
+        if let Some((group, change)) = setting.change(&node, Some(group)) {
             let before = source.yield_pct;
             let after = rate(before, change)?.min(Decimal::ONE_HUNDRED);
             yields.insert(source.id.clone(), after);
@@ -602,19 +729,19 @@ fn change_yields(
             source.yield_pct = *changed;
         }
     }
-    for ((_, group), values) in &items {
-        setting.count(*group, values)?;
+    for ((node, group), values) in &items {
+        setting.count(node, *group, values)?;
     }
-    setting.finish(rows)
+    setting.finish(entries, rows)
 }
 
 fn change_allowances(
     inputs: &mut PlanningInputs,
-    changes: &ItemChanges<Decimal>,
+    (changes, own): (&ItemChanges<Decimal>, BTreeMap<NodeKey, Own<Decimal>>),
     context: &ItemContext,
-    rows: &mut Vec<ItemChange>,
+    (entries, rows): (&Entries<'_>, &mut Vec<ItemChange>),
 ) -> Result<(), SimError> {
-    let Some(mut setting) = Setting::new("scrap_allowance_pct", changes) else {
+    let Some(mut setting) = Setting::new("scrap_allowance_pct", changes, own) else {
         return Ok(());
     };
     let snapshot = &mut inputs.snapshot;
@@ -623,21 +750,23 @@ fn change_allowances(
     let mut revisions = BTreeMap::<_, BTreeSet<_>>::new();
     for (source, node, group) in makes(snapshot, context) {
         if let Some(revision) = &source.bom_revision_id {
+            let items = revisions.entry(revision.clone()).or_default();
+            items.insert((node.clone(), group));
             let items = parents.entry((node, group)).or_default();
             items.insert(revision.clone());
-            revisions.entry(revision.clone()).or_default().insert(group);
         }
     }
     let mut values = BTreeMap::<ExtKey, Vec<_>>::new();
     for bom in &mut snapshot.boms {
-        let Some(groups) = revisions.get(&bom.id) else {
+        let Some(items) = revisions.get(&bom.id) else {
             continue;
         };
-        let mut changes = groups.iter().map(|group| setting.change(Some(*group)));
+        let changes = items.iter();
+        let mut changes = changes.map(|(node, group)| setting.change(node, Some(*group)));
         let change = changes.next().flatten().map(|(_, change)| change);
         if changes.any(|other| other.map(|(_, change)| change) != change) {
             return Err(error::invalid_start(format!(
-                "BOM revision {} makes items of several groups, so all of them need the same \
+                "BOM revision {} makes several items, so all of them need the same \
                  scrap allowance",
                 bom.id.0
             )));
@@ -660,14 +789,14 @@ fn change_allowances(
             lines.push((before, after));
         }
     }
-    for ((_, group), revisions) in &parents {
+    for ((node, group), revisions) in &parents {
         let lines = revisions.iter().filter_map(|id| values.get(id));
         let lines: Vec<_> = lines.flatten().copied().collect();
         if !lines.is_empty() {
-            setting.count(*group, &lines)?;
+            setting.count(node, *group, &lines)?;
         }
     }
-    setting.finish(rows)
+    setting.finish(entries, rows)
 }
 
 /// Returns the forecast of a bucket that the planner of a policy assumes.
@@ -687,17 +816,17 @@ pub(crate) fn planned_forecast(
 
 fn change_forecasts(
     inputs: &mut PlanningInputs,
-    changes: &ItemChanges<Decimal>,
+    (changes, own): (&ItemChanges<Decimal>, BTreeMap<NodeKey, Own<Decimal>>),
     context: &ItemContext,
-    rows: &mut Vec<ItemChange>,
+    (entries, rows): (&Entries<'_>, &mut Vec<ItemChange>),
 ) -> Result<(), SimError> {
-    let Some(mut setting) = Setting::new("forecast_qty", changes) else {
+    let Some(mut setting) = Setting::new("forecast_qty", changes, own) else {
         return Ok(());
     };
     let mut items = BTreeMap::<_, Vec<_>>::new();
     for row in &mut inputs.forecasts {
         let node = place(&row.node.item_id, &row.node.site_location_id);
-        if let Some((group, change)) = setting.change(context.group(&node)) {
+        if let Some((group, change)) = setting.change(&node, context.group(&node)) {
             let before = row.quantity;
             row.quantity = quantity(before, change).map_err(|error| {
                 let mut items = inputs.snapshot.policies.iter();
@@ -711,10 +840,10 @@ fn change_forecasts(
             values.push((before, row.quantity));
         }
     }
-    for ((_, group), values) in &items {
-        setting.count(*group, values)?;
+    for ((node, group), values) in &items {
+        setting.count(node, *group, values)?;
     }
-    setting.finish(rows)
+    setting.finish(entries, rows)
 }
 
 /// A purchase of an item from its preferred source.
@@ -762,21 +891,24 @@ fn can_reorder(row: &ItemPlanningPolicy, demand: &AverageDemand, node: &NodeKey)
 /// Stored values win, and only a missing one is calculated.
 fn use_reorder_points(
     items: &mut Items<'_>,
-    changes: &ItemChanges<PlanningChoice>,
+    (changes, own): (
+        &ItemChanges<PlanningChoice>,
+        BTreeMap<NodeKey, Own<PlanningChoice>>,
+    ),
     (demand, purchases, replan_days): (&AverageDemand, &BTreeMap<NodeKey, Purchase>, u32),
-    rows: &mut Vec<ItemChange>,
+    (entries, rows): (&Entries<'_>, &mut Vec<ItemChange>),
 ) -> Result<(), SimError> {
-    let Some(mut setting) = Setting::new("planning_method", changes) else {
+    let Some(mut setting) = Setting::new("planning_method", changes, own) else {
         return Ok(());
     };
     for (row, (node, group)) in items.policies.iter_mut().zip(&items.places) {
-        let Some((group, _)) = setting.change(*group) else {
+        let Some((group, _)) = setting.change(node, *group) else {
             continue;
         };
         let Some(purchase) = purchases.get(node).filter(|_| row.replenishes_stock()) else {
             continue;
         };
-        setting.count(group, &[])?;
+        setting.count(node, group, &[])?;
         let sums = setting.groups.entry(group).or_default();
         if row.planning_method == PlanningMethod::Rop {
             continue;
@@ -796,7 +928,7 @@ fn use_reorder_points(
         // A fixed quantity does not use the maximum, but MRP compares it with the point.
         row.max_stock_qty = None;
     }
-    setting.finish(rows)
+    setting.finish(entries, rows)
 }
 
 /// Returns the reorder point and the order quantity of an item.
@@ -1056,7 +1188,10 @@ pub fn warnings(
                 || changes(&own.planning_method, group)
                     && context.is_bought(&node)
                     && can_reorder(row, demand, &node);
-            let stock = safety_stocks.contains(&(index, group));
+            // The change of a single item says nothing about its group.
+            let stock = safety_stocks.contains(&(index, group))
+                && (changes(&own.safety_stock_qty, group)
+                    || changes(&own.safety_stock_days, group));
             if reorders && changes(&own.order_early_days, group) {
                 ignored.insert(name.clone());
             }

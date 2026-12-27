@@ -22,7 +22,10 @@ mod variants;
 
 pub use crate::random::Distribution;
 pub use conditions::{Condition, STORED_DATA};
-pub use items::{ByGroup, Change, ItemChanges, ItemGroup, ItemSettings, PlanningChoice};
+pub use items::{
+    ByGroup, Change, ItemChanges, ItemEntry, ItemGroup, ItemSettings, MAX_ITEM_ENTRIES,
+    PlanningChoice,
+};
 pub use start::{
     DEFAULT_PEAK_DAYS, DEFAULT_QUANTITY, DataSetChoice, GENERATORS, GeneratedOrders,
     GeneratedStock, Generator, OrdersFrom, StartPreset, StockFrom,

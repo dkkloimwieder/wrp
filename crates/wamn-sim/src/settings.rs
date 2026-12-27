@@ -190,6 +190,14 @@ const STOCK_ITEMS: &str = "stock_items";
 /// The old form of the random events. It has no equal form with two values.
 const OLD_EVENTS: Field = optional("events", Shape::Replaced("is replaced by event_variants"));
 
+/// An own change of one item. Its other fields are the settings of a group.
+const ITEM_ENTRY: &[Field] = &[required("item", Shape::Text), required("site", Shape::Text)];
+
+const ITEM_LIST: &[Field] = &[optional(
+    "items",
+    Shape::List(&Shape::Changes(Place::ItemSettings, ITEM_ENTRY)),
+)];
+
 const POLICY: &[Field] = &[
     required("name", Shape::Text),
     optional("replan_days", Shape::Whole(1, DAYS)),
@@ -217,7 +225,10 @@ const POLICY: &[Field] = &[
         ]),
     ),
     optional("forecast_scenario", Shape::Text),
-    optional("item_settings", Shape::Changes(Place::ItemSettings, &[])),
+    optional(
+        "item_settings",
+        Shape::Changes(Place::ItemSettings, ITEM_LIST),
+    ),
     optional(
         "vendor_choice",
         Shape::OneOf(&["stored", "cheapest", "fastest", "most_reliable"]),
@@ -487,7 +498,9 @@ fn read_object(
         let Some(value) = object.get(setting.key).filter(|value| !value.is_null()) else {
             continue;
         };
-        let grouped = !setting.groups.is_empty();
+        // An entry of a single item has no groups.
+        let single = fields.iter().any(|field| field.name == "item");
+        let grouped = !setting.groups.is_empty() && !single;
         let path = place(setting.key);
         if let Some(change) = read_change(value, setting, grouped, &path, &mut found.faults) {
             read.insert(setting.key.to_owned(), change);

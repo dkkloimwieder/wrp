@@ -181,6 +181,142 @@ fn change(plant: &Plant, item_settings: Value) -> Changed {
     try_change(plant, &policy(item_settings)).unwrap()
 }
 
+#[test]
+fn an_entry_of_an_item_wins_over_its_group() {
+    let shop = shop(|_| {});
+    let entry = |item: &str, settings: Value| {
+        let mut entry = json!({"item": item, "site": "site"});
+        let fields = settings.as_object().unwrap().clone();
+        entry.as_object_mut().unwrap().extend(fields);
+        entry
+    };
+    let changed = change(
+        &shop.plant,
+        json!({
+            "safety_stock_days": {"set": 2},
+            "order_early_days": {"purchased": {"set": 1}},
+            "items": [
+                entry("bolt", json!({"safety_stock_qty": {"set": "11"}, "order_early_days": {"set": 4}})),
+                entry("frame", json!({"order_period_days": {"set": 5}, "planned_yield_pct": {"set": "95"}})),
+                entry("pump", json!({"scrap_allowance_pct": {"set": "7"}}))
+            ]
+        }),
+    );
+    // The own quantity replaces the days of the group. The other items keep the group.
+    assert_eq!(changed.item("bolt").safety_stock_qty, units(11));
+    assert_ne!(changed.item("pump").safety_stock_qty, units(6));
+    let early = ["bolt", "grease"].map(|name| changed.item(name).order_early_days);
+    assert_eq!(early, [4, 1]);
+    assert_eq!(changed.item("frame").combine_days, 5);
+    // The allowance belongs to the parent item, so the lines of the pump change.
+    let lines = &changed.inputs.snapshot.boms[0].components;
+    assert_eq!(lines[1].scrap_allowance_rate, dec("0.07"));
+}
+
+#[test]
+fn an_entry_changes_only_its_item_and_also_a_combined_period() {
+    let shop = shop(|_| {});
+    let settings = |value| Policy {
+        combine_days: Some(CombineDays::Days(20)),
+        ..policy(value)
+    };
+    let entry =
+        json!({"items": [{"item": "pump", "site": "site", "order_period_days": {"set": 9}}]});
+    let changed = try_change(&shop.plant, &settings(entry)).unwrap();
+    let stored = shop.plant.inputs();
+    for (row, before) in changed
+        .inputs
+        .snapshot
+        .policies
+        .iter()
+        .zip(&stored.snapshot.policies)
+    {
+        let mut expected = before.clone();
+        if row.item_id.0 == "pump" {
+            expected.combine_days = 9;
+        }
+        assert_eq!(*row, expected);
+    }
+    let rows = &changed.rows;
+    assert_eq!((rows.len(), rows[0].items, rows[0].changed), (1, 1, 1));
+    // A change of the group does not win over the combined days.
+    let group = try_change(
+        &shop.plant,
+        &settings(json!({"order_period_days": {"set": 9}})),
+    );
+    let pump = group.unwrap().item("pump").combine_days;
+    assert_eq!(pump, stored.snapshot.policies[0].combine_days);
+}
+
+#[test]
+fn an_entry_without_an_item_or_an_effect_names_the_reason() {
+    let shop = shop(|_| {});
+    let error = |item: &str, change: &str, value: Value| {
+        let entry = json!({"items": [{"item": item, "site": "site", change: value}]});
+        let error = try_change(&shop.plant, &policy(entry))
+            .map(|_| ())
+            .unwrap_err();
+        error.to_string().lines().next().unwrap().to_owned()
+    };
+    assert_eq!(
+        error("nut", "order_early_days", json!({"set": 1})),
+        "invalid data setup: item nut at site has no planning policy"
+    );
+    for (item, setting, value, label) in [
+        ("pump", "order_early_days", json!({"set": 1}), "Order early"),
+        (
+            "fixed",
+            "order_period_days",
+            json!({"set": 1}),
+            "Order period",
+        ),
+        (
+            "bolt",
+            "planned_yield_pct",
+            json!({"set": "90"}),
+            "Planned yield",
+        ),
+    ] {
+        assert_eq!(
+            error(item, setting, value),
+            format!("invalid data setup: {label} has no effect on item {item} at site")
+        );
+    }
+}
+
+#[test]
+fn the_entries_of_items_have_the_rules_of_a_group() {
+    let entry = |item: &str| json!({"item": item, "site": "S", "order_period_days": {"set": 0}});
+    let mut both = entry("B");
+    both["order_period_days"] = json!({"set": 3});
+    both["safety_stock_qty"] = json!({"set": "1"});
+    both["safety_stock_days"] = json!({"set": 1});
+    let empty = json!({"item": "C", "site": "S"});
+    let settings = json!({"items": [entry("A"), both, empty, {"item": "B", "site": "S", "order_early_days": {"set": 1}}]});
+    let run = RunSettings::new(date(0), vec![policy(settings)]);
+    let error = run.validate(1).unwrap_err();
+    let faults = error.setting_faults().iter().map(ToString::to_string);
+    assert_eq!(
+        faults.collect::<Vec<_>>(),
+        [
+            "policies[0].item_settings.items[0].order_period_days.set must be from 1 to 366",
+            "policies[0].item_settings.items[1].safety_stock_days cannot be used together with Safety stock",
+            "policies[0].item_settings.items[2] must have a change",
+            "policies[0].item_settings.items[3] is equal to the item and the site of entry 2",
+        ]
+    );
+    // An entry keeps its form in the stored settings.
+    let settings = read(json!({"items": [both_form()]}));
+    assert_eq!(
+        serde_json::to_value(settings).unwrap(),
+        json!({"items": [both_form()]})
+    );
+}
+
+fn both_form() -> Value {
+    json!({"item": "B", "site": "S", "safety_stock_qty": {"percent": "10"}, "order_early_days": {"set": 2}})
+}
+
 fn numbers(row: &ItemChange) -> (u32, u32, Option<Decimal>, Option<Decimal>) {
     (
         row.items,
@@ -589,7 +725,7 @@ fn a_shared_revision_cannot_have_two_allowances() {
     let own = json!({"scrap_allowance_pct": {"finished": {"set": "3"}}});
     let error = try_change(&shop.plant, &policy(own)).err().unwrap();
     assert!(
-        error.is_invalid_start() && error.to_string().contains("several groups"),
+        error.is_invalid_start() && error.to_string().contains("makes several items"),
         "{error}"
     );
     let same = json!({"scrap_allowance_pct": {"finished": {"set": "3"}, "assembly": {"set": "3"}}});
