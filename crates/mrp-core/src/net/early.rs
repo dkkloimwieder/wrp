@@ -424,11 +424,10 @@ pub(super) fn settle(
         .collect();
     needs.sort_unstable();
     for (_, id, mut open) in needs {
-        let rework = pool.own_inputs.contains(&id);
         while !open.is_zero() {
             let next = supplies
                 .iter()
-                .position(|(key, _)| !rework || !pool.rework_outputs.contains(key));
+                .position(|(key, _)| !pool.rework.circular(id, key));
             let Some((i, (key, quantity))) = next.and_then(|i| Some((i, supplies.get_mut(i)?)))
             else {
                 // The needs of an item without new lots can lose their units.
@@ -441,6 +440,7 @@ pub(super) fn settle(
                 open = qty::checked_sub(open, take)?;
                 *quantity = qty::checked_sub(*quantity, take)?;
                 let expected = pool.supplies[key].expected_date();
+                pool.rework.record(id, key);
                 pegs.push(soft_peg(id, key.clone(), expected, take));
             }
             if quantity.is_zero() {
@@ -505,8 +505,11 @@ fn drop_rows(plan: &mut PlanState<'_>, pool: &mut PoolState<'_>, first_action: u
         .into_iter()
         .filter_map(|(id, quantity)| Some((known(&id)?, quantity)))
         .collect();
-    let own = std::mem::take(&mut pool.own_inputs);
-    pool.own_inputs = own.into_iter().filter_map(|id| known(&id)).collect();
+    let own = std::mem::take(&mut pool.rework.inputs);
+    pool.rework.inputs = own
+        .into_iter()
+        .filter_map(|(id, job)| Some((known(&id)?, job)))
+        .collect();
     let real = std::mem::take(&mut pool.real_rows);
     pool.real_rows = real
         .into_iter()

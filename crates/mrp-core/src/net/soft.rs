@@ -853,7 +853,6 @@ impl Need<'_> {
         };
         let day = self.requirement.need_date;
         let mut attainable_day = None;
-        let rework = pool.own_inputs.contains(&self.requirement.id);
         while self.open > Decimal::ZERO {
             let Some(key) = queue.get(*index) else { break };
             let Some(balance) = pool.supplies.get_mut(key) else {
@@ -866,11 +865,10 @@ impl Need<'_> {
                 queue.remove(*index);
                 continue;
             }
-            let circular = rework
-                && pool
-                    .rework_outputs
-                    .contains(pool.free_parts.get(key).unwrap_or(key));
-            if circular || balance.is_refill(self.refills_before) {
+            let supply = pool.free_parts.get(key).unwrap_or(key);
+            if pool.rework.circular(self.requirement.id, supply)
+                || balance.is_refill(self.refills_before)
+            {
                 *index += 1;
                 continue;
             }
@@ -902,6 +900,7 @@ impl Need<'_> {
                 _ => {}
             }
             self.take(key, balance)?;
+            pool.rework.record(self.requirement.id, supply);
             // Explosion uses the whole lot. The first regular peg in need order
             // sets its priority, even when part of the refill stays in reserve.
             if let SupplyRef::Planned(id) = key {

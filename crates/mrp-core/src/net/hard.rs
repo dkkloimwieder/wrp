@@ -59,6 +59,7 @@ pub(super) fn pre_match(
         supply.remaining_qty = qty::checked_sub(supply.remaining_qty, quantity)?;
 
         let effective_avail_date = supply.expected_date().filter(|_| !supply.uncertain);
+        pool.rework.record(requirement.id, &allocation.supply);
         peggings.push(Pegging {
             requirement_id: requirement.id,
             pegging_type: PeggingType::Hard,

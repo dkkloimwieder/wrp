@@ -162,7 +162,7 @@ fn no_job_of_a_random_plant_covers_its_own_input() {
 }
 
 #[test]
-fn row_328_rework_jobs_need_independent_inputs() {
+fn row_328_rework_jobs_cannot_close_a_circle() {
     for count in [2, 3] {
         let mut b = SnapshotBuilder::default();
         let x = b.item("X");
@@ -185,13 +185,40 @@ fn row_328_rework_jobs_need_independent_inputs() {
                 })
                 .map(|peg| peg.pegged_qty)
                 .sum();
-            assert_eq!(bought, Decimal::from(5 * count));
+            assert_eq!(bought, Decimal::from(5), "one purchase starts the chain");
             let total: Decimal = result.planned_orders.iter().map(|lot| lot.quantity).sum();
-            assert_eq!(total, bought, "the sale uses the job outputs");
+            assert_eq!(total, Decimal::from(5 * count));
+            s.demands.reverse();
+            s.supplies.reverse();
+            assert_eq!(result, plan(&s).unwrap());
             assert_eq!(
                 result.actions_by_type(ActionType::DependencyCycle).count(),
                 0
             );
         }
+    }
+}
+
+#[test]
+fn row_328_rework_can_use_an_earlier_jobs_output() {
+    let mut b = SnapshotBuilder::default();
+    let x = b.item("X");
+    b.buy(&x, 10);
+    b.free_stock(&x, 5);
+    let a = b.work_order(&x, 5, 0, 2, Some(1));
+    let second = b.work_order(&x, 5, 3, 5, Some(1));
+    b.work_order_input(&a, &x, 5, 0);
+    let input = b.work_order_input(&second, &x, 5, 3);
+    let mut s = b.build();
+    for capacity in [None, Some(CapacityInput::default())] {
+        s.capacity = capacity;
+        let result = plan(&s).unwrap();
+        assert!(result.planned_orders.is_empty());
+        assert!(result.peggings.iter().any(|peg| peg.supply == a
+            && peg.pegged_qty == Decimal::from(5)
+            && need(&result, peg).demand == input));
+        s.demands.reverse();
+        s.supplies.reverse();
+        assert_eq!(result, plan(&s).unwrap());
     }
 }

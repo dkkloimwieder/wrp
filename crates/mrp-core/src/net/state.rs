@@ -203,10 +203,53 @@ pub(super) struct PoolState<'a> {
     pub(super) real_units: Vec<(NaiveDate, Decimal)>,
     /// Free stock before the units of early goods moved to their plan dates.
     pub(super) early_stock: Option<Decimal>,
-    /// Rework inputs keep their pegs through later exchanges.
-    pub(super) own_inputs: BTreeSet<ReqId>,
-    /// No rework input can use these outputs, or jobs could depend on each other.
-    pub(super) rework_outputs: BTreeSet<SupplyRef>,
+    pub(super) rework: Rework,
+}
+
+/// Rework inputs keep their pegs through later exchanges.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Rework {
+    pub(super) inputs: BTreeMap<ReqId, SupplyRef>,
+    // Each job points to the jobs whose outputs it uses.
+    edges: BTreeMap<SupplyRef, BTreeSet<SupplyRef>>,
+}
+
+impl Rework {
+    pub(super) fn register(&mut self, id: ReqId, job: SupplyRef) {
+        self.edges.entry(job.clone()).or_default();
+        self.inputs.insert(id, job);
+    }
+
+    pub(super) fn circular(&self, id: ReqId, supply: &SupplyRef) -> bool {
+        let Some(job) = self.inputs.get(&id) else {
+            return false;
+        };
+        if !self.edges.contains_key(supply) {
+            return false;
+        }
+        let mut pending = vec![supply];
+        let mut seen = BTreeSet::new();
+        while let Some(other) = pending.pop() {
+            if other == job {
+                return true;
+            }
+            if seen.insert(other) {
+                pending.extend(&self.edges[other]);
+            }
+        }
+        false
+    }
+
+    pub(super) fn record(&mut self, id: ReqId, supply: &SupplyRef) {
+        if let Some(job) = self.inputs.get(&id)
+            && self.edges.contains_key(supply)
+        {
+            self.edges
+                .entry(job.clone())
+                .or_default()
+                .insert(supply.clone());
+        }
+    }
 }
 
 /// Group of lots that an earlier plan formed and that has a real order.
