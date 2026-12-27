@@ -27,7 +27,7 @@ use sim_core::calendar::{ClockDay, SimClock};
 use sim_core::charts::SalesLineOwner;
 use sim_core::demand::{AverageDemand, average_demand};
 use sim_core::engine::Names;
-use sim_core::extra_hours::{CenterFacts, CenterName};
+use sim_core::extra_hours::{CenterFacts, CenterName, ShiftCalendars};
 use sim_core::input::{
     Case, CaseStart, ConditionStart, FactoryData, PlanningInputs, SalesDetails, StartData,
     changed_inputs, changes_inputs,
@@ -40,7 +40,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 use wamn_mrp::extract::{cost_input, cost_snapshot};
 use wamn_mrp::{ExtractOptions, Extracted, Rows, extract_on};
-use wamn_sched::static_on;
+use wamn_sched::{static_on, stored_shifts};
 
 use crate::check::release_warnings;
 use crate::generate::factory::Factory;
@@ -433,7 +433,11 @@ async fn read(
         .iter()
         .any(|policy| !policy.extra_hours.is_empty())
     {
-        Some(center_facts(db).await?)
+        let shifts = ShiftCalendars {
+            by_calendar: stored_shifts(db, start_at, end_at, &timezone).await?,
+            end_at: SchedTime(end_at.signed_duration_since(start_at).num_seconds()),
+        };
+        Some((center_facts(db).await?, shifts))
     } else {
         None
     };
@@ -581,8 +585,8 @@ async fn read(
             vendors,
             warnings: facts.into_iter().chain(warnings).collect(),
         };
-        if let Some((centers, limit_pct)) = centers {
-            data.add_extra_hours(&centers, limit_pct)?;
+        if let Some(((centers, limit_pct), shifts)) = centers {
+            data.add_extra_hours(&centers, &shifts, limit_pct)?;
         }
         // The run makes the same plan again. The user learns now what it leaves out.
         let charts = data.chart_plan()?;

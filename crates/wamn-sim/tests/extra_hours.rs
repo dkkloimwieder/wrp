@@ -37,6 +37,22 @@ fn with_hours(hours: &str) -> RunSettings {
     settings
 }
 
+/// Gives the second press a night shift that touches the shift of the next morning. It has no
+/// work in a part of one night.
+async fn night_shift(pool: &PgPool) -> TestResult {
+    sqlx::raw_sql(
+        "INSERT INTO shift_calendar_window
+             SELECT uuidv7(), id, d, '22:00', '06:00', NULL
+             FROM shift_calendar, generate_series(0, 4) d WHERE code = 'early';
+         INSERT INTO shift_calendar_exception (id, shift_calendar_id, start_at, end_at, available)
+             SELECT uuidv7(), id, '2026-01-17T00:00Z', '2026-01-17T02:00Z', false
+             FROM shift_calendar WHERE code = 'early';",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Lets both stations of the presses work three hours longer in the stored shifts.
 async fn longer_shifts(pool: &PgPool) -> TestResult {
     sqlx::raw_sql(
@@ -44,11 +60,13 @@ async fn longer_shifts(pool: &PgPool) -> TestResult {
          INSERT INTO shift_calendar_window
              SELECT uuidv7(), c.id, d, w.s, w.e, NULL
              FROM shift_calendar c CROSS JOIN generate_series(0, 4) d
-             JOIN (VALUES ('early+3', time '06:00', time '17:00'), ('both+3', '06:00', '14:00'),
+             JOIN (VALUES ('early+3', time '06:00', time '14:00'), ('early+3', '22:00', '09:00'),
+                          ('both+3', '06:00', '14:00'),
                           ('both+3', '14:00', '01:00')) w(code, s, e) ON w.code = c.code;
          INSERT INTO shift_calendar_exception (id, shift_calendar_id, start_at, end_at, available)
              SELECT uuidv7(), c.id, e.start_at, e.end_at, false
-             FROM shift_calendar_exception e, shift_calendar c WHERE c.code = 'both+3';
+             FROM shift_calendar_exception e JOIN shift_calendar o ON o.id = e.shift_calendar_id
+             JOIN shift_calendar c ON c.code = o.code || '+3';
          UPDATE sched_resource r SET shift_calendar_id = n.id
              FROM shift_calendar o, shift_calendar n
              WHERE o.id = r.shift_calendar_id AND n.code = o.code || '+3'
@@ -93,13 +111,14 @@ async fn extra_hours_work_as_longer_stored_shifts(pool: PgPool) -> TestResult {
         .bind(PRESS)
         .execute(&pool)
         .await?;
+    night_shift(&pool).await?;
     let settings = prepare(&pool, with_hours("3")).await?;
     let policy = start_data(&pool, &settings).await?;
     assert!(
         policy
             .warnings
             .iter()
-            .all(|row| !row.contains("extra hours")),
+            .any(|row| row.contains("are shorter on some days")),
         "{:?}",
         policy.warnings
     );
@@ -118,8 +137,7 @@ async fn extra_hours_work_as_longer_stored_shifts(pool: PgPool) -> TestResult {
         assert_eq!(longer.1[id].1, station.1, "the normal week of {id}");
         let (own, stored) = (&longer.1[id].0, &station.0);
         assert_eq!(own.len(), stored.len());
-        // The stored calendars end one hour before the clock, after the last plan.
-        for (index, shift) in stored.iter().enumerate().take(stored.len() - 1) {
+        for (index, shift) in stored.iter().enumerate() {
             assert_eq!(own.get(index), Some(shift), "shift {index} of {id}");
         }
     }

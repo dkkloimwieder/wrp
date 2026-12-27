@@ -344,6 +344,8 @@ struct StaticInputs {
     routes: operations::Routes,
 }
 
+pub use calendars::stored_shifts;
+
 /// Reads calendars, resources and operation templates through an open connection.
 ///
 /// Time zero is `snapshot_at`, cut to whole seconds. The range ends at

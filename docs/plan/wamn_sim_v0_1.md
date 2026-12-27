@@ -382,7 +382,7 @@ Its first policy is the selected policy without a change. One policy follows for
 
 - A shift that starts today and ends tomorrow belongs to today. A day without a shift stays closed.
 - The extra time ends at the start of the next shift at the latest. If hours are lost by this, the run has a warning.
-- A closure in the middle or at the end of a shift ends the open time there, so the extra hours start at that time.
+- The extra time starts at the end of the shift. A closed time stays closed, also in the extra time. If a closure takes all shifts of a day, the day gets no extra time.
 - One function gives the longer intervals. The scheduler, the factory, the hours of MRP and the open hours of the results use it.
 - MRP gets the hours of the longest station, and the hours of all stations multiplied by the usable percent. Time after midnight counts on the next date.
 - If `plan_capacity` is off, MRP has no hours, and only the other three change.
