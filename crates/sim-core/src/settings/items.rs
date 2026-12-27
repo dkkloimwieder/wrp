@@ -1,5 +1,7 @@
 //! Changes of the item settings in a policy.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -178,6 +180,88 @@ pub struct ItemSettings {
     /// Forecast quantities.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forecast_qty: ItemChanges<Decimal>,
+    /// Own changes of single items. They win over the changes of the groups.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<ItemEntry>,
+}
+
+/// Most entries of [ItemSettings::items] in one policy.
+pub const MAX_ITEM_ENTRIES: usize = 50;
+
+/// Changes of one item at one site.
+///
+/// The fields are those of [ItemSettings]. An absent one follows the group of the item.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[expect(missing_docs, reason = "ItemSettings explains the same names")]
+pub struct ItemEntry {
+    /// Number of the item.
+    pub item: String,
+    /// Number of the site.
+    pub site: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_stock_qty: Option<Change<Decimal>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_stock_days: Option<Change<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_period_days: Option<Change<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_order_qty: Option<Change<Decimal>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reorder_point_qty: Option<Change<Decimal>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_stock_qty: Option<Change<Decimal>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_early_days: Option<Change<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_yield_pct: Option<Change<Decimal>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrap_allowance_pct: Option<Change<Decimal>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planning_method: Option<Change<PlanningChoice>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_qty: Option<Change<Decimal>>,
+}
+
+impl ItemEntry {
+    /// Returns the mode and the number of each present change.
+    fn changes(&self) -> Vec<(&'static str, (Mode, Option<Decimal>))> {
+        // A new field does not compile until it is here.
+        let Self {
+            item: _,
+            site: _,
+            safety_stock_qty,
+            safety_stock_days,
+            order_period_days,
+            fixed_order_qty,
+            reorder_point_qty,
+            max_stock_qty,
+            order_early_days,
+            planned_yield_pct,
+            scrap_allowance_pct,
+            planning_method,
+            forecast_qty,
+        } = self;
+        let rows = [
+            ("safety_stock_qty", safety_stock_qty.as_ref().map(plain)),
+            ("safety_stock_days", safety_stock_days.as_ref().map(plain)),
+            ("order_period_days", order_period_days.as_ref().map(plain)),
+            ("fixed_order_qty", fixed_order_qty.as_ref().map(plain)),
+            ("reorder_point_qty", reorder_point_qty.as_ref().map(plain)),
+            ("max_stock_qty", max_stock_qty.as_ref().map(plain)),
+            ("order_early_days", order_early_days.as_ref().map(plain)),
+            ("planned_yield_pct", planned_yield_pct.as_ref().map(plain)),
+            (
+                "scrap_allowance_pct",
+                scrap_allowance_pct.as_ref().map(plain),
+            ),
+            ("planning_method", planning_method.as_ref().map(plain)),
+            ("forecast_qty", forecast_qty.as_ref().map(plain)),
+        ];
+        let rows = rows.into_iter();
+        rows.filter_map(|(key, change)| Some((key, change?)))
+            .collect()
+    }
 }
 
 /// One change without its type: its group, its mode and its number.
@@ -195,10 +279,14 @@ impl ItemSettings {
         *self == Self::default()
     }
 
-    /// Returns the keys of the settings that are present.
+    /// Returns the keys of the settings that a group or an item has, in the order of the list.
     #[must_use]
     pub fn keys(&self) -> Vec<&'static str> {
-        self.entries().into_iter().map(|(key, _)| key).collect()
+        let own = self.items.iter().flat_map(ItemEntry::changes);
+        let groups = self.entries().into_iter().map(|(key, _)| key);
+        let used: BTreeSet<_> = groups.chain(own.map(|(key, _)| key)).collect();
+        let all = registry::SETTINGS.iter().map(|setting| setting.key);
+        all.filter(|key| used.contains(key)).collect()
     }
 
     /// Returns the groups of each change that is present, or nothing for one change for all items.
@@ -225,6 +313,7 @@ impl ItemSettings {
             scrap_allowance_pct,
             planning_method,
             forecast_qty,
+            items: _,
         } = self;
         let rows = [
             ("safety_stock_qty", entries(safety_stock_qty)),
@@ -261,6 +350,40 @@ impl ItemSettings {
             }
         }
         self.check_safety_stock(path, faults);
+        self.check_items(&format!("{path}.items"), faults);
+    }
+
+    fn check_items(&self, path: &str, faults: &mut Faults) {
+        faults.check(
+            self.items.len() <= MAX_ITEM_ENTRIES,
+            path,
+            format!("must have at most {MAX_ITEM_ENTRIES} entries"),
+        );
+        let mut places = BTreeMap::new();
+        for (index, entry) in self.items.iter().enumerate() {
+            let path = format!("{path}[{index}]");
+            let changes = entry.changes();
+            faults.check(!changes.is_empty(), &path, "must have a change");
+            for (key, change) in changes {
+                let place = format!("{path}.{key}");
+                check_change(Place::ItemSettings, key, &place, None, change, faults);
+            }
+            if entry.safety_stock_qty.is_some() && entry.safety_stock_days.is_some() {
+                let label = registry::setting(Place::ItemSettings, "safety_stock_qty")
+                    .map_or("safety_stock_qty", |setting| setting.label);
+                faults.add(
+                    FaultCode::ConflictingSettings,
+                    format!("{path}.safety_stock_days"),
+                    format!("cannot be used together with {label}"),
+                );
+            }
+            let first = *places.entry((&entry.item, &entry.site)).or_insert(index);
+            faults.check(
+                first == index,
+                path,
+                format!("is equal to the item and the site of entry {}", first + 1),
+            );
+        }
     }
 
     fn check_safety_stock(&self, path: &str, faults: &mut Faults) {

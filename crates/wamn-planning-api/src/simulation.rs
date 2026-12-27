@@ -19,10 +19,10 @@ use serde_json::{Map, Value, json};
 use sim_core::report::{CaseReport, CaseStatistics, ExtraDays, Statistic, report};
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_sim::{ListOptions, MAX_DELETED_RUNS, RunRecord, RunSort, RunStatus};
+use wamn_sim::{ListOptions, MAX_DELETED_RUNS, RunRecord, RunSort, RunStatus, TestRequest};
 
 use crate::{
-    actions::action,
+    actions::{action, decimal_string},
     clear,
     error::{Error, JsonBody},
 };
@@ -53,6 +53,8 @@ impl From<wamn_sim::Error> for Error {
             let problems = error.data_problems();
             let title = "The simulation cannot start. The data has";
             refused(title, problems.len(), "problem", json!(problems))
+        } else if error.is_not_completed() {
+            Self::new(StatusCode::CONFLICT, "A test needs a completed simulation.")
         } else if error.is_run_in_progress() {
             Self::with_details(
                 StatusCode::CONFLICT,
@@ -144,9 +146,20 @@ pub(crate) async fn run(
     JsonBody(document): JsonBody<Value>,
 ) -> Result<(StatusCode, Json<Value>), Error> {
     let settings = wamn_sim::parse_settings(&document)?;
+    accept(observer, async move {
+        wamn_sim::start_run(&pool, settings).await
+    })
+    .await
+}
+
+/// Starts a run and calculates it in the background.
+async fn accept(
+    observer: Option<Extension<RunObserver>>,
+    start: impl Future<Output = Result<wamn_sim::StartedRun, wamn_sim::Error>> + Send + 'static,
+) -> Result<(StatusCode, Json<Value>), Error> {
     // A client that disconnects must not stop the run between its admission and its work.
     let answer = action(async move {
-        let run = wamn_sim::start_run(&pool, settings).await?;
+        let run = start.await?;
         let id = run.run_id();
         let answer = started(&run);
         let report = move |event: RunEvent<'_>| {
@@ -170,6 +183,61 @@ pub(crate) async fn run(
     })
     .await?;
     Ok((StatusCode::ACCEPTED, Json(answer)))
+}
+
+/// Starts a test of changes for single items of a completed run.
+pub(crate) async fn test(
+    State(pool): State<PgPool>,
+    observer: Option<Extension<RunObserver>>,
+    path: Result<Path<String>, PathRejection>,
+    JsonBody(request): JsonBody<TestRequest>,
+) -> Result<(StatusCode, Json<Value>), Error> {
+    let first = run_id(path)?;
+    let (status, Json(mut answer)) = accept(observer, async move {
+        wamn_sim::start_test(&pool, first, &request).await
+    })
+    .await?;
+    answer["first_run_id"] = json!(first.to_string());
+    Ok((status, Json(answer)))
+}
+
+/// Tells what a start of this test would do, with the estimated time.
+pub(crate) async fn check_test(
+    State(pool): State<PgPool>,
+    path: Result<Path<String>, PathRejection>,
+    JsonBody(request): JsonBody<TestRequest>,
+) -> Result<Json<Value>, Error> {
+    let first = run_id(path)?;
+    let answer = wamn_sim::check_test(&pool, first, &request).await?;
+    Ok(Json(json!(answer)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestParameters {
+    holding_cost_pct: Option<String>,
+}
+
+/// Holding cost of a test that names none, in percent of the stock value for one year.
+const HOLDING_COST_PCT: u32 = 20;
+
+/// Reads the results of a test against its policy without a change.
+pub(crate) async fn test_result(
+    State(pool): State<PgPool>,
+    path: Result<Path<String>, PathRejection>,
+    uri: Uri,
+) -> Result<Json<Value>, Error> {
+    let id = run_id(path)?;
+    let Query(params) =
+        Query::<TestParameters>::try_from_uri(&uri).map_err(|_| invalid("holding_cost_pct"))?;
+    let percent = match params.holding_cost_pct {
+        None => HOLDING_COST_PCT.into(),
+        Some(text) => decimal_string(&text)
+            .filter(|percent| (Decimal::ZERO..=Decimal::ONE_THOUSAND).contains(percent))
+            .ok_or_else(|| invalid("holding_cost_pct"))?,
+    };
+    let result = wamn_sim::read_test(&pool, id, percent).await?;
+    Ok(Json(json!(result)))
 }
 
 /// Tells what a start with these settings would do.
@@ -367,6 +435,8 @@ fn summary(record: &RunRecord) -> Map<String, Value> {
         ("max_extra_days", settings["max_extra_days"].clone()),
         ("trials", settings["trials"].clone()),
         ("seed", settings["seed"].clone()),
+        // Only a test of changes has one.
+        ("first_run_id", settings["test"]["first_run_id"].clone()),
         // A run from before the data sets has no such setting.
         (
             "data_sets",

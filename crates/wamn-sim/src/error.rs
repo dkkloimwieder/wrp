@@ -41,6 +41,8 @@ enum ErrorType {
     UnknownRuns(Vec<Uuid>),
     #[error("simulation run {0} has already ended. Its status is {status}", status = .1.name())]
     AlreadyEnded(Uuid, RunStatus),
+    #[error("simulation run {0} has no results. Its status is {status}", status = .1.name())]
+    NotCompleted(Uuid, RunStatus),
     #[error("these simulation runs are running, cancel them first: {}", list(.0))]
     StillRunning(Vec<Uuid>),
     #[error("{0} simulation runs are too many for one delete, the limit is {MAX_DELETED_RUNS}")]
@@ -123,6 +125,11 @@ pub(crate) fn unknown_runs(ids: Vec<Uuid>) -> Error {
 /// Reports a cancel that came after the end of the run.
 pub(crate) fn already_ended(id: Uuid, status: RunStatus) -> Error {
     capture(ErrorType::AlreadyEnded(id, status))
+}
+
+/// Reports the start of a test from a run without results.
+pub(crate) fn not_completed(id: Uuid, status: RunStatus) -> Error {
+    capture(ErrorType::NotCompleted(id, status))
 }
 
 /// Reports all runs of a delete together that have not ended.
@@ -275,6 +282,11 @@ impl Error {
     /// Returns whether another simulation holds the lock of this database.
     pub fn is_run_in_progress(&self) -> bool {
         matches!(self.error_type, ErrorType::RunInProgress(_))
+    }
+
+    /// Returns whether a test needs the results of a run that has none.
+    pub fn is_not_completed(&self) -> bool {
+        matches!(self.error_type, ErrorType::NotCompleted(..))
     }
 
     /// Returns the run that prevents a new start.

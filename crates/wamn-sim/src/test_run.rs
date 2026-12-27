@@ -1,0 +1,397 @@
+//! A test of changes for single items, with the start of a completed run.
+//!
+//! The test has the same seed, trials, events, conditions and data setup as the first run. Its
+//! first policy has no change. One policy follows for each change, and a last one has all
+//! changes together.
+
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sim_core::proposals::holding_cost;
+use sim_core::registry::{self, Place};
+use sim_core::report::{Summary, differences};
+use sim_core::result::{CaseTrials, TrialValues, round_stored};
+use sim_core::settings::SettingFault;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::{
+    CheckAnswer, Error, RunRecord, RunStatus, SimulationSettings, StartedRun, check_settings,
+    error, parse_settings, read_record, read_run, start_run,
+};
+
+/// Most changes of one test.
+pub const MAX_CHANGES: usize = 10;
+/// The settings of the entry of an item in a policy of the test.
+const ENTRIES: &str = "policies[0].item_settings.";
+
+/// The changes of a test.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestRequest {
+    /// Number of the policy that the test starts from.
+    pub policy: u32,
+    /// Number of the only condition of the test. Absent means all conditions of the first run.
+    #[serde(default)]
+    pub condition: Option<u32>,
+    /// The changes, in the form of the entries of `item_settings.items`.
+    pub items: Vec<Value>,
+    /// A text for the list of runs.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+fn invalid(field: &str, message: impl Into<String>) -> Error {
+    error::invalid_settings(vec![SettingFault::new(field, message)])
+}
+
+/// Puts an entry into the item settings of a policy, over an old entry of the same place.
+fn put(policy: &mut Value, entry: &Map<String, Value>) {
+    let settings = &mut policy["item_settings"];
+    if !settings["items"].is_array() {
+        settings["items"] = json!([]);
+    }
+    let same = |old: &Value| old["item"] == entry["item"] && old["site"] == entry["site"];
+    let Some(items) = settings["items"].as_array_mut() else {
+        return;
+    };
+    let Some(old) = items.iter_mut().find(|old| same(old)) else {
+        items.push(Value::Object(entry.clone()));
+        return;
+    };
+    let Some(old) = old.as_object_mut() else {
+        return;
+    };
+    // The two forms of the safety stock exclude each other.
+    let stock = ["safety_stock_qty", "safety_stock_days"];
+    if stock.iter().any(|key| entry.contains_key(*key)) {
+        old.retain(|key, _| !stock.contains(&key.as_str()));
+    }
+    old.extend(entry.clone());
+}
+
+/// Names the settings and the item of a change.
+fn name(entry: &Map<String, Value>) -> String {
+    let labels = entry.keys().filter_map(|key| {
+        let setting = registry::setting(Place::ItemSettings, key)?;
+        Some(setting.label)
+    });
+    let labels: Vec<_> = labels.collect();
+    let text = |key: &str| entry.get(key).and_then(Value::as_str).unwrap_or_default();
+    format!("{} {} at {}", labels.join(", "), text("item"), text("site"))
+}
+
+/// Keeps only one condition with its variant of each event.
+fn keep_condition(document: &mut Value, stored: &Value, number: u32) -> Option<()> {
+    let index = usize::try_from(number).ok()?.checked_sub(1)?;
+    let row = stored["condition_matrix"].get(index)?;
+    let entry = usize::try_from(row["condition"].as_u64()?).ok()?;
+    let entry = stored["conditions"].get(entry.checked_sub(1)?)?.clone();
+    document["conditions"] = json!([entry]);
+    for (event, variants) in document["event_variants"].as_object_mut()? {
+        let variant = row["event_variants"].get(event).and_then(Value::as_u64);
+        let variant = variant.and_then(|number| usize::try_from(number).ok());
+        let variant = variant.and_then(|number| variants.get(number.checked_sub(1)?));
+        *variants = variant.map_or_else(|| json!([]), |variant| json!([variant]));
+    }
+    Some(())
+}
+
+/// Returns the settings of a test. The faults name the entries as `items[0].order_early_days`.
+fn document(first: &RunRecord, request: &TestRequest) -> Result<Value, Error> {
+    let mut document = first.start_settings();
+    let policies = document["policies"].as_array();
+    let position = usize::try_from(request.policy).ok();
+    let position = position.and_then(|number| number.checked_sub(1));
+    let base = policies
+        .zip(position)
+        .and_then(|(all, index)| all.get(index));
+    let Some(base) = base.cloned() else {
+        return Err(invalid("policy", "is not a policy of the first run"));
+    };
+    if let Some(number) = request.condition
+        && keep_condition(&mut document, &first.settings, number).is_none()
+    {
+        return Err(invalid("condition", "is not a condition of the first run"));
+    }
+    if !(1..=MAX_CHANGES).contains(&request.items.len()) {
+        let message = format!("must have from 1 to {MAX_CHANGES} entries");
+        return Err(invalid("items", message));
+    }
+    document["note"] = json!(request.note);
+    // One policy with only the entries gives each fault once, with its place in the request.
+    document["policies"] = json!([{"name": "test", "item_settings": {"items": request.items}}]);
+    if let Err(error) = parse_settings(&document) {
+        let faults = error.setting_faults().iter().cloned();
+        let faults = faults.map(|mut fault| {
+            if let Some(field) = fault.field.strip_prefix(ENTRIES) {
+                fault.field = field.to_owned();
+            }
+            fault
+        });
+        return Err(error::invalid_settings(faults.collect()));
+    }
+    let entries: Vec<_> = request.items.iter().filter_map(Value::as_object).collect();
+    let mut policies = vec![base.clone()];
+    for entry in &entries {
+        let mut policy = base.clone();
+        policy["name"] = json!(name(entry));
+        put(&mut policy, entry);
+        policies.push(policy);
+    }
+    // With one change, the last policy would be equal to the second one.
+    if entries.len() > 1 {
+        let mut all = base;
+        all["name"] = json!("All changes");
+        for entry in &entries {
+            put(&mut all, entry);
+        }
+        policies.push(all);
+    }
+    document["policies"] = json!(policies);
+    Ok(document)
+}
+
+async fn first_run(pool: &PgPool, id: Uuid) -> Result<RunRecord, Error> {
+    let first = read_record(pool, id).await?;
+    if first.status == RunStatus::Completed {
+        Ok(first)
+    } else {
+        Err(error::not_completed(id, first.status))
+    }
+}
+
+/// Checks a test and returns its cases and the estimated time. It stores nothing.
+///
+/// # Errors
+///
+/// Returns [invalid settings](Error::is_invalid_settings) for a wrong request,
+/// [an unknown run](Error::is_unknown_run) and
+/// [a run without results](Error::is_not_completed).
+pub async fn check_test(
+    pool: &PgPool,
+    first: Uuid,
+    request: &TestRequest,
+) -> Result<CheckAnswer, Error> {
+    let first = first_run(pool, first).await?;
+    check_settings(pool, &document(&first, request)?).await
+}
+
+/// Starts a test. Its settings have the ID of the first run and the changes.
+///
+/// # Errors
+///
+/// Returns the errors of [check_test] and of [start_run].
+pub async fn start_test(
+    pool: &PgPool,
+    first: Uuid,
+    request: &TestRequest,
+) -> Result<StartedRun, Error> {
+    let run = first_run(pool, first).await?;
+    let settings = SimulationSettings {
+        test: Some(json!({
+            "first_run_id": first.to_string(),
+            "policy": request.policy,
+            "condition": request.condition,
+            "items": request.items,
+        })),
+        ..parse_settings(&document(&run, request)?)?
+    };
+    start_run(pool, settings).await
+}
+
+/// The change of a value in the trials: a policy of the test minus the policy without a change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestChange {
+    /// The mean, rounded to six places.
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub mean: Option<Decimal>,
+    /// The value at 10 percent by nearest rank.
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub p10: Option<Decimal>,
+    /// The value at 90 percent by nearest rank.
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub p90: Option<Decimal>,
+}
+
+impl TestChange {
+    fn new(pairs: impl IntoIterator<Item = (Decimal, Decimal)>) -> Self {
+        let Summary { mean, p10, p90, .. } = differences(pairs).summary;
+        let number = |value: Option<Decimal>| value.map(|value| round_stored(value).normalize());
+        Self {
+            mean: number(mean),
+            p10: number(p10),
+            p90: number(p90),
+        }
+    }
+}
+
+/// What one policy of a test changed in one condition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestCase {
+    /// Number of the condition in the test.
+    pub condition_number: u32,
+    /// Its name.
+    pub condition: String,
+    /// Why the case or the policy without a change has no result.
+    pub error_message: Option<String>,
+    /// Days of all late lines and of all lines not shipped.
+    pub late_days: TestChange,
+    /// Lines on time.
+    pub lines_on_time: TestChange,
+    /// Average stock value.
+    pub stock_value: TestChange,
+    /// Holding cost of this stock in the counted days.
+    pub holding_cost: TestChange,
+}
+
+/// The results of one policy of a test.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TestPolicy {
+    /// Number of the policy in the test.
+    pub policy_number: u32,
+    /// Its name.
+    pub policy: String,
+    /// The change of the policy. Null for all changes together.
+    pub change: Option<Value>,
+    /// The results in each condition.
+    pub conditions: Vec<TestCase>,
+}
+
+/// The results of a test against its policy without a change.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TestResult {
+    /// The run that the test starts from.
+    pub first_run_id: String,
+    /// Whether this run still exists.
+    pub first_run_exists: bool,
+    /// Whether the policy without a change has the results of the first run. False means that
+    /// somebody changed the data in between. Null if nobody can compare them.
+    pub base_matches_first_run: Option<bool>,
+    /// Cost of holding stock for one year, in percent of its value.
+    #[serde(with = "rust_decimal::serde::str")]
+    pub holding_cost_pct: Decimal,
+    /// One entry for each change, then all changes together.
+    pub policies: Vec<TestPolicy>,
+}
+
+fn compare(
+    case: &CaseTrials,
+    base: Option<&CaseTrials>,
+    (percent, days): (Decimal, u32),
+) -> TestCase {
+    let failure = |case: &CaseTrials| case.outcome.as_ref().err().cloned();
+    let base_trials = base.map(CaseTrials::trials).unwrap_or_default();
+    let change = |read: &dyn Fn(&TrialValues) -> Option<Decimal>| {
+        let pairs = case.trials().iter().zip(base_trials);
+        TestChange::new(pairs.filter_map(|(a, b)| Some((read(a)?, read(b)?))))
+    };
+    TestCase {
+        condition_number: case.case.numbers().1,
+        condition: case.condition.clone(),
+        error_message: failure(case).or_else(|| base.and_then(failure)),
+        late_days: change(&|trial| Some(trial.late_days_total())),
+        lines_on_time: change(&|trial| Some(trial.lines_on_time.into())),
+        stock_value: change(&|trial| Some(trial.stock_value_avg)),
+        holding_cost: change(&|trial| holding_cost(trial.stock_value_avg, percent, days)),
+    }
+}
+
+/// Reads the results of a completed test.
+///
+/// `holding_cost_pct` is the cost of holding stock for one year in percent of its value.
+///
+/// # Errors
+///
+/// Returns [an unknown run](Error::is_unknown_run), [a run without
+/// results](Error::is_not_completed), and [invalid settings](Error::is_invalid_settings) for a
+/// run that is no test.
+pub async fn read_test(
+    pool: &PgPool,
+    id: Uuid,
+    holding_cost_pct: Decimal,
+) -> Result<TestResult, Error> {
+    let stored = read_run(pool, id).await?;
+    let record = &stored.record;
+    let test = &record.settings["test"];
+    let first = test["first_run_id"]
+        .as_str()
+        .and_then(|id| Uuid::try_parse(id).ok());
+    let Some(first) = first else {
+        return Err(invalid("id", "is not a test of changes"));
+    };
+    let results = stored
+        .results
+        .as_ref()
+        .ok_or_else(|| error::not_completed(id, record.status))?;
+    let days = record.settings["days"].as_u64();
+    let days = days.and_then(|days| u32::try_from(days).ok()).unwrap_or(0);
+    let mut policies = Vec::<TestPolicy>::new();
+    for case in results.iter().filter(|case| case.case.policy > 0) {
+        let (policy_number, _) = case.case.numbers();
+        if policies
+            .last()
+            .is_none_or(|last| last.policy_number != policy_number)
+        {
+            policies.push(TestPolicy {
+                policy_number,
+                policy: case.policy.clone(),
+                change: test["items"].get(case.case.policy - 1).cloned(),
+                conditions: Vec::new(),
+            });
+        }
+        let mut bases = results.iter();
+        let base =
+            bases.find(|base| base.case.policy == 0 && base.case.condition == case.case.condition);
+        if let Some(policy) = policies.last_mut() {
+            let holding = (holding_cost_pct, days);
+            policy.conditions.push(compare(case, base, holding));
+        }
+    }
+    let engine: Option<String> =
+        sqlx::query_scalar("SELECT engine_version FROM sim_run WHERE id = $1")
+            .bind(first)
+            .fetch_optional(pool)
+            .await?;
+    let base_matches_first_run = if engine.as_ref() == Some(&record.engine_version) {
+        Some(matches(pool, (first, id), test).await?)
+    } else {
+        None
+    };
+    Ok(TestResult {
+        first_run_id: first.to_string(),
+        first_run_exists: engine.is_some(),
+        base_matches_first_run,
+        holding_cost_pct,
+        policies,
+    })
+}
+
+/// Compares each trial of the policy without a change with the same trial of the first run.
+async fn matches(
+    pool: &PgPool,
+    (first, test): (Uuid, Uuid),
+    request: &Value,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "WITH first AS (
+             SELECT CASE WHEN $4::bigint IS NULL THEN condition_number ELSE 1 END AS condition,
+                    to_jsonb(r) - '{sim_run_id,policy_number,policy_name,condition_number,condition_name}'::text[]
+                        AS trial
+             FROM sim_result r WHERE sim_run_id = $1 AND policy_number = $3
+              AND ($4 IS NULL OR condition_number = $4)
+         ), test AS (
+             SELECT condition_number,
+                    to_jsonb(r) - '{sim_run_id,policy_number,policy_name,condition_number,condition_name}'::text[]
+             FROM sim_result r WHERE sim_run_id = $2 AND policy_number = 1
+         )
+         SELECT NOT EXISTS (SELECT FROM (TABLE first EXCEPT TABLE test) d)
+            AND NOT EXISTS (SELECT FROM (TABLE test EXCEPT TABLE first) d)",
+    )
+    .bind(first)
+    .bind(test)
+    .bind(request["policy"].as_i64())
+    .bind(request["condition"].as_i64())
+    .fetch_one(pool)
+    .await
+}

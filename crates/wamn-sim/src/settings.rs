@@ -43,6 +43,8 @@ pub struct SimulationSettings {
     pub warm_up_omitted: bool,
     /// Fields of the start that the user left out and whose default depends on another value.
     pub start_from_default: Vec<&'static str>,
+    /// The first run and the changes of a test. Absent for every other run.
+    pub test: Option<Value>,
 }
 
 impl From<RunSettings> for SimulationSettings {
@@ -55,6 +57,7 @@ impl From<RunSettings> for SimulationSettings {
             vary_combinations: false,
             warm_up_omitted: false,
             start_from_default: Vec::new(),
+            test: None,
         }
     }
 }
@@ -82,6 +85,8 @@ pub struct CompleteSettings {
     pub start_from_default: Vec<&'static str>,
     /// The data sets that the run uses, with their names at the start.
     pub data_sets: Vec<UsedDataSet>,
+    /// The first run and the changes of a test. Absent for every other run.
+    pub test: Option<Value>,
     /// The planning time zone. The start data must have the same one.
     pub timezone: String,
 }
@@ -190,6 +195,14 @@ const STOCK_ITEMS: &str = "stock_items";
 /// The old form of the random events. It has no equal form with two values.
 const OLD_EVENTS: Field = optional("events", Shape::Replaced("is replaced by event_variants"));
 
+/// An own change of one item. Its other fields are the settings of a group.
+const ITEM_ENTRY: &[Field] = &[required("item", Shape::Text), required("site", Shape::Text)];
+
+const ITEM_LIST: &[Field] = &[optional(
+    "items",
+    Shape::List(&Shape::Changes(Place::ItemSettings, ITEM_ENTRY)),
+)];
+
 const POLICY: &[Field] = &[
     required("name", Shape::Text),
     optional("replan_days", Shape::Whole(1, DAYS)),
@@ -217,7 +230,10 @@ const POLICY: &[Field] = &[
         ]),
     ),
     optional("forecast_scenario", Shape::Text),
-    optional("item_settings", Shape::Changes(Place::ItemSettings, &[])),
+    optional(
+        "item_settings",
+        Shape::Changes(Place::ItemSettings, ITEM_LIST),
+    ),
     optional(
         "vendor_choice",
         Shape::OneOf(&["stored", "cheapest", "fastest", "most_reliable"]),
@@ -366,6 +382,7 @@ pub fn parse_settings(document: &Value) -> Result<SimulationSettings, Error> {
             vary_combinations,
             warm_up_omitted,
             start_from_default,
+            test: None,
         })
     } else {
         Err(error::invalid_settings(faults))
@@ -487,7 +504,9 @@ fn read_object(
         let Some(value) = object.get(setting.key).filter(|value| !value.is_null()) else {
             continue;
         };
-        let grouped = !setting.groups.is_empty();
+        // An entry of a single item has no groups.
+        let single = fields.iter().any(|field| field.name == "item");
+        let grouped = !setting.groups.is_empty() && !single;
         let path = place(setting.key);
         if let Some(change) = read_change(value, setting, grouped, &path, &mut found.faults) {
             read.insert(setting.key.to_owned(), change);
@@ -715,6 +734,7 @@ pub(crate) async fn complete(
         vary_combinations,
         warm_up_omitted,
         start_from_default,
+        test,
     } = settings;
     // The orders and the stock of one day are the real state, so its first days count too.
     let is_state = run.orders_from == OrdersFrom::DataSet
@@ -770,6 +790,7 @@ pub(crate) async fn complete(
             start_from_default,
             run,
             data_sets: Vec::new(),
+            test,
             timezone,
         },
         warm_up_omitted: warm_up_omitted && !is_state,
@@ -779,7 +800,7 @@ pub(crate) async fn complete(
 }
 
 // These fields are results of the start. A new start does not accept them.
-const ADDED: [&str; 8] = [
+const ADDED: [&str; 9] = [
     "timezone",
     "counted_from",
     "end_date",
@@ -788,6 +809,7 @@ const ADDED: [&str; 8] = [
     "from_default",
     "start_from_default",
     "data_sets",
+    "test",
 ];
 
 /// Builds the stored settings. Every field is present, and an event that is off has an empty list.
@@ -817,6 +839,9 @@ pub(crate) fn document(settings: &CompleteSettings) -> Result<Value, Error> {
     document["from_default"] = json!(settings.from_default);
     document["start_from_default"] = json!(settings.start_from_default);
     document["data_sets"] = json!(settings.data_sets);
+    if let Some(test) = &settings.test {
+        document["test"] = test.clone();
+    }
     document["note"] = json!(settings.note);
     document["timezone"] = json!(settings.timezone);
     document["counted_from"] = json!(run.counted_from());
@@ -860,6 +885,7 @@ mod tests {
             from_default: vec![Vec::new()],
             start_from_default: Vec::new(),
             data_sets: Vec::new(),
+            test: None,
             timezone: "UTC".into(),
         };
         let stored = document(&settings).unwrap();

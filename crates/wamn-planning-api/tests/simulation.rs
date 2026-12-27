@@ -69,6 +69,35 @@ async fn hold_ends(pool: &PgPool) -> Result<PgConnection> {
     Ok(barrier)
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_test_of_changes_needs_a_completed_run(pool: PgPool) -> TestResult {
+    let keys = keys(&pool).await?;
+    let mut run = admit(&pool, &new_run()).await?;
+    let path = |end: &str| format!("/api/simulation/{}/test{end}", run.run_id());
+    let (test, check) = (path(""), path("/check"));
+    let body = json!({"policy": 1, "items": [
+        {"item": "P", "site": "S", "order_early_days": {"set": 400}}
+    ]});
+    for path in [&test, &check] {
+        let error = call(&pool, "POST", path, &body, 409).await?;
+        assert_eq!(error["message"], "A test needs a completed simulation.");
+    }
+    let unknown = format!("/api/simulation/{}/test", Uuid::nil());
+    call(&pool, "POST", &unknown, &body, 404).await?;
+    run.finish(&result(keys), Counters::default()).await?;
+    for path in [&test, &check] {
+        let error = call(&pool, "POST", path, &body, 422).await?;
+        assert_eq!(error["errors"][0]["field"], "items[0].order_early_days.set");
+    }
+    call(&pool, "POST", &test, &json!({"policy": 1}), 400).await?;
+    call(&pool, "GET", &test, &Value::Null, 422).await?;
+    let wrong = format!("{test}?holding_cost_pct=-1");
+    call(&pool, "GET", &wrong, &Value::Null, 400).await?;
+    let list = get(&pool, "/api/simulation").await?;
+    assert_eq!(list["simulations"][0]["first_run_id"], Value::Null);
+    Ok(())
+}
+
 // Test 45 of the order.
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_45_one_of_two_starts_runs_and_the_other_gets_409(pool: PgPool) -> TestResult {

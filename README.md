@@ -1140,6 +1140,7 @@ curl -fsS "$api/simulation?status=completed&limit=10" | jq '.simulations'
 - `warnings` in the detail lists facts about the data that do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. The list is null until the run has read its data. The service also writes the warnings to its log.
 - If another simulation runs in the database, the answer is HTTP 409 with its `run_id`.
 - `replans_total` has the schedules of all extra days, with and without an MRP run. If a trial ends earlier, `replans_done` also counts the schedules that it did not need. So the quotient never falls, and it reaches 1 only with the last trial.
+- `POST /api/simulation/{id}/test` tests at most 10 changes of single items, with the settings of a completed run. `/test/check` gives the estimated time first, and `GET /api/simulation/{id}/test` has the effect of each change.
 - `vendor_choice` of a policy prefers the cheapest, the fastest or the most reliable vendor of each item. The events `vendor_performance` and `vendor_outages` give each vendor its own late orders and outages.
 - If an event of `event_variants` has several variants, each policy runs with each of them. The detail has one condition for each combination.
 - `policies[].from_default` in the detail and in the check has the settings that the user left out and whose default depends on another setting, for example `release_days`. Leave them out of a copy too, so that they follow the other setting again.

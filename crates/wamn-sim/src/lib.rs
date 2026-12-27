@@ -31,6 +31,7 @@ mod start_choice;
 mod start_read;
 mod store;
 mod table;
+mod test_run;
 mod vary;
 mod vendors;
 mod warm_up;
@@ -63,6 +64,10 @@ pub use store::{
     read_run,
 };
 pub use table::{format_check, format_run};
+pub use test_run::{
+    MAX_CHANGES, TestCase, TestChange, TestPolicy, TestRequest, TestResult, check_test, read_test,
+    start_test,
+};
 pub use vary::Vary;
 
 /// A run with a short time between two progress updates, for integration tests.

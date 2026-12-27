@@ -377,16 +377,20 @@ impl TrialValues {
     /// absent if all lines were on time.
     #[must_use]
     pub fn average_days_late_all(&self) -> Option<Decimal> {
+        let lines = Decimal::from(self.lines_late) + Decimal::from(self.lines_not_shipped);
+        self.late_days_total().checked_div(lines)
+    }
+
+    /// Returns the sum of these days, zero if all lines were on time.
+    #[must_use]
+    pub fn late_days_total(&self) -> Decimal {
         // The days of a line are whole, so the sum behind a rounded average is exact.
         let days = |average: Option<Decimal>, lines: u32| {
-            let average = average.unwrap_or_default();
-            let sum = average.checked_mul(lines.into())?;
-            Some(sum.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero))
+            let sum = average.unwrap_or_default() * Decimal::from(lines);
+            sum.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero)
         };
-        let late = days(self.average_days_late, self.lines_late)?;
-        let open = days(self.average_age_not_shipped, self.lines_not_shipped)?;
-        let lines = Decimal::from(self.lines_late) + Decimal::from(self.lines_not_shipped);
-        late.checked_add(open)?.checked_div(lines)
+        days(self.average_days_late, self.lines_late)
+            + days(self.average_age_not_shipped, self.lines_not_shipped)
     }
 }
 

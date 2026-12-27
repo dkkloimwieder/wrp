@@ -467,6 +467,8 @@ fn the_list_has_every_field_of_the_types_and_no_other_one() {
             scrap_allowance_pct: number,
             planning_method: Some(ByGroup::All(Change::Set(PlanningChoice::Rop))),
             forecast_qty: number,
+            // An entry has the same settings, and the list of the settings does not name it.
+            items: Vec::new(),
         },
         ..Policy::new("base")
     };
