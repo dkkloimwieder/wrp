@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rust_decimal::Decimal;
-use sim_core::report::{Differences, Summary, differences, summary};
+use sim_core::report::{Differences, Summary, differences, mean_range, summary};
 use sim_core::result::round_stored;
 
 use super::read::{Group, Plan, Table};
@@ -40,14 +40,14 @@ impl From<Option<Decimal>> for Found {
 }
 
 impl Found {
-    fn value(self) -> Option<Decimal> {
+    pub(super) fn value(self) -> Option<Decimal> {
         match self {
             Self::Value(value) => Some(value),
             Self::Missing | Self::AllOnTime => None,
         }
     }
 
-    fn compared(self) -> Option<Decimal> {
+    pub(super) fn compared(self) -> Option<Decimal> {
         match self {
             Self::AllOnTime => Some(Decimal::ZERO),
             other => other.value(),
@@ -90,14 +90,29 @@ pub(super) fn width(query: &Query) -> usize {
     }
 }
 
-fn statistics(query: &Query, summary: &Summary) -> Vec<Option<Decimal>> {
+/// Returns the range of the mean if the request needs it.
+fn range(query: &Query, values: &[Decimal]) -> Option<(Decimal, Decimal)> {
+    let ends = [MetricStatistic::MeanLow, MetricStatistic::MeanHigh];
+    let mut statistics = query.statistics.iter().flatten();
+    let wanted = statistics.any(|statistic| ends.contains(statistic));
+    wanted.then(|| mean_range(values)).flatten()
+}
+
+fn statistics(
+    query: &Query,
+    summary: &Summary,
+    range: Option<(Decimal, Decimal)>,
+) -> Vec<Option<Decimal>> {
     let Some(statistics) = &query.statistics else {
         // A row of a single trial has only this value.
         return vec![summary.max];
     };
     let statistics = statistics.iter();
     let cells = statistics.map(|statistic| match statistic {
-        MetricStatistic::Mean => summary.mean,
+        // The distance needs the means of all policies, so it replaces them later.
+        MetricStatistic::Mean | MetricStatistic::DistanceToBest => summary.mean,
+        MetricStatistic::MeanLow => range.map(|ends| ends.0),
+        MetricStatistic::MeanHigh => range.map(|ends| ends.1),
         MetricStatistic::Min => summary.min,
         MetricStatistic::P10 => summary.p10,
         MetricStatistic::P25 => summary.p25,
@@ -121,8 +136,9 @@ pub(super) fn cells(
     base: Option<&[Found]>,
 ) -> Vec<Option<Decimal>> {
     let of_side = |side: &[Found]| {
-        let values = side.iter().filter_map(|found| found.value());
-        statistics(query, &summary(values.collect()))
+        let values: Vec<_> = side.iter().filter_map(|found| found.value()).collect();
+        let range = range(query, &values);
+        statistics(query, &summary(values), range)
     };
     let mut cells = of_side(shown);
     let (Some(request), Some(base)) = (&query.base, base) else {
@@ -134,12 +150,15 @@ pub(super) fn cells(
         DifferenceType::ByTrial => {
             let pairs = shown.iter().zip(base);
             let pairs = pairs.filter_map(|(a, b)| Some((a.compared()?, b.compared()?)));
+            let pairs: Vec<_> = pairs.collect();
+            let single = pairs.iter().filter_map(|(a, b)| a.checked_sub(*b));
+            let range = range(query, &single.collect::<Vec<_>>());
             let Differences {
                 summary,
                 base_total,
             } = differences(pairs);
             cells.extend(of_base);
-            cells.extend(statistics(query, &summary));
+            cells.extend(statistics(query, &summary, range));
             cells.extend([summary.sum, base_total, Some(summary.count.into())]);
         }
         DifferenceType::OfStatistics => {
@@ -237,8 +256,17 @@ impl Plan {
         })
     }
 
+    /// Returns the cases in an order that puts those with the same base together.
+    ///
+    /// So only one base is in memory.
+    pub(super) fn cases_by_base(&self) -> Vec<Case> {
+        let mut cases = self.cases.clone();
+        cases.sort_by_key(|case| (self.base_of(*case), *case));
+        cases
+    }
+
     /// Returns the case that a row shows, or the only one.
-    fn case_of(&self, group: &Group) -> Option<Case> {
+    pub(super) fn case_of(&self, group: &Group) -> Option<Case> {
         let number = |dimension: Dimension| {
             let place = self.query.by.iter().position(|row| *row == dimension);
             place.map(|place| group[place])

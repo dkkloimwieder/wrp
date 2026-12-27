@@ -74,7 +74,7 @@ fn every_key_of_the_registry_is_different_and_can_be_sent() {
             assert!(!text.contains("standard"), "{text}");
         }
     }
-    assert_eq!(METRICS.len(), 56);
+    assert_eq!(METRICS.len(), 59);
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -1398,5 +1398,191 @@ async fn an_answer_never_mixes_two_conditions(pool: PgPool) -> TestResult {
     let trials = results.iter().map(|case| case.trials().len());
     assert_eq!(trials.collect::<Vec<_>>(), [5, 5, 5, 0]);
     assert!(results[3].outcome.is_err());
+    Ok(())
+}
+
+/// Changes the rows of a table of a finished run.
+async fn change(pool: &PgPool, table: &str, sql: &str) -> TestResult {
+    let sql = format!(
+        "ALTER TABLE {table} DISABLE TRIGGER USER; {sql}; ALTER TABLE {table} ENABLE TRIGGER USER"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_value_of_late_lines_comes_from_their_estimated_cost(pool: PgPool) -> TestResult {
+    let chart = store(&pool, true).await?;
+    let [first, second, third] = chart.lines;
+    // The lines have the values 100, 100 and 800. In policy 1 only the last one is late, by
+    // 5 days. In policy 2 the first line has no cost and the second one never ships.
+    let sql = format!(
+        "UPDATE sim_line_result SET days_late = '{{0,0,0,0,0}}',
+             open_days = '{{NULL,NULL,NULL,NULL,NULL}}',
+             quantity = CASE sales_order_line_id WHEN '{third}' THEN 400 ELSE 50 END;
+         UPDATE sim_line_result SET days_late = '{{5,5,5,5,5}}'
+             WHERE policy_number = 1 AND sales_order_line_id = '{third}';
+         UPDATE sim_line_result SET standard_cost = NULL
+             WHERE policy_number = 2 AND sales_order_line_id = '{first}';
+         UPDATE sim_line_result SET days_late = '{{NULL,NULL,NULL,NULL,NULL}}',
+             open_days = '{{30,30,30,30,30}}'
+             WHERE policy_number = 2 AND sales_order_line_id = '{second}'"
+    );
+    change(&pool, "sim_line_result", &sql).await?;
+    let metrics = "value_on_time_pct,late_value_days,not_shipped_value";
+    let answer = read(&pool, chart.run, &request(metrics, "policy", "")).await?;
+    let row = |policy: u32, values: [Option<&str>; 3]| {
+        let [on_time, days, open] = values.map(|value| json!({ "mean": value }));
+        json!({"by": {"policy": policy}, "values": {"value_on_time_pct": on_time,
+               "late_value_days": days, "not_shipped_value": open}})
+    };
+    assert_eq!(
+        answer["rows"],
+        json!([
+            row(1, [Some("20"), Some("4000"), Some("0")]),
+            row(2, [Some("88.888889"), Some("3000"), Some("100")]),
+        ])
+    );
+    let without = |side: &str| json!({"side": side, "policy": 2, "condition": 1, "lines": 1});
+    assert_eq!(answer["without_cost"], json!([without("shown")]));
+    // A line without a cost has unknown values and not zero, also in a difference.
+    let mut line = request(metrics, "line", "");
+    line.filters.policy = Some([1].into());
+    line.filters.ids.insert(Dimension::Line, [first].into());
+    line.base_policy = Some(2);
+    let answer = read(&pool, chart.run, &line).await?;
+    let row = &answer["rows"][0];
+    assert_eq!(row["values"]["value_on_time_pct"]["mean"], "100");
+    for metric in words(metrics) {
+        for part in ["base", "difference", "percent"] {
+            assert_eq!(row[part][&metric]["mean"], Value::Null, "{metric} {part}");
+        }
+    }
+    assert_eq!(answer["without_cost"], json!([without("base")]));
+    // Another metric does not need the cost. A run without single lines has none of the three.
+    let answer = read(&pool, chart.run, &request("lines_due", "policy", "")).await?;
+    assert_eq!(
+        (&answer["without_cost"], &answer["best"]),
+        (&Value::Null, &Value::Null)
+    );
+    change(&pool, "sim_line_result", "DELETE FROM sim_line_result").await?;
+    for fault in faults(&pool, chart.run, &request(metrics, "policy", "")).await? {
+        assert_eq!(fault["code"], "not_recorded");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_total_has_the_range_of_its_mean(pool: PgPool) -> TestResult {
+    let run = store(&pool, true).await?.run;
+    // The trials of policy 1 have 1 to 5 and those of policy 2 have 11 to 15.
+    let mut range = first(request(
+        "stock_value",
+        "policy",
+        "mean,mean_low,mean_high,count",
+    ));
+    range.base_policy = Some(2);
+    let answer = read(&pool, run, &range).await?;
+    let row = &answer["rows"][0];
+    assert_eq!(
+        row["values"]["stock_value"],
+        json!({"mean": "3", "mean_low": "1.037367", "mean_high": "4.962633", "count": 5})
+    );
+    assert_eq!(
+        row["difference"]["stock_value"],
+        json!({"mean": "-10", "mean_low": "-10", "mean_high": "-10", "count": 5})
+    );
+    range.filters.trial = Some([1, 2, 3, 4].into());
+    let answer = read(&pool, run, &range).await?;
+    assert_eq!(
+        answer["rows"][0]["values"]["stock_value"],
+        json!({"mean": "2.5", "mean_low": null, "mean_high": null, "count": 4})
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_distance_to_the_best_policy_uses_the_means_of_a_condition(pool: PgPool) -> TestResult {
+    let run = store(&pool, true).await?.run;
+    add_conditions(&pool, run).await?;
+    let wanted = request("stock_value", "policy,condition", "mean,distance_to_best");
+    // Policy 2 has no results in condition 2, so nobody knows its largest distance.
+    let answer = read(&pool, run, &wanted).await?;
+    assert_eq!(
+        answer["best"][0]["largest"],
+        json!([{"policy": 1, "distance": "0", "condition": 1},
+               {"policy": 2, "distance": null, "condition": null}])
+    );
+    assert_eq!(answer["failed"].as_array().map(Vec::len), Some(1));
+
+    // Policy 1 has the means 10 and 30, and policy 2 has 12 and 20.
+    let columns: String = sqlx::query_scalar(
+        "SELECT string_agg(attname, ', ') FROM pg_attribute
+         WHERE attrelid = 'sim_result'::regclass AND attnum > 0
+           AND attname NOT IN ('policy_number', 'policy_name')",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let sql = format!(
+        "INSERT INTO sim_result (policy_number, policy_name, {columns})
+             SELECT 2, 'combine 30', {columns} FROM sim_result
+             WHERE policy_number = 1 AND condition_number = 2;
+         UPDATE sim_result SET stock_value_avg = CASE
+             WHEN policy_number = 1 THEN 20 * condition_number - 10
+             ELSE 8 * condition_number + 4 END"
+    );
+    change(&pool, "sim_result", &sql).await?;
+    let done = "UPDATE sim_case SET status = 'completed', error_message = NULL";
+    change(&pool, "sim_case", done).await?;
+    let mut sorted = wanted.clone();
+    sorted.sort = words("-stock_value.distance_to_best");
+    let answer = read(&pool, run, &sorted).await?;
+    let row = |policy: u32, condition: u32, mean: &str, distance: &str| {
+        json!([{"policy": policy, "condition": condition},
+               {"mean": mean, "distance_to_best": distance}])
+    };
+    assert_eq!(
+        values(&answer, "stock_value"),
+        [
+            row(1, 2, "30", "10"),
+            row(2, 1, "12", "2"),
+            row(1, 1, "10", "0"),
+            row(2, 2, "20", "0"),
+        ]
+    );
+    assert_eq!(
+        answer["best"],
+        json!([{"metric": "stock_value", "policies": 2,
+                "best": [{"condition": 1, "policy": 1, "mean": "10"},
+                         {"condition": 2, "policy": 2, "mean": "20"}],
+                "largest": [{"policy": 2, "distance": "2", "condition": 1},
+                            {"policy": 1, "distance": "10", "condition": 2}]}])
+    );
+
+    for (metric, by, statistic, base) in [
+        ("stock_value", "policy,condition,week", "mean_low", None),
+        (
+            "stock_value",
+            "policy,condition,week",
+            "distance_to_best",
+            None,
+        ),
+        (
+            "stock_value",
+            "policy,condition",
+            "distance_to_best",
+            Some(1),
+        ),
+        // More run hours are neither better nor worse.
+        ("run_hours", "policy,condition", "distance_to_best", None),
+    ] {
+        let mut wrong = request(metric, by, statistic);
+        wrong.base_policy = base;
+        let found = faults(&pool, run, &wrong).await?;
+        assert_eq!(found.len(), 1, "{metric} {by} {statistic}");
+        assert_eq!(found[0]["code"], "unsupported_statistic");
+    }
     Ok(())
 }
