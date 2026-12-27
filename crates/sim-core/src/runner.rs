@@ -450,7 +450,7 @@ impl Run<'_> {
             charts: Charts::default(),
             warnings: Vec::new(),
         };
-        for (start, mut state) in starts.zip(cases) {
+        for (start, state) in starts.zip(cases) {
             let case = start.case;
             let (policy, condition) = (
                 &settings.policies[case.policy].name,
