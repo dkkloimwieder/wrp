@@ -292,6 +292,12 @@ struct WeekRow {
     waiting_p90: Option<Decimal>,
     stop_mean: Option<Decimal>,
     stop_p90: Option<Decimal>,
+    held_mean: Option<Decimal>,
+    held_p90: Option<Decimal>,
+    gap_mean: Option<Decimal>,
+    gap_p90: Option<Decimal>,
+    behind_mean: Option<Decimal>,
+    behind_p90: Option<Decimal>,
 }
 
 #[derive(Debug, FromRow)]
@@ -373,6 +379,9 @@ pub async fn read_center_check(pool: &PgPool, run: Uuid, case: (u32, u32)) -> Re
             "load_pct": pair(row.load_mean, row.load_p90),
             "waiting_hours": pair(row.waiting_mean, row.waiting_p90),
             "stop_open_hours": pair(row.stop_mean, row.stop_p90),
+            "held_hours": pair(row.held_mean, row.held_p90),
+            "gap_hours": pair(row.gap_mean, row.gap_p90),
+            "late_days_behind": pair(row.behind_mean, row.behind_p90),
         })
     });
     Ok(json!({

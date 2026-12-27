@@ -590,6 +590,11 @@ impl CostBasis {
         rates.map_or(Decimal::ZERO, |rates| rates.labor + rates.overhead)
     }
 
+    /// Returns every station.
+    pub(crate) fn stations(&self) -> impl Iterator<Item = &sched_core::ExtKey> {
+        self.stations.keys()
+    }
+
     /// Returns the sorted open intervals of a station.
     pub(crate) fn open_of(&self, station: &sched_core::ExtKey) -> &[TimeInterval] {
         self.stations.get(station).map_or(&[], |row| &row.open)

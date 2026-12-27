@@ -276,6 +276,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0031_simulation_late_days.sql` creates `sim_late_reason` with sums over all trials and `sim_late_line` with the steps of the worst trial of each line. A step has the ID of its work center without a foreign key.
 - `migrations/0032_simulation_item_check.sql` adds `holding_cost_pct` to `system_setting` and creates `sim_item_check` and `sim_center_week`. They have only numbers that nobody can calculate later.
   `crates/sim-core/src/problems.rs` has all rules and limits of the problems. `crates/wamn-sim/src/item_check.rs` calculates the money and the problems at each read, so never store them.
+- `migrations/0033_simulation_held_hours.sql` adds the nullable `held_seconds`, `gap_seconds` and `late_days_behind` to `sim_center_week`.
 
 ### Scheduling milestone 3
 

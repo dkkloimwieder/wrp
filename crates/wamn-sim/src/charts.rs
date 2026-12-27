@@ -301,7 +301,7 @@ pub(crate) async fn insert(
     let sql = "INSERT INTO sim_item_check
                SELECT * FROM jsonb_populate_recordset(NULL::sim_item_check, $1::text::jsonb)";
     insert_rows(db, run, sql, item_checks, |_| 1, |row| row).await?;
-    let values = |row: &CenterWeekRow| row.waiting_seconds.len() * 2;
+    let values = |row: &CenterWeekRow| row.waiting_seconds.len() * 5;
     let sql = "INSERT INTO sim_center_week
                SELECT * FROM jsonb_populate_recordset(NULL::sim_center_week, $1::text::jsonb)";
     insert_rows(db, run, sql, center_weeks, values, |row| row).await?;

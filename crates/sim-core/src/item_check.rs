@@ -17,13 +17,13 @@ use crate::SimError;
 use crate::assign::PlannedLot;
 use crate::basis::{CostBasis, per, plus, times};
 use crate::calendar::SimClock;
-use crate::ids::SupplyKey;
+use crate::ids::{JobId, SupplyKey};
 use crate::input::Case;
 use crate::late_days::{LateLine, LateReason};
 use crate::result::round_stored;
 use crate::settings::ItemGroup;
 use crate::stock::{add, subtract};
-use crate::waits::{WaitReason, Waits};
+use crate::waits::{WaitReason, Waiting, Waits};
 use crate::world::{Sale, World};
 
 /// Days after a plan whose receipts count for the plan change.
@@ -143,8 +143,73 @@ pub(crate) struct TrialCheck {
     places: Vec<PlaceValues>,
     /// Average and lowest stock of each place.
     pub(crate) stock: Vec<(Decimal, Decimal)>,
-    /// Waiting and stopped open seconds by work center and Monday.
-    weeks: BTreeMap<(usize, NaiveDate), [u64; 2]>,
+    /// Values by work center and Monday.
+    weeks: BTreeMap<(usize, NaiveDate), WeekValues>,
+}
+
+/// Open seconds of a work center in one week and trial, and the late days behind it.
+#[derive(Debug, Clone, Copy, Default)]
+struct WeekValues {
+    waiting: u64,
+    stopped: u64,
+    held: u64,
+    gap: u64,
+    late_days_behind: u64,
+}
+
+/// An operation by its job and its position in the records of the job.
+type Work = (JobId, usize);
+
+/// Intervals of each station.
+type PerStation<'a> = BTreeMap<&'a sched_core::ExtKey, Vec<TimeInterval>>;
+
+/// What the stations did in their open time.
+struct StationTimes<'a> {
+    /// Open time with an operation or a stop, in order.
+    blocked: PerStation<'a>,
+    /// Open time with a stop, in order.
+    stopped: PerStation<'a>,
+    /// Start, end and operation in the order of the starts.
+    work: BTreeMap<&'a sched_core::ExtKey, Vec<(SchedTime, SchedTime, Work)>>,
+}
+
+/// Returns the parts of sorted intervals between two times.
+fn within(
+    rows: Option<&Vec<TimeInterval>>,
+    from: SchedTime,
+    until: SchedTime,
+) -> impl Iterator<Item = TimeInterval> {
+    let rows = rows.map_or(&[][..], Vec::as_slice);
+    let first = rows.partition_point(|row| row.end_at <= from);
+    let rows = rows[first..].iter();
+    let rows = rows.take_while(move |row| row.start_at < until);
+    rows.map(move |row| TimeInterval {
+        start_at: row.start_at.max(from),
+        end_at: row.end_at.min(until),
+    })
+}
+
+fn seconds(rows: impl Iterator<Item = TimeInterval>) -> u64 {
+    rows.map(|row| row.end_at.0.abs_diff(row.start_at.0)).sum()
+}
+
+impl StationTimes<'_> {
+    /// Returns the last operation that held a station during a wait. Absent if the station was
+    /// only free, stopped or closed.
+    fn holder(
+        &self,
+        station: &sched_core::ExtKey,
+        from: SchedTime,
+        until: SchedTime,
+    ) -> Option<Work> {
+        let blocked = seconds(within(self.blocked.get(station), from, until));
+        if blocked == seconds(within(self.stopped.get(station), from, until)) {
+            return None;
+        }
+        let rows = self.work.get(station)?;
+        let last = rows.partition_point(|row| row.0 < until).checked_sub(1)?;
+        Some(rows[last]).filter(|row| row.1 > from).map(|row| row.2)
+    }
 }
 
 /// What a trial left behind.
@@ -325,47 +390,82 @@ impl TrialRecords<'_> {
         Ok(())
     }
 
-    // Open seconds in which ready work waited while other work or a stop held its station.
-    fn count_station_waits(&self, found: &mut TrialCheck) -> Result<(), SimError> {
-        let mut busy = BTreeMap::<&sched_core::ExtKey, Vec<TimeInterval>>::new();
+    fn in_open_time<'b>(&self, busy: &PerStation<'b>) -> PerStation<'b> {
+        let rows = busy.iter().map(|(station, rows)| {
+            let open = common(&merged(rows.clone()), self.basis.open_of(station));
+            (*station, open)
+        });
+        rows.collect()
+    }
+
+    fn station_times(&self) -> StationTimes<'_> {
+        let mut busy = PerStation::new();
         for (station, stop) in &self.waits.stops {
             busy.entry(station).or_default().push(*stop);
         }
-        for (station, rows) in &busy {
-            let stops = common(&merged(rows.clone()), self.basis.open_of(station));
+        let stopped = self.in_open_time(&busy);
+        let mut work = BTreeMap::<_, Vec<_>>::new();
+        for (id, job) in &self.waits.jobs {
+            for (place, row) in job.operations.iter().enumerate() {
+                if let Some(station) = &row.station {
+                    let (start_at, end_at) = (row.started_at, row.ended_at.unwrap_or(self.end_at));
+                    let entry = work.entry(station).or_default();
+                    entry.push((start_at, end_at, (*id, place)));
+                    let entry = busy.entry(station).or_default();
+                    entry.push(TimeInterval { start_at, end_at });
+                }
+            }
+        }
+        for rows in work.values_mut() {
+            rows.sort_unstable();
+        }
+        StationTimes {
+            blocked: self.in_open_time(&busy),
+            stopped,
+            work,
+        }
+    }
+
+    // Open seconds in which ready work waited while other work or a stop held its station, and
+    // the open seconds of the stations without both.
+    fn count_station_waits(&self, found: &mut TrialCheck) -> Result<(), SimError> {
+        let times = self.station_times();
+        for station in self.basis.stations() {
+            let mut gaps = BTreeMap::<_, u64>::new();
+            for row in self.basis.open_of(station) {
+                self.by_week(*row, |week, seconds| {
+                    *gaps.entry(week).or_default() += seconds
+                })?;
+            }
+            for row in times.blocked.get(station).into_iter().flatten() {
+                self.by_week(*row, |week, seconds| {
+                    *gaps.entry(week).or_default() -= seconds
+                })?;
+            }
             for center in self.basis.centers_of(station) {
-                for row in &stops {
+                for (week, gap) in &gaps {
+                    found.weeks.entry((*center, *week)).or_default().gap += gap;
+                }
+                for row in times.stopped.get(station).into_iter().flatten() {
                     self.by_week(*row, |week, seconds| {
-                        found.weeks.entry((*center, week)).or_default()[1] += seconds;
+                        found.weeks.entry((*center, week)).or_default().stopped += seconds;
                     })?;
                 }
             }
         }
-        let operations = self.waits.jobs.values().flat_map(|job| {
-            let rows = job.operations.iter();
-            rows.map(move |row| (&job.item_source_id, row))
-        });
-        for (_, row) in operations.clone() {
-            if let Some(station) = &row.station {
-                busy.entry(station).or_default().push(TimeInterval {
-                    start_at: row.started_at,
-                    end_at: row.ended_at.unwrap_or(self.end_at),
-                });
-            }
-        }
-        let held: BTreeMap<_, _> = busy
-            .into_iter()
-            .map(|(station, rows)| {
-                let open = common(&merged(rows), self.basis.open_of(station));
-                (station, open)
+        let started = self.waits.jobs.values().flat_map(|job| {
+            job.operations.iter().filter_map(|row| {
+                let wait = (row.open_at, row.started_at);
+                Some((
+                    &job.item_source_id,
+                    row.operation,
+                    row.station.as_ref()?,
+                    wait,
+                ))
             })
-            .collect();
-        let started = operations.filter_map(|(source, row)| {
-            let wait = (row.open_at, row.started_at);
-            Some((source, row.operation, row.station.as_ref()?, wait))
         });
         let open = self.waits.open.iter().filter_map(|(waiting, wait)| {
-            let crate::waits::Waiting::Job(id) = waiting else {
+            let Waiting::Job(id) = waiting else {
                 return None;
             };
             let source = &self.waits.jobs.get(id)?.item_source_id;
@@ -377,19 +477,129 @@ impl TrialRecords<'_> {
             let Some(center) = self.basis.center_position(source, operation) else {
                 continue;
             };
-            let held = held.get(station).map_or(&[][..], Vec::as_slice);
-            let first = held.partition_point(|row| row.end_at <= from);
-            for row in held[first..].iter().take_while(|row| row.start_at < until) {
-                let row = TimeInterval {
-                    start_at: row.start_at.max(from),
-                    end_at: row.end_at.min(until),
-                };
+            for row in within(times.blocked.get(station), from, until) {
                 self.by_week(row, |week, seconds| {
-                    found.weeks.entry((center, week)).or_default()[0] += seconds;
+                    let row = found.weeks.entry((center, week)).or_default();
+                    row.waiting += seconds;
+                    row.held += seconds;
+                })?;
+            }
+            for row in within(times.stopped.get(station), from, until) {
+                self.by_week(row, |week, seconds| {
+                    found.weeks.entry((center, week)).or_default().held -= seconds;
                 })?;
             }
         }
+        for line in self.late_lines {
+            let last = line.shipped_at.unwrap_or(self.end_at);
+            let last = self.clock.date_at(SchedTime(last.0 - 1))?;
+            let need = last.checked_sub_days(Days::new(line.late_days.into()));
+            let week = monday(need.unwrap_or(last));
+            for center in self.centers_behind(line, &times) {
+                let row = found.weeks.entry((center, week)).or_default();
+                row.late_days_behind += u64::from(line.late_days);
+            }
+        }
         Ok(())
+    }
+
+    /// Finds the work centers at which a late sale waited for other jobs.
+    ///
+    /// At a wait behind another job, the way goes on with this job and what it waited for. The
+    /// work centers of the steps with booked days count too.
+    fn centers_behind(&self, line: &LateLine, times: &StationTimes<'_>) -> BTreeSet<usize> {
+        let mut centers = BTreeSet::new();
+        for step in &line.steps {
+            let waits = step
+                .reasons
+                .iter()
+                .any(|row| row.micros > 0 && row.reason == LateReason::StationWait);
+            if let (true, Some((source, operation)), Some(from)) =
+                (waits, &step.operation, step.start_at)
+                && let Some(station) = self.station_of(step.order, *operation)
+                && times.holder(station, from, step.end_at).is_some()
+            {
+                centers.extend(self.basis.center_position(source, *operation));
+            }
+        }
+        let mut next = line.steps.last().and_then(|step| match step.order {
+            // The next operation can still wait for its station.
+            SupplyKey::Job(id) => self.last_work(id, times, &mut centers),
+            order => self.work_before(order),
+        });
+        let mut known = BTreeSet::new();
+        while let Some((id, place)) = next.filter(|work| known.insert(*work)) {
+            let job = &self.waits.jobs[&id];
+            let row = &job.operations[place];
+            let holder = row.station.as_ref();
+            let holder =
+                holder.and_then(|station| times.holder(station, row.open_at, row.started_at));
+            if holder.is_some() {
+                centers.extend(
+                    self.basis
+                        .center_position(&job.item_source_id, row.operation),
+                );
+                next = holder;
+                continue;
+            }
+            next = match (row.ready_reason(), &row.part) {
+                (WaitReason::Part, Some(goods)) => {
+                    goods.order.and_then(|order| self.work_before(order))
+                }
+                (WaitReason::PreviousOperation, _) => place.checked_sub(1).map(|place| (id, place)),
+                _ => None,
+            };
+        }
+        centers
+    }
+
+    fn station_of(&self, order: SupplyKey, operation: usize) -> Option<&sched_core::ExtKey> {
+        let SupplyKey::Job(id) = order else {
+            return None;
+        };
+        let mut rows = self.waits.jobs.get(&id)?.operations.iter();
+        let started = rows.find(|row| row.operation == operation);
+        let waiting = || Some(&self.waits.open.get(&Waiting::Job(id))?.station.as_ref()?.0);
+        started.map_or_else(waiting, |row| row.station.as_ref())
+    }
+
+    /// Returns the last operation of a job, or the job before its next operation at the station.
+    fn last_work(
+        &self,
+        id: JobId,
+        times: &StationTimes<'_>,
+        centers: &mut BTreeSet<usize>,
+    ) -> Option<Work> {
+        let job = self.waits.jobs.get(&id)?;
+        let wait = self.waits.open.get(&Waiting::Job(id));
+        if let Some(wait) = wait.filter(|wait| wait.reason == WaitReason::Station)
+            && let Some((station, operation)) = &wait.station
+            && let Some(holder) = times.holder(station, wait.since, self.end_at)
+        {
+            centers.extend(self.basis.center_position(&job.item_source_id, *operation));
+            return Some(holder);
+        }
+        Some((id, job.operations.len().checked_sub(1)?))
+    }
+
+    /// Follows transfers back to the last operation of a job. Absent for a purchase.
+    fn work_before(&self, mut order: SupplyKey) -> Option<Work> {
+        loop {
+            order = match order {
+                SupplyKey::Job(id) => {
+                    let rows = self.waits.jobs.get(&id)?.operations.len();
+                    return Some((id, rows.checked_sub(1)?));
+                }
+                SupplyKey::Transfer(id) => {
+                    let row = self.waits.transfers.get(&id)?;
+                    let goods = row.goods.as_ref()?;
+                    // Otherwise the transfer waited only for its planned departure.
+                    row.planned_at.filter(|at| goods.usable_at > *at)?;
+                    goods.order?
+                }
+                SupplyKey::Purchase(_) | SupplyKey::Planned(_) => return None,
+            };
+        }
     }
 
     /// Cuts the counted part of an interval at the end of each week.
@@ -473,6 +683,13 @@ pub struct CenterWeekRow {
     pub waiting_seconds: Vec<u64>,
     /// Open seconds in which its stations were stopped.
     pub stop_open_seconds: Vec<u64>,
+    /// The waiting seconds in which other work was on the station, without the stops.
+    pub held_seconds: Vec<u64>,
+    /// Open seconds of its stations without work and without a stop.
+    pub gap_seconds: Vec<u64>,
+    /// Late days of the sales with a need date in the week whose way back waits here behind
+    /// another job. A sale counts at each such work center, so nobody can add them.
+    pub late_days_behind: Vec<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -487,7 +704,7 @@ struct PlaceSum {
 #[derive(Debug, Default)]
 pub(crate) struct CheckSums {
     places: Vec<PlaceSum>,
-    weeks: BTreeMap<(usize, NaiveDate), Vec<[u64; 2]>>,
+    weeks: BTreeMap<(usize, NaiveDate), Vec<WeekValues>>,
 }
 
 impl CheckSums {
@@ -519,7 +736,7 @@ impl CheckSums {
         }
         for (key, seconds) in found.weeks {
             let row = self.weeks.entry(key);
-            row.or_insert_with(|| vec![[0; 2]; trials])[trial] = seconds;
+            row.or_insert_with(|| vec![WeekValues::default(); trials])[trial] = seconds;
         }
         Ok(())
     }
@@ -560,14 +777,17 @@ impl CheckSums {
         }
         let centers = basis.work_centers();
         let weeks = self.weeks.into_iter().map(|((center, week), rows)| {
-            let of = |place: usize| rows.iter().map(|row| row[place]).collect();
+            let of = |read: fn(&WeekValues) -> u64| rows.iter().map(read).collect();
             CenterWeekRow {
                 policy_number,
                 condition_number,
                 work_center_id: centers[center].id.clone(),
                 week,
-                waiting_seconds: of(0),
-                stop_open_seconds: of(1),
+                waiting_seconds: of(|row| row.waiting),
+                stop_open_seconds: of(|row| row.stopped),
+                held_seconds: of(|row| row.held),
+                gap_seconds: of(|row| row.gap),
+                late_days_behind: of(|row| row.late_days_behind),
             }
         });
         Ok((items, weeks.collect()))

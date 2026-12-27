@@ -245,6 +245,7 @@ Keep these tables. Only `wamn-sim` writes them. Exclude them from the generated 
 | [0030](../migrations/0030_vendors.sql) | `sim_vendor_result` with its triggers. The same migration adds `on_time_pct` and three columns with days late to `item_source`, and the table `vendor_performance`. Only the simulation reads them. |
 | [0031](../migrations/0031_simulation_late_days.sql) | `sim_late_reason` and `sim_late_line` with their triggers. Both have no rows for an older run. |
 | [0032](../migrations/0032_simulation_item_check.sql) | `system_setting.holding_cost_pct`, `sim_item_check` and `sim_center_week` with their triggers |
+| [0033](../migrations/0033_simulation_held_hours.sql) | `held_seconds`, `gap_seconds` and `late_days_behind` in `sim_center_week`. All three are null for an older run. |
 
 Also keep the triggers of migration 0017. They refuse each change of a finished run and of its results. Only the delete of the run removes them.
 The [simulation document](plan/wamn_sim_v0_1.md) defines the loop and the results.

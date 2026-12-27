@@ -1221,6 +1221,9 @@ async fn checked_run(pool: &PgPool, keys: fake::Keys) -> Result<uuid::Uuid> {
         week: monday,
         waiting_seconds: hours([10, 4, 0, 0])[..2].to_vec(),
         stop_open_seconds: hours([1, 0, 0, 0])[..2].to_vec(),
+        held_seconds: hours([9, 4, 0, 0])[..2].to_vec(),
+        gap_seconds: hours([4, 1, 0, 0])[..2].to_vec(),
+        late_days_behind: vec![6, 0],
     });
     let mut new = fake::new_run();
     new.settings["trials"] = json!(2);
@@ -1302,9 +1305,33 @@ async fn items_and_work_centers_to_check_match_the_document(pool: PgPool) -> fak
         weeks[0]["stop_open_hours"],
         json!({"mean": "0.5", "p90": "1"})
     );
+    let held = &weeks[0]["held_hours"];
+    assert_eq!(held, &json!({"mean": "6.5", "p90": "9"}));
+    assert_eq!(weeks[0]["gap_hours"], json!({"mean": "2.5", "p90": "4"}));
+    assert_eq!(
+        weeks[0]["late_days_behind"],
+        json!({"mean": "3", "p90": "6"})
+    );
     // A week without a wait has no row and then really no wait.
     assert_eq!(weeks[1]["waiting_hours"], json!({"mean": "0", "p90": "0"}));
     assert_eq!(weeks[1]["load_pct"], json!({"mean": "40", "p90": "80"}));
+
+    // A run from before migration 0033 has the waits, but not the three values after them.
+    sqlx::raw_sql(
+        "ALTER TABLE sim_center_week DISABLE TRIGGER USER;
+         UPDATE sim_center_week SET held_seconds = NULL, gap_seconds = NULL,
+                late_days_behind = NULL",
+    )
+    .execute(&api.pool)
+    .await?;
+    let old = api
+        .get(&format!("/api/simulation/{run}/center-check"))
+        .await?;
+    let week = &old["weeks"][0];
+    assert_eq!(week["waiting_hours"]["mean"], "7");
+    for name in ["held_hours", "gap_hours", "late_days_behind"] {
+        assert_eq!(week[name], json!({"mean": null, "p90": null}), "{name}");
+    }
 
     let setting = "/api/setting/holding-cost";
     api.call("PUT", setting, r#"{"holding_cost_pct":"12.50"}"#, 200)
