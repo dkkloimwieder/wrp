@@ -125,11 +125,12 @@ fn text(plan: &PlanView, release_days: u32) -> Vec<String> {
     rows
 }
 
-async fn run(pool: &PgPool, plant: &PlantSpec) -> TestResult {
+async fn run(pool: &PgPool, plant: &PlantSpec, window: u32) -> TestResult {
     let mut inputs = plant.inputs()?;
     let policy = &mut inputs.settings.policies[0];
-    policy.release_days = Some(0);
-    sqlx::query("UPDATE system_setting SET firm_window_days=0")
+    policy.release_days = Some(window);
+    sqlx::query("UPDATE system_setting SET firm_window_days=$1")
+        .bind(i32::try_from(window)?)
         .execute(pool)
         .await?;
     let simulated = follow(&inputs, &plant.sale_names())?;
@@ -145,7 +146,7 @@ async fn run(pool: &PgPool, plant: &PlantSpec) -> TestResult {
                 let (expected, _) = plans.next().ok_or("a plan of the simulation")?;
                 assert_eq!(expected.view.date, today);
                 let day = shop.plan(today).await?;
-                let [own, stored] = [&expected.view, &day.view].map(|view| text(view, 0));
+                let [own, stored] = [&expected.view, &day.view].map(|view| text(view, window));
                 same(&today.to_string(), &own, &stored);
                 days.push(day);
             }
@@ -311,25 +312,25 @@ async fn row_10_a_job_without_units_gives_the_same_new_orders(pool: PgPool) -> T
 /// case C, so only their number is here.
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_14_case_a_has_the_same_schedule_without_a_release_ahead(pool: PgPool) -> TestResult {
-    run(&pool, &case_a()).await?;
+    run(&pool, &case_a(), 0).await?;
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_14_case_b_has_the_same_schedule_without_a_release_ahead(pool: PgPool) -> TestResult {
-    run(&pool, &case_b()).await?;
+    run(&pool, &case_b(), 0).await?;
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_14_case_c_has_the_same_schedule_without_a_release_ahead(pool: PgPool) -> TestResult {
-    run(&pool, &case_c()).await?;
+    run(&pool, &case_c(), 0).await?;
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_14_case_d_has_the_same_schedule_without_a_release_ahead(pool: PgPool) -> TestResult {
-    run(&pool, &case_d()).await?;
+    run(&pool, &case_d(), 0).await?;
     Ok(())
 }
 
@@ -367,4 +368,76 @@ async fn one_run_of_each_command_places_all_planned_work_orders(pool: PgPool) ->
     .await?;
     assert_eq!(real, 0);
     Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_simulation_starts_with_the_same_unscheduled_bookings(pool: PgPool) -> TestResult {
+    let plant = case_a();
+    let shop = Shop::new(&pool, &plant).await?;
+    let options = shop.mrp_options(date(0), wamn_mrp::RunType::Authoritative);
+    let run = wamn_mrp::run(&pool, &options).await?.run_id;
+    let lot: Uuid = sqlx::query_scalar(
+        "SELECT planned_order_id FROM mrp_planned_order_load WHERE mrp_run_id=$1 ORDER BY load_date LIMIT 1"
+    ).bind(run).fetch_one(&pool).await?;
+    let firm = wamn_mrp::firm_planned_order(&pool, lot).await?.id;
+    for converted in [false, true] {
+        if converted {
+            wamn_mrp::convert_firm_planned_order(&pool, firm).await?;
+        }
+        let application = wamn_mrp::extract(&pool, &options.extract).await?.snapshot;
+        let expected = application.capacity.ok_or("capacity")?.stored_operations;
+        assert!(!expected.is_empty());
+        let settings = complete_settings(&pool, plant.settings().into()).await?;
+        let start = start_data(&pool, &settings).await?;
+        let jobs = &start.bases[0].opening.jobs;
+        assert_eq!(jobs.len(), 1);
+        let actual = jobs[0].1.booked.as_ref().ok_or("missing opening hours")?;
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.iter().zip(expected) {
+            assert_eq!(a.work_center_id, b.work_center_id);
+            assert_eq!(a.days, b.days);
+        }
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn publication_copies_the_daily_hours_when_firming(pool: PgPool) -> TestResult {
+    let plant = case_c();
+    let shop = Shop::new(&pool, &plant).await?;
+    sqlx::query("UPDATE system_setting SET firm_window_days=NULL")
+        .execute(&pool)
+        .await?;
+    let (run, _) = shop.run_commands(date(0)).await?;
+    let (planned, copied): (i64,i64) = sqlx::query_as(
+        "SELECT count(*), count(h.load_date)
+         FROM mrp_planned_order_load l
+         LEFT JOIN mrp_firm_planned_order f ON f.origin_run_id=l.mrp_run_id AND f.origin_planned_order_id=l.planned_order_id
+         LEFT JOIN mrp_firm_planned_order_load h ON h.firm_planned_order_id=f.id AND h.bom_operation_id=l.bom_operation_id
+           AND h.work_center_id=l.work_center_id AND h.load_date=l.load_date AND h.load_s=l.load_s AND h.xmin=f.xmin
+         WHERE l.mrp_run_id=$1"
+    ).bind(run).fetch_one(&pool).await?;
+    assert!(planned > 0);
+    assert_eq!(planned, copied);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_case_a_on_the_database(pool: PgPool) -> TestResult {
+    run(&pool, &case_a(), 7).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_case_b_on_the_database(pool: PgPool) -> TestResult {
+    run(&pool, &case_b(), 7).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_case_c_on_the_database(pool: PgPool) -> TestResult {
+    run(&pool, &case_c(), 7).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_case_d_on_the_database(pool: PgPool) -> TestResult {
+    run(&pool, &case_d(), 7).await
 }

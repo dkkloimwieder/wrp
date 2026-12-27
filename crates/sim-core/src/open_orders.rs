@@ -26,6 +26,8 @@ use crate::world::{
 /// What the planning data does not say about an open work order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkProgress {
+    /// Valid booked days by BOM operation for work without a slot.
+    pub stored: BTreeMap<ExtKey, mrp_core::StoredOperation>,
     /// The last published slots by operation number.
     pub scheduled: BTreeMap<i32, PublishedSlot>,
     /// BOM revision, if the order names one.
@@ -533,7 +535,25 @@ impl<'a> Loader<'a> {
             receipt_date,
             wanted_date: row.wanted_date,
             started_before: row.started,
-            booked: None,
+            booked: self
+                .snapshot
+                .capacity
+                .as_ref()
+                .filter(|_| !order.stored.is_empty())
+                .and_then(|capacity| capacity.routes.get(revision))
+                .map(|steps| {
+                    steps
+                        .iter()
+                        .map(|step| crate::world::BookedOperation {
+                            work_center_id: step.work_center_id.clone(),
+                            days: order
+                                .stored
+                                .get(&step.bom_operation_id)
+                                .map(|op| op.days.clone())
+                                .unwrap_or_default(),
+                        })
+                        .collect()
+                }),
             due_at: self
                 .factory
                 .clock

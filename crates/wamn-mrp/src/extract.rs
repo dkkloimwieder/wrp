@@ -330,6 +330,20 @@ pub(crate) async fn extract_snapshot(
     Ok(result)
 }
 
+/// Hours behind the MRP dates of a simulation start.
+#[derive(Debug, Default)]
+pub struct OpeningHours {
+    /// Slots in the last published schedule.
+    pub published: PublishedWork,
+    /// Valid fallback days by job and BOM operation.
+    pub stored: BTreeMap<ExtKey, BTreeMap<ExtKey, mrp_core::StoredOperation>>,
+}
+
+struct WorkHours<'a> {
+    schedule: &'a published::Schedule,
+    stored: Option<&'a mut BTreeMap<ExtKey, BTreeMap<ExtKey, mrp_core::StoredOperation>>>,
+}
+
 /// Reads a simulation start with the bookings behind the MRP dates.
 ///
 /// # Errors
@@ -338,8 +352,8 @@ pub(crate) async fn extract_snapshot(
 pub async fn extract_with_work(
     db: &mut PgConnection,
     options: &ExtractOptions,
-) -> Result<(Extracted, PublishedWork), Error> {
-    let mut work = PublishedWork::new();
+) -> Result<(Extracted, OpeningHours), Error> {
+    let mut work = OpeningHours::default();
     let (data, _) = read_inputs(db, options, &mut None, None, Some(&mut work)).await?;
     Ok((data, work))
 }
@@ -349,7 +363,7 @@ async fn read_inputs(
     options: &ExtractOptions,
     used: &mut Option<UsedSettings>,
     mut editing: Option<&mut catalog::Faults>,
-    work: Option<&mut PublishedWork>,
+    mut work: Option<&mut OpeningHours>,
 ) -> Result<(Extracted, Option<String>), Error> {
     if let Some(limit) = options.capacity_limit_pct
         && !(Decimal::ONE..=Decimal::ONE_HUNDRED).contains(&limit)
@@ -465,7 +479,13 @@ async fn read_inputs(
     let operations = master::operations(db, revisions).await?;
     let mut replenishing = BTreeSet::new();
     let mut missing_orders = 0;
-    let schedule = published::load(db, options, &timezone, work).await?;
+    let schedule = published::load(
+        db,
+        options,
+        &timezone,
+        work.as_deref_mut().map(|w| &mut w.published),
+    )
+    .await?;
     if plan_capacity {
         replenishing = capacity::replenishing_revisions(&snapshot);
         let centers = operations
@@ -479,7 +499,10 @@ async fn read_inputs(
             snapshot.calc_horizon_date,
             centers,
             &mut warnings,
-            &schedule,
+            WorkHours {
+                schedule: &schedule,
+                stored: work.map(|w| &mut w.stored),
+            },
         )
         .await?;
         input.period_days = master::days("capacity_period_days", period)?;

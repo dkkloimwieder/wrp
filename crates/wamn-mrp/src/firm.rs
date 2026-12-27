@@ -79,7 +79,7 @@ pub struct FirmPlannedOrder {
 /// or removed. Only the snapshot timestamp depends on retaining that run.
 ///
 /// If the firm planned order is cancelled, the call firms the same row again. It keeps
-/// its ID and lines. This has the same conditions as a first claim.
+/// its ID, lines and hours. This has the same conditions as a first claim.
 ///
 /// # Errors
 ///
@@ -175,6 +175,20 @@ pub async fn firm_in_transaction(
         .collect();
     if !fresh.is_empty() {
         freeze_lines(db, &fresh).await?;
+        // Re-firming reuses the original rows. Older plans can have overlapping
+        // estimates for past-due lots, which do not reserve capacity.
+        sqlx::query(
+            "INSERT INTO mrp_firm_planned_order_load
+                 (firm_planned_order_id, bom_operation_id, work_center_id, load_date, load_s)
+             SELECT f.id, l.bom_operation_id, l.work_center_id, l.load_date, l.load_s
+             FROM mrp_firm_planned_order f
+             JOIN mrp_planned_order p ON p.mrp_run_id=f.origin_run_id AND p.id=f.origin_planned_order_id
+             JOIN mrp_planned_order_load l ON l.mrp_run_id=p.mrp_run_id AND l.planned_order_id=p.id
+             WHERE f.id=ANY($1) AND NOT p.past_due",
+        )
+        .bind(&fresh)
+        .execute(&mut *db)
+        .await?;
     }
     let mut changed = new;
     if changed.len() < ids.len() {

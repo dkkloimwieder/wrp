@@ -506,7 +506,7 @@ async fn missing_hours_follow_operation_target_and_progress_in_base_units(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn firm_hours_ignore_old_frozen_loads(pool: PgPool) -> Result<()> {
+async fn firm_hours_need_capacity_only_when_reconstructed(pool: PgPool) -> Result<()> {
     route(&pool).await?;
     empty_group(&pool).await?;
     sqlx::raw_sql(
@@ -530,22 +530,15 @@ async fn firm_hours_ignore_old_frozen_loads(pool: PgPool) -> Result<()> {
     )
     .execute(&pool)
     .await?;
-    assert!(
-        extract(&pool, &options())
-            .await
-            .unwrap_err()
-            .is_zero_capacity()
-    );
+    assert!(extract(&pool, &options()).await?.warnings.is_empty());
     let firm = sqlx::query_scalar("SELECT id FROM mrp_firm_planned_order")
         .fetch_one(&pool)
         .await?;
     wamn_mrp::convert_firm_planned_order(&pool, firm).await?;
-    assert!(
-        extract(&pool, &options())
-            .await
-            .unwrap_err()
-            .is_zero_capacity()
-    );
+    assert!(extract(&pool, &options()).await?.warnings.is_empty());
+    let input = hours(&pool).await?;
+    assert!(input.existing_orders.is_empty());
+    assert_eq!(input.stored_operations[0].days, [(day(1), 1029)].into());
     sqlx::query("UPDATE work_order_operation SET run_rate=8")
         .execute(&pool)
         .await?;
@@ -731,7 +724,7 @@ async fn load_dates_and_daily_totals_checked_against_snapshot(pool: PgPool) -> R
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn published_loads_are_guarded_and_stay_with_the_plan(pool: PgPool) -> Result<()> {
+async fn published_loads_are_guarded_and_firmed_once(pool: PgPool) -> Result<()> {
     capacity_sale(&pool).await?;
     run(
         &pool,
@@ -757,13 +750,19 @@ async fn published_loads_are_guarded_and_stay_with_the_plan(pool: PgPool) -> Res
             );
         }
     }
-    let id: Uuid = sqlx::query_scalar("SELECT id FROM mrp_planned_order ORDER BY id LIMIT 1")
-        .fetch_one(&pool)
-        .await?;
+    // Only one of the split lots fits. The others have no bookings.
+    let (id, expected): (Uuid, i64) = sqlx::query_as(
+        "SELECT planned_order_id, count(*) FROM mrp_planned_order_load
+         GROUP BY planned_order_id ORDER BY planned_order_id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(expected > 1);
     let firm = wamn_mrp::firm_planned_order(&pool, id).await?;
     sqlx::query("UPDATE mrp_firm_planned_order SET status='cancelled'")
         .execute(&pool)
         .await?;
+    // A new firming uses the hours of the first one.
     assert!(wamn_mrp::firm_planned_order(&pool, id).await?.created);
     let copied: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM mrp_firm_planned_order_load f
@@ -774,7 +773,7 @@ async fn published_loads_are_guarded_and_stay_with_the_plan(pool: PgPool) -> Res
     .bind(id)
     .fetch_one(&pool)
     .await?;
-    assert_eq!(copied, 0);
+    assert_eq!(copied, expected);
     Ok(())
 }
 
@@ -1277,21 +1276,19 @@ async fn hours(pool: &PgPool) -> Result<mrp_core::CapacityInput> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn row_21_reconstruct_open_hours_after_progress(pool: PgPool) -> Result<()> {
+async fn row_21_keep_latest_stored_days_after_progress(pool: PgPool) -> Result<()> {
     let firms = firm_lots(&pool, 10, 10, 28800).await?;
     sqlx::query("UPDATE shift_calendar_window SET end_time='14:00'")
         .execute(&pool)
         .await?;
-    let firm = hours(&pool).await?.existing_orders;
-    assert_eq!(firm[0].operations[0].remaining_s, 64800);
+    let firm = hours(&pool).await?.stored_operations;
+    assert_eq!(firm.len(), 1);
+    assert_eq!(firm[0].days, [(day(0), 7200), (day(1), 57600)].into());
     wamn_mrp::convert_firm_planned_order(&pool, firms[0]).await?;
     sqlx::query("UPDATE work_order SET planned_start_at=planned_start_at + interval '7 hours'")
         .execute(&pool)
         .await?;
-    assert_eq!(
-        hours(&pool).await?.existing_orders[0].operations,
-        firm[0].operations
-    );
+    assert_eq!(hours(&pool).await?.stored_operations, firm);
     sqlx::raw_sql(
         "UPDATE work_order SET built_quantity=6;
          INSERT INTO production_execution (number,site_location_id) SELECT 'exec',site_location_id FROM work_order;
@@ -1301,11 +1298,12 @@ async fn row_21_reconstruct_open_hours_after_progress(pool: PgPool) -> Result<()
          FROM production_execution e CROSS JOIN work_order_operation o CROSS JOIN (VALUES(1,3),(2,5)) x(n,qty);"
     ).execute(&pool).await?;
     let started = hours(&pool).await?;
-    assert_eq!(started.existing_orders[0].operations[0].remaining_s, 7200);
+    assert!(started.existing_orders.is_empty());
+    assert_eq!(started.stored_operations[0].days, [(day(1), 7200)].into());
     sqlx::query("UPDATE work_order SET built_quantity=10")
         .execute(&pool)
         .await?;
-    assert!(hours(&pool).await?.existing_orders.is_empty());
+    assert!(hours(&pool).await?.stored_operations.is_empty());
     Ok(())
 }
 
@@ -1644,21 +1642,21 @@ async fn two_step_firm(pool: &PgPool) -> Result<Uuid> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn live_bom_reversal_preserves_converted_hours(pool: PgPool) -> Result<()> {
+async fn live_bom_reversal_preserves_converted_bookings(pool: PgPool) -> Result<()> {
     let firm = two_step_firm(&pool).await?;
     wamn_mrp::convert_firm_planned_order(&pool, firm).await?;
     sqlx::query("UPDATE bom_operation SET line_number=30 WHERE line_number=10")
         .execute(&pool)
         .await?;
     let input = hours(&pool).await?;
-    let operations = &input.existing_orders[0].operations;
-    assert_eq!(operations[0].remaining_s, 57600);
-    assert_eq!(operations[1].remaining_s, 57600);
+    assert!(input.existing_orders.is_empty());
+    assert_eq!(input.stored_operations[0].days, [(day(0), 57600)].into());
+    assert_eq!(input.stored_operations[1].days, [(day(1), 57600)].into());
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn same_center_hours_follow_each_operation(pool: PgPool) -> Result<()> {
+async fn same_center_bookings_must_match_seconds_per_operation(pool: PgPool) -> Result<()> {
     let f = two_step_route(&pool).await?;
     sqlx::query(
         "UPDATE bom_operation SET run_rate=1,setup_time=CASE WHEN line_number=10 THEN 3600 ELSE 0 END"
@@ -1669,9 +1667,9 @@ async fn same_center_hours_follow_each_operation(pool: PgPool) -> Result<()> {
         .execute(&pool)
         .await?;
     let input = hours(&pool).await?;
-    let operations = &input.existing_orders[0].operations;
-    assert_eq!(operations[0].remaining_s, 7200);
-    assert_eq!(operations[1].remaining_s, 3600);
+    assert_eq!(input.stored_operations.len(), 2);
+    assert_eq!(input.stored_operations[0].days, [(day(1), 7200)].into());
+    assert_eq!(input.stored_operations[1].days, [(day(1), 3600)].into());
     sqlx::query("UPDATE work_order_operation SET setup_time=3600-setup_time")
         .execute(&pool)
         .await?;
@@ -1700,8 +1698,8 @@ async fn renumbering_preserves_relative_operation_sequence(pool: PgPool) -> Resu
         .execute(&pool)
         .await?;
     let input = hours(&pool).await?;
-    assert_eq!(input.existing_orders[0].operations.len(), 2);
-    assert!(input.stored_operations.is_empty());
+    assert_eq!(input.stored_operations.len(), 2);
+    assert!(input.existing_orders.is_empty());
     sqlx::query("UPDATE work_order_operation SET line_number=30 WHERE line_number=10")
         .execute(&pool)
         .await?;
@@ -2505,7 +2503,7 @@ async fn row_12_horizon_refill_trials_the_gap_after_all_on_time_supply(pool: PgP
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn buffer_07_unscheduled_work_reconstructs_hours_from_receipt(pool: PgPool) -> Result<()> {
+async fn buffer_07_firm_and_converted_work_keep_receipt_and_load(pool: PgPool) -> Result<()> {
     let (f, _) = route(&pool).await?;
     sqlx::raw_sql(
         "UPDATE bom_operation SET run_rate=1,setup_time=0;
@@ -2543,7 +2541,7 @@ async fn buffer_07_unscheduled_work_reconstructs_hours_from_receipt(pool: PgPool
             .iter()
             .map(|l| (l.load_date, l.existing_s, l.load_s))
             .collect();
-        assert_eq!(hours, [(day(3), 14400, 14400), (day(4), 57600, 57600)]);
+        assert_eq!(hours, [(day(2), 14400, 14400), (day(3), 57600, 57600)]);
     }
     Ok(())
 }

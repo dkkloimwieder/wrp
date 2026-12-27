@@ -10,7 +10,7 @@ use plant::{Shop, TestResult, at, key};
 use rust_decimal::Decimal;
 use sim_core::fixture::{
     date,
-    plant::{Row, case_c_with_safety_stock},
+    plant::{PlantSpec, Row, case_a, case_b, case_c, case_c_with_safety_stock},
 };
 use sqlx::PgPool;
 use std::collections::BTreeMap;
@@ -75,8 +75,7 @@ async fn work(
         let job = wamn_mrp::convert_firm_planned_order(pool, firm)
             .await?
             .order_id;
-        let shaft = item == key(Row::Item, shop.plant.item("shaft"));
-        let scrap = !*changed && shaft && event == E;
+        let scrap = !*changed && event == E && item == key(Row::Item, shop.plant.item("shaft"));
         *changed |= scrap;
         events.extend([
             (start, true, job, line, q, false),
@@ -679,4 +678,44 @@ async fn published_slot_already_excludes_prior_progress(pool: PgPool) -> TestRes
     let s = wamn_mrp::extract(&pool, &options).await?.snapshot;
     assert_eq!(mrp_core::plan(&s)?.capacity_loads[0].existing_s, 7200);
     Ok(())
+}
+
+// With the default seven-day window each sale must ship at midnight,
+// before the work of its due day can contribute any finished goods.
+async fn ship_on_time(pool: PgPool, plant: PlantSpec) -> TestResult {
+    let mut shop = Shop::new(&pool, &plant).await?;
+    let mut changed = false;
+    let mut shipped = 0;
+    for day in 0..plant.days {
+        let (run, schedule) = shop.run_commands(date(day)).await?;
+        purchases(&mut shop, run, day, A, &mut changed).await?;
+        for (index, sale) in plant.sales.iter().enumerate() {
+            if sale.day == day {
+                assert!(
+                    shop.ship(key(Row::SalesLine, index)).await?,
+                    "sale {} on day {day}",
+                    index + 1
+                );
+                shipped += 1;
+            }
+        }
+        work(&shop, schedule, day, A, &mut changed).await?;
+    }
+    assert_eq!(shipped, plant.sales.len());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn case_a_ships_on_time_with_plain_commands(pool: PgPool) -> TestResult {
+    ship_on_time(pool, case_a()).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn case_b_ships_on_time_with_plain_commands(pool: PgPool) -> TestResult {
+    ship_on_time(pool, case_b()).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn case_c_ships_on_time_with_plain_commands(pool: PgPool) -> TestResult {
+    ship_on_time(pool, case_c()).await
 }

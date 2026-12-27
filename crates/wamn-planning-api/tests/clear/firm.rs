@@ -53,6 +53,44 @@ async fn firm_orders_that_stay_are_not_planned_again(pool: PgPool) -> Result<()>
     let forecast = json!({"clear": "orders", "types": ["forecast"], "confirm": true});
     post(&pool, CLEAR, forecast.clone(), 200).await?;
     assert_eq!(planned(&pool).await?.1, 0);
+    let saved: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mrp_firm_planned_order WHERE first_need_date IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(saved > 0);
+    sqlx::raw_sql("CREATE TABLE saved_dates AS SELECT id,mrp_start_date,mrp_due_date FROM mrp_firm_planned_order;
+        UPDATE mrp_firm_planned_order SET mrp_start_date=NULL, mrp_due_date=NULL")
+        .execute(&pool).await?;
+    let fallback =
+        wamn_mrp::extract(&pool, &wamn_mrp::ExtractOptions::new(SNAPSHOT.parse()?)).await?;
+    let dates: Vec<(uuid::Uuid, chrono::NaiveDate, chrono::NaiveDate)> =
+        sqlx::query_as("SELECT id, release_date, available_date FROM mrp_firm_planned_order")
+            .fetch_all(&pool)
+            .await?;
+    for (id, start, due) in dates {
+        let supply = fallback
+            .snapshot
+            .supplies
+            .iter()
+            .find(|s| s.id.0 == id.to_string())
+            .context("firm supply")?;
+        assert_eq!(
+            supply.mrp_dates.map(|d| (d.start, d.due)),
+            Some((start, due))
+        );
+    }
+    assert_eq!(planned(&pool).await?.1, 0);
+    let late: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mrp_action_message
+        WHERE mrp_run_id=(SELECT authoritative_run_id FROM mrp_planning_control)
+        AND action_type='reschedule_in' AND suggested_date < scheduled_date",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(late > 0);
+    sqlx::query("UPDATE mrp_firm_planned_order f SET mrp_start_date=d.mrp_start_date, mrp_due_date=d.mrp_due_date FROM saved_dates d WHERE d.id=f.id")
+        .execute(&pool).await?;
     // The dates also stay after another clear and after the conversion.
     post(&pool, CLEAR, forecast, 200).await?;
     let converted = post(&pool, CONVERT, json!({"filters": {}}), 200).await?;

@@ -1539,6 +1539,12 @@
             },
             "type": "array"
           },
+          "mrp_firm_planned_order_load": {
+            "items": {
+              "$ref": "#/components/schemas/mrp_firm_planned_order_load"
+            },
+            "type": "array"
+          },
           "mrp_pegging": {
             "description": "Rows for the selected run only.",
             "items": {
@@ -1592,6 +1598,7 @@
           "mrp_capacity_load",
           "mrp_firm_planned_order",
           "mrp_firm_planned_order_line",
+          "mrp_firm_planned_order_load",
           "mrp_pegging",
           "mrp_planned_order",
           "mrp_planned_order_load",
@@ -14639,6 +14646,13 @@
             "format": "uuid",
             "type": "string"
           },
+          "first_need_date": {
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -14694,6 +14708,13 @@
             "format": "date",
             "type": "string"
           },
+          "refill_date": {
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "release_date": {
             "format": "date",
             "type": "string"
@@ -14737,6 +14758,7 @@
           "converted_transfer_order_id",
           "converted_work_order_id",
           "demand_pool_id",
+          "first_need_date",
           "id",
           "intercompany",
           "item_id",
@@ -14748,6 +14770,7 @@
           "origin_run_id",
           "quantity",
           "receipt_date",
+          "refill_date",
           "release_date",
           "site_location_id",
           "src_site_location_id",
@@ -14817,6 +14840,46 @@
           "need_date",
           "quantity",
           "site_location_id"
+        ],
+        "type": "object"
+      },
+      "mrp_firm_planned_order_load": {
+        "additionalProperties": false,
+        "properties": {
+          "bom_operation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "firm_planned_order_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "load_date": {
+            "format": "date",
+            "type": "string"
+          },
+          "load_s": {
+            "type": "integer"
+          },
+          "work_center.name": {
+            "type": "string"
+          },
+          "work_center.number": {
+            "type": "string"
+          },
+          "work_center_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bom_operation_id",
+          "firm_planned_order_id",
+          "load_date",
+          "load_s",
+          "work_center.name",
+          "work_center.number",
+          "work_center_id"
         ],
         "type": "object"
       },
@@ -28164,6 +28227,7 @@
               "mrp_planning_control",
               "mrp_firm_planned_order",
               "mrp_firm_planned_order_line",
+              "mrp_firm_planned_order_load",
               "mrp_run",
               "mrp_planned_order",
               "mrp_supply",
@@ -28420,6 +28484,10 @@
           "site_location.number",
           "demand_pool.number"
         ],
+        "mrp_firm_planned_order_load": [
+          "work_center.number",
+          "work_center.name"
+        ],
         "mrp_pegging": [
           "allocation_line.number",
           "requirement.item.number",
@@ -28513,6 +28581,11 @@
           "item.name",
           "site_location.number",
           "site_location.name"
+        ],
+        "mrp_firm_planned_order_load": [
+          "bom_operation.number",
+          "work_center.number",
+          "work_center.name"
         ],
         "mrp_pegging": [
           "pegging_type",
@@ -28634,6 +28707,11 @@
           "item.name",
           "site_location.number",
           "site_location.name"
+        ],
+        "mrp_firm_planned_order_load": [
+          "bom_operation.number",
+          "work_center.number",
+          "work_center.name"
         ],
         "mrp_pegging": [
           "allocation_line.number",
@@ -28769,6 +28847,15 @@
                           "demand_pool_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
+                          "first_need_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "first_need_date_from": {
+                            "type": "string"
+                          },
+                          "first_need_date_to": {
+                            "type": "string"
+                          },
                           "id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
@@ -28830,6 +28917,15 @@
                             "type": "string"
                           },
                           "receipt_date_to": {
+                            "type": "string"
+                          },
+                          "refill_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "refill_date_from": {
+                            "type": "string"
+                          },
+                          "refill_date_to": {
                             "type": "string"
                           },
                           "release_date": {
@@ -29238,6 +29334,15 @@
                           "demand_pool_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
+                          "first_need_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "first_need_date_from": {
+                            "type": "string"
+                          },
+                          "first_need_date_to": {
+                            "type": "string"
+                          },
                           "id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
@@ -29299,6 +29404,15 @@
                             "type": "string"
                           },
                           "receipt_date_to": {
+                            "type": "string"
+                          },
+                          "refill_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "refill_date_from": {
+                            "type": "string"
+                          },
+                          "refill_date_to": {
                             "type": "string"
                           },
                           "release_date": {
@@ -30660,6 +30774,7 @@
                 "mrp_planning_control",
                 "mrp_firm_planned_order",
                 "mrp_firm_planned_order_line",
+                "mrp_firm_planned_order_load",
                 "mrp_run",
                 "mrp_planned_order",
                 "mrp_supply",
@@ -30780,6 +30895,9 @@
                           },
                           {
                             "$ref": "#/components/schemas/mrp_firm_planned_order_line"
+                          },
+                          {
+                            "$ref": "#/components/schemas/mrp_firm_planned_order_load"
                           },
                           {
                             "$ref": "#/components/schemas/mrp_run"
@@ -30935,6 +31053,11 @@
           "site_location.number",
           "site_location.name"
         ],
+        "mrp_firm_planned_order_load": [
+          "bom_operation.number",
+          "work_center.number",
+          "work_center.name"
+        ],
         "mrp_pegging": [
           "allocation_line.number",
           "requirement.item.number",
@@ -31050,6 +31173,11 @@
           "item.name",
           "site_location.number",
           "site_location.name"
+        ],
+        "mrp_firm_planned_order_load": [
+          "bom_operation.number",
+          "work_center.number",
+          "work_center.name"
         ],
         "mrp_pegging": [
           "pegging_type",

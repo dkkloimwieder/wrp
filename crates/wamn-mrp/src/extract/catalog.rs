@@ -266,7 +266,10 @@ async fn collect(
         db,
         &current.options,
         &timezone,
-        &Default::default(),
+        super::WorkHours {
+            schedule: &Default::default(),
+            stored: None,
+        },
         centers,
         &mut input,
         Some(faults),
