@@ -12,6 +12,7 @@ use crate::{Error, convert::key};
 
 /// Expand site working days and local receiving cutoffs (S1–S3, S25, S27).
 ///
+/// The first day starts as in [local_days].
 /// Also return the cutoff of every date for each site, open or closed.
 pub(super) async fn day_tables(
     db: &mut PgConnection,
@@ -21,7 +22,8 @@ pub(super) async fn day_tables(
 ) -> Result<(Vec<SiteDayTable>, BTreeMap<ExtKey, Vec<SchedTime>>), Error> {
     let rows = sqlx::query(
         "SELECT l.site_location_id,
-                d AT TIME ZONE $3 AS day_start_at,
+                CASE WHEN d = date_trunc('day', $1 AT TIME ZONE $3) AND $1 < d AT TIME ZONE $3
+                     THEN $1 - (($1 AT TIME ZONE $3) - d) ELSE d AT TIME ZONE $3 END AS day_start_at,
                 (d + interval '1 day') AT TIME ZONE $3 AS day_end_at,
                 (d::date + coalesce(p.receiving_cutoff_time, time '00:00')) AT TIME ZONE $3 AS cutoff_at,
                 coalesce(e.working_day,
@@ -66,6 +68,9 @@ pub(super) async fn day_tables(
 }
 
 /// Expand every date of the planning time zone with its clock change, if any.
+///
+/// If midnight occurs twice, `AT TIME ZONE` gives the second one. A run that starts before
+/// it has a first day from the first midnight, so the first day always contains time zero.
 pub(super) async fn local_days(
     db: &mut PgConnection,
     clock: Clock,
@@ -87,7 +92,11 @@ pub(super) async fn local_days(
              date_trunc('day', $1::timestamptz AT TIME ZONE $3::text),
              date_trunc('day', $2::timestamptz AT TIME ZONE $3::text),
              interval '1 day') d
-         CROSS JOIN LATERAL (SELECT d AT TIME ZONE $3, (d + interval '1 day') AT TIME ZONE $3) day(s, e)
+         CROSS JOIN LATERAL (
+             SELECT CASE WHEN d = date_trunc('day', $1 AT TIME ZONE $3) AND $1 < d AT TIME ZONE $3
+                         THEN $1 - (($1 AT TIME ZONE $3) - d) ELSE d AT TIME ZONE $3 END,
+                    (d + interval '1 day') AT TIME ZONE $3
+         ) day(s, e)
          CROSS JOIN LATERAL (
              SELECT ((s - interval '1 second') AT TIME ZONE $3) - ((s - interval '1 second') AT TIME ZONE 'UTC')
          ) old(shift)
