@@ -1,0 +1,11 @@
+b, steel. Fixed. Normal run then changed run. Stars mark differences.
+PoolNodeKey { item_id: ExtKey("00000004-0000-7000-8000-000000000000"), site_location_id: ExtKey("00000002-0000-7000-8000-000000000000"), demand_pool_id: ExtKey("0000000d-0000-7000-8000-000000000000") }
+2026-01-08
+day need supply before lots allowed after
+2026-01-08 0 0 1 0 0 1
+2026-01-13 1 0 1 0 0 0
+* need 2 PlannedWorkOrder(PlannedOrderId(1)) 1 MRP 2026-01-13 scheduled 2026-01-13
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("00000004-0000-7000-8000-000000000000"), site_location_id: ExtKey("00000002-0000-7000-8000-000000000000"), demand_pool_id: ExtKey("0000000d-0000-7000-8000-000000000000") }) -> 2 1
+* stock 1 expiring {} reserved {}
+2026-01-08
+day need supply before lots allowed after

@@ -1,0 +1,161 @@
+D10-S173. Sale 8, line 1. Events with zero release days, fixed. Stars mark differences.
+PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }
+2026-03-10
+day need supply before lots allowed after
+2026-02-04 48 0 590 0 81 542
+2026-02-23 467 0 542 0 81 75
+2026-03-02 74 0 75 0 81 1
+2026-03-10 0 0 1 0 81 1
+2026-03-11 82 0 1 81 0 0
+* need 4049 PlannedWorkOrder(PlannedOrderId(832)) 8 MRP 2026-02-04 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4049 8
+* need 4050 PlannedWorkOrder(PlannedOrderId(830)) 20 MRP 2026-02-04 scheduled 2026-03-10
+  link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4050 20
+* need 4051 PlannedWorkOrder(PlannedOrderId(831)) 20 MRP 2026-02-04 scheduled 2026-03-10
+  link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4051 20
+* need 4052 PlannedWorkOrder(PlannedOrderId(856)) 7 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4052 7
+* need 4053 PlannedWorkOrder(PlannedOrderId(833)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4053 20
+* need 4054 PlannedWorkOrder(PlannedOrderId(834)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4054 20
+* need 4055 PlannedWorkOrder(PlannedOrderId(835)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4055 20
+* need 4056 PlannedWorkOrder(PlannedOrderId(836)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4056 20
+* need 4057 PlannedWorkOrder(PlannedOrderId(837)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4057 20
+* need 4058 PlannedWorkOrder(PlannedOrderId(838)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4058 20
+* need 4059 PlannedWorkOrder(PlannedOrderId(839)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4059 20
+* need 4060 PlannedWorkOrder(PlannedOrderId(840)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4060 20
+* need 4061 PlannedWorkOrder(PlannedOrderId(841)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4061 20
+* need 4062 PlannedWorkOrder(PlannedOrderId(842)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4062 20
+* need 4063 PlannedWorkOrder(PlannedOrderId(843)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4063 20
+* need 4064 PlannedWorkOrder(PlannedOrderId(844)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4064 20
+* need 4065 PlannedWorkOrder(PlannedOrderId(845)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4065 20
+* need 4066 PlannedWorkOrder(PlannedOrderId(846)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4066 20
+* need 4067 PlannedWorkOrder(PlannedOrderId(847)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4067 20
+* need 4068 PlannedWorkOrder(PlannedOrderId(848)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4068 20
+* need 4069 PlannedWorkOrder(PlannedOrderId(849)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4069 20
+* need 4070 PlannedWorkOrder(PlannedOrderId(850)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4070 20
+* need 4071 PlannedWorkOrder(PlannedOrderId(851)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4071 20
+* need 4072 PlannedWorkOrder(PlannedOrderId(852)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4072 20
+* need 4073 PlannedWorkOrder(PlannedOrderId(853)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4073 20
+* need 4074 PlannedWorkOrder(PlannedOrderId(854)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4074 20
+* need 4075 PlannedWorkOrder(PlannedOrderId(855)) 20 MRP 2026-02-23 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4075 20
+* need 4076 PlannedWorkOrder(PlannedOrderId(860)) 14 MRP 2026-03-02 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4076 14
+* need 4077 PlannedWorkOrder(PlannedOrderId(857)) 20 MRP 2026-03-02 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4077 20
+* need 4078 PlannedWorkOrder(PlannedOrderId(858)) 20 MRP 2026-03-02 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4078 20
+* need 4079 PlannedWorkOrder(PlannedOrderId(859)) 20 MRP 2026-03-02 scheduled 2026-03-10
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4079 20
+* need 4080 SalesOrderLine(ExtKey("3e5109ef-678f-4868-e999-9f472c41806c")) 38 MRP 2026-03-11 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4080 1
+* link Planned(PlannedOrderId(864)) -> 4080 37
+* need 4081 PlannedWorkOrder(PlannedOrderId(863)) 4 MRP 2026-03-11 scheduled 2026-03-11
+* link Planned(PlannedOrderId(864)) -> 4081 4
+* need 4082 PlannedWorkOrder(PlannedOrderId(861)) 20 MRP 2026-03-11 scheduled 2026-03-11
+* link Planned(PlannedOrderId(864)) -> 4082 20
+* need 4083 PlannedWorkOrder(PlannedOrderId(862)) 20 MRP 2026-03-11 scheduled 2026-03-11
+* link Planned(PlannedOrderId(864)) -> 4083 20
+  stock 590 expiring {} reserved {}
+* lot 864 81 MRP Some(2026-03-10)..Some(2026-03-11) scheduled 2026-03-10..2026-03-11
+2026-03-11
+day need supply before lots allowed after
+2026-02-04 48 0 590 0 81 542
+2026-02-23 467 0 542 0 81 75
+2026-03-02 74 0 75 0 81 1
+2026-03-11 82 0 1 81 0 0
+* need 4021 PlannedWorkOrder(PlannedOrderId(830)) 8 MRP 2026-02-04 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4021 8
+* need 4022 PlannedWorkOrder(PlannedOrderId(828)) 20 MRP 2026-02-04 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4022 20
+* need 4023 PlannedWorkOrder(PlannedOrderId(829)) 20 MRP 2026-02-04 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4023 20
+* need 4024 PlannedWorkOrder(PlannedOrderId(854)) 7 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4024 7
+* need 4025 PlannedWorkOrder(PlannedOrderId(831)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4025 20
+* need 4026 PlannedWorkOrder(PlannedOrderId(832)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4026 20
+* need 4027 PlannedWorkOrder(PlannedOrderId(833)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4027 20
+* need 4028 PlannedWorkOrder(PlannedOrderId(834)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4028 20
+* need 4029 PlannedWorkOrder(PlannedOrderId(835)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4029 20
+* need 4030 PlannedWorkOrder(PlannedOrderId(836)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4030 20
+* need 4031 PlannedWorkOrder(PlannedOrderId(837)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4031 20
+* need 4032 PlannedWorkOrder(PlannedOrderId(838)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4032 20
+* need 4033 PlannedWorkOrder(PlannedOrderId(839)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4033 20
+* need 4034 PlannedWorkOrder(PlannedOrderId(840)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4034 20
+* need 4035 PlannedWorkOrder(PlannedOrderId(841)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4035 20
+* need 4036 PlannedWorkOrder(PlannedOrderId(842)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4036 20
+* need 4037 PlannedWorkOrder(PlannedOrderId(843)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4037 20
+* need 4038 PlannedWorkOrder(PlannedOrderId(844)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4038 20
+* need 4039 PlannedWorkOrder(PlannedOrderId(845)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4039 20
+* need 4040 PlannedWorkOrder(PlannedOrderId(846)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4040 20
+* need 4041 PlannedWorkOrder(PlannedOrderId(847)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4041 20
+* need 4042 PlannedWorkOrder(PlannedOrderId(848)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4042 20
+* need 4043 PlannedWorkOrder(PlannedOrderId(849)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4043 20
+* need 4044 PlannedWorkOrder(PlannedOrderId(850)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4044 20
+* need 4045 PlannedWorkOrder(PlannedOrderId(851)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4045 20
+* need 4046 PlannedWorkOrder(PlannedOrderId(852)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4046 20
+* need 4047 PlannedWorkOrder(PlannedOrderId(853)) 20 MRP 2026-02-23 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4047 20
+* need 4048 PlannedWorkOrder(PlannedOrderId(858)) 14 MRP 2026-03-02 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4048 14
+* need 4049 PlannedWorkOrder(PlannedOrderId(855)) 20 MRP 2026-03-02 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4049 20
+* need 4050 PlannedWorkOrder(PlannedOrderId(856)) 20 MRP 2026-03-02 scheduled 2026-03-11
+  link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4050 20
+* need 4051 PlannedWorkOrder(PlannedOrderId(857)) 20 MRP 2026-03-02 scheduled 2026-03-11
+  link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4051 20
+* need 4052 SalesOrderLine(ExtKey("3e5109ef-678f-4868-e999-9f472c41806c")) 38 MRP 2026-03-11 scheduled 2026-03-11
+* link AggregatedInventory(PoolNodeKey { item_id: ExtKey("01a2b7e3-e874-7596-9395-2b2d84cd304d"), site_location_id: ExtKey("01a2b7e3-e86e-768a-ac5e-253dba84238a"), demand_pool_id: ExtKey("01a2b7e3-e556-77fe-a254-92ddd60f4c95") }) -> 4052 1
+* link Planned(PlannedOrderId(862)) -> 4052 37
+* need 4053 PlannedWorkOrder(PlannedOrderId(861)) 4 MRP 2026-03-11 scheduled 2026-03-11
+* link Planned(PlannedOrderId(862)) -> 4053 4
+* need 4054 PlannedWorkOrder(PlannedOrderId(859)) 20 MRP 2026-03-11 scheduled 2026-03-11
+* link Planned(PlannedOrderId(862)) -> 4054 20
+* need 4055 PlannedWorkOrder(PlannedOrderId(860)) 20 MRP 2026-03-11 scheduled 2026-03-11
+* link Planned(PlannedOrderId(862)) -> 4055 20
+  stock 590 expiring {} reserved {}
+* lot 862 81 MRP Some(2026-03-10)..Some(2026-03-11) scheduled 2026-03-11..2026-03-12
