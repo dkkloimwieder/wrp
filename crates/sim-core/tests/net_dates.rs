@@ -340,3 +340,8 @@ fn plants_16_and_21_keep_the_earlier_purchase() -> Result<(), mrp_core::PlanErro
     }
     Ok(())
 }
+
+#[path = "net_dates/disturb.rs"]
+mod disturb;
+#[path = "net_dates/metrics.rs"]
+mod metrics;

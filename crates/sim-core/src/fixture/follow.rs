@@ -32,6 +32,10 @@ pub struct Followed {
     pub inputs: Vec<PlanningSnapshot>,
     /// Last state of the factory.
     pub world: World,
+    /// Releases after the final plan.
+    pub last_progress: Progress,
+    /// Planned receipt and actual operation times of completed jobs.
+    pub completed: BTreeMap<String, (NaiveDate, SchedTime, SchedTime)>,
 }
 
 /// Runs a plant without random events and keeps every plan.
@@ -128,17 +132,20 @@ fn follow_trial(
         events,
         short_production,
     };
+    let mut completed = BTreeMap::new();
     let ended = simulate(
         &plant.factory.factory(),
         &trial,
         World::new(plant.inputs.opening.clone())?,
         &mut follower,
-        &mut Reporter(&progress),
+        &mut Reporter(&progress, &mut completed),
     )?;
     Ok(Followed {
         days: follower.days,
         inputs: follower.inputs,
         world: ended.world,
+        last_progress: progress.take(),
+        completed,
     })
 }
 
@@ -551,7 +558,10 @@ impl Planner for Follower<'_> {
 }
 
 /// Reports what the factory did since the last plan.
-struct Reporter<'a>(&'a RefCell<Progress>);
+struct Reporter<'a>(
+    &'a RefCell<Progress>,
+    &'a mut BTreeMap<String, (NaiveDate, SchedTime, SchedTime)>,
+);
 
 impl Reporter<'_> {
     fn became(&self, lot: PlannedOrderId, order: SupplyKey) {
@@ -623,6 +633,17 @@ impl Observer for Reporter<'_> {
         good: Decimal,
         usable_at: SchedTime,
     ) -> Result<Job, SimError> {
+        let row = &world.jobs()[&job];
+        let times = row.operations.iter().filter_map(|op| match &op.status {
+            OperationStatus::Done(t) => Some((t.start_at, t.end_at)),
+            _ => None,
+        });
+        if let Some(start) = times.clone().map(|t| t.0).min()
+            && let Some(end) = times.map(|t| t.1).max()
+        {
+            self.1
+                .insert(real(SupplyKey::Job(job)), (row.receipt_date, start, end));
+        }
         self.ended(SupplyKey::Job(job));
         NoObserver.finish_job(world, job, good, usable_at)
     }
