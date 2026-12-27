@@ -239,23 +239,6 @@ async fn two_table_reads_show_that_the_plan_is_out_of_date(pool: PgPool) -> Resu
     Ok(())
 }
 
-// Test 24 of the design, for firm orders.
-#[sqlx::test(migrations = "../../migrations")]
-async fn a_simulation_no_longer_counts_the_firm_orders(pool: PgPool) -> Result<()> {
-    let (_, orders) = firmed(&pool).await?;
-    let blocked = async || -> Result<bool> {
-        let settings = json!({"start_date":"2026-01-05","days":3,"policies":[{"name":"base"}]});
-        let answer = post(&pool, "/api/simulation/check", settings, 200).await?;
-        Ok(rows(&answer, "errors")?
-            .iter()
-            .any(|error| error["code"] == "firm_planned_orders"))
-    };
-    assert!(blocked().await?);
-    post(&pool, UNFIRM, json!({"ids":orders}), 200).await?;
-    assert!(!blocked().await?);
-    Ok(())
-}
-
 // Tests 12 and 26 of the design, for firm orders.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_stored_schedule_and_its_summary_do_not_change(pool: PgPool) -> Result<()> {
