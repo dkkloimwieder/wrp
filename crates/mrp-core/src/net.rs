@@ -633,6 +633,11 @@ impl<'a> PlanState<'a> {
             {
                 pool.future_inputs.insert(id);
             }
+            if let Some(output) = state::output_of_user(row)
+                && pool.supplies.contains_key(&output)
+            {
+                pool.own_inputs.insert(id, output);
+            }
         }
         let requirements = 0..self.result.requirements.len();
         if !policy.phantom {

@@ -424,8 +424,11 @@ pub(super) fn settle(
         .collect();
     needs.sort_unstable();
     for (_, id, mut open) in needs {
+        let own_output = pool.own_inputs.get(&id);
         while !open.is_zero() {
-            let Some((key, quantity)) = supplies.front_mut() else {
+            let next = supplies.iter().position(|(key, _)| own_output != Some(key));
+            let Some((i, (key, quantity))) = next.and_then(|i| Some((i, supplies.get_mut(i)?)))
+            else {
                 // The needs of an item without new lots can lose their units.
                 let total = pool.open_qty.entry(id).or_default();
                 *total = qty::checked_add(*total, open)?;
@@ -439,7 +442,7 @@ pub(super) fn settle(
                 pegs.push(soft_peg(id, key.clone(), expected, take));
             }
             if quantity.is_zero() {
-                supplies.pop_front();
+                supplies.remove(i);
             }
         }
     }
@@ -499,6 +502,11 @@ fn drop_rows(plan: &mut PlanState<'_>, pool: &mut PoolState<'_>, first_action: u
     pool.open_qty = open
         .into_iter()
         .filter_map(|(id, quantity)| Some((known(&id)?, quantity)))
+        .collect();
+    let own = std::mem::take(&mut pool.own_inputs);
+    pool.own_inputs = own
+        .into_iter()
+        .filter_map(|(id, output)| Some((known(&id)?, output)))
         .collect();
     let real = std::mem::take(&mut pool.real_rows);
     pool.real_rows = real

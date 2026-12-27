@@ -12,8 +12,8 @@ use super::{
 };
 use crate::{
     DemandOccurrence, DemandRef, EnabledSupply, ExtKey, HardAllocation, NodeKey, PastOrder,
-    PlanError, PlannedOrderId, PlanningSnapshot, PoolNodeKey, ReqId, SupplyOccurrence, SupplyRef,
-    SupplyType, TriggerType, error,
+    PlanError, PlannedOrderId, PlanningSnapshot, PoolNodeKey, ReqId, Requirement, SupplyOccurrence,
+    SupplyRef, SupplyType, TriggerType, error,
     graph::SourcingGraph,
     qty,
     schedule::{CalendarIndex, add_gr_days},
@@ -201,6 +201,11 @@ pub(super) struct PoolState<'a> {
     pub(super) real_units: Vec<(NaiveDate, Decimal)>,
     /// Free stock before the units of early goods moved to their plan dates.
     pub(super) early_stock: Option<Decimal>,
+    /// Inputs of open orders that make this same item, as in rework, with the order.
+    ///
+    /// An order never covers its own input. So only [super::soft] chooses the supplies of
+    /// these needs, and no later step exchanges them.
+    pub(super) own_inputs: BTreeMap<ReqId, SupplyRef>,
 }
 
 /// Group of lots that an earlier plan formed and that has a real order.
@@ -439,6 +444,18 @@ impl<'a> PoolState<'a> {
         }
         Ok(())
     }
+}
+
+/// Returns the output of the open production order that has this need.
+pub(super) fn output_of_user(row: &Requirement) -> Option<SupplyRef> {
+    let (supply_type, id) = match row.enables_supply.as_ref()? {
+        EnabledSupply::WorkOrder(id) => (SupplyType::WorkOrder, id),
+        EnabledSupply::FirmPlannedOrder(id) => (SupplyType::FirmPlannedOrder, id),
+        // A transfer takes its goods at another site.
+        EnabledSupply::TransferAwaitingDispatch(_) | EnabledSupply::PlannedOrder(_) => return None,
+    };
+    let id = id.clone();
+    Some(SupplyRef::External { supply_type, id })
 }
 
 /// Returns the physical receipt date that counts, before goods processing.

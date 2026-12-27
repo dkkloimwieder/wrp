@@ -9,6 +9,8 @@ use rust_decimal::Decimal;
 mod free_hours;
 #[path = "by_date/moved.rs"]
 mod moved;
+#[path = "by_date/own_input.rs"]
+mod own_input;
 #[path = "by_date/plant.rs"]
 mod plant;
 #[path = "by_date/review.rs"]
