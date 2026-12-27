@@ -1377,7 +1377,8 @@ fn reschedule_out_checks_the_hard_floor_until_suggested_availability() -> Result
 }
 
 #[test]
-fn x3_a_retained_job_uses_stock_and_the_other_job_restores_it() -> Result<(), PlanError> {
+fn x3_reschedule_out_of_a_retained_job_preserves_excess_above_the_hard_floor()
+-> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let motor = b.item("motor");
     let pump = b.item("pump");
@@ -1385,7 +1386,7 @@ fn x3_a_retained_job_uses_stock_and_the_other_job_restores_it() -> Result<(), Pl
     b.buy(&motor, 1);
     b.buy(&pump, 1);
     b.buy(&gear, 1);
-    let stock = b.free_stock(&motor, 1);
+    b.free_stock(&motor, 1);
     let retained = b.work_order(&motor, 1, 2, 2, Some(0));
     let sale = b.sale(&pump, 1, 1);
     let pump_job = b.work_order(&pump, 1, 5, 6, Some(1));
@@ -1404,8 +1405,8 @@ fn x3_a_retained_job_uses_stock_and_the_other_job_restores_it() -> Result<(), Pl
     s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
 
     let result = plan_in_both_orders(&s)?;
-    let row = assert_coverage(&result, &need, 5, 1, [1, 0, 0], Some(0), false);
-    assert_pegs(&result, row, &[(&stock, 1, OnHand, None)]);
+    let row = assert_coverage(&result, &need, 5, 1, [1, 0, 0], Some(2), false);
+    assert_pegs(&result, row, &[(&retained, 1, OnTime(2), None)]);
     let row = assert_coverage(&result, &input, 1, 1, [0, 1, 0], Some(3), true);
     assert_pegs(&result, row, &[(&purchase, 1, Late(3), Some(&lock))]);
     let unused_job = ActionTarget::WorkOrder(external_id(&unused));
@@ -1416,7 +1417,17 @@ fn x3_a_retained_job_uses_stock_and_the_other_job_restores_it() -> Result<(), Pl
         unreachable!("the D1 motor job must report the input delay");
     };
     assert_eq!(delay.suggested_date, Some(day(3)));
-    assert_eq!(result.actions_by_type(ActionType::RescheduleOut).count(), 0);
+    let reschedule_out_messages: Vec<_> =
+        result.actions_by_type(ActionType::RescheduleOut).collect();
+    assert_eq!(reschedule_out_messages.len(), 1);
+    assert_action(
+        reschedule_out_messages[0],
+        ActionType::RescheduleOut,
+        ActionTarget::WorkOrder(external_id(&retained)),
+        1,
+        Some(2),
+        Some(5),
+    );
     let cancellations: Vec<_> = result.actions_by_type(ActionType::Cancel).collect();
     assert_eq!(
         cancellations.len(),

@@ -22,6 +22,7 @@ pub(super) struct Input {
     pub expiry: BTreeMap<NaiveDate, Decimal>,
     pub safety: Decimal,
     pub rework: Decimal,
+    pub cutoff: Option<NaiveDate>,
     pub trace: Option<String>,
 }
 
@@ -36,6 +37,7 @@ pub(super) struct Lot {
 impl Input {
     pub fn new(today: NaiveDate, window: i64, anchor: CombineStart) -> Self {
         Self {
+            cutoff: None,
             trace: None,
             tolerance: 5,
             today,
@@ -87,6 +89,7 @@ impl Input {
         &self,
         date: NaiveDate,
         balance: Decimal,
+        cutoff: &mut Option<NaiveDate>,
         arrival: &impl Fn(NaiveDate, Decimal, TriggerType) -> Option<NaiveDate>,
     ) -> Result<Decimal, PlanError> {
         use std::ops::Bound::Excluded;
@@ -94,20 +97,22 @@ impl Input {
             .checked_add_days(chrono::Days::new(self.tolerance.into()))
             .unwrap_or(NaiveDate::MAX);
         let mut short = (-balance).max(Decimal::ZERO);
-        let mut first = None;
+        if short.is_zero() {
+            return Ok(short);
+        }
+        // A probe needs the full window even when the first receipt
+        // covers the gap. Surplus can restore the floor.
+        let limit = std::cell::LazyCell::new(|| {
+            end.max(arrival(date, -balance, self.trigger(balance)).unwrap_or(end))
+        });
+        if let Some(last) = cutoff {
+            *last = (*last).max(*limit);
+        }
         for (&due, day) in self
             .days
             .range((Excluded(date), std::ops::Bound::Unbounded))
         {
-            if short.is_zero() {
-                break;
-            }
-            if due > end
-                && due
-                    > *first.get_or_insert_with(|| {
-                        arrival(date, short, self.trigger(balance)).unwrap_or(end)
-                    })
-            {
+            if short.is_zero() || (due > end && due > *limit) {
                 break;
             }
             short = sub(short, day.open)?.max(Decimal::ZERO);
@@ -143,6 +148,7 @@ impl Input {
         ) -> Result<Vec<Decimal>, PlanError>,
     ) -> Result<Vec<Lot>, PlanError> {
         let (mut balance, mut allowed) = self.prepare()?;
+        let mut cutoff = self.cutoff;
         let mut lots = Vec::new();
         let mut forced = self.rework;
         for (&date, d) in &self.days {
@@ -162,7 +168,7 @@ impl Input {
                     }
                 }
                 let mut short = self
-                    .shortage(date, balance, &arrival)?
+                    .shortage(date, balance, &mut cutoff, &arrival)?
                     .max(if floor { Decimal::ZERO } else { forced })
                     .min(allowed);
                 if short.is_zero() {
@@ -182,7 +188,7 @@ impl Input {
                             break;
                         }
                         future = sub(add(future, row.supply)?, add(row.need, row.expired)?)?;
-                        let gap = self.shortage(next, future, &arrival)?;
+                        let gap = self.shortage(next, future, &mut cutoff, &arrival)?;
                         if row.need > Decimal::ZERO && gap > short {
                             trigger = self.trigger(future);
                             short = gap.min(allowed);
@@ -224,6 +230,7 @@ impl Input {
                 );
             }
         }
+        self.cutoff = cutoff;
         Ok(lots)
     }
 }

@@ -686,6 +686,16 @@ fn component_shop(
 fn check_component_cutoff_after_horizon(combine_days: u32) -> Result<(), mrp_core::PlanError> {
     let (mut s, part, [on_time, late]) = component_shop(1, 17, 3, [(16, 4), (1, 7)]);
     s.policies[1].combine_days = combine_days;
+    s.open_order_tolerance_days = 0;
+    // The fence moves the release to D4. Netting still uses the earlier
+    // material date, so the full 17 hours set the R6 limit at D7.
+    let covered = plan(&s)?;
+    assert_eq!(covered.planned_orders.len(), 1);
+    assert!(covered.planned_orders[0].mrp_start_date < Some(day(4)));
+    assert!(covered.peggings.iter().any(|p| p.supply == late));
+    // Move the last unit outside the search and keep the first 16.
+    s.supplies[1].fixed_receipt_date = Some(day(8));
+    s.supplies[1].available_date = Some(day(8));
     let result = plan(&s)?;
     assert_eq!(result.planned_orders[0].release_date, day(4));
     assert_eq!(result.requirements[1].need_date, day(4));
@@ -1406,6 +1416,27 @@ fn weekly_period_counts_only_the_rest_of_the_first_week() -> Result<(), PlanErro
     for days in [0, 2, 6, 8] {
         cap(&mut s).period_days = days;
         assert!(plan(&s).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn distant_purchase_restores_stock_before_a_fenced_lot() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("product");
+    b.buy(&item, 0);
+    b.free_stock(&item, 4);
+    b.sale(&item, 4, 4);
+    b.po(&item, 4, 6);
+    let mut s = b.build();
+    s.capacity = Some(CapacityInput::default());
+    s.calc_horizon_date = day(5);
+    s.display_horizon_date = day(5);
+    s.policies[0].safety_stock_qty = 4.into();
+    for (fence, tolerance) in [(7, 0), (0, 2)] {
+        s.policies[0].planning_time_fence_days = fence;
+        s.open_order_tolerance_days = tolerance;
+        assert!(plan(&s)?.planned_orders.is_empty());
     }
     Ok(())
 }

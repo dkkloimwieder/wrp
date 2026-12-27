@@ -113,12 +113,8 @@ pub(super) struct PoolState<'a> {
     pub(super) uncertain: Vec<SupplyRef>,
     /// Needs beyond the cutoff on a retained dependency chain.
     pub(super) future_inputs: BTreeSet<ReqId>,
-    /// Unused units admitted for retained inputs that took earlier supply.
-    pub(super) retained_left: Vec<(SupplyRef, Decimal)>,
     /// Latest receipt date accepted by a shortage group in this pool.
     pub(super) running_cutoff: Option<NaiveDate>,
-    /// Latest distant receipt counted toward safety stock, for projection only.
-    pub(super) refill_receipt_date: Option<NaiveDate>,
     /// Verified receipts after the calculation horizon.
     pub(super) beyond_horizon: VecDeque<SupplyRef>,
     /// Needs of real orders with their real dates.
@@ -236,9 +232,7 @@ impl<'a> PoolState<'a> {
         self.beyond_horizon
             .iter()
             .map(|key| (key, &self.supplies[key]))
-            .take_while(|(_, balance)| {
-                balance.netting_date <= self.running_cutoff.max(self.refill_receipt_date)
-            })
+            .take_while(|(_, balance)| balance.netting_date <= self.running_cutoff)
     }
 
     fn index_supplies(&mut self, snapshot: &PlanningSnapshot) {

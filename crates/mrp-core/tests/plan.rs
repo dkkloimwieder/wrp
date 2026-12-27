@@ -421,10 +421,7 @@ fn f9_future_production_is_only_for_retained_inputs() -> Result<(), PlanError> {
     s.policies[1].lot_sizing_rule = LotSizingRule::Poq;
     s.policies[1].period_order_days = Some(4);
     let result = plan(&s)?;
-    for (input, supply) in [
-        (retained, SupplyRef::Planned(result.planned_orders[0].id)),
-        (ordinary, stock),
-    ] {
+    for (input, supply) in [(retained, production.clone()), (ordinary, stock)] {
         let row = result.requirement(&input).expect("motor input");
         assert_eq!(
             result.pegs(row.id).next().expect("motor peg").supply,
@@ -441,7 +438,7 @@ fn f9_future_production_is_only_for_retained_inputs() -> Result<(), PlanError> {
         .filter(|a| a.node == motor)
         .map(|a| (a.scheduled_date, a.suggested_date))
         .collect();
-    assert_eq!(breaches, [(Some(day(1)), Some(day(2)))]);
+    assert_eq!(breaches, [(Some(day(1)), Some(day(4)))]);
     let policy = &mut s.policies[1];
     policy.planning_method = PlanningMethod::Rop;
     policy.lot_sizing_rule = LotSizingRule::Foq;
@@ -600,8 +597,8 @@ fn t3_motor_purchase_restores_the_floor_after_the_reserved_job() -> Result<(), P
     let job = b.work_order(&pump, 1, 2, 3, Some(1));
     b.hard_allocation(&job, &sale, 1);
     let input = b.work_order_input(&job, &motor, 1, 2);
-    let stock = b.free_stock(&motor, 1);
-    b.po(&motor, 1, 2);
+    b.free_stock(&motor, 1);
+    let po = b.po(&motor, 1, 2);
     let mut s = b.build();
     s.display_horizon_date = day(1);
     s.calc_horizon_date = day(1);
@@ -612,7 +609,7 @@ fn t3_motor_purchase_restores_the_floor_after_the_reserved_job() -> Result<(), P
         let result = plan(&s)?;
         let row = result.requirement(&input).expect("motor input");
         assert_eq!(row.covered_on_time_qty, Decimal::ONE);
-        assert_eq!(result.pegs(row.id).next().expect("motor peg").supply, stock);
+        assert_eq!(result.pegs(row.id).next().expect("motor peg").supply, po);
         assert_eq!(result.planned_orders.len(), 0);
         assert!(
             !result
@@ -720,7 +717,7 @@ fn v2_one_day_poq_replaces_only_the_stock_used_by_the_ordinary_job() -> Result<(
     let other = b.work_order(&pump, 1, 3, 4, Some(1));
     let ordinary = b.work_order_input(&other, &motor, 1, 3);
     let stock = b.free_stock(&motor, 1);
-    b.po(&motor, 1, 2);
+    let po = b.po(&motor, 1, 2);
     let mut s = b.build();
     s.display_horizon_date = day(1);
     s.calc_horizon_date = day(1);
@@ -734,10 +731,7 @@ fn v2_one_day_poq_replaces_only_the_stock_used_by_the_ordinary_job() -> Result<(
         .map(|lot| (lot.available_date, lot.quantity))
         .collect();
     assert_eq!(lots, [(day(3), Decimal::ONE)]);
-    for (input, supply) in [
-        (retained, stock),
-        (ordinary, SupplyRef::Planned(result.planned_orders[0].id)),
-    ] {
+    for (input, supply) in [(retained, po), (ordinary, stock)] {
         let row = result.requirement(&input).expect("motor input");
         assert_eq!(
             result.pegs(row.id).next().expect("motor peg").supply,
@@ -767,9 +761,9 @@ fn check_retained_purchase_breach(stock: i32) -> Result<(), PlanError> {
     let job = b.work_order(&pump, 1, 3, 4, Some(1));
     b.hard_allocation(&job, &sale, 1);
     let input = b.work_order_input(&job, &motor, 1, 3);
-    let inventory = b.free_stock(&motor, stock);
+    b.free_stock(&motor, stock);
     b.sale(&motor, 1, 1);
-    b.po(&motor, 1, 2);
+    let po = b.po(&motor, 1, 2);
     let mut s = b.build();
     s.display_horizon_date = day(1);
     s.calc_horizon_date = day(1);
@@ -782,20 +776,11 @@ fn check_retained_purchase_breach(stock: i32) -> Result<(), PlanError> {
         .filter(|a| a.node == motor)
         .map(|a| (a.scheduled_date, a.suggested_date, a.scheduled_qty))
         .collect();
-    let mut expected = vec![(Some(day(1)), Some(day(2)), Some(Decimal::ONE))];
-    if stock == 2 {
-        expected.push((Some(day(3)), Some(day(4)), Some(Decimal::ONE)));
-    }
-    assert_eq!(breaches, expected);
+    assert_eq!(breaches, [(Some(day(1)), Some(day(4)), Some(Decimal::ONE))]);
     let peg = result
         .requirement(&input)
         .and_then(|row| result.pegs(row.id).next());
-    let supply = if stock == 2 {
-        inventory
-    } else {
-        SupplyRef::Planned(result.planned_orders[0].id)
-    };
-    assert_eq!(peg.map(|p| &p.supply), Some(&supply));
+    assert_eq!(peg.map(|p| &p.supply), Some(&po));
     assert_eq!(result.planned_orders.len(), 1);
     assert_eq!(result.planned_orders[0].available_date, day(4));
     assert_eq!(result.planned_orders[0].quantity, Decimal::ONE);
@@ -844,7 +829,7 @@ fn period_lot_excludes_a_future_input_with_its_own_on_time_receipt() -> Result<(
     b.hard_allocation(&job, &sale, 1);
     b.work_order_input(&job, &motor, 1, 2);
     let second = b.work_order_input(&job, &motor, 1, 3);
-    b.po_release(&motor, 1, 3);
+    let receipt = b.po_release(&motor, 1, 3);
     let mut s = b.build();
     s.policies[1].lot_sizing_rule = LotSizingRule::Poq;
     s.policies[1].period_order_days = Some(2);
@@ -853,7 +838,7 @@ fn period_lot_excludes_a_future_input_with_its_own_on_time_receipt() -> Result<(
     let result = plan(&s)?;
     assert_eq!(result.planned_orders.len(), 1);
     assert_eq!(result.planned_orders[0].quantity, Decimal::ONE);
-    // The D2 fixed lot precedes the D3 receipt.
+    // The D3 receipt takes precedence over the D2 fixed lot's surplus.
     s.policies[1].lot_sizing_rule = LotSizingRule::Foq;
     s.policies[1].period_order_days = None;
     s.policies[1].fixed_order_qty = Some(Decimal::TWO);
@@ -861,10 +846,7 @@ fn period_lot_excludes_a_future_input_with_its_own_on_time_receipt() -> Result<(
     assert_eq!(fixed.planned_orders.len(), 1);
     let row = fixed.requirement(&second).expect("D3 motor input");
     assert_eq!(row.covered_on_time_qty, Decimal::ONE);
-    assert_eq!(
-        fixed.pegs(row.id).next().expect("D3 peg").supply,
-        SupplyRef::Planned(fixed.planned_orders[0].id)
-    );
+    assert_eq!(fixed.pegs(row.id).next().expect("D3 peg").supply, receipt);
 
     // Without the receipt, the same fixed lot still covers both days.
     s.supplies.pop();
@@ -2207,5 +2189,49 @@ fn exhausted_advisory_search_preserves_settled_coverage() -> Result<(), PlanErro
     assert!(result.actions.is_empty());
     assert_eq!(result.peggings[0].supply, po);
     assert_eq!(result.requirements[0].covered_on_time_qty, Decimal::ONE);
+    Ok(())
+}
+
+#[test]
+fn restricted_purchase_leaves_stock_for_an_ordinary_job() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let pump = b.item("pump");
+    let motor = b.item("motor");
+    b.buy(&pump, 0);
+    b.buy(&motor, 0);
+    let sale = b.sale(&pump, 1, 1);
+    let job = b.work_order(&pump, 1, 2, 3, Some(1));
+    b.hard_allocation(&job, &sale, 1);
+    let retained = b.work_order_input(&job, &motor, 2, 2);
+    let other = b.work_order(&pump, 1, 3, 4, Some(1));
+    let ordinary = b.work_order_input(&other, &motor, 1, 3);
+    let stock = b.free_stock(&motor, 2);
+    let po = b.po(&motor, 2, 2);
+    let mut s = b.build();
+    s.display_horizon_date = day(1);
+    s.calc_horizon_date = day(1);
+    s.policies[1].safety_stock_qty = Decimal::ONE;
+    s.policies[1].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[1].period_order_days = Some(1);
+
+    let result = plan(&s)?;
+    assert!(result.planned_orders.is_empty());
+    for (input, supply, q) in [(&retained, &po, 2), (&ordinary, &stock, 1)] {
+        let row = result.requirement(input).expect("job input");
+        assert_eq!(
+            result
+                .pegs(row.id)
+                .map(|p| (&p.supply, p.pegged_qty))
+                .collect::<Vec<_>>(),
+            [(supply, q.into())]
+        );
+    }
+
+    // With the same material date but a late physical arrival, use stock.
+    let receipt = s.supplies.last_mut().expect("motor purchase");
+    receipt.revised_eta_date = Some(day(4));
+    let late = plan(&s)?;
+    let row = late.requirement(&retained).expect("retained input");
+    assert_eq!(late.pegs(row.id).next().expect("motor peg").supply, stock);
     Ok(())
 }

@@ -388,7 +388,6 @@ fn net_pools<'a>(
                     distant: pool
                         .distant_floor_supply()
                         .map(|(key, balance)| (key.clone(), balance.remaining_qty))
-                        .chain(pool.retained_left.iter().cloned())
                         .collect(),
                     expiring: pool
                         .supplies
@@ -756,7 +755,7 @@ mod tests {
         b.buy(&pump, 0);
         b.buy(&motor, 0);
         let stock = b.free_stock(&motor, 2);
-        b.po(&motor, 2, 2);
+        let po = b.po(&motor, 2, 2);
         let sale = b.sale(&pump, 1, 1);
         let job = b.work_order(&pump, 1, 2, 3, Some(1));
         b.hard_allocation(&job, &sale, 1);
@@ -776,8 +775,7 @@ mod tests {
         s.policies[1].safety_stock_policy = SafetyStockPolicy::Hard;
 
         let result = crate::plan(&s)?;
-        for demand in [retained, ordinary] {
-            let supply = stock.clone();
+        for (demand, supply) in [(retained, po), (ordinary, stock)] {
             let row = result.requirement(&demand).expect("motor requirement");
             assert_eq!(row.covered_on_time_qty, Decimal::ONE);
             assert_eq!(
