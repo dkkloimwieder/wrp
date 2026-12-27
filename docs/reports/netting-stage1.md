@@ -1,49 +1,59 @@
-# Stage 1. Stop at check 2
+# Stage 1. Daily netting
 
-Keep the old default. Both new choices keep orders stable with a seven-day release window. Both move scheduled dates when jobs become real at their start. Fixed blocks also fail when only the first lot of a group becomes real. The rules do not give a stable order for shared parts in stock.
+Keep the old planner. Daily sums pass the hand tests, the unit limit and the pump check. But even when all work finishes on time, new plans change quantities and MRP dates. Fixed blocks do not prevent this. Step B gives real receipts priority even when a new lot comes sooner. We stopped before the comparison with the old planner. We cannot say whether more sales ship late or stock costs more.
 
-## Two corrections for approval
+## Tests
 
-Rule 4. Before, the lowest position got the latest shift for equal dates, items and sites. Now the highest position gets that shift. Real parents precede planned parents on a tie. Release keeps the lot order. Two equal pumps each need two steel units. Stock has one. Purchases bring at most two each. Before, the last unit moved from day 8 to day 9 after release. Now it stays on day 8. Three equal lots over two levels also keep their dates.
+All ten hand tables passed. They cover sales, early and late receipts, equal dates, safety stock, minimum lots, expiry and seven-day windows. Mixed input rows gave the same result. A rework job got five new units. Two jobs could not use each other in a circle.
 
-Rule 2b. Before, MRP made a new lot only if it came before the open order. Now it makes the lot if it comes by the need date or before the open order. The unit limit still applies. In plant 21 an open purchase brings 18 on January 11 for January 13. A new lot can bring six on January 12. It now keeps the January 12 need. Plant 16 also passes.
+Daily MRP and scheduling used planned work dates. A to D and the group case passed checks 1 and 3 in 208 plans per choice. Each of 200 random plants ran for 20 days. Of these, 104 had safety stock on purchases, 101 a minimum, 200 a multiple, 68 expiring stock, 101 two sites and 200 shared parts. A sale used the expiring lot before expiry.
 
-## Daily plans
+In check 1 all 200 random plants finished on time. With seven days of release, 66 changed per choice. Of these, 63 changed MRP dates. Both choices changed quantities in 35 plants.
 
-Each choice ran A to D, the group case and 200 five-item plants. Each random plant ran for 20 days. Of these plants, 104 had safety stock, 101 a minimum, 200 a multiple, 68 expiring stock, 101 two sites and 200 shared parts. The first sale used the lot before expiry. We put safety stock on purchased items. A refill on day zero no longer needs production before parts arrive. With seven days of release, late plants fell from 65 to zero per choice. We skipped none.
+Each row covers 205 plants. Units, source sets, remaining group sizes and MRP date pairs count affected plants. Moves count lots with unchanged units and MRP dates. Days sum the larger shift of start or receipt per move.
 
-| Check | first_need | fixed |
-|---|---:|---:|
-| 1. Plans with changes out of 4,208 | 0 | 0 |
-| 2. Zero days, on-time plants with date changes | 2 of 200 | 2 of 200 |
-| 2. Zero days, late plants with date changes | 3 of 5 | 3 of 5 |
-| 2. First lot, on-time plants with order changes | 8 of 199 | 5 of 204 |
-| 2. First lot, late plants with order changes | 6 of 6 | 1 of 1 |
-| 3. Plans above the unit limit out of 4,208 | 0 | 0 |
-| 4. Second purchases / expedite messages | 0 / 1 | 0 / 1 |
+| Release | Window | Units | Sources | Groups | MRP dates | Moves | Days | Max |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 7 | first_need | 35 | 0 | 33 | 63 | 6 | 7 | 2 |
+| 7 | fixed | 35 | 0 | 33 | 63 | 6 | 7 | 2 |
+| 0 | first_need | 2 | 0 | 92 | 32 | 14 | 18 | 2 |
+| 0 | fixed | 2 | 0 | 2 | 32 | 14 | 18 | 2 |
+| First lot | first_need | 34 | 0 | 109 | 64 | 132 | 172 | 4 |
+| First lot | fixed | 34 | 0 | 34 | 63 | 106 | 172 | 5 |
 
-The old planner without history also asked for day 4 instead of day 9 once. Checks 5 to 7 stopped before any runs. We cannot compare stock value, setups or late lines with the old planner.
+At zero days five plants ran late per choice. With first-lot release nine ran late with first_need and five with fixed. Even among on-time plants, fixed moved MRP dates in 31 at zero days and 60 with first-lot release.
 
-## Why fixed blocks fail
+Check 3 found no excess in 8,416 plans. In check 4 all three modes kept the pump purchase and asked once to move it from day 9 to day 4. The old mode used no history here. The stop rule excludes checks 5 to 7. We have no comparison of setups, average stock, days late or second orders for those checks.
 
-One pump takes one hour. Two gates take one shift each on the same bench. Each needs a shaft. A shaft takes four hours on a mill. Both sales ship on time on January 18. With zero days of release, a job becomes real at its start. All three shaft needs have MRP date January 17. Each shaft lot has MRP dates January 16 to 17. The table gives scheduled dates in January.
+## Why orders change
 
-| Need | Date | Supply on plan of 14 | Supply on plan of 15 |
-|---|---:|---|---|
-| Pump | 17 | Lot 4, 16 to 17 | Stock, one shaft |
-| First gate | 15 | Lot 5, 14 to 15 | Lot 4, 15 to 16 |
-| Second gate | 16 | Lot 6, 15 to 16 | Lot 5, 15 to 16 |
+Plant 0 has two wire units and a soft floor of two. On January 8 a sale takes one expiring unit. Step A plans one unit for January 8. Step B gives the sale stock and links the new unit to later work. Its scheduled release is January 14. On January 9 stock is one. The missing unit now triggers a refill due January 9. The MRP date moves even with seven days of release.
 
-The mill finishes the first gate shaft. Rule 2 gives stock to the pump because its item key comes first. Rule 4 then moves the remaining receipt from 17 to 16. The parents have different keys. Their order by hours can change with other work. A different tie for equal lots cannot fix this. The hour plan comes after the stock decision. We stopped without adding a second pass or memory.
+In plant 167 with fixed blocks and first-lot release, the first change is steel at the east site. An operation takes one unit before January 14. The stock and the need both fall by one. The floor of one now needs a refill. Lot sizing raises it to four units. Its surplus covers the three units left for January 14.
 
-## Other changes in check 2
+The shaft also moves from January 17 to 19. Job 11 finishes early. Its unit enters stock and leaves the five due on January 19. Stock covers both units on January 17. The next shortage starts on January 19. Job 36 covers one unit on January 20. Each new lot has one unit.
 
-A to D and the group case stayed stable. With zero days, both choices changed 35 fields across 12 random plants. Seven changed priority only. On-time plants 91 and 173 moved a shaft receipt. In late plants 30 and 72 only the due time order changed. In 2 and 67 stock changed the shaft schedule and jobs missed starts. In 85 the gate missed its start after a priority change.
+| Plan | Day | Need | Supply | Balance before | New units | Allowed left | Balance after |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Jan 16 | 16 | 2 | 1 | 1 | 0 | 4 | 0 |
+| Jan 16 | 17 | 2 | 0 | 0 | 2 | 2 | 0 |
+| Jan 16 | 19 | 5 | 5 | 0 | 0 | 2 | 0 |
+| Jan 16 | 20 | 2 | 0 | 0 | 2 | 0 | 0 |
+| Jan 17 | 17 | 2 | 0 | 2 | 0 | 2 | 0 |
+| Jan 17 | 19 | 5 | 4 | 0 | 2 | 0 | 1 |
+| Jan 17 | 20 | 2 | 1 | 1 | 0 | 0 | 0 |
 
-The test hook releases the first lot per group per daily plan with seven days of release. Other lots can miss their start. First_need changed 174 fields. Late plant 45 missed starts. In 47, 56, 73, 162 and 167 groups also changed. Fixed changed 16 fields. In its only late plant, 162, two shaft lots missed three starts. In plant 167 only one of two shafts became real on January 16. An open job then covered the shortage on January 17. The remaining lot moved to the need of January 19.
+See the [full daily tables and links](netting-stage1/daily.txt).
 
-## Choices and size
+## Accepted correction 1
 
-Fixed blocks start on January 5, 1970. First_need separates different overdue dates. Each split uses its first need. A refill stands alone. Only a hard floor reserves stock at output. Undated orders use planned dates. Finished jobs keep their booked days with planned dates.
+The lowest position used to get the latest shift for equal dates, items and sites. Now the highest position gets it. Real parents precede equal planned parents. Release keeps lot order. Two pumps each need two steel units. Stock has one and purchases bring at most two each. The last unit now stays on day 8. Three equal lots over two levels also pass.
 
-The prototype adds 761 lines outside tests and fixtures, including 451 in net/dated.rs. Stage 2 can remove net/early.rs (518), net/moved.rs (666), history.rs (188) and assignments in net/places.rs (71–301 and 391–520). Keep the capacity links. Stored dates can replace extract/first_needs.rs (95). Move closed bookings before removing simulation history.rs (157).
+## Not clear
+
+- Reserve stock up to the floor. Deduct missing units today after receipts. Give a refill its own lot. A soft floor gets the remainder in step B. A hard floor keeps its units.
+- Zero days covers one date. First_need starts at the shortage and separates overdue dates. Fixed uses blocks from January 5, 1970. POQ uses its period. Stop at a source boundary. Count receipts inside the window.
+- Each split takes the first day whose shortage exceeds the earlier lots. Rounding raises the balance and reduces the allowance to at least zero. Only needs can use expiring units for the limit. Use first expiry first. A shortage from expiry alone triggers a refill.
+- Exclude a job's own output for its input. One job must start without rework output. Assign by MRP date and business key. Skip expired and circular supplies. Keep the MRP day for hours without a link. Use the existing messages.
+
+The prototype adds 824 lines outside tests and fixtures. Step A has 186 lines in by_day.rs. Step B has 103 in assign and peg. Stage 2 can remove net/early.rs (518), net/moved.rs (666), history.rs (188), net/places.rs lines 71–301 and 391–520, extract/first_needs.rs (95) and simulation history.rs (157). Keep capacity links and closed bookings.
