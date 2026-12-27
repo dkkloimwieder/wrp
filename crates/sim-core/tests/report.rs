@@ -8,7 +8,8 @@ use serde_json::json;
 use sim_core::charts::Charts;
 use sim_core::input::Case;
 use sim_core::report::{
-    CaseStatistics, ExtraDays, Outcomes, Statistic, differences, nearest_rank, open_line_warnings,
+    CaseStatistics, ExtraDays, Outcomes, Statistic, differences, mean_range, nearest_rank,
+    open_line_warnings,
 };
 use sim_core::result::{
     CaseTrials, ItemCost, SimulationResult, TRIAL_VALUES, TrialValues, Unit, ValueType, run_cost,
@@ -710,4 +711,31 @@ fn a_result_needs_every_policy_in_every_condition() {
         &|rows| rows[3].outcome = Ok(vec![lines(1, 0, 0); 2]),
         "policy \"other\", condition \"slow\" has 2 trials",
     );
+}
+
+#[expect(clippy::expect_used, reason = "The values have a range.")]
+#[test]
+fn the_range_of_the_mean_needs_five_values_and_uses_the_t_distribution() {
+    // The mean is -6 and the standard deviation is 4. t is 2.262 for 10 values.
+    let spread = [-6, -6, -6, -6, -12, 0, -12, 0, -6, -6].map(Decimal::from);
+    let (low, high) = mean_range(&spread).expect("a range");
+    assert_eq!(
+        (low.round_dp(3), high.round_dp(3)),
+        (d("-8.861"), d("-3.139"))
+    );
+    assert_eq!(mean_range(&spread[..4]), None);
+    assert_eq!(
+        mean_range(&[Decimal::TEN; 5]),
+        Some((Decimal::TEN, Decimal::TEN))
+    );
+    // Values with the mean 0. The range divided by the error of the mean is t of the table.
+    for (pairs, t) in [(3, "2.571"), (10, "2.093"), (50, "1.984")] {
+        let values = [Decimal::ONE, Decimal::NEGATIVE_ONE].repeat(pairs);
+        let free = Decimal::from(2 * pairs - 1);
+        let (_, high) = mean_range(&values).expect("a range");
+        let table: Decimal = d(t);
+        // The square of the error of the mean is 1 / free.
+        let found = high * high * free;
+        assert!((found - table * table).abs() < d("0.006"), "{pairs} {high}");
+    }
 }

@@ -336,6 +336,62 @@ pub fn summary(mut values: Vec<Decimal>) -> Summary {
     }
 }
 
+/// Returns both ends of the 95 percent range of the mean, rounded to six places.
+///
+/// The range says how exact the mean is. It does not say where the value of a single
+/// trial lies. It is absent below five values, or if a number is too large.
+#[must_use]
+pub fn mean_range(values: &[Decimal]) -> Option<(Decimal, Decimal)> {
+    if values.len() < 5 {
+        return None;
+    }
+    let count = Decimal::from(values.len());
+    let add = |sum: Decimal, value: Decimal| sum.checked_add(value);
+    let sum = values.iter().try_fold(Decimal::ZERO, |s, v| add(s, *v))?;
+    let mean = sum.checked_div(count)?;
+    let squares = values.iter().try_fold(Decimal::ZERO, |sum, value| {
+        let distance = value.checked_sub(mean)?;
+        add(sum, distance.checked_mul(distance)?)
+    })?;
+    let free = count - Decimal::ONE;
+    let error = square_root(squares.checked_div(free.checked_mul(count)?)?)?;
+    let half = student(free).checked_mul(error)?;
+    let ends = (mean.checked_sub(half)?, mean.checked_add(half)?);
+    Some((round_stored(ends.0), round_stored(ends.1)))
+}
+
+/// Returns the value of the t distribution at 97.5 percent from four degrees of freedom on.
+///
+/// This is the series of Cornish and Fisher. Its error is below 0.001.
+fn student(free: Decimal) -> Decimal {
+    let terms = [
+        1_589_534_056,
+        2_555_849_683,
+        2_822_498_618,
+        2_372_271_232,
+        1_959_963_985,
+    ];
+    let terms = terms.map(|billionths: i64| Decimal::new(billionths, 9));
+    terms
+        .iter()
+        .fold(Decimal::ZERO, |sum, term| sum / free + term)
+}
+
+fn square_root(value: Decimal) -> Option<Decimal> {
+    if value <= Decimal::ZERO {
+        return Some(Decimal::ZERO);
+    }
+    // Newton's method starts above the root and falls until the last digit is right.
+    let mut root = value.max(Decimal::ONE);
+    loop {
+        let next = root.checked_add(value.checked_div(root)?)? / Decimal::TWO;
+        if next >= root {
+            return Some(root);
+        }
+        root = next;
+    }
+}
+
 /// The differences of two sides in the trials that have a value on both sides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Differences {

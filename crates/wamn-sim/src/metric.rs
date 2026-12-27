@@ -5,7 +5,9 @@
 //! calculates one value for each trial and then the statistics over the
 //! trials. So it never calculates a statistic from another statistic.
 
+mod best;
 mod compare;
+mod distribution;
 mod read;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,9 +20,16 @@ use sim_core::result::{TrialValues, WorkCenterHours};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+pub use best::{BestPolicies, BestPolicy, LargestDistance};
+pub use distribution::{
+    ClassComparison, ClassLimits, ClassShare, DEFAULT_CLASSES, DEFAULT_TRIAL_CLASSES,
+    DistributionAnswer, DistributionClass, DistributionForm, DistributionRequest, DistributionRow,
+    MAX_CLASSES, MAX_GROUP_DIMENSIONS, MAX_GROUPS, MIN_CLASSES, Share, TargetComparison,
+    TargetShare, read_distribution,
+};
 pub use read::{
-    AnswerBase, AnswerDimension, AnswerMetric, CaseSide, Cell, FailedCase, KeyValue, Member,
-    MetricAnswer, MetricRow, MetricValues, NumberLabel, RowComparison,
+    AnswerBase, AnswerDimension, AnswerMetric, CaseSide, Cell, FailedCase, KeyValue,
+    LinesWithoutCost, Member, MetricAnswer, MetricRow, MetricValues, NumberLabel, RowComparison,
 };
 
 use compare::Part;
@@ -283,11 +292,17 @@ pub enum MetricStatistic {
     Sum,
     /// The number of trials with a value.
     Count,
+    /// The low end of the 95 percent range of the mean.
+    MeanLow,
+    /// The high end of the 95 percent range of the mean.
+    MeanHigh,
+    /// The distance of the mean to the best mean of the selected policies.
+    DistanceToBest,
 }
 
 impl MetricStatistic {
     /// All statistics in the order of the list.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::Mean,
         Self::Min,
         Self::P10,
@@ -298,6 +313,9 @@ impl MetricStatistic {
         Self::Max,
         Self::Sum,
         Self::Count,
+        Self::MeanLow,
+        Self::MeanHigh,
+        Self::DistanceToBest,
     ];
 
     /// Returns the key in requests and answers.
@@ -314,6 +332,9 @@ impl MetricStatistic {
             Self::Max => "max",
             Self::Sum => "sum",
             Self::Count => "count",
+            Self::MeanLow => "mean_low",
+            Self::MeanHigh => "mean_high",
+            Self::DistanceToBest => "distance_to_best",
         }
     }
 
@@ -331,6 +352,9 @@ impl MetricStatistic {
             Self::Max => "Highest value",
             Self::Sum => "Sum over the trials",
             Self::Count => "Trials with a value",
+            Self::MeanLow => "Range of the mean, low end",
+            Self::MeanHigh => "Range of the mean, high end",
+            Self::DistanceToBest => "Distance to the best policy",
         }
     }
 
@@ -345,6 +369,8 @@ impl MetricStatistic {
 pub enum MetricUnit {
     /// The one currency of the catalog.
     Money,
+    /// Money times calendar days.
+    MoneyDays,
     /// Calendar days.
     Days,
     /// Decimal hours.
@@ -487,6 +513,43 @@ struct Tally {
     most_late: u32,
     /// Sum of the days late and of the days past the need date of open lines.
     past_days: u32,
+    /// The lines with an estimated cost.
+    values: LineValues,
+    /// Whether a sum is too large for a decimal number.
+    too_large: bool,
+}
+
+/// Values of the sales lines with an estimated cost of one group in one trial.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LineValues {
+    lines: u32,
+    due: Decimal,
+    on_time: Decimal,
+    not_shipped: Decimal,
+    /// Sum of the value of each line times its days past the need date.
+    late_days: Decimal,
+}
+
+impl LineValues {
+    fn add(self, value: Decimal, days: u32, shipped: bool) -> Option<Self> {
+        let when = |chosen: bool| if chosen { value } else { Decimal::ZERO };
+        let late_days = value.checked_mul(days.into())?;
+        Some(Self {
+            lines: self.lines + 1,
+            due: self.due.checked_add(value)?,
+            on_time: self.on_time.checked_add(when(shipped && days == 0))?,
+            not_shipped: self.not_shipped.checked_add(when(!shipped))?,
+            late_days: self.late_days.checked_add(late_days)?,
+        })
+    }
+}
+
+impl Tally {
+    /// Reads a value of the lines with an estimated cost. Without such a line it is unknown.
+    fn valued(&self, read: fn(&LineValues) -> Option<Decimal>) -> Option<Decimal> {
+        let known = !self.too_large && (self.values.lines > 0 || self.due == 0);
+        known.then(|| read(&self.values)).flatten()
+    }
 }
 
 /// The purchases from some vendors in one trial.
@@ -648,6 +711,25 @@ const NO_SUM: &[MetricStatistic] = &[
     MetricStatistic::Count,
 ];
 
+/// The statistics that only the total of a policy has.
+const TOTAL_STATISTICS: &[MetricStatistic] = &[
+    MetricStatistic::MeanLow,
+    MetricStatistic::MeanHigh,
+    MetricStatistic::DistanceToBest,
+];
+const ALL_OF_ROWS: &[MetricStatistic] = &[
+    MetricStatistic::Mean,
+    MetricStatistic::Min,
+    MetricStatistic::P10,
+    MetricStatistic::P25,
+    MetricStatistic::P50,
+    MetricStatistic::P75,
+    MetricStatistic::P90,
+    MetricStatistic::Max,
+    MetricStatistic::Sum,
+    MetricStatistic::Count,
+];
+
 const SECONDS_PER_HOUR: Decimal = Decimal::from_parts(3600, 0, 0, false, 0);
 
 /// The key of the only average over time that a run stores by site.
@@ -659,6 +741,13 @@ const STOP_HOURS: &str = "stop_hours";
 const STOP_OPEN_HOURS: &str = "stop_open_hours";
 /// The metric whose values of two vendors have no sum.
 const VENDOR_SOLD_ITEMS: &str = "vendor_sold_items";
+/// The percent of the value of the sales lines.
+const VALUE_ON_TIME: &str = "value_on_time_pct";
+const LATE_VALUE_DAYS: &str = "late_value_days";
+/// The two results of a line for its class of days late.
+const DAYS_PAST_NEED: &str = "days_past_need";
+const NOT_SHIPPED: &str = "lines_not_shipped";
+const OPEN_LATE_LINES: &str = "open_late_lines";
 
 impl Metric {
     /// Returns every dimension that a complete run can answer.
@@ -720,18 +809,62 @@ impl Metric {
             // An old run does not have every column, and nobody knows its value.
             Source::Trial(_) | Source::Vendors(_) => false,
             Source::Jobs(..) | Source::Supply(_) => true,
+            Source::Lines(..) => matches!(
+                self.unit,
+                MetricUnit::Count | MetricUnit::Money | MetricUnit::MoneyDays
+            ),
             _ => self.unit == MetricUnit::Count,
         }
+    }
+
+    /// Whether the metric adds the costs of completed jobs.
+    fn is_job_cost(&self) -> bool {
+        matches!(self.source, Source::Jobs(..))
+    }
+
+    /// Whether a longer day has more weight in the metric.
+    fn is_average_over_time(&self) -> bool {
+        matches!(self.source, Source::Days(..) | Source::Items { .. })
+    }
+
+    /// Whether the value of a week is lower if the run counts only some of its days.
+    fn is_sum_over_days(&self) -> bool {
+        match self.source {
+            Source::Jobs(..) => true,
+            Source::Lines(..) => self.is_sum(),
+            Source::Centers(..) | Source::RunTimes(_) => self.unit == MetricUnit::Hours,
+            _ => false,
+        }
+    }
+
+    /// Whether the metric needs the estimated cost of the sales lines.
+    fn is_line_value(&self) -> bool {
+        let by_value = matches!(self.unit, MetricUnit::Money | MetricUnit::MoneyDays);
+        matches!(self.source, Source::Lines(..)) && (by_value || self.key == VALUE_ON_TIME)
     }
 
     /// Returns the statistics over the trials. Only a number of lines has a sum.
     #[must_use]
     pub fn statistics(&self) -> &'static [MetricStatistic] {
         match self.source {
-            Source::Lines(..) if self.unit == MetricUnit::Count => &MetricStatistic::ALL,
+            Source::Lines(..) if self.unit == MetricUnit::Count => ALL_OF_ROWS,
             Source::Supply(_) => ONLY_MEAN,
             _ => NO_SUM,
         }
+    }
+
+    /// Returns the statistics that need rows only by policy and condition.
+    ///
+    /// In a ranking of many items, some differences look real by chance.
+    #[must_use]
+    pub fn total_statistics(&self) -> &'static [MetricStatistic] {
+        let from = match self.source {
+            // Such a metric has no values of single trials.
+            Source::Supply(_) => 2,
+            _ => 0,
+        };
+        let until = if self.better.is_some() { 3 } else { 2 };
+        &TOTAL_STATISTICS[from..until]
     }
 
     /// Returns the possible types of a difference to a base.
@@ -902,6 +1035,18 @@ const fn days_late(
     metric(key, label, MetricUnit::Days, LOWER, source, description)
 }
 
+const fn line_value(
+    key: &'static str,
+    label: &'static str,
+    unit: MetricUnit,
+    better: Option<Better>,
+    read: fn(&Tally) -> Option<Decimal>,
+    description: &'static str,
+) -> Metric {
+    let source = Source::Lines(None, read);
+    metric(key, label, unit, better, source, description)
+}
+
 const fn purchases(
     key: &'static str,
     label: &'static str,
@@ -1035,7 +1180,7 @@ pub const METRICS: &[Metric] = &[
         "Highest value of the received goods that are not usable yet in a trial, at estimated cost.",
     ),
     metric(
-        "open_late_lines",
+        OPEN_LATE_LINES,
         "Late lines at the end of the day",
         MetricUnit::Count,
         LOWER,
@@ -1067,7 +1212,7 @@ pub const METRICS: &[Metric] = &[
         "Sales lines that shipped after their need date.",
     ),
     lines(
-        "lines_not_shipped",
+        NOT_SHIPPED,
         "Lines not shipped",
         LOWER,
         |v| Some(v.lines_not_shipped.into()),
@@ -1104,11 +1249,40 @@ pub const METRICS: &[Metric] = &[
         "Average days late of the lines that shipped late and of the lines that did not ship. A line that did not ship has the days until the end of the last extra day. Lines on time are not in it.",
     ),
     days_late(
-        "days_past_need",
+        DAYS_PAST_NEED,
         "Days past the need date",
         None,
         |t| ratio(t.past_days, t.due),
         "Average over all lines. A line on time has 0 days. A line that did not ship has the days until the end of the last extra day.",
+    ),
+    line_value(
+        VALUE_ON_TIME,
+        "Value on time",
+        MetricUnit::Percent,
+        Some(Better::Higher),
+        |t| {
+            t.valued(|v| {
+                let part = v.on_time.checked_mul(Decimal::ONE_HUNDRED)?;
+                part.checked_div(v.due)
+            })
+        },
+        "Value of the sales lines that shipped by the end of their need date, in percent of the value of all due lines. The value of a line is its quantity at estimated cost. A line without an estimated cost is not in it.",
+    ),
+    line_value(
+        LATE_VALUE_DAYS,
+        "Late value days",
+        MetricUnit::MoneyDays,
+        LOWER,
+        |t| t.valued(|v| Some(v.late_days)),
+        "Sum over the sales lines of the value at estimated cost times the days late. A line that did not ship has the days until the end of the last extra day, so its part is a minimum. A line without an estimated cost is not in it.",
+    ),
+    line_value(
+        "not_shipped_value",
+        "Value not shipped",
+        MetricUnit::Money,
+        LOWER,
+        |t| t.valued(|v| Some(v.not_shipped)),
+        "Value at estimated cost of the sales lines that did not ship before the end of the last extra day. A line without an estimated cost is not in it.",
     ),
     hours(
         "setup_hours",
@@ -1429,6 +1603,8 @@ pub struct MetricList {
     pub statistics: Vec<Label>,
     /// All types of a difference to a base.
     pub differences: Vec<Label>,
+    /// Both ways of a distribution to use a base.
+    pub forms: Vec<Label>,
     /// Most metrics of one request.
     pub max_metrics: usize,
     /// Most dimensions of one request.
@@ -1458,8 +1634,12 @@ pub struct ListedMetric {
     pub single_value: Vec<&'static str>,
     /// Keys of the possible statistics.
     pub statistics: Vec<&'static str>,
+    /// Keys of the statistics that need rows only by policy and condition.
+    pub total_statistics: Vec<&'static str>,
     /// Keys of the possible types of a difference to a base.
     pub differences: Vec<&'static str>,
+    /// Keys of the units that a distribution can count.
+    pub count_by: Vec<String>,
     /// Whether the run can answer the metric, or null without a run.
     pub available: Option<bool>,
     /// What the run did not store.
@@ -1516,6 +1696,12 @@ pub async fn list_metrics(pool: &PgPool, run: Option<Uuid>) -> Result<MetricList
     }
     let metrics = METRICS.iter().map(|metric| {
         let all = metric.dimensions();
+        let names = |rows: &[MetricStatistic]| rows.iter().map(|row| row.key()).collect();
+        let units = match state {
+            None => metric.count_by().to_vec(),
+            Some(Err(_)) => Vec::new(),
+            Some(Ok(tables)) => metric.recorded_counts(tables),
+        };
         let (dimensions, reason) = match state {
             None => (all, None),
             Some(Err(status)) => (&[][..], Some(status_text(status))),
@@ -1535,8 +1721,13 @@ pub async fn list_metrics(pool: &PgPool, run: Option<Uuid>) -> Result<MetricList
             dimensions: keys(dimensions),
             required: keys(&metric.required(several)),
             single_value: keys(metric.single_value()),
-            statistics: metric.statistics().iter().map(|row| row.key()).collect(),
+            statistics: names(metric.statistics()),
+            total_statistics: names(metric.total_statistics()),
             differences: metric.differences().iter().map(|row| row.key()).collect(),
+            count_by: units
+                .iter()
+                .map(|unit| distribution::unit_key(unit))
+                .collect(),
             available: state.map(|_| !dimensions.is_empty()),
             reason,
         }
@@ -1555,11 +1746,16 @@ pub async fn list_metrics(pool: &PgPool, run: Option<Uuid>) -> Result<MetricList
         key: row.key(),
         label: row.label(),
     });
+    let forms = DistributionForm::ALL.map(|row| Label {
+        key: row.key(),
+        label: row.label(),
+    });
     Ok(MetricList {
         metrics: metrics.collect(),
         dimensions: dimensions.into(),
         statistics: statistics.into(),
         differences: differences.into(),
+        forms: forms.into(),
         max_metrics: MAX_METRICS,
         max_dimensions: MAX_DIMENSIONS,
     })
@@ -1719,11 +1915,15 @@ pub enum MetricFaultCode {
     NotComparable,
     /// The answer has too many rows.
     TooManyRows,
+    /// A distribution cannot count this unit of the metric.
+    UnsupportedCount,
+    /// The classes or the limits of a distribution are not possible.
+    UnsupportedClasses,
 }
 
 impl MetricFaultCode {
     /// All codes.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::MissingParameter,
         Self::UnknownMetric,
         Self::UnknownDimension,
@@ -1741,6 +1941,8 @@ impl MetricFaultCode {
         Self::UnsupportedDifference,
         Self::NotComparable,
         Self::TooManyRows,
+        Self::UnsupportedCount,
+        Self::UnsupportedClasses,
     ];
 }
 
@@ -1769,7 +1971,7 @@ struct Sizes {
 }
 
 /// A possible request.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Query {
     metrics: Vec<&'static Metric>,
     by: Vec<Dimension>,
@@ -1879,6 +2081,7 @@ fn check(
     request: &MetricRequest,
     tables: Recorded,
     sizes: Sizes,
+    needs_by: bool,
 ) -> Result<Query, Vec<MetricFault>> {
     let mut faults = Faults(Vec::new());
     let all_metrics: Vec<_> = METRICS.iter().map(|metric| metric.key).collect();
@@ -1901,13 +2104,15 @@ fn check(
         |key| METRICS.iter().position(|metric| metric.key == key),
     );
     let metrics: Vec<_> = places.into_iter().map(|place| &METRICS[place]).collect();
-    faults.size(
-        "by",
-        "dimensions",
-        request.by.len(),
-        MAX_DIMENSIONS,
-        &all_dimensions,
-    );
+    if needs_by || !request.by.is_empty() {
+        faults.size(
+            "by",
+            "dimensions",
+            request.by.len(),
+            MAX_DIMENSIONS,
+            &all_dimensions,
+        );
+    }
     let by = faults.read(
         "by",
         "dimension",
@@ -1986,8 +2191,9 @@ fn check(
         }
         // Rows of single trials already gave the fault about stat.
         for statistic in statistics.iter().filter(|_| !single) {
-            if !metric.statistics().contains(statistic) {
-                let allowed: Vec<_> = metric.statistics().iter().map(|row| row.key()).collect();
+            let possible = [metric.statistics(), metric.total_statistics()].concat();
+            if !possible.contains(statistic) {
+                let allowed: Vec<_> = possible.iter().map(|row| row.key()).collect();
                 let message = format!(
                     "{} has no statistic {}. Possible are {}.",
                     metric.label,
@@ -2000,6 +2206,9 @@ fn check(
         }
     }
 
+    if !single {
+        check_totals(request, &by, &statistics, &mut faults);
+    }
     let base = check_base(request, sizes, &metrics, single, &mut faults);
     let statistics = (!single).then_some(statistics);
     let mut possible = BTreeMap::new();
@@ -2052,6 +2261,48 @@ fn check(
         limit: usize::try_from(request.limit).unwrap_or(usize::MAX),
         offset: usize::try_from(request.offset).unwrap_or(usize::MAX),
     })
+}
+
+/// Checks the rules of the statistics that only a total has.
+fn check_totals(
+    request: &MetricRequest,
+    by: &[Dimension],
+    statistics: &[MetricStatistic],
+    faults: &mut Faults,
+) {
+    let allowed = || Some(ALL_OF_ROWS.iter().map(|row| row.key()).collect());
+    let mut add = |message: &str| {
+        let code = MetricFaultCode::UnsupportedStatistic;
+        faults.add(code, "stat", None, message.into(), allowed());
+    };
+    let is_total = |row: &Dimension| matches!(row, Dimension::Policy | Dimension::Condition);
+    let totals = by.iter().all(is_total);
+    let range = [MetricStatistic::MeanLow, MetricStatistic::MeanHigh];
+    if statistics.iter().any(|row| range.contains(row)) {
+        if !totals {
+            add(
+                "The range of the mean is only possible for run totals. Use only policy and condition in by.",
+            );
+        }
+        if request.difference == Some(DifferenceType::OfStatistics) {
+            add("The range of the mean needs the difference in each trial. Use by_trial.");
+        }
+    }
+    if statistics.contains(&MetricStatistic::DistanceToBest) {
+        if !totals || !by.contains(&Dimension::Policy) {
+            add(
+                "The distance to the best policy is only possible for run totals. Use policy in by, and nothing else except condition.",
+            );
+        }
+        if request.base_policy.is_some() || request.base_condition.is_some() {
+            add("The distance to the best policy has its own base. Remove the base.");
+        }
+        if request.filters.trial.is_some() {
+            add(
+                "The distance to the best policy uses the mean of all trials. Remove the filter trial.",
+            );
+        }
+    }
 }
 
 /// Checks the base of a request, or returns nothing if it has none.
@@ -2148,7 +2399,8 @@ pub async fn read_metrics(
         policies: record.policy_names().len(),
         conditions: conditions(&record.settings).len(),
     };
-    let query = check(request, tables, sizes).map_err(crate::error::invalid_metric_request)?;
+    let query = check(request, tables, sizes, true);
+    let query = query.map_err(crate::error::invalid_metric_request)?;
     let answer = read::answer(&mut tx, &record, tables, query).await?;
     tx.commit().await?;
     Ok(answer)

@@ -337,7 +337,9 @@ async fn every_combination_that_the_list_allows_has_an_answer(pool: PgPool) -> T
                "required": ["policy"],
                "single_value": [],
                "statistics": ["mean", "min", "p10", "p25", "p50", "p75", "p90", "max", "count"],
+               "total_statistics": ["mean_low", "mean_high", "distance_to_best"],
                "differences": ["by_trial", "of_statistics"],
+               "count_by": ["day", "week", "trial"],
                "available": true, "reason": null})
     );
     // Metrics with the same rules go together, at most four of them.
@@ -491,5 +493,71 @@ async fn an_impossible_request_names_every_fault(pool: PgPool) -> TestResult {
     assert_eq!(answer, json!({"code": "conflict", "message": message}));
     let list = call(&pool, &format!("/api/simulation/metric?run={running}"), 200).await?;
     assert_eq!(list["metrics"][0]["available"], false);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_distribution_has_the_documented_form(pool: PgPool) -> TestResult {
+    let run = store(&pool, true).await?.run;
+    let path = format!("/api/simulation/{run}/metric/distribution?metric=stock_value");
+    // Policy 1 has the averages 1 to 5 in its trials.
+    let good = "count_by=trial&policy=1&limits=0,3,3&target=2.5";
+    let answer = call(&pool, &format!("{path}&{good}"), 200).await?;
+    let share = |mean: &str| json!({"mean": mean, "p10": null, "p90": null});
+    let class = |key: &str, units: &str, part: &str, above: &str| json!({"key": key, "units": units, "share": share(part), "at_or_above": share(above)});
+    assert_eq!(
+        answer,
+        json!({
+            "metric": metric("stock_value", "Stock value", "money", "calendar_day"),
+            "count_by": ["trial"],
+            "form": null,
+            "base": null,
+            "classes": [
+                {"key": "1", "from": "0", "to": "3", "label": "0 to 3"},
+                {"key": "2", "from": "3", "to": "3", "label": "3"},
+                {"key": "3", "from": "3", "to": null, "label": "above 3"}
+            ],
+            "limits": ["0", "3", "3", "open"],
+            "whole_numbers": false,
+            "dimensions": [],
+            "filters": [dimension("policy", "Policy", "number", &json!([policy(1, "base", 7)]))],
+            "failed": [],
+            "rows": [{
+                "by": {}, "trials": 5, "units": "5", "left_out_weeks": 0,
+                "classes": [
+                    class("1", "2", "40", "100"),
+                    class("2", "1", "20", "60"),
+                    class("3", "2", "40", "40")
+                ],
+                "target": {"value": "2.5", "beyond": "above", "above": share("60"),
+                           "below": share("40")}
+            }]
+        })
+    );
+    for (query, name) in [
+        ("limits=3,2", "limits"),
+        ("limits=3,3,3", "limits"),
+        ("limits=1,open,2", "limits"),
+        ("limits=open", "limits"),
+        ("limits=%2B1", "limits"),
+        ("classes=3", "classes"),
+        ("classes=101", "classes"),
+        ("target=1_000", "target"),
+        ("form=both", "form"),
+        ("stat=mean", "stat"),
+        ("limit=5", "limit"),
+    ] {
+        let query = format!("{path}&count_by=trial&policy=1&{query}");
+        let answer = call(&pool, &query, 400).await?;
+        let message = format!("Invalid parameter {name}.");
+        assert_eq!(answer, json!({"code": "bad_request", "message": message}));
+    }
+    let answer = call(&pool, &format!("{path}&count_by=item&policy=1"), 422).await?;
+    assert_eq!(
+        answer["errors"],
+        json!([{"code": "unsupported_count", "field": "count_by", "metric": "stock_value",
+                "message": "Stock value cannot be counted by item. Possible are day, week, trial.",
+                "allowed": ["day", "week", "trial"]}])
+    );
     Ok(())
 }
