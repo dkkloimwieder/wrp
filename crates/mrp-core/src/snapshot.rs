@@ -63,6 +63,7 @@ pub struct PlanningSnapshot {
     ///
     /// `None` for a snapshot of the database. An empty history is not the same,
     /// because it asks for the [origin of each lot](crate::CompactPlanningResult::lot_origin).
+    /// With a history, a part need that rounds to zero is 0.000001 and not an error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<PlanHistory>,
 }

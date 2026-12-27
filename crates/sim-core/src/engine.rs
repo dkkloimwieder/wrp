@@ -99,11 +99,7 @@ impl PartUse {
             denominator,
             allowance,
         )?;
-        match basis.required(whole) {
-            // MRP refuses such a lot, but a smaller job goes on without the part.
-            Err(error) if error.is_requirement_rounded_to_zero() => Ok(Decimal::ZERO),
-            required => Ok(required?),
-        }
+        Ok(basis.required_or_smallest(whole)?)
     }
 }
 

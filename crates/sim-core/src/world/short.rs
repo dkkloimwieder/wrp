@@ -238,7 +238,7 @@ fn units_for(
 ) -> Result<Decimal, SimError> {
     largest_units(limit, whole, |units| {
         for part in parts {
-            // A very small need can round to zero, but nothing is left for it.
+            // Nothing is left of this part, so the order can have no unit.
             if part.most <= Decimal::ZERO && !units.is_zero() {
                 return Ok(false);
             }

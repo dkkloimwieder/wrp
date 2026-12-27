@@ -140,7 +140,11 @@ pub(super) fn components<'a>(
                 details,
                 need_date: parent.need_date,
                 priority: parent.priority,
-                quantity: basis.required(child.whole_units)?,
+                quantity: if catalog.simulated {
+                    basis.required_or_smallest(child.whole_units)?
+                } else {
+                    basis.required(child.whole_units)?
+                },
             },
         )?;
     }

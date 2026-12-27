@@ -95,6 +95,8 @@ struct Catalog<'a> {
     sources: BTreeMap<(&'a ExtKey, &'a ExtKey), Vec<&'a ItemSource>>,
     components: BTreeMap<&'a ExtKey, Vec<&'a BomComponentLine>>,
     common_pool_id: &'a ExtKey,
+    /// Only a simulation has a history.
+    simulated: bool,
 }
 
 impl<'a> Catalog<'a> {
@@ -139,6 +141,7 @@ impl<'a> Catalog<'a> {
             sources,
             components,
             common_pool_id: &snapshot.common_pool_id,
+            simulated: snapshot.history.is_some(),
         }
     }
 }

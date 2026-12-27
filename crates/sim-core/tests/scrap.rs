@@ -210,8 +210,8 @@ fn row_11_the_need_of_fewer_units_rounds_once() {
         (part("2", 1, "0.02"), 92, false, "187.68"),
         (part("1", 3, "0"), 1, false, "0.333333"),
         (part("1", 1, "0"), 0, true, "0"),
-        // Six decimal places cannot show this need.
-        (part("0.0000001", 1, "0"), 1, false, "0"),
+        // Six decimal places cannot show this need, so it is the smallest quantity.
+        (part("0.0000001", 1, "0"), 1, false, "0.000001"),
         (part("0.0000001", 1, "0"), 1, true, "1"),
     ] {
         let found = part.need(units(started), whole).unwrap();

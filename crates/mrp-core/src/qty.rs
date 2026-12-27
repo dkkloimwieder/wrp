@@ -132,6 +132,22 @@ impl RequirementBasis {
         }
     }
 
+    /// Like [Self::required], but a need that rounds to zero is the smallest quantity.
+    ///
+    /// A simulation uses this rule, because scrap can leave very small orders.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the result is out of range or if lost digits could change it.
+    pub fn required_or_smallest(self, whole: bool) -> Result<Decimal, PlanError> {
+        match self.required(whole) {
+            Err(error) if error.is_requirement_rounded_to_zero() => {
+                Ok(Decimal::new(1, REQUIREMENT_SCALE))
+            }
+            required => required,
+        }
+    }
+
     fn rounded_up(self) -> Result<Decimal, PlanError> {
         let overflow = || error::arithmetic_overflow("component conversion");
         if self.inexact_levels > 0 {
