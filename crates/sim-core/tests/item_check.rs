@@ -141,8 +141,66 @@ fn ready_work_waits_for_a_busy_station_and_not_in_closed_hours() {
             .iter()
             .all(|row| row.waiting_seconds[0] == row.waiting_seconds[1])
     );
+    assert!(
+        waited
+            .iter()
+            .all(|row| row.held_seconds == row.waiting_seconds)
+    );
+    // Work starts on day 5, so 50 of its 60 hours are in the ten days of 10 hours.
+    let gaps: u64 = waited.iter().map(|row| row.gap_seconds[0]).sum();
+    assert_eq!(gaps, 50 * 3_600);
+    // The second sale is due on day 6 and still open on day 9.
+    assert_eq!(waited[0].late_days_behind, [3, 3]);
+    assert_eq!(waited[1].late_days_behind, [0, 0]);
     let weeks: Vec<_> = waited.iter().map(|row| row.week).collect();
     assert!(weeks.iter().all(|week| [date(0), date(7)].contains(week)));
+}
+
+#[test]
+fn a_late_sale_counts_at_each_station_whose_jobs_held_it_up() {
+    let mut b = PlantBuilder::new(60);
+    let [k, h, c, p] = ["K", "H", "C", "P"].map(|name| b.item(name));
+    let site = k.site_location_id.clone();
+    for name in ["M1", "M2", "M3"] {
+        b.station(name, &site, ALL_DAY, &[]);
+    }
+    // K works on M2 until hour 60. Then H needs M2 for 10 hours and M1 for 84.
+    b.make(&k, 3, vec![step(10, "M2", 0, 60 * 3_600)], &[]);
+    let steps = vec![step(10, "M2", 0, 10 * 3_600), step(20, "M1", 0, 84 * 3_600)];
+    b.make(&h, 4, steps, &[]);
+    // C has its part at hour 96, its release at hour 120 and waits for H until hour 154.
+    b.make(
+        &c,
+        0,
+        vec![step(10, "M1", 0, 5 * 3_600)],
+        &[(&p, units(1), 0)],
+    );
+    b.catalog.buy(&p, 9);
+    let charts = charts(
+        &b.build(Opening {
+            purchases: vec![purchase("1", &p, 1, 4)],
+            sales: vec![
+                sale("1", &k, 1, 3),
+                sale("2", &h, 1, 4),
+                sale("3", &c, 1, 5),
+            ],
+            ..Opening::default()
+        }),
+        None,
+    );
+    // C is one day late. Its way back goes from M1 over H to the wait behind K at M2. H is
+    // two days late itself and waits only at M2.
+    let behind = |name: &str| {
+        let rows = charts.center_weeks.iter();
+        let mut rows = rows.filter(|row| row.work_center_id.0 == name);
+        rows.find(|row| row.week == date(0)).unwrap().clone()
+    };
+    assert_eq!(behind("M1").late_days_behind, [1, 1]);
+    assert_eq!(behind("M2").late_days_behind, [3, 3]);
+    assert_eq!(behind("M3").late_days_behind, [0, 0]);
+    assert_eq!(behind("M1").held_seconds[0], 34 * 3_600);
+    assert_eq!(behind("M2").held_seconds[0], 60 * 3_600);
+    assert_eq!(behind("M3").gap_seconds[0], 7 * 86_400);
 }
 
 /// 30 orders of 300 units in 10 trials of 90 days, with 2 hours of setup at 80.

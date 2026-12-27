@@ -1069,6 +1069,10 @@ Do not compare the plan change of policies with different `replan_days`.
 `GET /api/simulation/{id}/center-check` shows each work center by calendar week: load, open hours, stop hours in open hours and waiting hours, as mean and at 90 percent of the trials.
 
 - Waiting hours: open hours in which released work with all parts and a finished previous operation waited while its station was busy or stopped. Each waiting operation counts, so the sum can be above the open hours. A wait for a planned start at an idle station does not count.
+- Hours held: the part of the waiting hours in which another job was on the station. The other part is a stop.
+- Gap hours: open hours of the stations without work and without a stop. A station of two work centers gives them to both.
+- Late days behind: for each late or open sales line, the way back follows the job that was last on the station during a wait, and then what this job waited for. Each work center at which the way waits behind another job gets the late days of the line once, in the week of the need date.
+  A line counts at several work centers, so nobody can add these values.
 - A work center is a bottleneck if it caused late days and ready work waited for it. A high load alone is no bottleneck.
 - The answer of a run from before these values has `recorded` false. The missing values are not zero.
 
@@ -1166,7 +1170,7 @@ Example: 95 lines on time and 5 late is better than 90 on time and 10 not shippe
 | `sim_center_daily` | One for each policy, condition and work center: first counted day, open seconds of each day, and arrays of all days and trials as in `sim_item_daily` with the seconds of setup, run, planned run and stops |
 | `sim_late_reason` | One for each policy, condition, reason and place: late days, late lines and trials, as sums over all trials |
 | `sim_item_check` | One for each policy, condition, item and site with stock, an order or a wait: the values of [the items to check](#items-and-work-centers-to-check) |
-| `sim_center_week` | One for each policy, condition, work center and week with a wait or a stop: waiting seconds and stopped open seconds as arrays of the trials |
+| `sim_center_week` | One for each policy, condition, work center and week: seconds of waiting, open stops, hours held and gaps, and the late days behind, as arrays of the trials |
 | `sim_late_line` | One for each policy, condition and sales line that was late or open in a trial: worst trial, late days, time of the shipment, steps and rest |
 | `sim_vendor_result` | One for each policy, condition and vendor: sold items, and arrays of the trials with the purchases, the deliveries, those on time, the sum of the days late, the value, the price difference and the stock value |
 | `sim_item_stock` | Only for runs from before `sim_item_daily`: average units of some items for each week |

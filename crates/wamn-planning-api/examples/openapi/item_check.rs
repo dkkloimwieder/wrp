@@ -126,7 +126,10 @@ fn centers() -> Value {
         "open_hours":decimal("Open hours of its stations in the counted days of the week."),
         "load_pct":pair("Setup and run hours in percent of the open hours. Null without open hours."),
         "waiting_hours":pair("Open hours in which ready work waited while its station was busy or stopped, summed over the waiting operations. So it can be above the open hours."),
-        "stop_open_hours":pair("Open hours in which its stations were stopped.")
+        "stop_open_hours":pair("Open hours in which its stations were stopped."),
+        "held_hours":pair("The part of waiting_hours in which another job was on the station, without the stops. Null for a run from before migration 0033, as the next two values."),
+        "gap_hours":pair("Open hours of its stations without work and without a stop. This is normal at a work center with free capacity."),
+        "late_days_behind":pair("Late days of the sales with a need date in this week that waited here behind another job, directly or through the jobs before it. A sale counts at each such work center, so do not add the values of two work centers.")
     }));
     let get = operation(
         "Read the work centers of a simulation by week, and the bottlenecks.",
