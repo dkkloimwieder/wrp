@@ -2350,6 +2350,9 @@ async fn row_12_horizon_refill_counts_only_free_units_through_its_trial_date(
     pool: PgPool,
 ) -> Result<()> {
     let (f, _, item) = closed_station(&pool).await?;
+    sqlx::query("UPDATE system_setting SET open_order_tolerance_days=0")
+        .execute(&pool)
+        .await?;
     sqlx::query("UPDATE item_planning_policy SET safety_stock_qty=24, safety_stock_policy='hard'")
         .execute(&pool)
         .await?;
@@ -2461,6 +2464,9 @@ async fn row_11_horizon_converted_transfer_supplies_planned_subassembly(
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_12_horizon_refill_trials_the_gap_after_all_on_time_supply(pool: PgPool) -> Result<()> {
     let (f, _, item) = closed_station(&pool).await?;
+    sqlx::query("UPDATE system_setting SET open_order_tolerance_days=0")
+        .execute(&pool)
+        .await?;
     sqlx::query("UPDATE item_planning_policy SET safety_stock_qty=40, safety_stock_policy='hard'")
         .execute(&pool)
         .await?;
