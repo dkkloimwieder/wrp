@@ -232,6 +232,8 @@ fn a_refill_leaves_a_receipt_that_is_on_time_to_its_need() {
     b.item("motor");
     let purchase = b.po(&motor, 5, 1);
     s.supplies = b.build().supplies;
+    // Test a separate refill before the purchase.
+    s.open_order_tolerance_days = 0;
     s.policies[0].safety_stock_qty = 5.into();
     let result = plan(&s).unwrap();
     assert_eq!(new_lots(&s), [lot(5, 0, 3)]);

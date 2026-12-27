@@ -307,7 +307,7 @@ mod tests {
         for (i, (lot, motors)) in [(8, 16), (6, 12)].into_iter().enumerate() {
             let order = &result.planned_orders[i];
             assert_eq!(order.quantity, Decimal::from(lot));
-            let child = &result.requirements[2 - i];
+            let child = &result.requirements[1 + i];
             assert_eq!(child.node, motor);
             assert_eq!(child.required_qty, Decimal::from(motors));
             assert_eq!(child.demand, DemandRef::PlannedWorkOrder(order.id));

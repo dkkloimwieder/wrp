@@ -74,6 +74,8 @@ fn a_receipt_on_time_is_no_excess_beside_a_lot_that_waits_for_hours() {
     // The lot of 20 needs ten hours, and only one hour of each day is free.
     let (mut s, pump) = pumps(&[(10, 5), (10, 9)]);
     s.sources[0].min_order_qty = 20.into();
+    // Test displacement by the minimum lot before the purchase.
+    s.open_order_tolerance_days = 0;
     purchases(&mut s, &pump, &[(10, 8)]);
     let input = s.capacity.as_mut().unwrap();
     for route in input.routes.values_mut() {
@@ -194,7 +196,9 @@ fn a_reorder_has_day_zero_as_its_material_date() {
                 s.supplies[0].gr_processing_days = processing;
                 let result = plan(&s).unwrap();
                 assert_eq!(result.planned_orders.len(), 1);
-                if reorder {
+                // The overdue purchase has material date -1 + 2 = 1. On a tie
+                // it holds the floor and the new lot covers the sale.
+                if reorder || need == 1 {
                     assert_eq!(
                         supply_of(&result, 0),
                         [&mrp_core::SupplyRef::Planned(result.planned_orders[0].id)]
@@ -232,7 +236,7 @@ fn orders_without_mrp_dates_follow_their_usable_dates() {
             s.supplies[0].available_date = (receipt > 0).then(|| day(receipt + 2));
             let ready = receipt.max(0) + 2;
             let result = plan(&s).unwrap();
-            assert_eq!(coverage(&result), on(&[22, ready]), "{receipt} {capacity}");
+            assert_eq!(coverage(&result), on(&[ready, 22]), "{receipt} {capacity}");
         }
     }
 }

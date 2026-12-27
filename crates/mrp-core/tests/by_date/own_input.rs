@@ -135,11 +135,7 @@ fn row_328_rework_jobs_cannot_close_a_circle() {
                 })
                 .map(|peg| peg.pegged_qty)
                 .sum();
-            assert_eq!(
-                bought,
-                Decimal::from(5 * count),
-                "day zero lots precede job outputs"
-            );
+            assert_eq!(bought, Decimal::from(5), "one purchase starts the chain");
             let total: Decimal = result.planned_orders.iter().map(|lot| lot.quantity).sum();
             assert_eq!(total, Decimal::from(5 * count));
             s.demands.reverse();

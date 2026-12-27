@@ -904,6 +904,8 @@ fn row_19_poq_limits_the_peak_to_the_total_shortage() -> Result<(), PlanError> {
     let later = b.sale(&item, 4, 4);
     let po = b.po(&item, 10, 3);
     let mut snapshot = b.build();
+    // Measure the peak before the day 3 purchase.
+    snapshot.open_order_tolerance_days = 0;
     snapshot.policies[0].lot_sizing_rule = LotSizingRule::Poq;
     snapshot.policies[0].period_order_days = Some(3);
 
@@ -1227,6 +1229,8 @@ fn row_26_reschedule_in_only_beyond_the_in_dampener() -> Result<(), PlanError> {
     let sale = b.sale(&item, 10, 3);
     let po = b.po(&item, 10, 6);
     let mut s = b.build();
+    // Test the dampener outside the tolerance window.
+    s.open_order_tolerance_days = 0;
     s.sources[0].vendor_calendar_id = Some(vendor);
     s.policies[0].reschedule_in_dampener_days = 2;
     let mut result = plan_in_both_orders(&s)?;
@@ -2002,6 +2006,8 @@ fn a_refill_holds_the_floor_and_the_purchase_can_move_to_the_sale() -> Result<()
     let po = b.po(&item, 5, 2);
     let sale = b.sale(&item, 5, 4);
     let mut s = b.build();
+    // Test a separate refill before the purchase.
+    s.open_order_tolerance_days = 0;
     s.policies[0].safety_stock_qty = 5.into();
     s.policies[0].safety_stock_policy = SafetyStockPolicy::Soft;
 

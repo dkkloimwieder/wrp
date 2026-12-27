@@ -86,6 +86,10 @@ async fn new_schedule_does_not_compare_every_order_with_every_finish(pool: PgPoo
 async fn row_213_direct_production_lateness(pool: PgPool) -> Result {
     let f = Fixture::new(pool.clone()).await?;
     wamn_mrp::set_planning_timezone(&pool, "Asia/Tokyo").await?;
+    // Keep the day 2 lot separate to test lateness across split lines.
+    sqlx::query("UPDATE system_setting SET open_order_tolerance_days = 0")
+        .execute(&pool)
+        .await?;
     let item = f.item("made").await?;
     let bom = f.bom("route", item).await?;
     f.make(item, bom, 1).await?;
