@@ -162,7 +162,7 @@ pub(crate) fn run(
         ));
     }
     drop(links);
-    result.capacity_loads = booked.totals(input);
+    result.capacity_loads = booked.totals(input, snapshot.snapshot_date)?;
     for (id, &seconds) in &input.past_open_s {
         booked.book(input, id, snapshot.snapshot_date, seconds, None, true)?;
     }

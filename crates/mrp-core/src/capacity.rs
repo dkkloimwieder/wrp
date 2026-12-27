@@ -31,9 +31,61 @@ fn no_buffer(days: &u32) -> bool {
     *days == 0
 }
 
+fn daily() -> u32 {
+    1
+}
+
+impl Default for CapacityInput {
+    fn default() -> Self {
+        Self {
+            period_days: 1,
+            capacity_buffer_days: 0,
+            work_centers: BTreeMap::new(),
+            routes: BTreeMap::new(),
+            stored_operations: Vec::new(),
+            existing_orders: Vec::new(),
+            past_open_s: BTreeMap::new(),
+        }
+    }
+}
+
+impl CapacityInput {
+    pub(super) fn period(&self, date: NaiveDate) -> NaiveDate {
+        if self.period_days == 7 {
+            date.checked_sub_days(chrono::Days::new(
+                date.weekday().num_days_from_monday().into(),
+            ))
+            .unwrap_or(NaiveDate::MIN)
+        } else {
+            date
+        }
+    }
+    pub(super) fn limit(
+        &self,
+        wc: &WorkCenterCapacity,
+        start: NaiveDate,
+        today: NaiveDate,
+    ) -> Result<i64, PlanError> {
+        if self.period_days == 1 {
+            return Ok(wc.on(start).bucket_s);
+        }
+        (0..self.period_days)
+            .filter_map(|i| start.checked_add_days(chrono::Days::new(i.into())))
+            .filter(|d| *d >= today)
+            .try_fold(0i64, |total, d| {
+                total
+                    .checked_add(wc.on(d).bucket_s)
+                    .ok_or_else(|| error::arithmetic_overflow("period capacity"))
+            })
+    }
+}
+
 /// Capacity inputs from the same snapshot as the planning routes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapacityInput {
+    /// One day or a week starting on Monday.
+    #[serde(default = "daily")]
+    pub period_days: u32,
     /// Extra site working days before receipt for lots covering sales or forecasts.
     #[serde(default, skip_serializing_if = "no_buffer")]
     pub capacity_buffer_days: u32,
@@ -335,6 +387,7 @@ impl CapacityInput {
             input: self,
             booked: &empty,
             trial: &empty,
+            today: first,
             first,
             horizon,
         };
@@ -364,6 +417,12 @@ impl CapacityInput {
     }
 
     pub(crate) fn validate_hours(&self) -> Result<(), PlanError> {
+        if !matches!(self.period_days, 1 | 7) {
+            return Err(error::invalid_snapshot(
+                "capacity period must be 1 or 7",
+                self.period_days,
+            ));
+        }
         for (id, wc) in &self.work_centers {
             if wc
                 .weekly

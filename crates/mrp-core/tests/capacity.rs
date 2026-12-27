@@ -1374,3 +1374,27 @@ fn review_6_skip_shutdown_in_both_directions() {
         assert!(times[1] < times[0] * 5, "backward {backward} {times:?}");
     }
 }
+
+#[test]
+fn weekly_period_counts_only_the_rest_of_the_first_week() -> Result<(), PlanError> {
+    let mut s = shop(8, 3, 4);
+    s.snapshot_date = day(2);
+    cap(&mut s).period_days = 7;
+    cap(&mut s)
+        .stored_operations
+        .push(stored("W", day(3), 16 * H));
+    let r = plan(&s)?;
+    assert_eq!(r.capacity_loads.len(), 1);
+    let row = &r.capacity_loads[0];
+    assert_eq!(
+        (row.load_date, row.capacity_s, row.existing_s, row.load_s),
+        (day(2), 48 * H, 16 * H, 40 * H)
+    );
+    assert_eq!(r.planned_order_loads.len(), 3);
+    assert!(r.planned_order_loads.iter().all(|l| l.load_date == day(3)));
+    for days in [0, 2, 6, 8] {
+        cap(&mut s).period_days = days;
+        assert!(plan(&s).is_err());
+    }
+    Ok(())
+}

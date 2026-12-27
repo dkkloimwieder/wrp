@@ -51,6 +51,7 @@ pub(super) struct Shop<'a> {
     pub input: &'a CapacityInput,
     pub booked: &'a Bookings,
     pub trial: &'a Bookings,
+    pub today: NaiveDate,
     pub first: NaiveDate,
     pub horizon: NaiveDate,
 }
@@ -141,26 +142,33 @@ impl Shop<'_> {
                         take = 0;
                         true
                     } else {
+                        let period = self.input.period(date);
                         let other = if self.unloaded {
                             0
                         } else {
-                            self.booked.load(id, date) + self.trial.load(id, date)
+                            self.booked
+                                .load(id, period)
+                                .saturating_add(self.trial.load(id, period))
                         };
                         // A route may revisit a center after another operation.
                         let own: i64 = slices
                             .iter()
                             .rev()
-                            .take_while(|s| s.date == date)
+                            .take_while(|s| self.input.period(s.date) == period)
                             .filter(|s| steps[s.index].work_center_id == *id)
                             .map(|s| s.seconds)
                             .sum();
-                        let room = hours.bucket_s.saturating_sub(own).max(0);
+                        let room = self
+                            .input
+                            .limit(wc, period, self.today.min(self.first))?
+                            .saturating_sub(own)
+                            .max(0);
                         take = wanted.min((room - other).max(0));
                         take < wanted.min(room)
                     };
                     if short {
                         constrained[index] = true;
-                        if slices.len() > operation_start {
+                        if self.input.period_days == 1 && slices.len() > operation_start {
                             // Restart on this day. Its free seconds are already
                             // less than the old remainder, so keep `take`.
                             slices.truncate(operation_start);

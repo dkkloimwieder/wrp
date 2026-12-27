@@ -75,6 +75,7 @@ impl Production<'_> {
             booked,
             unloaded: false,
             trial,
+            today: self.snapshot.snapshot_date,
             first: self.first_release()?,
             horizon: self.snapshot.calc_horizon_date,
         })

@@ -105,6 +105,7 @@ impl Bookings {
             return Ok(());
         }
         let center = self.0.entry(id.clone()).or_default();
+        let date = input.period(date);
         let balance = center.days.entry(date).or_default();
         let before = base.map_or(0, |b| b.load(id, date));
         let limit = wc.on(date).bucket_s.saturating_sub(before);
@@ -116,27 +117,31 @@ impl Bookings {
         if existing {
             balance.existing = balance.load;
         }
-        if was_free && balance.load >= limit {
+        if input.period_days == 1 && was_free && balance.load >= limit {
             center.saturate(date, wc, base.and_then(|b| b.0.get(id)));
         }
         Ok(())
     }
 
-    pub(super) fn totals(&self, input: &CapacityInput) -> Vec<CapacityLoad> {
+    pub(super) fn totals(
+        &self,
+        input: &CapacityInput,
+        today: NaiveDate,
+    ) -> Result<Vec<CapacityLoad>, PlanError> {
         let mut rows = Vec::new();
         for (id, center) in &self.0 {
             let wc = &input.work_centers[id];
             for (&load_date, balance) in &center.days {
                 rows.push(CapacityLoad {
                     work_center_id: id.clone(),
-                    load_date,
-                    capacity_s: wc.on(load_date).bucket_s,
+                    load_date: load_date.max(today),
+                    capacity_s: input.limit(wc, load_date, today)?,
                     existing_s: balance.existing,
                     load_s: balance.load,
                 });
             }
         }
-        rows
+        Ok(rows)
     }
 }
 
@@ -177,6 +182,7 @@ impl Bookings {
                 booked: &booked,
                 unloaded: false,
                 trial: &Self::default(),
+                today,
                 first: today,
                 horizon: snapshot.calc_horizon_date,
             };
