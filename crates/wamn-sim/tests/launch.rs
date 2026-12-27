@@ -74,6 +74,7 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
             "display_horizon_days": 180, "combine_days": 14, "plan_capacity": true,
             "capacity_limit_pct": "92.5", "capacity_buffer_days": 3,
             "max_days_early": 0, "material_scope": "operation", "priority_policy": "due_date",
+            "supply_links": "shared",
             "forecast_scenario": "baseline", "item_settings": {}, "vendor_choice": "stored"
         }, {
             "name": "own", "replan_days": 7, "schedule_days": 3, "release_days": 0,
@@ -82,6 +83,7 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
             "combine_start":"fixed", "open_order_tolerance_days":5, "capacity_period_days":1,
             "plan_capacity": false, "capacity_limit_pct": "85.50", "capacity_buffer_days": 0,
             "max_days_early": -1, "material_scope": "order", "priority_policy": "critical_ratio",
+            "supply_links": "shared",
             "forecast_scenario": "baseline", "item_settings": {}, "vendor_choice": "stored"
         }],
         "conditions": [{"name": "stored data"}],

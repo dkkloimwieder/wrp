@@ -8,10 +8,11 @@ This table covers part 3 of the shared supply order. It compares the tests with
 | `goods_in_processing_stay_a_supply_until_they_are_usable` | The operation has a fixed ready time of 09:00 on day 4. | The pool has a receipt of four units at 09:00 on day 4. | R1 and R4. The units become usable at the same instant. A soft link cannot fix the start of an operation. |
 | `the_list_has_every_field_of_the_types_and_no_other_one` | 15 policy fields on main, 18 at the start of part 3 | 19 | Part 3 adds the policy setting `supply_links`. |
 | `the_settings_list_has_every_setting_and_the_present_defaults` | 15 policy fields on main, 18 at the start of part 3 | 19 | Part 3 requires the setting in the API with default `shared`. |
+| `stored_settings_have_every_value_that_the_run_uses` | Neither policy includes `supply_links`. | Both policies store `supply_links` as `shared`. | Part 3 sets the default for new simulation policies to `shared`. |
 | `example_sales_and_holders_survive_the_database` | Shared sale at noon in 6035742 | Shared sale at 10:00 | Scheduling summary and review 18. A sale uses the production finish without goods processing. |
 | `test_01_late_production_moves_the_transfer_and_the_receiving_job` | Shared dispatch reports `predecessor_delayed` in 6035742 | Shared dispatch reports `material_delayed` | Review 16. A shared material wait gives this reason. |
 
-Part 3 changes one input assertion and two counts. The review changes two shared cases added in 6035742.
+Part 3 changes one input assertion, two counts and one stored settings document. The review changes two shared cases added in 6035742.
 No quantities changed. No tests were deleted. Earlier changes to the dates of released work
 belong to the scheduled work change.
 
