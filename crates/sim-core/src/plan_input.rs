@@ -539,7 +539,7 @@ impl<'a> PlanInput<'a> {
             row.received_qty = purchase.received_qty;
             row.wanted_date = first_date(world, SupplyKey::Purchase(*id), purchase.first_date)
                 .filter(|date| *date < purchase.promised_date);
-            row.start_date = purchase.issue_date;
+            row.start_date = purchase.planned_release.or(purchase.issue_date);
             let vendor = purchase.vendor_id.as_ref();
             row.vendor_calendar_id = vendor
                 .and_then(|id| self.inputs.vendor_calendars.get(id))
@@ -575,6 +575,13 @@ impl<'a> PlanInput<'a> {
                 self.processing_days(&transfer.node),
             )?;
             row.mrp_dates = transfer.mrp_dates;
+            if let Some((release, receipt)) = transfer.scheduled
+                && row.mrp_dates.is_some()
+            {
+                row.start_date = Some(release);
+                row.revised_eta_date = row.fixed_receipt_date.filter(|date| *date != receipt);
+                row.fixed_receipt_date = Some(receipt);
+            }
             row.src_site_location_id = Some(transfer.origin_site_location_id.clone());
             rows.push(row);
         }

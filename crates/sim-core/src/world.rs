@@ -105,6 +105,8 @@ pub struct Sale {
 /// A real purchase whose goods have not arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Purchase {
+    /// Scheduled release before a whole group was issued.
+    pub planned_release: Option<NaiveDate>,
     /// Material dates fixed by the plan that created this order.
     pub mrp_dates: Option<mrp_core::MrpDates>,
     /// Place among the real purchases of this item and site, from one.
@@ -162,6 +164,8 @@ pub struct OrderedTransfer {
 /// A transfer on its way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transfer {
+    /// Scheduled departure and receipt before dispatch.
+    pub scheduled: Option<(NaiveDate, NaiveDate)>,
     /// Material dates fixed by the plan that created this order.
     pub mrp_dates: Option<mrp_core::MrpDates>,
     /// Place among the real transfers of this item between both sites, from one.
@@ -516,6 +520,7 @@ impl World {
                     vendor_id: row.vendor_id,
                     quantity: row.quantity,
                     received_qty: row.received_qty,
+                    planned_release: None,
                     issue_date: row.issue_date,
                     receipt_date: row.receipt_date,
                     first_date: row.wanted_date.unwrap_or(row.promised_date),
@@ -940,6 +945,7 @@ impl World {
                 vendor_id: row.vendor_id,
                 quantity: row.quantity,
                 received_qty: Decimal::ZERO,
+                planned_release: row.mrp_dates.map(|_| row.release_date),
                 issue_date: Some(issue_date),
                 receipt_date: row.receipt_date,
                 first_date: row.receipt_date,
@@ -1142,6 +1148,7 @@ impl World {
         self.transfers.insert(
             id,
             Transfer {
+                scheduled: row.mrp_dates.map(|_| (row.release_date, row.receipt_date)),
                 mrp_dates: row.mrp_dates,
                 count: row.count,
                 item_source_id: row.item_source_id,

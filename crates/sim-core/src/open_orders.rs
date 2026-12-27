@@ -236,6 +236,7 @@ impl<'a> Loader<'a> {
         };
         let overdue_s = date.signed_duration_since(promised).num_seconds();
         Ok(Ok(Transfer {
+            scheduled: row.start_date.zip(row.fixed_receipt_date),
             mrp_dates: row.mrp_dates,
             count: 0,
             item_source_id,
