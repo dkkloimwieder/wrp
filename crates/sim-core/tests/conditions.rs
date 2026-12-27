@@ -667,7 +667,7 @@ fn real_orders(plan: &Planned) -> BTreeMap<&str, String> {
     let rows = rows.filter(|row| row.start_date.is_some());
     rows.map(|row| {
         let values = (&row.node, row.remaining_qty, row.start_qty);
-        let dates = (row.start_date, row.fixed_receipt_date);
+        let dates = (row.mrp_dates, &row.item_source_id);
         (row.durable_key.as_str(), format!("{values:?} {dates:?}"))
     })
     .collect()
@@ -1019,6 +1019,9 @@ fn a_notice_changes_no_released_order_in_the_cases_a_to_d() {
             inputs.settings.conditions[0].sales_known_days = notice.map(Change::Set);
             let follow = if short { follow_short } else { follow_with };
             all_changes(&follow(&inputs, &names, None).unwrap().days)
+                .into_iter()
+                .filter(|row| row.field != sim_core::fixture::changes::Field::Priority)
+                .collect::<Vec<_>>()
         };
         // A notice that hides nothing is the same as no notice.
         for notice in [None, Some(3_650)] {

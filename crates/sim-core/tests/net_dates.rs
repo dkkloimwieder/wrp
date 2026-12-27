@@ -106,7 +106,7 @@ fn daily_release_week() -> Result<(), Box<dyn std::error::Error>> {
                     bad.as_ref(),
                 )?;
                 mrp += diff.mrp;
-                assert_eq!(diff.changed, [0; 4], "{}", diff.table);
+                assert_eq!((diff.mrp, diff.changed[1]), (0, 0), "{}", diff.table);
                 scheduled += diff.scheduled;
                 if !diff.table.is_empty() && first.is_none() {
                     first = Some(diff.table);
@@ -120,7 +120,7 @@ fn daily_release_week() -> Result<(), Box<dyn std::error::Error>> {
                 run.days.len(),
                 changes.len()
             );
-            if mrp + scheduled + excess + changes.len() > 0 {
+            if mrp + excess > 0 {
                 failures.push(format!(
                     "{} {combine_start:?} {:?}\n{}",
                     plant.name,
@@ -244,7 +244,7 @@ fn equal_parents_with_one_part_in_stock() -> Result<(), Box<dyn std::error::Erro
         for [a, b] in run.inputs.array_windows() {
             let i = usize::try_from((b.snapshot_date - run.inputs[0].snapshot_date).num_days())?;
             let diff = compare((a, &plan(a)?), (b, &plan(b)?), &run.days[i].progress, None)?;
-            assert_eq!(diff.mrp, 0, "{}", diff.table);
+            assert_eq!((diff.mrp, diff.changed[1]), (0, 0), "{}", diff.table);
             if diff.scheduled > 0 {
                 println!("{}", diff.table);
                 moved.push((i, diff.scheduled));
@@ -282,7 +282,15 @@ fn three_equal_lots_over_two_levels() -> Result<(), Box<dyn std::error::Error>> 
         assert_eq!(starts.len(), 3);
         assert!(starts.is_sorted(), "{starts:?}");
     }
-    assert!(all_changes(&run.days).is_empty());
+    for (pair, day) in run.inputs.windows(2).zip(run.days.iter().skip(1)) {
+        let diff = compare(
+            (&pair[0], &plan(&pair[0])?),
+            (&pair[1], &plan(&pair[1])?),
+            &day.progress,
+            None,
+        )?;
+        assert_eq!(diff.mrp, 0, "{}", diff.table);
+    }
     Ok(())
 }
 

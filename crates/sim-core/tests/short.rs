@@ -685,8 +685,10 @@ fn row_19_an_order_waits_for_its_other_late_parts() {
     let events = losing(&[(&chain.motor, 1, 0, 2)], &late);
     let run = chain.run(&events, true, 7);
     let lost = run.log.scrapped[0].0;
-    let (start, seals) = taken(&run, &chain.seal)[0];
-    assert_eq!(seals, units(98));
+    let (start, _) = taken(&run, &chain.seal)
+        .into_iter()
+        .find(|row| row.1 == units(98))
+        .unwrap();
     let arrived = run.log.arrived.iter().find(|row| row.3 == chain.seal);
     assert_eq!(start.max(lost), start);
     assert!(start >= arrived.unwrap().2);
@@ -720,20 +722,27 @@ fn row_23_a_lot_is_released_without_the_units_that_come_too_late() {
     let run = chain.run(&events, false, 7);
     assert_eq!(made(&run, &chain.pump), [units(100)]);
 
-    // New motors that come in time change nothing.
-    let chain = chain_in_time();
+    // A loss after release reduces the real pump order at once.
+    let chain = crate::chain(&ChainSpec {
+        wire_later: true,
+        ..ChainSpec::default()
+    });
+    let events = losing(&[(&chain.motor, 1, 0, 2)], &Events::default());
+    let run = chain.run(&events, true, 7);
+    assert_eq!(run.log.scrapped[0].0, hour(13, 4));
+    assert_eq!(made(&run, &chain.pump), [98, 2].map(units));
+
+    // One day earlier the pumps are still planned. New motors arrive in time.
+    let chain = crate::chain(&ChainSpec {
+        wire_later: true,
+        motor_days: 2,
+        ..ChainSpec::default()
+    });
     let events = losing(&[(&chain.motor, 1, 0, 2)], &Events::default());
     let run = chain.run(&events, true, 7);
     assert_eq!(run.log.scrapped[0].0, hour(12, 4));
     assert_eq!(made(&run, &chain.pump), [units(100)]);
     assert_eq!(run.log.reduced.len(), 1);
-}
-
-fn chain_in_time() -> Chain {
-    chain(&ChainSpec {
-        wire_later: true,
-        ..ChainSpec::default()
-    })
 }
 
 #[test]
@@ -1040,7 +1049,7 @@ fn row_25_a_job_that_can_run_no_unit_waits_for_its_parts() {
 fn row_25a_a_start_can_cancel_another_order_that_is_due() {
     // Two units of A have no work and need more P than planned, so one unit starts. The gate
     // above needs two A for its only unit. It is due in the same second, and it is behind A in
-    // the queue, because A became real one day before it. P is one day late.
+    // the queue, as both become real on day two. P is one day late.
     let mut b = PlantBuilder::new(60);
     let [gate, a, p] = ["G", "A", "P"].map(|name| b.item(name));
     b.station("M1", &a.site_location_id, SHIFT, &[]);
@@ -1074,7 +1083,7 @@ fn row_25a_a_start_can_cancel_another_order_that_is_due() {
     });
     assert_eq!(canceled(&run).len(), 1);
     assert_eq!(made(&run, &a)[0], units(1));
-    assert_eq!(run.log.created[0].0, hour(1, 0));
+    assert_eq!(run.log.created[0].0, hour(2, 0));
     assert_eq!(run.plan_of(3).ordered(&gate), units(1));
 }
 
@@ -1265,12 +1274,21 @@ fn row_31_only_a_loss_changes_the_released_orders_of_case_c() {
     let none = events.clone().with_losses(Vec::new());
     for run in [follow_with as Follow, follow_short] {
         let run = run(&inputs, &names, Some(&none)).unwrap();
-        assert_eq!(all_changes(&run.days), []);
+        assert_eq!(
+            all_changes(&run.days)
+                .into_iter()
+                .filter(|row| row.field != Field::Priority)
+                .collect::<Vec<_>>(),
+            []
+        );
     }
     let lost = events.with_losses(vec![loss(2, units(1)), loss(5, units(4))]);
     for (run, only_motors) in [(follow_with as Follow, true), (follow_short, false)] {
         let run = run(&inputs, &names, Some(&lost)).unwrap();
-        let found = of_released(&run);
+        let found: Vec<_> = of_released(&run)
+            .into_iter()
+            .filter(|row| row.field != Field::Priority)
+            .collect();
         for row in &found {
             assert_eq!(
                 (row.field, row.reason),

@@ -269,7 +269,7 @@ fn a_planned_lot_that_moves_to_an_earlier_need_replaces_no_unit() {
         },
     );
     let pumps = jobs(&short, &pump);
-    assert_eq!(pumps, [100, 98, 2].map(units));
+    assert_eq!(pumps, [98, 2, 100].map(units));
     let second = short
         .log
         .finished
