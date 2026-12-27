@@ -273,6 +273,7 @@ One example for each mode:
 | percent down | `{"safety_stock_qty": {"percent": "-20"}}` | the stored value minus 20 percent |
 | by group | `{"safety_stock_days": {"purchased": {"set": 10}, "finished": {"set": 5}}}` | assemblies keep their stored value |
 | choice | `{"planning_method": {"set": "rop"}}` | purchased items get a reorder point |
+| single items | `{"items": [{"item": "D10-P0001", "site": "D10-SITE", "safety_stock_qty": {"percent": "20"}}]}` | only this item at this site has the change |
 
 - The groups are `purchased`, `assembly` and `finished`, as in the stock values. A transferred item has the group of its origin.
 - A percent is from -100 to 1000 with at most four decimal places. For `fixed_order_qty`, `max_stock_qty` and `planned_yield_pct`, the lowest value is -99.9999.
