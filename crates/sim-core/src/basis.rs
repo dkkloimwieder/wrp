@@ -179,6 +179,9 @@ pub(crate) struct Place {
     /// Unrounded standard cost of the preferred source.
     pub(crate) standard: Decimal,
     pub(crate) group: ItemGroup,
+    /// Whether the preferred source of this site is a make source. The group follows a transfer
+    /// to its origin instead.
+    pub(crate) made: bool,
 }
 
 /// Cost of one source and the parts of it that the differences need.
@@ -418,6 +421,7 @@ impl CostBasis {
                 .or_default()
                 .insert(node.site_location_id.clone(), places.len());
             places.push(Place {
+                made: known.source(&costs.preferred[&node])?.source_type == SourceType::Make,
                 standard: in_range(costs.standard(&node).and_then(Cost::total))?,
                 node,
                 group,

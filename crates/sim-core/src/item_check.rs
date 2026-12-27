@@ -21,7 +21,6 @@ use crate::ids::{JobId, SupplyKey};
 use crate::input::{Case, StartData};
 use crate::late_days::{DAY_S, LateLine, LateReason, MICROS};
 use crate::result::round_stored;
-use crate::settings::ItemGroup;
 use crate::stock::{add, subtract};
 use crate::waits::{WaitReason, Waiting, Waits};
 use crate::world::{Sale, World};
@@ -41,12 +40,33 @@ struct RealOrder {
 
 type Receipts = HashMap<(Arc<PoolNodeKey>, NaiveDate), Decimal>;
 
+/// The receipts of a plan and the days that it shows.
+#[derive(Debug, Clone)]
+struct LastPlan {
+    receipts: Receipts,
+    /// Last day of the plan for every item. Absent if later sales are unknown to the plan.
+    until: Option<NaiveDate>,
+    /// Last receipt of each item.
+    last_receipts: HashMap<Arc<PoolNodeKey>, NaiveDate>,
+}
+
+impl LastPlan {
+    /// Whether the plan shows this day of an item.
+    ///
+    /// Without all sales, the needs of a part end before those of the sold item by all lead
+    /// times between them. So only the days up to the last order of the item are sure.
+    fn shows(&self, node: &Arc<PoolNodeKey>, day: NaiveDate) -> bool {
+        let last = self.until.or_else(|| self.last_receipts.get(node).copied());
+        last.is_some_and(|last| day <= last)
+    }
+}
+
 /// The real orders of a trial and the changes between its plans.
 #[derive(Debug, Clone, Default)]
 pub struct OrderBook {
     real: Vec<RealOrder>,
     /// Units of the last plan by receipt date, with the real orders.
-    last: Option<Receipts>,
+    last: Option<LastPlan>,
     /// Changed and planned units.
     changes: HashMap<Arc<PoolNodeKey>, (Decimal, Decimal)>,
 }
@@ -84,12 +104,14 @@ impl OrderBook {
     }
 
     /// Compares a new plan with the last one. The orders of both count with the real ones, so
-    /// an order that becomes real is no change.
+    /// an order that becomes real is no change. A day that the last plan could not show is no
+    /// change either. `until` is the last day that the new plan shows for every item.
     pub(crate) fn planned(
         &mut self,
         date: NaiveDate,
         lots: &BTreeMap<PlannedOrderId, PlannedLot>,
         counted: &Range<NaiveDate>,
+        until: Option<NaiveDate>,
     ) -> Result<(), SimError> {
         let mut next = Receipts::new();
         let planned = lots.values();
@@ -105,19 +127,32 @@ impl OrderBook {
         if let Some(last) = &self.last
             && counted.contains(&date)
         {
-            for (key, units) in last.iter().filter(|(key, _)| days.contains(&key.1)) {
+            let old = last.receipts.iter();
+            let shown = |key: &(Arc<PoolNodeKey>, NaiveDate)| {
+                days.contains(&key.1) && last.shows(&key.0, key.1)
+            };
+            for (key, units) in old.filter(|(key, _)| shown(key)) {
                 let now = next.get(key).copied().unwrap_or_default();
                 let row = self.changes.entry(key.0.clone()).or_default();
                 row.0 = add(row.0, subtract(now, *units)?.abs())?;
                 row.1 = add(row.1, *units)?;
             }
-            let new = next.iter().filter(|(key, _)| days.contains(&key.1));
-            for (key, units) in new.filter(|(key, _)| !last.contains_key(*key)) {
+            let new = next.iter().filter(|(key, _)| shown(key));
+            for (key, units) in new.filter(|(key, _)| !last.receipts.contains_key(*key)) {
                 let row = self.changes.entry(key.0.clone()).or_default();
                 row.0 = add(row.0, *units)?;
             }
         }
-        self.last = Some(next);
+        let mut last_receipts = HashMap::new();
+        for (node, day) in next.keys() {
+            let last = last_receipts.entry(node.clone()).or_insert(*day);
+            *last = (*day).max(*last);
+        }
+        self.last = Some(LastPlan {
+            receipts: next,
+            until,
+            last_receipts,
+        });
         Ok(())
     }
 }
@@ -493,10 +528,11 @@ impl TrialRecords<'_> {
             })
         });
         let open = self.waits.open.iter().filter_map(|(waiting, wait)| {
-            let Waiting::Job(id) = waiting else {
-                return None;
+            let source = match waiting {
+                Waiting::Job(id) => &self.waits.jobs.get(id)?.item_source_id,
+                Waiting::Lot(id) => self.waits.lots.get(id)?,
+                Waiting::Transfer(_) | Waiting::Sale(_) => return None,
             };
-            let source = &self.waits.jobs.get(id)?.item_source_id;
             let (station, operation) = wait.station.as_ref()?;
             let ready = wait.reason == WaitReason::Station;
             ready.then_some((source, *operation, station, (wait.since, self.end_at)))
@@ -553,6 +589,11 @@ impl TrialRecords<'_> {
         let mut next = line.steps.last().and_then(|step| match step.order {
             // The next operation can still wait for its station.
             SupplyKey::Job(id) => self.last_work(id, times, &mut centers),
+            // The step of the lot has its work center already.
+            SupplyKey::Planned(id) => {
+                let wait = self.waits.open.get(&Waiting::Lot(id))?;
+                times.holder(&wait.station.as_ref()?.0, wait.since, self.end_at)
+            }
             order => self.work_before(order),
         });
         let mut known = BTreeSet::new();
@@ -582,13 +623,16 @@ impl TrialRecords<'_> {
     }
 
     fn station_of(&self, order: SupplyKey, operation: usize) -> Option<&sched_core::ExtKey> {
-        let SupplyKey::Job(id) = order else {
-            return None;
-        };
-        let mut rows = self.waits.jobs.get(&id)?.operations.iter();
-        let started = rows.find(|row| row.operation == operation);
-        let waiting = || Some(&self.waits.open.get(&Waiting::Job(id))?.station.as_ref()?.0);
-        started.map_or_else(waiting, |row| row.station.as_ref())
+        let waiting = |key| Some(&self.waits.open.get(&key)?.station.as_ref()?.0);
+        match order {
+            SupplyKey::Job(id) => {
+                let mut rows = self.waits.jobs.get(&id)?.operations.iter();
+                let started = rows.find(|row| row.operation == operation);
+                started.map_or_else(|| waiting(Waiting::Job(id)), |row| row.station.as_ref())
+            }
+            SupplyKey::Planned(id) => waiting(Waiting::Lot(id)),
+            SupplyKey::Transfer(_) | SupplyKey::Purchase(_) => None,
+        }
     }
 
     /// Returns the last operation of a job, or the job before its next operation at the station.
@@ -828,7 +872,7 @@ impl CheckSums {
                 condition_number,
                 item_id: place.node.item_id.clone(),
                 site_location_id: place.node.site_location_id.clone(),
-                made: place.group != ItemGroup::Purchased,
+                made: place.made,
                 standard_cost: place.standard,
                 stock_qty: round_stored(per(sum.stock, trials.into())?),
                 untouched_qty: sum.lowest.last().copied().unwrap_or_default(),

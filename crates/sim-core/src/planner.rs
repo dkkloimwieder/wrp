@@ -220,6 +220,10 @@ impl<W: PlanWatch> Planner for PolicyPlanner<'_, W> {
         self.schedule_with(date, now, world, Times::Exact)
     }
 
+    fn shows_until(&self, date: NaiveDate) -> Option<NaiveDate> {
+        self.input.shows_until(date)
+    }
+
     fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
         self.shop.part_use(source, path)
     }
