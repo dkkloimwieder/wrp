@@ -248,6 +248,7 @@ const RUN: &[Field] = &[
     optional("warm_up_days", Shape::Whole(0, DAYS)),
     optional("days", Shape::Whole(1, DAYS)),
     optional("max_extra_days", Shape::Whole(0, DAYS)),
+    optional("holding_cost_pct", Shape::Decimal),
     optional("trials", Shape::Whole(1, DAYS)),
     optional("seed", Shape::Whole(0, EXACT)),
     optional("threads", Shape::Whole(1, DAYS)),
@@ -715,14 +716,16 @@ pub(crate) async fn complete(
 ) -> Result<Prepared, Error> {
     // Not every caller gets its settings from parse_settings.
     settings.run.validate(processors())?;
-    let (timezone, plan_capacity, limit, buffer, combine_days): (
+    let (timezone, plan_capacity, limit, buffer, combine_days, holding_cost_pct): (
         String,
         bool,
         Decimal,
         i32,
         Option<i32>,
+        Decimal,
     ) = sqlx::query_as(
-        "SELECT timezone, plan_capacity, capacity_limit_pct, capacity_buffer_days, combine_days
+        "SELECT timezone, plan_capacity, capacity_limit_pct, capacity_buffer_days, combine_days,
+                holding_cost_pct
          FROM system_setting WHERE singleton_key",
     )
     .fetch_one(db)
@@ -744,6 +747,8 @@ pub(crate) async fn complete(
         run.warm_up_days = 0;
     }
     run.threads.get_or_insert_with(processors);
+    run.holding_cost_pct
+        .get_or_insert(holding_cost_pct.normalize());
     run.stock_from = Some(run.effective_stock_from());
     for policy in &mut run.policies {
         // The omitted release window depends on vary, so expand fills it.

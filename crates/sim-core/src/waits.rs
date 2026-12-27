@@ -13,7 +13,7 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use mrp_core::{ExtKey, OrderType, PlannedOrderId, PoolNodeKey, ReqId};
 use rust_decimal::Decimal;
-use sched_core::SchedTime;
+use sched_core::{SchedTime, TimeInterval};
 
 use crate::SimError;
 use crate::assign::Need;
@@ -74,6 +74,8 @@ pub struct OperationRecord {
     pub units: Decimal,
     /// Seconds of run without random events.
     pub normal_s: u64,
+    /// Real seconds of setup.
+    pub setup_s: u64,
 }
 
 impl OperationRecord {
@@ -176,6 +178,10 @@ pub struct OpenWait {
     pub part: Option<Arc<PoolNodeKey>>,
     /// The order that should bring its last units. Absent if no order does.
     pub order: Option<SupplyKey>,
+    /// Start of the wait. All other conditions are true from here on.
+    pub since: SchedTime,
+    /// Scheduled station of the next operation, with the position of the operation.
+    pub station: Option<(sched_core::ExtKey, usize)>,
 }
 
 /// Usable units of one order.
@@ -205,6 +211,8 @@ pub struct Waits {
     pub sales: BTreeMap<SaleId, Goods>,
     /// Work that waits at the end.
     pub open: BTreeMap<Waiting, OpenWait>,
+    /// Stops of the stations until the end of each repair.
+    pub stops: Vec<(sched_core::ExtKey, TimeInterval)>,
     // Oldest units first.
     layers: BTreeMap<Arc<PoolNodeKey>, Vec<Layer>>,
     // Needs of the present plan by rank. Built when the first need of a plan asks for its place.

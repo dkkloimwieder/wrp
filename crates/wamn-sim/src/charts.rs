@@ -10,6 +10,7 @@ use sim_core::charts::{
     CenterRow, Charts, DayRow, LineResult, LineRow, SiteDayRow, StockRow, VendorRow,
 };
 use sim_core::ids::SupplyKey;
+use sim_core::item_check::CenterWeekRow;
 use sim_core::late_days::{
     LateKey, LateLineRow, LateReasonRow, LateStep, ReasonDays, days as late_days,
 };
@@ -240,6 +241,13 @@ pub(crate) fn check_ids(charts: &Charts) -> Result<(), Error> {
     for row in &charts.vendors {
         check_id("vendor_id", &row.vendor_id.0)?;
     }
+    for row in &charts.item_checks {
+        check_id("item_id", &row.item_id.0)?;
+        check_id("site_location_id", &row.site_location_id.0)?;
+    }
+    for row in &charts.center_weeks {
+        check_id("work_center_id", &row.work_center_id.0)?;
+    }
     for row in &charts.item_stock {
         check_id("item_id", &row.item_id.0)?;
         check_id("site_location_id", &row.site_location_id.0)?;
@@ -260,6 +268,8 @@ pub(crate) async fn insert(
         lines,
         item_stock,
         centers,
+        item_checks,
+        center_weeks,
         late_reasons,
         late_lines,
         vendors,
@@ -288,6 +298,13 @@ pub(crate) async fn insert(
     let sql = "INSERT INTO sim_vendor_result
                SELECT * FROM jsonb_populate_recordset(NULL::sim_vendor_result, $1::text::jsonb)";
     insert_rows(db, run, sql, vendors, values, |row| row).await?;
+    let sql = "INSERT INTO sim_item_check
+               SELECT * FROM jsonb_populate_recordset(NULL::sim_item_check, $1::text::jsonb)";
+    insert_rows(db, run, sql, item_checks, |_| 1, |row| row).await?;
+    let values = |row: &CenterWeekRow| row.waiting_seconds.len() * 2;
+    let sql = "INSERT INTO sim_center_week
+               SELECT * FROM jsonb_populate_recordset(NULL::sim_center_week, $1::text::jsonb)";
+    insert_rows(db, run, sql, center_weeks, values, |row| row).await?;
     let sql = "INSERT INTO sim_late_reason
                SELECT * FROM jsonb_populate_recordset(NULL::sim_late_reason, $1::text::jsonb)";
     insert_rows(db, run, sql, &reasons(late_reasons), |_| 1, |row| row).await?;

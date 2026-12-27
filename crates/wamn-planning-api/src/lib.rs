@@ -65,6 +65,7 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
         )
         .route("/api/clear", post(clear::post))
         .route("/api/setting/capacity", put(actions::capacity))
+        .route("/api/setting/holding-cost", put(actions::holding_cost))
         .route("/api/setting/timezone", put(timezone))
         .route(
             "/api/demand-forecast.csv",
@@ -156,6 +157,14 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
         .route(
             "/api/simulation/{id}/metric/distribution",
             get(simulation::metric::distribution),
+        )
+        .route(
+            "/api/simulation/{id}/item-check",
+            get(simulation::item_check::items),
+        )
+        .route(
+            "/api/simulation/{id}/center-check",
+            get(simulation::item_check::centers),
         )
         .route("/api/simulation/table/{table}", get(read::simulation_table))
         .route("/api/demo/catalog", get(demo_catalog::get))

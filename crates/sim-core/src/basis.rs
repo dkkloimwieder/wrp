@@ -577,6 +577,24 @@ impl CostBasis {
         Some(&self.work_centers[rates.work_center].id)
     }
 
+    /// Returns the position of the work center of an operation of a make source.
+    pub(crate) fn center_position(&self, source: &ExtKey, operation: usize) -> Option<usize> {
+        let make = self.sources.get(source)?.make.as_ref()?;
+        make.operations.get(operation).map(|row| row.work_center)
+    }
+
+    /// Returns the cost of one hour of an operation, zero for an unknown one.
+    pub(crate) fn rate_of(&self, source: &ExtKey, operation: usize) -> Decimal {
+        let make = self.sources.get(source).and_then(|row| row.make.as_ref());
+        let rates = make.and_then(|make| make.operations.get(operation));
+        rates.map_or(Decimal::ZERO, |rates| rates.labor + rates.overhead)
+    }
+
+    /// Returns the sorted open intervals of a station.
+    pub(crate) fn open_of(&self, station: &sched_core::ExtKey) -> &[TimeInterval] {
+        self.stations.get(station).map_or(&[], |row| &row.open)
+    }
+
     /// Returns the positions of the work centers that use a station.
     pub(crate) fn centers_of(&self, station: &sched_core::ExtKey) -> &[usize] {
         self.stations.get(station).map_or(&[], |row| &row.centers)

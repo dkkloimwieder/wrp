@@ -16,6 +16,9 @@ mod openapi;
 use anyhow::{Context, Result, ensure};
 use matrix::{matrix_result, matrix_run};
 use serde_json::{Value, json};
+use sim_core::charts::CenterRow;
+use sim_core::item_check::{CenterWeekRow, ItemCheckRow};
+use sim_core::late_days::{LateKey, LateReason, LateReasonRow};
 use sqlx::PgPool;
 
 const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/openapi.json");
@@ -217,6 +220,8 @@ impl Api {
             _ if path.starts_with("/api/simulation/") && path.contains("/metric") => {
                 "/api/simulation/{id}/metric"
             }
+            _ if path.contains("/item-check") => "/api/simulation/{id}/item-check",
+            _ if path.contains("/center-check") => "/api/simulation/{id}/center-check",
             _ if path.starts_with("/api/simulation/") => "/api/simulation/{id}",
             _ => path,
         };
@@ -1142,5 +1147,174 @@ async fn generated_orders_match_the_document(pool: PgPool) -> factory::TestResul
     let detail = api.get(&format!("/api/simulation/{id}")).await?;
     assert_eq!(detail["settings"]["generated_orders"]["peak_day"], 7);
     api.get("/api/simulation").await?;
+    Ok(())
+}
+
+/// A run of two trials with 30 days, one item with orders and one work center with a wait.
+async fn checked_run(pool: &PgPool, keys: fake::Keys) -> Result<uuid::Uuid> {
+    let key = |id: uuid::Uuid| mrp_core::ExtKey(id.to_string());
+    let number = |value: i64| rust_decimal::Decimal::from(value);
+    let mut found = fake::result(keys);
+    found.charts.item_checks.push(ItemCheckRow {
+        policy_number: 1,
+        condition_number: 1,
+        item_id: key(keys.item),
+        site_location_id: key(keys.site),
+        made: true,
+        standard_cost: number(500),
+        stock_qty: number(73),
+        untouched_qty: number(2),
+        waiting_days: 5,
+        orders: 10,
+        order_qty: number(50),
+        setup_seconds: 36_000,
+        setup_cost: number(300),
+        late_deliveries: 0,
+        delaying_deliveries: 0,
+        planned_qty: number(150),
+        changed_qty: number(210),
+    });
+    let late = |reason, node: bool| LateReasonRow {
+        policy_number: 1,
+        condition_number: 1,
+        key: LateKey {
+            reason,
+            item_id: node.then(|| key(keys.item)),
+            site_location_id: node.then(|| key(keys.site)),
+            vendor_id: None,
+            origin_site_location_id: None,
+            work_center_id: (!node).then(|| key(keys.work_center)),
+        },
+        late_days: number(3),
+        late_lines: 2,
+        trials: 1,
+    };
+    found.charts.late_reasons = vec![
+        late(LateReason::StartedTooLate, true),
+        late(LateReason::StationWait, false),
+    ];
+    // Two weeks with ten open hours. The first trial works for 5 and 8 hours of them.
+    let hours = |values: [u64; 4]| values.map(|hours| hours * 3_600).to_vec();
+    let monday = chrono::NaiveDate::from_ymd_opt(2026, 1, 5).context("date")?;
+    let mut open = vec![0; 8];
+    (open[0], open[7]) = (36_000, 36_000);
+    let mut run_seconds = vec![0; 16];
+    run_seconds[0] = 5 * 3_600;
+    run_seconds[1] = 9 * 3_600;
+    run_seconds[14] = 8 * 3_600;
+    found.charts.centers.push(CenterRow {
+        policy_number: 1,
+        condition_number: 1,
+        work_center_id: key(keys.work_center),
+        first_day: monday,
+        open_seconds: open,
+        setup_seconds: vec![0; 16],
+        run_seconds,
+        standard_seconds: vec![number(0); 16],
+        stop_seconds: vec![0; 16],
+        stop_once_seconds: vec![0; 16],
+    });
+    found.charts.center_weeks.push(CenterWeekRow {
+        policy_number: 1,
+        condition_number: 1,
+        work_center_id: key(keys.work_center),
+        week: monday,
+        waiting_seconds: hours([10, 4, 0, 0])[..2].to_vec(),
+        stop_open_seconds: hours([1, 0, 0, 0])[..2].to_vec(),
+    });
+    let mut new = fake::new_run();
+    new.settings["trials"] = json!(2);
+    new.settings["days"] = json!(30);
+    new.settings["holding_cost_pct"] = json!("20");
+    let mut run = wamn_sim::admit(pool, &new).await?;
+    run.finish(&found, wamn_sim::Counters::default()).await?;
+    Ok(run.run_id())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn items_and_work_centers_to_check_match_the_document(pool: PgPool) -> fake::TestResult {
+    let api = Api {
+        pool,
+        doc: serde_json::from_str(&std::fs::read_to_string(FILE)?)?,
+    };
+    let keys = fake::keys(&api.pool).await?;
+    let run = checked_run(&api.pool, keys).await?;
+    let path = format!("/api/simulation/{run}/item-check");
+    let answer = api.get(&path).await?;
+    assert_eq!(
+        (&answer["recorded"], &answer["total"]),
+        (&json!(true), &json!(1))
+    );
+    let row = &answer["rows"][0];
+    assert_eq!(row["item"], "test-gear");
+    // The setup of a lot costs 30. Half a lot costs 4.11 in the 6 days until the next lot.
+    assert_eq!(
+        row["problems"],
+        json!([
+            "too_little_stock",
+            "too_much_stock",
+            "lot_size",
+            "unstable_plan"
+        ])
+    );
+    assert_eq!(row["main_problem"], "too_little_stock");
+    let value = |name: &str| row["values"][name].clone();
+    assert_eq!(value("late_days"), "1.5");
+    assert_eq!(value("stock_value"), "36500");
+    // 36,500 * 20 percent * 30 / 365.
+    assert_eq!(value("holding_cost"), "600");
+    assert_eq!(value("untouched_value"), "1000");
+    assert_eq!(value("waiting_days"), "2.5");
+    assert_eq!(
+        (value("orders"), value("average_order_qty")),
+        (json!("5"), json!("5"))
+    );
+    assert_eq!(
+        (value("setup_hours"), value("plan_change_pct")),
+        (json!("5"), json!("140"))
+    );
+    assert_eq!(row["reasons"][0]["reason"], "started_too_late");
+    let none = api
+        .get(&format!("{path}?problem=supply_risk&all=true"))
+        .await?;
+    assert_eq!(none["total"], 0);
+    api.call("GET", &format!("{path}?policy=9"), "", 404)
+        .await?;
+    api.call("GET", &format!("{path}?problem=other"), "", 400)
+        .await?;
+    api.call("GET", &format!("{path}?item=gear"), "", 400)
+        .await?;
+
+    let answer = api
+        .get(&format!("/api/simulation/{run}/center-check"))
+        .await?;
+    let center = &answer["work_centers"][0];
+    assert_eq!(
+        (&center["bottleneck"], &center["waiting_hours"]),
+        (&json!(true), &json!("7"))
+    );
+    let weeks = answer["weeks"].as_array().context("weeks")?;
+    assert_eq!(weeks.len(), 2);
+    assert_eq!(weeks[0]["week"], "2026-01-05");
+    assert_eq!(weeks[0]["load_pct"], json!({"mean": "70", "p90": "90"}));
+    assert_eq!(weeks[0]["waiting_hours"], json!({"mean": "7", "p90": "10"}));
+    assert_eq!(
+        weeks[0]["stop_open_hours"],
+        json!({"mean": "0.5", "p90": "1"})
+    );
+    // A week without a wait has no row and then really no wait.
+    assert_eq!(weeks[1]["waiting_hours"], json!({"mean": "0", "p90": "0"}));
+    assert_eq!(weeks[1]["load_pct"], json!({"mean": "40", "p90": "80"}));
+
+    let setting = "/api/setting/holding-cost";
+    api.call("PUT", setting, r#"{"holding_cost_pct":"12.50"}"#, 200)
+        .await?;
+    let list = api.get("/api/simulation/setting").await?;
+    assert_eq!(list["holding_cost_pct"], "12.5");
+    assert_eq!(list["problems"][1]["limit"], 25);
+    for wrong in ["1001", "-1", "x"] {
+        let body = json!({"holding_cost_pct": wrong}).to_string();
+        api.call("PUT", setting, &body, 422).await?;
+    }
     Ok(())
 }

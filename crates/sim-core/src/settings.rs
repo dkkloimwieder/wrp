@@ -88,6 +88,15 @@ pub struct RunSettings {
     /// the last counted day.
     #[serde(default = "default_extra_days")]
     pub max_extra_days: u32,
+    /// Holding cost of one year in percent of the stock value. Absent means the system setting.
+    ///
+    /// No decision reads it.
+    #[serde(
+        default,
+        with = "rust_decimal::serde::str_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub holding_cost_pct: Option<Decimal>,
     /// Repetitions of each policy with other random events.
     #[serde(default = "one")]
     pub trials: u32,
@@ -496,6 +505,7 @@ impl RunSettings {
             warm_up_days: 0,
             days: DEFAULT_DAYS,
             max_extra_days: default_extra_days(),
+            holding_cost_pct: None,
             trials: 1,
             seed: 0,
             threads: None,
@@ -537,6 +547,13 @@ impl RunSettings {
             self.max_extra_days <= MAX_EXTRA_DAYS,
             "max_extra_days",
             format!("must be at most {MAX_EXTRA_DAYS}"),
+        );
+        faults.check(
+            self.holding_cost_pct.is_none_or(|pct| {
+                (Decimal::ZERO..=Decimal::ONE_THOUSAND).contains(&pct) && pct.scale() <= 6
+            }),
+            "holding_cost_pct",
+            "must be from 0 to 1000 with at most 6 decimal places",
         );
         faults.check(
             (1..=MAX_TRIALS).contains(&self.trials),

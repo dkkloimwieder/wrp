@@ -264,6 +264,8 @@ fn check(result: &SimulationResult) {
         item_stock,
         centers,
         late_reasons,
+        item_checks: _,
+        center_weeks: _,
         late_lines,
         vendors,
     } = &result.charts;
@@ -544,6 +546,18 @@ fn every_condition_has_its_own_rows() {
         charts
             .late_lines
             .retain(|row| row.condition_number == number);
+        charts
+            .item_checks
+            .retain(|row| row.condition_number == number);
+        for row in &mut charts.item_checks {
+            row.condition_number = 1;
+        }
+        charts
+            .center_weeks
+            .retain(|row| row.condition_number == number);
+        for row in &mut charts.center_weeks {
+            row.condition_number = 1;
+        }
         for row in &mut charts.late_reasons {
             row.condition_number = 1;
         }

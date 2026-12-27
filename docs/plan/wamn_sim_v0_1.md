@@ -1036,7 +1036,41 @@ Each run has one row for each policy, condition and vendor with a purchase sourc
 
 Example: 100 units cost 10.50 for each, and the lowest valid price is 9.80. The price difference is 70.
 The stock of an item at a site that gets it by transfer belongs to no vendor.
-The holding cost of this stock and the late days that a vendor caused are later steps.
+The late days that a vendor caused are in `sim_late_reason`. The holding cost of this stock is a later step.
+
+### Items and work centers to check
+
+`GET /api/simulation/{id}/item-check` shows one policy in one condition. The run stores only numbers that nobody can calculate later. The money, the percents and the problems come from them at each read.
+
+| Value of an item at a site | Definition |
+| --- | --- |
+| Holding cost | Average stock value * `holding_cost_pct` / 100 * counted days / 365 |
+| Untouched stock | The lowest stock of the counted days in each trial, then the value at 10 percent of the trials |
+| Waiting days | Dates on which an operation, a transfer or a sale waited for the item. Each date counts once. Of several missing parts, the last one counts. |
+| Orders | Purchases, work orders and transfers that became real on a counted day |
+| Late deliveries | Purchases and transfers with a first promised date on a counted day that came later. They delayed a sale if they have late days of it. |
+| Plan change | For each plan after the first one: the units with a receipt in the next 28 days that changed since the plan before, divided by the units of that plan. A real order counts with the date and the units of its plan, so an order that becomes real is no change. |
+
+`holding_cost_pct` is a system setting with the default 20, a placeholder of the owner. A run can replace it. It changes no decision.
+Example: a stock value of 10,000 for 90 days at 20 percent costs 493.150685.
+
+| Problem | Rule |
+| --- | --- |
+| `too_little_stock` | The item caused late days as `started_too_late` or as a late delivery |
+| `supply_risk` | At least 25 percent of its late deliveries delayed a sale |
+| `too_much_stock` | The untouched stock has a value above 0 |
+| `lot_size` | A site makes the item, and the setup cost of a lot and the holding cost of half a lot until the next lot differ by more than a factor of 4 |
+| `unstable_plan` | The plan change is above 50 percent |
+| `not_enough_data` | Fewer than 10 orders over all trials. Then only `too_much_stock` is possible. |
+
+The limits are in `sim-core/src/problems.rs`, and `GET /api/simulation/setting` returns them. The list starts with the most late days, then the highest value of the untouched stock.
+Do not compare the plan change of policies with different `replan_days`.
+
+`GET /api/simulation/{id}/center-check` shows each work center by calendar week: load, open hours, stop hours in open hours and waiting hours, as mean and at 90 percent of the trials.
+
+- Waiting hours: open hours in which released work with all parts and a finished previous operation waited while its station was busy or stopped. Each waiting operation counts, so the sum can be above the open hours. A wait for a planned start at an idle station does not count.
+- A work center is a bottleneck if it caused late days and ready work waited for it. A high load alone is no bottleneck.
+- The answer of a run from before these values has `recorded` false. The missing values are not zero.
 
 ### Metrics
 
@@ -1131,6 +1165,8 @@ Example: 95 lines on time and 5 late is better than 90 on time and 10 not shippe
 | `sim_item_daily` | One for each policy, condition, item and site: first counted day, seconds of each day, standard cost of one unit, and units * seconds and seconds without a unit as arrays. The arrays have all trials of the first day, then those of the second day |
 | `sim_center_daily` | One for each policy, condition and work center: first counted day, open seconds of each day, and arrays of all days and trials as in `sim_item_daily` with the seconds of setup, run, planned run and stops |
 | `sim_late_reason` | One for each policy, condition, reason and place: late days, late lines and trials, as sums over all trials |
+| `sim_item_check` | One for each policy, condition, item and site with stock, an order or a wait: the values of [the items to check](#items-and-work-centers-to-check) |
+| `sim_center_week` | One for each policy, condition, work center and week with a wait or a stop: waiting seconds and stopped open seconds as arrays of the trials |
 | `sim_late_line` | One for each policy, condition and sales line that was late or open in a trial: worst trial, late days, time of the shipment, steps and rest |
 | `sim_vendor_result` | One for each policy, condition and vendor: sold items, and arrays of the trials with the purchases, the deliveries, those on time, the sum of the days late, the value, the price difference and the stock value |
 | `sim_item_stock` | Only for runs from before `sim_item_daily`: average units of some items for each week |

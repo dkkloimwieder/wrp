@@ -2,6 +2,7 @@
 
 mod calls;
 mod clear;
+mod item_check;
 mod metric;
 #[path = "../../src/readable.rs"]
 mod readable;

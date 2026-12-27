@@ -101,6 +101,8 @@ async fn results(pool: &PgPool, run: Uuid) -> TestResult<BTreeMap<&'static str, 
         "sim_center_daily",
         "sim_late_reason",
         "sim_late_line",
+        "sim_item_check",
+        "sim_center_week",
         "sim_vendor_result",
     ] {
         let rows: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(format!(
