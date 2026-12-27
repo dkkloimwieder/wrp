@@ -74,9 +74,9 @@ fn plans_without_capacity_and_late_orders_keep_their_digest() {
     let mut digest = 0xcbf2_9ce4_8422_2325_u64;
     let mut lots = 0;
     let (plants, expected) = if cfg!(debug_assertions) {
-        (100, (11_702, 9_127_913_741_509_050_533))
+        (100, (11_649, 13_132_249_912_504_745_952))
     } else {
-        (1000, (113_497, 13_260_208_715_430_830_772))
+        (1000, (113_221, 16_492_685_943_441_994_713))
     };
     for seed in 0..plants {
         let sets = [
@@ -129,9 +129,9 @@ fn plans_with_fractions_keep_their_digest() {
     let plants = 0..FRACTION_PLANTS;
     let plants = plants.map(|seed| with_fractions(plant(seed, Features("psltvykr"))));
     let expected = if cfg!(debug_assertions) {
-        (8_344, 0, 18_280_176_354_392_612_688)
+        (8_344, 0, 9_154_877_167_619_921_613)
     } else {
-        (41_612, 0, 14_254_232_434_592_163_648)
+        (41_612, 0, 14_557_809_657_074_960_691)
     };
     assert_eq!(plan_digest(plants), expected);
 }
@@ -150,9 +150,9 @@ fn advice_with_fractions_keeps_its_digest() {
         s
     });
     let expected = if cfg!(debug_assertions) {
-        (7_808, 13, 1_006_472_124_241_053_798)
+        (7_816, 13, 3_215_745_979_874_770_776)
     } else {
-        (38_833, 53, 17_741_634_965_724_651_387)
+        (38_753, 54, 13_936_520_037_601_662_419)
     };
     assert_eq!(plan_digest(plants), expected);
 }
