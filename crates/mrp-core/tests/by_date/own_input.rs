@@ -160,3 +160,38 @@ fn no_job_of_a_random_plant_covers_its_own_input() {
     }
     assert!(rework > 300, "{rework}");
 }
+
+#[test]
+fn row_328_rework_jobs_need_independent_inputs() {
+    for count in [2, 3] {
+        let mut b = SnapshotBuilder::default();
+        let x = b.item("X");
+        b.buy(&x, 10);
+        for _ in 0..count {
+            let job = b.work_order(&x, 5, 0, 2, Some(1));
+            b.work_order_input(&job, &x, 5, 0);
+        }
+        b.sale(&x, 5 * count, 3);
+        let mut s = b.build();
+        for capacity in [None, Some(CapacityInput::default())] {
+            s.capacity = capacity;
+            let result = plan(&s).unwrap();
+            let bought: Decimal = result
+                .peggings
+                .iter()
+                .filter(|peg| {
+                    matches!(peg.supply, SupplyRef::Planned(_))
+                        && need(&result, peg).need_date == day(0)
+                })
+                .map(|peg| peg.pegged_qty)
+                .sum();
+            assert_eq!(bought, Decimal::from(5 * count));
+            let total: Decimal = result.planned_orders.iter().map(|lot| lot.quantity).sum();
+            assert_eq!(total, bought, "the sale uses the job outputs");
+            assert_eq!(
+                result.actions_by_type(ActionType::DependencyCycle).count(),
+                0
+            );
+        }
+    }
+}

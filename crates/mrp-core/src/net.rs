@@ -636,7 +636,8 @@ impl<'a> PlanState<'a> {
             if let Some(output) = state::output_of_user(row)
                 && pool.supplies.contains_key(&output)
             {
-                pool.own_inputs.insert(id, output);
+                pool.own_inputs.insert(id);
+                pool.rework_outputs.insert(output);
             }
         }
         let requirements = 0..self.result.requirements.len();

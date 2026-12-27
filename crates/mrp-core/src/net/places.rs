@@ -130,7 +130,7 @@ fn assign_again(plan: &mut PlanState<'_>, pool: &mut PoolState<'_>) -> Result<()
         .collect();
     let mut pegs = Vec::with_capacity(result.peggings.len());
     for peg in std::mem::take(&mut result.peggings) {
-        let fixed = pool.own_inputs.contains_key(&peg.requirement_id);
+        let fixed = pool.own_inputs.contains(&peg.requirement_id);
         if peg.pegging_type == PeggingType::Hard || fixed {
             pegs.push(peg);
             continue;
@@ -406,7 +406,7 @@ pub(super) fn prefer_receipts(
         key => pool.supplies[key].expected_date(),
     };
     let soft = |peg: &Pegging| {
-        peg.pegging_type == PeggingType::Soft && !pool.own_inputs.contains_key(&peg.requirement_id)
+        peg.pegging_type == PeggingType::Soft && !pool.own_inputs.contains(&peg.requirement_id)
     };
     let pegs = &mut plan.result.peggings;
     let late: Vec<_> = (0..pegs.len())

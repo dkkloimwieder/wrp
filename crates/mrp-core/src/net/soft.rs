@@ -843,7 +843,7 @@ impl Need<'_> {
         };
         let day = self.requirement.need_date;
         let mut attainable_day = None;
-        let own_output = pool.own_inputs.get(&self.requirement.id);
+        let rework = pool.own_inputs.contains(&self.requirement.id);
         while self.open > Decimal::ZERO {
             let Some(key) = queue.get(*index) else { break };
             let Some(balance) = pool.supplies.get_mut(key) else {
@@ -856,9 +856,11 @@ impl Need<'_> {
                 queue.remove(*index);
                 continue;
             }
-            let is_own =
-                own_output.is_some_and(|output| output == pool.free_parts.get(key).unwrap_or(key));
-            if is_own || balance.is_refill(self.refills_before) {
+            let circular = rework
+                && pool
+                    .rework_outputs
+                    .contains(pool.free_parts.get(key).unwrap_or(key));
+            if circular || balance.is_refill(self.refills_before) {
                 *index += 1;
                 continue;
             }

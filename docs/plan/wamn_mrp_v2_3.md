@@ -2153,6 +2153,7 @@ The rest has two known reasons. The check of the safety stock can plan a refill 
 | 325. In row 300, the PO has 5 motors. A firm purchase of 8 on D5 is late for a sale on D3, and motors take 6 days to buy. `a_firm_purchase_for_a_sale_that_did_not_move_has_no_message` | Give no message for the firm purchase. |
 | 326. Hours moved a job for 80 pumps from D12 to D2. 40 frames are in stock, and an open job makes 40 for D9. Repeat with 16 pumps. `stock_for_a_part_of_the_job_gives_no_second_order` | Plan no new frames. Recommend `reschedule_in` for the frame job. |
 | 327. Two sales need 8 frames each on D0, and an open job makes 16 for D2. Hours moved a pump job from D21 to D20, and its frames come on D21. `needs_of_one_day_leave_the_job_its_order` | Plan no new frames and cancel no job. |
+| 328. Two jobs each use 5 X on D0 and make 5 X on D2. A sale needs 10 X on D3. No stock. Buying takes 10 days. Repeat with three jobs and a sale of 15. `row_328_rework_jobs_need_independent_inputs` | Buy 5 X for each input. Use the job outputs for the sale. Report no dependency cycle. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the

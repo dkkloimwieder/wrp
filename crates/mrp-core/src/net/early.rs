@@ -424,9 +424,11 @@ pub(super) fn settle(
         .collect();
     needs.sort_unstable();
     for (_, id, mut open) in needs {
-        let own_output = pool.own_inputs.get(&id);
+        let rework = pool.own_inputs.contains(&id);
         while !open.is_zero() {
-            let next = supplies.iter().position(|(key, _)| own_output != Some(key));
+            let next = supplies
+                .iter()
+                .position(|(key, _)| !rework || !pool.rework_outputs.contains(key));
             let Some((i, (key, quantity))) = next.and_then(|i| Some((i, supplies.get_mut(i)?)))
             else {
                 // The needs of an item without new lots can lose their units.
@@ -504,10 +506,7 @@ fn drop_rows(plan: &mut PlanState<'_>, pool: &mut PoolState<'_>, first_action: u
         .filter_map(|(id, quantity)| Some((known(&id)?, quantity)))
         .collect();
     let own = std::mem::take(&mut pool.own_inputs);
-    pool.own_inputs = own
-        .into_iter()
-        .filter_map(|(id, output)| Some((known(&id)?, output)))
-        .collect();
+    pool.own_inputs = own.into_iter().filter_map(|id| known(&id)).collect();
     let real = std::mem::take(&mut pool.real_rows);
     pool.real_rows = real
         .into_iter()

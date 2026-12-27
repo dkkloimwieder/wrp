@@ -201,11 +201,10 @@ pub(super) struct PoolState<'a> {
     pub(super) real_units: Vec<(NaiveDate, Decimal)>,
     /// Free stock before the units of early goods moved to their plan dates.
     pub(super) early_stock: Option<Decimal>,
-    /// Inputs of open orders that make this same item, as in rework, with the order.
-    ///
-    /// An order never covers its own input. So only [super::soft] chooses the supplies of
-    /// these needs, and no later step exchanges them.
-    pub(super) own_inputs: BTreeMap<ReqId, SupplyRef>,
+    /// Rework inputs keep their pegs through later exchanges.
+    pub(super) own_inputs: BTreeSet<ReqId>,
+    /// No rework input can use these outputs, or jobs could depend on each other.
+    pub(super) rework_outputs: BTreeSet<SupplyRef>,
 }
 
 /// Group of lots that an earlier plan formed and that has a real order.
