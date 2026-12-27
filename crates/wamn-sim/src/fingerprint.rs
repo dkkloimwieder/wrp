@@ -205,24 +205,10 @@ pub(crate) async fn fingerprint(
             } else { "" };
             format!("SELECT md5('{table}' || t::text) COLLATE \"C\" AS row FROM {table} t{filter}")
         });
-        let mut rows = rows.collect::<Vec<_>>().join(" UNION ALL ");
-        if *part == "catalog" {
-            rows.push_str(" UNION ALL SELECT md5('supply_links' || $1::text) COLLATE \"C\"");
-        }
+        let rows = rows.collect::<Vec<_>>().join(" UNION ALL ");
         let query = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT md5(coalesce(string_agg(row, '' ORDER BY row), '')) FROM ({rows}) r"
         )));
-        let query = if *part == "catalog" {
-            let links = data
-                .settings
-                .policies
-                .iter()
-                .map(|p| p.supply_links.code())
-                .collect::<Vec<_>>();
-            query.bind(links.join(","))
-        } else {
-            query
-        };
         let checksum: String = query.fetch_one(&mut *db).await?;
         parts.insert((*part).to_owned(), checksum.into());
     }
