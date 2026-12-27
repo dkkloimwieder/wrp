@@ -22,7 +22,6 @@ pub mod graph;
 mod history;
 pub mod horizon;
 mod ids;
-mod joins;
 pub mod lot_sizing;
 mod net;
 mod pages;
@@ -97,45 +96,32 @@ pub fn plan(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
 /// # Errors
 /// Returns the same errors as [plan].
 pub fn plan_compact(snapshot: &PlanningSnapshot) -> Result<CompactPlanningResult<'_>, PlanError> {
-    plan_stages::<false>(snapshot, |_| {})
+    plan_stages(snapshot, |_| {})
 }
 
-fn plan_stages<const RECORD: bool>(
+fn plan_stages(
     snapshot: &PlanningSnapshot,
     mut finished: impl FnMut(&str),
 ) -> Result<CompactPlanningResult<'_>, PlanError> {
     // Section 6.2 steps 1–2 validate and build the calendar index and sourcing graph.
     let (calendars, graph) = validate::prepare(snapshot)?;
     finished("prepare");
-    let mut pass = |separate: &std::collections::BTreeSet<PoolNodeKey>| -> Result<_, PlanError> {
-        // Steps 3–4 group by pool and net each node in graph order.
-        let (mut result, mut inputs) = net::run::<RECORD>(snapshot, &graph, &calendars, separate)?;
-        finished("net");
-
-        // With capacity, each lot now gets its hours and its real dates.
-        capacity::by_date::run(snapshot, &calendars, &mut inputs, &mut result)?;
-        finished("hours");
-        if snapshot.history.is_some() {
-            let dates = result
-                .planned_orders
-                .iter()
-                .map(|order| order.available_date);
-            result.lot_origins = Some(history::lot_origins(&inputs.lots, dates));
-        }
-        // Steps 5–6 propagate delays, reconcile coverage and check conservation.
-        propagate::run(snapshot, &calendars, inputs, &mut result)?;
-        finished("propagate");
-        Ok(result)
-    };
-    let first = pass(&Default::default())?;
-    let separate = joins::nodes(snapshot, &first);
-    if !separate.is_empty() {
-        match pass(&separate) {
-            Ok(second) if joins::score(&second) < joins::score(&first) => return Ok(second),
-            Ok(_) => {}
-            Err(e) if e.is_plan_row_limit_exceeded() || e.is_lot_limit_exceeded() => {}
-            Err(e) => return Err(e),
-        }
+    // Steps 3–4 group by pool and net each node in graph order.
+    let (mut result, mut inputs) = net::run(snapshot, &graph, &calendars)?;
+    finished("net");
+    drop(graph);
+    // With capacity, each lot now gets its hours and its real dates.
+    capacity::by_date::run(snapshot, &calendars, &mut inputs, &mut result)?;
+    finished("hours");
+    if snapshot.history.is_some() {
+        let dates = result
+            .planned_orders
+            .iter()
+            .map(|order| order.available_date);
+        result.lot_origins = Some(history::lot_origins(&inputs.lots, dates));
     }
-    Ok(first)
+    // Steps 5–6 propagate delays, reconcile coverage and check conservation.
+    propagate::run(snapshot, &calendars, inputs, &mut result)?;
+    finished("propagate");
+    Ok(result)
 }

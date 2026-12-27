@@ -170,7 +170,7 @@ struct Supply<'a> {
     inputs: Vec<usize>,
 }
 
-pub(crate) fn enabled_key(enabled: &EnabledSupply) -> SupplyRef {
+fn enabled_key(enabled: &EnabledSupply) -> SupplyRef {
     let (supply_type, id) = match enabled {
         EnabledSupply::WorkOrder(id) => (SupplyType::WorkOrder, id),
         EnabledSupply::TransferAwaitingDispatch(id) => (SupplyType::TransferAwaitingDispatch, id),

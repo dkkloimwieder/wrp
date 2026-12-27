@@ -49,7 +49,7 @@ struct PlanState<'a> {
     calc_horizon_date: NaiveDate,
     pending: state::PendingNodes<'a>,
     #[cfg(feature = "test-util")]
-    cutoffs: Option<BTreeMap<ReqId, NaiveDate>>,
+    cutoffs: Option<&'a mut BTreeMap<ReqId, NaiveDate>>,
     retained_orders: BTreeSet<EnabledSupply>,
     // Latest releases of open orders without the hours of other work.
     plan_releases: BTreeMap<EnabledSupply, NaiveDate>,
@@ -244,29 +244,40 @@ fn fixed_batch(
     Ok(largest.unwrap_or(fixed))
 }
 
+/// Nets a validated snapshot in graph order, then pool order within each node.
+pub(crate) fn run<'a>(
+    snapshot: &'a PlanningSnapshot,
+    graph: &SourcingGraph,
+    calendars: &CalendarIndex<'_>,
+) -> Result<(CompactPlanningResult<'a>, ProjectionInputs<'a>), PlanError> {
+    net_pools(
+        snapshot,
+        graph,
+        calendars,
+        PlanState::new(snapshot, graph, calendars)?,
+    )
+}
+
 /// Record the free receipt cutoff for each requirement in a shortage group.
 ///
 /// # Errors
 /// Returns the same validation and netting errors as the planner.
 #[cfg(feature = "test-util")]
 pub fn group_cutoffs(snapshot: &PlanningSnapshot) -> Result<BTreeMap<ReqId, NaiveDate>, PlanError> {
-    Ok(crate::plan_stages::<true>(snapshot, |_| {})?
-        .cutoffs
-        .unwrap_or_default())
+    let (calendars, graph) = crate::validate::prepare(snapshot)?;
+    let mut cutoffs = BTreeMap::new();
+    let mut plan = PlanState::new(snapshot, &graph, &calendars)?;
+    plan.cutoffs = Some(&mut cutoffs);
+    net_pools(snapshot, &graph, &calendars, plan)?;
+    Ok(cutoffs)
 }
 
-/// Nets a validated snapshot in graph order, then pool order within each node.
-pub(crate) fn run<'a, const RECORD: bool>(
+fn net_pools<'a>(
     snapshot: &'a PlanningSnapshot,
     graph: &SourcingGraph,
     calendars: &CalendarIndex<'_>,
-    separate: &BTreeSet<PoolNodeKey>,
+    mut plan: PlanState<'a>,
 ) -> Result<(CompactPlanningResult<'a>, ProjectionInputs<'a>), PlanError> {
-    let mut plan = PlanState::new(snapshot, graph, calendars)?;
-    #[cfg(feature = "test-util")]
-    if RECORD {
-        plan.cutoffs = Some(BTreeMap::new());
-    }
     let catalog = Catalog::new(snapshot);
     let by_id: BTreeMap<_, _> = snapshot.sources.iter().map(|s| (&s.id, s)).collect();
     let mut planned_orders = Pages::new();
@@ -321,7 +332,6 @@ pub(crate) fn run<'a, const RECORD: bool>(
                 site_location_id: node.site_location_id.clone(),
                 demand_pool_id: pool_id,
             });
-            pool.separate = separate.contains(pool_node.as_ref());
             let common = (protect_floor && pool_node.demand_pool_id == snapshot.common_pool_id)
                 .then(|| (*pool_node).clone());
             if policy.requires_engineering_def {
@@ -470,8 +480,6 @@ pub(crate) fn run<'a, const RECORD: bool>(
             capacity_loads: plan.result.capacity_loads,
             capacity_delays: Vec::new(),
             lot_origins: None,
-            #[cfg(feature = "test-util")]
-            cutoffs: plan.cutoffs,
         },
         ProjectionInputs {
             requirement_keys: plan.requirement_keys,
@@ -725,11 +733,10 @@ mod tests {
 
     pub(super) fn net(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
         validate(snapshot)?;
-        run::<false>(
+        run(
             snapshot,
             &graph::build(snapshot)?,
             &CalendarIndex::new(snapshot)?,
-            &Default::default(),
         )
         .map(|(result, _)| result.into_owned())
     }

@@ -201,10 +201,8 @@ fn row_09_waiting_jobs_never_change_their_order() {
     assert!(waiting > 1_000 && closed > 100, "{waiting} {closed}");
 }
 
-/// The only known reason for a changed plan without an event: a need is over before its
-/// order can become real. All needs up to today are then one group.
 #[test]
-fn needs_that_are_over_join_the_needs_of_today() {
+fn overdue_needs_stay_separate_from_todays_needs() {
     let ordered = |closed: &[u32]| {
         let mut b = PlantBuilder::new(60);
         b.first_site(closed, 0);
@@ -228,8 +226,11 @@ fn needs_that_are_over_join_the_needs_of_today() {
     let row = |quantity, day| (units(quantity), date(day));
     // The first purchase goes out on day 0, so the second one stays alone.
     assert_eq!(ordered(&[]), (vec![row(1, 0), row(2, 1)], vec![row(2, 1)]));
-    // The site is closed on day 0, so nothing can go out before the next plan.
-    assert_eq!(ordered(&[0]), (vec![row(1, 1), row(2, 1)], vec![row(3, 1)]));
+    // Closing day 0 moves both releases to day 1. The original need dates still differ.
+    assert_eq!(
+        ordered(&[0]),
+        (vec![row(1, 1), row(2, 1)], vec![row(1, 1), row(2, 1)])
+    );
 }
 
 fn origin(plan_date: u32, plan_release: u32, trigger_type: TriggerType) -> LotOrigin {

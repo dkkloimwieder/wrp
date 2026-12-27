@@ -74,15 +74,17 @@ fn with_orders(seed: u64, mut s: PlanningSnapshot) -> PlanningSnapshot {
     s
 }
 
-// Includes the choice between joined and separate lots. A debug build reads the first tenth.
+// Recorded on 994af79, before the rule for overdue orders and before the hours by
+// date. Without capacity and without a late order, no plan may change. A debug build
+// reads the first tenth of the plants.
 #[test]
 fn plans_without_capacity_and_late_orders_keep_their_digest() {
     let mut digest = 0xcbf2_9ce4_8422_2325_u64;
     let mut lots = 0;
     let (plants, expected) = if cfg!(debug_assertions) {
-        (100, (24_634, 18_114_811_084_837_304_590))
+        (100, (12_132, 15_072_679_099_261_422_327))
     } else {
-        (1000, (239_831, 8_991_824_614_536_055_809))
+        (1000, (115_886, 12_710_270_450_790_062_020))
     };
     for seed in 0..plants {
         let sets = [
@@ -130,20 +132,22 @@ fn plan_digest(plants: impl Iterator<Item = PlanningSnapshot>) -> (usize, usize,
 // A debug build reads the first part of the plants.
 const FRACTION_PLANTS: u64 = if cfg!(debug_assertions) { 40 } else { 200 };
 
-// Fractional parts with shared hours and no open orders.
+// Recorded on d584904, before items could have whole units. No unit type of these plants
+// has whole units, so their plans must never change. They have no open order, so the
+// digest also holds for later rules about open orders whose need hours moved.
 #[test]
 fn plans_with_fractions_keep_their_digest() {
     let plants = 0..FRACTION_PLANTS;
     let plants = plants.map(|seed| with_fractions(plant(seed, Features("psltvykr"))));
     let expected = if cfg!(debug_assertions) {
-        (18_981, 0, 11_183_081_111_366_538_830)
+        (8_304, 0, 13_087_248_251_165_004_435)
     } else {
-        (88_601, 0, 12_198_146_935_071_246_540)
+        (41_037, 0, 15_846_499_032_131_586_334)
     };
     assert_eq!(plan_digest(plants), expected);
 }
 
-// The jobs start more units than they finish, so the digest
+// Recorded on the same commit. The jobs start more units than they finish, so the digest
 // also covers the advice about open orders. Without capacity no need depends on hours.
 #[test]
 fn advice_with_fractions_keeps_its_digest() {
@@ -159,9 +163,9 @@ fn advice_with_fractions_keeps_its_digest() {
         s
     });
     let expected = if cfg!(debug_assertions) {
-        (14_824, 7, 4_472_380_504_006_448_315)
+        (7_642, 7, 7_999_967_327_631_134_101)
     } else {
-        (82_353, 33, 446_940_144_363_052_916)
+        (37_753, 31, 3_312_445_752_634_216_736)
     };
     assert_eq!(plan_digest(plants), expected);
 }
@@ -287,33 +291,24 @@ fn follow(features: &str, case: Case, plants: u64) -> Outcome {
     total
 }
 
-// With joins off, work ahead must leave every other lot alone. With joins on,
-// each day can select a different plan. Check both the changes and the deliveries.
-fn check_daily_plans(features: &str, expected: (usize, usize, i64)) {
-    let separate = follow(&format!("{features}z"), DAILY, 6);
-    assert_eq!(
-        separate.changed,
-        0,
-        "{}",
-        separate.first.unwrap_or_default()
-    );
-    let joined = follow(features, DAILY, 6);
-    assert_eq!((joined.changed, joined.on_time, joined.late_days), expected);
+fn assert_same(features: &str, case: Case, plants: u64) {
+    let out = follow(features, case, plants);
+    assert_eq!(out.changed, 0, "{}", out.first.unwrap_or_default());
 }
 
 #[test]
-fn work_ahead_with_and_without_joins() {
-    check_daily_plans("pslt", (1678, 33, 234));
+fn work_ahead_of_the_plan_changes_no_other_lot() {
+    assert_same("pslt", DAILY, 6);
 }
 
 #[test]
-fn all_features_together_with_and_without_joins() {
-    check_daily_plans("psltvLbfy", (1588, 29, 303));
+fn all_features_together_change_no_other_lot() {
+    assert_same("psltvLbfy", DAILY, 6);
 }
 
 #[test]
-fn whole_units_with_and_without_joins() {
-    check_daily_plans("psltvLbfyw", (1916, 31, 238));
+fn whole_units_change_no_other_lot() {
+    assert_same("psltvLbfyw", DAILY, 6);
 }
 
 #[test]

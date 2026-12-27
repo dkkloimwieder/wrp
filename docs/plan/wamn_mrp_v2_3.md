@@ -1368,17 +1368,8 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
        after its last member. Use the group's own cutoff for the trigger and the usual individual
        cutoffs for later needs. Stop before exceeding the split limit. A fallback to the trigger
        alone keeps the entire group.
-     * **Check joined lots.** After shared hours and propagation, check original needs.
-       Count each sale, forecast and input of a real or firm order once. Use the date of its last unit.
-       From each late or undated need, follow all actual pegs through orders and phantom components.
-       Mark the item, site and pool of each new lot on these paths that serves different dates or parents.
-       Only mark policies that combine needs. With no marked pool, keep the plan.
-       Otherwise plan once more from the same snapshot. In marked pools only, keep different need
-       dates and different parents apart. Stop POQ at these boundaries too. Reuse legal surplus.
-       Keep existing orders, reservations and lot rules. Place all hours again and propagate again.
-       Prefer fewer original needs without a coverage date. Then prefer fewer total calendar days late.
-       Count no early days and give each need the same weight. Keep the first plan on a tie
-       or if the second exceeds a lot or row limit. Never combine results from the two plans.
+       A later need can still make a joined lot late for an earlier need.
+       In a trial, replanning without those joins added setups and made more sales lines late.
    * **Receipt cutoff.** Methods `none` and `rop` have no cutoff for late receipts.
      For MRP, set `attainable_day` once per group, separate need or refill after counting supply through its first day.
      Use the open quantity or the remaining gap below the floor. Exclude later needs.
@@ -2179,14 +2170,10 @@ The rest has two known reasons. The check of the safety stock can plan a refill 
 | 327. Two sales need 8 frames each on D0, and an open job makes 16 for D2. Hours moved a pump job from D21 to D20, and its frames come on D21. `needs_of_one_day_leave_the_job_its_order` | Plan no new frames and cancel no job. |
 | 328. Two jobs each use 5 X on D0 and make 5 X on D2. A sale needs 10 X on D3. No stock. Buying takes 10 days. Repeat with three jobs and a sale of 15. Then give A 5 X from stock and let B need 5 X on D3 without a sale. | Without stock, buy 5 X to start the chain and the balance for the sale. Report no dependency cycle. With stock, B uses A’s output. Buy nothing. |
 | 329. Needs of 2 and 3 on D-2, 4 on D-1 and 1 on D0. Try L4L and seven-day POQ. | Make 5, 4 and 1 separately. |
-| 330. Make 11 for D2 and 4 for D6 in one day. Combine seven days. Stock covers 11. Buy parts in five days, then repeat without a source of new parts. | Make 11 for D2. The last 4 arrive on D6 or have no known date. Keep unrelated joins. |
-| 331. Two jobs need a common part on the same day. Stock for its inputs covers only the first job. | Separate the parts by parent when this saves late days. |
-| 332. Buy in four days for D1 and D2. Combine two days. | Both plans have five late days. Keep the single purchase. |
-| 333. Apply the joined lot check to the first plan of row 173. | The two-day window gives two lots in the final plan. Separating D1 reduces the total from eight late days to four. Conversion covers all sales. |
-| 334. Unfirm all orders and plan again. `after_all_orders_are_unfirmed_the_first_plan_comes_back` | The first plan returns. |
-| 335. Unfirm an order and firm it again. `a_new_firming_uses_the_same_row_lines_and_hours` | Keep the same ID, lines and hours. |
-| 336. Unfirm a batch that includes a converted order. `refused_orders_do_not_stop_the_others` | Refuse the converted order and unfirm the firmed orders. |
-| 337. Unfirm after extraction. `unfirming_after_the_extraction_makes_the_run_stale` | The authoritative run ends as `stale`. |
+| 330. Unfirm all orders and plan again. `after_all_orders_are_unfirmed_the_first_plan_comes_back` | The first plan returns. |
+| 331. Unfirm an order and firm it again. `a_new_firming_uses_the_same_row_lines_and_hours` | Keep the same ID, lines and hours. |
+| 332. Unfirm a batch that includes a converted order. `refused_orders_do_not_stop_the_others` | Refuse the converted order and unfirm the firmed orders. |
+| 333. Unfirm after extraction. `unfirming_after_the_extraction_makes_the_run_stale` | The authoritative run ends as `stale`. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the

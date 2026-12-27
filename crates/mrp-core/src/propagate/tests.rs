@@ -13,12 +13,7 @@ mod reconcile;
 fn project(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
     validate(snapshot)?;
     let calendars = CalendarIndex::new(snapshot)?;
-    let (mut result, inputs) = net::run::<false>(
-        snapshot,
-        &graph::build(snapshot)?,
-        &calendars,
-        &Default::default(),
-    )?;
+    let (mut result, inputs) = net::run(snapshot, &graph::build(snapshot)?, &calendars)?;
     super::run(snapshot, &calendars, inputs, &mut result)?;
     Ok(result.into_owned())
 }

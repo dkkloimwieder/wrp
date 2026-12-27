@@ -50,9 +50,6 @@ pub struct CompactPlanningResult<'a> {
     // Not in the stored result. The messages have the same lots and dates.
     #[serde(skip)]
     pub(crate) capacity_delays: Vec<CapacityDelay>,
-    #[cfg(feature = "test-util")]
-    #[serde(skip)]
-    pub(crate) cutoffs: Option<BTreeMap<ReqId, NaiveDate>>,
     // One row for each lot, only for a snapshot with a history.
     #[serde(skip)]
     pub(crate) lot_origins: Option<Vec<(LotOrigin, LotGroupId)>>,
@@ -253,8 +250,6 @@ enum Origin<'a> {
 
 #[derive(Debug)]
 pub(crate) struct Details {
-    // Recorded before snapshot links are resolved. Only phantom children already have a parent.
-    pub(crate) original: bool,
     pub(crate) demand: DemandRef,
     line: Option<ExtKey>,
     enabled: Option<EnabledSupply>,
@@ -283,7 +278,6 @@ impl<'a> Row<'a> {
                 Origin::Planned(*id, line.map(|l| &l.bom_operation_line_id))
             }
             Lineage::Text(_) => Origin::Other(Box::new(Details {
-                original: r.parent_requirement_id.is_none(),
                 demand: r.demand,
                 line: r.bom_operation_line_id,
                 enabled: r.enables_supply,

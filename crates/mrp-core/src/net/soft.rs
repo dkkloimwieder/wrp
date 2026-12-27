@@ -657,11 +657,7 @@ impl Routes<'_> {
         let mut end = 1;
         let mut last_choice = None;
         for row in &needs[1..] {
-            if (first.need_date < plan.snapshot_date || pool.separate)
-                && first.need_date != row.need_date
-                || pool.separate
-                    && (first.enables_supply != row.enables_supply
-                        || first.parent_requirement_id != row.parent_requirement_id)
+            if first.need_date < plan.snapshot_date && first.need_date != row.need_date
                 || (row.need_date.max(plan.snapshot_date) - day).num_days()
                     >= i64::from(self.policy.combine_days)
                 || limit.is_some_and(|end| row.need_date >= end)
@@ -733,7 +729,7 @@ impl Routes<'_> {
                 cutoff: Some(cutoff),
                 floor,
                 // POQ must not look past a boundary that ended this group.
-                following: if pool.separate || day < plan.snapshot_date {
+                following: if day < plan.snapshot_date {
                     &[]
                 } else {
                     &result.requirements[members.end..rows.end]
@@ -1218,11 +1214,7 @@ impl Routes<'_> {
                 target: ReorderTarget::Good(gap),
                 cutoff: refill_day,
                 floor: Decimal::ZERO,
-                following: if pool.separate {
-                    &[]
-                } else {
-                    &plan.result.requirements[following]
-                },
+                following: &plan.result.requirements[following],
                 last_choice: None,
                 counted,
             },
