@@ -60,7 +60,8 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
     let record = read_record(&pool, id).await?;
     let expected = json!({
         "note": "invented", "start_date": day(0), "warm_up_days": 5, "days": 10,
-        "max_extra_days": 180, "trials": 2, "seed": 0, "threads": processors(),
+        "max_extra_days": 180, "holding_cost_pct": "20",
+        "trials": 2, "seed": 0, "threads": processors(),
         "start_preset": null, "orders_from": "live", "stock_from": "live",
         "generated_orders": null, "generated_stock": null, "orders_data_set": null,
         "stock_data_set": null,

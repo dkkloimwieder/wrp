@@ -173,7 +173,7 @@ pub struct StationCalendar {
 }
 
 /// An item at a site.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Place {
     pub(crate) node: NodeKey,
     /// Unrounded standard cost of the preferred source.
@@ -182,7 +182,7 @@ pub(crate) struct Place {
 }
 
 /// Cost of one source and the parts of it that the differences need.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct SourceBasis {
     /// Unrounded cost of one good unit.
     pub(crate) cost: Decimal,
@@ -191,7 +191,7 @@ pub(crate) struct SourceBasis {
 }
 
 /// Costs of one started unit and the rates of the route.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct MakeBasis {
     /// Good units for one started unit.
     pub(crate) yield_rate: Decimal,
@@ -204,7 +204,7 @@ pub(crate) struct MakeBasis {
     pub(crate) operations: Vec<OperationRates>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct OperationRates {
     /// Position in [CostBasis::work_centers].
     pub(crate) work_center: usize,
@@ -285,7 +285,7 @@ impl WorkCenters {
 }
 
 /// A work center and its open time.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct WorkCenter {
     pub(crate) id: ExtKey,
     /// Open seconds of its stations in the counted days.
@@ -295,7 +295,7 @@ pub(crate) struct WorkCenter {
 }
 
 /// Standard costs, rates and open hours of one run.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CostBasis {
     period: Period,
     places: Vec<Place>,
@@ -309,7 +309,7 @@ pub struct CostBasis {
 }
 
 /// The work centers of a station by their positions, and its open intervals.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct Station {
     centers: Vec<usize>,
     open: Vec<TimeInterval>,
@@ -479,6 +479,33 @@ impl CostBasis {
         })
     }
 
+    /// Returns the same costs with another open time of some stations.
+    pub(crate) fn with_open_time(
+        &self,
+        changed: &BTreeMap<sched_core::ExtKey, Vec<TimeInterval>>,
+    ) -> Self {
+        let mut basis = self.clone();
+        for (id, open) in changed {
+            if let Some(station) = basis.stations.get_mut(id) {
+                station.open.clone_from(open);
+            }
+        }
+        for center in &mut basis.work_centers {
+            center.open.clear();
+        }
+        for station in basis.stations.values() {
+            for center in &station.centers {
+                let center = &mut basis.work_centers[*center];
+                center.open.extend_from_slice(&station.open);
+            }
+        }
+        for center in &mut basis.work_centers {
+            let counted = center.open.iter().map(|span| self.period.counted_s(*span));
+            center.open_s = counted.sum();
+        }
+        basis
+    }
+
     /// Returns the days that count.
     pub fn period(&self) -> Period {
         self.period
@@ -598,6 +625,18 @@ impl CostBasis {
     /// Returns the sorted open intervals of a station.
     pub(crate) fn open_of(&self, station: &sched_core::ExtKey) -> &[TimeInterval] {
         self.stations.get(station).map_or(&[], |row| &row.open)
+    }
+
+    /// Returns the stations of a work center, each with the number of its work centers.
+    pub(crate) fn stations_of(
+        &self,
+        center: &ExtKey,
+    ) -> impl Iterator<Item = (&sched_core::ExtKey, usize)> {
+        let position = self.work_centers.iter().position(|row| row.id == *center);
+        let stations = self.stations.iter();
+        let stations =
+            stations.filter(move |row| position.is_some_and(|at| row.1.centers.contains(&at)));
+        stations.map(|(id, station)| (id, station.centers.len()))
     }
 
     /// Returns the positions of the work centers that use a station.

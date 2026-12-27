@@ -1,4 +1,4 @@
-//! A test of changes for single items, with the start of a completed run.
+//! A test of changes for single items and work centers, with the start of a completed run.
 //!
 //! The test has the same seed, trials, events, conditions and data setup as the first run. Its
 //! first policy has no change. One policy follows for each change, and a last one has all
@@ -22,8 +22,9 @@ use crate::{
 
 /// Most changes of one test.
 pub const MAX_CHANGES: usize = 10;
-/// The settings of the entry of an item in a policy of the test.
-const ENTRIES: &str = "policies[0].item_settings.";
+/// The entries of the items and of the work centers in the policy that checks a request.
+const ITEMS: &str = "policies[0].item_settings.items";
+const CENTERS: &str = "policies[0].extra_hours";
 
 /// The changes of a test.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -34,7 +35,8 @@ pub struct TestRequest {
     /// Number of the only condition of the test. Absent means all conditions of the first run.
     #[serde(default)]
     pub condition: Option<u32>,
-    /// The changes, in the form of the entries of `item_settings.items`.
+    /// The changes, in the form of the entries of `item_settings.items`, or a work center with
+    /// `work_center`, `site` and `extra_hours`.
     pub items: Vec<Value>,
     /// A text for the list of runs.
     #[serde(default)]
@@ -45,8 +47,65 @@ fn invalid(field: &str, message: impl Into<String>) -> Error {
     error::invalid_settings(vec![SettingFault::new(field, message)])
 }
 
-/// Puts an entry into the item settings of a policy, over an old entry of the same place.
+/// Returns the entry of a work center as `extra_hours` of a policy has it. Absent for an item.
+fn center(entry: &Map<String, Value>) -> Option<Map<String, Value>> {
+    entry.contains_key("work_center").then(|| {
+        let fields = entry.iter().map(|(key, value)| {
+            let key = if key == "extra_hours" { "hours" } else { key };
+            (key.to_owned(), value.clone())
+        });
+        fields.collect()
+    })
+}
+
+/// Names a fault after the place of its entry in the request.
+fn at_entry(mut fault: SettingFault, items: &[usize], centers: &[usize]) -> SettingFault {
+    for (list, positions) in [(ITEMS, items), (CENTERS, centers)] {
+        let Some(rest) = fault.field.strip_prefix(list) else {
+            continue;
+        };
+        let rest = rest.strip_prefix('[').and_then(|rest| rest.split_once(']'));
+        let Some((index, rest)) = rest else {
+            continue;
+        };
+        let place = |index: &str| positions.get(index.parse::<usize>().ok()?);
+        let Some(position) = place(index) else {
+            continue;
+        };
+        let rest = if rest == ".hours" {
+            ".extra_hours"
+        } else {
+            rest
+        };
+        let field = format!("items[{position}]{rest}");
+        // The text of an equal entry ends with the number of the first one.
+        if let Some((text, number)) = fault.message.rsplit_once("of entry ")
+            && let Some(first) = number.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
+            && let Some(first) = positions.get(first)
+        {
+            fault.message = format!("{text}of entry {}", first + 1);
+        }
+        fault.field = field;
+        break;
+    }
+    fault
+}
+
+/// Puts an entry into the settings of a policy, over an old entry of the same place.
 fn put(policy: &mut Value, entry: &Map<String, Value>) {
+    if let Some(entry) = center(entry) {
+        let same = |old: &Value| {
+            old["work_center"] == entry["work_center"] && old["site"] == entry["site"]
+        };
+        if !policy["extra_hours"].is_array() {
+            policy["extra_hours"] = json!([]);
+        }
+        if let Some(centers) = policy["extra_hours"].as_array_mut() {
+            centers.retain(|old| !same(old));
+            centers.push(Value::Object(entry));
+        }
+        return;
+    }
     let settings = &mut policy["item_settings"];
     if !settings["items"].is_array() {
         settings["items"] = json!([]);
@@ -70,14 +129,22 @@ fn put(policy: &mut Value, entry: &Map<String, Value>) {
     old.extend(entry.clone());
 }
 
-/// Names the settings and the item of a change.
+/// Names the settings and the item of a change, or the work center and its hours.
 fn name(entry: &Map<String, Value>) -> String {
+    let text = |key: &str| entry.get(key).and_then(Value::as_str).unwrap_or_default();
+    if entry.contains_key("work_center") {
+        return format!(
+            "Extra hours {} at {}: {}",
+            text("work_center"),
+            text("site"),
+            text("extra_hours")
+        );
+    }
     let labels = entry.keys().filter_map(|key| {
         let setting = registry::setting(Place::ItemSettings, key)?;
         Some(setting.label)
     });
     let labels: Vec<_> = labels.collect();
-    let text = |key: &str| entry.get(key).and_then(Value::as_str).unwrap_or_default();
     format!("{} {} at {}", labels.join(", "), text("item"), text("site"))
 }
 
@@ -120,15 +187,18 @@ fn document(first: &RunRecord, request: &TestRequest) -> Result<Value, Error> {
     }
     document["note"] = json!(request.note);
     // One policy with only the entries gives each fault once, with its place in the request.
-    document["policies"] = json!([{"name": "test", "item_settings": {"items": request.items}}]);
+    let of = |entry: &Value| entry.as_object().and_then(center);
+    let rows = request.items.iter().enumerate();
+    let (centers, items): (Vec<_>, Vec<_>) = rows.partition(|(_, entry)| of(entry).is_some());
+    let positions = |rows: &[(usize, _)]| rows.iter().map(|row| row.0).collect::<Vec<_>>();
+    let (item_at, center_at) = (positions(&items), positions(&centers));
+    let items: Vec<_> = items.into_iter().map(|row| row.1).collect();
+    let centers: Vec<_> = centers.into_iter().filter_map(|row| of(row.1)).collect();
+    document["policies"] =
+        json!([{"name": "test", "item_settings": {"items": items}, "extra_hours": centers}]);
     if let Err(error) = parse_settings(&document) {
         let faults = error.setting_faults().iter().cloned();
-        let faults = faults.map(|mut fault| {
-            if let Some(field) = fault.field.strip_prefix(ENTRIES) {
-                fault.field = field.to_owned();
-            }
-            fault
-        });
+        let faults = faults.map(|fault| at_entry(fault, &item_at, &center_at));
         return Err(error::invalid_settings(faults.collect()));
     }
     let entries: Vec<_> = request.items.iter().filter_map(Value::as_object).collect();

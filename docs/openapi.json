@@ -2409,6 +2409,29 @@
         ],
         "type": "object"
       },
+      "SimulationCenterChange": {
+        "additionalProperties": false,
+        "properties": {
+          "extra_hours": {
+            "description": "The hours of extra_hours in a policy. The result of the test has no price of these hours.",
+            "type": "string"
+          },
+          "site": {
+            "description": "Number of its site.",
+            "type": "string"
+          },
+          "work_center": {
+            "description": "Number of the work center.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "extra_hours",
+          "site",
+          "work_center"
+        ],
+        "type": "object"
+      },
       "SimulationDistribution": {
         "additionalProperties": false,
         "properties": {
@@ -5820,6 +5843,37 @@
                     "null"
                   ]
                 },
+                "extra_hours": {
+                  "description": "Work centers with longer days in the factory, in the plans and in the open hours of the results. The stored shifts never change. A job costs only its working hours, so the results have no price of the extra hours. Omitted without an entry.",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "hours": {
+                        "description": "Decimal string from 0 to 24 with at most 2 decimal places. Each station works these hours longer after its last shift of each day with a shift. The extra time ends at the start of the next shift at the latest.",
+                        "type": "string"
+                      },
+                      "site": {
+                        "description": "Number of its site.",
+                        "type": "string"
+                      },
+                      "work_center": {
+                        "description": "Number of the work center.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "hours",
+                      "site",
+                      "work_center"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 20,
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
                 "forecast_scenario": {
                   "description": "Default baseline. Every other scenario needs at least one forecast row.",
                   "type": [
@@ -7878,6 +7932,37 @@
                   "minimum": 1,
                   "type": [
                     "integer",
+                    "null"
+                  ]
+                },
+                "extra_hours": {
+                  "description": "Work centers with longer days in the factory, in the plans and in the open hours of the results. The stored shifts never change. A job costs only its working hours, so the results have no price of the extra hours. Omitted without an entry.",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "hours": {
+                        "description": "Decimal string from 0 to 24 with at most 2 decimal places. Each station works these hours longer after its last shift of each day with a shift. The extra time ends at the start of the next shift at the latest.",
+                        "type": "string"
+                      },
+                      "site": {
+                        "description": "Number of its site.",
+                        "type": "string"
+                      },
+                      "work_center": {
+                        "description": "Number of the work center.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "hours",
+                      "site",
+                      "work_center"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 20,
+                  "type": [
+                    "array",
                     "null"
                   ]
                 },
@@ -36233,6 +36318,37 @@
                                   "null"
                                 ]
                               },
+                              "extra_hours": {
+                                "description": "Work centers with longer days in the factory, in the plans and in the open hours of the results. The stored shifts never change. A job costs only its working hours, so the results have no price of the extra hours. Omitted without an entry.",
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "hours": {
+                                      "description": "Decimal string from 0 to 24 with at most 2 decimal places. Each station works these hours longer after its last shift of each day with a shift. The extra time ends at the start of the next shift at the latest.",
+                                      "type": "string"
+                                    },
+                                    "site": {
+                                      "description": "Number of its site.",
+                                      "type": "string"
+                                    },
+                                    "work_center": {
+                                      "description": "Number of the work center.",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "hours",
+                                    "site",
+                                    "work_center"
+                                  ],
+                                  "type": "object"
+                                },
+                                "maxItems": 20,
+                                "type": [
+                                  "array",
+                                  "null"
+                                ]
+                              },
                               "forecast_scenario": {
                                 "description": "Default baseline. Every other scenario needs at least one forecast row.",
                                 "type": [
@@ -37008,6 +37124,37 @@
                                 "minimum": 1,
                                 "type": [
                                   "integer",
+                                  "null"
+                                ]
+                              },
+                              "extra_hours": {
+                                "description": "Work centers with longer days in the factory, in the plans and in the open hours of the results. The stored shifts never change. A job costs only its working hours, so the results have no price of the extra hours. Omitted without an entry.",
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "hours": {
+                                      "description": "Decimal string from 0 to 24 with at most 2 decimal places. Each station works these hours longer after its last shift of each day with a shift. The extra time ends at the start of the next shift at the latest.",
+                                      "type": "string"
+                                    },
+                                    "site": {
+                                      "description": "Number of its site.",
+                                      "type": "string"
+                                    },
+                                    "work_center": {
+                                      "description": "Number of the work center.",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "hours",
+                                    "site",
+                                    "work_center"
+                                  ],
+                                  "type": "object"
+                                },
+                                "maxItems": 20,
+                                "type": [
+                                  "array",
                                   "null"
                                 ]
                               },
@@ -40561,6 +40708,37 @@
                                   "null"
                                 ]
                               },
+                              "extra_hours": {
+                                "description": "Work centers with longer days in the factory, in the plans and in the open hours of the results. The stored shifts never change. A job costs only its working hours, so the results have no price of the extra hours. Omitted without an entry.",
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "hours": {
+                                      "description": "Decimal string from 0 to 24 with at most 2 decimal places. Each station works these hours longer after its last shift of each day with a shift. The extra time ends at the start of the next shift at the latest.",
+                                      "type": "string"
+                                    },
+                                    "site": {
+                                      "description": "Number of its site.",
+                                      "type": "string"
+                                    },
+                                    "work_center": {
+                                      "description": "Number of the work center.",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "hours",
+                                    "site",
+                                    "work_center"
+                                  ],
+                                  "type": "object"
+                                },
+                                "maxItems": 20,
+                                "type": [
+                                  "array",
+                                  "null"
+                                ]
+                              },
                               "forecast_scenario": {
                                 "description": "Default baseline. Every other scenario needs at least one forecast row.",
                                 "type": [
@@ -41799,6 +41977,37 @@
                                 "minimum": 1,
                                 "type": [
                                   "integer",
+                                  "null"
+                                ]
+                              },
+                              "extra_hours": {
+                                "description": "Work centers with longer days in the factory, in the plans and in the open hours of the results. The stored shifts never change. A job costs only its working hours, so the results have no price of the extra hours. Omitted without an entry.",
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "hours": {
+                                      "description": "Decimal string from 0 to 24 with at most 2 decimal places. Each station works these hours longer after its last shift of each day with a shift. The extra time ends at the start of the next shift at the latest.",
+                                      "type": "string"
+                                    },
+                                    "site": {
+                                      "description": "Number of its site.",
+                                      "type": "string"
+                                    },
+                                    "work_center": {
+                                      "description": "Number of the work center.",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "hours",
+                                    "site",
+                                    "work_center"
+                                  ],
+                                  "type": "object"
+                                },
+                                "maxItems": 20,
+                                "type": [
+                                  "array",
                                   "null"
                                 ]
                               },
@@ -43403,7 +43612,7 @@
                             "type": "array"
                           },
                           "proposals": {
-                            "description": "One entry for each problem except not_enough_data. An item with too_little_stock has no change for too_much_stock. A run from before migration 0034 has no change for too_little_stock and supply_risk. The present settings come from the catalog of today and from the policy of the run.",
+                            "description": "One entry for each problem except not_enough_data. The present settings come from the catalog of today and from the policy of the run.",
                             "items": {
                               "additionalProperties": false,
                               "properties": {
@@ -44811,6 +45020,9 @@
                                 "$ref": "#/components/schemas/SimulationItemChange"
                               },
                               {
+                                "$ref": "#/components/schemas/SimulationCenterChange"
+                              },
+                              {
                                 "type": "null"
                               }
                             ]
@@ -45080,9 +45292,16 @@
                     ]
                   },
                   "items": {
-                    "description": "The changes. An entry replaces the same settings of an old entry for this item.",
+                    "description": "The changes. An entry replaces the same settings of an old entry for this item or this work center.",
                     "items": {
-                      "$ref": "#/components/schemas/SimulationItemChange"
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/SimulationItemChange"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SimulationCenterChange"
+                        }
+                      ]
                     },
                     "maxItems": 10,
                     "minItems": 1,
@@ -45356,9 +45575,16 @@
                     ]
                   },
                   "items": {
-                    "description": "The changes. An entry replaces the same settings of an old entry for this item.",
+                    "description": "The changes. An entry replaces the same settings of an old entry for this item or this work center.",
                     "items": {
-                      "$ref": "#/components/schemas/SimulationItemChange"
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/SimulationItemChange"
+                        },
+                        {
+                          "$ref": "#/components/schemas/SimulationCenterChange"
+                        }
+                      ]
                     },
                     "maxItems": 10,
                     "minItems": 1,
@@ -46304,6 +46530,37 @@
                                   "null"
                                 ]
                               },
+                              "extra_hours": {
+                                "description": "Work centers with longer days in the factory, in the plans and in the open hours of the results. The stored shifts never change. A job costs only its working hours, so the results have no price of the extra hours. Omitted without an entry.",
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "hours": {
+                                      "description": "Decimal string from 0 to 24 with at most 2 decimal places. Each station works these hours longer after its last shift of each day with a shift. The extra time ends at the start of the next shift at the latest.",
+                                      "type": "string"
+                                    },
+                                    "site": {
+                                      "description": "Number of its site.",
+                                      "type": "string"
+                                    },
+                                    "work_center": {
+                                      "description": "Number of the work center.",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "hours",
+                                    "site",
+                                    "work_center"
+                                  ],
+                                  "type": "object"
+                                },
+                                "maxItems": 20,
+                                "type": [
+                                  "array",
+                                  "null"
+                                ]
+                              },
                               "forecast_scenario": {
                                 "description": "Default baseline. Every other scenario needs at least one forecast row.",
                                 "type": [
@@ -47079,6 +47336,37 @@
                                 "minimum": 1,
                                 "type": [
                                   "integer",
+                                  "null"
+                                ]
+                              },
+                              "extra_hours": {
+                                "description": "Work centers with longer days in the factory, in the plans and in the open hours of the results. The stored shifts never change. A job costs only its working hours, so the results have no price of the extra hours. Omitted without an entry.",
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "hours": {
+                                      "description": "Decimal string from 0 to 24 with at most 2 decimal places. Each station works these hours longer after its last shift of each day with a shift. The extra time ends at the start of the next shift at the latest.",
+                                      "type": "string"
+                                    },
+                                    "site": {
+                                      "description": "Number of its site.",
+                                      "type": "string"
+                                    },
+                                    "work_center": {
+                                      "description": "Number of the work center.",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "hours",
+                                    "site",
+                                    "work_center"
+                                  ],
+                                  "type": "object"
+                                },
+                                "maxItems": 20,
+                                "type": [
+                                  "array",
                                   "null"
                                 ]
                               },

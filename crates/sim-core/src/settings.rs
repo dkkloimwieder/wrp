@@ -16,12 +16,14 @@ use crate::registry::{self, Place};
 use crate::{SimError, error};
 
 mod conditions;
+mod extra_hours;
 mod items;
 mod start;
 mod variants;
 
 pub use crate::random::Distribution;
 pub use conditions::{Condition, STORED_DATA};
+pub use extra_hours::{ExtraHours, MAX_EXTRA_HOURS};
 pub use items::{
     ByGroup, Change, ItemChanges, ItemEntry, ItemGroup, ItemSettings, MAX_ITEM_ENTRIES,
     PlanningChoice,
@@ -213,6 +215,9 @@ pub struct Policy {
     /// Which vendor MRP prefers for an item with several purchase sources.
     #[serde(default)]
     pub vendor_choice: VendorChoice,
+    /// Work centers with longer days in the factory and in the plans of this policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_hours: Vec<ExtraHours>,
 }
 
 fn one() -> u32 {
@@ -828,6 +833,7 @@ impl Policy {
             forecast_scenario: default_scenario(),
             item_settings: ItemSettings::default(),
             vendor_choice: VendorChoice::default(),
+            extra_hours: Vec::new(),
         }
     }
 
@@ -934,5 +940,6 @@ impl Policy {
             "must not be empty",
         );
         self.item_settings.validate(&path("item_settings"), faults);
+        extra_hours::validate(&self.extra_hours, &path("extra_hours"), faults);
     }
 }

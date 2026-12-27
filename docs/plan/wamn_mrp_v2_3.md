@@ -1802,15 +1802,18 @@ MRP does not read the costs, and a run does not change them.
 
 Rows 190 through 227 cover capacity and schedule summaries. Unless a row says otherwise, use one station with a 100% limit.
 Open from 06:00 to 22:00 Monday through Friday. Take the snapshot before the shift.
-Rows 212 and 213 measure direct production lateness. Count only production that MRP assigns directly to the sales requirement.
+Rows 212 and 213 measure how late sales lines are. Count only production and transfers that MRP assigns directly to the sales requirement.
+Goods in transit and a transfer without a row in the schedule count like a purchase.
 Component requirements under a phantom inherit the sales reference but do not count.
-Evaluate a line only if the schedule covers all its direct production.
+Evaluate a line only if the schedule covers all its direct production and all its other direct transfers.
 For each line or release, the need date ends at midnight on the next calendar day in the schedule's planning time zone.
-If midnight occurs twice, use the first one. A finish exactly at that midnight counts as on time.
-If direct production ends later, the line is late. Count the seconds from that midnight to the last finish.
+If midnight occurs twice, use the first one. Goods that are ready exactly at that midnight count as on time.
+Production is ready at its last finish. A transfer is ready after goods processing at its destination.
+If the last goods are ready later, the line is late. Count the seconds from that midnight to this time.
 Count each evaluated line once and use its largest delay across releases.
-For orders, compare the last finish with the due time.
+For orders, compare the last finish with the due time. For transfers, compare the arrival with the due time.
 Round each positive delay up to whole 24-hour days before you average the late cases.
+Both rows have no transfer. Test 14 of transfers in the scheduling document has the cases with transfers.
 `GET /api/scheduling/summary?run=ID` returns HTTP 409 with code `conflict` for a running or failed run.
 The message names the status. Without a run ID, the API uses the published schedule or returns HTTP 409 if none exists.
 

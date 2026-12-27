@@ -24,6 +24,7 @@ pub mod fixture;
 mod ids;
 mod intervals;
 pub mod keys;
+mod longer;
 pub mod material;
 mod result;
 mod snapshot;
@@ -42,6 +43,8 @@ pub use ids::{
     AssignmentPolicy, BookingPhase, ExtKey, LoadTarget, NodeKey, OpKey, OrderRef, RequirementPhase,
     ResourceType, SchedTime, SetupFrom, TimeInterval, TransferRef,
 };
+#[doc(inline)]
+pub use longer::{LongerShifts, longer_shifts};
 #[doc(inline)]
 pub use result::{
     ExceptionType, OperationScheduleStatus, ResourceBooking, ResourceLoadBucket,

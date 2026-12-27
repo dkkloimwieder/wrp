@@ -20,6 +20,7 @@ use crate::calendar::SimClock;
 use crate::charts::{ChartInput, ChartPlan, SalesLineOwner};
 use crate::demand::AverageDemand;
 use crate::engine::{Factory, Names};
+use crate::extra_hours::LongerHours;
 use crate::item_settings::{ItemChange, ItemContext};
 use crate::settings::{Condition, Policy, RunSettings, VendorChoice};
 use crate::vendors::{self, VendorData};
@@ -295,6 +296,9 @@ pub struct CaseStart {
     pub item_changes: Vec<ItemChange>,
     /// Why MRP refuses the changed data of this case. The stored data is valid.
     pub fault: Option<String>,
+    /// The factory and the hours of a policy with extra hours. Absent means those of all cases.
+    /// [StartData::add_extra_hours] sets it.
+    pub longer: Option<LongerHours>,
 }
 
 /// Start data of one condition.
@@ -380,13 +384,39 @@ impl StartData {
         let policy = self.settings.policies.get(policy).ok_or_else(missing)?;
         let condition = self.settings.conditions.get(condition);
         let condition = condition.ok_or_else(missing)?;
-        if !changes_inputs(policy, condition) {
-            return Ok(Arc::clone(base));
+        let mut inputs = if changes_inputs(policy, condition) {
+            let seed = self.settings.seed;
+            let items = (&self.context, &data.demand);
+            let vendors = &self.vendors;
+            let (inputs, _) = changed_inputs(base, policy, condition, seed, items, vendors)?;
+            Arc::new(inputs)
+        } else {
+            Arc::clone(base)
+        };
+        if let Some(longer) = &start.longer {
+            longer.add_to(&mut inputs);
         }
-        let seed = self.settings.seed;
-        let items = (&self.context, &data.demand);
-        let (inputs, _) = changed_inputs(base, policy, condition, seed, items, &self.vendors)?;
-        Ok(Arc::new(inputs))
+        Ok(inputs)
+    }
+
+    /// Returns the factory of a case. Read it here and not in the condition, because a policy
+    /// can have extra hours.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the condition of the case does not exist.
+    #[must_use]
+    pub fn factory_of<'a>(&'a self, start: &'a CaseStart) -> &'a FactoryData {
+        let stored = || &self.conditions[start.case.condition].factory;
+        let longer = start.longer.as_ref().map(|longer| &longer.factory);
+        longer.unwrap_or_else(stored)
+    }
+
+    /// Returns the costs and the open hours of a case.
+    #[must_use]
+    pub fn basis_of<'a>(&'a self, start: &'a CaseStart) -> &'a CostBasis {
+        let longer = start.longer.as_ref();
+        longer.map_or(&self.basis, |longer| &longer.basis)
     }
 }
 

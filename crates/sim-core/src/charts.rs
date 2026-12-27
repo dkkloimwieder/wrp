@@ -544,15 +544,25 @@ impl ChartPlan {
     /// Panics if the rows left the plan before.
     #[must_use]
     pub fn take_rows(&mut self, basis: &CostBasis) -> Vec<Charts> {
+        self.take_rows_of(|_| basis)
+    }
+
+    /// Does the same if the cases have different open hours.
+    ///
+    /// The function gets the position of a case and returns its costs.
+    pub(crate) fn take_rows_of<'b>(
+        &mut self,
+        basis: impl Fn(usize) -> &'b CostBasis,
+    ) -> Vec<Charts> {
         let lines = std::mem::take(&mut self.lines);
         assert_eq!(
             lines.len(),
             self.cases.len(),
             "the rows of the charts can leave the plan only once"
         );
-        let lines = lines.into_iter().zip(&self.cases);
+        let lines = lines.into_iter().zip(&self.cases).enumerate();
         lines
-            .map(|(lines, case)| self.rows(basis, *case, lines))
+            .map(|(index, (lines, case))| self.rows(basis(index), *case, lines))
             .collect()
     }
 
