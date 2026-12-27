@@ -167,7 +167,7 @@ pub struct Policy {
     pub release_days: Option<u32>,
     /// Finish dates and hours that MRP uses for released jobs.
     ///
-    /// Absent means the last schedule. Read it with [Self::effective_released_work_dates].
+    /// Absent in a stored policy means the original plan. Read it with [Self::effective_released_work_dates].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released_work_dates: Option<ReleasedWorkDates>,
     /// Whether a released order runs with fewer units if units that it waits for are lost.
@@ -829,7 +829,7 @@ impl Policy {
             replan_days: one(),
             schedule_days: None,
             release_days: None,
-            released_work_dates: None,
+            released_work_dates: Some(ReleasedWorkDates::Schedule),
             allow_short_production: None,
             display_horizon_days: default_display_horizon(),
             combine_days: None,
@@ -875,7 +875,8 @@ impl Policy {
     /// Returns which dates and hours MRP uses for released jobs.
     #[must_use]
     pub fn effective_released_work_dates(&self) -> ReleasedWorkDates {
-        self.released_work_dates.unwrap_or_default()
+        self.released_work_dates
+            .unwrap_or(ReleasedWorkDates::Planned)
     }
 
     /// Returns whether released orders run with fewer units if units below them are lost.
