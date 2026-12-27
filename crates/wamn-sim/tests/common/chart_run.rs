@@ -252,6 +252,7 @@ pub async fn store(pool: &PgPool, with_charts: bool) -> TestResult<ChartRun> {
             line(2, 2, [0; 5]),
         ],
         item_stock: vec![stock(0, [1, 2, 3, 4, 5], [4; 5]), stock(1, [10; 5], [1; 5])],
+        ..Charts::default()
     };
     let trial = |number: i64| TrialValues {
         lines_due: 3,

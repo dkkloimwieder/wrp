@@ -242,6 +242,12 @@ impl Job {
         self.start_qty - self.scrapped()
     }
 
+    /// Returns the position of the first operation that has not started.
+    pub fn first_waiting(&self) -> Option<usize> {
+        let mut rows = self.operations.iter();
+        rows.position(|row| row.status == OperationStatus::Waiting)
+    }
+
     /// Returns the units that an operation works on, without the scrap of the operations before it.
     pub fn units_at(&self, operation: usize) -> Decimal {
         let before = self.operations.iter().take(operation);

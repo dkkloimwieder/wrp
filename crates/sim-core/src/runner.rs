@@ -20,6 +20,7 @@ use chrono::NaiveDate;
 use crate::charts::{ChartPlan, Charts};
 use crate::engine::{EarlyEnd, RandomEvents, TrialPlan, simulate};
 use crate::input::{Case, CaseStart, StartData};
+use crate::late_days::{LateLine, LateSums};
 use crate::ledger::{ItemSums, Ledger, TrialResult};
 use crate::planner::{PlanWatch, PolicyPlanner, Stage};
 use crate::random::Trial;
@@ -159,6 +160,7 @@ struct Results {
     waiting: BTreeMap<usize, ItemSums>,
     // Has a place for each trial from the start.
     charts: Charts,
+    late: LateSums,
     // Number of trials with an early end, and the earliest one.
     ended_early: usize,
     earliest: Option<(usize, EarlyEnd)>,
@@ -191,7 +193,14 @@ impl Results {
     ///
     /// An error comes with the position of the trial whose sum failed, because
     /// another thread can add the trials of this one.
-    fn add(&mut self, trial: usize, result: TrialResult) -> Result<(), (usize, SimError)> {
+    fn add(
+        &mut self,
+        trial: usize,
+        result: TrialResult,
+        late: Vec<LateLine>,
+    ) -> Result<(), (usize, SimError)> {
+        self.late
+            .add(number(trial), late, !self.charts.lines.is_empty());
         self.charts.record(trial, result.charts);
         self.values.insert(trial, result.values);
         self.waiting.insert(trial, result.items);
@@ -330,8 +339,8 @@ impl Run<'_> {
             // The panic of a scoped thread loses its text, so catch it here. Nobody
             // reads what the trial left behind.
             let result = catch_unwind(AssertUnwindSafe(|| {
-                let (result, end) = run_trial(self.data, self.charts, start, id, &own)?;
-                Ok::<_, SimError>(self.add(index, trial, (result, end), own.last.get()))
+                let result = run_trial(self.data, self.charts, start, id, &own)?;
+                Ok::<_, SimError>(self.add(index, trial, result, own.last.get()))
             }));
             let reason = match result {
                 Ok(Ok(true)) => {
@@ -367,7 +376,7 @@ impl Run<'_> {
         &self,
         index: usize,
         trial: usize,
-        (result, end): (TrialResult, Option<EarlyEnd>),
+        (result, late, end): TrialEnd,
         last: Option<Work>,
     ) -> bool {
         let case = &self.cases[index];
@@ -375,7 +384,7 @@ impl Run<'_> {
         if !case.has_use(trial) {
             return false;
         }
-        if let Err((failed, error)) = state.results.add(trial, result) {
+        if let Err((failed, error)) = state.results.add(trial, result, late) {
             self.fail(index, &mut state, (failed, last), Reason::Error(error));
             return false;
         }
@@ -458,7 +467,9 @@ impl Run<'_> {
                     result.warnings.extend(warning);
                     let costs = state.results.sums.costs(&self.data.basis, case);
                     result.item_costs.extend(costs);
-                    result.charts.append(state.results.charts);
+                    let mut charts = state.results.charts;
+                    (charts.late_reasons, charts.late_lines) = state.results.late.rows(case);
+                    result.charts.append(charts);
                     Ok(state.results.values.into_values().collect())
                 }
                 Some(Failure::Fault(text)) => Err(text),
@@ -557,13 +568,16 @@ impl<W: RunWatch> PlanWatch for &PairWatch<'_, W> {
     }
 }
 
+/// The values, the late lines and an early end of a trial.
+type TrialEnd = (TrialResult, Vec<LateLine>, Option<EarlyEnd>);
+
 fn run_trial(
     data: &StartData,
     charts: &ChartPlan,
     start: &CaseStart,
     id: TrialId,
     watch: &PairWatch<'_, impl RunWatch>,
-) -> Result<(TrialResult, Option<EarlyEnd>), SimError> {
+) -> Result<TrialEnd, SimError> {
     let settings = &data.settings;
     let policy = &settings.policies[id.case.policy];
     let factory = &data.conditions[id.case.condition].factory;
@@ -594,10 +608,13 @@ fn run_trial(
         events: Some(&events),
         short_production: policy.effective_short_production(),
     };
-    let ended = simulate(&factory.factory(), &plan, world, &mut planner, &mut ledger)?;
+    let mut ended = simulate(&factory.factory(), &plan, world, &mut planner, &mut ledger)?;
     if let Some(end) = &ended.ended_early {
         ledger.end_early(end.date);
     }
     let result = ledger.finish(&ended.world, &factory.clock)?;
-    Ok((result, ended.ended_early))
+    for line in &mut ended.late_lines {
+        line.name_work_centers(&data.basis);
+    }
+    Ok((result, ended.late_lines, ended.ended_early))
 }

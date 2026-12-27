@@ -18,6 +18,7 @@ use serde::Serialize;
 use crate::basis::{CostBasis, Period, Place, WorkCenter, per, plus, times};
 use crate::calendar::SimClock;
 use crate::input::Case;
+use crate::late_days::{LateLineRow, LateReasonRow};
 use crate::result::round_stored;
 use crate::settings::{FaultCode, SettingFault};
 use crate::stats::{Holdings, LineEnd};
@@ -70,6 +71,10 @@ pub struct Charts {
     pub item_stock: Vec<StockRow>,
     /// One row for each case and work center.
     pub centers: Vec<CenterRow>,
+    /// Late days of each case by reason and place.
+    pub late_reasons: Vec<LateReasonRow>,
+    /// The worst trial of each case and late sales line. Empty if the charts have no lines.
+    pub late_lines: Vec<LateLineRow>,
 }
 
 /// Values of one day in one case, with one element for each trial.
@@ -565,6 +570,8 @@ impl ChartPlan {
             lines,
             item_stock: item_stock.collect(),
             centers: centers.collect(),
+            late_reasons: Vec::new(),
+            late_lines: Vec::new(),
         }
     }
 
@@ -757,6 +764,8 @@ impl Charts {
         self.lines.append(&mut other.lines);
         self.item_stock.append(&mut other.item_stock);
         self.centers.append(&mut other.centers);
+        self.late_reasons.append(&mut other.late_reasons);
+        self.late_lines.append(&mut other.late_lines);
     }
 }
 

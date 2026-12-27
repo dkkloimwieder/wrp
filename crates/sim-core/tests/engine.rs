@@ -1150,6 +1150,7 @@ fn group_of_two(order_type: OrderType, fence: u32) -> (Run, PoolNodeKey) {
     let run = Run {
         world: ended.world,
         waits: ended.waits,
+        late_lines: ended.late_lines,
         plans: Vec::new(),
         schedules: Vec::new(),
         log,

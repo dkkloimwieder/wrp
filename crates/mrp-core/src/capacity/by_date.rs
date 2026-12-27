@@ -14,7 +14,7 @@ use crate::{
     ActionMessage, ActionTarget, ActionType, CompactPlanningResult, EnabledSupply, ExtKey,
     ItemPlanningPolicy, ItemSource, PlanError, PlannedOrderId, PlanningSnapshot, PoolNodeKey,
     TriggerType,
-    compact::Order,
+    compact::{CapacityDelay, Order},
     error, graph,
     net::{self, ProjectionInputs},
     schedule::{CalendarIndex, Schedule},
@@ -296,6 +296,14 @@ fn finish(
                 reason: production.delay_reason(&row.blocked),
             };
             delays.insert(row.position, message);
+            let days = available.signed_duration_since(alone.available_date);
+            if let Some(work_center_id) = production.first_blocked(&row.blocked) {
+                result.capacity_delays.push(CapacityDelay {
+                    planned_order_id: PlannedOrderId::from_slot(row.position),
+                    days: u32::try_from(days.num_days()).unwrap_or_default(),
+                    work_center_id: work_center_id.clone(),
+                });
+            }
         }
     }
     Ok(delays)

@@ -241,6 +241,7 @@ Keep these tables. Only `wamn-sim` writes them. Exclude them from the generated 
 | [0018](../migrations/0018_simulation_cases.sql) | `sim_case` and its triggers, `sim_run.calculation_started_at`, `sim_run.seconds_per_replan`, `sim_run.open_replans`, `sim_run.start_data` |
 | [0021](../migrations/0021_scrap.sql) | `sim_result.scrapped_value`, `sim_result.reduced_orders`. Both are null for an older run. |
 | [0024](../migrations/0024_simulation_days.sql) | `sim_item_daily` and `sim_center_daily` with their triggers. New runs write nothing to `sim_item_stock`. That table only keeps the weekly rows of older runs. |
+| [0031](../migrations/0031_simulation_late_days.sql) | `sim_late_reason` and `sim_late_line` with their triggers. Both have no rows for an older run. |
 
 Also keep the triggers of migration 0017. They refuse each change of a finished run and of its results. Only the delete of the run removes them.
 The [simulation document](plan/wamn_sim_v0_1.md) defines the loop and the results.
@@ -252,7 +253,7 @@ The [simulation document](plan/wamn_sim_v0_1.md) defines the loop and the result
 - Stop and delete runs only with `wamn_sim::cancel_run` and `wamn_sim::delete_runs`. They lock the row of the run, so a cancel and the end of a run never contradict each other. The third way is a [clear](#run-cleanup-and-retention). It locks the complete table `sim_run` and then deletes all simulations.
 - `sim_item_cost`, `sim_line_result`, `sim_item_daily` and `sim_item_stock` refer to `item` and `location`. PostgreSQL refuses the delete of an item with simulation results. Every item with a source has a row in `sim_item_daily` for each run, also without sales and stock. Delete the run first, which also deletes its results. `sim_site_daily` refers only to `location`.
 - `sim_line_result` has the IDs of the sales line, the order and the customer without a foreign key. A planner can delete them after the run. It also has the numbers of the order and of the line. [Migration 0026](../migrations/0026_simulation_live_order_numbers.sql) fills them for older runs.
-- `sim_run.settings` contains the complete settings. `sim_result.work_centers` and `sim_center_daily` have the ID of each work center without a foreign key.
+- `sim_run.settings` contains the complete settings. `sim_late_reason` also refers to `vendor`. `sim_result.work_centers`, `sim_center_daily`, `sim_late_reason` and `sim_late_line` have the ID of each work center without a foreign key.
 - All values use one currency.
 
 ## Replace the posting commands

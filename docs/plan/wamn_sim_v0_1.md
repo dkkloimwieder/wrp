@@ -710,7 +710,7 @@ The generator uses whole numbers only, so each machine gives the same values.
 
 ### What work waited for
 
-Each trial keeps when the conditions of each start became true. These records change no decision and no result. They end with the trial, and no answer of the service has them.
+Each trial keeps when the conditions of each start became true. These records change no decision and no result. They end with the trial. The [late days](#late-days-and-their-reasons) come from them.
 
 | Condition of an operation | Time at which it became true |
 | --- | --- |
@@ -908,6 +908,33 @@ So a reader can calculate a percentile of a day, a week, an item or a customer. 
 Above the first three limits, the run stores a warning and all other results.
 These two have (items at sites + work centers) * counted days * cases * trials values. For example, 500 items at one site and 20 work centers with 180 days, 8 policies and 20 trials have 14,976,000 values. Above its limit, the check gives the error `too_many_values` with these numbers. A start without a check fails before its first trial.
 
+### Late days and their reasons
+
+For each late or open sales line of the counted days, the run goes back from the shipment to the first order. An open line starts at the end of the trial. A line with several releases uses the one that decides about it.
+
+| Step | Extra time | Reason | Belongs to |
+| --- | --- | --- | --- |
+| Purchase | Days after the first promised date | `late_delivery` | item, site and vendor |
+| Transfer | Time after the first promised arrival | `late_transfer` | item, site and origin site |
+| Wait for a station | The whole wait, also the one for a planned start | `station_wait` | work center |
+| Setup and run | Real end minus the end without random events from the same start | `stop` and `slow_work` | work center |
+| Goods processing | None | | |
+
+- The way ends at a purchase, at stock from the start of the run, at a transfer that waited for its planned departure and at work that waited for its release.
+- After a wait for a station, the way goes on with the reason why the work was not ready before.
+- Rest = late days - sum of the extra times, but not below 0. If the goods were there and no plan gave them to the sale, this time comes first in the rest. It is `started_too_late` on the sold item.
+  Then each lot that MRP moved because of missing hours takes its moved days as `no_free_hours` on the first work center without free hours. What is left is `started_too_late` on the item of the first order.
+- A short delay can go over a night or a weekend. So the run also calculates the end of the same way without the extra times. If this gives a smaller rest, the smaller one counts.
+  Example: 4 hours of work wait on Friday from 06:00 to 21:00. They end on Monday, and the sale is 3 days late. Without the wait they end on Friday, so all 3 days belong to the station and no day to the first order.
+- The extra times share the other late days in proportion. A delivery that is 5 days late for a sale that is 3 days late has 3 days.
+- **The booked days of a line are always its late days.** The run counts them in whole millionths of a day, so the sums have no rounding error.
+- For open work, the time of the steps that did not start is in the rest.
+
+This shows only the last thing that blocked. After its correction another one can appear. Only a new run with the correction is a proof.
+
+`sim_late_reason` has the sum for each reason and place. `sim_late_line` has the steps of each late line in its worst trial. That is the trial with the most late days. With equal days it is one in which the line was not shipped, and then the first one.
+If the charts have no single sales lines because of their limit, `sim_late_line` is empty too. The sums stay complete.
+
 ### Metrics
 
 A metric is one value that a chart can show, for example the stock value or the missed lines. One registry in `wamn-sim` has all of them.
@@ -965,6 +992,8 @@ Example: 95 lines on time and 5 late is better than 90 on time and 10 not shippe
 | `sim_line_result` | One for each policy, condition and counted sales line: standard cost of one unit, arrays of the days late and of the days past the need date of an open line |
 | `sim_item_daily` | One for each policy, condition, item and site: first counted day, seconds of each day, standard cost of one unit, and units * seconds and seconds without a unit as arrays. The arrays have all trials of the first day, then those of the second day |
 | `sim_center_daily` | One for each policy, condition and work center: first counted day, open seconds of each day, and arrays of all days and trials as in `sim_item_daily` with the seconds of setup, run, planned run and stops |
+| `sim_late_reason` | One for each policy, condition, reason and place: late days, late lines and trials, as sums over all trials |
+| `sim_late_line` | One for each policy, condition and sales line that was late or open in a trial: worst trial, late days, time of the shipment, steps and rest |
 | `sim_item_stock` | Only for runs from before `sim_item_daily`: average units of some items for each week |
 
 The run cost of an item is its total cost, including the jobs without good units, divided by its good, bought and transferred units.

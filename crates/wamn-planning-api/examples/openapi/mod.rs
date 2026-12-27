@@ -381,6 +381,65 @@ fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
                 "Total difference of the cost of the parts. Do not add it over items, because it repeats the differences of lower levels.",
             ),
         ],
+        "sim_late_reason" => &[
+            ("condition_number", CONDITION),
+            (
+                "row_number",
+                "Number of the row in its policy and condition. It has no other meaning.",
+            ),
+            (
+                "reason",
+                "late_delivery: a purchase came after its first promised date. late_transfer: a transfer came after its first promised arrival. station_wait: ready work waited for its station or for its planned start. stop: a station stopped during the work. slow_work: setup and run took longer than planned. no_free_hours: MRP moved a lot because of missing hours. started_too_late: the first order of the path started too late.",
+            ),
+            (
+                "item_id",
+                "Item of a late_delivery, a late_transfer or a first order that started too late. Otherwise null.",
+            ),
+            (
+                "vendor_id",
+                "Vendor of a late_delivery. Null for the other reasons and for a purchase without a vendor.",
+            ),
+            (
+                "origin_site_location_id",
+                "Site that sent a late_transfer. Otherwise null.",
+            ),
+            (
+                "work_center_id",
+                "Work center of station_wait, stop, slow_work and no_free_hours. Otherwise null.",
+            ),
+            (
+                "late_days",
+                "Sum over all trials. The sum of all rows of a policy and condition is the sum of the days late and of the days of the open lines. Divide it by the trials of the run for the mean of a trial.",
+            ),
+            (
+                "late_lines",
+                "Late lines with this reason, over all trials. A line can have several reasons and counts again in each trial.",
+            ),
+            ("trials", "Trials with such a line."),
+        ],
+        "sim_late_line" => &[
+            ("condition_number", CONDITION),
+            (
+                "trial",
+                "The worst trial of the line: the one with the most late days. With equal days, one in which the line was not shipped comes first.",
+            ),
+            (
+                "late_days",
+                "Days from the need date to the shipment, or to the last day of the trial for a line that was not shipped.",
+            ),
+            (
+                "shipped_at",
+                "Time of the shipment. Null for a line that was not shipped.",
+            ),
+            (
+                "steps",
+                "The way from the first order to the sale. Each step has type (purchase, transfer, processing, wait or work), order_type, order_number, item_id, site_location_id, vendor_id, origin_site_location_id, work_center_id, start_at, end_at, normal_end_at and reasons. Each entry of reasons has reason and late_days. order_number is the number of the simulated order in its trial. normal_end_at is null for processing. An open step ends at the end of the trial.",
+            ),
+            (
+                "rest",
+                "The late days that no step has. Each entry has reason (no_free_hours or started_too_late), late_days, item_id, site_location_id and work_center_id. All late_days of steps and rest together are the late_days of the line.",
+            ),
+        ],
         "sched_exception_message" => &[(
             "sched_transfer_id",
             "The transfer that the message is about. The order, operation, resource and group are then null.",

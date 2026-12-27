@@ -34,6 +34,7 @@ use sim_core::fixture::{DAY_S, date};
 use sim_core::ids::{JobId, PurchaseId, SaleId, SupplyKey, TransferId};
 use sim_core::input::{Case, CaseStart, ConditionStart, FactoryData, PlanningInputs, StartData};
 use sim_core::item_settings::{ItemContext, made_items};
+use sim_core::late_days::LateLine;
 use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
 use sim_core::release::ReleaseRule;
 use sim_core::settings::{Policy, ReleasedWorkDates, RunSettings};
@@ -490,6 +491,7 @@ impl Plant {
         } = planner;
         Run {
             waits: ended.waits,
+            late_lines: ended.late_lines,
             world,
             plans,
             schedules,
@@ -757,6 +759,7 @@ impl Planned {
 pub struct Run {
     pub world: World,
     pub waits: Waits,
+    pub late_lines: Vec<LateLine>,
     pub plans: Vec<Planned>,
     pub schedules: Vec<Scheduled>,
     pub log: Log,

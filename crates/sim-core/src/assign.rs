@@ -758,6 +758,8 @@ pub struct PlannedLot {
     pub memory: Option<LotMemory>,
     /// Hours of each operation of a work order. Absent if MRP planned it without hours.
     pub booked: Option<Vec<BookedOperation>>,
+    /// Days by which missing hours delay the lot, and the first work center without them.
+    pub capacity_delay: Option<(u32, ExtKey)>,
     /// Due time in the scheduler. Only work orders have one.
     pub due_at: Option<SchedTime>,
     /// Number of operations of a work order, otherwise zero.
@@ -878,10 +880,17 @@ pub fn read_plan(
             split_index: order.split_index,
             memory: None,
             booked: None,
+            capacity_delay: None,
             due_at: if work { Some(due_at(&order)?) } else { None },
             operations,
             lines: Vec::new(),
         });
+    }
+
+    for delay in plan.capacity_delays() {
+        if let Some(lot) = lots.get_mut(slot(delay.planned_order_id.0)?) {
+            lot.capacity_delay = Some((delay.days, delay.work_center_id.clone()));
+        }
     }
 
     let count = plan.requirements().len();
