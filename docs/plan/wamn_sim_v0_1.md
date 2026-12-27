@@ -96,6 +96,7 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | `forecast_scenario` | text | `baseline` |
 | `item_settings` | see below | the stored value of each item |
 | `vendor_choice` | `stored`, `cheapest`, `fastest`, `most_reliable`. See below. | `stored` |
+| `extra_hours` | list of at most 20 work centers with `work_center`, `site` and `hours` from 0 to 24. See below. | no entry |
 
 - `max_extra_days` is one value for all policies. It is not part of the 3650 days. The highest value is one complete year, so each yearly closure is in it. A line that is still open after a year waits for something that does not come.
 - A limit on a work center wins over `capacity_limit_pct` of the policy.
@@ -371,6 +372,21 @@ Its first policy is the selected policy without a change. One policy follows for
 - The choice leaves out a source that is not valid on any day of the plans. Such a source keeps its stored priority.
 - The calculated reorder point and order quantity of `planning_method` use the first purchase source after the choice.
 - The new order also holds for sources that start or end during the run. For each need, MRP looks only at the sources that are valid on its day. A make source can lie between two purchase sources. If one of these two ends, MRP can prefer the other one to the make source.
+
+### Extra hours of a work center
+
+`extra_hours` lets each station of a work center work longer after its last shift of each day with a shift. The stored shifts never change.
+
+- A shift that starts today and ends tomorrow belongs to today. A day without a shift stays closed.
+- The extra time ends at the start of the next shift at the latest. If hours are lost by this, the run has a warning.
+- A closure in the middle or at the end of a shift ends the open time there, so the extra hours start at that time.
+- One function gives the longer intervals. The scheduler, the factory, the hours of MRP and the open hours of the results use it.
+- MRP gets the hours of the longest station, and the hours of all stations multiplied by the usable percent. Time after midnight counts on the next date.
+- If `plan_capacity` is off, MRP has no hours, and only the other three change.
+- A station of two work centers works longer for both, and the run has a warning. If the policy names both, the larger number of hours counts.
+- The normal week for the rule `latest_start` gets the extra hours of the middle week: all complete weeks of the run in the order of their extra hours. So a closed week does not change the order of the work.
+- A job costs only its working hours at the normal rate. The results have no price of the extra hours.
+- The time between two stops counts in open hours. A station with more hours has its stops earlier on the calendar.
 
 ### Length of the warm-up
 
