@@ -1019,6 +1019,24 @@ A request that the stored values cannot answer is an error that names the possib
 With several conditions, a request must choose one of them or separate the rows by them.
 Each answer lists the selected policies and conditions without results. They have no rows. A missing row of a count means zero only for the others.
 
+Three metrics use the value of a sales line. This value is the quantity of the line times the estimated cost of one unit. The estimated cost comes from the start of the run and is equal in all policies.
+
+| Metric | Value of one trial |
+|---|---|
+| Value on time | Value of the lines on time / value of all due lines * 100 |
+| Late value days | Sum of the value times the days late. A line that did not ship has the days until the end of the last extra day, so its part is a minimum. |
+| Value not shipped | Value of the lines that did not ship |
+
+Example: three lines have the values 100, 100 and 800. Only the last one is late, by 5 days. The value on time is 20 percent, and the late value days are 4,000.
+A line without an estimated cost is not in these values, and the answer has the number of such lines. If no line of a group has an estimated cost, the value is unknown and not zero.
+
+Two statistics exist only for the total of a policy in a condition:
+
+- **Range of the mean:** mean -/+ t * s / square root of n. n is the number of trials with a value, s is the standard deviation with n - 1, and t is the value of the t distribution for 97.5 percent and n - 1. Below 5 trials there is no range. With a base, it uses the differences of the trials. The range says how exact the mean is, and not where a single trial lies.
+- **Distance to the best policy:** the amount of the difference between the mean of the policy and the best mean of the selected policies in the same condition. The largest distance over the conditions says how much a policy can lose. It does not use single trials, because the best value of each trial contains luck. If a policy has no mean in one condition, its largest distance is unknown.
+
+Example: 10 trials have the mean -6 and s = 4. t is 2.262, so the range is from -8.861 to -3.139.
+
 A request can name a base: another policy, another condition or both. Each row then also has the values of the base with the same day, item or other dimension, the difference and the difference in percent.
 
 - Difference = shown value minus base value. In each trial, both sides have the same random events.
@@ -1034,6 +1052,22 @@ A request can name a base: another policy, another condition or both. Each row t
 - The costs of the supplied units have only a difference of the statistics.
 
 Example with 5 trials. Shown: 410, 420, 430, 440, 450. Base: 430, 410, 420, 420, 440. The means differ by 6 in both types. The value at 10 percent is -20 for the differences in each trial, and 0 for the difference of the two values.
+
+### Distribution of a metric
+
+A distribution answers how often a value is high or low, for example on how many days the stock value was above a limit.
+
+- First, each counted unit has one value in each trial. The unit is a day, a week, an item, a sales line, a work center, a vendor or a trial. Each metric has its possible units.
+- Then each trial has the percent of its units in each class. The statistics over the trials come last. The units of all trials are never put together, because the trials are the independent results.
+- For an average over time, a day or a week counts with its length. All other units count one time.
+- For a sum by week, a week with fewer than 7 counted days is left out. The answer has the number of these weeks.
+- A class contains its lower limit and not its upper limit. A number can also have its own class, and the next class starts above it.
+- The service chooses the limits from the values at 1 and 99 percent of all policies, conditions and trials. For trials, it uses the lowest and the highest value. The step is 1, 2 or 5 times a power of ten. It is the smallest step with at most the requested number of classes. Values outside get an open class.
+- If a value is 0 and none is below 0, 0 has its own class, and the rule for the step uses only the other values.
+- Sales lines by days late always have the classes of the report. The last class has the lines that did not ship.
+- With a base, the reader compares the percent of each class in each trial. The other form first takes the difference of each unit to the same unit of the base, and then the classes of these differences. A difference of 0 always has its own class.
+
+Example: the values at 1 and 99 percent are 412,000 and 588,000, and at most 12 classes are possible. A step of 10,000 needs 18 classes, and a step of 20,000 needs 10. So the limits go from 400,000 to 600,000.
 
 ### Report
 

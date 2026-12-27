@@ -1272,11 +1272,18 @@ curl -fsS "$api/simulation/$run_id/metric?metric=job_cost_difference&by=week,sit
 curl -fsS "$api/simulation/$run_id/metric?metric=item_stock_quantity,item_stock_value&by=item,day&policy=1&day_to=2026-05-31&limit=4" | jq '.rows'
 curl -fsS "$api/simulation/$run_id/metric?metric=load_pct,efficiency_pct&by=week,work_center&policy=1&stat=mean,p10,p90" | jq '.rows[:4]'
 curl -fsS "$api/simulation/$run_id/metric?metric=missed_lines&by=item&policy=2&base_policy=1&sort=-difference.missed_lines.mean" | jq '.rows[:4]'
+curl -fsS "$api/simulation/$run_id/metric?metric=value_on_time_pct,late_value_days&by=policy&stat=mean,mean_low,mean_high,distance_to_best" | jq '{rows,best}'
+curl -fsS "$api/simulation/$run_id/metric/distribution?metric=stock_value&count_by=day&by=policy" | jq '{classes,rows}'
+curl -fsS "$api/simulation/$run_id/metric/distribution?metric=days_past_need&count_by=line&policy=2&base_policy=1&form=differences" | jq '{classes,rows}'
 ```
 
 - `metric` takes up to four metrics and `by` up to three dimensions. With `trial` in `by`, each row has the single value of its trial.
 - Every statistic comes from the values of the trials. The service never calculates a percentile from other percentiles.
 - `base_policy` and `base_condition` compare each row with another policy or condition. The row then also has `base`, `difference` and `percent`. `difference=by_trial` first compares the same trial of both sides, and this is the default. `difference=of_statistics` compares the two statistics.
+- `mean_low` and `mean_high` are the ends of the 95 percent range of the mean. They say how exact the mean is, and not where a single trial lies. They are null below 5 trials with a value.
+- `distance_to_best` is the distance of the mean to the best mean of the selected policies in the same condition. `best` in the answer has the best policy of each condition and the largest distance of each policy. If a policy has no mean in one condition, its largest distance is null.
+- These three statistics need rows only by `policy` and `condition`. In a ranking of many items, some differences look real by chance.
+- `value_on_time_pct`, `late_value_days` and `not_shipped_value` use the value of each sales line: its quantity at estimated cost. `late_value_days` is the value times the days late. For a line that did not ship, this is a minimum, so show `not_shipped_value` next to it. A line without an estimated cost is not in these values, and `without_cost` has the number of such lines.
 - For sales lines, day and week are those of the need date. For all other metrics they are calendar days. `date_basis` names the meaning.
 - The stock value and the costs of completed jobs can also have the dimension `site`. A job counts completely on the day of its end.
 - Two work centers can share a station, so `stop_hours` and `stop_open_hours` of several work centers have no sum. Then `work_center` must be in `by`. The list names such dimensions in `single_value`.
@@ -1294,6 +1301,10 @@ curl -fsS "$api/simulation/$run_id/metric?metric=missed_lines&by=item&policy=2&b
 - You can delete sales orders after a run. The run keeps their numbers. Only a run from before migration 0026 shows the ID, if its order was already deleted at the migration.
 - `stop_hours` counts the elapsed time of the repairs. `stop_open_hours` has only the part in the open hours of the stations. It answers by policy, condition, trial and `work_center`, not by day. A run from before migration 0029 has no value for it.
 - `average_days_late` leaves out the lines that did not ship. To compare policies, use `average_days_late_all`. It counts them with their age at the end of the run.
+- `metric/distribution` answers how often a value is high or low, for example on how many days the stock was above a limit. `count_by` is the counted unit, for example `day`, `line` or `trial`. The list has the possible units of each metric.
+- Each trial has the percent of its units in each class. Then come the mean, p10 and p90 of these percents over the trials. A day or a week of an average over time counts with its length. For a sum by week, a week with fewer than 7 counted days is left out, and `left_out_weeks` has the number.
+- Without `limits`, the service chooses round class limits from all policies and conditions, so they do not move if you hide a policy. Send `limits` of an answer again to get the same classes. `target` gives the percent of the units above and below a number.
+- With a base, `form=shares` compares the percent of each class. `form=differences` puts the difference of each unit to the same unit of the base into classes.
 - `scrapped_value` and `reduced_orders` answer only by policy, condition and trial. A run from before migration 0021 has no value for them, and this does not mean zero.
 
 ### Change the forecast
