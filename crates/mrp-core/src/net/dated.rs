@@ -245,15 +245,7 @@ pub(super) fn run(
             }
         }
     }
-    assign(
-        plan,
-        pool,
-        if policy.safety_stock_policy == crate::SafetyStockPolicy::Hard {
-            safety
-        } else {
-            Decimal::ZERO
-        },
-    )
+    assign(plan, pool, safety)
 }
 
 // Step B. Real supplies precede all new lots, even when a new lot is faster.
