@@ -15,6 +15,8 @@ use crate::settings::Policy;
 /// The release windows of one policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseRule {
+    #[cfg(feature = "test-util")]
+    pub(crate) first_only: bool,
     dated: bool,
     replan_days: u32,
     release_days: u32,
@@ -52,6 +54,8 @@ impl ReleaseRule {
                 (node, row.planning_time_fence_days)
             });
         Self {
+            #[cfg(feature = "test-util")]
+            first_only: false,
             dated: snapshot.netting != mrp_core::Netting::Present,
             replan_days: policy.replan_days,
             release_days: policy.effective_release_days(),
@@ -117,7 +121,13 @@ impl ReleaseRule {
         let mut transfers = Vec::new();
         let mut purchases = Vec::new();
         let mut first = BTreeMap::new();
+        #[cfg(feature = "test-util")]
+        let mut seen = BTreeSet::new();
         for lot in chosen {
+            #[cfg(feature = "test-util")]
+            if self.first_only && lot.group.is_some_and(|group| !seen.insert(group)) {
+                continue;
+            }
             match lot.order_type {
                 OrderType::Work => jobs.push((lot.due_at, lot.id)),
                 OrderType::Transfer => transfers.push((lot.release_date, lot.id)),

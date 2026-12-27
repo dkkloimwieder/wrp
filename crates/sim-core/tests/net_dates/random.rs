@@ -274,3 +274,138 @@ fn two_hundred_plants() -> Test {
     assert_eq!(failures, 0, "{}", first.unwrap_or_default());
     Ok(())
 }
+
+#[test]
+#[ignore = "check 2 fails for fixed; run in release mode with --ignored --nocapture"]
+fn partial_release() -> Test {
+    let mut failures = 0;
+    for first in [false, true] {
+        for combine_start in [CombineStart::FirstNeed, CombineStart::Fixed] {
+            let mut changed = 0;
+            let mut late = 0;
+            let mut total = 0;
+            let mut moved = [0; 2];
+            let mut material = 0;
+
+            for case in [case_a(), case_b(), case_c(), case_d(), group()]
+                .into_iter()
+                .map(|p| {
+                    let i = p.inputs()?;
+                    Ok((p, i))
+                })
+                .chain((0..200).map(|seed| plant(seed).map(|(p, i, _)| (p, i))))
+            {
+                let (p, mut i) = case?;
+                i.inputs.snapshot.netting = Netting::MrpDates { combine_start };
+                let policy = &mut i.settings.policies[0];
+                policy.release_days = Some(if first { 7 } else { 0 });
+                policy.replan_days = 1;
+                policy.schedule_days = Some(1);
+                let run = if first {
+                    sim_core::fixture::follow::follow_first(&i, &p.sale_names())?
+                } else {
+                    follow(&i, &p.sale_names())?
+                };
+                let changes = all_changes(&run.days);
+                let mut differences = 0;
+                let mut table = String::new();
+                let mut previous = plan(&run.inputs[0])?;
+                for (pair, d) in run.inputs.array_windows::<2>().zip(run.days.iter().skip(1)) {
+                    let [a, b] = pair;
+                    let next = plan(b)?;
+                    let diff = compare((a, &previous), (b, &next), &d.progress, None)?;
+                    previous = next;
+                    material += diff.mrp;
+                    differences += diff.mrp + diff.scheduled;
+                    if table.is_empty() && !diff.table.is_empty() {
+                        table = format!("{}\n{}", p.name, diff.table);
+                    }
+                }
+                let missed = late_work(&run)
+                    || run
+                        .world
+                        .sales()
+                        .iter()
+                        .zip(&p.sales)
+                        .any(|(s, n)| s.shipped_at.is_none_or(|time| time > midnight(n.day)));
+                if differences > 0 {
+                    moved[usize::from(missed)] += 1;
+                }
+                if missed {
+                    late += 1;
+                }
+                if differences > 0 || !changes.is_empty() {
+                    changed += 1;
+                    total += changes.len();
+                    for change in &changes {
+                        println!("FIELD {} {change}", p.name);
+                    }
+                    println!(
+                        "{} first={first} {combine_start:?} late={} differences={differences} changes={}\n{table}",
+                        p.name,
+                        missed,
+                        changes.len()
+                    );
+                }
+            }
+            println!(
+                "PARTIAL {first} {combine_start:?} late={late} changed={changed} total={total} moved={moved:?} material={material}"
+            );
+            if combine_start == CombineStart::Fixed {
+                failures += changed;
+            }
+        }
+    }
+    assert_eq!(failures, 0);
+    Ok(())
+}
+
+#[test]
+fn stock_after_earlier_shift() -> Test {
+    let mut p = PlantSpec::new("shared", 18);
+    p.station("bench", "main");
+    p.station("mill", "main");
+    p.make("shaft", "main", 1, &[("mill", 4)], &[]);
+    p.make("pump", "main", 1, &[("bench", 1)], &[("shaft", 1, 0)]);
+    p.make("gate", "main", 1, &[("bench", 8)], &[("shaft", 1, 0)]);
+    p.sale("pump", 1, 13);
+    p.sale("gate", 2, 13);
+    for combine_start in [CombineStart::FirstNeed, CombineStart::Fixed] {
+        let mut i = p.inputs()?;
+        let policy = &mut i.settings.policies[0];
+        policy.release_days = Some(0);
+        policy.schedule_days = Some(1);
+        policy.replan_days = 1;
+        i.inputs.snapshot.netting = Netting::MrpDates { combine_start };
+        let run = follow(&i, &p.sale_names())?;
+        assert!(!late_work(&run));
+        assert!(
+            run.world
+                .sales()
+                .iter()
+                .all(|s| s.shipped_at == Some(midnight(13)))
+        );
+        let a = &run.inputs[9];
+        let b = &run.inputs[10];
+        let before = plan(a)?;
+        let after = plan(b)?;
+        let diff = compare((a, &before), (b, &after), &run.days[10].progress, None)?;
+        println!("{combine_start:?} {}", diff.table);
+        // Recorded check 2 failure. The completed shaft goes to the pump.
+        // Both remaining lots now serve gates and end on day 11.
+        assert_eq!((diff.mrp, diff.scheduled), (0, 1), "{}", diff.table);
+        let shafts = |r: &PlanningResult| {
+            let mut dates: Vec<_> = r
+                .planned_orders
+                .iter()
+                .filter(|o| o.node == b.opening_stock[0].node)
+                .map(|o| o.receipt_date)
+                .collect();
+            dates.sort();
+            dates
+        };
+        assert_eq!(shafts(&before), [date(10), date(11), date(12)]);
+        assert_eq!(shafts(&after), [date(11), date(11)]);
+    }
+    Ok(())
+}
