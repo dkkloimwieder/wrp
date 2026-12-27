@@ -9,9 +9,9 @@ use sim_core::{
     random::Generator,
 };
 use std::collections::{BTreeMap, BTreeSet};
-type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub(super) type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-fn plant(seed: u64) -> Test<(PlantSpec, PlantInputs, [usize; 6])> {
+pub(super) fn plant(seed: u64) -> Test<(PlantSpec, PlantInputs, [usize; 6])> {
     let mut genr = Generator::new(seed);
     let mut draw = |max: u32| u32::try_from(genr.next_u64() % u64::from(max)).unwrap_or_default();
     let mut p = PlantSpec::new(&format!("seed {seed}"), 20);
@@ -351,7 +351,7 @@ fn partial_release() -> Test {
             println!(
                 "PARTIAL {first} {combine_start:?} late={late} changed={changed} total={total} moved={moved:?} material={material}"
             );
-            if combine_start == CombineStart::Fixed {
+            if !first || combine_start == CombineStart::Fixed {
                 failures += changed;
             }
         }
@@ -391,9 +391,7 @@ fn stock_after_earlier_shift() -> Test {
         let after = plan(b)?;
         let diff = compare((a, &before), (b, &after), &run.days[10].progress, None)?;
         println!("{combine_start:?} {}", diff.table);
-        // Recorded check 2 failure. The completed shaft goes to the pump.
-        // Both remaining lots now serve gates and end on day 11.
-        assert_eq!((diff.mrp, diff.scheduled), (0, 1), "{}", diff.table);
+        assert_eq!((diff.mrp, diff.scheduled), (0, 0), "{}", diff.table);
         let shafts = |r: &PlanningResult| {
             let mut dates: Vec<_> = r
                 .planned_orders
@@ -405,7 +403,7 @@ fn stock_after_earlier_shift() -> Test {
             dates
         };
         assert_eq!(shafts(&before), [date(10), date(11), date(12)]);
-        assert_eq!(shafts(&after), [date(11), date(11)]);
+        assert_eq!(shafts(&after), [date(11), date(12)]);
     }
     Ok(())
 }
