@@ -298,7 +298,8 @@ mod tests {
         let mut snapshot = b.build();
         snapshot.policies[0].planning_method = PlanningMethod::None;
         let (calendars, graph) = validate::prepare(&snapshot)?;
-        let (mut result, inputs) = net::run(&snapshot, &graph, &calendars)?;
+        let (mut result, inputs) =
+            net::run::<false>(&snapshot, &graph, &calendars, &Default::default())?;
         let last = result.peggings.len() - 1;
         result.peggings[last].pegged_qty = amount.into();
         propagate::run(&snapshot, &calendars, inputs, &mut result)

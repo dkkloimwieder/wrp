@@ -1343,7 +1343,9 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
      Leave FOQ, reorder points, engineering holds and pure safety stock refills unchanged.
      Apply hard reservations and the retained input rules first.
      * Work in netting order within one item, site and pool. For grouping and the first supply pass,
-       count overdue dates as the snapshot date. Keep the original dates for scheduling and late reports.
+       use the snapshot date as the earliest day for available supply and the window start.
+       If the first need is overdue, combine only needs with its original date.
+       Stop POQ lookahead at the same boundary. Keep the original dates for scheduling and late reports.
        The first need still open after supply through its day starts a group on day `t`.
        Include following needs before `t + combine_days`. Skip needs already covered.
      * Start with the sources from `sources_for` for the first need. Keep only sources valid for every
@@ -1366,6 +1368,17 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
        after its last member. Use the group's own cutoff for the trigger and the usual individual
        cutoffs for later needs. Stop before exceeding the split limit. A fallback to the trigger
        alone keeps the entire group.
+     * **Check joined lots.** After shared hours and propagation, check original needs.
+       Count each sale, forecast and input of a real or firm order once. Use the date of its last unit.
+       From each late or undated need, follow all actual pegs through orders and phantom components.
+       Mark the item, site and pool of each new lot on these paths that serves different dates or parents.
+       Only mark policies that combine needs. With no marked pool, keep the plan.
+       Otherwise plan once more from the same snapshot. In marked pools only, keep different need
+       dates and different parents apart. Stop POQ at these boundaries too. Reuse legal surplus.
+       Keep existing orders, reservations and lot rules. Place all hours again and propagate again.
+       Prefer fewer original needs without a coverage date. Then prefer fewer total calendar days late.
+       Count no early days and give each need the same weight. Keep the first plan on a tie
+       or if the second exceeds a lot or row limit. Never combine results from the two plans.
    * **Receipt cutoff.** Methods `none` and `rop` have no cutoff for late receipts.
      For MRP, set `attainable_day` once per group, separate need or refill after counting supply through its first day.
      Use the open quantity or the remaining gap below the floor. Exclude later needs.
@@ -2005,8 +2018,8 @@ The rest has two known reasons. The check of the safety stock can plan a refill 
 | 168. An open undated common pool line has 10 units, 4 fulfilled and no releases. Forecast 10 on D0 with a zero-day window. Repeat with the line due on D0. `row_168_undated_open_sale_consumes_forecast_like_a_sale_due_today` | In both cases, consume all 10 forecast units. Create one sales requirement for 6 and no forecast requirement. |
 | 169. Add a closed release for 2 on D-1 to the undated line in row 168. `row_169_undated_sale_with_a_closed_release_consumes_only_open_units_today` | Only the 6 open units consume forecast on D0. Plan 6 sales units and 4 forecast units. |
 | 170. Close the undated line in row 168 without a release. `row_170_undated_closed_sale_leaves_the_snapshot_forecast_intact` | Keep the full forecast of 10. Create no sales requirement. |
-| 171. Three overdue sales of 100. Make ten per day. Test L4L and seven-day POQ. | Peg all three late to 300 on D30. With combination off, make three lots of 100. |
-| 172. Repeat with maximum 120, then add minimum 90 or multiple 50. | Make 120, 120 and 60. Use 60 on D6 first. The minimum gives 120, 90 and 90. The multiple gives three lots of 100. Conversion covers every sale. |
+| 171. Sales of 100 on D-3, D-2 and D-1. Make ten per day. Test L4L and seven-day POQ. | Make three lots of 100 on D10, also with combination off. |
+| 172. Put all three sales on D-1. Repeat with maximum 120, then add minimum 90 or multiple 50. | Make 120, 120 and 60. Use 60 on D6 first. The minimum gives 120, 90 and 90. The multiple gives three lots of 100. Conversion covers every sale. |
 | 173. Make one per day. Two sales of 1 on D0 and one on D1. | With combination off, make three lots. A one-day window gives two lots and a two-day window gives one. After conversion order nothing. |
 | 174. Make one per day. Need 1 on D0 and 1 on D1. A PO supplies 1 on D2. | With a two-day window, make 1 on D1. Keep the D2 cutoff after conversion. |
 | 175. Two sales of 2 on consecutive days. | L4L orders 2 twice with one day and 4 once with two days. |
@@ -2154,6 +2167,11 @@ The rest has two known reasons. The check of the safety stock can plan a refill 
 | 326. Hours moved a job for 80 pumps from D12 to D2. 40 frames are in stock, and an open job makes 40 for D9. Repeat with 16 pumps. `stock_for_a_part_of_the_job_gives_no_second_order` | Plan no new frames. Recommend `reschedule_in` for the frame job. |
 | 327. Two sales need 8 frames each on D0, and an open job makes 16 for D2. Hours moved a pump job from D21 to D20, and its frames come on D21. `needs_of_one_day_leave_the_job_its_order` | Plan no new frames and cancel no job. |
 | 328. Two jobs each use 5 X on D0 and make 5 X on D2. A sale needs 10 X on D3. No stock. Buying takes 10 days. Repeat with three jobs and a sale of 15. `row_328_rework_jobs_need_independent_inputs` | Buy 5 X for each input. Use the job outputs for the sale. Report no dependency cycle. |
+| 329. Needs of 2 and 3 on D-2, 4 on D-1 and 1 on D0. Try L4L and seven-day POQ. | Make 5, 4 and 1 separately. |
+| 330. Make 11 for D2 and 4 for D6 in one day. Combine seven days. Stock covers 11. Buy parts in five days, then repeat without a source of new parts. | Make 11 for D2. The last 4 arrive on D6 or have no known date. Keep unrelated joins. |
+| 331. Two jobs need a common part on the same day. Stock for its inputs covers only the first job. | Separate the parts by parent when this saves late days. |
+| 332. Buy in four days for D1 and D2. Combine two days. | Both plans have five late days. Keep the single purchase. |
+| 333. Apply the joined lot check to the first plan of row 173. | The two-day window gives two lots in the final plan. Separating D1 reduces the total from eight late days to four. Conversion covers all sales. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the

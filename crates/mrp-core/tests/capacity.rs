@@ -148,8 +148,8 @@ fn capacity_01_old_snapshots_and_disabled_plans() {
             checksum = checksum.wrapping_mul(31).wrapping_add(u64::from(byte));
         }
     }
-    // Recorded before adding placement, over the complete ordered JSON results.
-    assert_eq!(checksum, 17_497_327_885_598_524_483);
+    // Includes the choice of joined lots with capacity off, over the complete ordered JSON results.
+    assert_eq!(checksum, 18_216_316_739_130_378_846);
 }
 
 #[test]

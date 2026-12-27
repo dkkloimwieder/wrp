@@ -70,22 +70,20 @@ fn next_run(s: PlanningSnapshot, first: &PlanningResult) -> Result<PlanningResul
 }
 
 #[test]
-fn row_171_overdue_sales_share_one_late_work_order() -> Result<(), PlanError> {
+fn row_171_overdue_dates_have_separate_work_orders() -> Result<(), PlanError> {
     for poq in [false, true] {
         let mut s = overdue(poq);
         assert_eq!(s.policies[0].combine_days, 1);
         let r = plan(&s)?;
-        assert_eq!(r.planned_orders.len(), 1);
-        let order = &r.planned_orders[0];
-        assert_eq!(
-            (order.quantity, order.available_date),
-            (300.into(), day(30))
-        );
+        assert_eq!(r.planned_orders.len(), 3);
+        for lot in &r.planned_orders {
+            assert_eq!((lot.quantity, lot.available_date), (100.into(), day(10)));
+        }
         assert_eq!(r.peggings.len(), 3);
         for (req, date) in r.requirements.iter().zip([-3, -2, -1]) {
             assert_eq!(req.need_date, day(date));
             assert!(r.pegs(req.id).any(|p| p.late
-                && p.supply == SupplyRef::Planned(order.id)
+                && p.effective_avail_date == Some(day(10))
                 && p.pegged_qty == 100.into()));
         }
         assert!(next_run(s.clone(), &r)?.planned_orders.is_empty());
@@ -106,6 +104,9 @@ fn row_172_members_take_the_earliest_split_first() -> Result<(), PlanError> {
             (0, Some(50), [100, 100, 100]),
         ] {
             let mut s = overdue(poq);
+            for row in &mut s.demands {
+                row.need_date = day(-1);
+            }
             let source = &mut s.sources[0];
             source.max_order_qty = Some(120.into());
             source.min_order_qty = min.into();
@@ -134,6 +135,9 @@ fn row_172_members_take_the_earliest_split_first() -> Result<(), PlanError> {
         }
     }
     let mut s = overdue(false);
+    for row in &mut s.demands {
+        row.need_date = day(-1);
+    }
     s.sources[0].min_order_qty = 200.into();
     let r = plan(&s)?;
     assert_eq!(r.planned_orders.len(), 1);
@@ -143,13 +147,13 @@ fn row_172_members_take_the_earliest_split_first() -> Result<(), PlanError> {
 }
 
 #[test]
-fn row_173_converted_lots_cover_the_next_day_too() -> Result<(), PlanError> {
-    for (days, count) in [(0, 3), (1, 2), (2, 1)] {
+fn row_333_separating_the_next_day_reduces_total_delay_after_row_173() -> Result<(), PlanError> {
+    for (days, count) in [(0, 3), (1, 2), (2, 2)] {
         let mut s = production(&[(1, 0), (1, 0), (1, 1)], &[], true, false);
         s.policies[0].combine_days = days;
         let first = plan(&s)?;
         assert_eq!(first.planned_orders.len(), count);
-        if days == 1 {
+        if days > 0 {
             assert_eq!(first.planned_orders[0].available_date, day(2));
             assert_eq!(first.planned_orders[1].available_date, day(1));
         }
@@ -624,5 +628,123 @@ fn row_189_a_partial_distant_receipt_keeps_the_poq_refill_cutoff() -> Result<(),
     assert_eq!(r.planned_orders.len(), 1);
     let refill = &r.planned_orders[0];
     assert_eq!((refill.quantity, refill.available_date), (3.into(), day(3)));
+    Ok(())
+}
+
+#[test]
+fn row_329_only_the_same_overdue_date_joins() -> Result<(), PlanError> {
+    for poq in [false, true] {
+        let s = production(&[(2, -2), (3, -2), (4, -1), (1, 0)], &[], true, poq);
+        let result = plan(&s)?;
+        let sizes: Vec<_> = result
+            .planned_orders
+            .iter()
+            .map(|lot| lot.quantity)
+            .collect();
+        assert_eq!(sizes, [Decimal::from(5), 4.into(), 1.into()]);
+    }
+    Ok(())
+}
+
+#[test]
+fn row_330_the_first_units_can_use_stock_without_waiting_for_the_rest() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let x = b.item("X");
+    let p = b.item("P");
+    let bom = b.bom(&x);
+    b.component(&bom, &p, 1);
+    b.make(&x, &bom, 1);
+    b.buy(&p, 5);
+    b.free_stock(&p, 11);
+    b.sale(&x, 11, 2);
+    b.sale(&x, 4, 6);
+    let y = b.item("Y");
+    b.buy(&y, 1);
+    b.sale(&y, 2, 4);
+    b.sale(&y, 3, 6);
+    let mut s = b.build();
+    for policy in &mut s.policies {
+        policy.combine_days = 7;
+    }
+    for last in [Some(day(6)), None] {
+        if last.is_none() {
+            for policy in &mut s.policies {
+                if policy.item_id == p.item_id {
+                    policy.planning_method = PlanningMethod::None;
+                }
+            }
+        }
+        let result = plan(&s)?;
+        let dates: Vec<_> = result
+            .requirements
+            .iter()
+            .filter(|r| r.node == x)
+            .map(|r| r.projected_coverage_date)
+            .collect();
+        assert_eq!(dates, [Some(day(2)), last]);
+        assert_eq!(
+            result
+                .planned_orders
+                .iter()
+                .filter(|lot| lot.node == y)
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn row_331_same_day_parts_of_different_parents_can_finish_separately() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let part = b.item("part");
+    let raw = b.item("raw");
+    let bom = b.bom(&part);
+    b.component(&bom, &raw, 1);
+    b.make(&part, &bom, 1);
+    b.buy(&raw, 6);
+    b.free_stock(&raw, 1);
+    for name in ["A", "B"] {
+        let x = b.item(name);
+        let bom = b.bom(&x);
+        b.component(&bom, &part, 1);
+        b.make(&x, &bom, 1);
+        b.sale(&x, 1, 3);
+    }
+    let mut s = b.build();
+    for capacity in [None, Some(mrp_core::CapacityInput::default())] {
+        s.capacity = capacity;
+        let result = plan(&s)?;
+        let mut dates: Vec<_> = result
+            .requirements
+            .iter()
+            .filter(|r| r.enables_supply.is_none())
+            .map(|r| r.projected_coverage_date)
+            .collect();
+        dates.sort();
+        assert_eq!(dates, [Some(day(3)), Some(day(8))]);
+    }
+    Ok(())
+}
+
+#[test]
+fn row_332_a_tie_keeps_the_joined_purchase() -> Result<(), PlanError> {
+    let mut s = production(&[(1, 1), (1, 2)], &[], false, false);
+    s.policies[0].combine_days = 2;
+    let result = plan(&s)?;
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(result.planned_orders[0].quantity, Decimal::from(2));
+    Ok(())
+}
+
+#[test]
+fn no_second_pass_without_a_late_need_or_without_combination() -> Result<(), PlanError> {
+    for (days, first) in [(2, 5), (0, 1)] {
+        let mut s = production(&[(1, first), (1, first + 1)], &[], false, false);
+        s.policies[0].combine_days = days;
+        let mut passes = 0;
+        mrp_core::fixture::plan_with_stages(&s, |stage| passes += usize::from(stage == "net"))?;
+        assert_eq!(passes, 1);
+    }
     Ok(())
 }

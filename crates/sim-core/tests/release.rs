@@ -469,3 +469,36 @@ fn with_a_release_ahead_the_schedule_has_only_real_orders() {
     // The job is real at the plan and starts as soon as its part is there.
     assert!(created < started, "{created:?} {started:?}");
 }
+
+#[test]
+fn overdue_sales_ship_while_more_sales_arrive_without_a_release_window() {
+    let mut b = PlantBuilder::new(60);
+    let a = b.item("A");
+    let p = b.item("P");
+    b.catalog.buy(&p, 4);
+    b.station("M1", &a.site_location_id, &[(0, DAY_S)], &[]);
+    b.make(
+        &a,
+        1,
+        vec![step(10, "M1", 0, 3600)],
+        &[(&p, Decimal::ONE, 0)],
+    );
+    let sales = (1..=15)
+        .map(|day| sale(&format!("{day:02}"), &a, 1, day))
+        .collect();
+    let plant = b.build(Opening {
+        sales,
+        ..Opening::default()
+    });
+    let options = Options {
+        days: 14,
+        release_days: 0,
+        ..Options::default()
+    };
+    let mut prepared = plant.prepare(&options);
+    prepared.known_days = Some(1);
+    let run = plant.run_prepared(&prepared, &options);
+    for i in 0..8 {
+        assert!(run.shipped(i).is_some(), "sale {i}");
+    }
+}

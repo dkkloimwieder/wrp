@@ -544,6 +544,7 @@ fn review_7_purchase_receipt_includes_processing() {
 // FNV-1a over consecutive compact JSON results in seed order, one digest per mode.
 // The second value changed when MRP began to place the hours by date, and again when the
 // first receipt began to serve the lot with the first hours.
+// Both modes now separate joined lots when the second plan reduces delay.
 #[test]
 fn default_plan_digests() {
     let mut digests = [0xcbf29ce484222325_u64; 2];
@@ -562,7 +563,7 @@ fn default_plan_digests() {
     }
     assert_eq!(
         digests,
-        [13_124_264_236_880_672_236, 18_260_473_178_879_967_258]
+        [16_649_373_438_740_543_727, 16_740_770_696_630_318_804]
     );
 }
 

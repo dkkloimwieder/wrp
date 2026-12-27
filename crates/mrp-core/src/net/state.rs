@@ -161,6 +161,8 @@ impl PendingDemand<'_> {
 /// One balance per supply, shared by hard matching and the soft supply queue.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct PoolState<'a> {
+    /// Separate dates and parents on the second pass.
+    pub(super) separate: bool,
     pub(super) demands: Vec<PendingDemand<'a>>,
     /// Unassigned quantities in requirement order, independent of dated coverage.
     pub(super) open_qty: BTreeMap<ReqId, Decimal>,

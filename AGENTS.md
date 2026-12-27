@@ -178,6 +178,7 @@ The repository separates planning, database access, and migrations.
   `capacity/by_date.rs` gives hours to the lots after netting, the latest need first. Netting must not read the hours of other work. `history.rs` has the values that the simulation keeps from one plan to the next.
   `net/moved.rs` keeps the open orders for needs that hours moved to an earlier day. It takes their units out of the netting, so the netting has only real dates.
 - `crates/mrp-core/src/pooling.rs` decides which items get the grouping window of a run. The extraction and the item settings of the simulation use this one rule.
+- `crates/mrp-core/src/joins.rs` follows pegs from late needs. Only the pools it finds can separate dates and parents in a second plan. Keep overdue dates apart in both plans.
 - `crates/wamn-mrp/` is the Postgres layer and the `wamn-mrp` command.
 - `crates/wamn-mrp/src/whole_units.rs` lists the stored quantities of items. Add each new column with a quantity of an item there, or to the list of columns that its test leaves out.
   A new posting locks the unit types with `lock_types` and checks its quantity with `posting_quantity`.
