@@ -526,7 +526,9 @@ impl SchedInput<'_, '_> {
                     Some(PegSupply::Order(k)) => {
                         if let Some(key) = nodes.maker(&supply_of(k, self.world)) {
                             pool.output(key, row.quantity, Some(self.lag(&p.node)));
-                        } else if let Some(t) = self.ready_at(k)? {
+                        } else if !row.uncertain
+                            && let Some(t) = self.ready_at(k)?
+                        {
                             pool.receipt(&row.name, row.quantity, self.relative(t)?, None);
                         }
                     }
@@ -578,10 +580,10 @@ impl SchedInput<'_, '_> {
                 _ => None,
             }
             .ok_or_else(|| error::invalid_plan(format!("missing date for {key:?}")))?;
-            pools
+            let pool = pools
                 .entry(need.node().clone())
-                .or_insert_with(|| Pool::new(&need.node().item_id.0))
-                .need(c, need.open(), self.midnight(date)?);
+                .or_insert_with(|| Pool::new(&need.node().item_id.0));
+            nodes.need(pool, c, need.open(), self.midnight(date)?);
         }
         s.pools = pools
             .into_values()

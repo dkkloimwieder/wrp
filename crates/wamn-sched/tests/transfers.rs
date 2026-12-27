@@ -319,7 +319,7 @@ async fn test_01_late_production_moves_the_transfer_and_the_receiving_job(
     let mut options = options(mrp_run);
     options.extract.capacity_mode = CapacityMode::Finite;
     let mut shared = Row::delayed(14);
-    shared.status_reason = Some("predecessor_delayed".into());
+    shared.status_reason = Some("material_delayed".into());
     let outcome = shop
         .check(&options, &shared, at(4) + Duration::hours(14))
         .await?;

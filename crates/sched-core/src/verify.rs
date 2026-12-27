@@ -111,11 +111,9 @@ pub(crate) fn verify_schedule(
     for op in ops.values() {
         if config.material_mode == MaterialConstraintMode::On {
             if !op.blocked_by(ExceptionType::MaterialUnavailable)
-                || !snapshot.pools.iter().any(|p| {
-                    p.needs
-                        .iter()
-                        .any(|(k, _, _)| k.as_operation() == Some(&op.row.op_key))
-                })
+                || !replay
+                    .short
+                    .contains(&NodeKey::Operation(op.row.op_key.clone()))
             {
                 op.check_material()?;
             }
@@ -132,11 +130,7 @@ pub(crate) fn verify_schedule(
         }
         if shared
             && transfer.blocked_by(ExceptionType::MaterialUnavailable)
-            && snapshot.pools.iter().any(|p| {
-                p.needs
-                    .iter()
-                    .any(|(k, _, _)| matches!(k,NodeKey::Transfer(t) if t==*id))
-            })
+            && replay.short.contains(&NodeKey::Transfer((*id).clone()))
         {
             continue;
         }
@@ -1092,6 +1086,7 @@ mod tests {
         let mut snapshot = builder.build();
         snapshot.resources[0].efficiency_factor = Decimal::new(5, 1);
         let result = SchedulingResult {
+            placement_order: Vec::new(),
             operations: vec![
                 scheduled(&cut, 0, 9, 2, 5),
                 scheduled(&mark, 12, 12, 0, 0),
@@ -1147,6 +1142,7 @@ mod tests {
         let key = op_key(&b.order("parts", 1, [op]), "cut");
         let run = booking(&key, &LoadTarget::Resource(id), BookingPhase::Run, 0, 1);
         let result = SchedulingResult {
+            placement_order: Vec::new(),
             operations: vec![scheduled(&key, 0, 1, 0, 1)],
             transfers: vec![],
             bookings: vec![run.clone(), run],
@@ -1207,6 +1203,7 @@ mod tests {
             required_capabilities: vec![],
         };
         let result = SchedulingResult {
+            placement_order: Vec::new(),
             operations: vec![scheduled(&key, 0, 6, 0, 6)],
             transfers: vec![],
             bookings: vec![booking(&key, &target, BookingPhase::Run, 0, 6)],
@@ -1493,6 +1490,7 @@ mod tests {
         let mut s = b.build();
         // [2,3) is closed, but the run skips the open second [3,4).
         let result = SchedulingResult {
+            placement_order: Vec::new(),
             operations: vec![scheduled(&key, 0, 5, 2, 1)],
             transfers: vec![],
             bookings: vec![
@@ -1561,6 +1559,7 @@ mod tests {
         let key = op_key(&order, "cut");
         let target = LoadTarget::Resource(s.resources[0].id.clone());
         let result = SchedulingResult {
+            placement_order: Vec::new(),
             operations: vec![scheduled(&key, start, end, 0, seconds)],
             transfers: vec![],
             bookings: if seconds == 0 {

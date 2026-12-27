@@ -88,6 +88,7 @@ async fn fixture(pool: &PgPool) -> TestResult<Case> {
         required_capabilities: vec![key(capability)],
     };
     let result = SchedulingResult {
+        placement_order: Vec::new(),
         operations: vec![
             ScheduledOperation {
                 op_key: op.clone(),

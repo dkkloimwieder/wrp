@@ -13,7 +13,10 @@ const DAY_S: u64 = 86_400;
 /// Finds the end of each sale and the supply that decides it.
 pub(super) fn all(supplies: &Supplies<'_>) -> Vec<SaleResult> {
     let sales = supplies.context.sales.iter();
-    sales.map(|sale| supplies.sale(sale)).collect()
+    sales
+        .enumerate()
+        .map(|(i, sale)| supplies.sale(i, sale))
+        .collect()
 }
 
 /// Finds the supplies of the sales in the schedule.
@@ -21,7 +24,7 @@ pub(super) fn all(supplies: &Supplies<'_>) -> Vec<SaleResult> {
 pub(super) struct Supplies<'a> {
     shop: &'a Shop<'a>,
     context: &'a ExplainContext<'a>,
-    processing: HashMap<&'a OrderRef, &'a crate::EdgeLag>,
+    external: BTreeMap<(usize, usize), SchedTime>,
     // Only lookups use these maps, so their order does not matter.
     orders: HashMap<&'a OrderRef, usize>,
     transfers: HashMap<&'a TransferRef, usize>,
@@ -29,18 +32,16 @@ pub(super) struct Supplies<'a> {
 }
 
 impl<'a> Supplies<'a> {
-    pub(super) fn new(shop: &'a Shop<'a>, context: &'a ExplainContext<'a>) -> Self {
+    pub(super) fn new(
+        shop: &'a Shop<'a>,
+        context: &'a ExplainContext<'a>,
+        external: BTreeMap<(usize, usize), SchedTime>,
+    ) -> Self {
         let orders = shop.orders.iter();
         let transfers = shop.transfers.iter().enumerate();
         let ejected = shop.ejected.iter().enumerate();
         Self {
-            processing: shop
-                .snapshot
-                .pools
-                .iter()
-                .flat_map(|p| p.outputs.iter())
-                .filter_map(|(k, _, lag)| Some((&k.as_operation()?.order_ref, lag.as_ref()?)))
-                .collect(),
+            external,
             orders: orders
                 .map(|o| (&o.input.order_ref, o.operations.end - 1))
                 .collect(),
@@ -62,24 +63,13 @@ impl<'a> Supplies<'a> {
 
     /// Returns when the goods of a supply are usable.
     ///
-    /// Apply goods processing for shared production. Give the end
-    /// of work by its position.
     fn usable_at(
         &self,
         holder: Holder,
         end: impl Fn(usize) -> Option<SchedTime>,
     ) -> Option<SchedTime> {
         match holder {
-            Holder::Operation(index) => {
-                let order = &self.shop.orders[self.shop.operations[index].order]
-                    .input
-                    .order_ref;
-                crate::shared::usable(
-                    self.shop.snapshot,
-                    end(index)?,
-                    self.processing.get(order).copied(),
-                )
-            }
+            Holder::Operation(index) => end(index),
             Holder::Transfer(index) => {
                 let arrival_at = end(self.shop.operations.len() + index)?;
                 let transfer = self.shop.transfers[index];
@@ -98,15 +88,16 @@ impl<'a> Supplies<'a> {
         }
     }
 
-    fn sale(&self, sale: &Sale) -> SaleResult {
+    fn sale(&self, i: usize, sale: &Sale) -> SaleResult {
         let supplies: Vec<_> = sale
             .supplies
             .iter()
             .enumerate()
             .map(|(index, row)| {
                 let last = self.holder(&row.supply);
-                let usable_at =
-                    last.and_then(|holder| self.usable_at(holder, |index| self.shop.end(index)));
+                let usable_at = self.external.get(&(i, index)).copied().or_else(|| {
+                    last.and_then(|holder| self.usable_at(holder, |index| self.shop.end(index)))
+                });
                 (index, last, usable_at.map(|at| (at, row.need_end_at)))
             })
             .collect();
@@ -156,8 +147,12 @@ impl<'a> Supplies<'a> {
         end: impl Fn(usize) -> Option<SchedTime>,
     ) -> Option<u64> {
         let mut late_s = 0;
-        for row in &self.context.sales[sale].supplies {
-            let usable_at = self.usable_at(self.holder(&row.supply)?, &end)?;
+        for (i, row) in self.context.sales[sale].supplies.iter().enumerate() {
+            let usable_at = self
+                .external
+                .get(&(sale, i))
+                .copied()
+                .or_else(|| self.usable_at(self.holder(&row.supply)?, &end))?;
             let delay = usable_at.0.saturating_sub(row.need_end_at.0);
             late_s = late_s.max(u64::try_from(delay).unwrap_or(0));
         }

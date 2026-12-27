@@ -948,3 +948,155 @@ fn verifier_rejects_times_past_the_number_range() -> Result<(), SchedError> {
     assert!(verify_schedule(&s, &r).is_err_and(|e| e.is_precedence_violation()));
     Ok(())
 }
+
+fn shared_trip(day: i64) -> SchedulingSnapshot {
+    let mut shop = Shop::new();
+    shop.b.finite(PriorityPolicy::DueDate);
+    let id = shop.ship("trip");
+    let mut s = shop.b.build();
+    let mut p = sched_core::shared::Pool::new("part");
+    p.need(id.into(), 1.into(), SchedTime(0));
+    p.receipt("buy", 1.into(), SchedTime(at(day, 0)), None);
+    s.pools.push(p);
+    s
+}
+#[test]
+fn shared_no_fit() -> Result<(), SchedError> {
+    let s = shared_trip(13);
+    let r = schedule(&s)?;
+    assert_eq!(r.transfers[0].status_reason, Some(NoFitInHorizon));
+    verify_schedule(&s, &r)
+}
+#[test]
+fn shared_idle() -> Result<(), SchedError> {
+    let mut s = shared_trip(10);
+    let r = schedule(&s)?;
+    s.pools[0].receipt("stock", 1.into(), SchedTime(0), None);
+    assert!(verify_schedule(&s, &r).is_err());
+    Ok(())
+}
+#[test]
+fn shared_false_shortage() -> Result<(), SchedError> {
+    let mut s = shared_trip(10);
+    s.pools[0].receipts.clear();
+    let r = schedule(&s)?;
+    s.pools[0].receipt("stock", 1.into(), SchedTime(0), None);
+    assert!(verify_schedule(&s, &r).is_err());
+    Ok(())
+}
+
+#[test]
+fn shared_random_plants() -> Result<(), SchedError> {
+    use proptest::{
+        prelude::RngExt,
+        test_runner::{RngAlgorithm, TestRng},
+    };
+    use rust_decimal::Decimal;
+    use sched_core::{
+        material::{Consumer, MaterialContext, MaterialRow, Supply, add_edges, resolve},
+        shared::Pool,
+    };
+    for seed in 0u64..500 {
+        let mut rng = TestRng::from_seed(RngAlgorithm::ChaCha, &seed.to_le_bytes().repeat(4));
+        let mut shop = Shop::new();
+        shop.b.finite(PriorityPolicy::LatestStart);
+        let group = shop
+            .b
+            .group("both", &[shop.west.clone(), shop.east.clone()]);
+        let mut jobs = Vec::new();
+        for name in ["make", "other", "first", "second", "finish", "last"] {
+            let id = shop.b.order(
+                name,
+                at(rng.random_range(4..12), 0),
+                [operation(
+                    "work",
+                    1,
+                    group.clone(),
+                    RunDuration::FixedSeconds(rng.random_range(1..7200)),
+                )],
+            );
+            jobs.push(op_key(&id, "work"));
+        }
+        let trip = shop.ship("move");
+        let mut s = shop.b.build();
+        s.resources.retain(|r| r.id != ExtKey("north".into()));
+        let mut raw = Pool::new("raw");
+        let mut part = Pool::new("part");
+        let mut moved = Pool::new("moved");
+        let mut kit = Pool::new("kit");
+        for i in 0..2 {
+            let qty = Decimal::from(rng.random_range(1..5));
+            raw.receipt(
+                "lot",
+                qty,
+                SchedTime(at(rng.random_range(1..4), 0)),
+                Some(SchedTime(at(rng.random_range(6..12), 0))),
+            );
+            raw.need(jobs[i].clone().into(), qty, SchedTime(0));
+            part.output(jobs[i].clone().into(), 1.into(), None);
+            moved.need(jobs[i + 2].clone().into(), 1.into(), SchedTime(0));
+            kit.output(jobs[i + 2].clone().into(), 1.into(), None);
+            kit.need(jobs[i + 4].clone().into(), 1.into(), SchedTime(0));
+        }
+        part.need(trip.clone().into(), 1.into(), SchedTime(0));
+        part.need(jobs[4].clone().into(), 1.into(), SchedTime(0));
+        moved.output(trip.into(), 1.into(), None);
+        moved.receipt(
+            "buy",
+            1.into(),
+            SchedTime(at(rng.random_range(1..6), 0)),
+            None,
+        );
+        let row = MaterialRow {
+            consumer: Consumer::Order(jobs[5].order_ref.clone(), None),
+            line: "reserved".into(),
+            item: None,
+            growth: None,
+            lot: None,
+            lot_operation: None,
+            has_unassigned: Some(false),
+            supply: Supply::Order(jobs[0].order_ref.clone()),
+            uncertain: false,
+            ready_at: None,
+        };
+        let links = resolve(
+            &mut s,
+            [row],
+            &MaterialContext {
+                scope: Default::default(),
+                started: &Default::default(),
+                ejected: &Default::default(),
+            },
+        );
+        add_edges(&mut s, links.edges, |_| EdgeLag::WallSeconds(0));
+        s.pools = vec![raw, part, moved, kit];
+        let covered = s.pools.iter().all(|p| {
+            let stock: Decimal = p
+                .receipts
+                .iter()
+                .filter(|r| r.at <= s.config.horizon_end_at)
+                .map(|r| r.qty)
+                .sum();
+            let made: Decimal = p.outputs.iter().map(|r| r.1).sum();
+            stock + made >= p.needs.iter().map(|r| r.1).sum::<Decimal>()
+        });
+        let r = schedule(&s)?;
+        verify_schedule(&s, &r)?;
+        assert!(
+            covered
+                && r.operations.iter().all(|o| o.scheduled_start_at.is_some())
+                && r.transfers[0].dispatch_at.is_some(),
+            "seed {seed}"
+        );
+        s.orders.reverse();
+        s.resources.reverse();
+        s.pools.reverse();
+        for p in &mut s.pools {
+            p.needs.reverse();
+            p.receipts.reverse();
+            p.outputs.reverse();
+        }
+        assert_eq!(r, schedule(&s)?, "seed {seed}");
+    }
+    Ok(())
+}

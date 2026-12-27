@@ -4,7 +4,8 @@ use crate::{
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 
 /// Which MRP assignments bind the scheduler.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +60,9 @@ pub struct Pool {
     pub receipts: Vec<Receipt>,
     /// Consumer, units and MRP need time.
     pub needs: Vec<(NodeKey, Decimal, SchedTime)>,
+    /// The first step checks these later needs before work starts.
+    #[serde(default)]
+    pub upfront: BTreeMap<NodeKey, NodeKey>,
     /// Producer, units and goods processing.
     pub outputs: Vec<(NodeKey, Decimal, Option<EdgeLag>)>,
 }
@@ -72,6 +76,7 @@ impl Pool {
             item_id: crate::ExtKey(item.into()),
             receipts: vec![],
             needs: vec![],
+            upfront: Default::default(),
             outputs: vec![],
         }
     }
@@ -120,14 +125,61 @@ fn add(x: &mut Decimal, q: Decimal) -> Result<(), SchedError> {
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Profile {
     // Cumulative free units at each change.
     balance: BTreeMap<SchedTime, Decimal>,
     lots: Vec<Receipt>,
     uses: BTreeMap<SchedTime, Decimal>,
+    // For uses in time order we can continue from the last one.
+    cursor: Option<Cursor>,
+}
+
+#[derive(Default, Clone)]
+struct Cursor {
+    next: usize,
+    available: BinaryHeap<Reverse<(SchedTime, Decimal)>>,
+    used: Decimal,
+}
+impl Cursor {
+    fn consume(
+        &mut self,
+        lots: &[Receipt],
+        at: SchedTime,
+        mut need: Decimal,
+    ) -> Result<Decimal, SchedError> {
+        while let Some(lot) = lots.get(self.next).filter(|r| r.at <= at) {
+            if let Some(last) = lot.last {
+                self.available.push(Reverse((last, lot.qty)));
+            }
+            self.next += 1;
+        }
+        while need > Decimal::ZERO {
+            let Some(Reverse((last, qty))) = self.available.pop() else {
+                break;
+            };
+            if last < at {
+                continue;
+            }
+            let take = need.min(qty);
+            need -= take;
+            if qty > take {
+                self.available.push(Reverse((last, qty - take)));
+            }
+        }
+        add(&mut self.used, need)?;
+        Ok(self.used)
+    }
 }
 impl Profile {
+    // A short final balance cannot improve by adding claims.
+    pub fn can_cover(&self, qty: Decimal) -> bool {
+        !self.lots.is_empty()
+            || self
+                .balance
+                .last_key_value()
+                .is_some_and(|(_, q)| *q >= qty)
+    }
     pub fn expires_between(&self, from: SchedTime, to: SchedTime) -> bool {
         self.lots
             .iter()
@@ -146,7 +198,10 @@ impl Profile {
                 a.change(r.at.max(SchedTime(0)), r.qty)?;
             }
         }
-        a.lots.sort_by_key(|r| r.last);
+        a.lots.sort_by_key(|r| (r.at, r.last));
+        if !a.lots.is_empty() {
+            a.cursor = Some(Cursor::default());
+        }
         Ok(a)
     }
     pub fn change(&mut self, t: SchedTime, q: Decimal) -> Result<(), SchedError> {
@@ -165,30 +220,46 @@ impl Profile {
         if self.lots.is_empty() {
             return self.change(t, -q);
         }
+        if q < Decimal::ZERO
+            || self
+                .uses
+                .last_key_value()
+                .is_some_and(|(&last, _)| last > t)
+        {
+            self.cursor = None;
+        } else if let Some(cursor) = &mut self.cursor
+            && cursor.consume(&self.lots, t, q)? > Self::stock(&self.balance, t)
+        {
+            self.cursor = None;
+        }
         add(self.uses.entry(t).or_default(), q)
     }
-    // Replay expiring lots in order of use, with the earliest expiry first.
+    fn stock(balance: &BTreeMap<SchedTime, Decimal>, at: SchedTime) -> Decimal {
+        balance
+            .range(..=at)
+            .next_back()
+            .map_or(Decimal::ZERO, |(_, v)| *v)
+    }
     fn shortage(&self, t: SchedTime, q: Decimal) -> Result<Decimal, SchedError> {
-        let mut uses = self.uses.clone();
-        add(uses.entry(t).or_default(), q)?;
-        let mut lots = self.lots.clone();
-        let mut used = Decimal::ZERO;
+        if let Some(cursor) = &self.cursor
+            && self
+                .uses
+                .last_key_value()
+                .is_none_or(|(&last, _)| t >= last)
+        {
+            let used = cursor.clone().consume(&self.lots, t, q)?;
+            return Ok((used - Self::stock(&self.balance, t)).max(Decimal::ZERO));
+        }
+        let mut cursor = Cursor::default();
         let mut short = Decimal::ZERO;
-        for (at, mut need) in uses {
-            for lot in &mut lots {
-                if lot.at <= at && Some(at) <= lot.last {
-                    let take = need.min(lot.qty);
-                    need -= take;
-                    lot.qty -= take;
-                }
-            }
-            add(&mut used, need)?;
-            let stock = self
-                .balance
-                .range(..=at)
-                .next_back()
-                .map_or(Decimal::ZERO, |(_, v)| *v);
-            short = short.max(used - stock);
+        let uses = self
+            .uses
+            .range(..t)
+            .chain(std::iter::once((&t, &q)))
+            .chain(self.uses.range(t..));
+        for (&at, &amount) in uses {
+            let used = cursor.consume(&self.lots, at, amount)?;
+            short = short.max(used - Self::stock(&self.balance, at));
         }
         Ok(short)
     }
@@ -198,12 +269,16 @@ impl Profile {
         q: Decimal,
     ) -> Result<Result<SchedTime, Decimal>, SchedError> {
         if !self.lots.is_empty() {
-            let mut times = vec![from];
+            let mut missing = self.shortage(from, q)?;
+            if missing.is_zero() {
+                return Ok(Ok(from));
+            }
+            let mut times = Vec::new();
             times.extend(self.balance.range(from..).map(|(&t, _)| t));
             times.extend(self.lots.iter().map(|r| r.at).filter(|t| *t >= from));
             times.sort_unstable();
-            let mut missing = q;
-            for t in times {
+            times.dedup();
+            for t in times.into_iter().filter(|t| *t > from) {
                 let short = self.shortage(t, q)?;
                 if short.is_zero() {
                     return Ok(Ok(t));
@@ -226,6 +301,8 @@ impl Profile {
     }
 }
 
+type SaleReceipts = Vec<(crate::material::Supply, Option<SchedTime>)>;
+
 /// Free units left for sales and the first instant of each transfer.
 #[derive(Debug, Default)]
 pub struct Replay {
@@ -233,8 +310,9 @@ pub struct Replay {
     pub suppliers: BTreeMap<crate::TransferRef, Vec<crate::OpKey>>,
     /// Operations that took goods from an arrival.
     pub users: BTreeMap<crate::TransferRef, Vec<crate::OpKey>>,
+    pub(crate) short: std::collections::BTreeSet<NodeKey>,
     pub(crate) dispatch: BTreeMap<crate::TransferRef, SchedTime>,
-    pub(crate) sales: BTreeMap<(usize, usize), crate::material::Supply>,
+    pub(crate) sales: BTreeMap<(usize, usize), SaleReceipts>,
 }
 /// Replays shared supplies in time order.
 ///
@@ -256,6 +334,21 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
         if let Some(w) = o.dispatch_at.zip(o.arrival_at) {
             windows.insert(NodeKey::Transfer(o.transfer_ref.clone()), w);
         }
+    }
+    let positions: BTreeMap<_, _> = r
+        .placement_order
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k, i))
+        .collect();
+    let mut check = BTreeMap::new();
+    for o in &r.operations {
+        if o.status_reason == Some(crate::ExceptionType::MaterialUnavailable) {
+            check.insert(NodeKey::Operation(o.op_key.clone()), Vec::new());
+        }
+    }
+    for t in &r.transfers {
+        check.insert(NodeKey::Transfer(t.transfer_ref.clone()), Vec::new());
     }
     for p in &s.pools {
         let mut lots: Vec<_> = p
@@ -291,15 +384,55 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
             .filter_map(|(k, q, _)| Some((windows.get(k)?.0, k, *q)))
             .collect();
         uses.sort_unstable();
-        for (at, key, mut qty) in uses {
-            // Placement can reserve earlier units for waiting work. A later
-            // receipt can therefore set the dispatch even if replay uses stock.
-            if let NodeKey::Transfer(id) = key
-                && let Some(t) = lots.iter().map(|(r, _, _)| r.at).filter(|&t| t <= at).max()
-            {
-                let limit = replay.dispatch.entry(id.clone()).or_insert(SchedTime(0));
-                *limit = (*limit).max(t);
+        // Remove the candidate's own use from the final balance.
+        let mut amounts = BTreeMap::new();
+        for (key, q, _) in &p.needs {
+            if let Some(first) = p.upfront.get(key) {
+                check.entry(first.clone()).or_default();
+                add(amounts.entry(first).or_default(), *q)?;
             }
+        }
+        for (key, q, _) in &p.needs {
+            if check.contains_key(key) {
+                add(amounts.entry(key).or_default(), *q)?;
+            }
+        }
+        if !amounts.is_empty() {
+            let base = Profile::new(p, s.config.horizon_end_at)?;
+            let mut final_balance: Option<std::rc::Rc<Profile>> = None;
+            for (key, q) in amounts {
+                if !windows.contains_key(key)
+                    && let Some(balance) = &final_balance
+                {
+                    check
+                        .entry(key.clone())
+                        .or_default()
+                        .push((std::rc::Rc::clone(balance), q));
+                    continue;
+                }
+                // A later pick can finish earlier. It cannot change an earlier dispatch.
+                let dispatch = matches!(key, NodeKey::Transfer(_)) && windows.contains_key(key);
+                let known =
+                    |other: &NodeKey| !dispatch || positions.get(other) <= positions.get(key);
+                let mut free = base.clone();
+                for (lot, _, maker) in &lots {
+                    if maker.is_some_and(known) && lot.at <= s.config.horizon_end_at {
+                        free.change(lot.at, lot.qty)?;
+                    }
+                }
+                for &(at, user, units) in &uses {
+                    if known(user) && user != key && p.upfront.get(user) != Some(key) {
+                        free.take(at, units)?;
+                    }
+                }
+                let free = std::rc::Rc::new(free);
+                if !windows.contains_key(key) {
+                    final_balance = Some(free.clone());
+                }
+                check.entry(key.clone()).or_default().push((free, q));
+            }
+        }
+        for (at, key, mut qty) in uses {
             for (r, _, maker) in &mut lots {
                 if r.qty > Decimal::ZERO && r.at <= at && r.last.is_none_or(|last| at <= last) {
                     match (maker.as_deref(), key) {
@@ -329,10 +462,19 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
             }
         }
         // Each sale can use the balance left by all scheduled work.
+        // A direct sale counts production at its finish.
+        for (lot, _, maker) in &mut lots {
+            if let Some(key @ NodeKey::Operation(_)) = *maker
+                && let Some(w) = windows.get(key)
+            {
+                lot.at = w.1;
+            }
+        }
+        lots.sort_by_key(|(r, k, _)| (r.last.is_none(), r.last, r.at, k.clone()));
         let mut sales = p.sales.clone();
         sales.sort_unstable();
         for (date, line, release, mut qty) in sales {
-            let mut chosen = None;
+            let chosen = replay.sales.entry((line, release)).or_default();
             for (r, source, _) in &mut lots {
                 if r.qty.is_zero() || r.last.is_some_and(|last| last < date) {
                     continue;
@@ -340,18 +482,112 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
                 let take = qty.min(r.qty);
                 qty -= take;
                 r.qty -= take;
-                if *source != Supply::External {
-                    chosen = Some(source.clone());
-                }
+                chosen.push((
+                    source.clone(),
+                    (*source == Supply::External).then_some(r.at),
+                ));
                 if qty.is_zero() {
                     break;
                 }
             }
             if !qty.is_zero() {
-                chosen = Some(p.ejected.clone().unwrap_or(Supply::External));
+                chosen.push((p.ejected.clone().unwrap_or(Supply::External), None));
             }
-            if let Some(source) = chosen {
-                replay.sales.insert((line, release), source);
+        }
+    }
+    if check.values().any(|parts| !parts.is_empty()) {
+        let view = crate::validate::validate(s)?;
+        let horizon = s.config.horizon_end_at;
+        let resources: BTreeMap<_, _> = r.bookings.iter().map(|b| (&b.op_key, &b.target)).collect();
+        let mut busy = BTreeMap::<_, Vec<_>>::new();
+        for o in &r.operations {
+            if let Some(&(start_at, end_at)) = windows.get(&NodeKey::Operation(o.op_key.clone()))
+                && let Some(crate::LoadTarget::Resource(id)) = resources.get(&o.op_key).copied()
+            {
+                busy.entry(id)
+                    .or_default()
+                    .push(crate::TimeInterval { start_at, end_at });
+            }
+        }
+        for intervals in busy.values_mut() {
+            intervals.sort_by_key(|w| w.start_at);
+        }
+        for (key, parts) in check {
+            if parts.is_empty() {
+                continue;
+            }
+            let Some(mut at) = crate::crp::earliest_without_material(&view, &key, horizon, |k| {
+                windows.get(k).map(|w| w.1)
+            }) else {
+                continue;
+            };
+            let status = match &key {
+                NodeKey::Operation(op) => view.operations[op].material_status,
+                NodeKey::Transfer(id) => view.transfers[id].material_status,
+            };
+            if let crate::MaterialStatus::ReadyAt(t) = status {
+                at = at.max(t);
+            }
+            loop {
+                let from = at;
+                let mut short = false;
+                for (profile, q) in &parts {
+                    match profile.first(at, *q)? {
+                        Ok(t) => at = t,
+                        Err(_) => {
+                            short = true;
+                            break;
+                        }
+                    }
+                }
+                if short {
+                    if windows.contains_key(&key) {
+                        return Err(error::material_violation("parts missing at start"));
+                    }
+                    replay.short.insert(key);
+                    break;
+                }
+                if at != from {
+                    continue;
+                }
+                if let NodeKey::Transfer(id) = &key {
+                    replay.dispatch.insert(id.clone(), at);
+                    if let Some(trip) =
+                        crate::transfer::route(&view, view.transfers[id]).first_trip(at)
+                        && trip.dispatch_at > at
+                    {
+                        at = trip.dispatch_at;
+                        continue;
+                    }
+                } else if let Some(&(start, _)) = windows.get(&key) {
+                    if at > start {
+                        return Err(error::material_violation("parts arrived after order start"));
+                    }
+                    if start > at {
+                        at = start;
+                        continue;
+                    }
+                } else if let NodeKey::Operation(op) = &key {
+                    let first = crate::crp::projections(&view, op)?
+                        .into_iter()
+                        .filter_map(|p| {
+                            let w = p.place(crate::Direction::Forward, at)?;
+                            crate::finite::avoid_collisions(
+                                p,
+                                w,
+                                busy.get(p.resource_id).map_or(&[], Vec::as_slice),
+                            )
+                            .map(|w| w.start_at)
+                        })
+                        .min();
+                    if let Some(t) = first
+                        && t > at
+                    {
+                        at = t;
+                        continue;
+                    }
+                }
+                break;
             }
         }
     }
@@ -362,6 +598,7 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
 #[derive(Debug, Default)]
 pub struct Nodes {
     first: BTreeMap<crate::OrderRef, NodeKey>,
+    upfront: BTreeMap<NodeKey, NodeKey>,
     steps: std::collections::BTreeSet<NodeKey>,
     makers: BTreeMap<crate::material::Supply, NodeKey>,
 }
@@ -378,8 +615,12 @@ impl Nodes {
                     op_id: op.op_id.clone(),
                 });
                 nodes.first.entry(id.clone()).or_insert_with(|| key.clone());
-                if context.scope == MaterialScope::Operation || context.started.contains(id) {
-                    nodes.steps.insert(key.clone());
+                nodes.steps.insert(key.clone());
+                if context.scope == MaterialScope::Order
+                    && !context.started.contains(id)
+                    && key != nodes.first[id]
+                {
+                    nodes.upfront.insert(key.clone(), nodes.first[id].clone());
                 }
                 nodes.makers.insert(Supply::Order(id.clone()), key);
             }
@@ -391,6 +632,13 @@ impl Nodes {
             );
         }
         nodes
+    }
+    /// Adds a need at its step and checks it at the start under order scope.
+    pub fn need(&self, p: &mut Pool, key: NodeKey, qty: Decimal, date: SchedTime) {
+        if let Some(first) = self.upfront.get(&key) {
+            p.upfront.insert(key.clone(), first.clone());
+        }
+        p.need(key, qty, date);
     }
     /// Returns the step or dispatch which takes the units.
     pub fn consumer(&self, c: crate::material::Consumer) -> Option<NodeKey> {

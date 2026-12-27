@@ -90,13 +90,23 @@ into UTC [start_at, end_at) intervals      SchedError>
      Share stock and receipts by item, site and demand pool. Safety stock can cover any need.
      Read usable stock, real orders and open inputs at the time of the schedule with the MRP rules.
      Take planned orders from the selected run. Count an order that became real only once.
-     Ignore uncertain and ejected supplies. Use expiring stock first and only through its last usable day.
-     A scheduled job or transfer adds units at its end plus goods processing.
+     Include all sites and all open inputs of scheduled jobs, even beyond the MRP horizon.
+     Leave out ejected work and its inputs. Ignore uncertain external receipts.
+     Use expiring stock first and only through its last usable day. A reservation keeps its lot.
+     Compare only resources that can start while the parts are usable.
+     A scheduled job or transfer adds units at its end plus goods processing, even without an original receipt date.
 
      At each start or dispatch, leave enough units through the horizon for placed work and more urgent waiting work.
      Count waiting work from the later of its MRP need date and the first day its other parts and earlier work allow.
      Try a short job again when a maker gets a place. If no job can start, try in priority order without waiting needs.
-     Report `material_unavailable` with the item and the missing units if the need still falls short.
+     Return to normal priority after placing a maker. Only a full retry without progress ends the search.
+     Report `material_unavailable` with the item and missing units. A wait for shared material gives `material_delayed`.
+
+     For sales, use the units left after scheduled work. A sale waits for all its units.
+     Count production at its last finish and a transfer after goods processing.
+     Count a line that uses both in both groups. The last supply explains the delay.
+     When an external receipt comes last, it sets the time without a link to scheduled work.
+     A sale with only external receipts has no scheduled source and stays outside the detailed table.
 
    * **Material scope.** `ExtractOptions.material_scope` applies to the whole run. The default is `operation`.
      Each operation waits for its predecessors and its own parts when material checks are on.

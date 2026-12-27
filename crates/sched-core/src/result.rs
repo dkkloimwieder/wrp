@@ -140,6 +140,9 @@ pub struct SchedExceptionMessage {
 /// Canonical scheduling output ordered by the business keys of section 3.4.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchedulingResult {
+    /// Placement order for checking which supplies were known at dispatch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placement_order: Vec<crate::NodeKey>,
     /// One outcome per operation.
     pub operations: Vec<ScheduledOperation>,
     /// One outcome per transfer, ordered by durable key.

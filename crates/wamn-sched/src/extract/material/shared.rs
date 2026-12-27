@@ -50,8 +50,8 @@ pub(super) async fn load(
     known: &BTreeSet<TransferRef>,
 ) -> Result<Vec<MaterialRow>, Error> {
     let mut options = wamn_mrp::extract::ExtractOptions::new(clock.snapshot_at);
-    (options.scope_subsidiary_id, options.forecast_scenario) =
-        sqlx::query_as("SELECT subsidiary_id,forecast_scenario FROM mrp_run WHERE id=$1")
+    options.forecast_scenario =
+        sqlx::query_scalar("SELECT forecast_scenario FROM mrp_run WHERE id=$1")
             .bind(run)
             .fetch_one(&mut *db)
             .await?;
@@ -66,13 +66,20 @@ pub(super) async fn load(
         .snapshot
         .orders
         .iter()
-        .chain(data.ejected_orders.iter().map(|e| &e.order))
         .filter_map(|o| match &o.order_ref {
             OrderRef::WorkOrder(id) => Some(crate::convert::uuid(id)),
             _ => None,
         })
         .collect::<Result<_, _>>()?;
-    let live = wamn_mrp::extract::schedule_material(db, &options, &jobs)
+    let ejected = data
+        .ejected_orders
+        .iter()
+        .filter_map(|e| match &e.order.order_ref {
+            OrderRef::WorkOrder(id) => Some(crate::convert::uuid(id)),
+            _ => None,
+        })
+        .collect::<Result<_, _>>()?;
+    let live = wamn_mrp::extract::schedule_material(db, &options, &jobs, &ejected)
         .await
         .map_err(|e| error::invalid_result(e.to_string()))?;
     let snapshot = &live;
@@ -98,6 +105,26 @@ pub(super) async fn load(
             .await?
             .into_iter()
             .collect();
+    let lots = sqlx::query_as::<_, (String, String, String, String)>(
+        "SELECT inv.id::text, l.id::text, i.number::text, l.expiration_at::text
+         FROM inventory inv JOIN lot l ON l.id=inv.lot_id JOIN item i ON i.id=l.item_id
+         WHERE l.expiration_at < 'infinity'",
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    let lots: BTreeMap<_, _> = lots
+        .into_iter()
+        .map(|(inv, id, item, expiration_at)| {
+            (
+                inv,
+                super::LotUse {
+                    id,
+                    item,
+                    expiration_at,
+                },
+            )
+        })
+        .collect();
     let past: Vec<_> = snapshot
         .demands
         .iter()
@@ -162,6 +189,9 @@ pub(super) async fn load(
             if let Some(k) = nodes.maker(&supply) {
                 pool.output(k, r.quantity, None);
             } else {
+                if r.uncertain {
+                    continue;
+                }
                 let last = r
                     .last
                     .and_then(|d| d.succ_opt())
@@ -253,7 +283,7 @@ pub(super) async fn load(
             if let Some(k) = nodes.consumer(consumer.clone())
                 && !qty.is_zero()
             {
-                pool.need(k, qty, time(&p.node, r.need_date).0);
+                nodes.need(&mut pool, k, qty, time(&p.node, r.need_date).0);
             }
             for peg in p.hard.iter().filter(|peg| peg.requirement_id == r.id) {
                 rows.push(MaterialRow {
@@ -261,7 +291,12 @@ pub(super) async fn load(
                     line: format!("{:?}", r.demand),
                     item: None,
                     growth: None,
-                    lot: None,
+                    lot: match &peg.supply {
+                        SupplyRef::HardInventory { inventory_id } => {
+                            lots.get(&inventory_id.0).cloned()
+                        }
+                        _ => None,
+                    },
                     lot_operation: None,
                     has_unassigned: Some(false),
                     supply: source(&peg.supply, known),
@@ -272,10 +307,15 @@ pub(super) async fn load(
         }
         pools.insert(p.node, pool);
     }
-    for row in sqlx::query(include_str!("planned.sql"))
-        .bind(run)
-        .fetch_all(&mut *db)
-        .await?
+    for row in sqlx::query(concat!(
+        "WITH RECURSIVE needs AS (SELECT * FROM mrp_requirement WHERE mrp_run_id=$1),",
+        include_str!("operations.sql"),
+        ",",
+        include_str!("planned.sql")
+    ))
+    .bind(run)
+    .fetch_all(&mut *db)
+    .await?
     {
         let n = node(
             row.try_get("item_id")?,
@@ -299,7 +339,7 @@ pub(super) async fn load(
             if let Some(k) = nodes.consumer(consumer)
                 && let Some(d) = day
             {
-                pool.need(k, qty, time(&n, d).0);
+                nodes.need(pool, k, qty, time(&n, d).0);
             }
         } else {
             let s = if transfer {

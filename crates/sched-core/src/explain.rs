@@ -427,6 +427,8 @@ pub struct Explanation {
     pub center_days: Vec<CenterDay>,
     /// One entry for each sale, in the order of the input.
     pub sales: Vec<SaleResult>,
+    /// Direct production and transfer flags for each sale.
+    pub sale_sources: Vec<(bool, bool)>,
     /// Original line and release for each explained sale.
     pub sale_rows: Vec<(usize, Vec<usize>)>,
     /// Holders by type, each with the largest values first.
@@ -458,6 +460,7 @@ pub(crate) fn explain(
         )));
     }
     let mut sale_rows = Vec::new();
+    let mut external = BTreeMap::new();
     let mut lines = Vec::new();
     let shared = snapshot.pools.iter().any(|p| !p.sales.is_empty());
     if shared {
@@ -465,22 +468,32 @@ pub(crate) fn explain(
         for (i, line) in context.sales.iter().enumerate() {
             let mut sale = Sale::default();
             let mut positions = Vec::new();
+            let mut dates = Vec::new();
             for (j, row) in line.supplies.iter().enumerate() {
-                let supply = if row.supply == Supply::Inventory {
-                    let Some(supply) = replay.sales.get(&(i, j)) else {
+                let direct = [(row.supply.clone(), None)];
+                let sources = if row.supply == Supply::Inventory {
+                    let Some(sources) = replay.sales.get(&(i, j)) else {
                         continue;
                     };
-                    supply.clone()
+                    sources.as_slice()
                 } else {
-                    row.supply.clone()
+                    &direct
                 };
-                sale.supplies.push(SaleSupply {
-                    supply,
-                    need_end_at: row.need_end_at,
-                });
-                positions.push(j);
+                for (supply, date) in sources {
+                    if let Some(t) = date {
+                        dates.push((positions.len(), *t));
+                    }
+                    sale.supplies.push(SaleSupply {
+                        supply: supply.clone(),
+                        need_end_at: row.need_end_at,
+                    });
+                    positions.push(j);
+                }
             }
-            if !positions.is_empty() {
+            if dates.len() < positions.len() {
+                for (j, t) in dates {
+                    external.insert((lines.len(), j), t);
+                }
                 sale_rows.push((i, positions));
                 lines.push(sale);
             }
@@ -493,7 +506,22 @@ pub(crate) fn explain(
     let shop = Shop::new(snapshot, view, result, sequence, context, makers);
     let mut reasons = reasons::all(&shop);
     let mut gaps = gaps::all(&shop, &reasons);
-    let supplies = sales::Supplies::new(&shop, context);
+    let sale_sources = context
+        .sales
+        .iter()
+        .map(|line| {
+            let made = line
+                .supplies
+                .iter()
+                .any(|s| matches!(s.supply, Supply::Order(_)));
+            let transferred = line
+                .supplies
+                .iter()
+                .any(|s| matches!(s.supply, Supply::Transfer(_)));
+            (made, transferred)
+        })
+        .collect();
+    let supplies = sales::Supplies::new(&shop, context, external);
     let sales = sales::all(&supplies);
     let forest = sums::Forest::new(&shop, &reasons, &sales, &mut gaps);
     for (node, reason) in reasons.iter_mut().enumerate() {
@@ -516,6 +544,7 @@ pub(crate) fn explain(
         center_days,
         sales,
         sale_rows,
+        sale_sources,
         holders,
         holder_sales,
         counts,

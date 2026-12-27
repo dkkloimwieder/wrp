@@ -62,10 +62,11 @@ pub(super) async fn load(
     db: &mut PgConnection,
     timezone: &str,
     out: &mut Occurrences<'_>,
-    scheduled: Option<&BTreeSet<Uuid>>,
+    scheduled: Option<(&BTreeSet<Uuid>, &BTreeSet<Uuid>)>,
 ) -> Result<Vec<Input>, Error> {
     let mut pending = Vec::new();
-    let jobs_with_inputs = load_inputs(db, timezone, out, &mut pending).await?;
+    let (scheduled, ejected) = scheduled.unzip();
+    let jobs_with_inputs = load_inputs(db, timezone, out, &mut pending, scheduled).await?;
     let rows = sqlx::query_as::<_, Output>(
         "SELECT coalesce(f.mrp_start_date, f.release_date) AS mrp_start,
                 coalesce(f.mrp_due_date, f.available_date) AS mrp_due,
@@ -98,6 +99,9 @@ pub(super) async fn load(
 
     let mut undated = BTreeMap::new();
     for row in rows {
+        if ejected.is_some_and(|ids| ids.contains(&row.id)) {
+            continue;
+        }
         // Core requires each input to name an existing supply. A job with
         // no output left can still have material to consume.
         if row.remaining.is_zero() && !jobs_with_inputs.contains(&row.id) {
@@ -350,6 +354,7 @@ async fn load_inputs(
     timezone: &str,
     out: &mut Occurrences<'_>,
     pending: &mut Vec<Input>,
+    scheduled: Option<&BTreeSet<Uuid>>,
 ) -> Result<BTreeSet<Uuid>, Error> {
     // Physical issues already include scrap. Subtract them from gross demand
     // in the line unit, then round only the final base-unit requirement.
@@ -364,6 +369,12 @@ async fn load_inputs(
 
     let mut jobs_with_inputs = BTreeSet::new();
     for row in rows {
+        if let Some(jobs) = scheduled {
+            let id = row.try_get("work_order_id")?;
+            if !jobs.contains(&id) {
+                continue;
+            }
+        }
         // A ratio alone is invalid even if the line also lacks an item.
         if let Some(line) = row.try_get::<Option<&str>, _>("ratio_line")? {
             return Err(error::posting_quantity(format!(
@@ -371,7 +382,7 @@ async fn load_inputs(
             )));
         }
         let row = Input::from_row(&row)?;
-        if row.need_date <= out.snapshot.calc_horizon_date {
+        if scheduled.is_some() || row.need_date <= out.snapshot.calc_horizon_date {
             jobs_with_inputs.insert(row.work_order_id);
         } else if !row.referenced || row.quantity == Some(Decimal::ZERO) {
             // A rounded zero cannot take a reservation, but must still fail

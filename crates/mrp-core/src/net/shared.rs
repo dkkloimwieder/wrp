@@ -9,6 +9,8 @@ use rust_decimal::Decimal;
 pub struct Supply {
     /// Stock or real order.
     pub source: SupplyRef,
+    /// Only a scheduled finish can date this supply.
+    pub uncertain: bool,
     /// Business number.
     pub name: String,
     /// Free base units.
@@ -95,9 +97,12 @@ pub fn pools(snapshot: &PlanningSnapshot) -> Result<Vec<Pool>, PlanError> {
             let supplies = pool
                 .supplies
                 .into_iter()
-                .filter(|(_, v)| !v.uncertain && v.remaining_qty > Decimal::ZERO)
+                .filter(|(_, v)| {
+                    (!v.uncertain || v.receipt.is_some()) && v.remaining_qty > Decimal::ZERO
+                })
                 .map(|(source, v)| {
                     Ok(Supply {
+                        uncertain: v.uncertain,
                         source,
                         name: v.durable_key.to_owned(),
                         quantity: v.remaining_qty,

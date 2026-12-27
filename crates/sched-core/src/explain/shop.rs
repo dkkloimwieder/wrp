@@ -72,7 +72,6 @@ pub(super) struct Condition {
 /// The finished schedule by position.
 #[derive(Debug)]
 pub(super) struct Shop<'a> {
-    pub(super) snapshot: &'a SchedulingSnapshot,
     view: &'a Validated<'a>,
     pub(super) horizon: SchedTime,
     pub(super) operations: Vec<Operation<'a>>,
@@ -170,7 +169,6 @@ impl<'a> Shop<'a> {
         let mut stations = stations(snapshot, view);
         let (operations, orders) = operations_by_order(view, result, &nodes);
         let mut shop = Self {
-            snapshot,
             view,
             horizon: snapshot.config.horizon_end_at,
             transfers: nodes[operations.len()..]

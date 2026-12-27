@@ -111,15 +111,7 @@ async fn inputs(
          ), planned AS (
              SELECT r.*, row_number() OVER (PARTITION BY demand_planned_order_id ORDER BY id) AS line_number
              FROM leaves r WHERE demand_planned_order_id IS NOT NULL
-         ), planned_operations AS (
-             -- For expiry, each phantom leaf belongs to the step that uses the kit.
-             SELECT r.id, b.bom_operation_id
-             FROM needs r JOIN bom_operation_line b ON b.id = r.bom_operation_line_id
-             WHERE r.demand_planned_order_id IS NOT NULL AND r.parent_requirement_id IS NULL
-             UNION ALL
-             SELECT child.id, parent.bom_operation_id
-             FROM planned_operations parent JOIN needs child ON child.parent_requirement_id = parent.id
-         ), components AS (
+         ), ",include_str!("material/operations.sql"),", components AS (
              SELECT c.id, c.order_type, c.converted_work_order_id, c.converted_transfer_order_id, l.line_number, l.item_id, l.bom_operation_line_id,
                     coalesce(r.id, p.id) AS comparison_id,
                     coalesce(leaf.id, r.id, p.id) AS need_id

@@ -1241,3 +1241,36 @@ fn an_explanation_needs_finite_capacity_days_and_supplies() {
     let error = facts.explain(&snapshot).unwrap_err();
     assert!(error.is_unsupported_feature());
 }
+
+#[test]
+fn shared_sale() -> Result<(), SchedError> {
+    let (mut b, m) = week(&["M"]);
+    let o = b.order("make", at(1, 0), [job(1, &m[0], 1)]);
+    let mut s = b.build();
+    let mut p = sched_core::shared::Pool::new("part");
+    p.output(only(&o), 1.into(), Some(EdgeLag::WallSeconds(3600)));
+    p.receipt("buy", 1.into(), SchedTime(30000), None);
+    p.sales.push((SchedTime(0), 0, 0, 2.into()));
+    s.pools.push(p);
+    let mut facts = Facts::default();
+    facts.sale([(Supply::Inventory, 10000)]);
+    let (_, e) = facts.explain(&s)?;
+    assert_eq!(e.sales[0].times.unwrap().usable_at, SchedTime(30000));
+    assert_eq!(e.sales[0].last, None);
+    Ok(())
+}
+#[test]
+fn shared_production_sale() -> Result<(), SchedError> {
+    let (mut b, m) = week(&["M"]);
+    let o = b.order("make", at(1, 0), [job(1, &m[0], 1)]);
+    let mut s = b.build();
+    let mut p = sched_core::shared::Pool::new("part");
+    p.output(only(&o), 1.into(), Some(EdgeLag::WallSeconds(3600)));
+    p.sales.push((SchedTime(0), 0, 0, 1.into()));
+    s.pools.push(p);
+    let mut facts = Facts::default();
+    facts.sale([(Supply::Inventory, 10000)]);
+    let (_, e) = facts.explain(&s)?;
+    assert_eq!(e.sales[0].times.unwrap().usable_at, SchedTime(3600));
+    Ok(())
+}

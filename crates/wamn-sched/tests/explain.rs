@@ -175,7 +175,7 @@ async fn example_sales_and_holders_survive_the_database(pool: PgPool) -> Result<
     let example = Example::new(&pool).await?;
     let mut options = example.options();
     let shared = run(&pool, &options).await?.run_id;
-    // S1 finishes at ten. The shared units become usable at noon.
+    // A direct sale counts the finish of S1 before the receiving cutoff.
     let usable: Time = sqlx::query_scalar(
         "SELECT usable_at FROM sched_sale WHERE sched_run_id=$1 AND sales_order_line_id=$2",
     )
@@ -183,7 +183,7 @@ async fn example_sales_and_holders_survive_the_database(pool: PgPool) -> Result<
     .bind(example.lines[0])
     .fetch_one(&pool)
     .await?;
-    assert_eq!(usable, hour(1, 12));
+    assert_eq!(usable, hour(1, 10));
     options.extract.supply_links = Some(sched_core::shared::SupplyLinks::Fixed);
     let id = run(&pool, &options).await?.run_id;
     let sales: Vec<SaleRow> = sqlx::query_as(AssertSqlSafe(format!(

@@ -1974,3 +1974,89 @@ async fn shared_reads_stock_added_after_mrp(pool: PgPool) -> TestResult {
     );
     Ok(())
 }
+
+async fn shared_job(pool: &PgPool) -> TestResult<ExtractOptions> {
+    let job = Job::new(pool).await?;
+    job.f.buy(job.part, 1).await?;
+    let mut options = job.options();
+    options.supply_links = None;
+    Ok(options)
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn shared_fault(pool: PgPool) -> TestResult {
+    let options = shared_job(&pool).await?;
+    sqlx::query("UPDATE work_order_operation_line SET expected_quantity=NULL, quantity_per_unit=1")
+        .execute(&pool)
+        .await?;
+    let data = extract(&pool, &options).await?;
+    assert_eq!(data.ejected_orders.len(), 1);
+    assert!(data.snapshot.pools.is_empty());
+    Ok(())
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn shared_undated(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    job.f.buy(job.part, 1).await?;
+    let maker = job.f.work_order("maker", job.part, 2, 0, 1, 2).await?;
+    sqlx::query(
+        "UPDATE work_order SET planned_end_at=NULL, required_completion_at=NULL WHERE id=$1",
+    )
+    .bind(maker.id)
+    .execute(&pool)
+    .await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate=1")
+        .execute(&pool)
+        .await?;
+    let mut options = job.options();
+    options.supply_links = None;
+    let data = extract(&pool, &options).await?;
+    assert!(data.snapshot.pools.iter().any(|p| !p.outputs.is_empty()));
+    Ok(())
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn shared_scope(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    job.f.buy(job.part, 1).await?;
+    let run=sqlx::query_scalar("INSERT INTO mrp_run(id,subsidiary_id,simulation,admission_seq,base_firming_seq,status,engine_version,snapshot_at,calc_horizon_date) VALUES(uuidv7(),$1,true,0,0,'running','test',$2,'2026-02-01') RETURNING id").bind(job.f.subsidiary("other").await?).bind(at(0)).fetch_one(&pool).await?;
+    let mut options = job.options();
+    options.supply_links = None;
+    options.mrp_run_id = Some(run);
+    assert!(!extract(&pool, &options).await?.snapshot.pools.is_empty());
+    Ok(())
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn shared_future(pool: PgPool) -> TestResult {
+    let options = shared_job(&pool).await?;
+    sqlx::query("UPDATE work_order_operation SET planned_start_at='2030-01-01', planned_end_at='2030-01-02'").execute(&pool).await?;
+    assert!(!extract(&pool, &options).await?.snapshot.pools.is_empty());
+    Ok(())
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn shared_kit(pool: PgPool) -> TestResult {
+    let (mut options, assembly) = kit_schedule(&pool, false).await?;
+    options.extract.supply_links = None;
+    options.extract.material_scope = sched_core::material::MaterialScope::Operation;
+    let data = extract(&pool, &options.extract).await?;
+    assert!(
+        data.snapshot
+            .pools
+            .iter()
+            .flat_map(|p| &p.needs)
+            .any(|(k, _, _)| k
+                .as_operation()
+                .is_some_and(|o| o.op_id.0 == assembly.to_string()))
+    );
+    Ok(())
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn shared_reserved(pool: PgPool) -> TestResult {
+    let (_, target, mut options) = stocked_input(&pool, 2).await?;
+    options.extract.supply_links = None;
+    sqlx::query("UPDATE shift_calendar_exception SET start_at=$1,end_at=$2")
+        .bind(at(7))
+        .bind(at(9))
+        .execute(&pool)
+        .await?;
+    let on = run(&pool, &options).await?;
+    check_lot(&pool, on.run_id, target, at(7), Some("test-part")).await
+}
