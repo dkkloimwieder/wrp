@@ -24,6 +24,7 @@ pub mod open_orders;
 mod pegs;
 mod plan_input;
 pub mod planner;
+pub mod proposals;
 mod quantile;
 pub mod registry;
 pub mod runner;
