@@ -116,8 +116,8 @@ WITH run AS (
       AND (r.demand_sales_order_line_id IS NOT NULL OR r.demand_sales_order_line_release_id IS NOT NULL)
     GROUP BY coalesce(r.demand_sales_order_line_id, rel.sales_order_line_id)
     UNION ALL
-    SELECT s.last_operation_id IS NOT NULL OR s.last_order_id IS NOT NULL,
-           s.last_transfer_id IS NOT NULL, s.status='scheduled', s.late_s * interval '1 second'
+    SELECT coalesce(s.made,s.last_operation_id IS NOT NULL OR s.last_order_id IS NOT NULL),
+           coalesce(s.transferred,s.last_transfer_id IS NOT NULL), s.status='scheduled', s.late_s * interval '1 second'
     FROM run JOIN sched_sale s ON s.sched_run_id=run.id WHERE run.shared
     UNION ALL
     SELECT NULL,NULL,NULL,NULL

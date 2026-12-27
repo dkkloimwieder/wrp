@@ -18127,6 +18127,12 @@
               "null"
             ]
           },
+          "made": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "need_date": {
             "description": "Need date of the supply that decides the end. Releases have their own dates.",
             "format": "date",
@@ -18171,6 +18177,12 @@
             ],
             "type": "string"
           },
+          "transferred": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "usable_at": {
             "description": "When the last direct production ends or the last transfer is usable, as in the summary. Null without a date.",
             "format": "date-time",
@@ -18189,6 +18201,7 @@
           "last_transfer_id",
           "late_days",
           "late_s",
+          "made",
           "need_date",
           "reason",
           "sales_order_id",
@@ -18196,6 +18209,7 @@
           "sched_run_id",
           "site_location_id",
           "status",
+          "transferred",
           "usable_at"
         ],
         "type": "object"

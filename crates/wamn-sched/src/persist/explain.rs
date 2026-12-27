@@ -84,6 +84,8 @@ ledger!(SaleRow, "sched_sale", {
     late_s: Option<i64>,
     late_days: Option<i32>,
     reason: Option<&'static str>,
+    made: bool,
+    transferred: bool,
     last_operation_id: Option<Uuid>,
     last_transfer_id: Option<Uuid>,
     last_order_id: Option<Uuid>,
@@ -308,6 +310,8 @@ impl Stored<'_> {
                 .map(|t| integer("late_days", t.late_days))
                 .transpose()?,
             reason,
+            made: e.sale_sources[index].0,
+            transferred: e.sale_sources[index].1,
             last_operation_id: last.operation,
             last_transfer_id: last.transfer,
             last_order_id: last.order,
