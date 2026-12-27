@@ -231,9 +231,20 @@ fn daily(
 ) -> Result<by_day::Input, PlanError> {
     let mut input = by_day::Input::new(plan.snapshot_date, days, anchor);
     let mut jobs = BTreeMap::new();
+    let expiring = pool
+        .queue
+        .iter()
+        .any(|k| pool.supplies[k].last_usable_date.is_some());
     for r in &plan.result.requirements {
         let q = pool.open_qty[&r.id];
-        let day = input.days.entry(r.need_date).or_default();
+        let date = if expiring {
+            pool.real_rows
+                .get(&r.id)
+                .map_or(r.need_date, |row| row.need_date)
+        } else {
+            r.need_date
+        };
+        let day = input.days.entry(date).or_default();
         day.need = add(day.need, q)?;
         if let Some(job) = pool.rework.inputs.get(&r.id) {
             let total = jobs.entry(job).or_insert(Decimal::ZERO);
@@ -269,11 +280,11 @@ fn daily(
             input.expiry.entry(last).or_default()
         } else if let Some(date) = s
             .receipt
-            .and_then(|r| r.mrp_dates.map(|d| d.due).or(r.available_date))
+            .and_then(crate::SupplyOccurrence::material_due)
             .or(s.netting_date)
         {
             let day = input.days.entry(date).or_default();
-            if s.receipt.is_some_and(|r| r.mrp_dates.is_some()) {
+            if s.receipt.is_some() {
                 day.open = add(day.open, q)?;
             }
             &mut day.supply
@@ -391,7 +402,7 @@ fn assign(
             }
             _ => s
                 .receipt
-                .and_then(|r| r.mrp_dates.map(|d| d.due).or(r.available_date))
+                .and_then(crate::SupplyOccurrence::material_due)
                 .or(s.netting_date),
         };
         (
@@ -429,9 +440,9 @@ fn assign(
                 || (*restricted
                     && (!pool.future_inputs.contains(&id)
                         || pool.supplies[key].netting_date > Some(date)))
-                || pool.supplies[key]
-                    .last_usable_date
-                    .is_some_and(|last| last < date)
+                || pool.supplies[key].last_usable_date.is_some_and(|last| {
+                    last < pool.real_rows.get(&id).map_or(date, |row| row.need_date)
+                })
                 || pool.rework.circular(id, key)
             {
                 continue;

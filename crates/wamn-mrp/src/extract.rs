@@ -423,6 +423,7 @@ async fn read_inputs(
         .ok_or_else(error::horizon)?;
     let mut snapshot = PlanningSnapshot {
         combine_start,
+        round_up_small_needs: false,
         open_order_tolerance_days: master::days("open_order_tolerance_days", tolerance)?,
         max_plan_rows,
         capacity: None,

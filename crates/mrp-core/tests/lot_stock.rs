@@ -35,6 +35,28 @@ fn add_lot(s: &mut PlanningSnapshot, id: &str, qty: i32, last_day: i32) -> Suppl
 }
 
 #[test]
+fn a_job_cannot_use_a_part_after_expiry() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let part = b.item("part");
+    let product = b.item("product");
+    b.buy(&product, 1);
+    b.buy(&part, 1);
+    b.free_stock(&part, 0);
+    let job = b.work_order(&product, 1, 6, 7, Some(1));
+    b.work_order_input(&job, &part, 1, 6);
+    let mut s = b.build();
+    s.supplies[0].mrp_dates = Some(mrp_core::MrpDates {
+        start: day(2),
+        due: day(3),
+    });
+    let lot = add_lot(&mut s, "old", 1, 3);
+    let result = plan(&s)?;
+    assert_eq!(result.planned_orders.len(), 1);
+    assert!(result.peggings.iter().all(|p| p.supply != lot));
+    Ok(())
+}
+
+#[test]
 fn soft_pegs_use_expiry_then_lot_id_then_aggregate() -> Result<(), PlanError> {
     for (first, second, last_day) in [("A", "B", 10), ("B", "A", 10), ("A", "B", 5)] {
         let mut s = snapshot(10, &[(7, 3)]);

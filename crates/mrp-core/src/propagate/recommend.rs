@@ -115,6 +115,24 @@ pub(super) fn run(
                 Projected::On(available),
             ) = (peg.supply(), projected)
             {
+                if *supply_type == SupplyType::TransferInTransit {
+                    if available > row.need_date {
+                        result.actions.push(ActionMessage {
+                            node: (*row.node).clone(),
+                            target: ActionTarget::Requirement(crate::ReqId::from_slot(position)),
+                            action_type: ActionType::LateComponent,
+                            scheduled_date: Some(available),
+                            suggested_date: None,
+                            scheduled_qty: Some(peg.pegged_qty),
+                            suggested_qty: None,
+                            reason: format!(
+                                "The transfer arrives on {available}, {} days late.",
+                                (available - row.need_date).num_days()
+                            ),
+                        });
+                    }
+                    continue;
+                }
                 let (need, _, reserved) = earliest.entry((*supply_type, id)).or_insert((
                     row.need_date,
                     available,
@@ -265,14 +283,13 @@ fn reschedule(
         else {
             continue;
         };
-        let tolerance = receipt.mrp_dates.filter(|d| {
-            d.due > need
-                && (d.due - need).num_days() <= i64::from(snapshot.open_order_tolerance_days)
+        let tolerance = receipt.material_due().filter(|&due| {
+            due > need && (due - need).num_days() <= i64::from(snapshot.open_order_tolerance_days)
         });
-        if let Some(dates) = tolerance
+        if let Some(due) = tolerance
             && available <= need
         {
-            let days = (dates.due - need).num_days();
+            let days = (due - need).num_days();
             let reason = format!(
                 "The MRP date is {days} days late for the need on {need}. The expected arrival is {available}."
             );
@@ -280,7 +297,7 @@ fn reschedule(
                 node: receipt.node.clone(),
                 target: net::receipt_target(receipt)?,
                 action_type: ActionType::RescheduleIn,
-                scheduled_date: Some(dates.due),
+                scheduled_date: Some(due),
                 suggested_date: Some(need),
                 scheduled_qty: Some(receipt.remaining_qty),
                 suggested_qty: None,

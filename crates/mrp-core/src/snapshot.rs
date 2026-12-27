@@ -41,6 +41,9 @@ fn tolerance() -> u32 {
 /// All data needed to replay one planning run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanningSnapshot {
+    /// Keep positive component needs that round to zero.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub round_up_small_needs: bool,
     /// Calendar days to look ahead for open orders.
     #[serde(default = "tolerance")]
     pub open_order_tolerance_days: u32,
@@ -519,6 +522,10 @@ pub struct SupplyOccurrence {
 }
 
 impl SupplyOccurrence {
+    pub(crate) fn material_due(&self) -> Option<NaiveDate> {
+        self.mrp_dates.map(|d| d.due).or(self.available_date)
+    }
+
     /// Identifies the order whose material or dispatch requirements enable this receipt.
     pub fn dependent_order(&self) -> Option<EnabledSupply> {
         match self.supply_type {

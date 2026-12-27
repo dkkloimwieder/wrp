@@ -149,7 +149,7 @@ fn capacity_01_old_snapshots_and_disabled_plans() {
         }
     }
     // The ordered JSON includes the MRP dates.
-    assert_eq!(checksum, 3_926_192_180_782_880_622);
+    assert_eq!(checksum, 12_901_163_084_738_337_846);
 }
 
 #[test]
@@ -790,6 +790,7 @@ fn poq_counts_each_on_time_receipt_after_horizon_once() -> Result<(), mrp_core::
 #[test]
 fn poq_refill_skips_counted_receipts_but_keeps_them_for_the_cutoff() {
     let (mut s, part, [first, _]) = component_shop(16, 1, 2, [(16, 3), (1, 4)]);
+    s.open_order_tolerance_days = 0;
     add_product(&mut s, 8);
     let policy = &mut s.policies[1];
     policy.combine_days = 0;

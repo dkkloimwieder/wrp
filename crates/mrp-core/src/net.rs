@@ -89,6 +89,7 @@ impl PlanRows {
 /// Item and site lookups shared by netting and explosion.
 #[derive(Debug)]
 struct Catalog<'a> {
+    round_up_small_needs: bool,
     policies: BTreeMap<(&'a ExtKey, &'a ExtKey), &'a ItemPlanningPolicy>,
     sources: BTreeMap<(&'a ExtKey, &'a ExtKey), Vec<&'a ItemSource>>,
     components: BTreeMap<&'a ExtKey, Vec<&'a BomComponentLine>>,
@@ -137,6 +138,7 @@ impl<'a> Catalog<'a> {
             sources,
             components,
             common_pool_id: &snapshot.common_pool_id,
+            round_up_small_needs: snapshot.round_up_small_needs,
         }
     }
 }

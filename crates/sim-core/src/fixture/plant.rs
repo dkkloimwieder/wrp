@@ -476,6 +476,7 @@ impl PlantSpec {
         PlanningSnapshot {
             open_order_tolerance_days: 5,
             combine_start: Default::default(),
+            round_up_small_needs: false,
             max_plan_rows: None,
             capacity: Some(CapacityInput {
                 work_centers: self.work_centers(),

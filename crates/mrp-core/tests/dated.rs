@@ -234,6 +234,8 @@ fn tolerance_keeps_the_deficit_until_the_order_arrives() -> Result<(), PlanError
             .any(|m| m.action_type == mrp_core::ActionType::RescheduleIn
                 && m.reason.contains("5 days late"))
     );
+    s.supplies[0].mrp_dates = None;
+    assert_eq!(plan(&s)?, result);
     s.open_order_tolerance_days = 4;
     assert_eq!(plan(&s)?.planned_orders[0].mrp_due_date, Some(day(4)));
     Ok(())

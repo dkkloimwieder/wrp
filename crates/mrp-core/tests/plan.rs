@@ -343,6 +343,7 @@ fn poq_caps_a_peak_at_the_total_shortage() -> Result<(), PlanError> {
     b.po(&item, 5, 3);
     b.po(&item, 5, 3);
     let mut snapshot = b.build();
+    snapshot.open_order_tolerance_days = 0;
     snapshot.policies[0].lot_sizing_rule = LotSizingRule::Poq;
     snapshot.policies[0].period_order_days = Some(3);
 
@@ -377,6 +378,7 @@ fn poq_counts_only_free_balances_once_and_excludes_the_end_date() -> Result<(), 
     b.hard_allocation(&po, &outside, 3);
     b.undated_po(&item, 20);
     let mut snapshot = b.build();
+    snapshot.open_order_tolerance_days = 0;
     snapshot.policies[0].lot_sizing_rule = LotSizingRule::Poq;
     snapshot.policies[0].period_order_days = Some(3);
 
@@ -1563,6 +1565,7 @@ fn poq_includes_the_floor_and_counts_pending_supply_once() -> Result<(), PlanErr
     b.sale(&item, 4, 2);
     b.sale(&item, 3, 3);
     let mut s = b.build();
+    s.open_order_tolerance_days = 0;
     let policy = &mut s.policies[0];
     policy.safety_stock_qty = 5.into();
     policy.lot_sizing_rule = LotSizingRule::Poq;
@@ -1620,6 +1623,7 @@ fn hard_floor_recovery_accounts_for_later_sales_using_pending_supply() -> Result
     b.po(&item, 3, 2);
     b.sale(&item, 3, 2);
     let mut s = b.build();
+    s.open_order_tolerance_days = 0;
     s.policies[0].safety_stock_qty = 5.into();
     s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
     let result = plan(&s)?;
@@ -2005,7 +2009,7 @@ fn hard_reservation_keeps_its_receipt_and_date_across_the_fence() -> Result<(), 
 }
 
 #[test]
-fn report_both_late_receipts_and_cancel_the_unpegged_purchase() -> Result<(), PlanError> {
+fn report_a_late_transfer_on_the_need_and_cancel_the_unpegged_purchase() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let site = b.site(&ExtKey("daily".into()));
     let item = b.item("gear");
@@ -2020,7 +2024,22 @@ fn report_both_late_receipts_and_cancel_the_unpegged_purchase() -> Result<(), Pl
     assert_eq!(result.requirements[0].covered_late_qty, 2.into());
     assert_eq!(result.requirements[0].uncovered_qty, 1.into());
     assert_eq!(result.actions.len(), 3);
-    for (message, arrival) in result.actions[1..].iter().zip([3, 4]) {
+    assert!(
+        result
+            .actions
+            .iter()
+            .any(|m| m.action_type == ActionType::LateComponent
+                && m.target == mrp_core::ActionTarget::Requirement(result.requirements[0].id))
+    );
+    let moves: Vec<_> = result
+        .actions
+        .iter()
+        .filter(|m| m.action_type == ActionType::RescheduleIn)
+        .collect();
+    assert_eq!(moves.len(), 1);
+    {
+        let message = moves[0];
+        let arrival = 4;
         assert_eq!(message.action_type, ActionType::RescheduleIn);
         assert_eq!(message.scheduled_date, Some(day(arrival)));
         assert_eq!(message.suggested_date, Some(day(1)));
@@ -2040,6 +2059,7 @@ fn reschedule_in_uses_the_first_receiving_day_before_testing_the_dampener() -> R
     let po = b.po(&item, 10, 4);
     b.sale(&item, 10, 1);
     let mut s = b.build();
+    s.open_order_tolerance_days = 0;
     s.policies[0].gr_processing_days = 2;
     s.supplies[0].gr_processing_days = 2;
     s.supplies[0].available_date = Some(day(6));
