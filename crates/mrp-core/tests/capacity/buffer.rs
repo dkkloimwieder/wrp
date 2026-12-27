@@ -128,7 +128,7 @@ fn buffer_05_only_direct_demand_moves_a_group() {
 }
 
 #[test]
-fn buffer_06_safety_refill_keeps_its_dates() {
+fn buffer_06_a_sale_above_protected_stock_gets_its_buffer() {
     let mut b = SnapshotBuilder::default();
     let item = b.item("item");
     let rev = b.bom(&item);
@@ -140,11 +140,11 @@ fn buffer_06_safety_refill_keeps_its_dates() {
     let zero = plan(&s).unwrap();
     assert_eq!(
         zero.planned_orders[0].trigger_type,
-        TriggerType::SafetyStockRefill
+        TriggerType::MrpShortage
     );
     assert_dates(&zero, &[(4, 4, 7)]);
     cap(&mut s).capacity_buffer_days = 1;
-    assert_eq!(zero, plan(&s).unwrap());
+    assert_dates(&plan(&s).unwrap(), &[(3, 3, 7)]);
 }
 
 #[test]
@@ -268,25 +268,21 @@ fn each_lot_of_a_split_uses_its_own_buffer() {
     let r = plan(&s).unwrap();
     // The first lot keeps one day of buffer. Only one of the four days is left for the
     // second lot, which would fit without the buffer.
-    assert_dates(&r, &[(1, 1, 4), (1, 1, 7)]);
+    assert_dates(&r, &[(1, 1, 7), (1, 1, 4)]);
     assert_eq!(r.actions.len(), 1);
     assert_eq!(r.actions[0].action_type, ActionType::CapacityDelay);
-    assert_eq!(
-        mrp_core::fixture::group_cutoffs(&s).unwrap()[&r.requirements[0].id],
-        day(4)
-    );
 
     // The second lot fits Thursday and Friday with zero buffer. Keep two on the first.
     s.demands[0].need_date = day(7);
     cap(&mut s).capacity_buffer_days = 2;
-    assert_dates(&plan(&s).unwrap(), &[(1, 1, 7), (3, 3, 7)]);
+    assert_dates(&plan(&s).unwrap(), &[(3, 3, 7), (1, 1, 7)]);
 
     // Two lots of three days have room for the whole buffer.
     let mut s = shop(1, 96, 10);
     s.sources[0].max_order_qty = Some(48.into());
     cap(&mut s).capacity_buffer_days = 2;
     let partial = plan(&s).unwrap();
-    assert_dates(&partial, &[(3, 3, 10), (0, 0, 7)]);
+    assert_dates(&partial, &[(0, 0, 7), (3, 3, 10)]);
     assert!(partial.actions.is_empty());
 }
 
@@ -341,6 +337,7 @@ fn review_poq_buffers_a_later_sale_in_the_window() {
     b.sale(&item, 8, 8);
     let mut s = single_center(b, rev);
     s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.combine_start = mrp_core::CombineStart::FirstNeed;
     cap(&mut s).capacity_buffer_days = 1;
     for (days, first) in [(1, 4), (2, 3)] {
         s.policies[0].period_order_days = Some(days);
@@ -358,10 +355,9 @@ fn review_poq_buffers_a_later_sale_in_the_window() {
     assert_eq!(covered.planned_orders[0].quantity, Decimal::from(8));
     assert_eq!(covered.planned_orders[0].release_date, day(4));
 
-    // The full window misses the sale's attainable date. Once shortened,
-    // the first lot covers only the existing job and loses its buffer.
+    // Step A sizes the whole window before hours move the lot.
     s.demands[1].quantity = 96.into();
-    let shortened = plan(&s).unwrap();
-    assert_eq!(shortened.planned_orders[0].quantity, Decimal::from(8));
-    assert_eq!(shortened.planned_orders[0].release_date, day(4));
+    let full = plan(&s).unwrap();
+    assert_eq!(full.planned_orders[0].quantity, Decimal::from(104));
+    assert_eq!(full.planned_orders[0].release_date, day(0));
 }

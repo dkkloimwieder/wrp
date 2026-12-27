@@ -168,12 +168,10 @@ pub(super) fn convert(mut s: PlanningSnapshot, r: &PlanningResult, half: bool) -
         let gr_days = policy.unwrap().gr_processing_days;
         let due = mrp_core::schedule::due_date(&site, o.receipt_date, need, gr_days).unwrap();
         row.wanted_date = Some(due).filter(|date| *date < o.receipt_date);
-        let delay = r.actions.iter().find(|m| {
-            m.action_type == mrp_core::ActionType::CapacityDelay
-                && m.target == mrp_core::ActionTarget::PlannedOrder(o.id)
-        });
-        let refill = o.trigger_type == mrp_core::TriggerType::SafetyStockRefill;
-        row.refill_date = delay.and_then(|m| m.suggested_date).filter(|_| refill);
+        row.mrp_dates = o
+            .mrp_start_date
+            .zip(o.mrp_due_date)
+            .map(|(start, due)| mrp_core::MrpDates { start, due });
         row.bom_id = o.bom_id.clone();
         row.vendor_id = o.vendor_id.clone();
         row.available_date = Some(o.available_date);
@@ -562,7 +560,7 @@ fn default_plan_digests() {
     }
     assert_eq!(
         digests,
-        [13_124_264_236_880_672_236, 18_260_473_178_879_967_258]
+        [14_046_813_874_982_342_183, 5_104_108_232_678_024_814]
     );
 }
 
@@ -734,6 +732,6 @@ fn transfer_phantom_and_cycle_digests() {
     add_plan_digests(snapshot, &mut digests).unwrap();
     assert_eq!(
         digests,
-        [4_329_983_718_779_203_872, 12_137_018_704_850_618_240]
+        [10_908_120_583_975_148_207, 539_279_054_748_804_851]
     );
 }

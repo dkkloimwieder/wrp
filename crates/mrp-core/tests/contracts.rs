@@ -27,7 +27,7 @@ fn snapshot_preserves_units_reservations_and_existing_job_timing() -> serde_json
     round_trip::<PlanningSnapshot>(json!({
         "snapshot_date": "2026-01-02",
         "display_horizon_date": "2026-02-02",
-        "calc_horizon_date": "2026-02-10",
+        "calc_horizon_date": "2026-02-10", "combine_start":"fixed", "open_order_tolerance_days":5,
         "common_pool_id": "common",
         "scope_subsidiary_id": "east",
         "sites": [{"site_location_id": "mill", "subsidiary_id": "east", "calendar_id": "week"}],

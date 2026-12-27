@@ -930,8 +930,7 @@ async fn a_refill_that_waits_for_hours_is_ordered_once(pool: PgPool) -> Result<(
             wamn_mrp::firm_planned_order(&pool, refills[0].0).await?;
         }
         let snapshot = extract(&pool, &options.extract).await?.snapshot;
-        assert_eq!(snapshot.supplies[0].wanted_date, None);
-        assert_eq!(snapshot.supplies[0].refill_date, Some(day(1)));
+        assert_eq!(snapshot.supplies[0].mrp_dates.map(|d| d.due), Some(day(0)));
         let lots = plan(&snapshot)?.planned_orders;
         // The three sales keep their own lots.
         let dates: Vec<_> = lots.iter().map(|lot| lot.receipt_date).collect();
@@ -1067,7 +1066,17 @@ async fn rejects_wrong_operation_seconds_even_with_matching_daily_totals(
 async fn rejects_load_before_release_with_matching_totals(pool: PgPool) -> Result<()> {
     capacity_sale(&pool).await?;
     let (handle, mut result) = plan_for_validation(&pool).await?;
-    result.planned_orders[0].release_date = result.planned_orders[0].receipt_date;
+    let id = result
+        .planned_order_loads
+        .first()
+        .context("missing load")?
+        .planned_order_id;
+    let order = result
+        .planned_orders
+        .iter_mut()
+        .find(|o| o.id == id)
+        .context("missing loaded lot")?;
+    order.release_date = order.receipt_date;
     assert!(
         wamn_mrp::test_util::persist(&pool, &handle, &result)
             .await
@@ -1080,7 +1089,16 @@ async fn rejects_load_before_release_with_matching_totals(pool: PgPool) -> Resul
 async fn rejects_load_on_receipt_date_with_matching_totals(pool: PgPool) -> Result<()> {
     capacity_sale(&pool).await?;
     let (handle, mut result) = plan_for_validation(&pool).await?;
-    let order = &mut result.planned_orders[0];
+    let id = result
+        .planned_order_loads
+        .first()
+        .context("missing load")?
+        .planned_order_id;
+    let order = result
+        .planned_orders
+        .iter_mut()
+        .find(|o| o.id == id)
+        .context("missing loaded lot")?;
     order.receipt_date = result
         .planned_order_loads
         .iter()
@@ -2276,9 +2294,9 @@ async fn separate_horizon_needs_share_only_the_unreserved_balance(pool: PgPool) 
     assert_eq!(
         shared,
         [
-            // The late receipts stay at the first need, before the new lot.
-            (result.requirements[0].id, Decimal::from(6)),
-            (result.requirements[1].id, Decimal::from(6))
+            // The new lot covers four units of the first need.
+            (result.requirements[0].id, Decimal::from(2)),
+            (result.requirements[1].id, Decimal::from(10))
         ]
     );
     assert_eq!(result.planned_orders.len(), 1);
@@ -2344,7 +2362,7 @@ async fn row_12_horizon_refill_counts_only_free_units_through_its_trial_date(
     f.purchase_line(po, 3, item, 30, 0, 8).await?;
     let data = extract(&pool, &short_run(true).extract).await?;
     let result = plan(&data.snapshot)?;
-    assert_eq!(result.requirements[0].projected_coverage_date, Some(day(4)));
+    assert_eq!(result.requirements[0].projected_coverage_date, Some(day(7)));
     assert_eq!(result.planned_orders.len(), 1);
     let lot = &result.planned_orders[0];
     assert_eq!(lot.trigger_type, mrp_core::TriggerType::SafetyStockRefill);
@@ -2354,7 +2372,7 @@ async fn row_12_horizon_refill_counts_only_free_units_through_its_trial_date(
         .iter()
         .find(|a| a.action_type == mrp_core::ActionType::Shortage)
         .context("missing hard floor shortage")?;
-    assert_eq!(shortage.suggested_date, Some(day(7)));
+    assert_eq!(shortage.suggested_date, Some(day(4)));
     Ok(())
 }
 
@@ -2457,16 +2475,19 @@ async fn row_12_horizon_refill_trials_the_gap_after_all_on_time_supply(pool: PgP
     let snapshot = extract(&pool, &short_run(true).extract).await?.snapshot;
     assert_eq!(snapshot.calc_horizon_date, day(2));
     let result = plan(&snapshot)?;
-    // Eight units remain on D3. A new lot is ready on D4, too early to count D9.
-    let refills: Vec<_> = result
+    // The opening gap is 24. After expiry and the D3 receipt, eight more are
+    // missing. Their D4 slot leaves the larger lot to finish on D7. D9 is too late.
+    let lots: Vec<_> = result
         .planned_orders
         .iter()
-        .filter(|o| o.trigger_type == mrp_core::TriggerType::SafetyStockRefill)
-        .map(|o| (o.quantity, o.available_date))
+        .map(|o| (o.trigger_type, o.quantity, o.available_date))
         .collect();
     assert_eq!(
-        refills,
-        [(Decimal::from(16), day(4)), (Decimal::from(16), day(4))]
+        lots,
+        [
+            (mrp_core::TriggerType::SafetyStockRefill, 24.into(), day(7)),
+            (mrp_core::TriggerType::MrpShortage, 8.into(), day(4))
+        ]
     );
     Ok(())
 }

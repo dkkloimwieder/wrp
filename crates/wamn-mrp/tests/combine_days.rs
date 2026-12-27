@@ -141,7 +141,7 @@ async fn row_253_days_split_or_combine_the_needs_of_a_made_item(pool: PgPool) ->
         .await?;
     let (_, result) = planned(&pool, Some(CombineDays::Days(7))).await?;
     let quantities: Vec<_> = lots(&result, gear).into_iter().map(|lot| lot.1).collect();
-    assert_eq!(quantities, [1, 2, 2].map(Decimal::from));
+    assert_eq!(quantities, [2, 1, 2].map(Decimal::from));
     Ok(())
 }
 
@@ -348,13 +348,13 @@ async fn excluded_items_keep_their_own_policy(pool: PgPool) -> Result<()> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn zero_days_keep_needs_of_one_day_apart(pool: PgPool) -> Result<()> {
+async fn zero_days_still_net_each_day(pool: PgPool) -> Result<()> {
     let f = Fixture::new(pool.clone()).await?;
     let gear = made(&f, "gear").await?;
     let order = f.sales_order("sale").await?;
     f.sales_line(order, 1, gear, 2, 0, 3).await?;
     f.sales_line(order, 2, gear, 3, 0, 3).await?;
-    for (days, count) in [(0, 2), (1, 1)] {
+    for (days, count) in [(0, 1), (1, 1)] {
         let (_, result) = planned(&pool, Some(CombineDays::Days(days))).await?;
         assert_eq!(lots(&result, gear).len(), count, "{days} days");
     }
@@ -376,8 +376,9 @@ async fn days_set_the_calculation_horizon(pool: PgPool) -> Result<()> {
     let combined = extract(&pool, &extraction).await?.snapshot;
     assert_eq!(combined.calc_horizon_date, day(9));
     let result = plan(&combined)?;
-    assert_eq!(result.planned_orders.len(), 1);
-    assert_eq!(result.planned_orders[0].quantity, 3.into());
+    assert_eq!(result.planned_orders.len(), 2);
+    assert_eq!(result.planned_orders[0].quantity, 1.into());
+    assert_eq!(result.planned_orders[1].quantity, 2.into());
 
     // The order period of the item no longer adds days.
     weekly(&pool, gear).await?;

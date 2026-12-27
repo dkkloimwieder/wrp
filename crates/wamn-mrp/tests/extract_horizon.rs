@@ -73,9 +73,11 @@ async fn poq_includes_next_day_demand_across_the_display_boundary(pool: PgPool) 
     options.display_horizon_days = 2;
     let long = extract(&pool, &options).await?.snapshot;
     let expected = plan(&long)?;
-    assert_eq!(expected.planned_orders.len(), 1);
+    assert_eq!(expected.planned_orders.len(), 2);
     assert_eq!(expected.planned_orders[0].release_date, day(1));
-    assert_eq!(expected.planned_orders[0].quantity, 14.into());
+    assert_eq!(expected.planned_orders[0].quantity, 8.into());
+    assert_eq!(expected.planned_orders[1].quantity, 6.into());
+    assert_eq!(expected.planned_orders[1].release_date, day(2));
     let result = plan(&short)?;
     assert_eq!(
         result.planned_orders[0].quantity,
@@ -898,7 +900,8 @@ async fn the_group_includes_sales_across_the_display_boundary(pool: PgPool) -> T
     f.sales_line(so, 1, item, 1, 0, 7).await?;
     f.sales_line(so, 2, item, 2, 0, 9).await?;
     let result = compare_plans(&pool, 9).await?;
-    assert_eq!(result.planned_orders.len(), 1);
-    assert_eq!(result.planned_orders[0].quantity, 3.into());
+    assert_eq!(result.planned_orders.len(), 2);
+    assert_eq!(result.planned_orders[0].quantity, 1.into());
+    assert_eq!(result.planned_orders[1].quantity, 2.into());
     Ok(())
 }

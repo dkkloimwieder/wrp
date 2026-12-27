@@ -484,7 +484,7 @@ fn reorder_uses_snapshot_day_and_safety_stock_uses_refill_day() -> Result<(), Pl
     let result = plan(&s)?;
     assert_eq!(result.planned_orders.len(), 1);
     let refill = &result.planned_orders[0];
-    assert_eq!(refill.trigger_type, TriggerType::SafetyStockRefill);
+    assert_eq!(refill.trigger_type, TriggerType::MrpShortage);
     assert_eq!(refill.item_source_id, second);
     assert_eq!(refill.available_date, day(12));
     Ok(())

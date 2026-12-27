@@ -1,12 +1,9 @@
 //! Rework jobs that use the item that they make. Their output never covers their own input.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use mrp_core::fixture::{SnapshotBuilder, day};
 use mrp_core::{
-    ActionType, CapacityInput, EnabledSupply, ExtKey, OpeningStock, PastOrder, Pegging,
-    PlanHistory, PlanningResult, PlanningSnapshot, PoolNodeKey, Requirement, SupplyRef, SupplyType,
-    plan, plan_compact,
+    ActionType, CapacityInput, EnabledSupply, ExtKey, Pegging, PlanningResult, PlanningSnapshot,
+    PoolNodeKey, Requirement, SupplyRef, SupplyType, plan,
 };
 use rust_decimal::Decimal;
 
@@ -89,51 +86,6 @@ fn with_rework(seed: u64, mut s: PlanningSnapshot) -> PlanningSnapshot {
     s
 }
 
-/// Puts the first new lot of some items in stock before its day, as a simulation does.
-fn with_early_goods(s: &mut PlanningSnapshot) {
-    s.history = Some(PlanHistory::default());
-    let result = plan_compact(s).unwrap();
-    let mut history = PlanHistory::default();
-    let mut nodes = BTreeSet::new();
-    let mut stock = Vec::new();
-    for lot in result.planned_orders() {
-        let origin = result.lot_origin(lot.id).unwrap();
-        if origin.plan_date <= s.snapshot_date || !nodes.insert(lot.node.clone()) {
-            continue;
-        }
-        let id = ExtKey(format!("early {:?}", lot.id));
-        history.orders.push(PastOrder {
-            supply: SupplyRef::External {
-                supply_type: SupplyType::PurchaseOrderLine,
-                id,
-            },
-            node: lot.node.clone(),
-            origin: origin.clone(),
-            release_date: lot.release_date,
-            open_parts: Vec::new(),
-            early_units: lot.quantity,
-            early_parts: Vec::new(),
-        });
-        stock.push(OpeningStock {
-            node: lot.node.clone(),
-            free_qty: lot.quantity,
-            expiring: BTreeMap::new(),
-            hard_inventory: BTreeMap::new(),
-        });
-    }
-    for early in stock {
-        match s
-            .opening_stock
-            .iter_mut()
-            .find(|row| row.node == early.node)
-        {
-            Some(row) => row.free_qty += early.free_qty,
-            None => s.opening_stock.push(early),
-        }
-    }
-    s.history = Some(history);
-}
-
 #[test]
 fn no_job_of_a_random_plant_covers_its_own_input() {
     let mut rework = 0;
@@ -143,11 +95,9 @@ fn no_job_of_a_random_plant_covers_its_own_input() {
         ];
         let features = Features(sets[usize::try_from(seed % 8).unwrap()]);
         let mut s = with_rework(seed, with_orders(seed, plant(seed, features)));
-        for mode in ["hours", "early goods", "no hours"] {
-            match mode {
-                "early goods" => with_early_goods(&mut s),
-                "no hours" => s.capacity = None,
-                _ => {}
+        for mode in ["hours", "no hours"] {
+            if mode == "no hours" {
+                s.capacity = None;
             }
             let result = plan(&s).unwrap();
             assert_eq!(own_units(&result), Decimal::ZERO, "seed {seed}, {mode}");
@@ -185,7 +135,11 @@ fn row_328_rework_jobs_cannot_close_a_circle() {
                 })
                 .map(|peg| peg.pegged_qty)
                 .sum();
-            assert_eq!(bought, Decimal::from(5), "one purchase starts the chain");
+            assert_eq!(
+                bought,
+                Decimal::from(5 * count),
+                "day zero lots precede job outputs"
+            );
             let total: Decimal = result.planned_orders.iter().map(|lot| lot.quantity).sum();
             assert_eq!(total, Decimal::from(5 * count));
             s.demands.reverse();

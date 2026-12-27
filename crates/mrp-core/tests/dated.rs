@@ -1,6 +1,6 @@
 //! Boundaries of the material-date rules independent of capacity placement.
 use mrp_core::{
-    CombineStart, MrpDates, Netting, PlanError,
+    CombineStart, MrpDates, PlanError,
     fixture::{SnapshotBuilder, day},
     plan,
 };
@@ -18,9 +18,7 @@ fn a_group_stops_when_its_source_expires() -> Result<(), PlanError> {
     s.policies[0].combine_days = 7;
     s.sources[0].expiration_date = Some(day(3));
     s.sources[1].effective_date = Some(day(4));
-    s.netting = Netting::MrpDates {
-        combine_start: CombineStart::Fixed,
-    };
+    s.combine_start = CombineStart::Fixed;
     let result = plan(&s)?;
     assert_eq!(result.planned_orders.len(), 2);
     for (o, source) in result.planned_orders.iter().zip(&s.sources) {
@@ -37,9 +35,7 @@ fn a_real_refill_protects_the_floor_and_only_its_surplus_is_free() -> Result<(),
     b.po(&x, 6, 5);
     b.sale(&x, 3, 1);
     let mut s = b.build();
-    s.netting = Netting::MrpDates {
-        combine_start: CombineStart::FirstNeed,
-    };
+    s.combine_start = CombineStart::FirstNeed;
     s.policies[0].safety_stock_qty = Decimal::from(5);
     s.supplies[0].mrp_dates = Some(MrpDates {
         start: day(-3),
@@ -67,9 +63,7 @@ fn soft_floor_keeps_five_units_of_the_first_rounded_lot() -> Result<(), PlanErro
     b.buy(&x, 1);
     b.sale(&x, 6, 4);
     let mut s = b.build();
-    s.netting = Netting::MrpDates {
-        combine_start: CombineStart::FirstNeed,
-    };
+    s.combine_start = CombineStart::FirstNeed;
     s.policies[0].safety_stock_qty = Decimal::from(5);
     s.sources[0].min_order_qty = Decimal::from(8);
     let result = plan(&s)?;
@@ -91,9 +85,7 @@ fn buying_early_changes_only_scheduled_dates() -> Result<(), PlanError> {
     b.buy(&x, 2);
     b.sale(&x, 1, 10);
     let mut s = b.build();
-    s.netting = Netting::MrpDates {
-        combine_start: CombineStart::FirstNeed,
-    };
+    s.combine_start = CombineStart::FirstNeed;
     s.policies[0].order_early_days = 3;
     let result = plan(&s)?;
     let lot = &result.planned_orders[0];
@@ -103,10 +95,6 @@ fn buying_early_changes_only_scheduled_dates() -> Result<(), PlanError> {
     Ok(())
 }
 
-const DATED: Netting = Netting::MrpDates {
-    combine_start: CombineStart::Fixed,
-};
-
 #[test]
 fn a_rework_job_cannot_supply_itself() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
@@ -115,7 +103,7 @@ fn a_rework_job_cannot_supply_itself() -> Result<(), PlanError> {
     let job = b.work_order(&x, 5, 2, 4, Some(1));
     b.work_order_input(&job, &x, 5, 2);
     let mut s = b.build();
-    s.netting = DATED;
+    s.combine_start = CombineStart::Fixed;
     let result = plan(&s)?;
     assert_eq!(result.requirements[0].uncovered_qty, Decimal::ZERO);
     assert_eq!(result.planned_orders[0].quantity, Decimal::from(5));
@@ -132,7 +120,7 @@ fn both_floors_keep_their_units() -> Result<(), PlanError> {
     let po = b.po(&x, 3, 6);
     b.sale(&x, 3, 2);
     let mut s = b.build();
-    s.netting = DATED;
+    s.combine_start = CombineStart::Fixed;
     s.policies[0].safety_stock_qty = Decimal::from(5);
     for policy in [Soft, Hard] {
         s.policies[0].safety_stock_policy = policy;
@@ -153,7 +141,7 @@ fn stock_precedes_an_overdue_purchase() -> Result<(), PlanError> {
     let po = b.po(&x, 2, -1);
     b.sale(&x, 2, 1);
     let mut s = b.build();
-    s.netting = DATED;
+    s.combine_start = CombineStart::Fixed;
     assert_eq!(plan(&s)?.peggings[0].supply, stock);
     // Hard floor takes the first supply in rule 2. Rule 5 gets only the other one.
     s.policies[0].safety_stock_qty = Decimal::TWO;
@@ -172,7 +160,7 @@ fn two_rework_jobs_cannot_close_a_circle() -> Result<(), PlanError> {
         b.work_order_input(&job, &x, 5, 2);
     }
     let mut s = b.build();
-    s.netting = DATED;
+    s.combine_start = CombineStart::Fixed;
     let result = plan(&s)?;
     assert!(
         result
@@ -200,7 +188,7 @@ fn daily_totals_ignore_input_order_and_priority_does_not_choose_stock() -> Resul
     b.po(&x, 2, 3);
     b.po(&x, 3, 4);
     let mut s = b.build();
-    s.netting = DATED;
+    s.combine_start = CombineStart::Fixed;
     s.demands[0].priority = 99;
     s.demands[1].priority = 1;
     let result = plan(&s)?;
@@ -221,7 +209,7 @@ fn tolerance_keeps_the_deficit_until_the_order_arrives() -> Result<(), PlanError
     b.sale(&x, 2, 6);
     b.sale(&x, 4, 12);
     let mut s = b.build();
-    s.netting = DATED;
+    s.combine_start = CombineStart::Fixed;
     s.policies[0].reschedule_in_dampener_days = 20;
     s.supplies[0].mrp_dates = Some(MrpDates {
         start: day(1),
@@ -259,7 +247,7 @@ fn an_earlier_finish_moves_the_peg() -> Result<(), PlanError> {
     b.work_order(&x, 4, 2, 9, Some(7));
     b.sale(&x, 4, 9);
     let mut s = b.build();
-    s.netting = DATED;
+    s.combine_start = CombineStart::Fixed;
     s.supplies[0].mrp_dates = Some(MrpDates {
         start: day(2),
         due: day(9),

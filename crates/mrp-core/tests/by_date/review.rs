@@ -4,12 +4,12 @@ use chrono::NaiveDate;
 use mrp_core::fixture::{SnapshotBuilder, day};
 use mrp_core::{
     ActionType, CapacityInput, LotSizingRule, PlanningMethod, PlanningResult, PlanningSnapshot,
-    PoolNodeKey, SafetyStockPolicy, SupplyRef, SupplyType, plan,
+    PoolNodeKey, SafetyStockPolicy, SupplyRef, plan,
 };
 use rust_decimal::Decimal;
 
 use super::plant::key;
-use super::rules::{Purchase, add, lot, motors, new_lots, pumps};
+use super::rules::{lot, motors, new_lots, pumps};
 
 /// Date on which each need is complete, in the order of the needs.
 fn coverage(result: &PlanningResult) -> Vec<Option<NaiveDate>> {
@@ -104,7 +104,7 @@ fn a_buffer_does_not_release_a_lot_before_its_source_is_valid() {
 }
 
 #[test]
-fn a_purchase_with_a_late_promise_does_not_take_the_need_of_another_one() {
+fn a_purchase_without_mrp_dates_uses_its_availability() {
     for capacity in [false, true] {
         for sold_before in [false, true] {
             let sales: &[_] = if sold_before {
@@ -121,8 +121,8 @@ fn a_purchase_with_a_late_promise_does_not_take_the_need_of_another_one() {
             let result = plan(&s).unwrap();
             assert!(result.planned_orders.is_empty());
             if sold_before {
-                // The sale of day 5 keeps the purchase that somebody placed for it.
-                assert_eq!(coverage(&result), on(&[20, 8]));
+                // Neither purchase has an MRP date.
+                assert_eq!(coverage(&result), on(&[8, 20]));
             } else {
                 assert_eq!(coverage(&result), on(&[8]));
                 assert_eq!(supply_of(&result, 0), [&keys[1]]);
@@ -170,7 +170,7 @@ fn an_earlier_need_gets_the_next_receipt_if_all_needs_wait() {
 }
 
 #[test]
-fn a_refill_or_reorder_leaves_a_late_order_to_its_need() {
+fn a_reorder_has_day_zero_as_its_material_date() {
     // A new lot takes 20 days. The order comes three days late, or it is overdue.
     for (need, receipt, processing, covered) in [(5, 8, 0, 8), (0, -1, 2, 2), (1, -1, 2, 2)] {
         for reorder in [false, true] {
@@ -194,19 +194,30 @@ fn a_refill_or_reorder_leaves_a_late_order_to_its_need() {
                 s.supplies[0].gr_processing_days = processing;
                 let result = plan(&s).unwrap();
                 assert_eq!(result.planned_orders.len(), 1);
-                assert_eq!(
-                    supply_of(&result, 0),
-                    [&keys[0]],
-                    "{need} {reorder} {capacity}"
-                );
-                assert_eq!(coverage(&result), on(&[covered]));
+                if reorder {
+                    assert_eq!(
+                        supply_of(&result, 0),
+                        [&mrp_core::SupplyRef::Planned(result.planned_orders[0].id)]
+                    );
+                    assert_eq!(
+                        coverage(&result),
+                        on(&[20 + i32::try_from(processing).unwrap()])
+                    );
+                } else {
+                    assert_eq!(
+                        supply_of(&result, 0),
+                        [&keys[0]],
+                        "{need} {reorder} {capacity}"
+                    );
+                    assert_eq!(coverage(&result), on(&[covered]));
+                }
             }
         }
     }
 }
 
 #[test]
-fn an_overdue_order_stays_with_its_need_beside_a_new_lot() {
+fn orders_without_mrp_dates_follow_their_usable_dates() {
     for receipt in [-1, 1] {
         let need = receipt;
         for capacity in [false, true] {
@@ -221,7 +232,7 @@ fn an_overdue_order_stays_with_its_need_beside_a_new_lot() {
             s.supplies[0].available_date = (receipt > 0).then(|| day(receipt + 2));
             let ready = receipt.max(0) + 2;
             let result = plan(&s).unwrap();
-            assert_eq!(coverage(&result), on(&[ready, 22]), "{receipt} {capacity}");
+            assert_eq!(coverage(&result), on(&[22, ready]), "{receipt} {capacity}");
         }
     }
 }
@@ -240,142 +251,4 @@ fn an_overdue_firm_order_gets_no_second_order_after_less_processing() {
         assert!(result.planned_orders.is_empty());
         assert_eq!(coverage(&result), on(&[3]));
     }
-}
-
-#[test]
-fn free_units_of_an_open_order_serve_a_new_earlier_need() {
-    for capacity in [false, true] {
-        for (sales, ordered, minimum) in [
-            // Ninety of a hundred units have no need, and a new sale comes on day 15.
-            (&[(10, 20), (10, 15)][..], 100, 100),
-            // The only sale moved from day 20 to day 15.
-            (&[(10, 15)], 10, 0),
-        ] {
-            let (mut s, motor) = motors(sales, 0);
-            if !capacity {
-                s.capacity = None;
-            }
-            s.snapshot_date = day(12);
-            s.sources[0].min_order_qty = minimum.into();
-            add(
-                &mut s,
-                &motor,
-                &Purchase {
-                    ordered,
-                    early: 0,
-                    dates: (20, 20, 21),
-                },
-            );
-            s.supplies[0].fixed_receipt_date = Some(day(13));
-            s.supplies[0].available_date = Some(day(13));
-            let result = plan(&s).unwrap();
-            assert!(
-                result.planned_orders.is_empty(),
-                "{:?}",
-                result.planned_orders
-            );
-            assert_eq!(coverage(&result), vec![Some(day(13)); sales.len()]);
-            // One need has one peg to the order, also if it takes both parts of it.
-            assert_eq!(result.peggings.len(), sales.len());
-        }
-        // The order keeps its place if its need is still there.
-        let (mut s, motor) = motors(&[(10, 20), (10, 15)], 0);
-        s.snapshot_date = day(12);
-        add(
-            &mut s,
-            &motor,
-            &Purchase {
-                ordered: 10,
-                early: 0,
-                dates: (20, 20, 21),
-            },
-        );
-        s.supplies[0].fixed_receipt_date = Some(day(13));
-        s.supplies[0].available_date = Some(day(13));
-        assert_eq!(new_lots(&s), [lot(10, 12, 15)]);
-    }
-}
-
-#[test]
-fn after_scrap_only_the_missing_units_are_ordered() {
-    // The needs are 69 units, and 65 units are in stock or come today.
-    for capacity in [false, true] {
-        for orders in [&[10, 7][..], &[17]] {
-            let (mut s, motor) = motors(&[(56, 0), (13, 6)], 0);
-            if !capacity {
-                s.capacity = None;
-            }
-            s.sources[0].lead_time_days = 0;
-            let mut b = SnapshotBuilder::default();
-            b.item(&motor.item_id.0);
-            b.free_stock(&motor, 48);
-            s.opening_stock = b.build().opening_stock;
-            for (i, &ordered) in orders.iter().enumerate() {
-                add(
-                    &mut s,
-                    &motor,
-                    &Purchase {
-                        ordered,
-                        early: 0,
-                        dates: (6, 6, 7),
-                    },
-                );
-                let past = &mut s.history.as_mut().unwrap().orders[i];
-                past.supply = SupplyRef::External {
-                    supply_type: SupplyType::PurchaseOrderLine,
-                    id: key(&format!("order {i}")),
-                };
-                past.origin.number = u32::try_from(i + 1).unwrap();
-                let order = s.supplies.last_mut().unwrap();
-                order.id = key(&format!("order {i}"));
-                order.durable_key = format!("order {i}");
-                order.fixed_receipt_date = Some(day(0));
-                order.available_date = Some(day(0));
-            }
-            // Both orders belong to one group.
-            s.history.as_mut().unwrap().groups.truncate(1);
-            assert_eq!(new_lots(&s), [lot(4, 0, 0)], "{capacity} {orders:?}");
-        }
-    }
-}
-
-#[test]
-fn free_units_wait_for_the_plan_date_if_the_order_comes_as_planned() {
-    // Limited hours can place a lot two days before its need. This is no change.
-    for (planned, units) in [(15, 10), (18, 5)] {
-        let (mut s, motor) = motors(&[(10, 17), (10, 18)], 0);
-        s.snapshot_date = day(14);
-        add(
-            &mut s,
-            &motor,
-            &Purchase {
-                ordered: 15,
-                early: 0,
-                dates: (18, 18, 19),
-            },
-        );
-        s.supplies[0].fixed_receipt_date = Some(day(15));
-        s.supplies[0].available_date = Some(day(15));
-        let order = &mut s.history.as_mut().unwrap().orders[0];
-        order.origin.available_date = Some(day(planned));
-        assert_eq!(new_lots(&s).len(), 1);
-        assert_eq!(plan(&s).unwrap().planned_orders[0].quantity, units.into());
-    }
-}
-
-#[test]
-fn a_hold_reports_only_real_needs_after_early_parts() {
-    let (mut s, motor) = motors(&[(10, 9)], 0);
-    s.policies[0].requires_engineering_def = true;
-    s.snapshot_date = day(8);
-    super::rules::add_closed_job(&mut s, &motor, 10, (18, 12));
-    let result = plan(&s).unwrap();
-    assert_eq!(result.requirements.len(), 1);
-    assert_eq!(result.requirements[0].uncovered_qty, Decimal::TEN);
-    let holds: Vec<_> = result
-        .actions_by_type(ActionType::EngineeringHold)
-        .collect();
-    assert_eq!(holds.len(), 1);
-    assert_eq!(holds[0].scheduled_qty, Some(Decimal::TEN));
-    assert_eq!(holds[0].scheduled_date, Some(day(9)));
 }

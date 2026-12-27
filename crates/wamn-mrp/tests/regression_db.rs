@@ -913,22 +913,26 @@ async fn displaced_receipt_stays_under_review_after_firming_the_delayed_make(
     let sale = f
         .sales_line(f.sales_order("sale").await?, 1, pump, 1, 0, 1)
         .await?;
-    let po = f
-        .purchase_line(f.purchase_order("po").await?, 1, pump, 1, 0, 2)
-        .await?;
 
     let first = published(&pool).await?;
     let make = &first.result.planned_orders[0];
     assert_eq!(make.release_date, day(0));
     assert_eq!(make.available_date, day(1));
     let planned = SupplyRef::Planned(make.id);
+    check_sale(&first.result, sale, &[(planned, 1, None)])?;
+    assert_eq!(
+        first.result.requirements[0].projected_coverage_date,
+        Some(day(3))
+    );
     let lot = planned_order(&pool, first.id, pump).await?;
     let firm_planned_order = firm_planned_order(&pool, lot).await?;
+    let po = f
+        .purchase_line(f.purchase_order("po").await?, 1, pump, 1, 0, 2)
+        .await?;
     let firm = published(&pool).await?;
     let job = convert_firm_planned_order(&pool, firm_planned_order.id).await?;
     let converted = published(&pool).await?;
     for (plan, supply) in [
-        (first, planned),
         (
             firm,
             external(SupplyType::FirmPlannedOrder, firm_planned_order.id),
@@ -2323,7 +2327,7 @@ async fn row_22_rop_at_the_point_orders_one_fixed_lot_once(pool: PgPool) -> Resu
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn row_25_hard_safety_stock_preserves_customer_coverage(pool: PgPool) -> Result<()> {
+async fn row_25_hard_safety_stock_protects_five_units(pool: PgPool) -> Result<()> {
     let f = Fixture::new(pool.clone()).await?;
     let item = f.item("gear").await?;
     f.buy(item, 2).await?;
@@ -2344,30 +2348,33 @@ async fn row_25_hard_safety_stock_preserves_customer_coverage(pool: PgPool) -> R
     let customer = &result.requirements[0];
     assert_eq!(customer.need_date, day(0));
     assert_eq!(customer.required_qty, 8.into());
-    assert_eq!(customer.covered_on_time_qty, 8.into());
-    assert!(!customer.at_risk);
+    assert_eq!(customer.covered_on_time_qty, 5.into());
+    assert!(customer.at_risk);
+    assert_eq!(result.planned_orders.len(), 1);
+    let refill = &result.planned_orders[0];
     check_sale(
         &result,
         sale,
-        &[(
-            SupplyRef::AggregatedInventory(customer.node.clone()),
-            8,
-            None,
-        )],
+        &[
+            (
+                SupplyRef::AggregatedInventory(customer.node.clone()),
+                5,
+                None,
+            ),
+            (SupplyRef::Planned(refill.id), 3, None),
+        ],
     )?;
-    assert_eq!(result.planned_orders.len(), 1);
-    let refill = &result.planned_orders[0];
-    assert_eq!(refill.trigger_type, TriggerType::SafetyStockRefill);
+    assert_eq!(refill.trigger_type, TriggerType::MrpShortage);
     assert_eq!(refill.quantity, 3.into());
     assert_eq!(refill.available_date, day(2));
     assert_eq!(result.actions.len(), 1);
-    let breach = &result.actions[0];
-    assert_eq!(breach.target, ActionTarget::ItemSitePool);
-    assert_eq!(breach.node, customer.node);
-    assert_eq!(breach.action_type, ActionType::Shortage);
-    assert_eq!(breach.scheduled_qty, Some(3.into()));
-    assert_eq!(breach.scheduled_date, Some(day(0)));
-    assert_eq!(breach.suggested_date, Some(day(2)));
+    let release = &result.actions[0];
+    assert_eq!(release.target, ActionTarget::PlannedOrder(refill.id));
+    assert_eq!(release.node, customer.node);
+    assert_eq!(release.action_type, ActionType::PastDueRelease);
+    assert_eq!(release.scheduled_qty, Some(3.into()));
+    assert_eq!(release.scheduled_date, Some(day(-2)));
+    assert_eq!(release.suggested_date, Some(day(0)));
     Ok(())
 }
 
@@ -2507,7 +2514,8 @@ async fn row_181_same_day_sales_share_one_purchase_by_default(pool: PgPool) -> R
         .execute(&pool)
         .await?;
     let next = published(&pool).await?;
-    assert_eq!(next.result.planned_orders.len(), 2);
+    assert_eq!(next.result.planned_orders.len(), 1);
+    assert_eq!(next.result.planned_orders[0].quantity, 5.into());
     assert_eq!(next.snapshot.policies[0].combine_days, 0);
     Ok(())
 }

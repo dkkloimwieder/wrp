@@ -46,6 +46,7 @@ fn same_deadline_counts_each_lots_working_days() -> Result<(), PlanError> {
     b.sale(&item, 100, 14);
     let mut s = estimated(b);
     s.policies[0].combine_days = 0;
+    s.sources[0].max_order_qty = Some(100.into());
     s.calendars[0].workday_mask = 0b001_1111;
     let mut orders = plan(&s)?.planned_orders;
     orders.sort_by_key(|o| o.quantity);
@@ -121,7 +122,7 @@ fn row_142_firm_order_covers_a_sale_on_the_minimum_lot_cutoff() -> Result<(), Pl
 }
 
 #[test]
-fn row_143_capped_make_lots_arrive_before_the_late_purchase() -> Result<(), PlanError> {
+fn row_143_capped_make_lots_do_not_duplicate_a_late_purchase() -> Result<(), PlanError> {
     let (mut b, item, _) = assembly();
     b.sale(&item, 100, 1);
     let SupplyRef::External { id, .. } = b.po(&item, 100, 10) else {
@@ -130,20 +131,19 @@ fn row_143_capped_make_lots_arrive_before_the_late_purchase() -> Result<(), Plan
     let mut s = ten_units_per_day(b);
     s.sources[0].max_order_qty = Some(Decimal::TEN);
     let result = plan(&s)?;
-    assert_eq!(result.planned_orders.len(), 10);
-    for order in &result.planned_orders {
-        assert_eq!(order.quantity, Decimal::TEN);
-        assert_eq!(order.release_date, day(0));
-        assert_eq!(order.available_date, day(1));
-    }
-    assert_eq!(result.requirements[0].covered_on_time_qty, 100.into());
+    assert!(result.planned_orders.is_empty());
+    assert_eq!(result.requirements[0].covered_late_qty, 100.into());
+    assert_eq!(
+        result.requirements[0].projected_coverage_date,
+        Some(day(10))
+    );
     assert_eq!(result.actions.len(), 1);
     let advice = &result.actions[0];
     assert_eq!(advice.target, ActionTarget::PurchaseOrderLine(id));
-    assert_eq!(advice.action_type, ActionType::Cancel);
+    assert_eq!(advice.action_type, ActionType::RescheduleIn);
     assert_eq!(advice.scheduled_date, Some(day(10)));
     assert_eq!(advice.scheduled_qty, Some(100.into()));
-    assert_eq!(advice.suggested_qty, Some(Decimal::ZERO));
+    assert_eq!(advice.suggested_date, Some(day(1)));
     Ok(())
 }
 
@@ -168,8 +168,8 @@ fn row_144_purchase_on_the_fixed_lot_cutoff_covers_the_whole_sale() -> Result<()
 }
 
 #[test]
-fn row_145_purchase_covers_the_shortage_through_the_fenced_minimum_lot_cutoff()
--> Result<(), PlanError> {
+fn row_145_purchase_covers_the_shortage_even_after_the_fenced_minimum_lot() -> Result<(), PlanError>
+{
     // The minimum lot takes ceil(0.25 + 0.05 * 100) = 6 days. D2 + 6 + 1 = D9.
     for arrival in [5, 9, 10] {
         let (mut b, item, _) = assembly();
@@ -182,22 +182,10 @@ fn row_145_purchase_covers_the_shortage_through_the_fenced_minimum_lot_cutoff()
         let result = plan(&s)?;
         assert_eq!(result.peggings.len(), 1);
         let peg = &result.peggings[0];
-        if arrival <= 9 {
-            assert!(result.planned_orders.is_empty(), "purchase on D{arrival}");
-            assert_eq!(peg.supply, purchase);
-            assert_eq!(peg.effective_avail_date, Some(day(arrival)));
-        } else {
-            assert_eq!(result.planned_orders.len(), 1);
-            let order = &result.planned_orders[0];
-            assert_eq!(order.quantity, 100.into());
-            assert_eq!(order.required_release_date, day(-6));
-            assert!(order.past_due);
-            assert_eq!(order.release_date, day(2));
-            assert_eq!(order.receipt_date, day(8));
-            assert_eq!(order.available_date, day(9));
-            assert_eq!(peg.supply, SupplyRef::Planned(order.id));
-            assert_eq!(peg.effective_avail_date, Some(day(9)));
-        }
+
+        assert!(result.planned_orders.is_empty(), "purchase on D{arrival}");
+        assert_eq!(peg.supply, purchase);
+        assert_eq!(peg.effective_avail_date, Some(day(arrival)));
         assert_eq!(peg.pegged_qty, Decimal::TEN);
         assert_eq!(result.requirements[0].covered_late_qty, 10.into());
         assert_eq!(result.requirements[0].uncovered_qty, Decimal::ZERO);

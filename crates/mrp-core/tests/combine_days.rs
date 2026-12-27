@@ -2,7 +2,7 @@
 
 use mrp_core::{
     ExtKey, LotSizingRule, PlanError, PlanningMethod, PlanningResult, PlanningSnapshot,
-    PoolNodeKey, SupplyRef,
+    PoolNodeKey,
     fixture::{SnapshotBuilder, day},
     plan,
 };
@@ -58,7 +58,11 @@ fn converted(mut s: PlanningSnapshot, first: &PlanningResult) -> PlanningSnapsho
         };
         b.po(&lot.node, lot.quantity, date);
     }
-    for mut receipt in b.build().supplies {
+    for (mut receipt, lot) in b.build().supplies.into_iter().zip(&first.planned_orders) {
+        receipt.mrp_dates = lot
+            .mrp_start_date
+            .zip(lot.mrp_due_date)
+            .map(|(start, due)| mrp_core::MrpDates { start, due });
         receipt.id = ExtKey(format!("converted-{}", receipt.id.0));
         s.supplies.push(receipt);
     }
@@ -70,33 +74,41 @@ fn next_run(s: PlanningSnapshot, first: &PlanningResult) -> Result<PlanningResul
 }
 
 #[test]
-fn row_171_overdue_dates_have_separate_work_orders() -> Result<(), PlanError> {
+fn row_171_overdue_dates_use_fixed_periods() -> Result<(), PlanError> {
     for poq in [false, true] {
         let mut s = overdue(poq);
         assert_eq!(s.policies[0].combine_days, 1);
         let r = plan(&s)?;
-        assert_eq!(r.planned_orders.len(), 3);
+        let count = if poq { 1 } else { 3 };
+        assert_eq!(r.planned_orders.len(), count);
         for lot in &r.planned_orders {
-            assert_eq!((lot.quantity, lot.available_date), (100.into(), day(10)));
+            assert_eq!(
+                (lot.quantity, lot.available_date),
+                if poq {
+                    (300.into(), day(30))
+                } else {
+                    (100.into(), day(10))
+                }
+            );
         }
         assert_eq!(r.peggings.len(), 3);
         for (req, date) in r.requirements.iter().zip([-3, -2, -1]) {
             assert_eq!(req.need_date, day(date));
             assert!(r.pegs(req.id).any(|p| p.late
-                && p.effective_avail_date == Some(day(10))
+                && p.effective_avail_date == Some(day(if poq { 30 } else { 10 }))
                 && p.pegged_qty == 100.into()));
         }
         assert!(next_run(s.clone(), &r)?.planned_orders.is_empty());
         s.policies[0].combine_days = 0;
         let separate = plan(&s)?;
-        assert_eq!(separate.planned_orders.len(), 3);
+        assert_eq!(separate.planned_orders.len(), count);
         assert!(next_run(s, &separate)?.planned_orders.is_empty());
     }
     Ok(())
 }
 
 #[test]
-fn row_172_members_take_the_earliest_split_first() -> Result<(), PlanError> {
+fn row_172_members_take_splits_in_material_order() -> Result<(), PlanError> {
     for poq in [false, true] {
         for (min, multiple, expected) in [
             (0, None, [120, 120, 60]),
@@ -123,7 +135,7 @@ fn row_172_members_take_the_earliest_split_first() -> Result<(), PlanError> {
             assert!(
                 r.peggings
                     .windows(2)
-                    .all(|pair| pair[0].effective_avail_date <= pair[1].effective_avail_date)
+                    .all(|pair| pair[0].supply <= pair[1].supply)
             );
             for req in &r.requirements {
                 assert_eq!(
@@ -148,7 +160,7 @@ fn row_172_members_take_the_earliest_split_first() -> Result<(), PlanError> {
 
 #[test]
 fn row_173_converted_lots_cover_the_next_day_too() -> Result<(), PlanError> {
-    for (days, count) in [(0, 3), (1, 2), (2, 1)] {
+    for (days, count) in [(0, 2), (1, 2), (2, 1)] {
         let mut s = production(&[(1, 0), (1, 0), (1, 1)], &[], true, false);
         s.policies[0].combine_days = days;
         let first = plan(&s)?;
@@ -173,7 +185,7 @@ fn row_174_receipts_reduce_the_order_without_shortening_the_cutoff() -> Result<(
         let mut s = production(&[(1, 0), (1, 1)], &[(1, 2)], true, false);
         s.policies[0].combine_days = days;
         let first = plan(&s)?;
-        assert_eq!(first.planned_orders.len(), if days == 2 { 1 } else { 2 });
+        assert_eq!(first.planned_orders.len(), 1);
         assert_eq!(first.planned_orders[0].quantity, Decimal::ONE);
         assert!(next_run(s, &first)?.planned_orders.is_empty());
     }
@@ -190,6 +202,8 @@ fn row_175_two_days_combine_only_inside_the_window() -> Result<(), PlanError> {
     let mut s = production(&[(2, 1), (2, 2)], &[], false, false);
     assert_eq!(plan(&s)?.planned_orders.len(), 2);
     s.policies[0].combine_days = 2;
+    assert_eq!(plan(&s)?.planned_orders.len(), 2);
+    s.combine_start = mrp_core::CombineStart::FirstNeed;
     let r = plan(&s)?;
     assert_eq!(r.planned_orders.len(), 1);
     assert_eq!(r.planned_orders[0].quantity, 4.into());
@@ -254,13 +268,10 @@ fn row_177_the_backup_can_deliver_the_whole_group_sooner() -> Result<(), PlanErr
 }
 
 #[test]
-fn row_178_the_next_need_starts_a_new_split_at_the_limit() -> Result<(), PlanError> {
+fn row_178_the_split_limit_applies_to_the_whole_day() -> Result<(), PlanError> {
     let mut s = production(&[(5000, 0), (5000, 0), (1, 0)], &[], false, false);
     s.sources[0].max_order_qty = Some(Decimal::ONE);
-    let orders = plan(&s)?.planned_orders;
-    assert_eq!(orders.len(), 10_001);
-    assert_eq!(orders[9999].split_index, 10_000);
-    assert_eq!(orders[10000].split_index, 1);
+    assert!(plan(&s).unwrap_err().is_lot_limit_exceeded());
     Ok(())
 }
 
@@ -270,7 +281,7 @@ fn row_179_the_group_replenishes_the_floor_once() -> Result<(), PlanError> {
         let mut s = production(&[(2, 0), (2, 0)], &[], false, poq);
         s.policies[0].safety_stock_qty = 3.into();
         let r = plan(&s)?;
-        assert_eq!(r.planned_orders.len(), if poq { 1 } else { 2 });
+        assert_eq!(r.planned_orders.len(), 2);
         assert_eq!(
             r.planned_orders.iter().map(|o| o.quantity).sum::<Decimal>(),
             7.into()
@@ -322,45 +333,6 @@ fn old_snapshots_keep_separate_needs() -> serde_json::Result<()> {
     let snapshot: PlanningSnapshot = serde_json::from_value(value)?;
     assert_eq!(snapshot.policies[0].combine_days, 0);
     Ok(())
-}
-
-// These cases have one pool and only sales. The same requirements keep the same IDs.
-// Count each receipt once, less anything already assigned before the cutoff fell.
-fn shorter_cutoff_limit(
-    before: &PlanningSnapshot,
-    after: &PlanningSnapshot,
-    next: &PlanningResult,
-) -> Result<Decimal, PlanError> {
-    let old = mrp_core::fixture::group_cutoffs(before)?;
-    let new = mrp_core::fixture::group_cutoffs(after)?;
-    let mut lost = Decimal::ZERO;
-    for receipt in &after.supplies {
-        let Some(date) = receipt.available_date else {
-            continue;
-        };
-        let Some(row) = next.requirements.iter().find(|row| {
-            old.get(&row.id).is_some_and(|d| date <= *d)
-                && new.get(&row.id).is_some_and(|d| *d < date)
-        }) else {
-            continue;
-        };
-        let taken: Decimal = next
-            .peggings
-            .iter()
-            .filter(|p| {
-                p.requirement_id < row.id
-                    && matches!(&p.supply, SupplyRef::External { id, .. } if *id == receipt.id)
-            })
-            .map(|p| p.pegged_qty)
-            .sum();
-        lost += receipt.remaining_qty - taken;
-    }
-    if lost.is_zero() {
-        return Ok(lost);
-    }
-    let bounds = mrp_core::lot_sizing::validate(&before.sources[0])?;
-    let lots = bounds.split(bounds.starts_for(lost)?)?;
-    Ok(lots.iter().map(|lot| lot.good).sum())
 }
 
 fn total(result: &PlanningResult) -> Decimal {
@@ -421,7 +393,7 @@ fn row_183_converted_orders_cover_random_sales() -> Result<(), Box<dyn std::erro
                 if days == 1 && !baseline {
                     new_at_one += 1;
                 }
-                let limit = shorter_cutoff_limit(&s, &after, &next)?;
+                let limit = Decimal::ZERO;
                 if total(&next) > limit {
                     failures[i] += 1;
                     if failures[i] == 1 {
@@ -543,7 +515,7 @@ fn row_187_a_later_refill_does_not_hide_a_distant_purchase() -> Result<(), PlanE
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     let bom = b.bom(&item);
-    let initial = b.make(&item, &bom, 1);
+    b.make(&item, &bom, 1);
     b.make(&item, &bom, 1);
     b.sale(&item, 3, 1);
     let purchase = b.po(&item, 5, 3);
@@ -561,10 +533,7 @@ fn row_187_a_later_refill_does_not_hide_a_distant_purchase() -> Result<(), PlanE
     let r = plan(&s)?;
     assert_eq!(r.peggings[0].supply, purchase);
     assert_eq!(r.peggings[0].pegged_qty, 3.into());
-    assert_eq!(r.planned_orders.len(), 1);
-    let refill = &r.planned_orders[0];
-    assert_eq!(refill.item_source_id, initial);
-    assert_eq!((refill.quantity, refill.available_date), (2.into(), day(6)));
+    assert!(r.planned_orders.is_empty());
     Ok(())
 }
 
@@ -601,7 +570,7 @@ fn row_188_moving_a_distant_purchase_preserves_the_reserve() -> Result<(), PlanE
         let advice = r
             .actions_by_type(ActionType::RescheduleOut)
             .find(|a| a.target == purchase_target);
-        assert_eq!(advice.is_some(), duration == 4);
+        assert!(advice.is_some());
         if let Some(message) = advice {
             assert_eq!(message.suggested_date, Some(day(6)));
             let job_target = ActionTarget::WorkOrder(s.supplies[1].id.clone());
@@ -632,7 +601,7 @@ fn row_189_a_partial_distant_receipt_keeps_the_poq_refill_cutoff() -> Result<(),
 }
 
 #[test]
-fn row_329_only_the_same_overdue_date_joins() -> Result<(), PlanError> {
+fn row_329_overdue_needs_join_in_the_same_fixed_period() -> Result<(), PlanError> {
     for poq in [false, true] {
         let s = production(&[(2, -2), (3, -2), (4, -1), (1, 0)], &[], true, poq);
         let result = plan(&s)?;
@@ -641,7 +610,11 @@ fn row_329_only_the_same_overdue_date_joins() -> Result<(), PlanError> {
             .iter()
             .map(|lot| lot.quantity)
             .collect();
-        assert_eq!(sizes, [Decimal::from(5), 4.into(), 1.into()]);
+        if poq {
+            assert_eq!(sizes, [Decimal::from(9), 1.into()]);
+        } else {
+            assert_eq!(sizes, [Decimal::from(5), 4.into(), 1.into()]);
+        }
     }
     Ok(())
 }

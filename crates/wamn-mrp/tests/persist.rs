@@ -974,9 +974,7 @@ async fn rescheduling_advice_round_trips_physical_dates_for_lines_and_releases(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn displaced_purchase_persists_only_the_quantity_affected_by_the_delay(
-    pool: PgPool,
-) -> TestResult {
+async fn late_purchase_persists_the_quantity_and_date_for_review(pool: PgPool) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
     let pump = f.item("pump").await?;
     let gear = f.item("gear").await?;
@@ -991,13 +989,13 @@ async fn displaced_purchase_persists_only_the_quantity_affected_by_the_delay(
         .await?;
 
     let (run, result) = round_trip(&pool).await?;
-    let make = &result.planned_orders[0];
-    assert_eq!(make.available_date, day(2));
-    assert_eq!(make.projected_available_date, Some(day(10)));
+    assert!(result.planned_orders.is_empty());
+    assert_eq!(result.requirements[0].projected_coverage_date, Some(day(4)));
+    assert_eq!(result.requirements[0].covered_late_qty, 6.into());
     let messages: Vec<(String, chrono::NaiveDate, Decimal)> = sqlx::query_as(
         "SELECT action_type, scheduled_date, scheduled_qty FROM mrp_action_message a
          JOIN mrp_supply s ON s.mrp_run_id = a.mrp_run_id AND s.id = a.supply_id
-         WHERE a.mrp_run_id = $1 AND s.purchase_order_line_id = $2",
+         WHERE a.mrp_run_id = $1 AND s.purchase_order_line_id = $2 ORDER BY a.action_type",
     )
     .bind(run)
     .bind(po)
@@ -1005,7 +1003,10 @@ async fn displaced_purchase_persists_only_the_quantity_affected_by_the_delay(
     .await?;
     assert_eq!(
         messages,
-        [("review_displaced_receipt".into(), day(4), 6.into())]
+        [
+            ("decrease_qty".into(), day(4), 10.into()),
+            ("reschedule_in".into(), day(4), 10.into())
+        ]
     );
     Ok(())
 }

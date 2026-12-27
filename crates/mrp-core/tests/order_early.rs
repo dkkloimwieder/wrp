@@ -72,7 +72,7 @@ fn the_days_shrink_if_the_time_is_too_short() -> Result<(), PlanError> {
 }
 
 #[test]
-fn a_refill_of_the_safety_stock_comes_early_too() -> Result<(), PlanError> {
+fn a_sale_above_the_floor_gets_an_early_purchase() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("bolt");
     b.buy(&item, 4);
@@ -82,7 +82,7 @@ fn a_refill_of_the_safety_stock_comes_early_too() -> Result<(), PlanError> {
     snapshot.policies[0].safety_stock_qty = 10.into();
     let result = plan(&early(snapshot.clone(), 5))?;
     let order = only(&result);
-    assert_eq!(order.trigger_type, TriggerType::SafetyStockRefill);
+    assert_eq!(order.trigger_type, TriggerType::MrpShortage);
     assert_eq!(order.quantity, 6.into());
     assert_eq!(
         (order.release_date, order.available_date),

@@ -678,12 +678,7 @@ async fn conversion_keeps_the_mrp_dates_of_each_order_type(pool: PgPool) -> Test
     let snapshot = wamn_mrp::extract(&pool, &options(0).extract)
         .await?
         .snapshot;
-    assert_eq!(
-        snapshot.netting,
-        mrp_core::Netting::MrpDates {
-            combine_start: mrp_core::CombineStart::FirstNeed
-        }
-    );
+    assert_eq!(snapshot.combine_start, mrp_core::CombineStart::FirstNeed);
     assert_eq!(snapshot.supplies.len(), 3);
     for dates in expected {
         assert!(snapshot.supplies.iter().any(|s| s.mrp_dates == Some(dates)));

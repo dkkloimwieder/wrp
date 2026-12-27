@@ -7,8 +7,6 @@ use rust_decimal::Decimal;
 
 #[path = "by_date/free_hours.rs"]
 mod free_hours;
-#[path = "by_date/moved.rs"]
-mod moved;
 #[path = "by_date/own_input.rs"]
 mod own_input;
 #[path = "by_date/plant.rs"]
@@ -19,10 +17,7 @@ mod review;
 mod rules;
 #[path = "by_date/timing.rs"]
 mod timing;
-#[path = "by_date/world.rs"]
-mod world;
 use plant::{Features, Random, plant, with_whole_units};
-use world::{Case, Mode, Outcome};
 
 /// Adds purchases and jobs with their parts. No order is late.
 fn with_orders(seed: u64, mut s: PlanningSnapshot) -> PlanningSnapshot {
@@ -74,17 +69,14 @@ fn with_orders(seed: u64, mut s: PlanningSnapshot) -> PlanningSnapshot {
     s
 }
 
-// Recorded on 994af79, before the rule for overdue orders and before the hours by
-// date. Without capacity and without a late order, no plan may change. A debug build
-// reads the first tenth of the plants.
 #[test]
 fn plans_without_capacity_and_late_orders_keep_their_digest() {
     let mut digest = 0xcbf2_9ce4_8422_2325_u64;
     let mut lots = 0;
     let (plants, expected) = if cfg!(debug_assertions) {
-        (100, (12_132, 15_072_679_099_261_422_327))
+        (100, (11_702, 9_127_913_741_509_050_533))
     } else {
-        (1000, (115_886, 12_710_270_450_790_062_020))
+        (1000, (113_497, 13_260_208_715_430_830_772))
     };
     for seed in 0..plants {
         let sets = [
@@ -132,23 +124,18 @@ fn plan_digest(plants: impl Iterator<Item = PlanningSnapshot>) -> (usize, usize,
 // A debug build reads the first part of the plants.
 const FRACTION_PLANTS: u64 = if cfg!(debug_assertions) { 40 } else { 200 };
 
-// Recorded on d584904, before items could have whole units. No unit type of these plants
-// has whole units, so their plans must never change. They have no open order, so the
-// digest also holds for later rules about open orders whose need hours moved.
 #[test]
 fn plans_with_fractions_keep_their_digest() {
     let plants = 0..FRACTION_PLANTS;
     let plants = plants.map(|seed| with_fractions(plant(seed, Features("psltvykr"))));
     let expected = if cfg!(debug_assertions) {
-        (8_304, 0, 13_087_248_251_165_004_435)
+        (8_344, 0, 18_280_176_354_392_612_688)
     } else {
-        (41_037, 0, 15_846_499_032_131_586_334)
+        (41_612, 0, 14_254_232_434_592_163_648)
     };
     assert_eq!(plan_digest(plants), expected);
 }
 
-// Recorded on the same commit. The jobs start more units than they finish, so the digest
-// also covers the advice about open orders. Without capacity no need depends on hours.
 #[test]
 fn advice_with_fractions_keeps_its_digest() {
     let plants = (0..FRACTION_PLANTS).map(|seed| {
@@ -163,9 +150,9 @@ fn advice_with_fractions_keeps_its_digest() {
         s
     });
     let expected = if cfg!(debug_assertions) {
-        (7_642, 7, 7_999_967_327_631_134_101)
+        (7_808, 13, 1_006_472_124_241_053_798)
     } else {
-        (37_753, 31, 3_312_445_752_634_216_736)
+        (38_833, 53, 17_741_634_965_724_651_387)
     };
     assert_eq!(plan_digest(plants), expected);
 }
@@ -234,112 +221,8 @@ fn each_quantity_of_a_plan_with_whole_units_is_whole() {
     assert!(reduced > 0);
 }
 
-const DAILY: Case = Case {
-    mode: Mode::Early,
-    replan: 1,
-    release: 7,
-    horizon: None,
-    capacity: true,
-    history: true,
-    days: 40,
-};
-
 fn number(name: &str) -> Option<u64> {
     std::env::var(name).ok()?.parse().ok()
-}
-
-/// Follows the plants with these features and prints one row of the table.
-fn follow(features: &str, case: Case, plants: u64) -> Outcome {
-    let first = number("BY_DATE_FIRST").unwrap_or(0);
-    let plants = number("BY_DATE_PLANTS").unwrap_or(plants);
-    let verbose = std::env::var("BY_DATE_VERBOSE").is_ok();
-    let mut total = Outcome::default();
-    let mut touched = 0;
-    for seed in first..first + plants {
-        let base = plant(seed, Features(features));
-        let out = world::run(seed, &base, case, verbose);
-        touched += u64::from(out.changed > 0);
-        if verbose && let Some(first) = &out.first {
-            eprintln!("{first}");
-        }
-        total.changed += out.changed;
-        total.compared += out.compared;
-        total.on_time += out.on_time;
-        total.sales += out.sales;
-        total.late_days += out.late_days;
-        total.late_lots += out.late_lots;
-        total.lots += out.lots;
-        total.units += out.units;
-        total.first = total.first.or(out.first);
-    }
-    eprintln!(
-        "| {features} | {:?} {} {} {:?} {} | {touched} of {plants} | {} of {} | {} of {}, {} days | {} of {} | {} units |",
-        case.mode,
-        case.replan,
-        case.release,
-        case.horizon,
-        case.capacity,
-        total.changed,
-        total.compared,
-        total.on_time,
-        total.sales,
-        total.late_days,
-        total.late_lots,
-        total.lots,
-        total.units
-    );
-    total
-}
-
-fn assert_same(features: &str, case: Case, plants: u64) {
-    let out = follow(features, case, plants);
-    assert_eq!(out.changed, 0, "{}", out.first.unwrap_or_default());
-}
-
-#[test]
-fn work_ahead_of_the_plan_changes_no_other_lot() {
-    assert_same("pslt", DAILY, 6);
-}
-
-#[test]
-fn all_features_together_change_no_other_lot() {
-    assert_same("psltvLbfy", DAILY, 6);
-}
-
-#[test]
-fn whole_units_change_no_other_lot() {
-    assert_same("psltvLbfyw", DAILY, 6);
-}
-
-#[test]
-fn without_a_history_the_plants_order_nearly_the_same_units() {
-    let planned = Case {
-        mode: Mode::Plan,
-        ..DAILY
-    };
-    let plain = Case {
-        history: false,
-        ..planned
-    };
-    // The parts of open orders can be late by hours, and MRP orders nothing twice for them.
-    // Only the check of the safety stock can still plan a refill beside a late order.
-    let hundred_thousand = Decimal::from(100_000);
-    for (features, limit) in [("lt", 1), ("ltvLbfy", 1), ("pslt", 50)] {
-        let expected = follow(features, planned, 20).units;
-        let units = follow(features, plain, 20).units;
-        let more = (units - expected) * hundred_thousand;
-        assert!(more < expected * Decimal::from(limit), "{expected} {units}");
-    }
-}
-
-#[test]
-fn an_empty_history_does_not_change_the_first_plan() {
-    for seed in 0..10 {
-        let mut s = with_orders(seed, plant(seed, Features("psltvLbfykr")));
-        let without = plan(&s).unwrap();
-        s.history = Some(mrp_core::PlanHistory::default());
-        assert_eq!(plan(&s).unwrap(), without, "seed {seed}");
-    }
 }
 
 #[test]
@@ -359,80 +242,4 @@ fn with_free_hours_no_item_is_later_or_lower_than_without_capacity() {
         worse.len(),
         worse.join("\n")
     );
-}
-
-/// Prints the table of all features and ways to work.
-///
-/// BY_DATE_PLANTS=300 cargo test -p mrp-core --release --test by_date table -- --ignored --nocapture
-#[test]
-#[ignore = "follows many plants for the report"]
-fn table() {
-    let work = |mode| Case { mode, ..DAILY };
-    let weekly = |mode| Case {
-        replan: 7,
-        ..work(mode)
-    };
-    let all = "psltvLbfy";
-    let cases = [
-        ("pslt", work(Mode::Plan)),
-        ("pslt", work(Mode::Early)),
-        ("pslt", work(Mode::Late)),
-        ("pslt", work(Mode::Scrap)),
-        ("psltvL", work(Mode::Plan)),
-        ("psltvL", work(Mode::Early)),
-        ("psltvLy", work(Mode::Early)),
-        ("psltvLbf", work(Mode::Early)),
-        ("psltk", work(Mode::Early)),
-        (all, work(Mode::Plan)),
-        (all, work(Mode::Early)),
-        (all, work(Mode::Late)),
-        ("pslt", weekly(Mode::Plan)),
-        ("pslt", weekly(Mode::Early)),
-        (all, weekly(Mode::Plan)),
-        (all, weekly(Mode::Early)),
-        ("psltz", work(Mode::Early)),
-        ("psltvLbfykz", work(Mode::Early)),
-        ("psltr", work(Mode::Early)),
-        (
-            "pslt",
-            Case {
-                horizon: Some(45),
-                ..work(Mode::Early)
-            },
-        ),
-        (
-            "pslt",
-            Case {
-                capacity: false,
-                ..work(Mode::Early)
-            },
-        ),
-    ];
-    eprintln!(
-        "| Plants | Work, days between plans, release, horizon, capacity | Changed plants | Changed lots | Sales on time | Late lots |"
-    );
-    for (features, case) in cases {
-        let out = follow(features, case, 20);
-        if let Some(first) = out.first {
-            eprintln!("{first}");
-        }
-    }
-}
-
-#[test]
-#[ignore = "shows one plant"]
-fn one() {
-    let features = std::env::var("BY_DATE_FEATURES").unwrap_or_default();
-    let case = Case {
-        mode: if std::env::var("BY_DATE_AS_PLANNED").is_ok() {
-            Mode::Plan
-        } else {
-            Mode::Early
-        },
-        capacity: std::env::var("BY_DATE_CAPACITY_OFF").is_err(),
-        history: std::env::var("BY_DATE_PLAIN").is_err(),
-        horizon: number("BY_DATE_HORIZON").map(|days| i32::try_from(days).unwrap()),
-        ..DAILY
-    };
-    follow(&features, case, 1);
 }

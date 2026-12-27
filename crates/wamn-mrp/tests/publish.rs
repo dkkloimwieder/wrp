@@ -606,9 +606,7 @@ async fn extraction_error_is_recorded_and_returned(pool: PgPool) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn hard_safety_stock_persists_a_node_shortage_and_firms_one_refill(
-    pool: PgPool,
-) -> TestResult {
+async fn hard_safety_stock_protects_the_floor_and_firms_the_gap(pool: PgPool) -> TestResult {
     use mrp_core::{ActionTarget, ActionType, TriggerType, fixture::day};
 
     let f = Fixture::new(pool.clone()).await?;
@@ -629,21 +627,21 @@ async fn hard_safety_stock_persists_a_node_shortage_and_firms_one_refill(
     let loaded = load_run(&pool, first).await?;
     assert_eq!(loaded.planned_orders.len(), 1);
     let refill = &loaded.planned_orders[0];
-    assert_eq!(refill.trigger_type, TriggerType::SafetyStockRefill);
+    assert_eq!(refill.trigger_type, TriggerType::MrpShortage);
     assert_eq!(refill.quantity, 3.into());
     assert_eq!(refill.available_date, day(2));
     assert_eq!(loaded.actions.len(), 1);
-    let breach = &loaded.actions[0];
-    assert_eq!(breach.target, ActionTarget::ItemSitePool);
-    assert_eq!(breach.node, refill.node);
-    assert_eq!(breach.action_type, ActionType::Shortage);
-    assert_eq!(breach.scheduled_qty, Some(3.into()));
-    assert_eq!(breach.scheduled_date, Some(day(0)));
-    assert_eq!(breach.suggested_date, Some(day(2)));
+    let release = &loaded.actions[0];
+    assert_eq!(release.target, ActionTarget::PlannedOrder(refill.id));
+    assert_eq!(release.node, refill.node);
+    assert_eq!(release.action_type, ActionType::PastDueRelease);
+    assert_eq!(release.scheduled_qty, Some(3.into()));
+    assert_eq!(release.scheduled_date, Some(day(-2)));
+    assert_eq!(release.suggested_date, Some(day(0)));
 
     let id: Uuid = sqlx::query_scalar(
         "SELECT id FROM mrp_planned_order
-         WHERE mrp_run_id = $1 AND trigger_type = 'safety_stock_refill'",
+         WHERE mrp_run_id = $1 AND trigger_type = 'mrp_shortage'",
     )
     .bind(first)
     .fetch_one(&pool)
@@ -652,7 +650,9 @@ async fn hard_safety_stock_persists_a_node_shortage_and_firms_one_refill(
     let next = run(&pool, &opts).await?.run_id;
     let rerun = load_run(&pool, next).await?;
     assert!(rerun.planned_orders.is_empty());
-    assert!(rerun.actions.contains(breach));
+    assert_eq!(rerun.requirements[0].covered_late_qty, 3.into());
+    assert_eq!(rerun.actions.len(), 1);
+    assert_eq!(rerun.actions[0].action_type, ActionType::RescheduleIn);
     Ok(())
 }
 
@@ -683,30 +683,20 @@ async fn forecast_and_safety_stock_publish_in_base_units(pool: PgPool) -> TestRe
     assert_eq!(forecast.need_date, day(5));
     assert_eq!(forecast.required_qty, 12.into());
     assert_eq!(forecast.covered_on_time_qty, 12.into());
-    assert_eq!(result.planned_orders.len(), 2);
-    let refill = result
-        .planned_orders
-        .iter()
-        .find(|o| o.trigger_type == TriggerType::SafetyStockRefill)
-        .ok_or("missing refill")?;
-    assert_eq!(refill.quantity, 2.into());
     let order = result
         .planned_orders
         .iter()
         .find(|o| o.trigger_type == TriggerType::MrpShortage)
         .ok_or("missing planned order for the forecast")?;
-    assert_eq!(order.quantity, 10.into());
-    assert_eq!(result.pegs(forecast.id).count(), 2);
-    for (supply, qty) in [
-        (SupplyRef::AggregatedInventory(forecast.node.clone()), 2),
-        (SupplyRef::Planned(order.id), 10),
-    ] {
-        assert!(
-            result
-                .pegs(forecast.id)
-                .any(|p| p.supply == supply && p.pegged_qty == qty.into())
-        );
-    }
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(order.quantity, 12.into());
+    assert_eq!(result.pegs(forecast.id).count(), 1);
+    let peg = result
+        .pegs(forecast.id)
+        .next()
+        .ok_or("missing forecast peg")?;
+    assert_eq!(peg.supply, SupplyRef::Planned(order.id));
+    assert_eq!(peg.pegged_qty, 12.into());
     Ok(())
 }
 
