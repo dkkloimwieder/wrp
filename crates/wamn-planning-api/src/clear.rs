@@ -710,6 +710,12 @@ async fn delete(db: &mut PgConnection, scope: &Scope) -> sqlx::Result<()> {
         Scope::AllItems => tables::WITH_ITEMS,
         Scope::Everything => tables::EVERYTHING,
     };
+    if scope.is_selection() {
+        // The firm orders that stay need two dates of the runs.
+        sqlx::query(include_str!("clear/keep_dates.sql"))
+            .execute(&mut *db)
+            .await?;
+    }
     sqlx::query(AssertSqlSafe(tables::truncate(groups)))
         .execute(&mut *db)
         .await?;
