@@ -259,12 +259,17 @@ fn started(good: Decimal, yield_pct: Decimal) -> Result<Decimal, SimError> {
 }
 
 impl AverageDemand {
+    /// Returns the average units of one day in the common pool, not rounded.
+    pub(crate) fn of_day(&self, node: &NodeKey) -> Decimal {
+        let days = Decimal::from(self.days.max(1));
+        let need = self.places.get(node).map(|need| need.common / days);
+        need.unwrap_or_default()
+    }
+
     /// Returns the average units of one day in the common pool, rounded to six places.
     #[must_use]
     pub fn daily(&self, node: &NodeKey) -> Decimal {
-        let days = Decimal::from(self.days.max(1));
-        let need = self.places.get(node).map(|need| need.common / days);
-        round_quantity(need.unwrap_or_default()).normalize()
+        round_quantity(self.of_day(node)).normalize()
     }
 
     /// Whether the item has whole units, or everybody sells and uses it in whole units.

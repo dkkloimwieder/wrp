@@ -981,28 +981,19 @@ fn change_cases(
         cases: Vec::with_capacity(settings.cases()),
     };
     let changed = |policy| conditions.iter().any(|c| changes_inputs(policy, c));
-    if !settings.policies.iter().any(changed) {
-        changes.cases.resize(settings.cases(), None);
-        return Ok(changes);
-    }
     let mut bases = BTreeMap::new();
     for (group, policy) in group_of.iter().zip(&settings.policies) {
-        if changed(policy) && !bases.contains_key(group) {
+        // The average demand always needs one of them.
+        if (bases.is_empty() || changed(policy)) && !bases.contains_key(group) {
             let snapshot = longs[*group].snapshot.clone();
             // The stations have no effect on the changes.
             bases.insert(*group, PlanningInputs::new(snapshot, details, Vec::new())?);
         }
     }
-    if settings
-        .policies
-        .iter()
-        .any(|policy| !policy.item_settings.is_empty())
-    {
-        changes.context = ItemContext::new(&data.costed, &data.standard)?;
-        // The sales and the sources are the same in every extraction.
-        if let Some(base) = bases.values().next() {
-            changes.demands = demands(base, settings, &changes.context)?;
-        }
+    changes.context = ItemContext::new(&data.costed, &data.standard)?;
+    // The sales and the sources are the same in every extraction.
+    if let Some(base) = bases.values().next() {
+        changes.demands = demands(base, settings, &changes.context)?;
     }
     let end_date = settings.end_date().unwrap_or(settings.start_date);
     let last_date = settings.last_date().unwrap_or(end_date);

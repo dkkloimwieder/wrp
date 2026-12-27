@@ -348,7 +348,10 @@ Its first policy is the selected policy without a change. One policy follows for
 - There is no proposal for an item with a reorder point, for a fixed order quantity, for early orders of an item that nobody buys, for less stock without a safety stock, and if the value does not change. Each of these has its own sentence for the user.
 - `GET /api/simulation/{id}/item-check` returns the proposal of each problem. Its `change` is an entry that the start of a test accepts unchanged.
 - The present values are the planning policies and sources of the catalog at the time of the read, with the item settings of the selected policy. A change in percent, or in days of demand, gives no present safety stock, so there is no proposal.
-- A run does not store the average daily demand, the late days of single lines at 90 percent and the days late of single deliveries at 90 percent. So too little stock and supply risk have no proposal until it does.
+- The late days at 90 percent are those of the late lines with days of this item as a late delivery, a late transfer or a late start. Each line counts one time in each trial. The days late are those of the late deliveries only, because the value over all deliveries is 0 for most vendors. Both are rounded up to whole days.
+- The average daily demand is the need of the simulated days in the common pool through the preferred sources, in the condition. It is the same as for a safety stock in days.
+- An item with too little stock has no proposal for too much stock.
+- A run from before migration 0034 does not have these three values, so too little stock and supply risk have no proposal there.
 
 ### Choice of the vendor
 

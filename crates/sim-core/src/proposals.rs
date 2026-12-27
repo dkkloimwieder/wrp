@@ -83,6 +83,8 @@ pub enum NoProposal {
     LargestOrder,
     /// The proposal is the present value.
     Unchanged,
+    /// The item also has too little stock, and that proposal asks for more safety stock.
+    TooLittleStock,
     /// The run did not store the late days of the single lines or deliveries.
     DaysNotStored,
     /// The policy changes the setting, and nobody knows its present value.
@@ -108,6 +110,9 @@ impl NoProposal {
             Self::NotBought => "Only purchases can be ordered early, and nobody buys this item.",
             Self::LargestOrder => "The largest order of the source is already used.",
             Self::Unchanged => "The proposal is equal to the present value.",
+            Self::TooLittleStock => {
+                "This item also has too little stock, so less safety stock is no proposal."
+            }
             Self::DaysNotStored => {
                 "The run does not store the late days of single lines and deliveries that this proposal needs."
             }
@@ -252,6 +257,9 @@ fn safety_stock(item: &ItemFacts, units: Decimal) -> Proposal {
     if item.reorder_point {
         return Err(NoProposal::ReorderPoint);
     }
+    // The daily demand is not rounded, so a product can end with a rest in the last digits.
+    let half_up = rust_decimal::RoundingStrategy::MidpointAwayFromZero;
+    let units = units.round_dp_with_strategy(9, half_up);
     let places = if item.whole_units { 0 } else { 6 };
     let units = units.round_dp_with_strategy(places, rust_decimal::RoundingStrategy::AwayFromZero);
     if units == item.safety_stock_qty {

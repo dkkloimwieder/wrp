@@ -66,6 +66,10 @@ struct ItemRow {
     delaying_deliveries: i32,
     planned_qty: Decimal,
     changed_qty: Decimal,
+    // Absent for a run from before migration 0034.
+    daily_demand: Option<Decimal>,
+    late_days_p90: Option<i32>,
+    delivery_days_late_p90: Option<i32>,
 }
 
 #[derive(Debug, FromRow)]
@@ -247,12 +251,7 @@ pub async fn read_item_check(
                 "made": row.made,
                 "problems": problems,
                 "main_problem": problems.first(),
-                "proposals": settings.proposals(
-                    (row.item_id, row.site_location_id),
-                    (&row.item, &row.site),
-                    &values,
-                    &problems,
-                ),
+                "proposals": settings.proposals(&row, &values, &problems),
                 "values": {
                     "late_days": mean(values.late_days),
                     "stock_qty": text(row.stock_qty),

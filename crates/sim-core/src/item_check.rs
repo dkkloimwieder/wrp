@@ -18,8 +18,8 @@ use crate::assign::PlannedLot;
 use crate::basis::{CostBasis, per, plus, times};
 use crate::calendar::SimClock;
 use crate::ids::{JobId, SupplyKey};
-use crate::input::Case;
-use crate::late_days::{LateLine, LateReason};
+use crate::input::{Case, StartData};
+use crate::late_days::{DAY_S, LateLine, LateReason, MICROS};
 use crate::result::round_stored;
 use crate::settings::ItemGroup;
 use crate::stock::{add, subtract};
@@ -145,6 +145,10 @@ pub(crate) struct TrialCheck {
     pub(crate) stock: Vec<(Decimal, Decimal)>,
     /// Values by work center and Monday.
     weeks: BTreeMap<(usize, NaiveDate), WeekValues>,
+    /// Place and late days of each late line that belong to it, rounded up.
+    line_days: Vec<(usize, u32)>,
+    /// Place and days late of each late delivery, rounded up.
+    delivery_days: Vec<(usize, u32)>,
 }
 
 /// Open seconds of a work center in one week and trial, and the late days behind it.
@@ -223,6 +227,10 @@ pub(crate) struct TrialRecords<'a> {
     pub(crate) end_at: SchedTime,
 }
 
+fn whole_days(days: u64) -> u32 {
+    u32::try_from(days).unwrap_or(u32::MAX)
+}
+
 fn monday(date: NaiveDate) -> NaiveDate {
     let days = date.weekday().num_days_from_monday();
     date.checked_sub_days(Days::new(days.into()))
@@ -275,9 +283,12 @@ impl TrialRecords<'_> {
             places: vec![PlaceValues::default(); self.basis.places().len()],
             stock: Vec::new(),
             weeks: BTreeMap::new(),
+            line_days: Vec::new(),
+            delivery_days: Vec::new(),
         };
         self.count_orders(&mut found)?;
         self.count_deliveries(&mut found)?;
+        self.count_line_days(&mut found)?;
         self.count_waiting_days(&mut found)?;
         self.count_station_waits(&mut found)?;
         for row in &mut found.places {
@@ -329,22 +340,39 @@ impl TrialRecords<'_> {
             .filter(|step| delays(&step.reasons))
             .map(|step| step.order)
             .collect();
-        let mut count = |node: &PoolNodeKey, order| {
-            let row = &mut found.places[self.basis.position(node)?];
+        let mut count = |node: &PoolNodeKey, order, days| {
+            let place = self.basis.position(node)?;
+            found.delivery_days.push((place, whole_days(days)));
+            let row = &mut found.places[place];
             row.late_deliveries += 1;
             row.delaying_deliveries += u32::from(delaying.contains(&order));
             Ok::<_, SimError>(())
         };
         for (id, row) in &self.waits.purchases {
             if row.arrives_on > row.promised_on && period.contains_date(row.promised_on) {
-                count(&row.node, SupplyKey::Purchase(*id))?;
+                let days = (row.arrives_on - row.promised_on).num_days();
+                count(&row.node, SupplyKey::Purchase(*id), days.unsigned_abs())?;
             }
         }
         for (id, row) in &self.waits.transfers {
             let late = row.arrives_at > row.promised_at && row.promised_at < self.end_at;
             if late && period.contains_date(self.clock.date_at(row.promised_at)?) {
-                count(&row.node, SupplyKey::Transfer(*id))?;
+                let seconds = row.arrives_at.0.abs_diff(row.promised_at.0);
+                count(&row.node, SupplyKey::Transfer(*id), seconds.div_ceil(DAY_S))?;
             }
+        }
+        Ok(())
+    }
+
+    fn count_line_days(&self, found: &mut TrialCheck) -> Result<(), SimError> {
+        for line in self.late_lines {
+            let mut sums = BTreeMap::<usize, u64>::new();
+            for (node, micros) in line.item_micros() {
+                *sums.entry(self.basis.position(node)?).or_default() += micros;
+            }
+            let days = sums.into_iter().filter(|(_, micros)| *micros > 0);
+            let days = days.map(|(place, micros)| (place, whole_days(micros.div_ceil(MICROS))));
+            found.line_days.extend(days);
         }
         Ok(())
     }
@@ -664,6 +692,14 @@ pub struct ItemCheckRow {
     pub planned_qty: Decimal,
     /// Units of these days that changed in the next plan.
     pub changed_qty: Decimal,
+    /// Average units of one day in the common pool, not rounded.
+    pub daily_demand: Decimal,
+    /// Late days of a line that belong to the item, rounded up, at 90 percent of these lines
+    /// in all trials. 0 without such a line.
+    pub late_days_p90: u32,
+    /// Days late of a late delivery, rounded up, at 90 percent of the late deliveries of all
+    /// trials. 0 without one.
+    pub delivery_days_late_p90: u32,
 }
 
 /// Seconds of a work center in one week, with one element for each trial. The field names are
@@ -698,6 +734,30 @@ struct PlaceSum {
     stock: Decimal,
     // The lowest tenth of the trials in rising order.
     lowest: Vec<Decimal>,
+    line_days: DayCounts,
+    delivery_days: DayCounts,
+}
+
+/// How often each number of days occurs.
+#[derive(Debug, Default)]
+struct DayCounts(BTreeMap<u32, usize>);
+
+impl DayCounts {
+    fn add(&mut self, days: u32) {
+        *self.0.entry(days).or_default() += 1;
+    }
+
+    /// Returns the value with the number ceil(90 * n / 100) of n values, or 0 without one.
+    fn p90(&self) -> u32 {
+        let all: usize = self.0.values().sum();
+        let mut left = (90 * all).div_ceil(100);
+        let mut rows = self.0.iter();
+        let found = rows.find(|(_, count)| {
+            left = left.saturating_sub(**count);
+            left == 0
+        });
+        found.map_or(0, |(days, _)| *days)
+    }
 }
 
 /// Sums of one case. The order of the trials does not change them.
@@ -734,6 +794,12 @@ impl CheckSums {
             all.planned_qty = add(all.planned_qty, row.planned_qty)?;
             all.changed_qty = add(all.changed_qty, row.changed_qty)?;
         }
+        for (place, days) in found.line_days {
+            self.places[place].line_days.add(days);
+        }
+        for (place, days) in found.delivery_days {
+            self.places[place].delivery_days.add(days);
+        }
         for (key, seconds) in found.weeks {
             let row = self.weeks.entry(key);
             row.or_insert_with(|| vec![WeekValues::default(); trials])[trial] = seconds;
@@ -744,11 +810,13 @@ impl CheckSums {
     /// Returns the rows of the case. An item without stock and without any other value has none.
     pub(crate) fn rows(
         self,
-        basis: &CostBasis,
+        data: &StartData,
         case: Case,
         trials: usize,
     ) -> Result<(Vec<ItemCheckRow>, Vec<CenterWeekRow>), SimError> {
         let (policy_number, condition_number) = case.numbers();
+        let basis = &data.basis;
+        let demand = &data.conditions[case.condition].demand;
         let mut items = Vec::new();
         for (place, sum) in basis.places().iter().zip(self.places) {
             let values = sum.values;
@@ -773,6 +841,9 @@ impl CheckSums {
                 delaying_deliveries: values.delaying_deliveries,
                 planned_qty: values.planned_qty,
                 changed_qty: values.changed_qty,
+                daily_demand: demand.of_day(&place.node),
+                late_days_p90: sum.line_days.p90(),
+                delivery_days_late_p90: sum.delivery_days.p90(),
             });
         }
         let centers = basis.work_centers();

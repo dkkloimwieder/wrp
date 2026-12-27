@@ -219,6 +219,16 @@ async fn a_proposal_of_the_list_starts_a_test(pool: PgPool) -> TestResult {
             &Value::Null
         )
     );
+    // 26 pumps in 20 days, 90 percent of the started ones are good, and 2 percent of allowance.
+    let demand: Decimal = sqlx::query_scalar(
+        "SELECT daily_demand FROM sim_item_check
+         WHERE sim_run_id = $1 AND item_id = $2 AND policy_number = 1 AND condition_number = 1",
+    )
+    .bind(first)
+    .bind(f.shell)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(demand.round_dp(6), decimal("1.473333"));
     // The list shows the change in the form that the test accepts.
     let test = self::request(json!({"policy": 1, "condition": 1, "items": [much["change"]]}))?;
     let run = start_test(&pool, first, &test).await?;

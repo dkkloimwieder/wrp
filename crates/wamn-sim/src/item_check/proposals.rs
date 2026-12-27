@@ -15,8 +15,13 @@ use sim_core::settings::{Change, CombineDays, ItemChanges, ItemEntry, ItemGroup,
 use sqlx::{FromRow, PgConnection};
 use uuid::Uuid;
 
+use super::ItemRow;
 use crate::RunRecord;
 use crate::store::decode;
+
+fn days_of(stored: Option<i32>) -> Option<u32> {
+    stored.and_then(|days| u32::try_from(days).ok())
+}
 
 type Place = (Uuid, Uuid);
 
@@ -99,13 +104,15 @@ impl Settings {
     /// Returns the proposal of each problem of an item.
     pub(super) fn proposals(
         &self,
-        place: Place,
-        (item, site): (&str, &str),
+        item: &ItemRow,
         values: &ItemValues,
         problems: &[Problem],
     ) -> Vec<Value> {
         let rows = problems.iter().filter_map(|problem| {
-            let facts = self.facts(place, (item, site), values, *problem);
+            if *problem == Problem::TooMuchStock && problems.contains(&Problem::TooLittleStock) {
+                return Some(shown(*problem, Err(NoProposal::TooLittleStock)));
+            }
+            let facts = self.facts(item, values, *problem);
             let proposal = match facts {
                 Ok(facts) => propose(*problem, &facts, values.holding_cost_pct)?,
                 Err(_) if *problem == Problem::NotEnoughData => return None,
@@ -119,15 +126,15 @@ impl Settings {
     /// Collects the values that the rule of a problem reads.
     fn facts(
         &self,
-        place: Place,
-        (item, site): (&str, &str),
+        item: &ItemRow,
         values: &ItemValues,
         problem: Problem,
     ) -> Result<ItemFacts, NoProposal> {
-        let row = self.rows.get(&place).ok_or(NoProposal::Unknown)?;
+        let row = self.rows.get(&(item.item_id, item.site_location_id));
+        let row = row.ok_or(NoProposal::Unknown)?;
         let settings = &self.policy.item_settings;
         let entry = settings.items.iter();
-        let mut entry = entry.filter(|entry| entry.item == item && entry.site == site);
+        let mut entry = entry.filter(|entry| entry.item == item.item && entry.site == item.site);
         let entry = entry.next().cloned().unwrap_or_default();
         let supply = match row.source_type.as_deref() {
             Some("make") => SupplyType::Made,
@@ -139,16 +146,15 @@ impl Settings {
         let days = Decimal::from(values.days) * Decimal::from(values.trials);
         let average = |sum: Decimal| sum.checked_div(orders).unwrap_or_default();
         let mut facts = ItemFacts {
-            item: item.to_owned(),
-            site: site.to_owned(),
+            item: item.item.clone(),
+            site: item.site.clone(),
             supply,
             whole_units: row.whole_units,
             reorder_point: row.planning_method == "rop"
                 || supply == SupplyType::Bought && method.is_some(),
-            // The run stores neither the demand of a day nor the days of single lines.
-            daily_demand: None,
-            late_days_p90: None,
-            delivery_days_late_p90: None,
+            daily_demand: item.daily_demand,
+            late_days_p90: days_of(item.late_days_p90),
+            delivery_days_late_p90: days_of(item.delivery_days_late_p90),
             untouched_units: values.untouched_qty,
             average_order_qty: average(values.order_qty),
             days_of_order: average(days),
@@ -164,7 +170,11 @@ impl Settings {
             Problem::LotSize | Problem::UnstablePlan => {
                 facts.order_period_days = self.order_period(row, &entry, supply)?;
             }
-            Problem::SupplyRisk | Problem::NotEnoughData => {}
+            Problem::SupplyRisk => {
+                let early = change(entry.order_early_days, &settings.order_early_days, supply)?;
+                facts.order_early_days = early.map_or(0, |change| change.days(0));
+            }
+            Problem::NotEnoughData => {}
         }
         Ok(facts)
     }
@@ -177,7 +187,7 @@ impl Settings {
     ) -> Result<Decimal, NoProposal> {
         let settings = &self.policy.item_settings;
         let has_quantity = entry.safety_stock_qty.is_some();
-        // Only the run knew the average demand behind the days.
+        // The planner rounds the units of these days by rules of its own.
         if entry.safety_stock_days.is_some()
             || !has_quantity && change(None, &settings.safety_stock_days, supply)?.is_some()
         {

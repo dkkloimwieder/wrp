@@ -1169,10 +1169,13 @@ async fn checked_run(pool: &PgPool, keys: fake::Keys) -> Result<uuid::Uuid> {
         order_qty: number(50),
         setup_seconds: 36_000,
         setup_cost: number(300),
-        late_deliveries: 0,
-        delaying_deliveries: 0,
+        late_deliveries: 4,
+        delaying_deliveries: 1,
         planned_qty: number(150),
         changed_qty: number(210),
+        daily_demand: number(12) / number(10),
+        late_days_p90: 8,
+        delivery_days_late_p90: 7,
     });
     let late = |reason, node: bool| LateReasonRow {
         policy_number: 1,
@@ -1255,6 +1258,7 @@ async fn items_and_work_centers_to_check_match_the_document(pool: PgPool) -> fak
         row["problems"],
         json!([
             "too_little_stock",
+            "supply_risk",
             "too_much_stock",
             "lot_size",
             "unstable_plan"
@@ -1277,10 +1281,35 @@ async fn items_and_work_centers_to_check_match_the_document(pool: PgPool) -> fak
         (json!("5"), json!("140"))
     );
     assert_eq!(row["reasons"][0]["reason"], "started_too_late");
+    let little = &row["proposals"][0];
+    // 1.2 units a day for 8 days. The unit type of the item has parts of a unit.
+    assert_eq!(
+        (&little["setting"], &little["value"], &little["reason"]),
+        (&json!("safety_stock_qty"), &json!("9.6"), &Value::Null)
+    );
+    assert_eq!(
+        row["proposals"][2]["reason"],
+        "This item also has too little stock, so less safety stock is no proposal."
+    );
     let none = api
-        .get(&format!("{path}?problem=supply_risk&all=true"))
+        .get(&format!("{path}?problem=not_enough_data&all=true"))
         .await?;
     assert_eq!(none["total"], 0);
+
+    // A run from before the values keeps the sentence.
+    for sql in [
+        "ALTER TABLE sim_item_check DISABLE TRIGGER USER",
+        "UPDATE sim_item_check SET daily_demand = NULL, late_days_p90 = NULL,
+             delivery_days_late_p90 = NULL",
+    ] {
+        sqlx::query(sql).execute(&api.pool).await?;
+    }
+    let old = api.get(&path).await?;
+    let little = &old["rows"][0]["proposals"][0];
+    assert_eq!(
+        little["reason"],
+        "The run does not store the late days of single lines and deliveries that this proposal needs."
+    );
     api.call("GET", &format!("{path}?policy=9"), "", 404)
         .await?;
     api.call("GET", &format!("{path}?problem=other"), "", 400)

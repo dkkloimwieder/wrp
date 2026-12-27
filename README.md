@@ -1426,6 +1426,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0031](migrations/0031_simulation_late_days.sql) creates `sim_late_reason` with the late days of a simulation by reason and `sim_late_line` with the steps of each late sales line in its worst trial.
 - [0032](migrations/0032_simulation_item_check.sql) adds `holding_cost_pct` to `system_setting` and creates `sim_item_check` and `sim_center_week` with the values of items and work centers to check.
 - [0033](migrations/0033_simulation_held_hours.sql) adds the nullable `held_seconds`, `gap_seconds` and `late_days_behind` to `sim_center_week`.
+- [0034](migrations/0034_simulation_proposal_values.sql) adds the average daily demand, the late days and the days late of deliveries at 90 percent to `sim_item_check`. They are null for an older run.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

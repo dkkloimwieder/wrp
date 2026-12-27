@@ -480,7 +480,7 @@ impl Run<'_> {
                     (charts.late_reasons, charts.late_lines) = state.results.late.rows(case);
                     let checks = state.results.checks;
                     (charts.item_checks, charts.center_weeks) =
-                        checks.rows(&self.data.basis, case, self.trials)?;
+                        checks.rows(self.data, case, self.trials)?;
                     let inputs = self.data.inputs(start)?;
                     let sold = sold_items(&inputs);
                     for row in &mut charts.vendors {
