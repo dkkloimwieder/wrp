@@ -215,6 +215,9 @@ const POLICY: &[Field] = &[
     optional("allow_short_production", Shape::Flag),
     optional("display_horizon_days", Shape::Whole(1, DAYS)),
     optional("combine_days", Shape::CombineDays),
+    optional("combine_start", Shape::OneOf(&["fixed", "first_need"])),
+    optional("open_order_tolerance_days", Shape::Whole(0, DAYS)),
+    optional("capacity_period_days", Shape::Whole(1, 7)),
     optional("plan_capacity", Shape::Flag),
     optional("capacity_limit_pct", Shape::Decimal),
     optional("capacity_buffer_days", Shape::Whole(0, DAYS)),
@@ -763,7 +766,7 @@ pub(crate) async fn complete(
         policy.schedule_days.get_or_insert(DEFAULT_SCHEDULE_DAYS);
         policy
             .released_work_dates
-            .get_or_insert(ReleasedWorkDates::Planned);
+            .get_or_insert(ReleasedWorkDates::Schedule);
         policy.allow_short_production.get_or_insert(true);
         // The values of a preset come before the system settings.
         if run.start_preset.is_some() {

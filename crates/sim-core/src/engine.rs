@@ -9,8 +9,7 @@
 //! 1. Operations and repairs end, then stations stop.
 //! 2. Goods arrive, then goods leave processing.
 //! 3. Late orders get a new promise.
-//! 4. The planner makes a new plan. The work orders and transfers of the release window
-//!    become real. Then the planner makes a schedule. On some days there is only a schedule.
+//! 4. The planner makes a new plan. The schedule sets the start dates for work releases. On some days there is only a schedule.
 //! 5. Purchases are placed.
 //! 6. Transfers leave.
 //! 7. Sales ship.
@@ -185,6 +184,12 @@ pub trait Observer {
 
     /// Looks at the factory directly after it took a new plan, before the schedule.
     fn planned(&mut self, world: &World) {}
+
+    /// Changes the sales of a test plant before a plan.
+    #[cfg(feature = "test-util")]
+    fn change_sales(&mut self, _date: NaiveDate, _world: &mut World) -> bool {
+        false
+    }
 
     /// Looks at the factory directly after it got a schedule, with or without a new plan.
     fn scheduled(&mut self, world: &World) {}
@@ -473,6 +478,12 @@ pub struct RandomEvents {
     // Replaces the random scrap.
     #[cfg(feature = "test-util")]
     losses: Option<Vec<Loss>>,
+    /// Halve the run time of the first job of this item in a test.
+    #[cfg(feature = "test-util")]
+    pub early_job: Option<String>,
+    /// Delay the first purchase of this item in a test.
+    #[cfg(feature = "test-util")]
+    pub late_purchase: Option<(String, u32)>,
 }
 
 /// Units that a test loses at the end of one operation of one job.
@@ -565,6 +576,10 @@ impl RandomEvents {
             vendors: Arc::default(),
             #[cfg(feature = "test-util")]
             losses: None,
+            #[cfg(feature = "test-util")]
+            early_job: None,
+            #[cfg(feature = "test-util")]
+            late_purchase: None,
         })
     }
 
@@ -579,6 +594,13 @@ impl RandomEvents {
 
     // Days from the promised date to the arrival without an outage.
     fn purchase_days_late(&self, key: OrderKey<'_>, purchase: &Purchase) -> Result<u32, SimError> {
+        #[cfg(feature = "test-util")]
+        if let Some((item, days)) = &self.late_purchase
+            && key.number == 1
+            && key.item == item
+        {
+            return Ok(*days);
+        }
         let (source, vendor) = (&purchase.item_source_id, &purchase.vendor_id);
         let own = self.vendors.reliability(source.as_ref(), vendor.as_ref());
         if let Some(own) = own.filter(|_| self.vendor_performance) {
@@ -1085,7 +1107,7 @@ impl<'a, P: Planner> Engine<'a, P> {
                         PlanEvent::Replan(date) => {
                             self.take_plan(now, date)?;
                             self.release_orders(now, date)?;
-                            self.leave_out_losses(now, date)?;
+
                             self.follow_schedule(now, date)?;
                         }
                         PlanEvent::Reschedule(date) => self.follow_schedule(now, date)?,
@@ -1211,6 +1233,20 @@ impl<'a, P: Planner> Engine<'a, P> {
 
     // Replaces all planned orders and their claims. Real orders stay.
     fn take_plan(&mut self, now: SchedTime, date: NaiveDate) -> Result<(), SimError> {
+        #[cfg(feature = "test-util")]
+        if self.observer.change_sales(date, &mut self.world) {
+            self.sales = (0..self.world.sales().len()).map(SaleId).collect();
+            self.sales.sort_by_key(|id| {
+                let row = &self.world.sales()[id.0].order;
+                (row.need_date, row.priority, *id)
+            });
+            self.open_sales = self
+                .world
+                .sales()
+                .iter()
+                .filter(|s| s.shipped_at.is_none() && self.counted.contains(&s.order.need_date))
+                .count();
+        }
         self.world.forget(date);
         let plan = self.planner.plan(date, now, &self.world)?;
         self.world.apply_plan(plan)?;
@@ -1227,9 +1263,6 @@ impl<'a, P: Planner> Engine<'a, P> {
     // Makes the orders of the release window real. The schedule of this day sees them.
     fn release_orders(&mut self, now: SchedTime, date: NaiveDate) -> Result<(), SimError> {
         let releases = self.release.releases(date, self.world.lots());
-        for lot in releases.jobs {
-            self.create_job(now, lot)?;
-        }
         for lot in releases.transfers {
             if self.world.can_order(lot) {
                 let id = self.observer.order_transfer(&mut self.world, lot)?;
@@ -1256,28 +1289,14 @@ impl<'a, P: Planner> Engine<'a, P> {
     }
 
     // Lets the orders of the window run without the lost units that come too late for them.
-    fn leave_out_losses(&mut self, now: SchedTime, date: NaiveDate) -> Result<(), SimError> {
+    fn leave_out_losses(&mut self, now: SchedTime) -> Result<(), SimError> {
         if !self.short_production {
             return Ok(());
         }
         for order in self.world.orders_behind_losses() {
-            let order = match order {
-                // Without a release ahead, the lot becomes real now, because the schedule
-                // would let it wait for all its parts.
-                SupplyKey::Planned(id) => {
-                    let lot = &self.world.lots()[&id];
-                    if !self.release.starts_before_next_plan(date, lot)
-                        || !self
-                            .world
-                            .can_start_short(id, &needs_of(self.planner, self.whole_items))?
-                    {
-                        continue;
-                    }
-                    self.waits.keep_time(id, &lot.node);
-                    SupplyKey::Job(self.create_job(now, id)?)
-                }
-                order => order,
-            };
+            if matches!(order, SupplyKey::Planned(_)) {
+                continue;
+            }
             let effects = self
                 .world
                 .leave_out_losses(order, &needs_of(self.planner, self.whole_items))?;
@@ -1296,7 +1315,23 @@ impl<'a, P: Planner> Engine<'a, P> {
         self.waiting.clear();
         self.overdue.clear();
         self.checks = Checks::default();
+        let mut jobs = BTreeSet::new();
+        for row in &schedule.operations {
+            if row.operation == 0
+                && let WorkRef::Planned(id) = row.work
+                && let Some(lot) = self.world.lots().get(&id)
+                && self
+                    .release
+                    .release_job(date, lot, self.clock.date_at(row.start_at)?)
+            {
+                jobs.insert(id);
+            }
+        }
         self.set_schedule(now, schedule)?;
+        for id in jobs {
+            self.create_job(now, id)?;
+        }
+        self.leave_out_losses(now)?;
         for (rank, id) in self.sales.iter().enumerate() {
             let sale = &self.world.sales()[id.0];
             if sale.order.need_date > self.until.1 {
@@ -1883,6 +1918,11 @@ impl<'a, P: Planner> Engine<'a, P> {
         place: Place,
     ) -> Result<bool, SimError> {
         let (work, operation) = (entry.work, entry.operation);
+        if let WorkRef::Planned(id) = work
+            && self.release.applies(&self.world.lots()[&id])
+        {
+            return Ok(false);
+        }
         let check = Check::Start(place);
         // Another start of this second can have canceled the job.
         if let WorkRef::Job(id) = work
@@ -1897,6 +1937,27 @@ impl<'a, P: Planner> Engine<'a, P> {
             }
             Some(at) => at,
             None => return Ok(false),
+        };
+        // At a zero window, even a short job becomes real only at its start.
+        let work = if self.short_production
+            && let WorkRef::Planned(id) = work
+            && self
+                .world
+                .orders_behind_losses()
+                .contains(&SupplyKey::Planned(id))
+            && self
+                .world
+                .can_start_short(id, &needs_of(self.planner, self.whole_items))?
+        {
+            let job = self.create_job(now, id)?;
+            let effects = self.world.leave_out_losses(
+                SupplyKey::Job(job),
+                &needs_of(self.planner, self.whole_items),
+            )?;
+            self.follow_loss(now, effects)?;
+            WorkRef::Job(job)
+        } else {
+            work
         };
         if !self.has_parts(work, operation, check)? {
             return Ok(false);
@@ -2148,6 +2209,13 @@ impl<'a, P: Planner> Engine<'a, P> {
             let key = self.order_key(&job.node, job.count)?;
             let factor = events::setup_factor(random.trial, key, line, range);
             step.base_setup_s = factor.seconds(step.base_setup_s).ok_or_else(too_long)?;
+        }
+        #[cfg(feature = "test-util")]
+        if let Some(item) = &random.early_job
+            && job.count == 1
+            && self.order_key(&job.node, job.count)?.item == item
+        {
+            run_s /= 2;
         }
         if let Some(range) = random.run {
             let key = self.order_key(&job.node, job.count)?;

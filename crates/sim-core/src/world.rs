@@ -639,6 +639,37 @@ impl World {
         &self.sales
     }
 
+    #[cfg(feature = "test-util")]
+    pub(crate) fn change_last_sale(&mut self, order: Option<OpenSale>) {
+        if let Some(order) = order {
+            self.sale_ids
+                .insert(order.demand.clone(), SaleId(self.sales.len()));
+            self.sales.push(Sale {
+                order,
+                shipped_at: None,
+            });
+        } else if let Some(sale) = self.sales.pop() {
+            self.sale_ids.remove(&sale.order.demand);
+        }
+    }
+
+    #[cfg(feature = "test-util")]
+    pub(crate) fn shift_schedule(&mut self, id: JobId, days: i64) {
+        let job = found(self.jobs.get_mut(&id), "job", id);
+        for op in &mut job.operations {
+            for at in [&mut op.scheduled_start_at, &mut op.scheduled_end_at]
+                .into_iter()
+                .flatten()
+            {
+                at.0 += days * 86400;
+            }
+            op.scheduled = std::mem::take(&mut op.scheduled)
+                .into_iter()
+                .map(|(d, s)| (d + chrono::TimeDelta::days(days), s))
+                .collect();
+        }
+    }
+
     /// Finds the sale behind an MRP demand.
     pub fn sale_id(&self, demand: &DemandRef) -> Option<SaleId> {
         self.sale_ids.get(demand).copied()
@@ -1478,9 +1509,6 @@ impl World {
         );
         self.leave_queues(id, &job);
         assert!(good >= Decimal::ZERO, "{id:?} cannot make {good} units");
-        if let Some(booked) = &job.booked {
-            self.history.keep_hours(id, booked.clone());
-        }
         let supply = SupplyKey::Job(id);
         if good.is_zero() {
             self.assignments

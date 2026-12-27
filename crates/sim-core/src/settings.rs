@@ -167,7 +167,7 @@ pub struct Policy {
     pub release_days: Option<u32>,
     /// Finish dates and hours that MRP uses for released jobs.
     ///
-    /// Absent means the planned ones. Read it with [Self::effective_released_work_dates].
+    /// Absent means the last schedule. Read it with [Self::effective_released_work_dates].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released_work_dates: Option<ReleasedWorkDates>,
     /// Whether a released order runs with fewer units if units that it waits for are lost.
@@ -181,6 +181,15 @@ pub struct Policy {
     /// Grouping of needs. Absent means the system setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub combine_days: Option<CombineDays>,
+    /// Start of a grouping window. Absent uses the system setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combine_start: Option<mrp_core::CombineStart>,
+    /// Calendar days to look ahead for open orders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_order_tolerance_days: Option<u32>,
+    /// One day or a week of capacity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_period_days: Option<u32>,
     /// Whether MRP plans with capacity. Absent means the system setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_capacity: Option<bool>,
@@ -250,9 +259,9 @@ fn default_scenario() -> String {
 #[serde(rename_all = "snake_case")]
 pub enum ReleasedWorkDates {
     /// The dates and hours of the plan that released the job.
-    #[default]
     Planned,
     /// The dates and hours of the last schedule.
+    #[default]
     Schedule,
 }
 
@@ -824,6 +833,9 @@ impl Policy {
             allow_short_production: None,
             display_horizon_days: default_display_horizon(),
             combine_days: None,
+            combine_start: None,
+            open_order_tolerance_days: None,
+            capacity_period_days: None,
             plan_capacity: None,
             capacity_limit_pct: None,
             capacity_buffer_days: None,
@@ -914,6 +926,11 @@ impl Policy {
             "must be from 1 to 100",
         );
         // The database stores day counts as 32-bit integers.
+        faults.check(
+            matches!(self.capacity_period_days, None | Some(1 | 7)),
+            path("capacity_period_days"),
+            "must be 1 or 7",
+        );
         let combined = match self.combine_days {
             Some(CombineDays::Days(days)) => Some(days),
             Some(CombineDays::Item) | None => None,
@@ -921,6 +938,7 @@ impl Policy {
         for (name, days) in [
             ("release_days", self.release_days),
             ("combine_days", combined),
+            ("open_order_tolerance_days", self.open_order_tolerance_days),
             ("capacity_buffer_days", self.capacity_buffer_days),
         ] {
             faults.check(

@@ -90,9 +90,7 @@ impl SchedInput<'_, '_> {
             transfers,
         };
         self.calendars(&mut snapshot)?;
-        if self.policy.effective_release_days() == 0 {
-            self.lots(&mut snapshot.orders)?;
-        }
+        self.lots(&mut snapshot.orders)?;
         self.material(&mut snapshot)?;
         Ok(snapshot)
     }
@@ -316,8 +314,7 @@ impl SchedInput<'_, '_> {
             };
             rows.push(self.transfer(trip)?);
         }
-        // With a release ahead, the schedule has only real orders. The goods of a planned
-        // one count with their date.
+        // Planned transfers keep their projected date with a release window.
         if self.policy.effective_release_days() > 0 {
             return Ok(rows);
         }

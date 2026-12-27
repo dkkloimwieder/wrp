@@ -132,11 +132,6 @@ impl History {
         }
     }
 
-    /// Keeps the hours of a finished job. Its days stay booked until they are over.
-    pub(crate) fn keep_hours(&mut self, job: JobId, booked: Vec<BookedOperation>) {
-        self.hours.insert(job, booked);
-    }
-
     /// Removes every value that ended before this date.
     pub(crate) fn forget(&mut self, today: NaiveDate, is_open: impl Fn(SupplyKey) -> bool) {
         self.orders.retain(|order, lot| {
@@ -149,9 +144,5 @@ impl History {
                 || is_open(*order)
         });
         self.groups.retain(|_, end| today < *end);
-        self.hours.retain(|_, booked| {
-            let mut last = booked.iter().filter_map(|row| row.days.last_key_value());
-            last.any(|(day, _)| *day >= today)
-        });
     }
 }

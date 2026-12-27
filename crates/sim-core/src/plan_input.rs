@@ -62,6 +62,19 @@ impl<'a> PlanInput<'a> {
         policy: &Policy,
     ) -> Result<Self, SimError> {
         let days = factory.processing_days.iter();
+        let mut snapshot = inputs.snapshot.clone();
+        if let Some(days) = policy.open_order_tolerance_days {
+            snapshot.open_order_tolerance_days = days;
+        }
+        if let (Some(days), Some(capacity)) = (policy.capacity_period_days, &mut snapshot.capacity)
+        {
+            capacity.period_days = days;
+        }
+        if let (Some(start), mrp_core::Netting::MrpDates { combine_start }) =
+            (policy.combine_start, &mut snapshot.netting)
+        {
+            *combine_start = start;
+        }
         Ok(Self {
             factory,
             inputs,
@@ -95,7 +108,7 @@ impl<'a> PlanInput<'a> {
                 // MRP then returns the group of each lot.
                 history: (inputs.snapshot.netting == mrp_core::Netting::Present)
                     .then(PlanHistory::default),
-                ..inputs.snapshot.clone()
+                ..snapshot
             },
             sales: inputs.sales.clone(),
             places: Vec::new(),
@@ -280,6 +293,9 @@ impl<'a> PlanInput<'a> {
 
         self.ship(world);
         let sales = self.sales.iter();
+        #[cfg(feature = "test-util")]
+        let sales =
+            sales.filter(|row| row.quantity.is_zero() || world.sale_id(&row.demand).is_some());
         let sales: Vec<_> = sales
             // A line that shipped before the start only consumes its forecast.
             .filter(|row| row.quantity.is_zero() || self.knows(row.need_date, today))
@@ -362,16 +378,28 @@ impl<'a> PlanInput<'a> {
                     route.len()
                 )));
             }
-            let Some(booked) = &job.booked else {
-                let order = existing_order(*id, job, route, now)?;
-                capacity.existing_orders.push(order);
+            if job.booked.is_none()
+                && (self.work_dates == ReleasedWorkDates::Planned
+                    || job.operations.iter().all(|op| {
+                        op.scheduled.is_empty() && !matches!(op.status, OperationStatus::Running(_))
+                    }))
+            {
+                capacity
+                    .existing_orders
+                    .push(existing_order(*id, job, route, now)?);
                 continue;
-            };
+            }
             let mut rows = Vec::with_capacity(route.len());
-            for ((operation, step), booked) in job.operations.iter().zip(route).zip(booked) {
+            let empty = BTreeMap::new();
+            for (index, (operation, step)) in job.operations.iter().zip(route).enumerate() {
+                let booked = job
+                    .booked
+                    .as_ref()
+                    .and_then(|rows| rows.get(index))
+                    .map_or(&empty, |b| &b.days);
                 let open_s = open_s(operation, step, operation.open_units(job.units()), now)?;
                 let (open_s, days) = match self.work_dates {
-                    ReleasedWorkDates::Planned => (open_s, Cow::Borrowed(&booked.days)),
+                    ReleasedWorkDates::Planned => (open_s, Cow::Borrowed(booked)),
                     ReleasedWorkDates::Schedule => {
                         let clock = &self.factory.clock;
                         let days = scheduled_days(clock, operation, booked, now)?;
@@ -380,7 +408,7 @@ impl<'a> PlanInput<'a> {
                         (open_s.min(days.values().sum()), Cow::Owned(days))
                     }
                 };
-                rows.push((&booked.work_center_id, open_s, days));
+                rows.push((step.work_center_id.clone(), open_s, days));
             }
             let rows: Vec<_> = rows
                 .iter()
@@ -391,17 +419,6 @@ impl<'a> PlanInput<'a> {
                 })
                 .collect();
             capacity.add_released_order(rows, today)?;
-        }
-        // With the planned dates, work that ended early keeps its days, so no other lot moves.
-        if self.work_dates == ReleasedWorkDates::Planned {
-            for booked in world.history().hours().values() {
-                let rows = booked.iter().map(|row| ReleasedOperation {
-                    work_center_id: &row.work_center_id,
-                    open_s: 0,
-                    booked: &row.days,
-                });
-                capacity.add_released_order(rows, today)?;
-            }
         }
         Ok(())
     }
@@ -686,6 +703,9 @@ impl<'a> PlanInput<'a> {
                 OperationStatus::Running(run) => Some(run.end_at),
                 _ => row.scheduled_end_at,
             });
+            if let Some(start) = job.operations.first().and_then(|op| op.scheduled_start_at) {
+                row.start_date = Some(self.date_at(start)?);
+            }
             row.revised_eta_date = end.map(|at| self.date_at(at)).transpose()?;
         }
         Ok(row)
@@ -788,7 +808,7 @@ fn open_s(
 fn scheduled_days(
     clock: &SimClock,
     operation: &JobOperation,
-    booked: &BookedOperation,
+    booked: &BTreeMap<NaiveDate, i64>,
     now: SchedTime,
 ) -> Result<BTreeMap<NaiveDate, i64>, SimError> {
     Ok(match &operation.status {
@@ -805,7 +825,7 @@ fn scheduled_days(
             }
             days
         }
-        OperationStatus::Waiting if operation.scheduled.is_empty() => booked.days.clone(),
+        OperationStatus::Waiting if operation.scheduled.is_empty() => booked.clone(),
         OperationStatus::Waiting => operation.scheduled.clone(),
     })
 }
