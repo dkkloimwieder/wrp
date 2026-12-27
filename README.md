@@ -1175,6 +1175,7 @@ curl -fsS "$api/simulation/$run_id/center-check?policy=1" | jq '.work_centers'
 curl -fsS -X PUT --json '{"holding_cost_pct":"20"}' "$api/setting/holding-cost"
 ```
 
+Each row has `proposals` with one change for each problem, or the reason why there is none. Send `change` unchanged in `items` of a test. `search` finds item numbers, and `sort=item` or `sort=-item` sorts by them.
 The holding cost is a percent of the stock value for one year. The default of 20 is only a placeholder. A run can replace it with `holding_cost_pct` in its settings.
 
 #### Simulate your own orders and stock

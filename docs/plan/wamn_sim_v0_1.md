@@ -346,6 +346,9 @@ Its first policy is the selected policy without a change. One policy follows for
 
 - Units of an item with whole units go up to a whole number. The order period is rounded half up.
 - There is no proposal for an item with a reorder point, for a fixed order quantity, for early orders of an item that nobody buys, for less stock without a safety stock, and if the value does not change. Each of these has its own sentence for the user.
+- `GET /api/simulation/{id}/item-check` returns the proposal of each problem. Its `change` is an entry that the start of a test accepts unchanged.
+- The present values are the planning policies and sources of the catalog at the time of the read, with the item settings of the selected policy. A change in percent, or in days of demand, gives no present safety stock, so there is no proposal.
+- A run does not store the average daily demand, the late days of single lines at 90 percent and the days late of single deliveries at 90 percent. So too little stock and supply risk have no proposal until it does.
 
 ### Choice of the vendor
 
