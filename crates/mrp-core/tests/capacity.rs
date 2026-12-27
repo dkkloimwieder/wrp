@@ -149,7 +149,7 @@ fn capacity_01_old_snapshots_and_disabled_plans() {
         }
     }
     // The ordered JSON includes the MRP dates.
-    assert_eq!(checksum, 12_901_163_084_738_337_846);
+    assert_eq!(checksum, 3_294_837_392_612_034_168);
 }
 
 #[test]
@@ -798,21 +798,21 @@ fn poq_refill_skips_counted_receipts_but_keeps_them_for_the_cutoff() {
     policy.period_order_days = Some(5);
     policy.safety_stock_qty = 24.into();
     let r = plan(&s).unwrap();
-    // Step A fills the reserve first. Both receipts reduce the shortage to seven.
+    // Both receipts arrive by the first possible refill.
     let lots: Vec<_> = r
         .planned_orders
         .iter()
         .filter(|o| o.node == part)
         .map(|o| (o.quantity, o.available_date))
         .collect();
-    assert_eq!(lots, [(24.into(), day(4)), (7.into(), day(3))]);
+    assert_eq!(lots, [(7.into(), day(3)), (24.into(), day(4))]);
     let pegs: Vec<_> = r
         .peggings
         .iter()
         .filter(|p| p.supply == first)
         .map(|p| p.pegged_qty)
         .collect();
-    assert_eq!(pegs, [9.into(), 7.into()]);
+    assert!(pegs.is_empty());
 }
 
 #[test]

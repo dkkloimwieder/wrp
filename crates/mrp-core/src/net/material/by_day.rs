@@ -75,14 +75,39 @@ impl Input {
         Ok((balance.max(Decimal::ZERO), allowed.max(self.rework)))
     }
 
-    fn shortage(&self, date: NaiveDate, balance: Decimal) -> Result<Decimal, PlanError> {
-        use std::ops::Bound::{Excluded, Included};
+    fn trigger(&self, balance: Decimal) -> TriggerType {
+        if balance < Decimal::ZERO && balance >= -self.safety {
+            TriggerType::SafetyStockRefill
+        } else {
+            TriggerType::MrpShortage
+        }
+    }
+
+    fn shortage(
+        &self,
+        date: NaiveDate,
+        balance: Decimal,
+        arrival: &impl Fn(NaiveDate, Decimal, TriggerType) -> Option<NaiveDate>,
+    ) -> Result<Decimal, PlanError> {
+        use std::ops::Bound::Excluded;
         let end = date
             .checked_add_days(chrono::Days::new(self.tolerance.into()))
             .unwrap_or(NaiveDate::MAX);
         let mut short = (-balance).max(Decimal::ZERO);
-        for (_, day) in self.days.range((Excluded(date), Included(end))) {
+        let mut first = None;
+        for (&due, day) in self
+            .days
+            .range((Excluded(date), std::ops::Bound::Unbounded))
+        {
             if short.is_zero() {
+                break;
+            }
+            if due > end
+                && due
+                    > *first.get_or_insert_with(|| {
+                        arrival(date, short, self.trigger(balance)).unwrap_or(end)
+                    })
+            {
                 break;
             }
             short = sub(short, day.open)?.max(Decimal::ZERO);
@@ -108,6 +133,7 @@ impl Input {
 
     pub fn run(
         &mut self,
+        arrival: impl Fn(NaiveDate, Decimal, TriggerType) -> Option<NaiveDate>,
         common: impl Fn(NaiveDate, NaiveDate) -> bool,
         mut size: impl FnMut(
             NaiveDate,
@@ -136,17 +162,13 @@ impl Input {
                     }
                 }
                 let mut short = self
-                    .shortage(date, balance)?
+                    .shortage(date, balance, &arrival)?
                     .max(if floor { Decimal::ZERO } else { forced })
                     .min(allowed);
                 if short.is_zero() {
                     continue;
                 }
-                let trigger = if floor {
-                    TriggerType::SafetyStockRefill
-                } else {
-                    TriggerType::MrpShortage
-                };
+                let mut trigger = self.trigger(balance);
                 let mut peaks = vec![(date, short)];
                 let mut future = balance;
                 if !floor {
@@ -160,8 +182,9 @@ impl Input {
                             break;
                         }
                         future = sub(add(future, row.supply)?, add(row.need, row.expired)?)?;
-                        let gap = self.shortage(next, future)?;
+                        let gap = self.shortage(next, future, &arrival)?;
                         if row.need > Decimal::ZERO && gap > short {
+                            trigger = self.trigger(future);
                             short = gap.min(allowed);
                             peaks.push((next, short));
                         }

@@ -196,9 +196,8 @@ fn a_reorder_has_day_zero_as_its_material_date() {
                 s.supplies[0].gr_processing_days = processing;
                 let result = plan(&s).unwrap();
                 assert_eq!(result.planned_orders.len(), 1);
-                // The overdue purchase has material date -1 + 2 = 1. On a tie
-                // it holds the floor and the new lot covers the sale.
-                if reorder || need == 1 {
+                // The purchase wins only a tie on the material date.
+                if reorder || need != 1 {
                     assert_eq!(
                         supply_of(&result, 0),
                         [&mrp_core::SupplyRef::Planned(result.planned_orders[0].id)]

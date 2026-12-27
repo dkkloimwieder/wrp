@@ -197,6 +197,8 @@ async fn run(pool: PgPool, event: Event) -> TestResult {
                  code='cancelled') WHERE id=$1").bind(key(Row::SalesLine,n)).execute(&pool).await?;
         }
         let options = shop.mrp_options(date(day), wamn_mrp::RunType::Authoritative);
+        let s = wamn_mrp::extract(&pool, &options.extract).await?.snapshot;
+        sim_core::fixture::plant::check_open_orders(&s, &mrp_core::plan(&s)?);
         let mut run = wamn_mrp::run(&pool, &options).await?.run_id;
         if let Some((item, end, q)) = early.take() {
             assert!(at(date(day)) < end);
@@ -224,31 +226,31 @@ async fn run(pool: PgPool, event: Event) -> TestResult {
             }
             g2 = sales.into_iter().find(|s| s.3);
             if let Some((sale, _, items, _)) = &g2 {
-                assert_eq!((day, *sale), (18, key(Row::SalesLine, 0)));
+                assert_eq!((day, *sale), (19, key(Row::SalesLine, 0)));
                 assert_eq!(items, &CHAIN);
             }
         }
-        if day == 18 && matches!(event, A | G(0, 18)) {
+        if day == 19 && matches!(event, A | G(0, 19)) {
             cancellation(&pool, run, event).await?
         }
-        if event == D && day == 10 {
+        if event == D && day == 13 {
             let (line, promised): (Uuid, NaiveDate) =
                 sqlx::query_as("SELECT id,promised_at::date FROM purchase_order_line")
                     .fetch_one(&pool)
                     .await?;
             assert!(changed);
-            assert_eq!(promised, date(28));
+            assert_eq!(promised, date(30));
             arrival(&pool, run, line, promised).await?;
         }
         if let Some((job, end, center)) = stop
             && let B(days) = event
-            && day == if days == 1 { 19 } else { 21 }
+            && day == if days == 1 { 20 } else { 21 }
         {
             let new = end + TimeDelta::days(days);
             arrival(&pool, run, job, new.date_naive()).await?;
             let hours:i64=sqlx::query_scalar("SELECT existing_s FROM mrp_capacity_load WHERE mrp_run_id=$1 AND work_center_id=$2 AND
                  load_date=$3").bind(run).bind(center).bind(new.date_naive()).fetch_one(&pool).await?;
-            assert_eq!(hours, 28800);
+            assert_eq!(hours, if days == 1 { 28800 } else { 14400 });
             let old:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM mrp_capacity_load WHERE mrp_run_id=$1 AND work_center_id=$2 AND
                  load_date=$3 AND existing_s>0)").bind(run).bind(center).bind(end.date_naive()).fetch_one(&pool).await?;
             assert!(!old);
@@ -290,7 +292,7 @@ async fn run(pool: PgPool, event: Event) -> TestResult {
         .await?
         .run_id;
         if let B(days) = event {
-            let start = if days == 1 { 17 } else { 19 };
+            let start = if days == 1 { 18 } else { 19 };
             if day == start {
                 stop = Some(close_station(&pool, schedule, days).await?);
             }
@@ -321,6 +323,17 @@ async fn run(pool: PgPool, event: Event) -> TestResult {
             }
         }
     }
+    let extra = match event {
+        F(_) => 4,
+        G(9, _) => -20,
+        G(..) => -16,
+        _ => 0,
+    };
+    sim_core::fixture::plant::check_final_units(
+        counts.values().map(|v| v.1),
+        extra,
+        i32::from(event == E),
+    );
     if matches!(event, B(_) | C | D | E) {
         assert!(changed)
     }
@@ -377,7 +390,7 @@ case!(e, E);
 case!(f1, F(65));
 case!(f2, F(39));
 case!(g1, G(9, 7));
-case!(g2, G(0, 18));
+case!(g2, G(0, 19));
 case!(h, H);
 async fn chains(pool: &PgPool, run: Uuid) -> TestResult<Vec<(Uuid, NaiveDate, Vec<String>, bool)>> {
     Ok(sqlx::query_as("WITH RECURSIVE chain(sale, due, req) AS (
@@ -492,7 +505,7 @@ async fn cancellation(pool: &PgPool, run: Uuid, event: Event) -> TestResult {
     .bind(run)
     .fetch_all(pool)
     .await?;
-    let message = messages.iter().find(|m| CHAIN.contains(&m.0.as_str()));
+    let message = messages.iter().find(|m| m.0 == "steel");
     println!("{event:?} cancellation day {message:?}");
     assert_eq!(message.is_some(), event != A);
     Ok(())
@@ -537,7 +550,7 @@ fn check_units(event: Event, day: u32, initial: &Totals, now: &Totals, scrapped:
             },
             (E, "shaft" | "steel") if scrapped => 4,
             (G(n, d), _) if day >= d => {
-                assert!(lots <= count && q <= units, "day {day} {item} {now:?}");
+                assert!(q <= units, "day {day} {item} {now:?}");
                 if n == 9 && item == "pump" {
                     assert_eq!(count - lots, 5);
                     assert_eq!(units - q, Decimal::from(20))
@@ -546,8 +559,8 @@ fn check_units(event: Event, day: u32, initial: &Totals, now: &Totals, scrapped:
             }
             _ => 0,
         };
-        if extra == 0 {
-            assert!(lots <= count, "day {day} {item} {now:?}")
+        if matches!(event, A | H) {
+            assert!(lots == count, "day {day} {item} {now:?}")
         }
         assert_eq!(q, units + Decimal::from(extra), "day {day} {item} {now:?}");
     }

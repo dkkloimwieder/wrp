@@ -1099,16 +1099,24 @@ a retained need, a shortage or a refill. Use the gap after on-time supply
 to test when a new lot could arrive.
 
 Order at most total demand plus safety stock less usable stock and eligible
-orders. Lot sizes can raise the quantity. An open order due within
-`open_order_tolerance_days` after a need covers it. The default is 5 days.
-Report the delay with `reschedule_in`. A later finish alone never calls for
-a second order.
+orders. Lot sizes can raise the quantity. For each shortage, count open orders
+through the later of the shortage date plus `open_order_tolerance_days`
+(default 5) and the first day a new lot can arrive. Use route lead times,
+calendars, goods processing and the fence. Ignore hours of other work.
+Keep each order on its MRP date in the balance. Apply this rule to sales,
+parts and refills, including shortages inside a group.
+Report `reschedule_in` only when arrival is after the need. Inside the
+tolerance, report a late arrival even within the dampener.
 
 Group shortages that share a source within the window. With `combine_start`
 set to `fixed` (the default), count windows from Monday 1970-01-05.
 With `first_need`, start at the first uncovered need.
 
-**Step B.** Use stock first. Assign real orders and new lots together in
+**Step B.** Use all stock first, including soft and hard safety stock.
+Only hard allocations reserve units. Soft links explain which needs use
+the supply. Units left after needs cover safety stock before any excess.
+A refill keeps its trigger and quantity even if a need uses it. Only hard
+policy reports a separate safety stock shortfall and recovery. Assign real orders and new lots together in
 `mrp_due_date` order. Real orders win ties. This date says which demand the
 order covers. It stays fixed when the schedule moves. Use `mrp_start_date`
 for the material needs of the order.
@@ -1442,7 +1450,7 @@ For the random conversion test, use the same 1,000 cases with capacity off and w
 Convert all planned orders and plan again. Count cases in which MRP orders again.
 With capacity off, allow one such case in 500. With capacity on, the units ordered again must stay below 0.6 percent of the units of the first plan.
 Without a safety stock, they must stay below 0.1 percent.
-The rest has two known reasons. The check of the safety stock can plan a refill beside a late order. And a small open rest can come sooner than the complete quantity, so MRP does not wait for the late order.
+Order again only within the limit in section 4.3. An open order that covers the gap by the first possible arrival of a new lot prevents a second lot.
 
 | Regression Scenario | Required Result |
 | :--- | :--- |

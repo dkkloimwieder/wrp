@@ -2365,17 +2365,23 @@ async fn row_12_horizon_refill_counts_only_free_units_through_its_trial_date(
     f.purchase_line(po, 3, item, 30, 0, 8).await?;
     let data = extract(&pool, &short_run(true).extract).await?;
     let result = plan(&data.snapshot)?;
-    assert_eq!(result.requirements[0].projected_coverage_date, Some(day(7)));
-    assert_eq!(result.planned_orders.len(), 1);
-    let lot = &result.planned_orders[0];
-    assert_eq!(lot.trigger_type, mrp_core::TriggerType::SafetyStockRefill);
-    assert_eq!(lot.quantity, Decimal::from(16));
+    assert_eq!(result.requirements[0].projected_coverage_date, Some(day(4)));
+    // The D4 and D7 receipts leave eight for the opening refill and eight for the sale.
+    let lots: Vec<_> = result
+        .planned_orders
+        .iter()
+        .map(|o| (o.trigger_type, o.quantity))
+        .collect();
+    assert_eq!(
+        lots,
+        [(mrp_core::TriggerType::SafetyStockRefill, Decimal::from(8)); 2]
+    );
     let shortage = result
         .actions
         .iter()
         .find(|a| a.action_type == mrp_core::ActionType::Shortage)
         .context("missing hard floor shortage")?;
-    assert_eq!(shortage.suggested_date, Some(day(4)));
+    assert_eq!(shortage.suggested_date, Some(day(7)));
     Ok(())
 }
 
@@ -2481,8 +2487,8 @@ async fn row_12_horizon_refill_trials_the_gap_after_all_on_time_supply(pool: PgP
     let snapshot = extract(&pool, &short_run(true).extract).await?.snapshot;
     assert_eq!(snapshot.calc_horizon_date, day(2));
     let result = plan(&snapshot)?;
-    // The opening gap is 24. After expiry and the D3 receipt, eight more are
-    // missing. Their D4 slot leaves the larger lot to finish on D7. D9 is too late.
+    // The D3 receipt cuts the opening gap from 24 to 15. Expiry and the input
+    // need another 17. The D9 receipt is too late for either lot.
     let lots: Vec<_> = result
         .planned_orders
         .iter()
@@ -2491,8 +2497,8 @@ async fn row_12_horizon_refill_trials_the_gap_after_all_on_time_supply(pool: PgP
     assert_eq!(
         lots,
         [
-            (mrp_core::TriggerType::SafetyStockRefill, 24.into(), day(7)),
-            (mrp_core::TriggerType::MrpShortage, 8.into(), day(4))
+            (mrp_core::TriggerType::SafetyStockRefill, 15.into(), day(4)),
+            (mrp_core::TriggerType::SafetyStockRefill, 17.into(), day(7))
         ]
     );
     Ok(())

@@ -113,6 +113,8 @@ pub(super) struct PoolState<'a> {
     pub(super) uncertain: Vec<SupplyRef>,
     /// Needs beyond the cutoff on a retained dependency chain.
     pub(super) future_inputs: BTreeSet<ReqId>,
+    /// Unused units admitted for retained inputs that took earlier supply.
+    pub(super) retained_left: Vec<(SupplyRef, Decimal)>,
     /// Latest receipt date accepted by a shortage group in this pool.
     pub(super) running_cutoff: Option<NaiveDate>,
     /// Latest distant receipt counted toward safety stock, for projection only.

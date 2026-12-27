@@ -2327,7 +2327,7 @@ async fn row_22_rop_at_the_point_orders_one_fixed_lot_once(pool: PgPool) -> Resu
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn row_25_hard_safety_stock_protects_five_units(pool: PgPool) -> Result<()> {
+async fn row_25_hard_safety_stock_preserves_customer_coverage(pool: PgPool) -> Result<()> {
     let f = Fixture::new(pool.clone()).await?;
     let item = f.item("gear").await?;
     f.buy(item, 2).await?;
@@ -2348,33 +2348,30 @@ async fn row_25_hard_safety_stock_protects_five_units(pool: PgPool) -> Result<()
     let customer = &result.requirements[0];
     assert_eq!(customer.need_date, day(0));
     assert_eq!(customer.required_qty, 8.into());
-    assert_eq!(customer.covered_on_time_qty, 5.into());
-    assert!(customer.at_risk);
-    assert_eq!(result.planned_orders.len(), 1);
-    let refill = &result.planned_orders[0];
+    assert_eq!(customer.covered_on_time_qty, 8.into());
+    assert!(!customer.at_risk);
     check_sale(
         &result,
         sale,
-        &[
-            (
-                SupplyRef::AggregatedInventory(customer.node.clone()),
-                5,
-                None,
-            ),
-            (SupplyRef::Planned(refill.id), 3, None),
-        ],
+        &[(
+            SupplyRef::AggregatedInventory(customer.node.clone()),
+            8,
+            None,
+        )],
     )?;
-    assert_eq!(refill.trigger_type, TriggerType::MrpShortage);
+    assert_eq!(result.planned_orders.len(), 1);
+    let refill = &result.planned_orders[0];
+    assert_eq!(refill.trigger_type, TriggerType::SafetyStockRefill);
     assert_eq!(refill.quantity, 3.into());
     assert_eq!(refill.available_date, day(2));
     assert_eq!(result.actions.len(), 1);
-    let release = &result.actions[0];
-    assert_eq!(release.target, ActionTarget::PlannedOrder(refill.id));
-    assert_eq!(release.node, customer.node);
-    assert_eq!(release.action_type, ActionType::PastDueRelease);
-    assert_eq!(release.scheduled_qty, Some(3.into()));
-    assert_eq!(release.scheduled_date, Some(day(-2)));
-    assert_eq!(release.suggested_date, Some(day(0)));
+    let breach = &result.actions[0];
+    assert_eq!(breach.target, ActionTarget::ItemSitePool);
+    assert_eq!(breach.node, customer.node);
+    assert_eq!(breach.action_type, ActionType::Shortage);
+    assert_eq!(breach.scheduled_qty, Some(3.into()));
+    assert_eq!(breach.scheduled_date, Some(day(0)));
+    assert_eq!(breach.suggested_date, Some(day(2)));
     Ok(())
 }
 

@@ -286,25 +286,6 @@ fn reschedule(
         let tolerance = receipt.material_due().filter(|&due| {
             due > need && (due - need).num_days() <= i64::from(snapshot.open_order_tolerance_days)
         });
-        if let Some(due) = tolerance
-            && available <= need
-        {
-            let days = (due - need).num_days();
-            let reason = format!(
-                "The MRP date is {days} days late for the need on {need}. The expected arrival is {available}."
-            );
-            actions.push(ActionMessage {
-                node: receipt.node.clone(),
-                target: net::receipt_target(receipt)?,
-                action_type: ActionType::RescheduleIn,
-                scheduled_date: Some(due),
-                suggested_date: Some(need),
-                scheduled_qty: Some(receipt.remaining_qty),
-                suggested_qty: None,
-                reason,
-            });
-            continue;
-        }
         if available == need
             || (receipt_route(receipt.supply_type).is_none() && !kept && available <= need)
         {

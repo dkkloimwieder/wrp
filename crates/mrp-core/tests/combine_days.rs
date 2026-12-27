@@ -570,7 +570,7 @@ fn row_188_moving_a_distant_purchase_preserves_the_reserve() -> Result<(), PlanE
         let advice = r
             .actions_by_type(ActionType::RescheduleOut)
             .find(|a| a.target == purchase_target);
-        assert!(advice.is_some());
+        assert_eq!(advice.is_some(), duration == 4);
         if let Some(message) = advice {
             assert_eq!(message.suggested_date, Some(day(6)));
             let job_target = ActionTarget::WorkOrder(s.supplies[1].id.clone());

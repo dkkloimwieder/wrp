@@ -128,7 +128,7 @@ fn buffer_05_only_direct_demand_moves_a_group() {
 }
 
 #[test]
-fn buffer_06_a_sale_above_protected_stock_gets_its_buffer() {
+fn buffer_06_safety_refill_keeps_its_dates() {
     let mut b = SnapshotBuilder::default();
     let item = b.item("item");
     let rev = b.bom(&item);
@@ -140,11 +140,11 @@ fn buffer_06_a_sale_above_protected_stock_gets_its_buffer() {
     let zero = plan(&s).unwrap();
     assert_eq!(
         zero.planned_orders[0].trigger_type,
-        TriggerType::MrpShortage
+        TriggerType::SafetyStockRefill
     );
     assert_dates(&zero, &[(4, 4, 7)]);
     cap(&mut s).capacity_buffer_days = 1;
-    assert_dates(&plan(&s).unwrap(), &[(3, 3, 7)]);
+    assert_eq!(zero, plan(&s).unwrap());
 }
 
 #[test]

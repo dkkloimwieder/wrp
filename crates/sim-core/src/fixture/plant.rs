@@ -992,3 +992,77 @@ fn products(plant: &mut PlantSpec) {
         plant.sale(item, quantity, day);
     }
 }
+
+/// Check the daily lots of case C against open supply on its MRP dates.
+pub fn check_open_orders(s: &PlanningSnapshot, result: &mrp_core::PlanningResult) {
+    for lot in &result.planned_orders {
+        let Some(due) = lot.mrp_due_date else {
+            continue;
+        };
+        let mut receipts = Decimal::ZERO;
+        let mut later = Decimal::ZERO;
+        for order in s.supplies.iter().filter(|o| o.node == lot.node) {
+            if let Some(day) = order.mrp_dates.map(|d| d.due).or(order.available_date) {
+                if day <= due {
+                    receipts += order.remaining_qty;
+                } else if day <= lot.available_date {
+                    later += order.remaining_qty;
+                }
+            }
+        }
+        if later.is_zero() {
+            continue;
+        }
+        let stock: Decimal = s
+            .opening_stock
+            .iter()
+            .filter(|o| o.node == lot.node)
+            .map(|o| o.free_qty)
+            .sum();
+        let earlier: Decimal = result
+            .planned_orders
+            .iter()
+            .filter(|o| o.node == lot.node && o.mrp_due_date < Some(due))
+            .map(|o| o.quantity)
+            .sum();
+        let needs: Decimal = result
+            .requirements
+            .iter()
+            .filter(|r| r.node == lot.node && r.need_date <= due)
+            .map(|r| r.required_qty)
+            .sum();
+        let safety: Decimal = s
+            .policies
+            .iter()
+            .filter(|p| p.item_id == lot.node.item_id)
+            .map(|p| p.safety_stock_qty)
+            .sum();
+        let gap = needs + safety - stock - receipts - earlier;
+        assert!(
+            gap > later,
+            "On {} open orders cover {gap} by {} for {lot:?}",
+            s.snapshot_date,
+            lot.available_date
+        );
+    }
+}
+
+/// Check final units in case C, in item number order.
+pub fn check_final_units(units: impl Iterator<Item = Decimal>, extra: i32, scrap: i32) {
+    let pumps = 68 + extra;
+    let motors = pumps + 44;
+    let shafts = motors + 4 * scrap;
+    let expected = [
+        4 * pumps + 104,
+        44,
+        52,
+        52,
+        motors,
+        52,
+        pumps,
+        shafts,
+        shafts + 148,
+        3 * motors,
+    ];
+    assert_eq!(units.collect::<Vec<_>>(), expected.map(Decimal::from));
+}

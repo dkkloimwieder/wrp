@@ -222,7 +222,7 @@ fn policy() -> Value {
         "allow_short_production":{"type":["boolean","null"],"description":"Whether each released work order or transfer that waits for lost units runs with fewer units. MRP then plans the missing units as new orders. false means that the order keeps its quantity and waits until the units are made again. true also lets a job start with the units that its parts allow, if its real use of parts is above the plan. An order that waits for a late purchase, transfer or job always keeps its quantity. Default true."},
         "display_horizon_days":whole(1, i32::MAX.into(), "Calendar days that each plan covers. At least replan_days. Default 180."),
         "combine_start":nullable(json!({"type":"string","enum":["fixed","first_need"]})),
-        "open_order_tolerance_days":whole(0, i32::MAX.into(), system),
+        "open_order_tolerance_days":whole(0, i32::MAX.into(), &format!("Days after a shortage to count open orders. Count them at least through the first day a new lot can arrive. {system}")),
         "capacity_period_days":nullable(json!({"type":"integer","enum":[1,7]})),
         "combine_days":{"type":["integer","string","null"],"minimum":0,"maximum":i32::MAX,"pattern":"^item$","description":format!("Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. {system}")},
         "plan_capacity":{"type":["boolean","null"],"description":format!("Whether MRP plans with capacity. {system}")},

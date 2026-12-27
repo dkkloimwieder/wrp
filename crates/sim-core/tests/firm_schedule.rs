@@ -120,6 +120,20 @@ fn run(event: Event) -> Run {
         totals.push(all);
         counts.push(count);
     }
+    for (s, p) in log.inputs.iter().zip(&plans) {
+        sim_core::fixture::plant::check_open_orders(s, p);
+    }
+    let extra = match event {
+        Event::Add(_) => 4,
+        Event::Cancel(7, _) => -20,
+        Event::Cancel(..) => -16,
+        _ => 0,
+    };
+    sim_core::fixture::plant::check_final_units(
+        totals.last().unwrap().values().copied(),
+        extra,
+        i32::from(matches!(event, Event::Scrap)),
+    );
     Run {
         log,
         plans,
@@ -154,14 +168,14 @@ impl Run {
         for (i, p) in self.plans.iter().enumerate().skip(from) {
             let reference = if matches!(event, Event::Quiet) { 0 } else { i };
             let mut expected = base().totals[reference].clone();
-            if extra.is_empty() {
+            if matches!(event, Event::Quiet) {
                 for (item, count) in &self.counts[i] {
                     let planned = base().counts[reference][item];
-                    if *count > planned {
+                    if *count != planned {
                         self.fail(
                             i,
                             item,
-                            &format!("{event:?} expected at most {planned} orders, got {count}"),
+                            &format!("{event:?} expected {planned} orders, got {count}"),
                         );
                     }
                 }
@@ -249,6 +263,14 @@ impl Run {
 #[test]
 fn a() {
     let a = base();
+    assert!(
+        a.plans[22]
+            .planned_orders
+            .iter()
+            .any(|o| o.node == a.nodes["steel"]
+                && o.mrp_due_date == NaiveDate::from_ymd_opt(2026, 2, 16)
+                && o.quantity == Decimal::from(16))
+    );
     a.check(Event::Quiet, 1, &[]);
     for i in 1..a.plans.len() {
         let day = &a.log.days[i];

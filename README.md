@@ -1525,7 +1525,11 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Future reservations. Extraction records receipt units reserved for demand outside the calculation horizon in `withheld_qty` and excludes them from `remaining_qty`. Reservations for retained demand stay in hard allocations.
 - Allocation order. Named releases take precedence over parent line claims. Other claims use remaining quantities in schedule order, with goods in transit first for transfers.
 - Netting. MRP nets by day. It orders at most total demand plus safety stock less usable stock and eligible orders, subject to lot sizes.
-  An open order due up to `open_order_tolerance_days` late (default 5) covers the need with a message.
+  Use safety stock for needs first. The units left after all needs cover safety stock.
+  For sales, parts and refills, count open orders by MRP due date through the later of
+  the shortage date plus `open_order_tolerance_days` (default 5) and the first day a new lot can arrive.
+  Use route calendars and lead times without the hours of other work.
+  Send `reschedule_in` only for a late arrival, even inside the tolerance.
   Stock comes first. Real orders and new lots follow in `mrp_due_date` order. Real orders win ties.
   The MRP dates stay fixed when a job moves. Its finish sets the receipt date.
   With `combine_start` set to `fixed` (default), windows start at multiples of the window length from Monday 1970-01-05.

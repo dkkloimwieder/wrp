@@ -311,19 +311,15 @@ fn capacity_12_random_load_and_sequence() {
                 && o.bom_revision_id.is_some()
                 && o.trigger_type == mrp_core::TriggerType::MrpShortage
             {
-                // The lots of a period with a safety stock are due on its first day, also
-                // if their first need is later.
-                let policies = s.policies.iter().filter(|row| {
-                    (&row.item_id, &row.site_location_id)
-                        == (&o.node.item_id, &o.node.site_location_id)
-                });
-                let refills = policies.clone().any(|row| {
-                    row.lot_sizing_rule == mrp_core::LotSizingRule::Poq
+                // A sale can use a lot after the day it had to restore safety stock.
+                let restores_stock = s.policies.iter().any(|row| {
+                    row.item_id == o.node.item_id
+                        && row.site_location_id == o.node.site_location_id
                         && !row.safety_stock_qty.is_zero()
-                });
+                }) && o.mrp_due_date.is_some_and(|due| due < o.available_date);
                 let on_time = o.available_date <= *need;
                 assert!(
-                    booked == on_time || refills && !booked,
+                    booked == on_time || restores_stock && !booked,
                     "seed {seed}, {o:?}"
                 );
             }
@@ -560,7 +556,7 @@ fn default_plan_digests() {
     }
     assert_eq!(
         digests,
-        [10_377_026_679_795_443_796, 6_266_452_151_965_557_744]
+        [7_361_315_934_690_961_051, 6_340_389_623_163_331_558]
     );
 }
 

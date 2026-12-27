@@ -385,7 +385,7 @@ fn row_152_later_refill_uses_the_source_that_can_restore_stock_on_the_sale_day()
     let first = plan(&s)?;
     assert_eq!(first.planned_orders.len(), 1);
     let refill = &first.planned_orders[0];
-    assert_eq!(refill.trigger_type, TriggerType::MrpShortage);
+    assert_eq!(refill.trigger_type, TriggerType::SafetyStockRefill);
     assert_eq!(refill.item_source_id, backup);
     assert_eq!((refill.quantity, refill.available_date), (2.into(), day(5)));
     let second = replan_with_purchases(s, &first)?;
@@ -478,7 +478,7 @@ fn refill_selects_on_the_day_stock_falls_below_the_floor() -> Result<(), PlanErr
     s.sources[1].order_multiple = Some(4.into());
     s.policies[0].safety_stock_qty = 3.into();
     let order = &plan(&s)?.planned_orders[0];
-    assert_eq!(order.trigger_type, TriggerType::MrpShortage);
+    assert_eq!(order.trigger_type, TriggerType::SafetyStockRefill);
     assert_eq!(order.item_source_id, preferred);
     assert_eq!((order.quantity, order.release_date), (4.into(), day(9)));
     Ok(())

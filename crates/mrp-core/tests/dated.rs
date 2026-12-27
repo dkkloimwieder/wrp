@@ -57,7 +57,7 @@ fn a_real_refill_protects_the_floor_and_only_its_surplus_is_free() -> Result<(),
 }
 
 #[test]
-fn soft_floor_keeps_five_units_of_the_first_rounded_lot() -> Result<(), PlanError> {
+fn a_rounded_refill_can_serve_the_whole_sale() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let x = b.item("x");
     b.buy(&x, 1);
@@ -69,8 +69,8 @@ fn soft_floor_keeps_five_units_of_the_first_rounded_lot() -> Result<(), PlanErro
     let result = plan(&s)?;
     assert_eq!(result.planned_orders.len(), 2);
     assert_eq!(result.planned_orders[0].quantity, Decimal::from(8));
-    assert_eq!(result.peggings.len(), 2);
-    assert_eq!(result.peggings[0].pegged_qty, Decimal::from(3));
+    assert_eq!(result.peggings.len(), 1);
+    assert_eq!(result.peggings[0].pegged_qty, Decimal::from(6));
     assert_eq!(
         result.peggings[0].supply,
         mrp_core::SupplyRef::Planned(result.planned_orders[0].id)
@@ -111,13 +111,13 @@ fn a_rework_job_cannot_supply_itself() -> Result<(), PlanError> {
 }
 
 #[test]
-fn both_floors_keep_their_units() -> Result<(), PlanError> {
+fn both_policies_use_stock_before_the_purchase() -> Result<(), PlanError> {
     use mrp_core::SafetyStockPolicy::{Hard, Soft};
     let mut b = SnapshotBuilder::default();
     let x = b.item("x");
     b.buy(&x, 1);
-    b.free_stock(&x, 5);
-    let po = b.po(&x, 3, 6);
+    let stock = b.free_stock(&x, 5);
+    b.po(&x, 3, 6);
     b.sale(&x, 3, 2);
     let mut s = b.build();
     s.combine_start = CombineStart::Fixed;
@@ -126,8 +126,8 @@ fn both_floors_keep_their_units() -> Result<(), PlanError> {
         s.policies[0].safety_stock_policy = policy;
         let result = plan(&s)?;
         assert!(result.planned_orders.is_empty());
-        assert_eq!(result.peggings[0].supply, po);
-        assert!(result.peggings[0].late);
+        assert_eq!(result.peggings[0].supply, stock);
+        assert!(!result.peggings[0].late);
     }
     Ok(())
 }
@@ -138,15 +138,14 @@ fn stock_precedes_an_overdue_purchase() -> Result<(), PlanError> {
     let x = b.item("x");
     b.buy(&x, 1);
     let stock = b.free_stock(&x, 2);
-    let po = b.po(&x, 2, -1);
+    b.po(&x, 2, -1);
     b.sale(&x, 2, 1);
     let mut s = b.build();
     s.combine_start = CombineStart::Fixed;
     assert_eq!(plan(&s)?.peggings[0].supply, stock);
-    // Hard floor takes the first supply in rule 2. Rule 5 gets only the other one.
     s.policies[0].safety_stock_qty = Decimal::TWO;
     s.policies[0].safety_stock_policy = mrp_core::SafetyStockPolicy::Hard;
-    assert_eq!(plan(&s)?.peggings[0].supply, po);
+    assert_eq!(plan(&s)?.peggings[0].supply, stock);
     Ok(())
 }
 
@@ -258,5 +257,111 @@ fn an_earlier_finish_moves_the_peg() -> Result<(), PlanError> {
     let r = plan(&s)?;
     assert_eq!(r.peggings[0].effective_avail_date, Some(day(5)));
     assert!(r.planned_orders.is_empty());
+    Ok(())
+}
+
+#[test]
+fn r6_refill_waits_for_an_earlier_purchase() -> Result<(), PlanError> {
+    for (lead, expected) in [(10, vec![(25, 16)]), (3, vec![(0, 4), (25, 12)])] {
+        let mut b = SnapshotBuilder::default();
+        let x = b.item("steel");
+        b.buy(&x, lead);
+        b.po(&x, 16, 6);
+        b.sale(&x, 12, 12);
+        b.sale(&x, 16, 25);
+        let mut s = b.build();
+        s.policies[0].safety_stock_qty = Decimal::from(4);
+        let result = plan(&s)?;
+        assert_eq!(
+            result
+                .planned_orders
+                .iter()
+                .map(|o| (o.mrp_due_date, o.quantity))
+                .collect::<Vec<_>>(),
+            expected
+                .into_iter()
+                .map(|(d, q)| (Some(day(d)), Decimal::from(q)))
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn r6_sale_waits_for_an_earlier_purchase() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let x = b.item("steel");
+    b.buy(&x, 10);
+    b.po(&x, 16, 8);
+    b.sale(&x, 4, 2);
+    b.sale(&x, 12, 12);
+    b.sale(&x, 16, 25);
+    let result = plan(&b.build())?;
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(result.planned_orders[0].quantity, Decimal::from(16));
+    assert_eq!(
+        result
+            .actions
+            .iter()
+            .filter(|a| a.action_type == mrp_core::ActionType::RescheduleIn)
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn a_group_counts_open_orders_through_the_first_arrival_at_each_peak() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let x = b.item("steel");
+    b.buy(&x, 10);
+    b.sale(&x, 10, 1);
+    b.sale(&x, 6, 2);
+    b.po(&x, 6, 8);
+    b.sale(&x, 8, 25);
+    let mut s = b.build();
+    s.policies[0].combine_days = 7;
+    s.combine_start = CombineStart::FirstNeed;
+    let result = plan(&s)?;
+    assert_eq!(result.planned_orders.len(), 2);
+    assert_eq!(result.planned_orders[0].mrp_due_date, Some(day(1)));
+    assert_eq!(result.planned_orders[0].quantity, Decimal::from(10));
+    assert_eq!(result.planned_orders[1].quantity, Decimal::from(8));
+    Ok(())
+}
+
+#[test]
+fn a_quantity_limit_does_not_turn_a_shortage_into_a_refill() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let x = b.item("steel");
+    b.buy(&x, 1);
+    b.free_stock(&x, 4);
+    b.sale(&x, 8, 1);
+    b.po(&x, 4, 20);
+    let mut s = b.build();
+    s.policies[0].safety_stock_qty = Decimal::from(4);
+    let result = plan(&s)?;
+    assert_eq!(result.planned_orders[0].quantity, Decimal::from(4));
+    assert_eq!(
+        result.planned_orders[0].trigger_type,
+        mrp_core::TriggerType::MrpShortage
+    );
+    Ok(())
+}
+
+#[test]
+fn an_on_time_purchase_with_a_later_mrp_date_needs_no_advice() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let x = b.item("steel");
+    b.buy(&x, 1);
+    b.sale(&x, 4, 2);
+    b.po(&x, 4, 2);
+    let mut s = b.build();
+    s.supplies[0].mrp_dates = Some(MrpDates {
+        start: day(5),
+        due: day(6),
+    });
+    let result = plan(&s)?;
+    assert!(result.actions.is_empty());
     Ok(())
 }

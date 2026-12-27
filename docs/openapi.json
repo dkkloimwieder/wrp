@@ -6564,7 +6564,7 @@
                   "type": "string"
                 },
                 "open_order_tolerance_days": {
-                  "description": "Omit or send null for the system setting.",
+                  "description": "Days after a shortage to count open orders. Count them at least through the first day a new lot can arrive. Omit or send null for the system setting.",
                   "maximum": 2147483647,
                   "minimum": 0,
                   "type": [
@@ -8687,7 +8687,7 @@
                   "type": "string"
                 },
                 "open_order_tolerance_days": {
-                  "description": "Omit or send null for the system setting.",
+                  "description": "Days after a shortage to count open orders. Count them at least through the first day a new lot can arrive. Omit or send null for the system setting.",
                   "maximum": 2147483647,
                   "minimum": 0,
                   "type": [
@@ -34663,7 +34663,7 @@
                     ]
                   },
                   "open_order_tolerance_days": {
-                    "description": "Days an open order can arrive late and still cover a need.",
+                    "description": "Days after a shortage to count open orders. Count them at least through the first day a new lot can arrive.",
                     "maximum": 2147483647,
                     "minimum": 0,
                     "type": "integer"
@@ -34738,7 +34738,7 @@
                       ]
                     },
                     "open_order_tolerance_days": {
-                      "description": "Days an open order can arrive late and still cover a need.",
+                      "description": "Days after a shortage to count open orders. Count them at least through the first day a new lot can arrive.",
                       "maximum": 2147483647,
                       "minimum": 0,
                       "type": "integer"
@@ -37203,7 +37203,7 @@
                                 ]
                               },
                               "open_order_tolerance_days": {
-                                "description": "Omit or send null for the system setting.",
+                                "description": "Days after a shortage to count open orders. Count them at least through the first day a new lot can arrive. Omit or send null for the system setting.",
                                 "maximum": 2147483647,
                                 "minimum": 0,
                                 "type": [
@@ -38054,7 +38054,7 @@
                                 ]
                               },
                               "open_order_tolerance_days": {
-                                "description": "Omit or send null for the system setting.",
+                                "description": "Days after a shortage to count open orders. Count them at least through the first day a new lot can arrive. Omit or send null for the system setting.",
                                 "maximum": 2147483647,
                                 "minimum": 0,
                                 "type": [
@@ -41656,7 +41656,7 @@
                                 ]
                               },
                               "open_order_tolerance_days": {
-                                "description": "Omit or send null for the system setting.",
+                                "description": "Days after a shortage to count open orders. Count them at least through the first day a new lot can arrive. Omit or send null for the system setting.",
                                 "maximum": 2147483647,
                                 "minimum": 0,
                                 "type": [
@@ -42970,7 +42970,7 @@
                                 ]
                               },
                               "open_order_tolerance_days": {
-                                "description": "Omit or send null for the system setting.",
+                                "description": "Days after a shortage to count open orders. Count them at least through the first day a new lot can arrive. Omit or send null for the system setting.",
                                 "maximum": 2147483647,
                                 "minimum": 0,
                                 "type": [
@@ -47540,7 +47540,7 @@
                                 ]
                               },
                               "open_order_tolerance_days": {
-                                "description": "Omit or send null for the system setting.",
+                                "description": "Days after a shortage to count open orders. Count them at least through the first day a new lot can arrive. Omit or send null for the system setting.",
                                 "maximum": 2147483647,
                                 "minimum": 0,
                                 "type": [
@@ -48391,7 +48391,7 @@
                                 ]
                               },
                               "open_order_tolerance_days": {
-                                "description": "Omit or send null for the system setting.",
+                                "description": "Days after a shortage to count open orders. Count them at least through the first day a new lot can arrive. Omit or send null for the system setting.",
                                 "maximum": 2147483647,
                                 "minimum": 0,
                                 "type": [

@@ -115,7 +115,11 @@ fn hand_tables() -> Result<(), PlanError> {
                 },
             );
         }
-        let result = input.run(|_, _| true, |_, _, q, _| Ok(vec![q.max(min.into())]))?;
+        let result = input.run(
+            |_, _, _| None,
+            |_, _| true,
+            |_, _, q, _| Ok(vec![q.max(min.into())]),
+        )?;
         let actual: Vec<_> = result.iter().map(|l| (l.due, l.units)).collect();
         assert_eq!(
             actual,

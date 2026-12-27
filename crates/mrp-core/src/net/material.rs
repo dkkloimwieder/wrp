@@ -340,6 +340,13 @@ pub(super) fn run(
             }
             let start = plan.result.planned_orders.len();
             let lots = input.run(
+                |date, units, trigger| {
+                    if trigger == TriggerType::SafetyStockRefill {
+                        routes.first_refill(date, units)
+                    } else {
+                        routes.first_new_lot(date, units)
+                    }
+                },
                 |a, b| routes.common_source(a, b),
                 |a, b, q, t| {
                     let i = plan.result.planned_orders.len();
@@ -377,7 +384,7 @@ pub(super) fn run(
             );
         }
     }
-    assign(plan, pool, distant, safety)
+    assign(plan, pool, distant)
 }
 
 // Step B. Stock comes first. Real orders win ties on the material date.
@@ -385,15 +392,18 @@ fn assign(
     plan: &mut PlanState<'_>,
     pool: &mut PoolState<'_>,
     distant: Vec<Distant>,
-    mut floor: Decimal,
 ) -> Result<(), PlanError> {
-    let mut keys: Vec<_> = pool
+    let mut available: Vec<_> = pool
         .queue
         .iter()
-        .map(|k| (k, pool.supplies[k].remaining_qty, false))
-        .chain(distant.iter().map(|s| (&s.key, s.units, s.retained_only)))
+        .map(|k| (k.clone(), pool.supplies[k].remaining_qty, false))
+        .chain(
+            distant
+                .iter()
+                .map(|s| (s.key.clone(), s.units, s.retained_only)),
+        )
         .collect();
-    keys.sort_by_key(|&(k, _, _)| {
+    available.sort_by_key(|(k, _, _)| {
         let s = &pool.supplies[k];
         let date = match k {
             SupplyRef::Planned(id) => {
@@ -413,20 +423,6 @@ fn assign(
             k.clone(),
         )
     });
-    let mut available = Vec::new();
-    for (k, left, restricted) in keys {
-        let k = k.clone();
-        // Step A uses expiring stock for demand before it expires.
-        let keep = if pool.supplies[&k].last_usable_date.is_some() || restricted {
-            Decimal::ZERO
-        } else {
-            floor.min(left)
-        };
-        floor = sub(floor, keep)?;
-        if left > keep {
-            available.push((k, sub(left, keep)?, restricted));
-        }
-    }
     let mut first = 0;
     for i in 0..plan.result.requirements.len() {
         let r = &plan.result.requirements[i];
@@ -454,6 +450,11 @@ fn assign(
         }
         while first < available.len() && available[first].1.is_zero() {
             first += 1;
+        }
+    }
+    for (key, left, restricted) in available {
+        if restricted && !left.is_zero() {
+            pool.retained_left.push((key, left));
         }
     }
     pool.queue

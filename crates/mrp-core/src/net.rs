@@ -347,7 +347,12 @@ fn net_pools<'a>(
                 )
                 .map_err(|e| e.at_lot_limit(node, plan.rows.limit, plan.rows.remaining))?;
                 if let Some(routes) = &routes {
-                    places::record(plan, &pool, &pool_node);
+                    places::record(
+                        plan,
+                        &pool,
+                        &pool_node,
+                        common.is_some() && !policy.safety_stock_qty.is_zero(),
+                    );
                     explode::run(plan, &pool, &catalog, &graph.nodes[node], routes)?;
                 }
             } else if !policy.requires_engineering_def {
@@ -383,6 +388,7 @@ fn net_pools<'a>(
                     distant: pool
                         .distant_floor_supply()
                         .map(|(key, balance)| (key.clone(), balance.remaining_qty))
+                        .chain(pool.retained_left.iter().cloned())
                         .collect(),
                     expiring: pool
                         .supplies
@@ -749,8 +755,8 @@ mod tests {
         let motor = b.item("motor");
         b.buy(&pump, 0);
         b.buy(&motor, 0);
-        b.free_stock(&motor, 2);
-        let po = b.po(&motor, 2, 2);
+        let stock = b.free_stock(&motor, 2);
+        b.po(&motor, 2, 2);
         let sale = b.sale(&pump, 1, 1);
         let job = b.work_order(&pump, 1, 2, 3, Some(1));
         b.hard_allocation(&job, &sale, 1);
@@ -770,14 +776,8 @@ mod tests {
         s.policies[1].safety_stock_policy = SafetyStockPolicy::Hard;
 
         let result = crate::plan(&s)?;
-        let lot = result
-            .planned_orders_for_node(&motor)
-            .next()
-            .expect("one motor lot");
-        for (demand, supply) in [
-            (retained, po),
-            (ordinary, crate::SupplyRef::Planned(lot.id)),
-        ] {
+        for demand in [retained, ordinary] {
+            let supply = stock.clone();
             let row = result.requirement(&demand).expect("motor requirement");
             assert_eq!(row.covered_on_time_qty, Decimal::ONE);
             assert_eq!(
@@ -791,7 +791,11 @@ mod tests {
             .collect();
         assert_eq!(
             refills,
-            [(TriggerType::MrpShortage, day(ordinary_day), Decimal::ONE)]
+            [(
+                TriggerType::SafetyStockRefill,
+                day(ordinary_day),
+                Decimal::ONE
+            )]
         );
         assert_eq!(result.actions_by_type(ActionType::Shortage).count(), 0);
         Ok(())

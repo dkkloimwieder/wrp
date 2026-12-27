@@ -44,7 +44,12 @@ pub(super) fn priority(pool: &PoolState<'_>, order: &PlannedOrder) -> Priority {
 }
 
 /// Records the lots of a pool, the needs behind them and the links between lots.
-pub(super) fn record(plan: &mut PlanState<'_>, pool: &PoolState<'_>, node: &Arc<PoolNodeKey>) {
+pub(super) fn record(
+    plan: &mut PlanState<'_>,
+    pool: &PoolState<'_>,
+    node: &Arc<PoolNodeKey>,
+    safety: bool,
+) {
     let before = plan.completed.len();
     let Some(first) = plan.result.planned_orders.first().map(|order| order.id) else {
         return;
@@ -75,6 +80,14 @@ pub(super) fn record(plan: &mut PlanState<'_>, pool: &PoolState<'_>, node: &Arc<
         }
         let real = pool.real_rows.get(&row.id);
         let need = real.map_or(row.need_date, |real| real.need_date);
+        // A later sale can use a lot due earlier to restore safety stock.
+        let need = if safety && sales_or_forecast(row) {
+            plan.result.planned_orders[id.slot() - first.slot()]
+                .mrp_due_date
+                .map_or(need, |due| due.min(need))
+        } else {
+            need
+        };
         lot.need = Some(lot.need.map_or(need, |day| day.min(need)));
     };
     for peg in &plan.result.peggings {
