@@ -969,6 +969,8 @@ The books of the simulation close at T. Nothing after T can change them.
 | Output, job cost, the five differences, source difference of received units, losses | Jobs and receipts of the counted days. A job that ends after T does not count. |
 | Value of the scrapped units, orders with fewer units | Counted days |
 | Item costs | The same jobs and receipts |
+| Item and work center checks | Waits, orders and late days as of T. A line still open at T counts as open for these checks. |
+| Late lines and sums by reason | The path to shipment or the end of the trial, including extra days, for lines due in the counted days. |
 | Comparison with the first policy | The days of its values. The average days late with the open lines and the lines not shipped use the extra days. |
 
 A run with more extra days therefore changes no other value. A plan of a counted day is also the same, because each plan covers its own horizon.
@@ -1065,6 +1067,7 @@ The late days that a vendor caused are in `sim_late_reason`. The holding cost of
 ### Items and work centers to check
 
 `GET /api/simulation/{id}/item-check` shows one policy in one condition. The run stores only numbers that nobody can calculate later. The money, the percents and the problems come from them at each read.
+A sale without an estimated cost still counts in the shipment results. Its item has no row in the check at that site.
 Only a site with a make source as its first source makes the item. A site that gets a made item by transfer has no setup, so it has no problem with the size of its orders.
 
 | Value of an item at a site | Definition |

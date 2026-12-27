@@ -251,7 +251,9 @@ impl StationTimes<'_> {
     }
 }
 
-/// What a trial left behind.
+/// Waits, orders and late paths at the end of the counted days.
+///
+/// A sale without an estimated cost has no item row. It still counts in shipment results.
 pub(crate) struct TrialRecords<'a> {
     pub(crate) basis: &'a CostBasis,
     pub(crate) clock: &'a SimClock,
@@ -311,7 +313,7 @@ impl TrialRecords<'_> {
     ///
     /// # Errors
     ///
-    /// Returns an error if an item has no cost, if a time is outside the clock or if a sum is
+    /// Returns an error if an order has no cost, if a time is outside the clock or if a sum is
     /// too large.
     pub(crate) fn check(&self) -> Result<TrialCheck, SimError> {
         let mut found = TrialCheck {
@@ -390,8 +392,8 @@ impl TrialRecords<'_> {
             }
         }
         for (id, row) in &self.waits.transfers {
-            let late = row.arrives_at > row.promised_at && row.promised_at < self.end_at;
-            if late && period.contains_date(self.clock.date_at(row.promised_at)?) {
+            // An opening transfer can have a promise before the clock starts.
+            if row.arrives_at > row.promised_at && period.contains_arrival(row.promised_at) {
                 let seconds = row.arrives_at.0.abs_diff(row.promised_at.0);
                 count(&row.node, SupplyKey::Transfer(*id), seconds.div_ceil(DAY_S))?;
             }
@@ -403,7 +405,10 @@ impl TrialRecords<'_> {
         for line in self.late_lines {
             let mut sums = BTreeMap::<usize, u64>::new();
             for (node, micros) in line.item_micros() {
-                *sums.entry(self.basis.position(node)?).or_default() += micros;
+                // Uncosted sales still have late days but no item check row.
+                if let Some(place) = self.basis.costed_position(node) {
+                    *sums.entry(place).or_default() += micros;
+                }
             }
             let days = sums.into_iter().filter(|(_, micros)| *micros > 0);
             let days = days.map(|(place, micros)| (place, whole_days(micros.div_ceil(MICROS))));
@@ -418,7 +423,10 @@ impl TrialRecords<'_> {
         let mut count = |node: &PoolNodeKey, from: SchedTime, until: SchedTime| {
             let from = from.max(SchedTime(0));
             if from < until {
-                let place = self.basis.position(node)?;
+                // A sale can wait for an item outside the cost basis.
+                let Some(place) = self.basis.costed_position(node) else {
+                    return Ok(());
+                };
                 let last = self.clock.date_at(SchedTime(until.0 - 1))?;
                 let dates = self.clock.date_at(from)?.iter_days();
                 let dates = dates.take_while(|date| *date <= last);

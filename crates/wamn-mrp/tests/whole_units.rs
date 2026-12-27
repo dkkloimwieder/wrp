@@ -39,6 +39,7 @@ const LEFT_OUT: &[(&str, &str)] = &[
     ("purchase_order_line", "unit_price"),
     ("sales_order_line", "unit_price"),
     ("system_setting", "capacity_limit_pct"),
+    ("system_setting", "holding_cost_pct"),
     ("unit_of_measure", "conversion_rate"),
     ("vendor_performance", "days_late_high"),
     ("vendor_performance", "days_late_likely"),

@@ -521,14 +521,18 @@ impl CostBasis {
 
     /// Returns the position of an item at a site in [Self::places].
     pub(crate) fn position(&self, node: &PoolNodeKey) -> Result<usize, SimError> {
+        self.costed_position(node).ok_or_else(|| {
+            let item = text(&node.item_id, &node.site_location_id);
+            error::invalid_start(format!("{item} has no estimated cost"))
+        })
+    }
+
+    /// Returns no position for a sales item without an estimated cost.
+    pub(crate) fn costed_position(&self, node: &PoolNodeKey) -> Option<usize> {
         self.positions
-            .get(&node.item_id)
-            .and_then(|sites| sites.get(&node.site_location_id))
+            .get(&node.item_id)?
+            .get(&node.site_location_id)
             .copied()
-            .ok_or_else(|| {
-                let item = text(&node.item_id, &node.site_location_id);
-                error::invalid_start(format!("{item} has no estimated cost"))
-            })
     }
 
     pub(crate) fn source(&self, id: &ExtKey) -> Result<&SourceBasis, SimError> {

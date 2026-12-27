@@ -20,7 +20,7 @@ use rust_decimal::Decimal;
 
 use crate::basis::{per, plus};
 use crate::charts::{ChartPlan, Charts};
-use crate::engine::{EarlyEnd, RandomEvents, TrialPlan, simulate};
+use crate::engine::{EarlyEnd, RandomEvents, TrialPlan, simulate_with_records};
 use crate::input::{Case, CaseStart, StartData};
 use crate::item_check::{CheckSums, TrialCheck, TrialRecords};
 use crate::late_days::{LateLine, LateSums};
@@ -629,21 +629,29 @@ fn run_trial(
         events: Some(&events),
         short_production: policy.effective_short_production(),
     };
-    let mut ended = simulate(&factory.factory(), &plan, world, &mut planner, &mut ledger)?;
+    let (mut ended, mut check) = simulate_with_records(
+        &factory.factory(),
+        &plan,
+        world,
+        &mut planner,
+        &mut ledger,
+        |waits, orders, sales, late_lines, end_at| {
+            TrialRecords {
+                basis,
+                clock: &factory.clock,
+                waits,
+                orders,
+                sales,
+                late_lines,
+                end_at,
+            }
+            .check()
+        },
+    )?;
     if let Some(end) = &ended.ended_early {
         ledger.end_early(end.date);
     }
     let result = ledger.finish(&ended.world, &factory.clock)?;
-    let records = TrialRecords {
-        basis,
-        clock: &factory.clock,
-        waits: &ended.waits,
-        orders: &ended.orders,
-        sales: ended.world.sales(),
-        late_lines: &ended.late_lines,
-        end_at: ended.end_at,
-    };
-    let mut check = records.check()?;
     let charts = &result.charts;
     let days = charts.item_stock.len() / charts.lowest_stock.len().max(1);
     let seconds = Decimal::from(basis.period().seconds());

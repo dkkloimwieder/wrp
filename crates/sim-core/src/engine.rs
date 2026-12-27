@@ -60,7 +60,7 @@ use crate::waits::{
 };
 use crate::world::{
     Job, LossEffects, OperationRun, OperationStatus, PartNeeds, ProcessingLot, Purchase,
-    QueuedOperation, Transfer, World, largest_units,
+    QueuedOperation, Sale, Transfer, World, largest_units,
 };
 use crate::{SimError, error};
 
@@ -696,6 +696,21 @@ pub fn simulate(
     planner: &mut impl Planner,
     observer: &mut impl Observer,
 ) -> Result<Ended, SimError> {
+    simulate_with_records(factory, trial, world, planner, observer, |_, _, _, _, _| {
+        Ok(())
+    })
+    .map(|(ended, ())| ended)
+}
+
+/// Reads the waits and late paths at the counted cutoff before extra work replaces them.
+pub(crate) fn simulate_with_records<T>(
+    factory: &Factory<'_>,
+    trial: &TrialPlan<'_>,
+    world: World,
+    planner: &mut impl Planner,
+    observer: &mut impl Observer,
+    read: impl FnOnce(&Waits, &OrderBook, &[Sale], &[LateLine], SchedTime) -> Result<T, SimError>,
+) -> Result<(Ended, T), SimError> {
     let mut nobody = NoObserver;
     let mut engine = Engine::new(factory, trial, world, planner, observer)?;
     let counted_end = engine.counted_end;
@@ -705,9 +720,22 @@ pub fn simulate(
     engine.last_second(counted_end)?;
     engine.observer.close(&engine.world)?;
 
+    engine.record_open_work(counted_end)?;
+    engine.trial_end = counted_end;
+    let mut late_lines = engine.late_lines(counted_end, trial.end_date)?;
+    let counted = read(
+        &engine.waits,
+        &engine.orders,
+        engine.world.sales(),
+        &late_lines,
+        counted_end,
+    )?;
+
     let mut ended_early = None;
     let mut end_at = counted_end;
-    if engine.open_sales > 0 && counted_end < engine.end_at {
+    let extra = engine.open_sales > 0 && counted_end < engine.end_at;
+    if extra {
+        drop(late_lines);
         engine.observer = &mut nobody;
         let mut now = counted_end;
         let end = loop {
@@ -732,22 +760,26 @@ pub fn simulate(
                 reason,
             });
         }
+        let mut last_date = trial.last_date;
+        if let Some(end) = &ended_early {
+            last_date = end.date;
+            end_at = engine.clock.day(last_date)?.first_midnight_at;
+        }
+        engine.record_open_work(end_at)?;
+        engine.trial_end = end_at;
+        late_lines = engine.late_lines(end_at, last_date)?;
     }
-    let mut last_date = trial.last_date;
-    if let Some(end) = &ended_early {
-        last_date = end.date;
-        end_at = engine.clock.day(last_date)?.first_midnight_at;
-    }
-    engine.record_open_work(end_at)?;
-    engine.trial_end = end_at;
-    Ok(Ended {
-        late_lines: engine.late_lines(end_at, last_date)?,
-        waits: engine.waits,
-        orders: engine.orders,
-        end_at,
-        world: engine.world,
-        ended_early,
-    })
+    Ok((
+        Ended {
+            late_lines,
+            waits: engine.waits,
+            orders: engine.orders,
+            end_at,
+            world: engine.world,
+            ended_early,
+        },
+        counted,
+    ))
 }
 
 /// The end of a trial.

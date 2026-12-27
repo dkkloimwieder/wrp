@@ -47,7 +47,11 @@ fn simulate(plant: &Plant, settings: &RunSettings, extra: u32) -> SimulationResu
 fn counted(result: &SimulationResult) -> SimulationResult {
     let mut result = result.clone();
     result.warnings.clear();
+    // A due line's shipment ends its late days and determines which waits
+    // explain them, both on its worst path and in the sums by reason.
     result.charts.lines.clear();
+    result.charts.late_lines.clear();
+    result.charts.late_reasons.clear();
     let trials = result
         .cases
         .iter_mut()
@@ -171,6 +175,18 @@ fn a_line_due_on_the_last_day_ships_in_the_extra_days_with_its_real_date() {
     assert_eq!((late.lines_due, late.lines_late), (1, 1));
     assert_eq!((late.lines_on_time, late.lines_not_shipped), (0, 0));
     assert_eq!(late.max_days_late, Some(3));
+    assert_eq!(counted(&with), counted(&without));
+    assert!(without.charts.late_lines.is_empty());
+    assert!(without.charts.late_reasons.is_empty());
+    assert_eq!(with.charts.late_lines.len(), 1);
+    assert_eq!(with.charts.late_lines[0].line.late_days, 3);
+    let booked: Decimal = with
+        .charts
+        .late_reasons
+        .iter()
+        .map(|row| row.late_days)
+        .sum();
+    assert_eq!(booked, units(3));
     assert_eq!(late.average_days_late, Some(units(3)));
     assert_eq!(late.average_age_not_shipped, None);
     // Days 6, 7 and 8.

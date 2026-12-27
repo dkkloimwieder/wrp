@@ -105,8 +105,14 @@ async fn results(pool: &PgPool, run: Uuid) -> TestResult<BTreeMap<&'static str, 
         "sim_center_week",
         "sim_vendor_result",
     ] {
+        // Live quantities have a fixed scale. Compare demand exactly without trailing zeros.
+        let row = if table == "sim_item_check" {
+            "to_jsonb(t) || jsonb_build_object('daily_demand', trim_scale(t.daily_demand))"
+        } else {
+            "to_jsonb(t)"
+        };
         let rows: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT to_jsonb(t) - '{{sim_run_id,sales_order_number,sales_order_line_number}}'::text[]
+            "SELECT ({row}) - '{{sim_run_id,sales_order_number,sales_order_line_number}}'::text[]
              FROM {table} t WHERE sim_run_id = $1 ORDER BY t::text"
         )))
         .bind(run)
