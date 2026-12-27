@@ -86,7 +86,7 @@ fn items() -> Value {
         "made":{"type":"boolean","description":"Whether the site makes the item. Otherwise it buys it or gets it by transfer."},
         "problems":array(problems()),
         "main_problem":nullable(problems()),
-        "proposals":note(array(proposal), "One entry for each problem except not_enough_data. The present settings come from the catalog of today and from the policy of the run."),
+        "proposals":note(array(proposal), "One entry for each problem except not_enough_data. An item with too_little_stock has no change for too_much_stock. A run from before migration 0034 has no change for too_little_stock and supply_risk. The present settings come from the catalog of today and from the policy of the run."),
         "values":values,"reasons":array(reason)
     }));
     let mut get = operation(

@@ -302,7 +302,7 @@ pub struct CaseStart {
 pub struct ConditionStart {
     /// The factory that all policies share in this condition.
     pub factory: Arc<FactoryData>,
-    /// Average demand of the items. It is empty if no policy has item settings.
+    /// Average demand of the items.
     pub demand: AverageDemand,
 }
 
@@ -313,7 +313,7 @@ pub struct StartData {
     pub settings: RunSettings,
     /// Standard costs, rates and counted days.
     pub basis: CostBasis,
-    /// Facts about the stored items. It is empty if no policy has item settings.
+    /// Facts about the stored items.
     pub context: ItemContext,
     /// Prices and reliability of the vendors.
     pub vendors: Arc<VendorData>,

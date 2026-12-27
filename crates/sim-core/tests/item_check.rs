@@ -29,9 +29,12 @@ fn charts(plant: &Plant, late_days: Option<i64>) -> Charts {
     settings.event_variants.late_purchases = late.into_iter().collect();
     settings.conditions = matrix(&settings.conditions, &settings.event_variants);
     let basis = plant.costs(&settings);
-    run(&plant.start(settings, basis), &NoRunWatch)
-        .unwrap()
-        .charts
+    let demand = plant.demand(&settings);
+    let mut start = plant.start(settings, basis);
+    for condition in &mut start.conditions {
+        condition.demand = demand.clone();
+    }
+    run(&start, &NoRunWatch).unwrap().charts
 }
 
 fn of<'a>(charts: &'a Charts, node: &PoolNodeKey) -> &'a ItemCheckRow {
@@ -114,6 +117,31 @@ fn a_late_delivery_that_delays_a_sale_counts_with_its_waiting_days() {
     assert!(row.waiting_days >= 2 * 6, "{row:?}");
     // The sale waits on days 2 to 8.
     assert_eq!(of(&charts, &a).waiting_days, 2 * 7);
+}
+
+#[test]
+fn late_days_of_a_line_and_of_a_delivery_are_values_at_90_percent() {
+    // The goods come on day 8 and not on day 2. A sale of day 2 is then 5 days late and one of
+    // day 6 is 1 day late.
+    let late = |others: i64| {
+        let mut b = PlantBuilder::new(60);
+        let p = b.item("P");
+        b.catalog.buy(&p, 9);
+        let more = (0..others).map(|n| sale(&format!("other {n}"), &p, 1, 6));
+        let sales = std::iter::once(sale("1", &p, 1, 2)).chain(more);
+        let opening = Opening {
+            purchases: vec![purchase("1", &p, 1 + others, 2)],
+            sales: sales.collect(),
+            ..Opening::default()
+        };
+        let row = of(&charts(&b.build(opening), Some(6)), &p).clone();
+        assert_eq!(row.delivery_days_late_p90, 6);
+        // The need of the ten days.
+        assert_eq!(row.daily_demand, units(1 + others) / units(10));
+        row.late_days_p90
+    };
+    // The value with the number 18 of 20, and the value with the number 17 of 18.
+    assert_eq!((late(9), late(8)), (1, 5));
 }
 
 #[test]

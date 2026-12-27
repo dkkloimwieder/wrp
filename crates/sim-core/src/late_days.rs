@@ -20,8 +20,8 @@ use crate::ids::SupplyKey;
 use crate::input::Case;
 
 /// Days are whole millionths, so no sum has a rounding error.
-const MICROS: u64 = 1_000_000;
-const DAY_S: u64 = 86_400;
+pub(crate) const MICROS: u64 = 1_000_000;
+pub(crate) const DAY_S: u64 = 86_400;
 
 /// Why days are late.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -54,6 +54,10 @@ impl LateReason {
         Self::NoFreeHours,
         Self::StartedTooLate,
     ];
+
+    fn is_goods(self) -> bool {
+        matches!(self, Self::LateDelivery | Self::LateTransfer)
+    }
 }
 
 /// What happened in a step of the path.
@@ -254,6 +258,16 @@ impl LateLine {
         sums
     }
 
+    /// Returns the booked days of items, in millionths: late goods and late starts.
+    pub(crate) fn item_micros(&self) -> impl Iterator<Item = (&PoolNodeKey, u64)> {
+        let steps = self.steps.iter().flat_map(|step| {
+            let goods = step.reasons.iter().filter(|days| days.reason.is_goods());
+            goods.map(|days| (&*step.node, days.micros))
+        });
+        let rest = self.rest.iter();
+        steps.chain(rest.filter_map(|row| Some((&**row.node.as_ref()?, row.days.micros))))
+    }
+
     /// Finds the work center of each operation.
     pub(crate) fn name_work_centers(&mut self, basis: &CostBasis) {
         for step in &mut self.steps {
@@ -266,8 +280,7 @@ impl LateLine {
 
 impl LateStep {
     fn key(&self, reason: LateReason) -> LateKey {
-        let goods = matches!(reason, LateReason::LateDelivery | LateReason::LateTransfer);
-        let node = goods.then_some(&self.node);
+        let node = reason.is_goods().then_some(&self.node);
         LateKey {
             reason,
             item_id: node.map(|node| node.item_id.clone()),
