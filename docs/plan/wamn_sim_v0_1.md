@@ -315,6 +315,38 @@ order quantity = average daily demand * the longer of the order period and 2 * r
 
 **Changed items.** The check, the detail and the command show one row for each policy, condition, setting and group: the items to which the setting can apply, the changed items, and the average before and after. A setting that changes no item gives a warning.
 
+**Single items.** The list `items` of `item_settings` has at most 50 entries. Each entry has the number of an `item` and of a `site`, and the settings of the table with `set` or `percent`, for example `{"item": "D10-P0001", "site": "D10-SITE", "safety_stock_qty": {"set": "10"}}`.
+
+- An entry wins over the group of its item, for each setting alone. The other settings of the item still follow the group.
+- One form of the safety stock in an entry replaces the other form of the group.
+- `order_period_days` of an entry also wins over `combine_days` of the policy. Otherwise it has no effect on most made items.
+- An unknown item, an item without a planning policy and a setting without an effect on the item are a fault of the policy. The message names the item.
+- `vary` cannot change the entries.
+
+### Test of changes
+
+A test starts from a policy of a completed run. It has the same seed, trials, events, conditions and data setup. It can also have only one of the conditions.
+Its first policy is the selected policy without a change. One policy follows for each change, at most 10, and a last policy has all changes together. With one change there is no last policy.
+
+- `settings.test` has the ID of the first run and the changes. A delete of the first run does not delete the test.
+- The result of a policy is its value minus the value of the first policy, first in each trial. The mean, the value at 10 percent and the value at 90 percent follow from these differences. The values are the late days, the lines on time, the average stock value and the holding cost.
+- The late days are the days of all late lines and of all lines not shipped.
+- The holding cost is stock value * percent of one year / 100 * counted days / 365.
+- The answer tells whether the first policy has the results of the first run in each trial. If not, somebody changed the data in between.
+
+**Proposals.** Each problem of an item has one proposed change. The present values are those of the selected policy.
+
+| Problem | Proposed change |
+| --- | --- |
+| Too little stock | safety stock + average daily demand * late days of this item at 90 percent |
+| Supply risk | order early by the days late of its late deliveries at 90 percent |
+| Too much stock | safety stock - untouched stock, not below 0 |
+| Wrong size of the orders | the order period at which the setup cost and the holding cost of half an order are equal, from 1 to 366 days and not above the largest order of the source |
+| Unstable plan | twice the order period. A period of 0 counts as 1. |
+
+- Units of an item with whole units go up to a whole number. The order period is rounded half up.
+- There is no proposal for an item with a reorder point, for a fixed order quantity, for early orders of an item that nobody buys, for less stock without a safety stock, and if the value does not change. Each of these has its own sentence for the user.
+
 ### Choice of the vendor
 
 `vendor_choice` decides which purchase source of an item and site MRP prefers.

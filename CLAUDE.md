@@ -133,6 +133,7 @@ The repository separates planning, database access, and migrations.
   Also add it to the list in `sim-core/src/registry.rs`. That list has the label, the limits and the modes of each setting.
   `DEFAULT_PRIORITY_RULE` in `settings.rs` is the only place for the default priority rule of a new run. `Policy::new` keeps the rule of an old run.
   A new item setting also needs its rule in `sim-core/src/item_settings.rs`. Such a rule changes only the inputs of the planner, never the costs or the factory.
+  Also add it to `ItemEntry` in `settings/items.rs`, the change of a single item. `sim-core/src/proposals.rs` has the proposed changes, and `wamn-sim/src/test_run.rs` starts and reads a test of changes.
   A condition changes the data in `sim-core/src/conditions.rs`: `apply` for the planner and the sales, `factory` for the shop floor. Change both if a setting is real and planned. The costs must keep the stored data.
   Count the schedules of a policy only with `RunSettings::plans`, and its MRP runs with `RunSettings::mrp_runs`. The totals and the progress count schedules. A replan that nobody calculates goes to `Progress::skip_replans`, so that the speed leaves it out.
 - `crates/sim-core/src/charts.rs` records the values of days, sites, sales lines and items for charts, one value for each trial. Never store a statistic over trials there. Only the counted days change these values, also if the factory works on after them.

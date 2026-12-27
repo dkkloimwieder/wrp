@@ -6,10 +6,10 @@ use sim_core::registry::{
     self, DISTRIBUTIONS, EVENTS, Mode, Place, SETTINGS, Setting, ValueType as SettingType,
 };
 use sim_core::result::{TRIAL_VALUES, Unit, ValueInfo, ValueType, WORK_CENTER_VALUES};
-use sim_core::settings::{DEFAULT_PRIORITY_RULE, FaultCode, StartPreset};
-use wamn_sim::{DataProblemCode, MAX_DELETED_RUNS};
+use sim_core::settings::{DEFAULT_PRIORITY_RULE, FaultCode, MAX_ITEM_ENTRIES, StartPreset};
+use wamn_sim::{DataProblemCode, MAX_CHANGES, MAX_DELETED_RUNS};
 
-use super::calls::{JSON, error_schema, operation, response, table_read, write};
+use super::calls::{JSON, error, error_schema, operation, response, table_read, write};
 use super::{TableColumns, array, complete, nullable, object, reference, tables};
 
 const STATUSES: [&str; 4] = ["running", "completed", "failed", "canceled"];
@@ -156,12 +156,39 @@ fn condition() -> Value {
     condition
 }
 
+/// The changes of one item at one site.
+fn item_entry() -> Value {
+    let mut fields = json!({
+        "item":{"type":"string","description":"Number of the item."},
+        "site":{"type":"string","description":"Number of the site."}
+    });
+    for setting in SETTINGS
+        .iter()
+        .filter(|row| row.place == Place::ItemSettings)
+    {
+        fields[setting.key] = nullable(object(change(setting), &[]));
+        fields[setting.key]["description"] = json!(format!("{}. {}", setting.label, setting.help));
+    }
+    object(fields, &["item", "site"])
+}
+
+fn item_settings() -> Value {
+    let mut fields = changes(Place::ItemSettings);
+    let mut items = nullable(array(reference("SimulationItemChange")));
+    items["maxItems"] = json!(MAX_ITEM_ENTRIES);
+    items["description"] = json!(
+        "Own changes of single items. An entry wins over the group of its item, for each setting alone. Its order_period_days also wins over combine_days of the policy. An unknown item and a setting without an effect on the item are an error of the case."
+    );
+    fields["items"] = items;
+    fields
+}
+
 /// The settings of a policy by their path, as the changes of a policy have them.
 fn policy_paths() -> Value {
     let mut paths = policy();
     if let Some(fields) = paths.as_object_mut() {
         fields.remove("item_settings");
-        if let Value::Object(items) = changes(Place::ItemSettings) {
+        if let Value::Object(items) = item_settings() {
             let items = items.into_iter();
             fields.extend(items.map(|(key, value)| (format!("item_settings.{key}"), value)));
         }
@@ -186,7 +213,7 @@ fn policy() -> Value {
         "material_scope":nullable(json!({"type":"string","enum":["operation","order"],"description":"Default operation."})),
         "priority_policy":nullable(json!({"type":"string","enum":["due_date","priority_due_date","critical_ratio","latest_start"],"description":format!("Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default {}.", DEFAULT_PRIORITY_RULE.name())})),
         "forecast_scenario":nullable(json!({"type":"string","description":"Default baseline. Every other scenario needs at least one forecast row."})),
-        "item_settings":with_note(nullable(object(changes(Place::ItemSettings), &[])), "Changes of the stored item settings that only the planner of this policy sees."),
+        "item_settings":with_note(nullable(object(item_settings(), &[])), "Changes of the stored item settings that only the planner of this policy sees."),
         "vendor_choice":nullable(json!({"type":"string","enum":["stored","cheapest","fastest","most_reliable"],"description":"Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored."}))
     })
 }
@@ -419,6 +446,7 @@ fn statistics<T>(infos: &[ValueInfo<T>]) -> Value {
 }
 
 fn schemas(schemas: &mut Value) {
+    schemas["SimulationItemChange"] = item_entry();
     let number = |text: &str| nullable(json!({"type":"string","description":text}));
     schemas["SimulationStatistic"] = json!({
         "description":"One value over all trials. With one trial it has only value. Numbers are decimal strings. A trial without the value does not count. If no trial has it, the numbers are null.",
@@ -504,6 +532,7 @@ fn summary() -> Value {
         "warm_up_days":setting,"days":setting,
         "max_extra_days":{"type":["integer","null"],"description":"Null for a run from before the extra days. Such a run ended with its counted days."},
         "trials":setting,"seed":setting,
+        "first_run_id":{"type":["string","null"],"format":"uuid","description":"The run that this test of changes starts from. Null for every other run. That run can be deleted since then."},
         "orders_from":{"type":"string","enum":["live","generated"],"description":"Source of the orders. live for a run from before this choice."},
         "stock_from":{"type":"string","enum":["live","generated","none"],"description":"Source of the opening stock. live for a run from before this choice."},
         "start_preset":preset_name(),
@@ -906,6 +935,108 @@ fn list() -> Value {
     get
 }
 
+fn test_body() -> Value {
+    let mut items = array(reference("SimulationItemChange"));
+    items["minItems"] = json!(1);
+    items["maxItems"] = json!(MAX_CHANGES);
+    object(
+        json!({
+            "policy":{"type":"integer","minimum":1,"description":"Number of the policy of the first run that the changes start from."},
+            "condition":{"type":["integer","null"],"minimum":1,"description":"Number of the only condition of the test. Omit it for all conditions of the first run."},
+            "items":with_note(items, "The changes. An entry replaces the same settings of an old entry for this item."),
+            "note":{"type":["string","null"]}
+        }),
+        &["policy", "items"],
+    )
+}
+
+fn test_parameter() -> Value {
+    json!([{"in":"path","name":"id","required":true,"schema":{"type":"string","format":"uuid"}}])
+}
+
+fn test_start() -> Value {
+    let mut post = start();
+    post["summary"] = json!("Test changes of single items in a new run.");
+    post["description"] = json!(
+        "Starts a run with the seed, the trials, the events, the conditions and the data setup of a completed run. Policy 1 is the selected policy without a change. One policy follows for each entry, and a last policy has all changes together. With one entry there is no last policy. A fault names the place in the request, for example items[0].order_early_days.set. 404 means an unknown run, and 409 also a first run without results."
+    );
+    post["parameters"] = test_parameter();
+    post["requestBody"]["content"][JSON]["schema"] = test_body();
+    let answer = &mut post["responses"]["202"]["content"][JSON]["schema"];
+    answer["properties"]["first_run_id"] = json!({"type":"string","format":"uuid"});
+    if let Some(required) = answer["required"].as_array_mut() {
+        required.push(json!("first_run_id"));
+    }
+    post["responses"]["404"] = error(404);
+    // Without results of the first run there is no run that prevents the start.
+    let busy = &mut post["responses"]["409"]["content"][JSON]["schema"]["required"];
+    if let Some(required) = busy.as_array_mut() {
+        required.retain(|name| name != "run_id");
+    }
+    post
+}
+
+fn test_check() -> Value {
+    let mut post = check();
+    post["summary"] = json!("Check a test of changes and estimate its time.");
+    post["description"] = json!(
+        "Starts nothing. The body is that of the start of the test. The answer is that of the check of a simulation. An unknown item or a setting without an effect is in error_message of its case. A wrong setting of the request is the answer 422."
+    );
+    post["parameters"] = test_parameter();
+    post["requestBody"]["content"][JSON]["schema"] = test_body();
+    post["responses"]["404"] = error(404);
+    post["responses"]["422"] = response(
+        "Wrong settings of the test.",
+        JSON,
+        error_schema(422, "SimulationError"),
+    );
+    post
+}
+
+fn test_result() -> Value {
+    let number = json!({"type":["string","null"]});
+    let change = |text: &str| {
+        let row = json!({"mean":number,"p10":number,"p90":number});
+        with_note(complete(row), text)
+    };
+    let case = complete(json!({
+        "condition_number":{"type":"integer","minimum":1},
+        "condition":{"type":"string"},
+        "error_message":{"type":["string","null"],"description":"Why there are no values."},
+        "late_days":change("Days of all late lines and of all lines not shipped. Below zero is better."),
+        "lines_on_time":change("Above zero is better."),
+        "stock_value":change("Average value of the usable stock at estimated cost."),
+        "holding_cost":change("Cost of holding this stock in the counted days.")
+    }));
+    let entry = or_null(reference("SimulationItemChange"));
+    let policy = complete(json!({
+        "policy_number":{"type":"integer","minimum":2},
+        "policy":{"type":"string"},
+        "change":with_note(entry, "The change of the policy. Null for all changes together."),
+        "conditions":array(case)
+    }));
+    let mut get = operation(
+        "Read what the changes of a test brought.",
+        complete(json!({
+            "first_run_id":{"type":"string","format":"uuid"},
+            "first_run_exists":{"type":"boolean"},
+            "base_matches_first_run":{"type":["boolean","null"],"description":"Whether policy 1 has the results of the first run. False means that somebody changed the data since then. Null if the first run is deleted or has another engine version."},
+            "holding_cost_pct":{"type":"string"},
+            "policies":array(policy)
+        })),
+        &[400, 404, 409, 422, 500],
+    );
+    let mut parameters = test_parameter();
+    if let Some(list) = parameters.as_array_mut() {
+        list.push(json!({"in":"query","name":"holding_cost_pct","schema":{"type":"string","default":"20"},"description":"Cost of holding stock for one year in percent of its value, from 0 to 1000."}));
+    }
+    get["parameters"] = parameters;
+    get["description"] = json!(
+        "Each value is a policy of the test minus policy 1, first in each trial and then over the trials. 409 means that the test has no results yet. 422 means that the run is no test."
+    );
+    get
+}
+
 fn cancel() -> Value {
     let id = json!({"type":"string","format":"uuid"});
     let mut post = operation("Cancel a simulation.", json!({}), &[400, 404, 500]);
@@ -1115,6 +1246,8 @@ pub(super) fn add(paths: &mut Value, all: &mut Value, types: &TableColumns) {
     paths["/api/simulation"]["get"] = list();
     paths["/api/simulation/{id}"]["get"] = detail();
     paths["/api/simulation/{id}/cancel"]["post"] = cancel();
+    paths["/api/simulation/{id}/test"] = json!({"get":test_result(),"post":test_start()});
+    paths["/api/simulation/{id}/test/check"]["post"] = test_check();
     paths["/api/simulation/delete"]["post"] = delete();
     paths["/api/simulation/data-set"] = json!({"get":list_data_sets(),"post":upload()});
     paths["/api/simulation/data-set/delete"]["post"] = delete_data_sets();
