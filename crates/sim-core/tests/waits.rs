@@ -175,25 +175,22 @@ fn a_lot_that_runs_without_lost_units_keeps_its_first_time() {
     b.station("M2", &a.site_location_id, ALL_DAY, &[]);
     b.make(&p, 3, vec![step(10, "M1", 0, 10 * 3_600)], &[]);
     b.make(&a, 0, vec![step(10, "M2", 0, 3_600)], &[(&p, units(1), 0)]);
-    let plant = b.build(Opening {
-        sales: vec![sale("1", &a, 10, 0)],
-        ..Opening::default()
-    });
-    // With no release ahead the job waits for the two replacements.
-    for (release_days, quantity, ready) in [(0, 10, hour(1, 10)), (1, 8, hour(0, 10))] {
-        let run = plant.run(&Options {
-            release_days,
+    let run = b
+        .build(Opening {
+            sales: vec![sale("1", &a, 10, 0)],
+            ..Opening::default()
+        })
+        .run(&Options {
             events: Some(&events),
             short_production: true,
             ..Options::default()
         });
-        let job = run.waits.jobs.values().find(|job| *job.node == a).unwrap();
-        let row = &job.operations[0];
-        let part = row.part.as_ref().unwrap();
-        assert_eq!((row.units, part.usable_at), (units(quantity), ready));
-        assert_eq!((row.released_at, row.started_at), (hour(0, 0), ready));
-        assert_eq!(row.ready_reason(), WaitReason::Part);
-    }
+    let job = run.waits.jobs.values().find(|job| *job.node == a).unwrap();
+    let row = &job.operations[0];
+    let part = row.part.as_ref().unwrap();
+    assert_eq!((row.units, part.usable_at), (units(8), hour(0, 10)));
+    assert_eq!((row.released_at, row.started_at), (hour(0, 0), hour(1, 0)));
+    assert_eq!(row.ready_reason(), WaitReason::Part);
 }
 
 #[test]

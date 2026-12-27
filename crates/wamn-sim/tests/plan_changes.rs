@@ -275,8 +275,10 @@ async fn row_10_lost_units_give_the_same_orders_as_post_scrap(pool: PgPool) -> T
     ];
     let days = run_with_losses(&pool, &pumps(1), &losses).await?;
     // Each missing motor is planned once. 4 more pumps start for the 3 missing ones.
-    let motors: [&[u32]; 9] = [
+    // The first 75 leave the plan at release, before the first loss.
+    let motors: [&[u32]; 10] = [
         &[75, 75],
+        &[75],
         &[1, 75],
         &[75],
         &[1, 75],

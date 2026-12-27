@@ -361,7 +361,8 @@ fn row_04_a_late_purchase_from_before_the_start_causes_no_second_one() {
             assert_eq!(plan.ordered(&p), units(0), "{name} at {:?}", plan.at);
             // The first date is in the row as soon as another date is expected.
             for row in &plan.input.supplies {
-                let expected = Some(first).filter(|date| Some(*date) < row.fixed_receipt_date);
+                let expected = Some(first)
+                    .filter(|date| Some(*date) < row.revised_eta_date.or(row.fixed_receipt_date));
                 assert_eq!(row.wanted_date, expected, "{name}: {row:?}");
             }
         }
@@ -909,8 +910,8 @@ fn a_job_whose_station_never_opens_again_is_an_error() {
     let text = failure(&plant, 6).unwrap();
     assert!(
         text.contains(
-            "operation op 20 of the work order for 1 of item number A at site number site, planned \
-             for 2026-01-06, needs 1 hour, but station M2 has 0 hours of shifts from 2026-01-08"
+            "operation op 20 of the planned order for 1 of item number A at site number site, planned \
+             for 2026-01-09, needs 1 hour, but station M2 has 0 hours of shifts from 2026-01-08"
         ),
         "{text}"
     );

@@ -44,9 +44,28 @@ fn check_schedule(run: &Run) -> (usize, usize) {
             }
             WorkRef::Job(_) => work,
         };
-        // The first differences explain the later ones.
+        let plan = run.plans.iter().find(|p| p.at == planned.plan_at).unwrap();
+        // A preview without a slot for the last operation cannot become a job.
+        let rows = &planned.schedule.operations;
         let mut expected = Vec::new();
-        for row in &planned.schedule.operations {
+        for row in rows {
+            if let WorkRef::Planned(id) = row.work {
+                let lot = plan.plan.lots.iter().find(|lot| lot.id == id).unwrap();
+                if !rows
+                    .iter()
+                    .any(|op| op.work == row.work && op.operation + 1 == lot.operations)
+                {
+                    if let Some(job) = jobs.get(&(plan.at, id)) {
+                        assert!(
+                            run.log
+                                .created
+                                .iter()
+                                .any(|(at, j)| j == job && *at >= until)
+                        );
+                    }
+                    continue;
+                }
+            }
             if row.start_at < until {
                 expected.push((
                     row.start_at,
