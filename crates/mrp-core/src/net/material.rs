@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 #[derive(Debug)]
 pub(super) struct Parent {
-    key: (PoolNodeKey, NaiveDate, NaiveDate),
+    start: NaiveDate,
     pub scheduled: NaiveDate,
 }
 pub(super) type Parents = BTreeMap<EnabledSupply, Parent>;
@@ -27,16 +27,10 @@ pub(super) fn parents(snapshot: &PlanningSnapshot) -> Parents {
         let (Some(id), Some(scheduled)) = (s.dependent_order(), s.start_date) else {
             continue;
         };
-        let Some(crate::MrpDates { start, due }) = s.mrp_dates else {
+        let Some(crate::MrpDates { start, .. }) = s.mrp_dates else {
             continue;
         };
-        parents.insert(
-            id,
-            Parent {
-                key: (s.node.clone(), due, start),
-                scheduled,
-            },
-        );
+        parents.insert(id, Parent { start, scheduled });
     }
     parents
 }
@@ -52,22 +46,25 @@ fn parent<'a>(row: &PendingDemand<'_>, parents: &'a Parents) -> Option<&'a Paren
 pub(super) fn sort(pool: &mut PoolState<'_>, parents: &Parents) {
     for row in &mut pool.demands {
         if let Some(p) = parent(row, parents) {
-            row.need_date = p.key.2;
+            row.need_date = p.start;
         }
     }
     pool.demands.sort_unstable_by(|a, b| {
+        // Snapshot fixtures can omit the text prefix. Keep the same order
+        // as forecast:, order: and sale: even for an empty key.
         let key = |row: &PendingDemand<'_>| {
-            parent(row, parents).map(|p| {
-                let planned = matches!(row.key, Lineage::Planned(..))
-                    || row.details.as_ref().is_some_and(|d| {
-                        matches!(d.enables_supply, Some(EnabledSupply::PlannedOrder(_)))
-                    });
-                (&p.key, planned)
-            })
+            let prefix = match row.details.as_ref().map(|d| &d.demand) {
+                Some(crate::DemandRef::Forecast(_)) => 0,
+                Some(
+                    crate::DemandRef::SalesOrderLine(_)
+                    | crate::DemandRef::SalesOrderLineRelease(_),
+                ) => 2,
+                _ => 1,
+            };
+            (row.need_date, row.priority.1, prefix)
         };
-        (a.need_date, key(a))
-            .cmp(&(b.need_date, key(b)))
-            .then_with(|| a.key.below_order().cmp(&b.key.below_order()))
+        key(a)
+            .cmp(&key(b))
             .then_with(|| a.key.compare(&b.key))
             .then_with(|| a.ties().cmp(&b.ties()))
     });
@@ -102,18 +99,24 @@ fn peg(
                 .insert(EnabledSupply::PlannedOrder(*lot));
         }
     }
-    if let SupplyRef::External {
-        supply_type: crate::SupplyType::FirmPlannedOrder,
-        id,
-    } = key
-    {
-        plan.kept_firm_orders.insert(id.clone());
+    if matches!(
+        key,
+        SupplyRef::External {
+            supply_type: crate::SupplyType::FirmPlannedOrder,
+            ..
+        }
+    ) {
+        let row = &plan.result.requirements[id.slot() - plan.completed.len()];
+        if row.enables_supply.is_some() {
+            plan.firm_needs.insert(id, row.need_date);
+        }
     }
     pool.rework.record(id, key);
     Ok(())
 }
 
 mod by_day;
+pub(super) use by_day::Peak;
 
 // Peg restricted receipts before ordinary netting. Only the retained
 // inputs they reach can use them, so no other need loses these units.
@@ -175,6 +178,7 @@ fn daily(
         }
         let day = input.days.entry(date).or_default();
         day.need = add(day.need, q)?;
+        day.members += usize::from(!q.is_zero());
         if let Some(job) = pool.rework.inputs.get(&r.id) {
             let total = jobs.entry(job).or_insert(Decimal::ZERO);
             *total = add(*total, q)?;
@@ -266,7 +270,7 @@ pub(super) fn run(
                 probe.safety = safety;
             }
             probe.tolerance = tolerance;
-            probe.run(arrival, |_, _| true, |_, _, q, _| Ok(vec![q]))?;
+            probe.run(arrival, |_, _| true, |peaks, _, _| Ok(vec![peaks[0].units]))?;
             pool.running_cutoff = probe.cutoff;
         }
         restricted(plan, pool)?;
@@ -279,6 +283,11 @@ pub(super) fn run(
                 routes.group_days()
             };
 
+            let anchor = if policy.lot_sizing_rule == LotSizingRule::Poq {
+                CombineStart::FirstNeed
+            } else {
+                anchor
+            };
             let mut input = daily(plan, pool, false, days, anchor)?;
             input.safety = safety;
             input.tolerance = tolerance;
@@ -290,9 +299,9 @@ pub(super) fn run(
             let lots = input.run(
                 arrival,
                 |a, b| routes.common_source(a, b),
-                |a, b, q, t| {
+                |peaks, members, t| {
                     let i = plan.result.planned_orders.len();
-                    routes.group_lots(plan, pool, node, a..=b, q, t)?;
+                    routes.group_lots(plan, pool, node, peaks, members, t)?;
                     Ok(plan.result.planned_orders[i..]
                         .iter()
                         .map(|o| o.quantity)
@@ -316,11 +325,7 @@ pub(super) fn run(
             plan.parents.insert(
                 EnabledSupply::PlannedOrder(order.id),
                 Parent {
-                    key: (
-                        node.clone(),
-                        order.mrp_due_date.unwrap_or(plan.snapshot_date),
-                        order.mrp_start_date.unwrap_or(order.release_date),
-                    ),
+                    start: order.mrp_start_date.unwrap_or(order.release_date),
                     scheduled: order.release_date,
                 },
             );
@@ -353,6 +358,7 @@ fn assign(plan: &mut PlanState<'_>, pool: &mut PoolState<'_>) -> Result<(), Plan
             date,
             matches!(k, SupplyRef::Planned(_)),
             s.last_usable_date.unwrap_or(NaiveDate::MAX),
+            s.expected_date(),
             s.durable_key,
             k.clone(),
         )

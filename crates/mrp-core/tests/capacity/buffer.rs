@@ -266,6 +266,15 @@ fn each_lot_of_a_split_uses_its_own_buffer() {
     assert!(zero.actions.is_empty());
     cap(&mut s).capacity_buffer_days = 1;
     let r = plan(&s).unwrap();
+    assert!(
+        r.planned_orders
+            .iter()
+            .all(|o| o.mrp_due_date == Some(day(4)))
+    );
+    assert_eq!(
+        r.peggings.iter().map(|p| p.pegged_qty).sum::<Decimal>(),
+        64.into()
+    );
     // The first lot keeps one day of buffer. Only one of the four days is left for the
     // second lot, which would fit without the buffer.
     assert_dates(&r, &[(1, 1, 7), (1, 1, 4)]);
@@ -355,9 +364,10 @@ fn review_poq_buffers_a_later_sale_in_the_window() {
     assert_eq!(covered.planned_orders[0].quantity, Decimal::from(8));
     assert_eq!(covered.planned_orders[0].release_date, day(4));
 
-    // Step A sizes the whole window before hours move the lot.
+    // The full window misses the sale's attainable date. Once shortened,
+    // the first lot covers only the existing job and loses its buffer.
     s.demands[1].quantity = 96.into();
-    let full = plan(&s).unwrap();
-    assert_eq!(full.planned_orders[0].quantity, Decimal::from(104));
-    assert_eq!(full.planned_orders[0].release_date, day(0));
+    let shortened = plan(&s).unwrap();
+    assert_eq!(shortened.planned_orders[0].quantity, Decimal::from(8));
+    assert_eq!(shortened.planned_orders[0].release_date, day(4));
 }

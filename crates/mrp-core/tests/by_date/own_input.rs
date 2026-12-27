@@ -95,7 +95,25 @@ fn no_job_of_a_random_plant_covers_its_own_input() {
         ];
         let features = Features(sets[usize::try_from(seed % 8).unwrap()]);
         let mut s = with_rework(seed, with_orders(seed, plant(seed, features)));
-        for mode in ["hours", "no hours"] {
+        for mode in ["hours", "early goods", "no hours"] {
+            if mode == "early goods" {
+                let mut seen = std::collections::BTreeSet::new();
+                for lot in plan(&s).unwrap().planned_orders {
+                    if lot.mrp_due_date <= Some(s.snapshot_date) || !seen.insert(lot.node.clone()) {
+                        continue;
+                    }
+                    if let Some(row) = s.opening_stock.iter_mut().find(|row| row.node == lot.node) {
+                        row.free_qty += lot.quantity;
+                    } else {
+                        s.opening_stock.push(mrp_core::OpeningStock {
+                            node: lot.node,
+                            free_qty: lot.quantity,
+                            expiring: Default::default(),
+                            hard_inventory: Default::default(),
+                        });
+                    }
+                }
+            }
             if mode == "no hours" {
                 s.capacity = None;
             }

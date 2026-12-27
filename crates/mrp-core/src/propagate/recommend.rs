@@ -24,8 +24,8 @@ struct PoolDemand {
 /// Open orders that netting leaves for the advice.
 pub(super) struct Receipts<'a> {
     pub(super) unassigned: &'a [net::UnassignedReceipt<'a>],
-    /// Firm orders that are late only because hours moved their need.
-    pub(super) kept_firm_orders: &'a BTreeSet<ExtKey>,
+    /// Material dates of component needs assigned to firm receipts.
+    pub(super) firm_needs: &'a BTreeMap<crate::ReqId, NaiveDate>,
 }
 
 /// Assess unused balances and the earliest assigned need from the same final pegs.
@@ -115,7 +115,13 @@ pub(super) fn run(
                 Projected::On(available),
             ) = (peg.supply(), projected)
             {
-                if *supply_type == SupplyType::TransferInTransit {
+                let firm = *supply_type == SupplyType::FirmPlannedOrder;
+                let moved = firm
+                    && receipts
+                        .firm_needs
+                        .get(&crate::ReqId::from_slot(position))
+                        .is_some_and(|date| row.need_date < *date && available <= *date);
+                if *supply_type == SupplyType::TransferInTransit || (firm && !moved) {
                     if available > row.need_date {
                         result.actions.push(ActionMessage {
                             node: (*row.node).clone(),
@@ -126,8 +132,9 @@ pub(super) fn run(
                             scheduled_qty: Some(peg.pegged_qty),
                             suggested_qty: None,
                             reason: format!(
-                                "The transfer arrives on {available}, {} days late.",
-                                (available - row.need_date).num_days()
+                                "The {kind} arrives on {available}, {} days late.",
+                                (available - row.need_date).num_days(),
+                                kind = if firm { "firm order" } else { "transfer" }
                             ),
                         });
                     }
@@ -164,7 +171,6 @@ pub(super) fn run(
             &sources,
             calendars,
             earliest,
-            receipts.kept_firm_orders,
             &mut margins,
             &mut pools,
             &mut result.actions,
@@ -260,7 +266,6 @@ fn reschedule(
     sources: &ReceiptSources<'_>,
     calendars: &CalendarIndex<'_>,
     earliest: BTreeMap<(SupplyType, &ExtKey), (NaiveDate, NaiveDate, Decimal)>,
-    kept_firm_orders: &BTreeSet<ExtKey>,
     margins: &mut BTreeMap<&PoolNodeKey, Margin>,
     pools: &mut BTreeMap<&PoolNodeKey, PoolDemand>,
     actions: &mut Vec<ActionMessage>,
@@ -274,11 +279,6 @@ fn reschedule(
     let mut receipts: Vec<_> = snapshot.supplies.iter().collect();
     receipts.sort_unstable_by_key(|s| (&s.durable_key, s.supply_type, &s.id));
     for receipt in receipts {
-        // Firm planned orders are frozen. Only the undispatched leg of a transfer can move.
-        // If a firm order is late only because of hours, MRP plans no other order for its
-        // need, so it gets the message too.
-        let kept = receipt.supply_type == SupplyType::FirmPlannedOrder
-            && kept_firm_orders.contains(&receipt.id);
         let Some(&(need, available, reserved)) = earliest.get(&(receipt.supply_type, &receipt.id))
         else {
             continue;
@@ -287,7 +287,7 @@ fn reschedule(
             due > need && (due - need).num_days() <= i64::from(snapshot.open_order_tolerance_days)
         });
         if available == need
-            || (receipt_route(receipt.supply_type).is_none() && !kept && available <= need)
+            || (receipt.supply_type == SupplyType::FirmPlannedOrder && available <= need)
         {
             continue;
         }
@@ -366,7 +366,7 @@ fn reschedule(
             suggested_qty: None,
             reason: if available > need {
                 let days = (available - need).num_days();
-                format!("The order is {days} days late for the need on {need}. Receive by {suggested}.")
+                format!("The order for {} is {days} days late for the need on {need}. Receive by {suggested}.", node.item_id.0)
             } else {
                 format!("The earliest assigned need is on {need}. Receive by {suggested} to allow for goods processing.")
             },

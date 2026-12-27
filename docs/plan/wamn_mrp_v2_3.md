@@ -1107,17 +1107,36 @@ Keep each order on its MRP date in the balance. Apply this rule to sales,
 parts and refills, including shortages inside a group.
 Report `reschedule_in` only when arrival is after the need. Inside the
 tolerance, report a late arrival even within the dampener.
+For a late firm order report lateness on the need. Recommend an earlier
+receipt only if hours brought its component need forward and the order
+would have covered the original date. Never recommend moving a firm order out.
 
-Group shortages that share a source within the window. With `combine_start`
+Keep overdue dates separate, including for POQ. For POQ start the period
+at the first uncovered need. Compare each source at that date with the
+quantity through its last valid need in the period. If a later need can
+be met sooner on its own, shorten the late group before that need.
+Check the resized lots against the retained deadlines, including the first.
+If necessary compare sources again for the first need alone. Keep the
+total limit above. After 10,000 lots, separate needs on one day can start
+another split. A single need still has the 10,000-lot limit.
+
+For `combine_days`, group shortages that share a source. With `combine_start`
 set to `fixed` (the default), count windows from Monday 1970-01-05.
 With `first_need`, start at the first uncovered need.
 
-**Step B.** Use all stock first, including soft and hard safety stock.
+**Step B.** Take needs by MRP date. On a tie, components of a pure
+planned safety refill follow regular needs. Within each rank compare
+business keys including the component path. Forecasts precede orders,
+which precede sales. Numeric priority does not decide. A planned key
+uses `order:planned:` and the lot sequence padded to 20 digits.
+
+Use all stock first, including soft and hard safety stock.
 Only hard allocations reserve units. Soft links explain which needs use
 the supply. Units left after needs cover safety stock before any excess.
 A refill keeps its trigger and quantity even if a need uses it. Only hard
 policy reports a separate safety stock shortfall and recovery. Assign real orders and new lots together in
-`mrp_due_date` order. Real orders win ties. This date says which demand the
+`mrp_due_date` order. Real orders win ties. Among lots tied on the MRP date,
+use the earliest usable receipt first. This date order says which demand the
 order covers. It stays fixed when the schedule moves. Use `mrp_start_date`
 for the material needs of the order.
 

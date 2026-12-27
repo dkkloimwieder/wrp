@@ -242,6 +242,60 @@ fn check_consecutive(seed: u64, wc: &WorkCenterCapacity, rows: &[&mrp_core::Plan
     );
 }
 
+// These plants have only free stock, purchases and planned work.
+// Check the balance immediately before this split on its material date.
+#[expect(clippy::unwrap_used, reason = "the fixture rows exist")]
+fn restores_floor(s: &PlanningSnapshot, r: &PlanningResult, lot: &mrp_core::PlannedOrder) -> bool {
+    let due = lot.mrp_due_date.unwrap();
+    let node = &lot.node;
+    let policy = s
+        .policies
+        .iter()
+        .find(|p| p.item_id == node.item_id && p.site_location_id == node.site_location_id)
+        .unwrap();
+    let stock: Decimal = s
+        .opening_stock
+        .iter()
+        .filter(|b| &b.node == node)
+        .map(|b| b.free_qty)
+        .sum();
+    let purchases: Decimal = s
+        .supplies
+        .iter()
+        .filter(|p| &p.node == node && p.available_date.is_some_and(|d| d <= due))
+        .map(|p| p.remaining_qty)
+        .sum();
+    let prior: Decimal = r
+        .planned_orders
+        .iter()
+        .filter(|o| &o.node == node && o.id < lot.id && o.mrp_due_date <= Some(due))
+        .map(|o| o.quantity)
+        .sum();
+    let used: Decimal = r
+        .requirements
+        .iter()
+        .filter(|row| {
+            let date = match row.enables_supply {
+                Some(mrp_core::EnabledSupply::PlannedOrder(id)) => r
+                    .planned_orders
+                    .iter()
+                    .find(|o| o.id == id)
+                    .unwrap()
+                    .mrp_start_date
+                    .unwrap(),
+                _ => row.need_date,
+            };
+            &row.node == node && date <= due
+        })
+        .map(|r| r.required_qty)
+        .sum();
+    let balance = stock + purchases + prior - used;
+    due < lot.available_date
+        && policy.safety_stock_qty > Decimal::ZERO
+        && balance < policy.safety_stock_qty
+        && balance + lot.quantity > Decimal::ZERO
+}
+
 #[test]
 fn capacity_12_random_load_and_sequence() {
     let mut full = 0;
@@ -311,17 +365,10 @@ fn capacity_12_random_load_and_sequence() {
                 && o.bom_revision_id.is_some()
                 && o.trigger_type == mrp_core::TriggerType::MrpShortage
             {
-                // A sale can use a lot after the day it had to restore safety stock.
-                let restores_stock = s.policies.iter().any(|row| {
-                    row.item_id == o.node.item_id
-                        && row.site_location_id == o.node.site_location_id
-                        && !row.safety_stock_qty.is_zero()
-                }) && o.mrp_due_date.is_some_and(|due| due < o.available_date);
                 let on_time = o.available_date <= *need;
-                assert!(
-                    booked == on_time || restores_stock && !booked,
-                    "seed {seed}, {o:?}"
-                );
+                if booked != on_time {
+                    assert!(!booked && restores_floor(&s, &r, o), "seed {seed}, {o:?}");
+                }
             }
             if let Some(rev) = o.bom_revision_id.as_ref().filter(|_| booked) {
                 let mut prev = o.release_date;

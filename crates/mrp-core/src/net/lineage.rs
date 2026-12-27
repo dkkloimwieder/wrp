@@ -74,22 +74,6 @@ impl<'a> Lineage<'a> {
         }
     }
 
-    /// Returns the BOM lines from the planned order to its part, without the order.
-    pub(super) fn below_order(&self) -> std::borrow::Cow<'_, str> {
-        match self {
-            Self::Text(key) => key.find('\0').map_or("", |at| &key[at..]).into(),
-            Self::Planned(_, None) => "".into(),
-            Self::Planned(_, Some(line)) => {
-                let key = if line.durable_key.is_empty() {
-                    &line.bom_operation_line_id.0
-                } else {
-                    &line.durable_key
-                };
-                format!("\0component:{key}").into()
-            }
-        }
-    }
-
     pub(crate) fn compare(&self, other: &Self) -> Ordering {
         match (self, other) {
             // Fixed-width IDs sort numerically. Nonempty suffixes all

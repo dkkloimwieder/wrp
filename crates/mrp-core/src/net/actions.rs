@@ -280,12 +280,16 @@ mod tests {
         assert_eq!(result.peggings[0].supply, last);
         assert_eq!(result.peggings[0].pegged_qty, Decimal::TWO);
         assert_eq!(result.actions.len(), 2, "{:?}", result.actions);
-        assert_eq!(
-            result.actions[0].action_type,
-            ActionType::ExcessWithinHorizon
+        assert_message(
+            &result.actions[0],
+            &item,
+            ActionType::ExcessWithinHorizon,
+            ActionTarget::PurchaseOrderLine(id(last)),
+            1,
+            180,
+            None,
         );
         assert_eq!(result.actions[1].action_type, ActionType::RescheduleIn);
-        assert_eq!(result.actions[0].scheduled_qty, Some(Decimal::ONE));
         Ok(())
     }
 
@@ -373,11 +377,17 @@ mod tests {
             ),
         ];
         assert_eq!(result.actions.len(), expected.len(), "{:?}", result.actions);
-        for (a, (kind, target, units)) in result.actions.iter().zip(expected) {
-            assert_eq!(
-                (a.action_type, &a.target, a.scheduled_qty),
-                (kind, &target, Some(Decimal::from(units)))
-            );
+        let dates = [
+            (Some(-3), Some(0)),
+            (None, None),
+            (None, None),
+            (Some(50), Some(2)),
+            (Some(30), Some(2)),
+        ];
+        for ((a, (kind, target, units)), (date, suggested)) in
+            result.actions.iter().zip(expected).zip(dates)
+        {
+            assert_message(a, &item, kind, target, units, date, suggested);
         }
         snapshot.supplies.reverse();
         assert_eq!(plan(&snapshot)?, result);

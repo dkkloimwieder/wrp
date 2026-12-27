@@ -51,7 +51,7 @@ struct PlanState<'a> {
     #[cfg(feature = "test-util")]
     trace: Option<(PoolNodeKey, &'a mut String)>,
     retained_orders: BTreeSet<EnabledSupply>,
-    kept_firm_orders: BTreeSet<ExtKey>,
+    firm_needs: BTreeMap<ReqId, NaiveDate>,
     // Owned requirements, orders and pegs live only for the active pool.
     result: PlanningResult,
     // Places of the active pool's orders, and the business keys of its requirements.
@@ -149,8 +149,8 @@ pub(crate) struct ProjectionInputs<'a> {
     pub(crate) receipts: Vec<UnassignedReceipt<'a>>,
     pub(crate) requirement_keys: Pages<Lineage<'a>>,
     pub(crate) safety_floors: Vec<SafetyFloor>,
-    /// Firm orders that cover a need too late, because only hours moved this need.
-    pub(crate) kept_firm_orders: BTreeSet<ExtKey>,
+    /// Material dates of component needs assigned to firm receipts.
+    pub(crate) firm_needs: BTreeMap<ReqId, NaiveDate>,
     /// Hours of existing orders, only with capacity.
     pub(crate) existing: Option<Bookings>,
     /// One row for each planned lot.
@@ -456,7 +456,7 @@ fn net_pools<'a>(
         ProjectionInputs {
             requirement_keys: plan.requirement_keys,
             safety_floors,
-            kept_firm_orders: plan.kept_firm_orders,
+            firm_needs: plan.firm_needs,
             receipts,
             existing: plan.existing,
             lots: plan.lots,
@@ -500,7 +500,7 @@ impl<'a> PlanState<'a> {
             #[cfg(feature = "test-util")]
             trace: None,
             retained_orders,
-            kept_firm_orders: BTreeSet::new(),
+            firm_needs: BTreeMap::new(),
             places: Vec::new(),
             keys: Vec::new(),
             lots: Vec::new(),

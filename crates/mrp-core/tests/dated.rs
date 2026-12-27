@@ -365,3 +365,101 @@ fn an_on_time_purchase_with_a_later_mrp_date_needs_no_advice() -> Result<(), Pla
     assert!(result.actions.is_empty());
     Ok(())
 }
+
+#[test]
+fn a_job_only_orders_the_missing_units_after_scrap() -> Result<(), PlanError> {
+    for (need, stock, receipts, missing) in [
+        (8, 0, &[][..], 8),
+        (8, 0, &[5], 3),
+        (69, 48, &[17], 4),
+        (69, 48, &[8, 9], 4),
+    ] {
+        let mut b = SnapshotBuilder::default();
+        let part = b.item("part");
+        let pump = b.item("pump");
+        b.buy(&part, 1);
+        b.buy(&pump, 1);
+        b.sale(&pump, 1, 10);
+        let job = b.work_order(&pump, 1, 4, 5, Some(1));
+        b.work_order_input(&job, &part, need, 4);
+        if stock > 0 {
+            b.free_stock(&part, stock);
+        }
+        for &q in receipts {
+            b.po(&part, q, 9);
+        }
+        b.undated_po(&part, 8);
+        let result = plan(&b.build())?;
+        assert_eq!(result.planned_orders.len(), 1);
+        assert_eq!(result.planned_orders[0].quantity, Decimal::from(missing));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_firm_job_keeps_its_purchase_after_the_need_day() -> Result<(), PlanError> {
+    use mrp_core::{ActionType, OrderType};
+    let mut b = SnapshotBuilder::default();
+    let pump = b.item("pump");
+    let part = b.item("part");
+    b.buy(&pump, 1);
+    b.buy(&part, 1);
+    b.sale(&pump, 8, 10);
+    let job = b.firm_planned_order(&pump, 8, 5, OrderType::Work);
+    let input = b.firm_planned_order_line(&job, &part, 8, 4);
+    let po = b.po(&part, 8, 9);
+    let mut s = b.build();
+    s.supplies[0].start_date = Some(day(4));
+    for today in [1, 3, 5, 6] {
+        s.snapshot_date = day(today);
+        let r = plan(&s)?;
+        assert!(r.planned_orders.is_empty());
+        let Some(need) = r.requirement(&input) else {
+            unreachable!("firm input missing")
+        };
+        assert_eq!(
+            r.pegs(need.id).map(|p| &p.supply).collect::<Vec<_>>(),
+            [&po]
+        );
+        assert_eq!(r.actions_by_type(ActionType::RescheduleIn).count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_firm_purchase_only_moves_for_a_component_brought_forward_by_hours() -> Result<(), PlanError> {
+    use mrp_core::{ActionType, OrderType};
+    let mut b = SnapshotBuilder::default();
+    let pump = b.item("pump");
+    let part = b.item("part");
+    b.buy(&pump, 1);
+    b.buy(&part, 1);
+    b.sale(&pump, 8, 10);
+    let job = b.work_order(&pump, 8, 4, 5, Some(1));
+    b.work_order_input(&job, &part, 8, 4);
+    b.firm_planned_order(&part, 8, 7, OrderType::Purchase);
+    b.po(&part, 8, 9);
+    b.sale(&part, 8, 9);
+    let mut s = b.build();
+    for (start, messages) in [(4, 0), (8, 1)] {
+        s.supplies[0].mrp_dates = Some(MrpDates {
+            start: day(start),
+            due: day(9),
+        });
+        let r = plan(&s)?;
+        assert!(r.planned_orders.is_empty());
+        let moves: Vec<_> = r.actions_by_type(ActionType::RescheduleIn).collect();
+        assert_eq!(moves.len(), messages);
+        for m in moves {
+            assert_eq!(
+                m.target,
+                mrp_core::ActionTarget::FirmPlannedOrder(s.supplies[1].id.clone())
+            );
+            assert_eq!(
+                (m.scheduled_date, m.suggested_date),
+                (Some(day(7)), Some(day(4)))
+            );
+        }
+    }
+    Ok(())
+}

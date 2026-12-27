@@ -416,12 +416,13 @@ fn row_153_poq_purchases_cover_the_floor_and_sale_on_the_next_run() -> Result<()
 }
 
 #[test]
-fn row_154_poq_compares_sources_for_the_whole_window() -> Result<(), PlanError> {
+fn row_154_poq_compares_sources_again_when_the_window_misses_the_first_cutoff()
+-> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("pump");
     let bom = b.bom(&item);
-    b.make(&item, &bom, 1);
-    let buy = b.buy(&item, 3);
+    let make = b.make(&item, &bom, 1);
+    b.buy(&item, 3);
     b.sale(&item, 2, 1);
     b.sale(&item, 4, 4);
     let mut s = b.build();
@@ -430,13 +431,12 @@ fn row_154_poq_compares_sources_for_the_whole_window() -> Result<(), PlanError> 
     s.sources[0].lead_time_fixed_days = Some(0.into());
     s.sources[0].lead_time_per_unit_days = Some(1.into());
 
-    // Buying six on D3 is faster than making six.
+    // Buying six wins the window on D3, but making just two meets the D2 cutoff.
     let orders = plan(&s)?.planned_orders;
-    assert_eq!(orders.len(), 1);
-    assert_eq!(orders[0].item_source_id, buy);
+    assert_eq!(orders[0].item_source_id, make);
     assert_eq!(
         (orders[0].quantity, orders[0].available_date),
-        (6.into(), day(3))
+        (2.into(), day(2))
     );
     Ok(())
 }
@@ -490,7 +490,7 @@ fn period_choice_times_each_sources_lot_at_the_first_need() -> Result<(), PlanEr
     let item = b.item("pump");
     let bom = b.bom(&item);
     let make = b.make(&item, &bom, 1);
-    b.buy(&item, 2);
+    let buy = b.buy(&item, 2);
     b.sale(&item, 2, 5);
     b.sale(&item, 4, 7);
     let mut s = b.build();
@@ -500,10 +500,10 @@ fn period_choice_times_each_sources_lot_at_the_first_need() -> Result<(), PlanEr
     s.sources[0].lead_time_per_unit_days = Some(1.into());
     s.sources[1].priority = 2;
     s.sources[1].expiration_date = Some(day(5));
-    // The fixed boundary separates the needs. Both make lots are on time.
+    // Making six would be late for day five. The purchase can only cover the first need.
     let orders = plan(&s)?.planned_orders;
     assert_eq!(orders.len(), 2);
-    assert_eq!(orders[0].item_source_id, make);
+    assert_eq!(orders[0].item_source_id, buy);
     assert_eq!(orders[0].quantity, 2.into());
     assert_eq!(orders[1].item_source_id, make);
     assert_eq!(orders[1].quantity, 4.into());
@@ -531,9 +531,11 @@ fn period_keeps_later_needs_while_the_chosen_source_is_valid() -> Result<(), Pla
 
     s.demands[1].need_date = day(13);
     let orders = plan(&s)?.planned_orders;
-    assert_eq!(orders.len(), 1);
-    assert_eq!(orders[0].item_source_id, backup);
-    assert_eq!(orders[0].quantity, 5.into());
+    assert_eq!(orders.len(), 2);
+    assert_eq!(orders[0].item_source_id, preferred);
+    assert_eq!(orders[0].quantity, 2.into());
+    assert_eq!(orders[1].item_source_id, backup);
+    assert_eq!(orders[1].quantity, 3.into());
 
     // The backup keeps day eleven even though the preferred source could now deliver.
     s.demands[1].need_date = day(11);
@@ -619,11 +621,10 @@ fn row_138_poq_keeps_later_needs_through_the_cutoff() -> Result<(), PlanError> {
         assert_eq!(orders[0].available_date, available);
     }
 
-    // A later receipt does not shorten the group.
+    // One day past the D12 cutoff, only D9 still joins the D8 lot.
     s.sources[0].lead_time_days = 13;
     let orders = plan(&s)?.planned_orders;
-    assert_eq!(orders.len(), 1);
-    assert_eq!(orders[0].quantity, 6.into());
+    assert_eq!(orders[0].quantity, 3.into());
     Ok(())
 }
 
@@ -654,7 +655,8 @@ fn row_140_poq_keeps_both_splits_on_time_for_the_first_need() -> Result<(), Plan
 }
 
 #[test]
-fn row_146_poq_splits_the_full_window_before_placing_the_lots() -> Result<(), PlanError> {
+fn row_146_shortened_poq_window_falls_back_when_the_resized_lot_misses_a_cutoff()
+-> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("pump");
     let bom = b.bom(&item);
@@ -674,7 +676,7 @@ fn row_146_poq_splits_the_full_window_before_placing_the_lots() -> Result<(), Pl
     s.sources[0].max_order_qty = Some(10.into());
     s.sources[1].effective_date = Some(day(3));
 
-    // Only the make source can cover all three days.
+    // Dropping D3 would turn two sixes into a single ten, past D2's D6 cutoff.
     let result = plan(&s)?;
     let lots: Vec<_> = result
         .planned_orders
@@ -695,18 +697,20 @@ fn row_146_poq_splits_the_full_window_before_placing_the_lots() -> Result<(), Pl
 }
 
 #[test]
-fn row_147_poq_splits_ten_into_two_sixes() -> Result<(), PlanError> {
-    // The minimum lot size is six.
-    check_poq_splits(2)
+fn row_147_shortened_poq_window_checks_the_first_need_after_merging_splits() -> Result<(), PlanError>
+{
+    // Removing D3 changes two lots of 6 to one of 9.
+    check_first_need_cutoff(2)
 }
 
 #[test]
-fn row_147_poq_orders_nine_in_one_lot() -> Result<(), PlanError> {
-    // Nine is a multiple of three.
-    check_poq_splits(1)
+fn row_147_shortened_poq_window_checks_the_first_need_with_unchanged_lots() -> Result<(), PlanError>
+{
+    // Removing D3 leaves a lot of 9 because the order multiple is 3.
+    check_first_need_cutoff(1)
 }
 
-fn check_poq_splits(third_qty: i32) -> Result<(), PlanError> {
+fn check_first_need_cutoff(third_qty: i32) -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("pump");
     let bom = b.bom(&item);
@@ -727,7 +731,7 @@ fn check_poq_splits(third_qty: i32) -> Result<(), PlanError> {
     s.sources[0].order_multiple = Some(3.into());
     s.sources[1].effective_date = Some(day(3));
 
-    // Make the whole group, even if the first need is late.
+    // A lot of 9 meets the second need's D9 cutoff but misses the first one's D6 cutoff.
     let orders = plan(&s)?.planned_orders;
     let lots: Vec<_> = orders
         .iter()
@@ -735,11 +739,7 @@ fn check_poq_splits(third_qty: i32) -> Result<(), PlanError> {
         .collect();
     assert_eq!(
         lots,
-        if third_qty == 1 {
-            vec![(&make, 9.into(), day(9))]
-        } else {
-            vec![(&make, 6.into(), day(6)); 2]
-        }
+        [(&make, 6.into(), day(6)), (&make, 6.into(), day(6)),]
     );
     Ok(())
 }

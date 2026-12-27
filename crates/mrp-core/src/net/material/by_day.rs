@@ -6,6 +6,7 @@ mod tests;
 #[derive(Default, Clone, Copy)]
 pub(super) struct Day {
     pub need: Decimal,
+    pub members: usize,
     pub supply: Decimal,
     pub open: Decimal,
     expired: Decimal,
@@ -24,6 +25,16 @@ pub(super) struct Input {
     pub rework: Decimal,
     pub cutoff: Option<NaiveDate>,
     pub trace: Option<String>,
+}
+
+/// An increase in the cumulative shortage within one grouping window.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::net) struct Peak {
+    pub date: NaiveDate,
+    /// Target after late receipts and the limit on new units.
+    pub units: Decimal,
+    /// Gap before those reductions, used to trial the first receipt.
+    pub gap: Decimal,
 }
 
 #[derive(Debug)]
@@ -121,11 +132,11 @@ impl Input {
     }
 
     fn together(&self, a: NaiveDate, b: NaiveDate) -> bool {
-        if self.window == 0 {
+        if self.window == 0 || a < self.today {
             return false;
         }
         match self.anchor {
-            CombineStart::FirstNeed => a >= self.today && (b - a).num_days() < self.window,
+            CombineStart::FirstNeed => (b - a).num_days() < self.window,
             CombineStart::Fixed => {
                 let block = |d: NaiveDate| {
                     ((d - chrono::DateTime::UNIX_EPOCH.date_naive()).num_days() - 4)
@@ -140,12 +151,7 @@ impl Input {
         &mut self,
         arrival: impl Fn(NaiveDate, Decimal, TriggerType) -> Option<NaiveDate>,
         common: impl Fn(NaiveDate, NaiveDate) -> bool,
-        mut size: impl FnMut(
-            NaiveDate,
-            NaiveDate,
-            Decimal,
-            TriggerType,
-        ) -> Result<Vec<Decimal>, PlanError>,
+        mut size: impl FnMut(&[Peak], usize, TriggerType) -> Result<Vec<Decimal>, PlanError>,
     ) -> Result<Vec<Lot>, PlanError> {
         let (mut balance, mut allowed) = self.prepare()?;
         let mut cutoff = self.cutoff;
@@ -175,7 +181,11 @@ impl Input {
                     continue;
                 }
                 let mut trigger = self.trigger(balance);
-                let mut peaks = vec![(date, short)];
+                let mut peaks = vec![Peak {
+                    date,
+                    units: short,
+                    gap: -balance,
+                }];
                 let mut future = balance;
                 if !floor {
                     use std::ops::Bound::{Excluded, Unbounded};
@@ -192,17 +202,21 @@ impl Input {
                         if row.need > Decimal::ZERO && gap > short {
                             trigger = self.trigger(future);
                             short = gap.min(allowed);
-                            peaks.push((next, short));
+                            peaks.push(Peak {
+                                date: next,
+                                units: short,
+                                gap: -future,
+                            });
                         }
                     }
                 }
-                let last = peaks[peaks.len() - 1].0;
+                let last = peaks[peaks.len() - 1].date;
                 let mut covered = Decimal::ZERO;
-                for units in size(date, last, short, trigger)? {
+                for units in size(&peaks, d.members, trigger)? {
                     let due = peaks
                         .iter()
-                        .find(|(_, q)| *q > covered)
-                        .map_or(last, |p| p.0);
+                        .find(|p| p.units > covered)
+                        .map_or(last, |p| p.date);
                     lots.push(Lot {
                         due,
                         units,
@@ -211,7 +225,7 @@ impl Input {
                     });
                     covered = add(covered, units)?;
                 }
-                if covered < short {
+                if covered < peaks[0].units {
                     return Err(crate::error::internal_invariant(
                         "lot sizes must cover the shortage",
                     ));

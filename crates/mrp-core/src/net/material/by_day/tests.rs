@@ -118,7 +118,7 @@ fn hand_tables() -> Result<(), PlanError> {
         let result = input.run(
             |_, _, _| None,
             |_, _| true,
-            |_, _, q, _| Ok(vec![q.max(min.into())]),
+            |peaks, _, _| Ok(vec![peaks.last().unwrap().units.max(min.into())]),
         )?;
         let actual: Vec<_> = result.iter().map(|l| (l.due, l.units)).collect();
         assert_eq!(
@@ -148,7 +148,7 @@ fn arrival_uses_the_gap_before_late_receipts() -> Result<(), PlanError> {
     let lots = input.run(
         |_, q, _| i32::try_from(q).ok().map(day),
         |_, _| true,
-        |_, _, q, _| Ok(vec![q]),
+        |peaks, _, _| Ok(vec![peaks.last().unwrap().units]),
     )?;
     assert_eq!(
         lots.iter().map(|l| (l.due, l.units)).collect::<Vec<_>>(),

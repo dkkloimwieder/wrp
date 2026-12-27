@@ -316,13 +316,9 @@ fn fixed_and_period_targets_respect_min_max_and_multiple() -> Result<(), PlanErr
         let result = plan(&snapshot)?;
         assert_eq!(result.planned_orders.len(), count);
         for (index, order) in (1..).zip(&result.planned_orders) {
-            let separate = rule == LotSizingRule::Poq;
-            assert_eq!(order.split_index, if separate { 1 } else { index });
+            assert_eq!(order.split_index, index);
             assert_eq!(order.quantity, Decimal::from(6));
-            assert_eq!(
-                order.available_date,
-                day(if separate && index == 2 { 2 } else { 1 })
-            );
+            assert_eq!(order.available_date, day(1));
         }
         for row in &result.requirements {
             assert_eq!(row.covered_on_time_qty, row.required_qty);
@@ -393,7 +389,7 @@ fn poq_counts_only_free_balances_once_and_excludes_the_end_date() -> Result<(), 
         .iter()
         .map(|o| (o.available_date, o.quantity))
         .collect();
-    assert_eq!(lots, [(day(1), 3.into()), (day(3), 9.into())]);
+    assert_eq!(lots, [(day(1), 7.into()), (day(4), 5.into())]);
     Ok(())
 }
 
@@ -1126,7 +1122,7 @@ fn sale_above_the_floor_needs_one_make_lot() -> Result<(), PlanError> {
 }
 
 #[test]
-fn a_sale_can_use_a_refill_but_the_part_follows_material_order() -> Result<(), PlanError> {
+fn refill_pegged_to_a_sale_ranks_before_a_pure_refill() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     // Plan the reserve first so it wins a tie between pure refills.
     let a = b.item("customer");
@@ -1161,12 +1157,12 @@ fn a_sale_can_use_a_refill_but_the_part_follows_material_order() -> Result<(), P
             result.pegs(customer.id).next().map(|p| &p.supply),
             Some(&SupplyRef::Planned(work.id))
         );
-        assert_eq!(customer.covered_on_time_qty, Decimal::ZERO);
-        assert_eq!(work.projected_available_date, None);
+        assert_eq!(customer.covered_on_time_qty, Decimal::ONE);
+        assert_eq!(work.projected_available_date, Some(day(1)));
         let Some(other) = result.planned_orders_for_node(&reserve).next() else {
             unreachable!("the buffer needs a reserve refill");
         };
-        assert_eq!(other.projected_available_date, Some(day(1)));
+        assert_eq!(other.projected_available_date, None);
     }
     Ok(())
 }
@@ -1992,6 +1988,8 @@ fn report_a_late_transfer_on_the_need_and_cancel_the_unpegged_purchase() -> Resu
     assert_eq!(result.requirements[0].covered_late_qty, 2.into());
     assert_eq!(result.requirements[0].uncovered_qty, 1.into());
     assert_eq!(result.actions.len(), 3);
+    assert_eq!(result.actions_by_type(ActionType::LateComponent).count(), 2);
+    assert_eq!(result.actions_by_type(ActionType::RescheduleIn).count(), 0);
     assert!(
         result
             .actions
@@ -1999,19 +1997,6 @@ fn report_a_late_transfer_on_the_need_and_cancel_the_unpegged_purchase() -> Resu
             .any(|m| m.action_type == ActionType::LateComponent
                 && m.target == mrp_core::ActionTarget::Requirement(result.requirements[0].id))
     );
-    let moves: Vec<_> = result
-        .actions
-        .iter()
-        .filter(|m| m.action_type == ActionType::RescheduleIn)
-        .collect();
-    assert_eq!(moves.len(), 1);
-    {
-        let message = moves[0];
-        let arrival = 4;
-        assert_eq!(message.action_type, ActionType::RescheduleIn);
-        assert_eq!(message.scheduled_date, Some(day(arrival)));
-        assert_eq!(message.suggested_date, Some(day(1)));
-    }
     assert_eq!(result.actions[0].action_type, ActionType::Cancel);
     assert_eq!(result.actions[0].suggested_qty, Some(Decimal::ZERO));
     assert_eq!(result.actions[0].scheduled_date, Some(day(12)));

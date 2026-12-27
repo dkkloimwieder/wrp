@@ -74,41 +74,33 @@ fn next_run(s: PlanningSnapshot, first: &PlanningResult) -> Result<PlanningResul
 }
 
 #[test]
-fn row_171_overdue_dates_use_fixed_periods() -> Result<(), PlanError> {
+fn row_171_overdue_dates_have_separate_work_orders() -> Result<(), PlanError> {
     for poq in [false, true] {
         let mut s = overdue(poq);
         assert_eq!(s.policies[0].combine_days, 1);
         let r = plan(&s)?;
-        let count = if poq { 1 } else { 3 };
-        assert_eq!(r.planned_orders.len(), count);
+        assert_eq!(r.planned_orders.len(), 3);
         for lot in &r.planned_orders {
-            assert_eq!(
-                (lot.quantity, lot.available_date),
-                if poq {
-                    (300.into(), day(30))
-                } else {
-                    (100.into(), day(10))
-                }
-            );
+            assert_eq!((lot.quantity, lot.available_date), (100.into(), day(10)));
         }
         assert_eq!(r.peggings.len(), 3);
         for (req, date) in r.requirements.iter().zip([-3, -2, -1]) {
             assert_eq!(req.need_date, day(date));
             assert!(r.pegs(req.id).any(|p| p.late
-                && p.effective_avail_date == Some(day(if poq { 30 } else { 10 }))
+                && p.effective_avail_date == Some(day(10))
                 && p.pegged_qty == 100.into()));
         }
         assert!(next_run(s.clone(), &r)?.planned_orders.is_empty());
         s.policies[0].combine_days = 0;
         let separate = plan(&s)?;
-        assert_eq!(separate.planned_orders.len(), count);
+        assert_eq!(separate.planned_orders.len(), 3);
         assert!(next_run(s, &separate)?.planned_orders.is_empty());
     }
     Ok(())
 }
 
 #[test]
-fn row_172_members_take_splits_in_material_order() -> Result<(), PlanError> {
+fn row_172_members_take_the_earliest_split_first() -> Result<(), PlanError> {
     for poq in [false, true] {
         for (min, multiple, expected) in [
             (0, None, [120, 120, 60]),
@@ -135,8 +127,14 @@ fn row_172_members_take_splits_in_material_order() -> Result<(), PlanError> {
             assert!(
                 r.peggings
                     .windows(2)
-                    .all(|pair| pair[0].supply <= pair[1].supply)
+                    .all(|pair| pair[0].effective_avail_date <= pair[1].effective_avail_date)
             );
+            if min == 0 && multiple.is_none() {
+                assert_eq!(
+                    (r.peggings[0].pegged_qty, r.peggings[0].effective_avail_date),
+                    (60.into(), Some(day(6)))
+                );
+            }
             for req in &r.requirements {
                 assert_eq!(
                     r.pegs(req.id).map(|p| p.pegged_qty).sum::<Decimal>(),
@@ -268,10 +266,13 @@ fn row_177_the_backup_can_deliver_the_whole_group_sooner() -> Result<(), PlanErr
 }
 
 #[test]
-fn row_178_the_split_limit_applies_to_the_whole_day() -> Result<(), PlanError> {
+fn row_178_the_next_need_starts_a_new_split_at_the_limit() -> Result<(), PlanError> {
     let mut s = production(&[(5000, 0), (5000, 0), (1, 0)], &[], false, false);
     s.sources[0].max_order_qty = Some(Decimal::ONE);
-    assert!(plan(&s).unwrap_err().is_lot_limit_exceeded());
+    let orders = plan(&s)?.planned_orders;
+    assert_eq!(orders.len(), 10_001);
+    assert_eq!(orders[9999].split_index, 10_000);
+    assert_eq!(orders[10000].split_index, 1);
     Ok(())
 }
 
@@ -601,7 +602,7 @@ fn row_189_a_partial_distant_receipt_keeps_the_poq_refill_cutoff() -> Result<(),
 }
 
 #[test]
-fn row_329_overdue_needs_join_in_the_same_fixed_period() -> Result<(), PlanError> {
+fn row_329_only_the_same_overdue_date_joins() -> Result<(), PlanError> {
     for poq in [false, true] {
         let s = production(&[(2, -2), (3, -2), (4, -1), (1, 0)], &[], true, poq);
         let result = plan(&s)?;
@@ -610,11 +611,7 @@ fn row_329_overdue_needs_join_in_the_same_fixed_period() -> Result<(), PlanError
             .iter()
             .map(|lot| lot.quantity)
             .collect();
-        if poq {
-            assert_eq!(sizes, [Decimal::from(9), 1.into()]);
-        } else {
-            assert_eq!(sizes, [Decimal::from(5), 4.into(), 1.into()]);
-        }
+        assert_eq!(sizes, [Decimal::from(5), 4.into(), 1.into()]);
     }
     Ok(())
 }

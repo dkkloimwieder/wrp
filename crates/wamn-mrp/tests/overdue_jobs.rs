@@ -120,7 +120,17 @@ async fn an_order_that_comes_later_keeps_its_first_date(pool: PgPool) -> TestRes
         let input = wamn_mrp::extract(&pool, &ExtractOptions::new(at(0))).await?;
         let rows = input.snapshot.supplies.into_iter();
         let mut rows: Vec<_> = rows
-            .map(|row| (row.supply_type, row.wanted_date, row.fixed_receipt_date))
+            .map(|row| {
+                (
+                    row.supply_type,
+                    if row.supply_type == SupplyType::FirmPlannedOrder {
+                        row.mrp_dates.map(|dates| dates.due)
+                    } else {
+                        row.wanted_date
+                    },
+                    row.fixed_receipt_date,
+                )
+            })
             .collect();
         rows.sort();
         Ok(rows)
@@ -134,7 +144,7 @@ async fn an_order_that_comes_later_keeps_its_first_date(pool: PgPool) -> TestRes
     };
     set(6).await?;
     let purchase = (SupplyType::PurchaseOrderLine, Some(day(4)), Some(day(9)));
-    let firm = (SupplyType::FirmPlannedOrder, None, Some(day(5)));
+    let firm = (SupplyType::FirmPlannedOrder, Some(day(2)), Some(day(5)));
     let work = |wanted: Option<i32>| (SupplyType::WorkOrder, wanted.map(day), Some(day(8)));
     assert_eq!(read().await?, [purchase, work(Some(6)), firm]);
     // A later or equal first date says nothing.

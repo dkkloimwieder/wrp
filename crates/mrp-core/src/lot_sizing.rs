@@ -16,7 +16,7 @@ use crate::qty::{
 use crate::{ItemSource, PlanError, error};
 
 /// Bounds the memory used by the output of one split.
-const MAX_LOTS_PER_SPLIT: usize = 10_000;
+pub(crate) const MAX_LOTS_PER_SPLIT: usize = 10_000;
 
 /// Units to start, a separate type from good units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -867,6 +867,14 @@ mod tests {
     fn whole_items_respect_the_split_limit() -> Result<(), PlanError> {
         let bounds = validate(&whole(95.into(), 0, Some(10), None))?;
         let most = Decimal::from(90_000);
+        assert_eq!(
+            bounds.count_for(super::ReorderTarget::Good(most), None)?,
+            10_000
+        );
+        assert_eq!(
+            bounds.count_for(super::ReorderTarget::Good(most + Decimal::ONE), None)?,
+            10_001
+        );
         assert_eq!(bounds.lots_for(most)?.len(), 10_000);
         for error in [
             bounds.lots_for(most + Decimal::ONE).unwrap_err(),

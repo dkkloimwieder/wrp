@@ -1667,15 +1667,7 @@ fn row_29_existing_supply_through_fenced_availability_prevents_explosion() -> Re
         assert_eq!(result.peggings.len(), 1);
         assert_eq!(result.peggings[0].pegged_qty, s.supplies[0].remaining_qty);
         if arrival == 2 {
-            assert_eq!(result.actions.len(), 1);
-            assert_action(
-                &result.actions[0],
-                ActionType::RescheduleOut,
-                ActionTarget::FirmPlannedOrder(external_id(&supply)),
-                1,
-                Some(2),
-                Some(3),
-            );
+            assert!(result.actions.is_empty());
             s.policies[0].planning_time_fence_days = 0;
             assert_eq!(plan_in_both_orders(&s)?, result);
         }
