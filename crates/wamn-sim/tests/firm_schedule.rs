@@ -1,0 +1,554 @@
+//! Case C through the published plans and the shop floor.
+#[path = "common/plant.rs"]
+#[expect(dead_code, reason = "the shop also supports replay tests")]
+mod plant;
+#[path = "common/record.rs"]
+#[expect(dead_code, reason = "the shop shares types with replay tests")]
+mod record;
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
+use plant::{Shop, TestResult, at, key};
+use rust_decimal::Decimal;
+use sim_core::fixture::{
+    date,
+    plant::{Row, case_c_with_safety_stock},
+};
+use sqlx::PgPool;
+use std::collections::BTreeMap;
+use uuid::Uuid;
+use wamn_mrp::ops::{PostBuild, PostScrap, post_build, post_scrap};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Event {
+    A,
+    B(i64),
+    C,
+    D,
+    E,
+    F(u32),
+    G(usize, u32),
+    H,
+}
+use Event::{A, B, C, D, E, F, G, H};
+
+type Time = DateTime<Utc>;
+type Slot = (Uuid, Uuid, Time, Time, i32, Decimal);
+async fn work(
+    shop: &Shop<'_>,
+    schedule: Uuid,
+    day: u32,
+    event: Event,
+    changed: &mut bool,
+) -> TestResult {
+    let pool = shop.pool;
+    let rows:Vec<Slot>=sqlx::query_as("SELECT f.id, f.item_id, s.scheduled_start_at, s.scheduled_end_at, s.line_number, f.quantity
+         FROM sched_operation_schedule s JOIN sched_order o ON o.id=s.sched_order_id AND
+         o.sched_run_id=s.sched_run_id
+         JOIN mrp_firm_planned_order f ON f.id=o.firm_planned_order_id OR
+         f.origin_planned_order_id=o.planned_order_id
+         WHERE s.sched_run_id=$1 AND s.scheduled_start_at<$2 ORDER BY s.scheduled_start_at, f.id").bind(schedule).bind(at(date(day+1))).fetch_all(pool).await?;
+    let mut events = vec![];
+    for (firm, item, start, mut end, line, q) in rows {
+        assert_eq!(start.date_naive(), date(day));
+        assert_eq!(end.date_naive(), date(day));
+        let job = wamn_mrp::convert_firm_planned_order(pool, firm)
+            .await?
+            .order_id;
+        let shaft = item == key(Row::Item, shop.plant.item("shaft"));
+        let mut scrap = false;
+        if !*changed && shaft && matches!(event, C | E) {
+            *changed = true;
+            if event == C {
+                let old = end;
+                end = start + (end - start) / 2;
+                assert!(end < old);
+                println!("C {old} to {end}")
+            } else {
+                scrap = true
+            }
+        }
+        events.extend([
+            (start, true, job, line, q, false),
+            (end, false, job, line, q, scrap),
+        ]);
+    }
+    events.sort();
+    for (now, starts, job, line, mut q, scrap) in events {
+        if starts {
+            shop.start(job, line, now).await?;
+            continue;
+        }
+        if scrap {
+            let op = sqlx::query_scalar(
+                "SELECT id FROM work_order_operation WHERE work_order_id=$1 AND line_number=$2",
+            )
+            .bind(job)
+            .bind(line)
+            .fetch_one(pool)
+            .await?;
+            post_scrap(
+                pool,
+                PostScrap {
+                    work_order_id: job,
+                    operation_id: op,
+                    quantity: Decimal::ONE,
+                    uom_id: shop.uom,
+                    scrapped_at: now,
+                    consumptions: vec![],
+                },
+            )
+            .await?;
+            q -= Decimal::ONE;
+        }
+        shop.finish_operation(job, line, now).await?;
+        post_build(
+            pool,
+            PostBuild {
+                work_order_id: job,
+                completed_quantity: q,
+                uom_id: shop.uom,
+                location_id: shop.bins[0],
+                completed_at: now,
+                consumptions: vec![],
+            },
+        )
+        .await?;
+        sqlx::query("UPDATE work_order SET status_id=(SELECT id FROM work_order_status WHERE code='closed') WHERE
+             id=$1").bind(job).execute(pool).await?;
+    }
+    Ok(())
+}
+
+async fn purchases(
+    shop: &mut Shop<'_>,
+    run: Uuid,
+    day: u32,
+    event: Event,
+    changed: &mut bool,
+) -> TestResult {
+    let pool = shop.pool;
+    let lots: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT p.id, i.number FROM mrp_planned_order p JOIN item i ON i.id=p.item_id WHERE
+         mrp_run_id=$1 AND order_type='purchase' AND release_date=$2 ORDER BY p.id",
+    )
+    .bind(run)
+    .bind(date(day))
+    .fetch_all(pool)
+    .await?;
+    for (lot, item) in lots {
+        let po = shop.convert(lot, "PO").await?;
+        if event == D && !*changed && item == "steel" {
+            *changed = true;
+            let line: Uuid = sqlx::query_scalar(
+                "UPDATE purchase_order_line SET promised_at=promised_at+interval '5 days' WHERE
+                 purchase_order_id=$1 RETURNING id",
+            )
+            .bind(po)
+            .fetch_one(pool)
+            .await?;
+            println!("D day {day} {line}");
+        }
+    }
+    let due:Vec<(Uuid,Uuid)>=sqlx::query_as("SELECT purchase_order_id, id FROM purchase_order_line WHERE received_quantity<ordered_quantity
+         AND promised_at<$1 ORDER BY id").bind(at(date(day+1))).fetch_all(pool).await?;
+    for (po, line) in due {
+        shop.receive(po, line).await?
+    }
+    Ok(())
+}
+
+async fn run(pool: PgPool, event: Event) -> TestResult {
+    let mut spec = case_c_with_safety_stock();
+    spec.days = 70;
+    if let F(d) = event {
+        spec.sale("pump", 4, d)
+    }
+    let mut shop = Shop::with_sales(&pool, &spec, 10).await?;
+    let mut changed = false;
+    let mut stop: Option<(Uuid, Time, Uuid)> = None;
+    let mut g2 = None;
+    let mut first = None;
+    let mut counts = BTreeMap::new();
+    let mut initial = None;
+    let mut previous = None;
+    let mut changes = 0;
+    let started = std::time::Instant::now();
+    for day in 0..70 {
+        if day == 7 && matches!(event, F(_)) {
+            shop.sales_orders(10..11).await?
+        }
+        if let G(n, d) = event
+            && d == day
+        {
+            sqlx::query("UPDATE sales_order_line SET status_id=(SELECT id FROM sales_order_line_status WHERE
+                 code='cancelled') WHERE id=$1").bind(key(Row::SalesLine,n)).execute(&pool).await?;
+        }
+        let options = shop.mrp_options(date(day), wamn_mrp::RunType::Authoritative);
+        let mut run = wamn_mrp::run(&pool, &options).await?.run_id;
+        if event == H && day == 7 {
+            let old = output(&pool, run).await?;
+            run = wamn_mrp::run(&pool, &options).await?.run_id;
+            assert_eq!(old, output(&pool, run).await?);
+        }
+        if event == A && day >= 7 && g2.is_none() {
+            let sales = chains(&pool, run).await?;
+            if day == 7 {
+                assert_eq!(sales[0].0, key(Row::SalesLine, 9));
+                assert!(!sales[0].3)
+            }
+            g2 = sales.into_iter().find(|s| s.3);
+            if let Some((sale, _, items, _)) = &g2 {
+                assert_eq!((day, *sale), (18, key(Row::SalesLine, 0)));
+                assert_eq!(items, &CHAIN);
+            }
+        }
+        if day == 18 && matches!(event, A | G(0, 18)) {
+            cancellation(&pool, run, event).await?
+        }
+        if event == D && day == 10 {
+            let (line, promised): (Uuid, NaiveDate) =
+                sqlx::query_as("SELECT id,promised_at::date FROM purchase_order_line")
+                    .fetch_one(&pool)
+                    .await?;
+            assert!(changed);
+            assert_eq!(promised, date(28));
+            arrival(&pool, run, line, promised).await?;
+        }
+        if let Some((job, end, center)) = stop
+            && let B(days) = event
+            && day == if days == 1 { 19 } else { 21 }
+        {
+            let new = end + TimeDelta::days(days);
+            arrival(&pool, run, job, new.date_naive()).await?;
+            let hours:i64=sqlx::query_scalar("SELECT existing_s FROM mrp_capacity_load WHERE mrp_run_id=$1 AND work_center_id=$2 AND
+                 load_date=$3").bind(run).bind(center).bind(new.date_naive()).fetch_one(&pool).await?;
+            assert_eq!(hours, 28800);
+            let old:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM mrp_capacity_load WHERE mrp_run_id=$1 AND work_center_id=$2 AND
+                 load_date=$3 AND existing_s>0)").bind(run).bind(center).bind(end.date_naive()).fetch_one(&pool).await?;
+            assert!(!old);
+            changed = true;
+        }
+
+        if first.is_none() {
+            first=sqlx::query_scalar::<_,String>("SELECT action_type||' '||reason FROM mrp_action_message WHERE mrp_run_id=$1 ORDER BY id LIMIT
+                 1").bind(run).fetch_optional(&pool).await?;
+        }
+        let rows:Vec<(String,i64,Decimal)>=sqlx::query_as("SELECT i.number, count(*), sum(q) FROM (SELECT item_id, quantity q FROM mrp_planned_order
+             WHERE mrp_run_id=$1 UNION ALL SELECT item_id, quantity FROM mrp_firm_planned_order) o JOIN
+             item i ON i.id=o.item_id GROUP BY 1").bind(run).fetch_all(&pool).await?;
+        let now: BTreeMap<_, _> = rows
+            .into_iter()
+            .map(|(name, n, q)| (name, (n, q.normalize())))
+            .collect();
+        if let Some(old) = previous.replace(run) {
+            changes += moved(&pool, run, old, matches!(event, A | H)).await?;
+        }
+        check_units(
+            event,
+            day,
+            initial.get_or_insert_with(|| now.clone()),
+            &now,
+            changed,
+        );
+        if counts != now {
+            println!("{event:?} day {day} {now:?}");
+            counts = now
+        }
+        let schedule = wamn_sched::run(
+            &pool,
+            &wamn_sched::RunOptions {
+                extract: shop.schedule_options(date(day), run),
+                run_type: wamn_sched::RunType::Authoritative,
+            },
+        )
+        .await?
+        .run_id;
+        if let B(days) = event {
+            let start = if days == 1 { 17 } else { 19 };
+            if day == start {
+                stop = Some(close_station(&pool, schedule, days).await?);
+            }
+            if day == start + 1 {
+                let (job, end, _) = stop.ok_or("waiting job")?;
+                let new:Time=sqlx::query_scalar("SELECT s.scheduled_end_at FROM sched_operation_schedule s JOIN sched_order o ON
+                     o.id=s.sched_order_id AND o.sched_run_id=s.sched_run_id WHERE s.sched_run_id=$1 AND
+                     o.firm_planned_order_id=$2").bind(schedule).bind(job).fetch_one(&pool).await?;
+                println!("{event:?} moved {end} to {new}");
+                assert_eq!(new.date_naive(), end.date_naive() + TimeDelta::days(days));
+            }
+        }
+        purchases(&mut shop, run, day, event, &mut changed).await?;
+        work(&shop, schedule, day, event, &mut changed).await?;
+        for (n, s) in spec.sales.iter().enumerate() {
+            if s.day <= day
+                && !matches!(event,G(k,_) if k==n)
+                && !shop.shipped.contains_key(&n)
+                && shop.ship(key(Row::SalesLine, n)).await?
+            {
+                if matches!(event, F(_)) && n < 10 {
+                    assert_eq!(day, s.day)
+                }
+                if day > s.day {
+                    println!("{event:?} sale {n} due {} shipped {day}", s.day)
+                }
+                shop.shipped.insert(n, at(date(day)));
+            }
+        }
+    }
+    if matches!(event, B(_) | C | D | E) {
+        assert!(changed)
+    }
+    if event == A {
+        assert!(g2.is_some())
+    }
+    if matches!(event, A | H) {
+        let mismatch: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM mrp_firm_planned_order f
+                 LEFT JOIN mrp_planned_order p ON p.mrp_run_id=f.origin_run_id AND
+                 p.id=f.origin_planned_order_id
+                 WHERE p.id IS NULL OR (f.mrp_start_date, f.mrp_due_date, f.quantity, f.item_source_id)
+                 IS DISTINCT FROM (p.mrp_start_date, p.mrp_due_date, p.quantity, p.item_source_id))",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert!(!mismatch);
+    }
+    println!(
+        "{event:?} orders {} moved {changes} elapsed {:?}",
+        counts.values().map(|v| v.0).sum::<i64>(),
+        started.elapsed()
+    );
+    println!("{event:?} first {first:?} shipped {}", shop.shipped.len());
+    assert_eq!(
+        shop.shipped.len() + usize::from(matches!(event, G(..))),
+        spec.sales.len()
+    );
+    Ok(())
+}
+macro_rules! case {
+    ($name:ident,$event:expr) => {
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn $name(
+            options: sqlx::postgres::PgPoolOptions,
+            connection: sqlx::postgres::PgConnectOptions,
+        ) -> TestResult {
+            let pool = options
+                .max_connections(1)
+                .idle_timeout(None)
+                .test_before_acquire(false)
+                .connect_with(connection.statement_cache_capacity(512))
+                .await?;
+            run(pool, $event).await
+        }
+    };
+}
+case!(a, A);
+case!(b1, B(1));
+case!(b3, B(3));
+case!(c, C);
+case!(d, D);
+case!(e, E);
+case!(f1, F(65));
+case!(f2, F(39));
+case!(g1, G(9, 7));
+case!(g2, G(0, 18));
+case!(h, H);
+async fn chains(pool: &PgPool, run: Uuid) -> TestResult<Vec<(Uuid, NaiveDate, Vec<String>, bool)>> {
+    Ok(sqlx::query_as("WITH RECURSIVE chain(sale, due, req) AS (
+         SELECT demand_sales_order_line_id, need_date, id FROM mrp_requirement WHERE mrp_run_id=$1 AND
+         demand_sales_order_line_id IS NOT NULL
+         UNION SELECT c.sale, c.due, r.id FROM chain c JOIN mrp_pegging p ON p.requirement_id=c.req AND
+         p.mrp_run_id=$1
+         JOIN mrp_requirement r ON r.enables_supply_id=p.supply_id AND r.mrp_run_id=p.mrp_run_id)
+         SELECT sale, due, array_agg(DISTINCT i.number::text), bool_or(s.work_order_id IS NOT NULL OR
+         f.order_type='work' IS TRUE)
+         FROM chain c JOIN mrp_requirement r ON r.id=c.req AND r.mrp_run_id=$1 JOIN item i ON
+         i.id=r.item_id
+         JOIN mrp_pegging p ON p.requirement_id=c.req AND p.mrp_run_id=r.mrp_run_id
+         JOIN mrp_supply s ON s.id=p.supply_id AND s.mrp_run_id=p.mrp_run_id
+         LEFT JOIN mrp_firm_planned_order f ON f.id=s.firm_planned_order_id GROUP BY sale, due ORDER BY
+         due DESC").bind(run).fetch_all(pool).await?)
+}
+
+async fn close_station(pool: &PgPool, schedule: Uuid, days: i64) -> TestResult<(Uuid, Time, Uuid)> {
+    let (job, start, end, center): (Uuid, Time, Time, Uuid) = sqlx::query_as(
+        "SELECT f.id, s.scheduled_start_at, s.scheduled_end_at, b.work_center_id
+         FROM sched_operation_schedule s JOIN sched_order o ON o.id=s.sched_order_id AND
+         o.sched_run_id=s.sched_run_id
+         JOIN mrp_firm_planned_order f ON f.origin_planned_order_id=o.planned_order_id
+         JOIN bom_operation b ON b.id=s.bom_operation_id
+         WHERE s.sched_run_id=$1 ORDER BY s.scheduled_start_at, b.work_center_id, s.id LIMIT 1",
+    )
+    .bind(schedule)
+    .fetch_one(pool)
+    .await?;
+    let shift: Uuid = sqlx::query_scalar(
+        "INSERT INTO shift_calendar(id, code, name) VALUES(uuidv7(), 'stop', 'Stop') RETURNING id",
+    )
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO shift_calendar_window SELECT uuidv7(), $1, weekday, start_time, end_time, NULL
+         FROM shift_calendar_window",
+    )
+    .bind(shift)
+    .execute(pool)
+    .await?;
+    sqlx::query("UPDATE sched_resource SET shift_calendar_id=$1 WHERE work_center_id=$2")
+        .bind(shift)
+        .bind(center)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "UPDATE work_center_shift_calendar SET shift_calendar_id=$1 WHERE work_center_id=$2",
+    )
+    .bind(shift)
+    .bind(center)
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO shift_calendar_exception VALUES(uuidv7(), $1, $2, $3, false, 'Stop')")
+        .bind(shift)
+        .bind(start)
+        .bind(start + TimeDelta::days(days))
+        .execute(pool)
+        .await?;
+    Ok((job, end, center))
+}
+
+async fn output(pool: &PgPool, run: Uuid) -> TestResult<Vec<String>> {
+    let mut ids = std::collections::HashMap::new();
+    let mut rows = vec![];
+    for table in [
+        "mrp_planned_order",
+        "mrp_supply",
+        "mrp_requirement",
+        "mrp_pegging",
+        "mrp_action_message",
+        "mrp_capacity_load",
+        "mrp_planned_order_load",
+    ] {
+        let sql = sqlx::AssertSqlSafe(format!(
+            "SELECT to_jsonb(t)-'mrp_run_id' FROM {table} t WHERE mrp_run_id=$1 ORDER BY to_jsonb(t)->>'id'"
+        ));
+        let mut values: Vec<serde_json::Value> =
+            sqlx::query_scalar(sql).bind(run).fetch_all(pool).await?;
+        for (i, row) in values.iter_mut().enumerate() {
+            if let Some(id) = row.as_object_mut().and_then(|o| o.remove("id")) {
+                ids.insert(id, serde_json::Value::String(format!("{table}-{i}")));
+            }
+        }
+        for mut row in values {
+            for value in row.as_object_mut().ok_or("output row")?.values_mut() {
+                if let Some(id) = ids.get(value) {
+                    *value = id.clone()
+                }
+            }
+            rows.push(format!("{table} {row}"));
+        }
+    }
+    rows.sort();
+    Ok(rows)
+}
+
+const CHAIN: [&str; 6] = ["bolt", "motor", "pump", "shaft", "steel", "wire"];
+
+async fn cancellation(pool: &PgPool, run: Uuid, event: Event) -> TestResult {
+    let messages: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT i.number, a.action_type, a.reason FROM mrp_action_message a
+      JOIN item i ON i.id=a.item_id
+      JOIN mrp_supply s ON s.mrp_run_id=a.mrp_run_id AND s.id=a.supply_id
+      WHERE a.mrp_run_id=$1 AND a.action_type IN ('reschedule_out', 'excess_within_horizon',
+      'cancel', 'decrease_qty')
+      AND (s.firm_planned_order_id IS NOT NULL OR s.purchase_order_line_id IS NOT NULL OR
+      s.work_order_id IS NOT NULL)
+      ORDER BY a.id",
+    )
+    .bind(run)
+    .fetch_all(pool)
+    .await?;
+    let message = messages.iter().find(|m| CHAIN.contains(&m.0.as_str()));
+    println!("{event:?} cancellation day {message:?}");
+    assert_eq!(message.is_some(), event != A);
+    Ok(())
+}
+
+async fn arrival(pool: &PgPool, run: Uuid, job: Uuid, expected: NaiveDate) -> TestResult {
+    let (need, arrival, message): (NaiveDate, NaiveDate, Option<String>) = sqlx::query_as(
+        "SELECT r.need_date, p.effective_avail_date,
+             (SELECT string_agg(a.reason, ' ') FROM mrp_action_message a WHERE a.mrp_run_id=s.mrp_run_id
+             AND (a.supply_id=s.id OR a.requirement_id=r.id OR a.supply_id=r.enables_supply_id))
+             FROM mrp_supply s JOIN mrp_pegging p ON p.supply_id=s.id AND p.mrp_run_id=s.mrp_run_id
+             JOIN mrp_requirement r ON r.id=p.requirement_id AND r.mrp_run_id=p.mrp_run_id
+             WHERE s.mrp_run_id=$1 AND (s.firm_planned_order_id=$2 OR s.purchase_order_line_id=$2)
+             ORDER BY r.need_date, r.id LIMIT 1",
+    )
+    .bind(run)
+    .bind(job)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(arrival, expected);
+    let days = (arrival - need).num_days();
+    if days > 0 {
+        println!("need {need} arrival {arrival} {message:?}");
+        assert!(message.is_some_and(|m| m.contains(&format!("{days} days"))));
+    } else {
+        assert!(arrival <= need);
+        println!("need {need} arrival {arrival} slack {}", -days)
+    }
+    Ok(())
+}
+
+type Totals = BTreeMap<String, (i64, Decimal)>;
+fn check_units(event: Event, day: u32, initial: &Totals, now: &Totals, scrapped: bool) {
+    assert_eq!(now.len(), initial.len());
+    for (item, &(count, units)) in initial {
+        let (lots, q) = now[item];
+        let extra = match (event, item.as_str()) {
+            (F(_), name) if day >= 7 && CHAIN.contains(&name) => match name {
+                "wire" => 12,
+                "bolt" => 16,
+                _ => 4,
+            },
+            (E, "shaft" | "steel") if scrapped => 4,
+            (G(n, d), _) if day >= d => {
+                assert!(lots <= count && q <= units, "day {day} {item} {now:?}");
+                if n == 9 && item == "pump" {
+                    assert_eq!(count - lots, 5);
+                    assert_eq!(units - q, Decimal::from(20))
+                }
+                continue;
+            }
+            _ => 0,
+        };
+        if extra == 0 {
+            assert!(lots <= count, "day {day} {item} {now:?}")
+        }
+        assert_eq!(q, units + Decimal::from(extra), "day {day} {item} {now:?}");
+    }
+}
+
+// Compare the current preview with the lots that were still open last night.
+async fn moved(pool: &PgPool, run: Uuid, old: Uuid, quiet: bool) -> TestResult<i64> {
+    let (changes, new): (i64, i64) = sqlx::query_as(
+        "WITH old AS (
+      SELECT item_id, item_source_id, quantity, mrp_start_date, mrp_due_date, release_date,
+      receipt_date
+      FROM mrp_planned_order p WHERE mrp_run_id=$2 AND NOT EXISTS (
+      SELECT FROM mrp_firm_planned_order f WHERE f.origin_run_id=p.mrp_run_id AND
+      f.origin_planned_order_id=p.id)),
+      today AS (
+      SELECT item_id, item_source_id, quantity, mrp_start_date, mrp_due_date, release_date,
+      receipt_date
+      FROM mrp_planned_order WHERE mrp_run_id=$1)
+      SELECT (SELECT count(*) FROM (TABLE today EXCEPT ALL TABLE old) x),
+      (SELECT count(*) FROM (SELECT item_id, item_source_id, quantity FROM today
+      EXCEPT ALL SELECT item_id, item_source_id, quantity FROM old) x)",
+    )
+    .bind(run)
+    .bind(old)
+    .fetch_one(pool)
+    .await?;
+    if quiet {
+        assert_eq!(new, 0, "new lot or change of quantity or source")
+    }
+    Ok(changes - new)
+}

@@ -33,11 +33,11 @@ use crate::record::{BookedDays, Event, Loss, Placed};
 
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-fn key(row: Row, position: usize) -> Uuid {
+pub(super) fn key(row: Row, position: usize) -> Uuid {
     Uuid::parse_str(&id(row, position)).expect("the description has valid identifiers")
 }
 
-fn at(day: NaiveDate) -> DateTime<Utc> {
+pub(super) fn at(day: NaiveDate) -> DateTime<Utc> {
     day.and_time(NaiveTime::MIN).and_utc()
 }
 
@@ -47,11 +47,11 @@ fn units(value: u32) -> Decimal {
 
 /// A plant in a database.
 pub struct Shop<'a> {
-    pool: &'a PgPool,
-    plant: &'a PlantSpec,
-    uom: Uuid,
+    pub(super) pool: &'a PgPool,
+    pub(super) plant: &'a PlantSpec,
+    pub(super) uom: Uuid,
     /// Stock location of each site.
-    bins: Vec<Uuid>,
+    pub(super) bins: Vec<Uuid>,
     sales: BTreeMap<String, String>,
     progress: Progress,
     /// Planned orders of the last plan in the order of their numbers.
@@ -68,6 +68,14 @@ pub struct Shop<'a> {
 impl<'a> Shop<'a> {
     /// Fills an empty database with the plant. The planning time zone is UTC.
     pub async fn new(pool: &'a PgPool, plant: &'a PlantSpec) -> TestResult<Self> {
+        Self::with_sales(pool, plant, plant.sales.len()).await
+    }
+
+    pub(super) async fn with_sales(
+        pool: &'a PgPool,
+        plant: &'a PlantSpec,
+        count: usize,
+    ) -> TestResult<Self> {
         let mut shop = Self {
             pool,
             plant,
@@ -86,7 +94,7 @@ impl<'a> Shop<'a> {
         shop.stations().await?;
         shop.items().await?;
         shop.routes().await?;
-        shop.sales_orders().await?;
+        shop.sales_orders(0..count).await?;
         Ok(shop)
     }
 
@@ -379,8 +387,9 @@ impl<'a> Shop<'a> {
         Ok(())
     }
 
-    async fn sales_orders(&self) -> TestResult {
-        for (n, sale) in self.plant.sales.iter().enumerate() {
+    pub(super) async fn sales_orders(&self, range: std::ops::Range<usize>) -> TestResult {
+        for n in range {
+            let sale = &self.plant.sales[n];
             let good = &self.plant.goods[sale.good];
             sqlx::query(
                 "INSERT INTO sales_order (id, number, subsidiary_id, site_location_id, customer_id,
@@ -549,7 +558,11 @@ impl<'a> Shop<'a> {
         Ok(())
     }
 
-    fn mrp_options(&self, today: NaiveDate, run_type: wamn_mrp::RunType) -> wamn_mrp::RunOptions {
+    pub(super) fn mrp_options(
+        &self,
+        today: NaiveDate,
+        run_type: wamn_mrp::RunType,
+    ) -> wamn_mrp::RunOptions {
         // MRP takes the capacity and the grouping from the system settings.
         wamn_mrp::RunOptions {
             extract: wamn_mrp::ExtractOptions {
@@ -561,7 +574,11 @@ impl<'a> Shop<'a> {
         }
     }
 
-    fn schedule_options(&self, today: NaiveDate, mrp: Uuid) -> wamn_sched::ExtractOptions {
+    pub(super) fn schedule_options(
+        &self,
+        today: NaiveDate,
+        mrp: Uuid,
+    ) -> wamn_sched::ExtractOptions {
         wamn_sched::ExtractOptions {
             snapshot_at: at(today),
             horizon_end_at: at(today + Days::new(self.plant.days.into())),
@@ -811,7 +828,7 @@ impl<'a> Shop<'a> {
     }
 
     /// Makes a planned order real and returns the identifier of the order.
-    async fn convert(&mut self, lot: Uuid, prefix: &str) -> TestResult<Uuid> {
+    pub(super) async fn convert(&mut self, lot: Uuid, prefix: &str) -> TestResult<Uuid> {
         let firm = wamn_mrp::firm_planned_order(self.pool, lot).await?;
         let order = wamn_mrp::convert_firm_planned_order(self.pool, firm.id).await?;
         assert!(firm.created && order.created, "the order was real before");
@@ -823,7 +840,7 @@ impl<'a> Shop<'a> {
     }
 
     /// Receives a purchase on its promised date.
-    async fn receive(&mut self, order: Uuid, line: Uuid) -> TestResult {
+    pub(super) async fn receive(&mut self, order: Uuid, line: Uuid) -> TestResult {
         let (site, quantity, promised): (Uuid, Decimal, DateTime<Utc>) = sqlx::query_as(
             "SELECT p.site_location_id, l.ordered_quantity, l.promised_at
              FROM purchase_order_line l JOIN purchase_order p ON p.id = l.purchase_order_id
@@ -847,7 +864,7 @@ impl<'a> Shop<'a> {
     }
 
     /// Ships a sales line and returns whether the stock has enough units.
-    async fn ship(&self, line: Uuid) -> TestResult<bool> {
+    pub(super) async fn ship(&self, line: Uuid) -> TestResult<bool> {
         let mut sales = self.plant.sales.iter().enumerate();
         let (_, sale) = sales
             .find(|(n, _)| key(Row::SalesLine, *n) == line)
@@ -869,7 +886,7 @@ impl<'a> Shop<'a> {
     }
 
     /// Reports the start of an operation, which takes its parts.
-    async fn start(&self, order: Uuid, line: i32, now: DateTime<Utc>) -> TestResult {
+    pub(super) async fn start(&self, order: Uuid, line: i32, now: DateTime<Utc>) -> TestResult {
         let parts = self.open_parts(order).await?;
         for (_, part, item, site, quantity) in parts.into_iter().filter(|row| row.0 == line) {
             if !self.take_stock(item, self.site(site), quantity).await? {
@@ -951,6 +968,31 @@ impl<'a> Shop<'a> {
 
     /// Reports the end of an operation. The last one brings the goods into stock.
     async fn end(&mut self, order: Uuid, line: i32, now: DateTime<Utc>) -> TestResult {
+        self.finish_operation(order, line, now).await?;
+        // Units of the planned loss that nobody lost are good too.
+        let done: Option<(Uuid, Uuid, Decimal)> = sqlx::query_as(
+            "UPDATE work_order w SET built_quantity = start_qty - scrapped_quantity,
+                    status_id = (SELECT id FROM work_order_status WHERE code = 'closed')
+             WHERE w.id = $1 AND w.scrapped_quantity < w.start_qty AND NOT EXISTS (
+                 SELECT FROM work_order_operation o JOIN work_order_operation_status s ON s.id = o.status_id
+                 WHERE o.work_order_id = w.id AND s.open)
+             RETURNING w.item_id, w.site_location_id, w.built_quantity",
+        )
+        .bind(order)
+        .fetch_optional(self.pool)
+        .await?;
+        if let Some((item, site, quantity)) = done {
+            self.add_stock(item, self.site(site), quantity).await?;
+            self.progress.finished.insert(format!("WO-{order}"));
+        }
+        Ok(())
+    }
+    pub(super) async fn finish_operation(
+        &self,
+        order: Uuid,
+        line: i32,
+        now: DateTime<Utc>,
+    ) -> TestResult {
         sqlx::query(
             "WITH done AS (
                  UPDATE production_execution_operation e
@@ -977,22 +1019,6 @@ impl<'a> Shop<'a> {
         .bind(line)
         .execute(self.pool)
         .await?;
-        // Units of the planned loss that nobody lost are good too.
-        let done: Option<(Uuid, Uuid, Decimal)> = sqlx::query_as(
-            "UPDATE work_order w SET built_quantity = start_qty - scrapped_quantity,
-                    status_id = (SELECT id FROM work_order_status WHERE code = 'closed')
-             WHERE w.id = $1 AND w.scrapped_quantity < w.start_qty AND NOT EXISTS (
-                 SELECT FROM work_order_operation o JOIN work_order_operation_status s ON s.id = o.status_id
-                 WHERE o.work_order_id = w.id AND s.open)
-             RETURNING w.item_id, w.site_location_id, w.built_quantity",
-        )
-        .bind(order)
-        .fetch_optional(self.pool)
-        .await?;
-        if let Some((item, site, quantity)) = done {
-            self.add_stock(item, self.site(site), quantity).await?;
-            self.progress.finished.insert(format!("WO-{order}"));
-        }
         Ok(())
     }
 }
