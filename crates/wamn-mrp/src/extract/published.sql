@@ -42,23 +42,20 @@
     FROM sched_resource_booking
     WHERE sched_run_id=$3
     GROUP BY operation_schedule_id
-), remaining AS (
-    SELECT slot, tstzrange(greatest(lower(span),$2),upper(span)) AS span, total
-    FROM (SELECT slot, span, sum(extract(epoch FROM upper(span)-lower(span)))
-          OVER (PARTITION BY slot) AS total FROM spans) s
-    WHERE upper(span)>$2
 ), days AS (
-    SELECT slot, total, d::date AS day,
+    -- Keep the latest seconds first. Open work from earlier days belongs to today.
+    SELECT slot, greatest(d::date, ($2::timestamptz AT TIME ZONE $1)::date) AS day,
            sum(extract(epoch FROM least(upper(span),(d+interval '1 day') AT TIME ZONE $1)
                                  - greatest(lower(span),d AT TIME ZONE $1)))::bigint AS seconds
-    FROM remaining CROSS JOIN LATERAL generate_series(
+    FROM spans CROSS JOIN LATERAL generate_series(
         (lower(span) AT TIME ZONE $1)::date::timestamp,
         (upper(span) AT TIME ZONE $1)::date::timestamp,interval '1 day') d
-    GROUP BY slot,total,d
+    GROUP BY slot, day
 )
 SELECT id, operation, (scheduled_start_at AT TIME ZONE $1)::date,
-       (scheduled_end_at AT TIME ZONE $1)::date, day,
-       least(seconds, greatest(0, round(total*share) - coalesce(sum(seconds) OVER
+       (greatest(scheduled_end_at, $2) AT TIME ZONE $1)::date, day,
+       least(seconds, greatest(0, round(sum(seconds) OVER (PARTITION BY slot) * share)
+           - coalesce(sum(seconds) OVER
            (PARTITION BY slot ORDER BY day DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0)))::bigint,
        line_number, scheduled_start_at, scheduled_end_at
 FROM placed LEFT JOIN days USING (slot)

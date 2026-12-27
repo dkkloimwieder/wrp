@@ -592,3 +592,26 @@ async fn moved(pool: &PgPool, run: Uuid, old: Uuid, quiet: bool) -> TestResult<i
     }
     Ok(changes - new)
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn yesterday_scheduled_four_hours_of_open_work(pool: PgPool) -> TestResult {
+    let spec = sim_core::fixture::plant::short_job();
+    let mut shop = Shop::new(&pool, &spec).await?;
+    shop.plan(date(0)).await?;
+    shop.schedule(date(0)).await?;
+    let firm: Uuid = sqlx::query_scalar("SELECT id FROM mrp_firm_planned_order")
+        .fetch_one(&pool)
+        .await?;
+    wamn_mrp::convert_firm_planned_order(&pool, firm).await?;
+    let mut partial = shop
+        .mrp_options(date(3), wamn_mrp::RunType::Authoritative)
+        .extract;
+    partial.snapshot_at += TimeDelta::hours(8);
+    let midway = wamn_mrp::extract(&pool, &partial).await?.snapshot;
+    sim_core::fixture::plant::check_open_job(&midway)?;
+    let options = shop.mrp_options(date(4), wamn_mrp::RunType::Authoritative);
+    let s = wamn_mrp::extract(&pool, &options.extract).await?.snapshot;
+    assert_eq!(s.supplies[0].start_date, Some(date(3)));
+    sim_core::fixture::plant::check_open_job(&s)?;
+    Ok(())
+}

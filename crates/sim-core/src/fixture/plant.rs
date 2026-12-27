@@ -1066,3 +1066,28 @@ pub fn check_final_units(units: impl Iterator<Item = Decimal>, extra: i32, scrap
     ];
     assert_eq!(units.collect::<Vec<_>>(), expected.map(Decimal::from));
 }
+
+/// One four-hour job with no parts.
+pub fn short_job() -> PlantSpec {
+    let mut plant = PlantSpec::new("short", 8);
+    plant.station("machine", "main");
+    plant.make("pump", "main", 1, &[("machine", 4)], &[]);
+    plant.sale("pump", 1, 4);
+    plant
+}
+
+/// Check that MRP keeps one open job and all four hours today.
+pub fn check_open_job(s: &PlanningSnapshot) -> Result<(), mrp_core::PlanError> {
+    let today = s.snapshot_date;
+    let result = mrp_core::plan(s)?;
+    assert!(result.planned_orders.is_empty());
+    let loads: Vec<_> = result
+        .capacity_loads
+        .iter()
+        .map(|l| (l.load_date, l.existing_s))
+        .collect();
+    assert_eq!(loads, [(today, 14400)]);
+    assert_eq!(s.supplies.len(), 1);
+    assert_eq!(s.supplies[0].revised_eta_date, Some(today));
+    Ok(())
+}

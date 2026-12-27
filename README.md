@@ -242,6 +242,7 @@ Planned orders 4  Requirements 7  Pegs 9  Actions 5  Warnings 0
 `run` publishes a finite schedule and prints its run ID. Publication leaves work orders and their operations unchanged.
 Publishing a schedule firms planned work that starts within `firm_window_days` (default 7). An empty value firms all scheduled work.
 MRP uses the hours, start and finish of firm and open jobs from the last published schedule. Jobs without a slot use their own dates.
+If a slot has passed, MRP books the open work today. For a partly past slot, only the open hours that no longer fit move to today.
 Set `capacity_period_days` to 1 for daily capacity (default) or 7 for weekly capacity. Jobs keep their dates if the period has enough hours.
 Use `--simulation` to save a schedule without publishing it.
 Use `--mrp-run ID` to include material pegs and advisory orders from MRP.

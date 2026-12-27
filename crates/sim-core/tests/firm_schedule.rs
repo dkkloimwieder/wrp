@@ -609,3 +609,17 @@ fn h() {
     let r = base();
     assert_eq!(plan(&r.log.inputs[7]).unwrap(), r.plans[7]);
 }
+
+#[test]
+fn yesterday_scheduled_four_hours_of_open_work() {
+    let spec = sim_core::fixture::plant::short_job();
+    let mut plant = spec.inputs().unwrap();
+    let policy = &mut plant.settings.policies[0];
+    policy.replan_days = 1;
+    policy.schedule_days = Some(1);
+    policy.release_days = Some(7);
+    let log = follow_change(&plant, &spec.sale_names(), Change::Move(-3)).unwrap();
+    let input = &log.inputs[1];
+    assert_eq!(input.supplies[0].start_date, Some(date(0)));
+    sim_core::fixture::plant::check_open_job(input).unwrap();
+}

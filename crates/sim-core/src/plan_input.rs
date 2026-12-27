@@ -360,9 +360,8 @@ impl<'a> PlanInput<'a> {
                     ReleasedWorkDates::Planned => (open_s, Cow::Borrowed(booked)),
                     ReleasedWorkDates::Schedule => {
                         let clock = &self.factory.clock;
-                        let days = scheduled_days(clock, operation, booked, now)?;
-                        // The stations can need less time than MRP books. Only the hours of
-                        // the schedule can belong to days that are over.
+                        let days = scheduled_days(clock, operation, booked, now, open_s)?;
+                        // A station can finish the job in fewer hours than MRP planned.
                         (open_s.min(days.values().sum()), Cow::Owned(days))
                     }
                 };
@@ -666,7 +665,7 @@ impl<'a> PlanInput<'a> {
                 && let Some(end) = open.filter_map(|op| op.scheduled_end_at).max()
             {
                 row.start_date = Some(self.date_at(start)?);
-                row.revised_eta_date = Some(self.date_at(end)?);
+                row.revised_eta_date = Some(self.date_at(end)?.max(today));
             }
         }
         Ok(row)
@@ -771,6 +770,7 @@ fn scheduled_days(
     operation: &JobOperation,
     booked: &BTreeMap<NaiveDate, i64>,
     now: SchedTime,
+    open_s: i64,
 ) -> Result<BTreeMap<NaiveDate, i64>, SimError> {
     Ok(match &operation.status {
         OperationStatus::Done(_) => BTreeMap::new(),
@@ -787,7 +787,16 @@ fn scheduled_days(
             days
         }
         OperationStatus::Waiting if operation.scheduled.is_empty() => booked.clone(),
-        OperationStatus::Waiting => operation.scheduled.clone(),
+        OperationStatus::Waiting => {
+            let today = clock.date_at(now)?;
+            let mut past = operation.scheduled.clone();
+            let mut days = past.split_off(&today);
+            let missing = open_s - days.values().sum::<i64>();
+            if missing > 0 && !past.is_empty() {
+                *days.entry(today).or_default() += missing.min(past.values().sum());
+            }
+            days
+        }
     })
 }
 

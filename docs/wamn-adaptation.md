@@ -189,6 +189,7 @@ Convert quantities to base units before comparing completed units with built out
 Reject incompatible units even when no quantity remains.
 Publishing a schedule firms planned work that starts within `firm_window_days` (default 7). An empty value firms all scheduled work.
 MRP uses the hours, start and finish of firm and open jobs from the last published schedule. Jobs without a slot use their own dates.
+If a slot has passed, MRP books the open work today. For a partly past slot, only the open hours that no longer fit move to today.
 Set `capacity_period_days` to 1 for daily capacity (default) or 7 for weekly capacity. Jobs keep their dates if the period has enough hours.
 
 Keep two load tables. Each `load_date` uses the planning time zone. Store durations as whole seconds in `bigint` columns.
