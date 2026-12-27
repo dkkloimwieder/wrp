@@ -171,13 +171,15 @@ fn late_line(keys: Keys, policy_number: u32) -> LateLineRow {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_late_line_has_its_steps_with_real_times(pool: PgPool) -> TestResult {
-    let keys = keys(&pool).await?;
-    let [item, site, center] = [keys.item, keys.site, keys.work_center].map(|id| id.to_string());
+    let result = with_charts(&pool).await?;
+    let step = result.charts.late_lines[0].line.steps[0].clone();
+    let center = step.work_center_id.ok_or("work center")?.0;
+    let (item, site) = (&step.node.item_id.0, &step.node.site_location_id.0);
     let mut new = new_run();
     new.settings["start_date"] = json!("2026-01-05");
     new.settings["timezone"] = json!("America/New_York");
     let mut run = admit(&pool, &new).await?;
-    run.finish(&with_charts(&pool).await?, DONE).await?;
+    run.finish(&result, DONE).await?;
     let (trial, days, shipped_at, steps, rest): (i32, i32, String, Value, Value) = sqlx::query_as(
         "SELECT trial, late_days, to_json(shipped_at AT TIME ZONE 'UTC') #>> '{}', steps, rest
          FROM sim_late_line WHERE policy_number = 2",
