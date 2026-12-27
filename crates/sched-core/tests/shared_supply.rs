@@ -372,3 +372,38 @@ fn large_pools() -> Result<(), SchedError> {
     }
     Ok(())
 }
+
+#[test]
+fn order_starts_before_another_job_uses_stock() -> Result<(), SchedError> {
+    let mut s = plant(2);
+    s.orders[1].earliest_start_at = Some(SchedTime(3));
+    let mut step = s.orders[0].operations[0].clone();
+    step.line_number = 2;
+    step.op_id = ExtKey("later".into());
+    step.durable_key = "later".into();
+    step.material_status = MaterialStatus::ReadyAt(SchedTime(6));
+    s.orders[0].operations.push(step);
+    let mut p = Pool::new("part");
+    p.receipt("stock", 1.into(), SchedTime(0), None);
+    p.receipt("purchase", 1.into(), SchedTime(5), None);
+    let later = NodeKey::Operation(op_key(&s.orders[0].order_ref, "later"));
+    p.upfront.insert(later.clone(), node("J0000"));
+    p.need(later, 1.into(), SchedTime(6));
+    p.need(node("J0001"), 1.into(), SchedTime(3));
+    s.pools.push(p);
+    assert_eq!(starts(&s)?, [Some(0), Some(6), Some(3)]);
+    Ok(())
+}
+
+#[test]
+fn route_past_horizon_has_no_start_to_check() -> Result<(), SchedError> {
+    let mut s = chain();
+    s.pools[0].receipts.clear();
+    s.precedence_edges[0].lag = EdgeLag::WallSeconds(20000);
+    let result = schedule(&s)?;
+    assert_eq!(
+        result.operations[0].status_reason,
+        Some(ExceptionType::NoFitInHorizon)
+    );
+    verify_schedule(&s, &result)
+}

@@ -342,13 +342,24 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
         .map(|(i, k)| (k, i))
         .collect();
     let mut check = BTreeMap::new();
+    let mut shortages = std::collections::BTreeSet::new();
     for o in &r.operations {
         if o.status_reason == Some(crate::ExceptionType::MaterialUnavailable) {
-            check.insert(NodeKey::Operation(o.op_key.clone()), Vec::new());
+            shortages.insert(NodeKey::Operation(o.op_key.clone()));
         }
     }
     for t in &r.transfers {
-        check.insert(NodeKey::Transfer(t.transfer_ref.clone()), Vec::new());
+        let key = NodeKey::Transfer(t.transfer_ref.clone());
+        if t.status_reason == Some(crate::ExceptionType::MaterialUnavailable) {
+            shortages.insert(key);
+        } else if t.dispatch_at.is_some()
+            || t.status_reason == Some(crate::ExceptionType::NoFitInHorizon)
+        {
+            check.insert(key, Vec::new());
+        }
+    }
+    for key in &shortages {
+        check.insert(key.clone(), Vec::new());
     }
     for p in &s.pools {
         let mut lots: Vec<_> = p
@@ -401,7 +412,7 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
             let base = Profile::new(p, s.config.horizon_end_at)?;
             let mut final_balance: Option<std::rc::Rc<Profile>> = None;
             for (key, q) in amounts {
-                if !windows.contains_key(key)
+                if shortages.contains(key)
                     && let Some(balance) = &final_balance
                 {
                     check
@@ -410,13 +421,16 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
                         .push((std::rc::Rc::clone(balance), q));
                     continue;
                 }
-                // A later pick can finish earlier. It cannot change an earlier dispatch.
-                let dispatch = matches!(key, NodeKey::Transfer(_)) && windows.contains_key(key);
-                let known =
-                    |other: &NodeKey| !dispatch || positions.get(other) <= positions.get(key);
+                // Later picks cannot change the check at a start or dispatch.
+                let known = |other: &NodeKey| {
+                    shortages.contains(key)
+                        || positions
+                            .get(key)
+                            .is_none_or(|i| positions.get(other) < Some(i))
+                };
                 let mut free = base.clone();
                 for (lot, _, maker) in &lots {
-                    if maker.is_some_and(known) && lot.at <= s.config.horizon_end_at {
+                    if maker.is_some_and(known) && lot.at != SchedTime(i64::MAX) {
                         free.change(lot.at, lot.qty)?;
                     }
                 }
@@ -426,7 +440,7 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
                     }
                 }
                 let free = std::rc::Rc::new(free);
-                if !windows.contains_key(key) {
+                if shortages.contains(key) {
                     final_balance = Some(free.clone());
                 }
                 check.entry(key.clone()).or_default().push((free, q));

@@ -1100,3 +1100,44 @@ fn shared_random_plants() -> Result<(), SchedError> {
     }
     Ok(())
 }
+
+#[test]
+fn a_later_pick_cannot_move_a_trip_back_inside_the_horizon() -> Result<(), SchedError> {
+    let mut shop = Shop::new();
+    shop.b.finite(PriorityPolicy::DueDate);
+    let trip = shop.ship("trip");
+    let job = shop.make("maker", "west", 1);
+    let mut s = shop.b.build();
+    let mut pool = sched_core::shared::Pool::new("part");
+    pool.need(trip.into(), 1.into(), SchedTime(0));
+    pool.receipt("buy", 1.into(), SchedTime(at(13, 0)), None);
+    pool.output(op_key(&job, "work").into(), 1.into(), None);
+    s.pools.push(pool);
+    let r = schedule(&s)?;
+    assert_eq!(r.transfers[0].status_reason, Some(NoFitInHorizon));
+    verify_schedule(&s, &r)
+}
+
+#[test]
+fn processing_can_end_past_the_horizon() -> Result<(), SchedError> {
+    let mut shop = Shop::new();
+    shop.b.finite(PriorityPolicy::DueDate);
+    let trip = shop.ship("trip");
+    let job = shop.make("maker", "west", 1);
+    let mut s = shop.b.build();
+    s.config.horizon_end_at.0 -= DAY;
+    for calendar in &mut s.calendars {
+        calendar.intervals[0].end_at = s.config.horizon_end_at;
+    }
+    let mut pool = sched_core::shared::Pool::new("part");
+    pool.need(trip.into(), 1.into(), SchedTime(0));
+    pool.output(
+        op_key(&job, "work").into(),
+        1.into(),
+        Some(received("west", 13)),
+    );
+    s.pools.push(pool);
+    let r = schedule(&s)?;
+    assert_eq!(r.transfers[0].status_reason, Some(NoFitInHorizon));
+    verify_schedule(&s, &r)
+}

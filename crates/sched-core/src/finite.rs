@@ -154,15 +154,24 @@ pub(crate) fn schedule<'v>(
                 if let MaterialStatus::ReadyAt(t) = status {
                     at = at.max(t);
                 }
-                if let Some(t) =
+                let Some(t) =
                     crp::earliest_without_material(view, key, config.horizon_end_at, |k| {
                         placements
                             .get(k)
                             .and_then(|p: &Placement| p.window.ok().map(|w| w.1))
                     })
-                {
-                    at = at.max(t);
-                }
+                else {
+                    break unscheduled(
+                        view,
+                        key,
+                        if status == MaterialStatus::UnknownBlocked {
+                            ExceptionType::MaterialUnavailable
+                        } else {
+                            ExceptionType::NoFitInHorizon
+                        },
+                    )?;
+                };
+                at = at.max(t);
                 for (&i, need) in parts {
                     let q = need.required;
                     // In a run of waiting candidates, add each earlier claim only once.
@@ -374,7 +383,9 @@ pub(crate) fn schedule<'v>(
         }
     }
     let mut result = crp::report(view, placements, &baselines)?;
-    if !profiles.is_empty() && !result.transfers.is_empty() {
+    if !profiles.is_empty()
+        && (!result.transfers.is_empty() || snapshot.pools.iter().any(|p| !p.upfront.is_empty()))
+    {
         result.placement_order = sequence.iter().copied().cloned().collect();
     }
     for e in &mut result.exceptions {
