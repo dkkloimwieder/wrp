@@ -97,6 +97,26 @@ async fn a_test_has_the_first_run_and_each_change(pool: PgPool) -> TestResult {
     assert!(case.late_days.mean.is_some() && case.lines_on_time.p90.is_some());
     assert_eq!(result.policies[2].change, None);
 
+    // A work center with more hours is a change like that of an item.
+    let press = json!({"work_center": "test-press", "site": "test-site", "extra_hours": "2"});
+    let both = json!({"policy": 1, "condition": 1, "items": [changes()[0], press]});
+    let run = start_test(&pool, first, &request(both)?).await?;
+    let more = run.run_id();
+    run.complete(|_| {}).await?;
+    let result = read_test(&pool, more).await?;
+    assert_eq!(
+        result.policies[1].policy,
+        "Extra hours test-press at test-site: 2"
+    );
+    assert_eq!(result.policies[1].change.as_ref(), Some(&press));
+    let record = read_record(&pool, more).await?;
+    let policies = &record.settings["policies"];
+    let hours = json!([{"work_center": "test-press", "site": "test-site", "hours": "2"}]);
+    assert_eq!(policies[1].get("extra_hours"), None);
+    assert_eq!(policies[2]["extra_hours"], hours);
+    assert_eq!(policies[3]["extra_hours"], hours);
+    assert_eq!(result.base_matches_first_run, Some(true));
+
     // Another catalog gives other results of the policy without a change.
     sqlx::query("UPDATE item SET unit_cost = 9 WHERE number = 'test-shell'")
         .execute(&pool)
@@ -158,6 +178,21 @@ async fn a_wrong_test_names_its_fault(pool: PgPool) -> TestResult {
         (
             json!({"policy": 1, "items": [{"item": "a", "site": "b", "order_early_days": {"purchased": {"set": 1}}}]}),
             "items[0].order_early_days.purchased is not a known setting",
+        ),
+        (
+            json!({"policy": 1, "items": [
+                {"item": "a", "site": "b", "order_early_days": {"set": 1}},
+                {"work_center": "a", "site": "b", "extra_hours": "25"}
+            ]}),
+            "items[1].extra_hours must be from 0 to 24",
+        ),
+        (
+            json!({"policy": 1, "items": [
+                {"item": "a", "site": "b", "order_early_days": {"set": 1}},
+                {"work_center": "a", "site": "b", "extra_hours": "2"},
+                {"work_center": "a", "site": "b", "extra_hours": "3"}
+            ]}),
+            "items[2] is equal to the work center and the site of entry 2",
         ),
     ] {
         assert_eq!(faults(body).await?.first().map(String::as_str), Some(fault));

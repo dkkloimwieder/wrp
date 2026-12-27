@@ -465,6 +465,11 @@ fn statistics<T>(infos: &[ValueInfo<T>]) -> Value {
 
 fn schemas(schemas: &mut Value) {
     schemas["SimulationItemChange"] = item_entry();
+    schemas["SimulationCenterChange"] = complete(json!({
+        "work_center":{"type":"string","description":"Number of the work center."},
+        "site":{"type":"string","description":"Number of its site."},
+        "extra_hours":{"type":"string","description":"The hours of extra_hours in a policy. The result of the test has no price of these hours."}
+    }));
     let number = |text: &str| nullable(json!({"type":"string","description":text}));
     schemas["SimulationStatistic"] = json!({
         "description":"One value over all trials. With one trial it has only value. Numbers are decimal strings. A trial without the value does not count. If no trial has it, the numbers are null.",
@@ -956,14 +961,16 @@ fn list() -> Value {
 }
 
 fn test_body() -> Value {
-    let mut items = array(reference("SimulationItemChange"));
+    let mut items = array(json!({"oneOf":[
+        reference("SimulationItemChange"),reference("SimulationCenterChange")
+    ]}));
     items["minItems"] = json!(1);
     items["maxItems"] = json!(MAX_CHANGES);
     object(
         json!({
             "policy":{"type":"integer","minimum":1,"description":"Number of the policy of the first run that the changes start from."},
             "condition":{"type":["integer","null"],"minimum":1,"description":"Number of the only condition of the test. Omit it for all conditions of the first run."},
-            "items":with_note(items, "The changes. An entry replaces the same settings of an old entry for this item."),
+            "items":with_note(items, "The changes. An entry replaces the same settings of an old entry for this item or this work center."),
             "note":{"type":["string","null"]}
         }),
         &["policy", "items"],
@@ -1028,7 +1035,9 @@ fn test_result() -> Value {
         "stock_value":change("Average value of the usable stock at estimated cost."),
         "holding_cost":change("Cost of holding this stock in the counted days.")
     }));
-    let entry = or_null(reference("SimulationItemChange"));
+    let entry = json!({"oneOf":[
+        reference("SimulationItemChange"),reference("SimulationCenterChange"),{"type":"null"}
+    ]});
     let policy = complete(json!({
         "policy_number":{"type":"integer","minimum":2},
         "policy":{"type":"string"},
