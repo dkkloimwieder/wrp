@@ -1,0 +1,136 @@
+//! The bike of the owner in the simulation, with MRP and a schedule on each day.
+//!
+//! The press and the bench are open from 08:00 to 16:00 on every day. A wheel takes one hour and a
+//! bike two hours. Capacity planning in MRP is off.
+
+#![expect(clippy::unwrap_used, reason = "a failed step stops the test")]
+
+mod common;
+
+use common::{HOUR, Options, Plant, PlantBuilder, Run, hour, step, units};
+use mrp_core::PoolNodeKey;
+use rust_decimal::Decimal;
+use sched_core::{RunDuration, SchedOperation, SchedTime};
+use sim_core::engine::RandomEvents;
+use sim_core::fixture::sale;
+use sim_core::world::Opening;
+
+type Nodes = [PoolNodeKey; 4];
+
+fn work(station: &str, hours: i64) -> Vec<SchedOperation> {
+    let mut row = step(10, station, 0, 0);
+    row.run_duration = RunDuration::RatePerHour(Decimal::ONE / units(hours));
+    vec![row]
+}
+
+/// A bike has 2 wheels and 1 frame, a wheel has 3 spokes. The sale of 4 bikes is due on day 10.
+fn shop() -> (Plant, Nodes) {
+    let mut b = PlantBuilder::new(200);
+    let nodes = ["bike", "wheel", "frame", "spoke"].map(|name| b.item(name));
+    let [bike, wheel, frame, spoke] = &nodes;
+    for station in ["press", "bench"] {
+        b.station(
+            station,
+            &bike.site_location_id,
+            &[(8 * HOUR, 16 * HOUR)],
+            &[],
+        );
+    }
+    b.make(
+        bike,
+        1,
+        work("bench", 2),
+        &[(wheel, units(2), 0), (frame, units(1), 0)],
+    );
+    b.make(wheel, 1, work("press", 1), &[(spoke, units(3), 0)]);
+    b.catalog.buy(frame, 3);
+    b.catalog.buy(spoke, 2);
+    let mut plant = b.build(Opening {
+        sales: vec![sale("1", bike, 4, 10)],
+        ..Opening::default()
+    });
+    for node in &nodes {
+        plant.make_whole(&node.item_id);
+    }
+    (plant, nodes)
+}
+
+fn run(plant: &Plant, days: u32, events: Option<&RandomEvents>) -> Run {
+    plant.run(&Options {
+        days,
+        events,
+        ..Options::default()
+    })
+}
+
+/// Units of an item that came from a vendor.
+fn bought(run: &Run, node: &PoolNodeKey) -> Decimal {
+    let rows = run.log.arrived.iter().filter(|row| row.3 == *node);
+    rows.map(|row| row.4).sum()
+}
+
+/// Started, good and lost units of all jobs of an item.
+fn made(run: &Run, node: &PoolNodeKey) -> [Decimal; 3] {
+    let mut sum = [Decimal::ZERO; 3];
+    for (_, _, job, good) in run.log.finished.iter().filter(|row| *row.2.node == *node) {
+        for (total, units) in sum.iter_mut().zip([job.start_qty, *good, job.scrapped()]) {
+            *total += units;
+        }
+    }
+    sum
+}
+
+/// Prints every event, for a comparison with the table.
+fn show(run: &Run, nodes: &Nodes) {
+    let text = |at: SchedTime| {
+        format!(
+            "day {} {:02}:{:02}",
+            at.0 / 86_400,
+            at.0 % 86_400 / 3_600,
+            at.0 % 3_600 / 60
+        )
+    };
+    for (at, _, usable, node, units) in &run.log.arrived {
+        println!(
+            "{} arrived {units} {}, usable {}",
+            text(*at),
+            node.item_id.0,
+            text(*usable)
+        );
+    }
+    for node in nodes {
+        for (_, from, to) in run.work(node) {
+            println!("{} to {} work on {}", text(from), text(to), node.item_id.0);
+        }
+    }
+    println!("shipped {:?}", run.shipped(0).map(text));
+}
+
+/// Nothing is left in stock, on order or in work.
+fn check_empty(run: &Run, nodes: &Nodes) {
+    for node in nodes {
+        let balance = run.world.stock().balance(node);
+        assert_eq!(
+            balance.usable() + balance.processing(),
+            Decimal::ZERO,
+            "{node:?}"
+        );
+    }
+    assert!(run.world.purchases().is_empty() && run.world.jobs().is_empty());
+}
+
+#[test]
+fn step_12_the_base_in_twelve_days() {
+    let (plant, nodes) = shop();
+    let run = run(&plant, 12, None);
+    show(&run, &nodes);
+    let [bike, wheel, frame, spoke] = &nodes;
+    assert_eq!(
+        [bought(&run, spoke), bought(&run, frame)],
+        [24, 4].map(units)
+    );
+    assert_eq!(made(&run, wheel), [8, 8, 0].map(units));
+    assert_eq!(made(&run, bike), [4, 4, 0].map(units));
+    assert_eq!(run.shipped(0), Some(hour(10, 0)));
+    check_empty(&run, &nodes);
+}
