@@ -471,6 +471,9 @@ pub struct World {
     stations: BTreeMap<sched_core::ExtKey, Station>,
     // The scheduler gives an operation without work no station.
     without_station: VecDeque<QueuedOperation>,
+    // Reservations survive completion, but never cancellation. Only planned
+    // work dates use these hours when building the next snapshot.
+    pub(crate) finished_bookings: Vec<BookedOperation>,
     // Scheduled seconds of planned lots. A lot that becomes a job takes them with it.
     lot_hours: BTreeMap<(PlannedOrderId, usize), BTreeMap<NaiveDate, i64>>,
     // Units that needs miss because of a loss. Only the rules of short production read them,
@@ -480,6 +483,19 @@ pub struct World {
 }
 
 impl World {
+    pub(crate) fn expire_bookings(&mut self, today: NaiveDate) {
+        self.finished_bookings.retain_mut(|op| {
+            while op
+                .days
+                .first_key_value()
+                .is_some_and(|(date, _)| *date < today)
+            {
+                op.days.pop_first();
+            }
+            !op.days.is_empty()
+        });
+    }
+
     /// Models manual orders without a source plan or a published schedule.
     #[cfg(feature = "test-util")]
     pub fn manual_orders(&mut self) {
@@ -614,6 +630,7 @@ impl World {
                 .map(|id| (id, Station::default()))
                 .collect(),
             without_station: VecDeque::new(),
+            finished_bookings: Vec::new(),
             lot_hours: BTreeMap::new(),
             lost: BTreeMap::new(),
             counters,

@@ -740,6 +740,7 @@ pub(crate) fn simulate_with_records<T>(
         engine.second(now)?;
     }
     engine.last_second(counted_end)?;
+    engine.world.expire_bookings(trial.end_date);
     engine.observer.close(&engine.world)?;
 
     engine.record_open_work(counted_end)?;
@@ -787,6 +788,13 @@ pub(crate) fn simulate_with_records<T>(
             last_date = end.date;
             end_at = engine.clock.day(last_date)?.first_midnight_at;
         }
+        // A shipment can end the extra days before the last allowed day.
+        let today = if end_at < engine.end_at {
+            engine.clock.date_at(end_at)?
+        } else {
+            last_date
+        };
+        engine.world.expire_bookings(today);
         engine.record_open_work(end_at)?;
         engine.trial_end = end_at;
         late_lines = engine.late_lines(end_at, last_date)?;
@@ -1249,6 +1257,7 @@ impl<'a, P: Planner> Engine<'a, P> {
                 .count();
         }
 
+        self.world.expire_bookings(date);
         let plan = self.planner.plan(date, now, &self.world)?;
         self.world.apply_plan(plan)?;
         self.waits.planned();
@@ -1855,8 +1864,17 @@ impl<'a, P: Planner> Engine<'a, P> {
         };
         let usable_at = self.ready_after(now, &job.node)?;
         self.forget_places(id);
-        self.observer
+        let done = self
+            .observer
             .finish_job(&mut self.world, id, good, usable_at)?;
+        // Cancellation removes the job without passing through completion.
+        if self.release.keep_bookings
+            && let Some(bookings) = done.booked
+        {
+            self.world
+                .finished_bookings
+                .extend(bookings.into_iter().filter(|op| !op.days.is_empty()));
+        }
         if good > Decimal::ZERO {
             self.goods_usable(usable_at, SupplyKey::Job(id));
         }

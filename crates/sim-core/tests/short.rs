@@ -1540,3 +1540,37 @@ fn row_34_the_order_of_the_rows_changes_no_run() {
     }
     assert!(reduced > 20, "{reduced}");
 }
+
+#[test]
+fn cancellation_returns_the_days_of_a_waiting_job() {
+    let mut chain = chain(&ChainSpec {
+        sells_gates: true,
+        wire_later: true,
+        ..ChainSpec::default()
+    });
+    with_capacity(&mut chain.plant);
+    let events = losing(&[(&chain.motor, 1, 0, 100)], &Events::default());
+    let run = chain.run(&events, true, 14);
+    let day = day_of(run.log.scrapped[0].0) + 1;
+    let next = run.plan_of(day).input.capacity.as_ref().unwrap();
+    let canceled = canceled(&run);
+    assert_eq!(canceled.len(), 1);
+    for job in canceled {
+        let (at, lot) = run.log.lots[&job];
+        let plan = run.plans.iter().find(|p| p.at == at).unwrap();
+        let order = plan.plan.lots.iter().find(|l| l.id == lot).unwrap();
+        let bookings = order.booked.as_ref().unwrap();
+        assert!(bookings.iter().any(|op| {
+            op.days
+                .keys()
+                .any(|d| *d >= run.plan_of(day).input.snapshot_date)
+        }));
+        for op in bookings {
+            assert!(
+                next.stored_operations
+                    .iter()
+                    .all(|other| other.work_center_id != op.work_center_id)
+            );
+        }
+    }
+}

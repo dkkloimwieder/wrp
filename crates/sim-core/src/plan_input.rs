@@ -380,6 +380,14 @@ impl<'a> PlanInput<'a> {
                 .collect();
             capacity.add_released_order(rows, today)?;
         }
+        if self.work_dates == ReleasedWorkDates::Planned {
+            let finished = world.finished_bookings.iter().map(|op| ReleasedOperation {
+                work_center_id: &op.work_center_id,
+                open_s: 0,
+                booked: &op.days,
+            });
+            capacity.add_released_order(finished, today)?;
+        }
         Ok(())
     }
 

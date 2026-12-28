@@ -367,3 +367,27 @@ fn a_late_part_covers_the_second_level_through_a_transfer_or_job() {
         }
     }
 }
+
+#[test]
+fn hours_of_a_finished_early_job_stay_and_a_late_job_has_none() {
+    let (mut s, _) = pumps(&[(8, 10)]);
+    let center = key("M");
+    let mut book = |open_s, booked: &[(NaiveDate, i64)]| {
+        let booked = booked.iter().copied().collect();
+        let operation = ReleasedOperation {
+            work_center_id: &center,
+            open_s,
+            booked: &booked,
+        };
+        let c = s.capacity.as_mut().unwrap();
+        c.stored_operations.clear();
+        c.past_open_s.clear();
+        c.add_released_order([operation], day(0)).unwrap();
+        new_lots(&s)
+    };
+    // Day 9 belongs to the other job, also after it is done.
+    let taken = [(day(9), 8 * HOUR)];
+    assert_eq!(book(8 * HOUR, &taken), [lot(8, 8, 9)]);
+    assert_eq!(book(0, &taken), [lot(8, 8, 9)]);
+    assert_eq!(book(8 * HOUR, &[]), [lot(8, 9, 10)]);
+}

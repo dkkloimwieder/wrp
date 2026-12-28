@@ -6,11 +6,12 @@ use chrono::{Days, NaiveDate};
 use mrp_core::{NodeKey, OrderType, PlannedOrderId, PlanningSnapshot, PoolNodeKey};
 
 use crate::assign::PlannedLot;
-use crate::settings::Policy;
+use crate::settings::{Policy, ReleasedWorkDates};
 
 /// The release windows of one policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseRule {
+    pub(crate) keep_bookings: bool,
     replan_days: u32,
     release_days: u32,
     // Only the items with a planning time fence.
@@ -45,6 +46,7 @@ impl ReleaseRule {
                 (node, row.planning_time_fence_days)
             });
         Self {
+            keep_bookings: policy.effective_released_work_dates() == ReleasedWorkDates::Planned,
             replan_days: policy.replan_days,
             release_days: policy.effective_release_days(),
             fences: fences.collect(),
