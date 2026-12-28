@@ -1,0 +1,71 @@
+//! Small scheduler steps of the owner, each one with a table calculated by hand.
+//!
+//! The press and the bench are open from 08:00 to 16:00 on every day. A wheel takes one hour and a
+//! bike two hours.
+
+use rust_decimal::Decimal;
+use sched_core::{
+    Direction, MaterialConstraintMode, NodeKey, PriorityPolicy, ResourceSelector, RunDuration,
+    SchedulingSnapshot,
+    fixture::{SnapshotBuilder, op_key, operation},
+    schedule, verify_schedule,
+};
+
+const HOUR: i64 = 3_600;
+const DAY: i64 = 24 * HOUR;
+
+/// Returns the seconds of an hour if the schedule begins at midnight of the day `now`.
+fn at(now: i64, day: i64, hour: i64) -> i64 {
+    (day - now) * DAY + hour * HOUR
+}
+
+/// Two jobs on one station with their units, their hours for one unit and their due days.
+fn two_jobs(now: i64, units: i64, hours: i64, due: [i64; 2]) -> (SchedulingSnapshot, [NodeKey; 2]) {
+    let mut b = SnapshotBuilder::default();
+    b.config(Direction::Forward, MaterialConstraintMode::On, 7 * DAY);
+    b.finite(PriorityPolicy::DueDate);
+    let open = b.daily_shifts("open", 7, &[(8 * HOUR, 16 * HOUR)]).unwrap();
+    let station = b.resource("station", &open);
+    let mut n = 0;
+    let jobs = due.map(|day| {
+        n += 1;
+        let station = ResourceSelector::Specific(station.clone());
+        let run = RunDuration::RatePerHour(Decimal::ONE / Decimal::from(hours));
+        let mut step = operation("make", 1, station, run);
+        step.remaining_qty = units.into();
+        let order = b.order(&format!("job {n}"), at(now, day, 0), [step]);
+        NodeKey::Operation(op_key(&order, "make"))
+    });
+    (b.build(), jobs)
+}
+
+/// Compares the start and the end of job 1 and of job 2.
+#[track_caller]
+fn check(s: &SchedulingSnapshot, expected: [(i64, i64); 2]) {
+    let result = schedule(s).unwrap();
+    verify_schedule(s, &result).unwrap();
+    let rows: Vec<_> = result
+        .operations
+        .iter()
+        .map(|o| {
+            println!(
+                "{:?} {:?} {:?}",
+                o.op_key.order_ref, o.scheduled_start_at, o.scheduled_end_at
+            );
+            (
+                o.scheduled_start_at.unwrap().0,
+                o.scheduled_end_at.unwrap().0,
+            )
+        })
+        .collect();
+    assert_eq!(rows, expected);
+}
+
+#[test]
+fn step_10_the_earlier_due_day_goes_first_on_one_press() {
+    let (s, _) = two_jobs(8, 8, 1, [10, 9]);
+    check(
+        &s,
+        [(at(8, 9, 8), at(8, 9, 16)), (at(8, 8, 8), at(8, 8, 16))],
+    );
+}
