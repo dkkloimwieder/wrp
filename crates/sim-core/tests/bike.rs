@@ -263,3 +263,69 @@ fn step_20_the_press_can_start_a_job_without_a_date_for_its_second_part() {
     assert_eq!(run.work(&a), [(0, hour(0, 8), hour(0, 12))]);
     assert_eq!(run.work(&b), [(0, hour(0, 12), hour(0, 16))]);
 }
+
+/// Check all real orders, including the sizes of individual lots.
+fn orders(run: &Run, nodes: &Nodes, wheels: &[i64], bikes: &[i64], lost: i64, transfers: usize) {
+    let [bike, wheel, frame, spoke] = nodes;
+    let log = &run.log;
+    assert_eq!(log.created.len(), wheels.len() + bikes.len());
+    assert_eq!(log.placed.len(), wheels.len() + bikes.len());
+    assert_eq!(log.ordered.len(), transfers);
+    assert!(
+        run.world.jobs().is_empty()
+            && run.world.purchases().is_empty()
+            && run.world.transfers().is_empty()
+    );
+    for (product, part, lots, per, scrap) in
+        [(wheel, spoke, wheels, 3, lost), (bike, frame, bikes, 1, 0)]
+    {
+        let starts: Vec<_> = log
+            .finished
+            .iter()
+            .filter(|row| *row.2.node == *product)
+            .map(|row| row.2.start_qty)
+            .collect();
+        assert_eq!(starts, lots.iter().copied().map(units).collect::<Vec<_>>());
+        let total = lots.iter().sum::<i64>();
+        assert_eq!(made(run, product), [total, total - scrap, scrap].map(units));
+        assert_eq!(bought(run, part), units(total * per));
+    }
+}
+
+fn shifts(run: &Run, node: &PoolNodeKey, expected: &[(u32, i64, i64)]) {
+    let segments = run
+        .log
+        .started
+        .iter()
+        .filter(|row| row.node == *node)
+        .flat_map(|row| &row.run.segments);
+    let actual: Vec<_> = segments
+        .map(|s| (s.interval.start_at, s.interval.end_at))
+        .collect();
+    let times: Vec<_> = expected
+        .iter()
+        .map(|&(day, start, end)| (hour(day, start), hour(day, end)))
+        .collect();
+    assert_eq!(actual, times, "{node:?}");
+}
+
+#[test]
+fn step_21_frames_arrive_two_days_late() {
+    let (plant, nodes) = shop();
+    let [bike, wheel, frame, _] = &nodes;
+    let mut events = losing(&[], &Events::default());
+    events.late_purchase = Some((format!("number {}", frame.item_id.0), 2));
+    let run = run(&plant, 12, Some(&events));
+    show(&run, &nodes);
+    orders(&run, &nodes, &[8], &[4], 0, 0);
+    assert!(
+        run.log
+            .arrived
+            .iter()
+            .any(|row| row.3 == *frame && row.0 == hour(11, 0) && row.4 == units(4))
+    );
+    shifts(&run, wheel, &[(8, 8, 16)]);
+    shifts(&run, bike, &[(11, 8, 16)]);
+    assert_eq!(run.shipped(0), Some(hour(11, 16)));
+    check_empty(&run, &nodes);
+}
