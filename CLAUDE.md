@@ -211,7 +211,9 @@ The repository separates planning, database access, and migrations.
 - `migrations/0033_simulation_held_hours.sql` adds the nullable `held_seconds`, `gap_seconds` and `late_days_behind` to `sim_center_week`.
 - `migrations/0034_simulation_proposal_values.sql` adds three nullable values to `sim_item_check` that two proposals need. Null means an older run, never 0.
 - `migrations/0035_scheduled_means_firm.sql` adds MRP dates and the settings for grouping, tolerance, capacity periods and firming.
-  Publication firms scheduled planned work within the firm window. MRP reads the hours, start and finish of firm and open jobs from the last published schedule.
+  Publication firms a job when its first operation has a slot in the firm window.
+  Until the schedule gives the job an end, MRP keeps its due date.
+  Only booked open hours count as work done.
 
 - `migrations/0036_supply_links.sql` stores `supply_links` on the system and the schedule.
   Use `mrp_core::shared::pools` for live balances after hard allocations.

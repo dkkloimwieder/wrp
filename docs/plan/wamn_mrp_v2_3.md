@@ -1095,7 +1095,7 @@ Keep expired stock and uncertain receipts out of free supply.
 **Step A.** Start with usable stock. Add open orders from their expected arrival
 minus `open_order_tolerance_days`, including orders beyond the horizon. Zero
 means on time. Empty (the default) counts every order from the first day.
-Subtract needs and expired stock. When the balance falls below safety stock,
+Subtract needs and expired stock. Ignore expiry after the calculation horizon. When the balance falls below safety stock,
 add lots sized by the item settings. A rework job cannot supply its own input.
 
 Report `reschedule_in` only when arrival is after the need.
@@ -1129,21 +1129,25 @@ A refill keeps its trigger and quantity even if a need uses it. Only hard
 policy reports a separate safety stock shortfall and recovery. Assign real orders and new lots together in
 `mrp_due_date` order. Real orders win ties. Among lots tied on the MRP date,
 use the earliest usable receipt first. This date order says which demand the
-order covers. It stays fixed when the schedule moves. Use `mrp_start_date`
-for the material needs of the order.
+order covers. With a tolerance, rank an open order by its expected arrival
+minus the tolerance, even when the tolerance is zero.
+Use `mrp_start_date` to calculate material quantities.
+Use the scheduled need date to check whether a lot is still usable.
 
-**Hours by date.** Publishing a schedule firms fully scheduled planned work
-in the same transaction. The first operation must start within
+**Hours by date.** Publishing a schedule firms planned work in the same transaction.
+Only the first operation needs a slot that starts within
 `firm_window_days` (7 days by default). An empty window setting firms all
-scheduled work. Later jobs remain a preview.
+work with a first slot. Later jobs remain a preview.
 
 For firm and open jobs, read the slots of the last published schedule.
 Use the first start, the last finish and the hours on each booked day.
+Count only booked hours between the actual start and the snapshot as work done.
+Count overlapping bookings for one operation once.
 Keep open work in the remaining slot. Book the remaining open hours today if they no longer fit in the slot.
 An open job with a past slot finishes no earlier than today.
 Supply arrives at the finish. Apply goods processing before use.
 Firming copies the planned daily hours in the same transaction, including when publication firms the job.
-A job with a slot uses only the slot. A job without a slot keeps its own dates.
+A job with a complete schedule uses its slots. Until the job has an end, its supply keeps the MRP due date.
 Use its valid stored days first, including after conversion. Otherwise reconstruct its hours as in section 4.2.
 
 With capacity on, place new lots in the remaining hours, latest need first.

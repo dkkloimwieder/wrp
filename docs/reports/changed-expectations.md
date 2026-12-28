@@ -64,3 +64,13 @@ The first six tests keep their old expected values with corrected data.
 | `row_27_work_and_a_transfer_across_two_plans_count_once` | The run uses the priority rule latest_start. |
 | `work_without_time_goes_first` → `work_without_time_has_the_same_rank_rule` | B1, A1 → A1, B1. Work without duration has a place in the one priority list. |
 | `row_30_the_units_of_each_order_balance_with_short_production` | More than 5 canceled jobs → at least 5. |
+
+## Sales between schedules and jobs with a missing part
+
+These changes supersede the earlier sales results above.
+
+| Step | Test | Old result | New result and rule |
+| --- | --- | --- | --- |
+| 17 | `a_known_sale_ships_on_its_date_and_not_before` | Days 8, 8, 10, 9, unshipped | Day 8 for all five policies. A sale outside the current schedule can use free stock on its due date. |
+| 17 | `a_new_sale_between_two_plans_takes_only_free_units` | Shared (6, open) with either receipt | With 6 incoming both ship on day 6. With 5 the second stays open. The first sale keeps its units. |
+| 20 | `an_incomplete_schedule_leaves_the_lot_planned` → `an_incomplete_schedule_starts_the_first_operation` | No job | The first step runs from hour 0 to hour 4. The second waits for a slot. |

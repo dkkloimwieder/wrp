@@ -78,7 +78,7 @@ into UTC [start_at, end_at) intervals      SchedError>
 
    * **Early starts.** `ExtractOptions.max_days_early` is an `i32`. It applies to all planned orders and firm planned orders in the schedule.
      The default of `0` keeps the MRP release date. A positive value lets an order start that many calendar days early.
-     A value of `-1` removes the release date limit. Work orders have no release date limit.
+     A value of `-1` removes the release date limit. The same limit applies to a work order until work starts.
      The scheduler rejects values below `-1`. Any value other than zero requires `material_mode = 'on'`.
 
    * **Supply links.** With material checks on, a finite schedule uses `supply_links`.
@@ -852,7 +852,7 @@ Canonical output ordering:
 
 4. **Forward Placement (`Direction::Forward`):**
 
-   * **Ready list:** An op is ready when it is not marked `Unscheduled`, and every direct predecessor has an end time. One list holds the ready ops of all orders. Pick one, place it, then add the successors that became ready. A ready op with zero setup and zero run is placed at once at `earliest_allowed_start(op)`, with no booking, before the next pick.
+   * **Ready list:** An op is ready when it is not marked `Unscheduled`, and every direct predecessor has an end time. One list holds the ready ops of all orders. Pick one, place it, then add the successors that became ready.
 
    * **Pick order by `PriorityPolicy` (the lowest key is first):**
 
@@ -1244,7 +1244,8 @@ The results transaction writes one `sched_order` row for each snapshot order and
 
 An ejected advisory order without an active BOM operation gets an order row and one `invalid_data` message per fault. It gets no operation row. The extractor skips a work order with no operations left to schedule.
 
-For a work order, the extractor takes `due_at` from `required_completion_at` and leaves `earliest_start_at` null. A null `required_completion_at` gives `due_at = horizon_end_at` and `without_due_time = true`. If the extractor cannot decode `required_completion_at`, it reports an order failure and uses the same fallback for the ejected order. It ignores `planned_end_at`, which is a result of planning and not a requirement.
+For a work order, the extractor takes `due_at` from `required_completion_at` and uses the local date of `planned_start_at` as the release date.
+Leave `earliest_start_at` null if work has started or the planned start is missing. A null `required_completion_at` gives `due_at = horizon_end_at` and `without_due_time = true`. If the extractor cannot decode `required_completion_at`, it reports an order failure and uses the same fallback for the ejected order. It ignores `planned_end_at`, which is a result of planning and not a requirement.
 
 For firm planned orders and planned orders, the due date is the earlier of these two dates:
 
@@ -1273,6 +1274,10 @@ If the calculation puts the date outside the supported range, extraction fails.
 With `-1`, the extractor leaves `earliest_start_at` null.
 The `sched_order` row keeps the value the engine uses, even if it precedes `snapshot_at`.
 The engine always respects `snapshot_at`, predecessors and the material and capacity rules for the run.
+
+Publication firms planned work when the first operation has a slot in the firm window.
+A missing part can block a later operation without blocking the first one under operation scope.
+Until the job has an end, its supply keeps the MRP due date.
 
 Each operation points to an order of the same run and keeps its source line number. Work orders use `work_order_operation_id`. Both types of planned order use `bom_operation_id`.
 

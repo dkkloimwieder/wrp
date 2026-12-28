@@ -108,7 +108,7 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 - A run from before `schedule_days`, `release_days` and `released_work_dates` has none of them. It made a schedule only with each plan, had no release ahead and used the planned dates.
 - A run from before `allow_short_production` has no value for it and works as with false.
 - `allow_short_production` is not a system setting. In the real app, a person decides to start a job with fewer units.
-- With a release ahead, `max_days_early` has no effect, because a job can always start early.
+- `max_days_early` applies until the job starts, even after release.
 - `latest_start` puts the work with the earliest latest start first. This is the due time minus the remaining work of the job, counted in the normal opening hours of the stations. See section 4.4 of the scheduling document. Days that pass and repairs do not change the order of two waiting jobs. With `critical_ratio`, days alone can change it.
 - A run stores its `priority_policy`. Another default changes only new settings that name no rule.
 - The first policy is the base of the comparison.
@@ -490,7 +490,7 @@ The simulation starts with the open orders of the database or of the data set. T
 - The parts that the order took for the units that are left and the work on them are in the opening value at standard cost. If the order loses all its units, this value is a loss.
 - Goods in transit arrive on the delivery date. Goods past this date arrive on the start date. The value is the standard cost.
 - The units of a transfer that did not leave yet are a released transfer with its dispatch date.
-- A firm planned order starts as a released order with all parts and operations of the BOM. An early start of it has no limit of days.
+- A firm planned order starts as a released order with all parts and operations of the BOM. The early start limit applies until work begins.
 - The simulation does not keep reservations. The reserved units are free. One warning gives the number of the firm planned orders and of the reservations.
 - A work order that has all its good units starts no job. A warning names it.
 
@@ -561,7 +561,7 @@ Steps 3, 4 and 5 run once. At T only steps 1, 2 and 7 run.
 
 | Order | Window | Becomes real |
 | --- | --- | --- |
-| Work order | Release date before the date of the plan + `release_days` | At the plan. It takes no parts yet. |
+| Work order | First scheduled start before the plan date + `release_days` | At the schedule. Later operations may still lack dates. |
 | Work order with `release_days` 0 | none | When its first operation is ready and tries to start |
 | Transfer | Release date before the next plan | At the plan. It waits at its origin until its scheduled dispatch. |
 | Purchase | Release date before the next plan | On the first release date of its group |
@@ -617,7 +617,7 @@ An operation starts when all these conditions are true.
 - Its assigned parts are in stock. With `material_scope` `order`, the first operation waits for all parts of the job and takes them.
 
 If the previous job on the station ended before its scheduled end, the first job in the line can start early.
-A planned lot never starts before its earliest start. A released job has none.
+The early start limit still holds after release. It ends when the job starts.
 If the first job is due and cannot start, the station takes the next job in the line that can start.
 An operation without work needs no station.
 
@@ -678,7 +678,7 @@ Example: a pump needs a motor, and a motor needs a wire. Each level has a job fo
 
 A sale ships from the first midnight of its need date on, as soon as the full open quantity is assigned and in stock.
 A line with releases has one sale for each release. If the item is a phantom, the sale waits for all its parts.
-If no plan knows a sale on its need date, the sale takes free units. See section 7.
+If the current schedule does not know a sale on its need date, the sale takes only free units. See section 7.
 
 ## 7. What the planner knows
 
@@ -688,17 +688,17 @@ If no plan knows a sale on its need date, the sale takes free units. See section
 | Sales | Known from the start of the run. With `sales_known_days` N, known from N days before the need date. |
 | Item settings of the policy | They replace the stored values. The factory uses the real yield and the real part use of the random events. |
 | Shipped sale | Stays in the input as a fulfilled quantity, so it still consumes its forecast |
-| Running operation | Known end. MRP counts the remaining hours. The scheduler gets the station closed until then. |
+| Running operation | Known end. MRP counts only booked open hours as work done. The scheduler gets the station closed until then. |
 | Later operation of a started job | Starts no earlier than the end of the previous one plus move, wait and queue time |
 | Parts of a job | Parts already taken are no longer a need. The other parts need their real quantity. |
-| Finish of an open job | With `released_work_dates` `planned`, its planned receipt. With `schedule`, the end of its last operation in the last schedule. A job without a place there uses its planned receipt. |
+| Finish of an open job | With `released_work_dates` `planned`, its planned receipt. With `schedule`, the end of its last operation in the last schedule. Until the job has an end, its supply keeps the MRP due date. |
 | Hours of an open job | With `planned`, the days that MRP booked. Open hours of days that are over can only delay the finish of a late lot. With `schedule`, the days of the last schedule. |
 | Open job or ordered transfer after its planned date | It keeps its date. MRP itself expects it on the day of the plan, so the need gets no second order. The due time of the scheduler does not change. The remaining days of a job come from the real rest of the work. The database knows only the rates of the open operations or the planned interval, so the projected dates can differ. |
 | Late planned lot | Its due time is the last receipt date that is in time for its first need. A job keeps this due time, as in a conversion on the database. |
 | Ordered transfer | A transfer that awaits its dispatch, with a need at its origin |
 | Free units in stock | The schedule counts them for needs that lack units, in the order of the needs. A forecast gets none. |
 | Goods in processing | A supply with its usable date |
-| Late purchase or transfer | The promised date until this date. From then on the new date. The order still covers its first need, so MRP orders nothing for it. |
+| Late purchase or transfer | The promised date until this date. From then on the new date. With a tolerance, MRP counts the order from its new arrival minus the tolerance. |
 | Repair | Known end, from the moment of the stop |
 | Future stop | Unknown. The daily hours of MRP stay complete. |
 | Scrap | Known at the end of each operation. MRP and the scheduler then see the units that are left. |
@@ -713,7 +713,7 @@ With `schedule`, the lots that are not released can take other days in each plan
 - A sale that is not known yet is no demand, consumes no forecast and does not ship. This also holds in the extra days.
 - All sales count in the results. A trial also waits for a due line that no plan knows yet.
 - With `replan_days` above 1, a sale can be due before a plan knew it. On its need date it takes free units. It never takes units that belong to another need, also not those of a forecast. If they are not enough, it waits for new free units or for the next plan.
-- No schedule sees such a sale. The schedule gives free units first to the needs that the plan knows.
+- Until the next schedule, the sale has no scheduled time. The schedule gives free units first to the needs that the plan knows.
 - The parts of a phantom are unknown without a plan. So a sale of a phantom waits for the next plan.
 - A sale that becomes known changes no real order. MRP covers it with free units, with planned orders and with new orders.
 - Such a sale is no loss. With short production, it makes no released order smaller, and it uses up no lost unit.
