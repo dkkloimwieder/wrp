@@ -243,3 +243,41 @@ fn step_18_the_early_limit_holds_for_a_job_that_has_not_started() {
         assert_eq!(run.shipped(0), Some(hour(10, 0)));
     }
 }
+
+#[test]
+fn step_20_the_press_can_start_a_job_without_a_date_for_its_second_part() {
+    let mut builder = PlantBuilder::new(30);
+    let [a, b, part] = ["A", "B", "part"].map(|name| builder.item(name));
+    builder.station("press", &a.site_location_id, &[(8 * HOUR, 16 * HOUR)], &[]);
+    let press = step(10, "press", 0, 14400);
+    builder.make(
+        &a,
+        1,
+        vec![press.clone(), step(20, "press", 0, 3600)],
+        &[(&part, units(1), 1)],
+    );
+    builder.make(&b, 1, vec![press], &[]);
+    builder.station(
+        "closed",
+        &a.site_location_id,
+        &[(8 * HOUR, 16 * HOUR)],
+        &[0, 1, 2, 3, 4],
+    );
+    builder.make(&part, 1, work("closed", 1), &[]);
+    let plant = builder.build(Opening {
+        sales: vec![sale("A", &a, 1, 1), sale("B", &b, 1, 2)],
+        ..Opening::default()
+    });
+    let options = Options {
+        days: 2,
+        release_days: 7,
+        work_dates: ReleasedWorkDates::Schedule,
+        max_days_early: -1,
+        ..Options::default()
+    };
+    let mut prepared = plant.prepare(&options);
+    prepared.policy.display_horizon_days = 3;
+    let run = plant.run_prepared(&prepared, &options);
+    assert_eq!(run.work(&a), [(0, hour(0, 8), hour(0, 12))]);
+    assert_eq!(run.work(&b), [(0, hour(0, 12), hour(0, 16))]);
+}

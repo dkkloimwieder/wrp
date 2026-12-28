@@ -286,7 +286,7 @@ pub(crate) async fn finish(
              JOIN mrp_planned_order p ON p.mrp_run_id=r.mrp_run_id AND p.id=o.planned_order_id
              WHERE r.id=$1 AND p.order_type='work'
              GROUP BY o.planned_order_id,r.id
-             HAVING bool_and(a.status='scheduled' AND a.scheduled_start_at IS NOT NULL AND a.scheduled_end_at IS NOT NULL)
+             HAVING (array_agg(a.status='scheduled' ORDER BY a.line_number))[1]
              AND (r.firm_window_days IS NULL OR
                   (min(a.scheduled_start_at) AT TIME ZONE r.planning_timezone)::date -
                   (r.snapshot_at AT TIME ZONE r.planning_timezone)::date < greatest(1,r.firm_window_days))

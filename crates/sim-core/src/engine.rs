@@ -1352,20 +1352,6 @@ impl<'a, P: Planner> Engine<'a, P> {
         let end = (self.end_at, self.end_date);
         self.until = self.schedules.get(next).copied().unwrap_or(end);
         let mut schedule = self.planner.schedule(date, now, &self.world)?;
-        let mut counts = BTreeMap::new();
-        for row in &schedule.operations {
-            if let WorkRef::Planned(id) = row.work {
-                *counts.entry(id).or_insert(0usize) += 1;
-            }
-        }
-        schedule.operations.retain(|row| match row.work {
-            WorkRef::Planned(id) => self
-                .world
-                .lots()
-                .get(&id)
-                .is_none_or(|lot| counts[&id] >= lot.operations),
-            WorkRef::Job(_) => true,
-        });
         self.wakes.clear();
         self.waiting.clear();
         self.overdue.clear();

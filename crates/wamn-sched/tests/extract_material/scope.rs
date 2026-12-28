@@ -568,3 +568,22 @@ async fn missing_and_increased_inputs_warn_once_at_the_consumer(pool: PgPool) ->
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn step_20_the_first_slot_firms_work_with_an_undated_second_part(pool: PgPool) -> TestResult {
+    let (job, _, need) = planned(&pool).await?;
+    job.peg(
+        need,
+        "purchase_order_line",
+        Some(job.purchase_line().await?),
+        None,
+        false,
+    )
+    .await?;
+    job.publish_mrp().await?;
+    let mut opts = options(&job, Operation, 0);
+    opts.run_type = RunType::Authoritative;
+    let result = run(&pool, &opts).await?;
+    assert_eq!(result.firmed_orders, 1);
+    Ok(())
+}

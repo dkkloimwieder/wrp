@@ -735,14 +735,14 @@ fn row(item: &str, operation: usize, from: i64, to: i64) -> (String, usize, i64,
 }
 
 #[test]
-fn an_incomplete_schedule_leaves_the_lot_planned() {
+fn an_incomplete_schedule_starts_the_first_operation() {
     let mut bench = Bench::default();
     bench.lot(vec![
         (work(4), Some("M1"), 0, 4),
         (work(4), Some("M1"), 4, 8),
     ]);
     bench.schedule.operations.pop();
-    assert!(bench.run(None).created.is_empty());
+    assert_eq!(starts(&bench.run(None)), [row("A1", 0, 0, 4)]);
 }
 
 #[test]

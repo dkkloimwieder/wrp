@@ -92,3 +92,23 @@ fn step_11_the_urgent_job_takes_the_wheels_in_stock() {
         [(at(9, 11, 8), at(9, 11, 16)), (at(9, 9, 8), at(9, 9, 16))],
     );
 }
+
+#[test]
+fn step_20_a_missing_part_blocks_only_the_second_step() {
+    let (mut s, _) = two_jobs(0, 1, 4, [1, 2]);
+    let mut finish = s.orders[0].operations[0].clone();
+    finish.op_id = sched_core::ExtKey("finish".into());
+    finish.durable_key = "finish".into();
+    finish.line_number = 2;
+    finish.material_status = sched_core::MaterialStatus::UnknownBlocked;
+    s.orders[0].operations.push(finish);
+    let result = schedule(&s).unwrap();
+    verify_schedule(&s, &result).unwrap();
+    let slots: Vec<_> = result
+        .operations
+        .iter()
+        .map(|op| op.scheduled_start_at.zip(op.scheduled_end_at))
+        .collect();
+    let slot = |h| Some((SchedTime(h * HOUR), SchedTime((h + 4) * HOUR)));
+    assert_eq!(slots, [slot(8), None, slot(12)]);
+}
