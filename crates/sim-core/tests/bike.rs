@@ -7,12 +7,14 @@
 
 mod common;
 
+use common::losses::losing;
 use common::{HOUR, Options, Plant, PlantBuilder, Run, hour, step, units};
 use mrp_core::PoolNodeKey;
 use rust_decimal::Decimal;
 use sched_core::{RunDuration, SchedOperation, SchedTime};
 use sim_core::engine::RandomEvents;
 use sim_core::fixture::sale;
+use sim_core::settings::Events;
 use sim_core::world::Opening;
 
 type Nodes = [PoolNodeKey; 4];
@@ -132,5 +134,22 @@ fn step_12_the_base_in_twelve_days() {
     assert_eq!(made(&run, wheel), [8, 8, 0].map(units));
     assert_eq!(made(&run, bike), [4, 4, 0].map(units));
     assert_eq!(run.shipped(0), Some(hour(10, 0)));
+    check_empty(&run, &nodes);
+}
+
+#[test]
+fn step_13_the_wheel_job_loses_one_wheel() {
+    let (plant, nodes) = shop();
+    let [bike, wheel, frame, spoke] = &nodes;
+    let events = losing(&[(wheel, 1, 0, 1)], &Events::default());
+    let run = run(&plant, 16, Some(&events));
+    show(&run, &nodes);
+    assert_eq!(
+        [bought(&run, spoke), bought(&run, frame)],
+        [27, 4].map(units)
+    );
+    assert_eq!(made(&run, wheel), [9, 8, 1].map(units));
+    assert_eq!(made(&run, bike), [4, 4, 0].map(units));
+    assert!(run.shipped(0).unwrap() > hour(10, 0));
     check_empty(&run, &nodes);
 }
