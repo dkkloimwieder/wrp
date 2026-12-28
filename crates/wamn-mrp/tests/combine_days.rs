@@ -306,7 +306,8 @@ async fn only_active_sources_decide_whether_an_item_is_made(pool: PgPool) -> Res
     assert_eq!(used.sources.len(), 2);
     assert_eq!(policy(&used, gear)?.lot_sizing_rule, LotSizingRule::L4l);
     let (_, result) = planned(&pool, Some(CombineDays::Days(1))).await?;
-    assert_eq!(lots(&result, gear), two_lots());
+    // Empty tolerance counts the four firm units from day one.
+    assert_eq!(lots(&result, gear), vec![(day(5), 1.into())]);
     Ok(())
 }
 

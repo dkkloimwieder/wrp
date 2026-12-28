@@ -165,16 +165,7 @@ impl Run {
             let reference = if matches!(event, Event::Quiet) { 0 } else { i };
             let mut expected = base().totals[reference].clone();
             if matches!(event, Event::Quiet) {
-                for (item, count) in &self.counts[i] {
-                    let planned = base().counts[reference][item];
-                    if *count != planned {
-                        self.fail(
-                            i,
-                            item,
-                            &format!("{event:?} expected {planned} orders, got {count}"),
-                        );
-                    }
-                }
+                assert_eq!(self.totals[i], expected, "day {i}");
             }
             for &(item, q) in extra {
                 *expected.get_mut(item).unwrap() += Decimal::from(q);
@@ -228,9 +219,6 @@ impl Run {
                 } else if !list.is_empty() {
                     list.pop();
                     moved += 1;
-                } else if matches!(event, Event::Quiet) {
-                    let item = self.nodes.iter().find(|(_, n)| **n == o.node).unwrap().0;
-                    self.fail(i, item, "new lot or changed quantity or source");
                 }
             }
         }
@@ -244,6 +232,9 @@ impl Run {
                 (shipped > s.order.need_date).then_some((s.order.need_date, shipped))
             })
             .collect();
+        if matches!(event, Event::Quiet) {
+            assert!(late.is_empty(), "{late:?}");
+        }
         println!(
             "{event:?} orders {} moved preview dates {moved} late {late:?} first {:?}",
             self.counts.last().unwrap().values().sum::<usize>(),

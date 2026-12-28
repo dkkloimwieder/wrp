@@ -283,12 +283,6 @@ fn reschedule(
         else {
             continue;
         };
-        let tolerance = receipt.material_due().filter(|&due| {
-            due > need
-                && snapshot
-                    .open_order_tolerance_days
-                    .is_none_or(|days| (due - need).num_days() <= i64::from(days))
-        });
         if available == need
             || (receipt.supply_type == SupplyType::FirmPlannedOrder && available <= need)
         {
@@ -302,54 +296,50 @@ fn reschedule(
         let node = &receipt.node;
         let policy = policies[&(&node.item_id, &node.site_location_id)];
         let shift = (suggested - scheduled).num_days();
-        let action_type = if available > need
-            && (tolerance.is_some()
-                || receipt.revised_eta_date.is_some()
-                || receipt.wanted_date.is_some()
-                || shift < -i64::from(policy.reschedule_in_dampener_days))
-        {
-            ActionType::RescheduleIn
-        } else if available < need && shift > i64::from(policy.reschedule_out_dampener_days) {
-            let key = SupplyRef::External {
-                supply_type: receipt.supply_type,
-                id: receipt.id.clone(),
-            };
-            if pools
-                .get(node)
-                .is_some_and(|pool| pool.alternatives.contains_key(&key))
-            {
-                continue;
-            }
-            let free = qty::checked_sub(receipt.remaining_qty, reserved)?;
-            if free > Decimal::ZERO
-                && let Some(margin) = margins.get_mut(node)
-            {
-                // The rescheduled units can support the floor as soon as processing ends.
-                let Ok(suggested_available) = calendars
-                    .site(&node.site_location_id)
-                    .and_then(|site| add_gr_days(&site, suggested, receipt.gr_processing_days))
-                else {
-                    continue;
+        let action_type =
+            if available > need && shift < -i64::from(policy.reschedule_in_dampener_days) {
+                ActionType::RescheduleIn
+            } else if available < need && shift > i64::from(policy.reschedule_out_dampener_days) {
+                let key = SupplyRef::External {
+                    supply_type: receipt.supply_type,
+                    id: receipt.id.clone(),
                 };
-                let gap = available..suggested_available.max(available);
-                if margin
-                    .by_date
-                    .range(gap.clone())
-                    .any(|(_, &qty)| qty < free)
+                if pools
+                    .get(node)
+                    .is_some_and(|pool| pool.alternatives.contains_key(&key))
                 {
                     continue;
                 }
-                for (_, qty) in margin.by_date.range_mut(gap) {
-                    *qty = qty::checked_sub(*qty, free)?;
+                let free = qty::checked_sub(receipt.remaining_qty, reserved)?;
+                if free > Decimal::ZERO
+                    && let Some(margin) = margins.get_mut(node)
+                {
+                    // The rescheduled units can support the floor as soon as processing ends.
+                    let Ok(suggested_available) = calendars
+                        .site(&node.site_location_id)
+                        .and_then(|site| add_gr_days(&site, suggested, receipt.gr_processing_days))
+                    else {
+                        continue;
+                    };
+                    let gap = available..suggested_available.max(available);
+                    if margin
+                        .by_date
+                        .range(gap.clone())
+                        .any(|(_, &qty)| qty < free)
+                    {
+                        continue;
+                    }
+                    for (_, qty) in margin.by_date.range_mut(gap) {
+                        *qty = qty::checked_sub(*qty, free)?;
+                    }
+                    if let Some(pool) = pools.get_mut(node) {
+                        pool.rescheduled_out.insert(key, suggested_available);
+                    }
                 }
-                if let Some(pool) = pools.get_mut(node) {
-                    pool.rescheduled_out.insert(key, suggested_available);
-                }
-            }
-            ActionType::RescheduleOut
-        } else {
-            continue;
-        };
+                ActionType::RescheduleOut
+            } else {
+                continue;
+            };
         actions.push(ActionMessage {
             node: node.clone(),
             target: net::receipt_target(receipt)?,

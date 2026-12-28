@@ -1273,7 +1273,7 @@ fn row_26_reschedule_in_only_beyond_the_in_dampener() -> Result<(), PlanError> {
     let mut s = b.build();
     s.sources[0].vendor_calendar_id = Some(vendor);
     s.policies[0].reschedule_in_dampener_days = 2;
-    let result = plan_in_both_orders(&s)?;
+    let mut result = plan_in_both_orders(&s)?;
     assert!(result.planned_orders.is_empty());
     let row = assert_coverage(&result, &sale, 3, 10, [0, 10, 0], Some(6), true);
     assert_pegs(&result, row, &[(&po, 10, Late(6), None)]);
@@ -1290,6 +1290,7 @@ fn row_26_reschedule_in_only_beyond_the_in_dampener() -> Result<(), PlanError> {
     );
 
     s.policies[0].reschedule_in_dampener_days = 3;
+    result.actions.clear();
     assert_eq!(plan_in_both_orders(&s)?, result);
     Ok(())
 }

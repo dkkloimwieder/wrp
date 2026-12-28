@@ -226,12 +226,11 @@ fn tolerance_keeps_the_deficit_until_the_order_arrives() -> Result<(), PlanError
         mrp_core::SupplyRef::Planned(result.planned_orders[0].id)
     );
     assert_eq!(result.peggings[1].supply, po);
-    assert!(
+    assert_eq!(
         result
-            .actions
-            .iter()
-            .any(|m| m.action_type == mrp_core::ActionType::RescheduleIn
-                && m.reason.contains("5 days late"))
+            .actions_by_type(mrp_core::ActionType::RescheduleIn)
+            .count(),
+        0
     );
     s.supplies[0].mrp_dates = None;
     assert_eq!(plan(&s)?, result);
@@ -711,7 +710,7 @@ fn a_job_and_an_open_purchase_leave_only_the_reserve_to_buy() -> Result<(), Plan
     );
     assert!(advice.next().is_none());
     // With the reserve present the PO still covers the balance. Its
-    // five-day delay is reported even at a five-day dampener.
+    // five-day delay is suppressed at a five-day dampener.
     for stock in [2, 7] {
         s.opening_stock[0].free_qty = stock.into();
         s.policies[1].safety_stock_qty = stock.into();
@@ -721,7 +720,7 @@ fn a_job_and_an_open_purchase_leave_only_the_reserve_to_buy() -> Result<(), Plan
         assert_eq!(
             r.actions_by_type(mrp_core::ActionType::RescheduleIn)
                 .count(),
-            1
+            0
         );
     }
     Ok(())

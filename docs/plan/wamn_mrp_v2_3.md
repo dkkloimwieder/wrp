@@ -1098,8 +1098,7 @@ means on time. Empty (the default) counts every order from the first day.
 Subtract needs and expired stock. When the balance falls below safety stock,
 add lots sized by the item settings. A rework job cannot supply its own input.
 
-Report `reschedule_in` only when arrival is after the need. Inside the
-tolerance, report a late arrival even within the dampener.
+Report `reschedule_in` only when arrival is after the need.
 For a late firm order report lateness on the need. Recommend an earlier
 receipt only if hours brought its component need forward and the order
 would have covered the original date. Never recommend moving a firm order out.

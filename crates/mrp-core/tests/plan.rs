@@ -1856,7 +1856,8 @@ fn report_a_late_transfer_on_the_need_and_cancel_the_unpegged_purchase() -> Resu
 }
 
 #[test]
-fn reschedule_in_uses_the_first_receiving_day_even_inside_the_dampener() -> Result<(), PlanError> {
+fn reschedule_in_uses_the_first_receiving_day_before_testing_the_dampener() -> Result<(), PlanError>
+{
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 6);
@@ -1881,12 +1882,12 @@ fn reschedule_in_uses_the_first_receiving_day_even_inside_the_dampener() -> Resu
     s.calendars[0].exceptions.insert(day(0), false);
     assert_eq!(plan(&s)?.actions[0].suggested_date, Some(day(1)));
     s.policies[0].reschedule_in_dampener_days = 3;
-    assert_eq!(plan(&s)?.actions.len(), 1);
+    assert!(plan(&s)?.actions.is_empty());
     Ok(())
 }
 
 #[test]
-fn revised_eta_reports_the_delay_even_at_the_dampener() -> Result<(), PlanError> {
+fn revised_eta_date_and_physical_receipt_use_calendar_day_dampeners() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 12);
@@ -1906,7 +1907,7 @@ fn revised_eta_reports_the_delay_even_at_the_dampener() -> Result<(), PlanError>
     assert_eq!(advice.suggested_date, Some(day(4)));
     assert_eq!(result.peggings[0].effective_avail_date, Some(day(9)));
     s.policies[0].reschedule_in_dampener_days = 4;
-    assert_eq!(plan(&s)?.actions, result.actions);
+    assert!(plan(&s)?.actions.is_empty());
     Ok(())
 }
 

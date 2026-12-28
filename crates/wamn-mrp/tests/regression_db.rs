@@ -155,7 +155,7 @@ async fn f9_retained_jobs_load_each_level_but_skip_later_and_unrelated_jobs(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn f9_planned_descendant_cannot_use_a_job_with_omitted_inputs(pool: PgPool) -> Result<()> {
+async fn f9_planned_descendant_uses_a_job_with_omitted_inputs(pool: PgPool) -> Result<()> {
     let f = Fixture::new(pool.clone()).await?;
     let (motor, _) = retained_motor(&f).await?;
     let gear = f.item("gear").await?;
@@ -172,10 +172,9 @@ async fn f9_planned_descendant_cannot_use_a_job_with_omitted_inputs(pool: PgPool
         plan.requirement(&DemandRef::WorkOrderOperationLine(key(omitted)))
             .is_none()
     );
-    assert_eq!(plan.planned_orders_for_item(&key(gear)).count(), 1);
+    assert_eq!(plan.planned_orders_for_item(&key(gear)).count(), 0);
     assert!(
-        !plan
-            .peggings
+        plan.peggings
             .iter()
             .any(|p| p.supply == external(SupplyType::WorkOrder, job.id))
     );
@@ -338,7 +337,7 @@ async fn firm_motor_transfer(pool: &PgPool) -> Result<(DemandRef, Uuid, Uuid)> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn f9_firm_planned_transfer_order_without_dispatch_cannot_cover_retained_need(
+async fn f9_firm_planned_transfer_order_without_dispatch_covers_retained_need(
     pool: PgPool,
 ) -> Result<()> {
     let (input, firm, _) = firm_motor_transfer(&pool).await?;
@@ -348,11 +347,11 @@ async fn f9_firm_planned_transfer_order_without_dispatch_cannot_cover_retained_n
         .await?;
     let plan = load_run(&pool, motor_run(&pool, 1).await?).await?;
     let row = plan.requirement(&input).context("missing motor input")?;
-    assert_eq!(plan.planned_orders.len(), 1);
+    assert!(plan.planned_orders.is_empty());
     check_pegs(
         &plan,
         row.id,
-        &[(SupplyRef::Planned(plan.planned_orders[0].id), 1, None)],
+        &[(external(SupplyType::FirmPlannedOrder, firm), 1, None)],
     );
     Ok(())
 }

@@ -74,9 +74,9 @@ fn plans_without_capacity_and_late_orders_keep_their_digest() {
     let mut digest = 0xcbf2_9ce4_8422_2325_u64;
     let mut lots = 0;
     let (plants, expected) = if cfg!(debug_assertions) {
-        (100, (11_975, 5_074_251_126_031_226_070))
+        (100, (11_644, 1_270_678_623_107_816_865))
     } else {
-        (1000, (116_531, 3_026_748_483_824_175_915))
+        (1000, (113_106, 2_150_636_309_374_643_790))
     };
     for seed in 0..plants {
         let sets = [
@@ -150,9 +150,9 @@ fn advice_with_fractions_keeps_its_digest() {
         s
     });
     let expected = if cfg!(debug_assertions) {
-        (7_958, 13, 12_070_179_742_538_536_840)
+        (7_748, 13, 13_283_839_204_715_676_519)
     } else {
-        (39_487, 54, 506_928_813_778_481_490)
+        (38_511, 55, 5_439_480_609_563_888_248)
     };
     assert_eq!(plan_digest(plants), expected);
 }

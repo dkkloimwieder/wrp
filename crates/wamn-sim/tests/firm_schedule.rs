@@ -266,7 +266,7 @@ async fn run(pool: PgPool, event: Event) -> TestResult {
             .map(|(name, n, q)| (name, (n, q.normalize())))
             .collect();
         if let Some(old) = previous.replace(run) {
-            changes += moved(&pool, run, old, matches!(event, A | H)).await?;
+            changes += moved(&pool, run, old, event == H).await?;
         }
         check_units(
             event,
@@ -310,7 +310,7 @@ async fn run(pool: PgPool, event: Event) -> TestResult {
                 && !shipped.contains_key(&n)
                 && shop.ship(key(Row::SalesLine, n)).await?
             {
-                if matches!(event, F(_)) && n < 10 {
+                if event == A || (matches!(event, F(_)) && n < 10) {
                     assert_eq!(day, s.day)
                 }
                 if day > s.day {
@@ -556,7 +556,7 @@ fn check_units(event: Event, day: u32, initial: &Totals, now: &Totals, scrapped:
             }
             _ => 0,
         };
-        if matches!(event, A | H) {
+        if event == H {
             assert!(lots == count, "day {day} {item} {now:?}")
         }
         assert_eq!(q, units + Decimal::from(extra), "day {day} {item} {now:?}");

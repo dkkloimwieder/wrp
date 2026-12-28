@@ -168,9 +168,9 @@ fn row_16_free_stock_replaces_the_lost_units() {
     assert_eq!(effects.reduced, [SupplyKey::Job(bench.motor)]);
     assert_eq!(bench.job(0).quantity, units(100));
     let motors = bench.world.stock().balance(&at("motor"));
-    assert_eq!((motors.reserved(), motors.free()), (units(2), units(0)));
+    assert_eq!((motors.reserved(), motors.free()), (units(0), units(2)));
     assert!(bench.world.lost().is_empty());
-    // One more unit is lost, and no stock is left.
+    // One more unit is lost, and both free units already cover losses.
     bench.lose(1, true);
     assert_eq!(bench.job(0).quantity, units(99));
     // Without the rule, the job keeps its quantity and takes nothing.

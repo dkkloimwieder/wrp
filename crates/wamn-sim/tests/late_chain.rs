@@ -436,12 +436,12 @@ async fn row_268_firm_past_due_lots_share_the_hours_of_the_machine(pool: PgPool)
             let release = lot.map(|lot| lot.release_date);
             // Each published slot reserves one shift. Conversion starts from
             // the day 1 schedule, which includes the fourth job.
-            let dates = match (converted, today) {
-                (false, 0) => 0..=2,
-                (true, 0) => 1..=4,
-                _ => 1..=3,
+            // On day 1 the unworked day 0 shift joins that day's shift.
+            let expected = match (converted, today) {
+                (false, 0) => vec![(day(0), 8), (day(1), 8), (day(2), 8)],
+                (true, 0) => (1..=4).map(|d| (day(d), 8)).collect(),
+                _ => vec![(day(1), 16), (day(2), 8), (day(3), 8)],
             };
-            let expected: Vec<_> = dates.map(|d| (day(d), 8)).collect();
             assert_eq!(
                 shop.existing_hours().await?,
                 expected,

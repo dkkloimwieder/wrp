@@ -2051,30 +2051,25 @@ async fn distant_job(pool: PgPool, capacity: bool, policy: HorizonPolicy) -> Res
         (Decimal::from(16), Some(day(366)))
     );
     let result = plan(&snapshot)?;
-    assert_eq!(result.planned_orders.len(), 1);
-    let lot = &result.planned_orders[0];
-    assert_eq!(lot.node.item_id, ExtKey(item.to_string()));
-    assert_eq!(lot.order_type, mrp_core::OrderType::Work);
-    let ready = if capacity { 4 } else { 1 };
-    assert_eq!((lot.release_date, lot.receipt_date), (day(0), day(ready)));
+    assert!(result.planned_orders.is_empty());
+    let supply = mrp_core::SupplyRef::External {
+        supply_type: receipt.supply_type,
+        id: receipt.id.clone(),
+    };
     let need = result
         .requirement(&mrp_core::DemandRef::SalesOrderLine(ExtKey(
             sale.to_string(),
         )))
         .context("missing sale")?;
-    assert_eq!(need.projected_coverage_date, Some(day(ready)));
+    assert_eq!(need.projected_coverage_date, Some(day(366)));
     assert!(result.peggings.iter().any(|p| p.requirement_id == need.id
-        && p.supply == mrp_core::SupplyRef::Planned(lot.id)
+        && p.supply == supply
         && p.pegged_qty == Decimal::from(16)));
-    assert_eq!(
-        (lot.quantity, lot.available_date),
-        (Decimal::from(16), day(ready))
-    );
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn row_13_horizon_distant_job_cannot_cover_sale(pool: PgPool) -> Result<()> {
+async fn row_13_horizon_distant_job_covers_sale(pool: PgPool) -> Result<()> {
     distant_job(pool, true, HorizonPolicy::Grouped).await
 }
 
@@ -2211,7 +2206,9 @@ async fn row_12_horizon_foq_distant_job_off(pool: PgPool) -> Result<()> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn row_12_horizon_separate_l4l_ignores_attainable_purchase_off(pool: PgPool) -> Result<()> {
+async fn row_12_horizon_separate_l4l_counts_purchase_beyond_horizon_off(
+    pool: PgPool,
+) -> Result<()> {
     let (f, _, item) = closed_station(&pool).await?;
     assembly_policy(&pool, HorizonPolicy::SeparateL4l).await?;
     f.sales_line(f.sales_order("sale").await?, 1, item, 48, 0, 1)
@@ -2222,35 +2219,26 @@ async fn row_12_horizon_separate_l4l_ignores_attainable_purchase_off(pool: PgPoo
     assert_eq!(snapshot.calc_horizon_date, day(2));
     assert_eq!(snapshot.supplies[0].available_date, Some(day(3)));
     let result = plan(&snapshot)?;
-    assert_eq!(result.planned_orders.len(), 1);
-    let lot = &result.planned_orders[0];
-    assert_eq!(
-        (lot.quantity, lot.available_date),
-        (Decimal::from(48), day(3))
-    );
+    assert!(result.planned_orders.is_empty());
+    assert_eq!(result.requirements[0].projected_coverage_date, Some(day(3)));
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn separate_horizon_cutoff_uses_only_the_gap_after_on_time_supply(
-    pool: PgPool,
-) -> Result<()> {
+async fn separate_horizon_counts_all_open_purchases(pool: PgPool) -> Result<()> {
     let (f, _, item) = closed_station(&pool).await?;
     assembly_policy(&pool, HorizonPolicy::SeparateL4l).await?;
     f.sales_line(f.sales_order("sale").await?, 1, item, 33, 0, 1)
         .await?;
     let po = f.purchase_order("supply").await?;
     f.purchase_line(po, 1, item, 16, 0, 1).await?;
-    // The remaining 17 hours reach D7. The ordinary late unit must not shorten
-    // the cutoff to D4, and using the original 33 hours would admit D8.
     f.purchase_line(po, 2, item, 1, 0, 2).await?;
     f.purchase_line(po, 3, item, 8, 0, 7).await?;
     f.purchase_line(po, 4, item, 8, 0, 8).await?;
     let snapshot = extract(&pool, &short_run(true).extract).await?.snapshot;
     let result = plan(&snapshot)?;
-    assert_eq!(result.planned_orders.len(), 1);
-    assert_eq!(result.planned_orders[0].quantity, Decimal::from(8));
-    assert_eq!(result.requirements[0].projected_coverage_date, Some(day(7)));
+    assert!(result.planned_orders.is_empty());
+    assert_eq!(result.requirements[0].projected_coverage_date, Some(day(8)));
     Ok(())
 }
 
@@ -2344,9 +2332,7 @@ async fn row_11_horizon_keeps_open_inputs_through_two_jobs(pool: PgPool) -> Resu
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn row_12_horizon_refill_counts_only_free_units_through_its_trial_date(
-    pool: PgPool,
-) -> Result<()> {
+async fn row_12_horizon_refill_counts_receipts_from_their_arrival(pool: PgPool) -> Result<()> {
     let (f, _, item) = closed_station(&pool).await?;
     sqlx::query("UPDATE system_setting SET open_order_tolerance_days=0")
         .execute(&pool)
@@ -2356,15 +2342,14 @@ async fn row_12_horizon_refill_counts_only_free_units_through_its_trial_date(
         .await?;
     f.sales_line(f.sales_order("sale").await?, 1, item, 8, 0, 0)
         .await?;
-    // The sale can wait until Friday. A 24-hour refill can arrive on Monday.
     let po = f.purchase_order("supply").await?;
     f.purchase_line(po, 1, item, 12, 0, 4).await?;
     f.purchase_line(po, 2, item, 4, 0, 7).await?;
     f.purchase_line(po, 3, item, 30, 0, 8).await?;
     let data = extract(&pool, &short_run(true).extract).await?;
     let result = plan(&data.snapshot)?;
-    assert_eq!(result.requirements[0].projected_coverage_date, Some(day(4)));
-    // The D4 and D7 receipts leave eight for the opening refill and eight for the sale.
+    assert_eq!(result.requirements[0].projected_coverage_date, Some(day(7)));
+    // Neither future receipt can reduce today's reserve or sale.
     let lots: Vec<_> = result
         .planned_orders
         .iter()
@@ -2372,7 +2357,10 @@ async fn row_12_horizon_refill_counts_only_free_units_through_its_trial_date(
         .collect();
     assert_eq!(
         lots,
-        [(mrp_core::TriggerType::SafetyStockRefill, Decimal::from(8)); 2]
+        [
+            (mrp_core::TriggerType::SafetyStockRefill, Decimal::from(24)),
+            (mrp_core::TriggerType::SafetyStockRefill, Decimal::from(8))
+        ]
     );
     let shortage = result
         .actions
@@ -2466,7 +2454,7 @@ async fn row_11_horizon_converted_transfer_supplies_planned_subassembly(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn row_12_horizon_refill_trials_the_gap_after_all_on_time_supply(pool: PgPool) -> Result<()> {
+async fn row_12_horizon_refill_precedes_later_receipts_and_expiry(pool: PgPool) -> Result<()> {
     let (f, _, item) = closed_station(&pool).await?;
     sqlx::query("UPDATE system_setting SET open_order_tolerance_days=0")
         .execute(&pool)
@@ -2485,8 +2473,7 @@ async fn row_12_horizon_refill_trials_the_gap_after_all_on_time_supply(pool: PgP
     let snapshot = extract(&pool, &short_run(true).extract).await?.snapshot;
     assert_eq!(snapshot.calc_horizon_date, day(2));
     let result = plan(&snapshot)?;
-    // The D3 receipt cuts the opening gap from 24 to 15. Expiry and the input
-    // need another 17. The D9 receipt is too late for either lot.
+    // The opening gap is 24. After the input, receipt and expiry another 8 are missing.
     let lots: Vec<_> = result
         .planned_orders
         .iter()
@@ -2495,8 +2482,8 @@ async fn row_12_horizon_refill_trials_the_gap_after_all_on_time_supply(pool: PgP
     assert_eq!(
         lots,
         [
-            (mrp_core::TriggerType::SafetyStockRefill, 15.into(), day(4)),
-            (mrp_core::TriggerType::SafetyStockRefill, 17.into(), day(7))
+            (mrp_core::TriggerType::SafetyStockRefill, 24.into(), day(7)),
+            (mrp_core::TriggerType::SafetyStockRefill, 8.into(), day(4))
         ]
     );
     Ok(())

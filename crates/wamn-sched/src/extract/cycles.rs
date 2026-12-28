@@ -251,7 +251,7 @@ mod tests {
         );
 
         let mut pool = sched_core::shared::Pool::new("part");
-        pool.need(node(&back), 1.into(), sched_core::SchedTime(0));
+        pool.need(node(&back), 1.into());
         pool.output(node(&there), 1.into(), None);
         snapshot.pools.push(pool);
         let ejected = eject(&mut snapshot, &mut links, &faults);
