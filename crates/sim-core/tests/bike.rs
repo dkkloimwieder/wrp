@@ -459,3 +459,49 @@ fn step_26_two_days_to_the_second_site() {
     let stock = run.world.stock().balance(&destination);
     assert_eq!(stock.usable() + stock.processing(), units(0));
 }
+
+#[test]
+fn step_27_combined_sales_with_and_without_capacity() {
+    use sim_core::fixture::date;
+    for capacity in [false, true] {
+        let (mut plant, nodes) = two_sales();
+        plant.catalog.combine_start = mrp_core::CombineStart::FirstNeed;
+        for policy in &mut plant.catalog.policies {
+            policy.combine_days = 7;
+        }
+        if capacity {
+            common::random_plant::with_capacity(&mut plant);
+        }
+        let run = run(&plant, 14, None);
+        show(&run, &nodes);
+        let lots = &run.plan_of(0).plan.lots;
+        let expected = if capacity {
+            [(6, 8, 10), (12, 6, 8), (6, 5, 8), (36, 4, 6)]
+        } else {
+            [(6, 9, 10), (12, 8, 9), (6, 6, 9), (36, 6, 8)]
+        };
+        assert_eq!(lots.len(), 4);
+        for (node, (qty, start, due)) in nodes.iter().zip(expected) {
+            assert!(
+                lots.iter().any(|lot| *lot.node == *node
+                    && lot.quantity == units(qty)
+                    && lot.release_date == date(start)
+                    && lot.receipt_date == date(due)),
+                "{} {qty} ({start}>{due}), capacity {capacity}",
+                node.item_id.0
+            );
+        }
+        orders(&run, &nodes, &[12], &[6], 0, 0);
+        if capacity {
+            shifts(&run, &nodes[1], &[(6, 8, 16), (7, 8, 12)]);
+            shifts(&run, &nodes[0], &[(8, 8, 16), (9, 8, 12)]);
+            assert_eq!(run.shipped(0), Some(hour(10, 0)));
+        } else {
+            shifts(&run, &nodes[1], &[(8, 8, 16), (9, 8, 12)]);
+            shifts(&run, &nodes[0], &[(9, 12, 16), (10, 8, 16)]);
+            assert_eq!(run.shipped(0), Some(hour(10, 16)));
+        }
+        assert_eq!(run.shipped(1), Some(hour(12, 0)));
+        check_empty(&run, &nodes);
+    }
+}
