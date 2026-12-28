@@ -409,7 +409,12 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
             .iter()
             .filter_map(|(k, q, _)| Some((windows.get(k)?.0, k, *q)))
             .collect();
-        uses.sort_unstable_by_key(|(at, k, _)| (*at, positions.get(k), *k));
+        // At one instant, finish zero length work before starting longer work.
+        let order = |k: &NodeKey| {
+            let (start, end) = windows[k];
+            (start != end, positions.get(k))
+        };
+        uses.sort_unstable_by_key(|(at, k, _)| (*at, order(k), *k));
         // Remove the candidate's own use from the final balance.
         let mut amounts = BTreeMap::new();
         for (key, q, _) in &p.needs {
@@ -469,7 +474,7 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
                 // At a zero length step, take inputs before returning output.
                 if let Some(source) = *maker
                     && windows.get(source).is_some_and(|w| w.0 == at)
-                    && positions.get(source) >= positions.get(key)
+                    && order(source) >= order(key)
                 {
                     continue;
                 }
