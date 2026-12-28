@@ -789,6 +789,22 @@ fn scheduled_days(
 ) -> Result<BTreeMap<NaiveDate, i64>, SimError> {
     Ok(match &operation.status {
         OperationStatus::Done(_) => BTreeMap::new(),
+        OperationStatus::Running(run) if !operation.scheduled.is_empty() => {
+            // The schedule already excludes progress posted before the run.
+            // No more units are posted until this operation ends. Consume
+            // elapsed seconds from the earliest booked day first.
+            let today = clock.date_at(now)?;
+            let mut elapsed = now.0.saturating_sub(run.start_at.0).max(0);
+            let mut days = BTreeMap::new();
+            for (&day, &seconds) in &operation.scheduled {
+                let used = elapsed.min(seconds);
+                elapsed -= used;
+                if seconds > used {
+                    *days.entry(day.max(today)).or_default() += seconds - used;
+                }
+            }
+            days
+        }
         OperationStatus::Running(run) => {
             let mut days = BTreeMap::new();
             for segment in &run.segments {
@@ -841,4 +857,31 @@ fn existing_order(
         operations,
     };
     Ok(order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::{clock, date, run};
+
+    #[test]
+    fn running_hours_follow_the_slot_and_the_real_start() {
+        let clock = clock(3, &[]);
+        let hour = |h: i64| SchedTime(h * 3600);
+        let mut op = JobOperation {
+            scheduled: BTreeMap::from([(date(0), 14400)]),
+            scheduled_start_at: Some(hour(8)),
+            scheduled_end_at: Some(hour(12)),
+            status: OperationStatus::Running(run(None, hour(10), hour(12))),
+            ..JobOperation::default()
+        };
+        let days = |op: &JobOperation| scheduled_days(&clock, op, hour(11), 3600).unwrap();
+        assert_eq!(days(&op), BTreeMap::from([(date(0), 10800)]));
+        op.scheduled = BTreeMap::from([(date(0), 7200), (date(1), 7200)]);
+        op.scheduled_end_at = Some(hour(34));
+        assert_eq!(
+            days(&op),
+            BTreeMap::from([(date(0), 3600), (date(1), 7200)])
+        );
+    }
 }

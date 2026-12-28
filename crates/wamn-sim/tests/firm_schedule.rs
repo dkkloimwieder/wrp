@@ -629,7 +629,7 @@ async fn publish_job(shop: &mut Shop<'_>, pool: &PgPool) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn running_slot_counts_only_future_seconds(pool: PgPool) -> TestResult {
+async fn running_slot_counts_elapsed_time_from_the_real_start(pool: PgPool) -> TestResult {
     let mut spec = sim_core::fixture::plant::short_job();
     spec.shift = (8, 16);
     let mut shop = Shop::new(&pool, &spec).await?;
@@ -648,7 +648,12 @@ async fn running_slot_counts_only_future_seconds(pool: PgPool) -> TestResult {
     let s = wamn_mrp::extract(&pool, &options).await?.snapshot;
     assert_eq!(mrp_core::plan(&s)?.capacity_loads[0].existing_s, 7200);
     options.snapshot_at = at(date(4));
-    sim_core::fixture::plant::check_open_job(&wamn_mrp::extract(&pool, &options).await?.snapshot)?;
+    let s = wamn_mrp::extract(&pool, &options).await?.snapshot;
+    let result = mrp_core::plan(&s)?;
+    assert!(result.capacity_loads.is_empty());
+    assert!(result.planned_orders.is_empty());
+    assert_eq!(s.supplies.len(), 1);
+    assert_eq!(s.supplies[0].revised_eta_date, Some(date(4)));
     Ok(())
 }
 
@@ -718,4 +723,40 @@ async fn case_b_ships_on_time_with_plain_commands(pool: PgPool) -> TestResult {
 #[sqlx::test(migrations = "../../migrations")]
 async fn case_c_ships_on_time_with_plain_commands(pool: PgPool) -> TestResult {
     ship_on_time(pool, case_c()).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_late_start_keeps_the_hours_outside_the_slot_today(pool: PgPool) -> TestResult {
+    let mut spec = PlantSpec::new("late start", 8);
+    spec.shift = (8, 16);
+    spec.station("machine", "main");
+    spec.make("pump", "main", 4, &[("machine", 4)], &[]);
+    spec.sale("pump", 4, 4);
+    let mut shop = Shop::new(&pool, &spec).await?;
+    publish_job(&mut shop, &pool).await?;
+    let (job, line, start): (Uuid, i32, Time) = sqlx::query_as(
+        "SELECT w.work_order_id, w.line_number, s.scheduled_start_at
+         FROM work_order_operation w CROSS JOIN sched_operation_schedule s",
+    )
+    .fetch_one(&pool)
+    .await?;
+    shop.start(job, line, start + TimeDelta::hours(2)).await?;
+    let mut options = shop
+        .mrp_options(date(3), wamn_mrp::RunType::Authoritative)
+        .extract;
+    // Three hours remain with only one hour of slot left. After the slot
+    // ends the late start still leaves one hour of work for today.
+    for (since_slot, done, hours) in [(3, 1, 3), (3, 2, 2), (5, 2, 1)] {
+        options.snapshot_at = start + TimeDelta::hours(since_slot);
+        sqlx::query("UPDATE production_execution_operation SET completed_quantity=$1")
+            .bind(done)
+            .execute(&pool)
+            .await?;
+        let s = wamn_mrp::extract(&pool, &options).await?.snapshot;
+        let loads = mrp_core::plan(&s)?.capacity_loads;
+        assert_eq!(loads.len(), 1);
+        assert_eq!(loads[0].existing_s, hours * 3600);
+        assert_eq!(loads[0].load_date, date(3));
+    }
+    Ok(())
 }

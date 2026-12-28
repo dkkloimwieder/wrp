@@ -926,7 +926,11 @@ impl World {
     /// Panics if a job or an operation does not exist.
     pub fn set_hours(&mut self, hours: WorkHours) {
         for operation in self.jobs.values_mut().flat_map(|job| &mut job.operations) {
-            operation.scheduled.clear();
+            // The scheduler blocks the station for running work and gives
+            // it no new slot. Keep its original hours for elapsed time.
+            if !matches!(operation.status, OperationStatus::Running(_)) {
+                operation.scheduled.clear();
+            }
         }
         self.lot_hours.clear();
         for ((work, operation), days) in hours {
