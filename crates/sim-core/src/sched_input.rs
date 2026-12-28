@@ -526,10 +526,19 @@ impl SchedInput<'_, '_> {
                     Some(PegSupply::Order(k)) => {
                         if let Some(key) = nodes.maker(&supply_of(k, self.world)) {
                             pool.output(key, row.quantity, Some(self.lag(&p.node)));
-                        } else if !row.uncertain
-                            && let Some(t) = self.ready_at(k)?
-                        {
-                            pool.receipt(&row.name, row.quantity, self.relative(t)?, None);
+                        } else if !row.uncertain {
+                            let timed = self.world.processing().contains_key(&k)
+                                || !matches!(k, SupplyKey::Purchase(_));
+                            let ready = if self.times == Times::Exact && timed {
+                                self.ready_at(k)?
+                            } else {
+                                row.ready
+                                    .map(|d| cutoff(&self.factory.clock, &p.node, d))
+                                    .transpose()?
+                            };
+                            if let Some(t) = ready {
+                                pool.receipt(&row.name, row.quantity, self.relative(t)?, None);
+                            }
                         }
                     }
                     None => {
