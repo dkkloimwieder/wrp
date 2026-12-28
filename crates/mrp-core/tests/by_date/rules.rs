@@ -307,3 +307,63 @@ fn earlier_finishes_keep_material_dates_and_lots() {
         assert!(changes > 0);
     }
 }
+fn two_levels(transfer: bool) -> PlanningSnapshot {
+    let mut b = SnapshotBuilder::default();
+    let (pump, motor) = (b.item("pump"), b.item("motor"));
+    let bom = b.bom(&pump);
+    b.component(&bom, &motor, 1);
+    b.make(&pump, &bom, 1);
+    b.sale(&pump, 8, 20);
+    let job = b.work_order(&pump, 8, 14, 15, Some(1));
+    b.work_order_input(&job, &motor, 8, 14);
+    let mut unrated = None;
+    let part = if transfer {
+        let origin = b.site(&mrp_core::ExtKey("daily".into()));
+        let part = b.item_at("motor", &origin);
+        b.transfer(&motor, &origin, 2);
+        b.transfer_awaiting_dispatch("line", &motor, &origin, 8, 12, 14);
+        part
+    } else {
+        // The operations of the motor have no rates, so only its lead time counts.
+        let part = b.item("wire");
+        let bom = b.bom(&motor);
+        b.component(&bom, &part, 1);
+        b.make(&motor, &bom, 2);
+        let job = b.work_order(&motor, 8, 12, 14, Some(2));
+        b.work_order_input(&job, &part, 8, 12);
+        unrated = Some(bom);
+        part
+    };
+    b.buy(&part, 1);
+    b.po(&part, 8, 15);
+    let mut s = b.build();
+    hours(&mut s);
+    if let Some(bom) = unrated {
+        s.capacity.as_mut().unwrap().routes.remove(&bom);
+        s.supplies[1].bom_id = s.sources[1].bom_id.clone();
+    }
+    s.supplies[0].bom_id = s.sources[0].bom_id.clone();
+    s
+}
+
+#[test]
+fn a_late_part_covers_the_second_level_through_a_transfer_or_job() {
+    for transfer in [false, true] {
+        for receipt in [15, 17, 18] {
+            let mut s = two_levels(transfer);
+            let po = s.supplies.last_mut().unwrap();
+            po.fixed_receipt_date = Some(day(receipt));
+            po.available_date = Some(day(receipt));
+            let r = plan(&s).unwrap();
+            assert!(r.planned_orders.is_empty());
+            let dates = r
+                .actions_by_type(ActionType::RescheduleIn)
+                .map(|a| (a.scheduled_date, a.suggested_date))
+                .collect::<Vec<_>>();
+            assert!(
+                dates.contains(&(Some(day(receipt)), Some(day(12)))),
+                "{transfer} {dates:?}"
+            );
+        }
+    }
+}
