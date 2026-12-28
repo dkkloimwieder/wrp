@@ -18,6 +18,8 @@ pub(super) struct Input {
     window: i64,
     anchor: CombineStart,
     pub days: BTreeMap<NaiveDate, Day>,
+    /// Units by the day on which the scheduled work takes them.
+    pub uses: BTreeMap<NaiveDate, Decimal>,
     pub stock: Decimal,
     pub expiry: BTreeMap<NaiveDate, Decimal>,
     pub safety: Decimal,
@@ -48,6 +50,7 @@ impl Input {
             window,
             anchor,
             days: BTreeMap::new(),
+            uses: BTreeMap::new(),
             stock: Decimal::ZERO,
             expiry: BTreeMap::new(),
             safety: Decimal::ZERO,
@@ -59,10 +62,10 @@ impl Input {
     fn prepare(&mut self) -> Result<Decimal, PlanError> {
         let mut stock = self.stock;
         let mut eligible = Decimal::ZERO;
-        let mut needs = self.days.clone().into_iter().peekable();
+        let mut uses = self.uses.iter().peekable();
         for (&last, &q) in &self.expiry {
-            while let Some((_, day)) = needs.next_if(|(date, _)| *date <= last) {
-                eligible = add(eligible, day.need)?;
+            while let Some((_, &units)) = uses.next_if(|&(date, _)| *date <= last) {
+                eligible = add(eligible, units)?;
             }
             let used = q.min(eligible);
             eligible = sub(eligible, used)?;

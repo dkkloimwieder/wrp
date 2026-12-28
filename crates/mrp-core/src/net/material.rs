@@ -133,21 +133,17 @@ fn daily(
 ) -> Result<by_day::Input, PlanError> {
     let mut input = by_day::Input::new(plan.snapshot_date, days, anchor);
     let mut jobs = BTreeMap::new();
-    let expiring = pool
-        .queue
-        .iter()
-        .any(|k| pool.supplies[k].last_usable_date.is_some());
     for r in &plan.result.requirements {
         let q = pool.open_qty[&r.id];
-        let date = if expiring {
-            pool.real_rows
-                .get(&r.id)
-                .map_or(r.need_date, |row| row.need_date)
-        } else {
-            r.need_date
-        };
-        let day = input.days.entry(date).or_default();
+        let day = input.days.entry(r.need_date).or_default();
         day.need = add(day.need, q)?;
+        // The scheduled date only decides if a lot is still usable.
+        let used = pool
+            .real_rows
+            .get(&r.id)
+            .map_or(r.need_date, |row| row.need_date);
+        let units = input.uses.entry(used).or_default();
+        *units = add(*units, q)?;
         day.members += usize::from(!q.is_zero());
         if let Some(job) = pool.rework.inputs.get(&r.id) {
             let total = jobs.entry(job).or_insert(Decimal::ZERO);

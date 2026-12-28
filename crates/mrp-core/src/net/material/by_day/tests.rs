@@ -106,6 +106,7 @@ fn hand_tables() -> Result<(), PlanError> {
         input.safety = safety.into();
         input.expiry.insert(date(11), expiry.into());
         for (day, (n, s)) in (9..).zip(needs.into_iter().zip(supply)) {
+            input.uses.insert(date(day), n.into());
             input.days.insert(
                 date(day),
                 Day {

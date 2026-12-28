@@ -5,7 +5,8 @@
 #![expect(clippy::unwrap_used, reason = "a failed step stops the test")]
 
 use mrp_core::{
-    ActionType, CombineStart, MrpDates, PlanningResult, PlanningSnapshot, PoolNodeKey,
+    ActionType, CombineStart, ExpiringStock, ExtKey, MrpDates, OrderType, PlanningResult,
+    PlanningSnapshot, PoolNodeKey,
     fixture::{SnapshotBuilder, day},
     plan,
 };
@@ -239,6 +240,17 @@ fn step_09_the_wheel_job_gave_seven_wheels() {
     assert_eq!(covered(&result, &nodes[0]), Some(13));
 }
 
+/// Puts all free units of a stock row into one lot with a last usable day.
+fn expires(s: &mut PlanningSnapshot, node: &PoolNodeKey, last: i32) {
+    let mut rows = s.opening_stock.iter_mut();
+    let stock = rows.find(|row| row.node == *node).unwrap();
+    let lot = ExpiringStock {
+        free_qty: std::mem::take(&mut stock.free_qty),
+        last_usable_date: day(last),
+    };
+    stock.expiring.insert(ExtKey("lot".into()), lot);
+}
+
 #[test]
 fn step_14_late_frames_with_a_tolerance_of_zero_days() {
     let (mut b, nodes) = base();
@@ -258,4 +270,34 @@ fn step_14_late_frames_with_a_tolerance_of_zero_days() {
     let result = check(&s, &nodes, &rows);
     // The bikes take the new frames. The late ones are left over.
     assert_eq!(covered(&result, &nodes[0]), Some(10));
+}
+
+#[test]
+fn step_15_a_later_schedule_only_decides_if_a_lot_is_usable() {
+    let a = [("wheel", 7, 8, 9), ("frame", 4, 6, 9), ("spoke", 21, 6, 8)];
+    let c = [
+        ("wheel", 7, 8, 9),
+        ("wheel", 1, 10, 11),
+        ("frame", 4, 6, 9),
+        ("spoke", 21, 6, 8),
+        ("spoke", 3, 8, 10),
+    ];
+    for (last, rows) in [(None, &a[..]), (Some(30), &a), (Some(10), &c)] {
+        let (mut b, nodes) = base();
+        let job = b.firm_planned_order(&nodes[0], 4, 13, OrderType::Work);
+        b.firm_planned_order_line(&job, &nodes[1], 8, 12);
+        b.firm_planned_order_line(&job, &nodes[2], 4, 12);
+        b.free_stock(&nodes[1], 1);
+        let mut s = b.build();
+        s.supplies[0].start_date = Some(day(12));
+        s.supplies[0].mrp_dates = Some(MrpDates {
+            start: day(9),
+            due: day(10),
+        });
+        if let Some(last) = last {
+            expires(&mut s, &nodes[1], last);
+        }
+        println!("last usable day {last:?}");
+        check(&s, &nodes, rows);
+    }
 }
