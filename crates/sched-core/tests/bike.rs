@@ -6,9 +6,11 @@
 use rust_decimal::Decimal;
 use sched_core::{
     Direction, MaterialConstraintMode, NodeKey, PriorityPolicy, ResourceSelector, RunDuration,
-    SchedulingSnapshot,
+    SchedTime, SchedulingSnapshot,
     fixture::{SnapshotBuilder, op_key, operation},
-    schedule, verify_schedule,
+    schedule,
+    shared::Pool,
+    verify_schedule,
 };
 
 const HOUR: i64 = 3_600;
@@ -67,5 +69,24 @@ fn step_10_the_earlier_due_day_goes_first_on_one_press() {
     check(
         &s,
         [(at(8, 9, 8), at(8, 9, 16)), (at(8, 8, 8), at(8, 8, 16))],
+    );
+}
+
+#[test]
+fn step_11_the_urgent_job_takes_the_wheels_in_stock() {
+    let (mut s, jobs) = two_jobs(9, 4, 2, [12, 10]);
+    let mut wheels = Pool::new("wheel");
+    wheels.receipt("stock", 8.into(), SchedTime(0), None);
+    wheels.receipt("wheel job", 8.into(), SchedTime(at(9, 11, 0)), None);
+    let mut frames = Pool::new("frame");
+    frames.receipt("stock", 8.into(), SchedTime(0), None);
+    for job in jobs {
+        wheels.need(job.clone(), 8.into());
+        frames.need(job, 4.into());
+    }
+    s.pools = vec![wheels, frames];
+    check(
+        &s,
+        [(at(9, 11, 8), at(9, 11, 16)), (at(9, 9, 8), at(9, 9, 16))],
     );
 }
