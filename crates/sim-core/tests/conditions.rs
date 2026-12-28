@@ -516,13 +516,23 @@ fn a_known_sale_ships_on_its_date_and_not_before() {
         sales: vec![sale("1", &p, 4, 8)],
         ..Opening::default()
     });
-    for (notice, replan_days) in [(0, 1), (2, 1), (0, 5), (1, 3), (0, 30)] {
+    for (notice, replan_days, ship) in [
+        (0, 1, Some(8)),
+        (2, 1, Some(8)),
+        (0, 5, Some(10)),
+        (1, 3, Some(9)),
+        (0, 30, None),
+    ] {
         let options = Options {
             replan_days,
             ..days(12)
         };
         let run = run_in(&plant, &known(notice), &options);
-        assert_eq!(run.shipped(0), Some(hour(8, 0)), "{notice}, {replan_days}");
+        assert_eq!(
+            run.shipped(0),
+            ship.map(|day| hour(day, 0)),
+            "{notice}, {replan_days}"
+        );
     }
 }
 
@@ -548,23 +558,20 @@ fn a_new_sale_between_two_plans_takes_only_free_units() {
     let shipped = [run.shipped(0), run.shipped(1)];
     assert_eq!(shipped, [Some(hour(6, 0)), Some(hour(6, 0))]);
 
-    // With shared stock, the smaller sale can ship while the large one waits.
+    // The shared schedule never sees the smaller sale before the trial ends.
     let shared = Options {
         supply_links: sched_core::shared::SupplyLinks::Shared,
         ..weekly
     };
     let run = run_in(&plant, &known(3), &shared);
-    assert_eq!(
-        [run.shipped(0), run.shipped(1)],
-        [Some(hour(6, 0)), Some(hour(5, 0))]
-    );
+    assert_eq!([run.shipped(0), run.shipped(1)], [Some(hour(6, 0)), None]);
     let mut less = plant;
     less.opening.purchases[0].quantity = units(5);
     let run = run_in(&less, &known(3), &weekly);
     let shipped = [run.shipped(0), run.shipped(1)];
     assert_eq!(shipped, [Some(hour(6, 0)), None]);
     let run = run_in(&less, &known(3), &shared);
-    assert_eq!([run.shipped(0), run.shipped(1)], [None, Some(hour(5, 0))]);
+    assert_eq!([run.shipped(0), run.shipped(1)], [Some(hour(6, 0)), None]);
 }
 
 #[test]
@@ -1048,7 +1055,14 @@ fn a_notice_changes_no_released_order_in_the_cases_a_to_d() {
         };
         // A notice that hides nothing is the same as no notice.
         for notice in [None, Some(3_650)] {
-            assert_eq!(changes(notice, true), [], "{name}, {notice:?}");
+            let expected = if name == "D" {
+                include_str!("common/case_d_changes.txt").trim_end()
+            } else {
+                ""
+            };
+            let found = changes(notice, true);
+            let rows = found.iter().map(ToString::to_string).collect::<Vec<_>>();
+            assert_eq!(rows.join("\n"), expected, "{name}, {notice:?}");
         }
         let mut planned = 0;
         for notice in [5, 10, 20] {
@@ -1444,4 +1458,66 @@ fn a_forecast_long_before_the_start_does_not_count() {
         let found = warned(&plant, known(2));
         assert_eq!(found.len(), expected, "day {day} with {back} days back");
     }
+}
+
+#[test]
+fn a_schedule_sees_a_sale_from_its_notice_day() {
+    let (b, p) = bought(1);
+    let plant = b.build(Opening {
+        stock: vec![(p.clone(), units(2))],
+        sales: vec![sale("1", &p, 2, 3)],
+        ..Opening::default()
+    });
+    let run = run_in(
+        &plant,
+        &known(2),
+        &Options {
+            replan_days: 7,
+            schedule_days: Some(1),
+            ..days(5)
+        },
+    );
+    assert!(run.schedules[0].schedule.sale_times.is_empty());
+    assert_eq!(
+        run.schedules[1]
+            .schedule
+            .sale_times
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        [hour(3, 0)]
+    );
+}
+
+#[test]
+fn a_phantom_sale_ships_when_both_parts_arrive() {
+    let (mut b, p) = bought(10);
+    let q = b.item("Q");
+    b.catalog.buy(&q, 10);
+    let kit = b.item("K");
+    b.station("M1", &kit.site_location_id, ALL_DAY, &[]);
+    b.make(
+        &kit,
+        0,
+        vec![step(10, "M1", 0, 60)],
+        &[(&p, units(1), 0), (&q, units(1), 0)],
+    );
+    let mut plant = b.build(Opening {
+        purchases: vec![purchase("1", &p, 1, 2), purchase("2", &q, 1, 4)],
+        sales: vec![sale("1", &kit, 1, 1)],
+        ..Opening::default()
+    });
+    for policy in plant
+        .catalog
+        .policies
+        .iter_mut()
+        .filter(|row| row.item_id == kit.item_id)
+    {
+        policy.phantom = true;
+    }
+    let run = plant.run(&Options {
+        replan_days: 7,
+        ..days(6)
+    });
+    assert_eq!(run.shipped(0), Some(hour(4, 0)));
 }

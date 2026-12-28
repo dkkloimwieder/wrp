@@ -179,10 +179,19 @@ impl Schedule {
                 earliest_starts.insert(id, horizon.absolute(at)?);
             }
         }
-        let mut sale_times = BTreeMap::new();
+        let mut parts = BTreeMap::new();
         for &(line, _, at) in &result.sale_times {
-            sale_times.insert(SaleId(line), horizon.absolute(at)?);
+            let at = horizon.absolute(at)?;
+            let (count, latest) = parts.entry(SaleId(line)).or_insert((0, at));
+            *count += 1;
+            *latest = (*latest).max(at);
         }
+        let sale_times = parts
+            .into_iter()
+            .filter_map(|(id, (count, at))| {
+                (count == world.assignments().of_sale(id).len()).then_some((id, at))
+            })
+            .collect();
         Ok(Self {
             sale_times,
             operations,

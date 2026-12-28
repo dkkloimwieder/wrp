@@ -136,9 +136,8 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
             },
         )?;
         self.input.complete(&result, &mut plan.lots)?;
-        let replan_days = self.policy.replan_days;
         plan.needs
-            .extend(self.input.unknown_sales(date, replan_days, world));
+            .extend(self.input.unknown_sales(date, self.policy, world));
         Ok(plan)
     }
 

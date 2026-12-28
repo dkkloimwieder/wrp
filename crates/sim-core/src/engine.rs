@@ -569,12 +569,7 @@ impl RandomEvents {
             run: change(EventKey::RunTimePct, events.run_time_pct)?,
             purchases: late(EventKey::LatePurchases, events.late_purchases)?,
             transfers: late(EventKey::LateTransfers, events.late_transfers)?,
-            parts: change(
-                EventKey::PartUsePct,
-                events
-                    .part_use_pct
-                    .filter(|r| !r.low.is_zero() || !r.high.is_zero()),
-            )?,
+            parts: change(EventKey::PartUsePct, events.part_use_pct)?,
             scrap: scrap.transpose()?,
             vendor_performance: events.vendor_performance,
             outages: outages.transpose()?,

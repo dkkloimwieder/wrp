@@ -14,7 +14,7 @@ use sched_core::{
 
 use crate::assign::PlannedLot;
 use crate::calendar::Horizon;
-use crate::ids::{SupplyKey, TransferId, WorkRef};
+use crate::ids::{NeedKey, SupplyKey, TransferId, WorkRef};
 use crate::input::FactoryData;
 use crate::pegs::{cutoff, known_end, material_rows, transfer_ref};
 use crate::plan_input::PlanInput;
@@ -543,20 +543,6 @@ impl SchedInput<'_, '_> {
             }
             pools.insert(p.node, pool);
         }
-        for (line, sale) in self.world.sales().iter().enumerate() {
-            let order = &sale.order;
-            if sale.shipped_at.is_some() || order.quantity.is_zero() {
-                continue;
-            }
-            let at = self.midnight(order.need_date)?;
-            if at <= s.config.horizon_end_at {
-                pools
-                    .entry(order.node.clone())
-                    .or_insert_with(|| Pool::new(&order.node.item_id.0))
-                    .sales
-                    .push((at, line, 0, order.quantity));
-            }
-        }
         for (id, lot) in self.world.lots() {
             let pool = pools
                 .entry((*lot.node).clone())
@@ -577,14 +563,26 @@ impl SchedInput<'_, '_> {
             if need.open().is_zero() {
                 continue;
             }
+            let pool = pools
+                .entry(need.node().clone())
+                .or_insert_with(|| Pool::new(&need.node().item_id.0));
+            if let NeedKey::Sale(id, part) = key {
+                if self
+                    .input
+                    .knows(need.need_date, self.input.snapshot().snapshot_date)
+                {
+                    let at = self.midnight(need.need_date)?;
+                    if at <= s.config.horizon_end_at {
+                        pool.sales.push((at, id.0, part, need.open()));
+                    }
+                }
+                continue;
+            }
             let Some(c) = consumer_of(key, self.world, self.shop, Some(&self.factory.routes))?
                 .and_then(|c| nodes.consumer(c))
             else {
                 continue;
             };
-            let pool = pools
-                .entry(need.node().clone())
-                .or_insert_with(|| Pool::new(&need.node().item_id.0));
             nodes.need(pool, c, need.open());
         }
         s.pools = pools

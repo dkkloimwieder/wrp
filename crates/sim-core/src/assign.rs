@@ -27,7 +27,7 @@ use crate::{SimError, error};
 pub struct Need {
     node: Arc<PoolNodeKey>,
     rank: ReqId,
-    need_date: NaiveDate,
+    pub(crate) need_date: NaiveDate,
     open: Decimal,
     reserved: Decimal,
     // Credit for loss accounting only. Another need may take these units.

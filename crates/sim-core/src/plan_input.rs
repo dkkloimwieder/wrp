@@ -407,7 +407,7 @@ impl<'a> PlanInput<'a> {
     }
 
     /// Returns whether a plan of this day sees a sale with this need date.
-    fn knows(&self, need_date: NaiveDate, today: NaiveDate) -> bool {
+    pub(crate) fn knows(&self, need_date: NaiveDate, today: NaiveDate) -> bool {
         self.sales_known_days
             .is_none_or(|days| (need_date - today).num_days() <= i64::from(days))
     }
@@ -420,19 +420,25 @@ impl<'a> PlanInput<'a> {
         self.sales_known_days.is_none().then_some(last)
     }
 
-    /// Returns the needs of sales that are due before the next plan, but that today's plan does not know.
+    /// Includes sales that a shared schedule can see before the next plan.
     ///
     /// The plan gives them no units, so they can take only free ones. The parts of a
     /// phantom are unknown without a plan, so its sale waits for the next one.
     pub(crate) fn unknown_sales(
         &self,
         today: NaiveDate,
-        replan_days: u32,
+        policy: &Policy,
         world: &World,
     ) -> Vec<NeedRow> {
-        if self.sales_known_days.is_none() {
+        let Some(notice) = self.sales_known_days else {
             return Vec::new();
-        }
+        };
+        let horizon = i64::from(policy.replan_days)
+            + if policy.supply_links.fixed(false) {
+                0
+            } else {
+                i64::from(notice.saturating_sub(1))
+            };
         let is_phantom = |node: &PoolNodeKey| {
             let key = (node.item_id.0.as_str(), node.site_location_id.0.as_str());
             self.policies.get(&key).is_some_and(|policy| policy.phantom)
@@ -442,7 +448,7 @@ impl<'a> PlanInput<'a> {
             let need_date = sale.order.need_date;
             sale.shipped_at.is_none()
                 && !self.knows(need_date, today)
-                && (need_date - today).num_days() <= i64::from(replan_days)
+                && (need_date - today).num_days() <= horizon
                 && !is_phantom(&sale.order.node)
         });
         let rows = sales.map(|(index, sale)| NeedRow {

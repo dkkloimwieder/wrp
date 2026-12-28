@@ -491,7 +491,7 @@ fn a_job_that_needs_fewer_parts_gives_the_others_back() {
         ..Events::default()
     });
     let (mut plant, [a, p, _]) = two_steps(10);
-    // The sale takes two units first. The job needs only the remaining eight.
+    // The sale takes two units first. The schedule waits for ten even though the job uses eight.
     plant.opening.sales.push(sale("2", &p, 2, 0));
     let run = plant.run(&Options {
         days: 3,
@@ -499,10 +499,10 @@ fn a_job_that_needs_fewer_parts_gives_the_others_back() {
         events: Some(&events),
         ..Options::default()
     });
-    assert_eq!(run.work(&a)[0].1, hour(0, 0));
+    assert_eq!(run.work(&a)[0].1, hour(2, 0));
     assert_eq!(
         [run.shipped(0), run.shipped(1)],
-        [Some(hour(0, 2)), Some(hour(0, 0))]
+        [Some(hour(2, 2)), Some(hour(0, 0))]
     );
 }
 

@@ -377,11 +377,54 @@ fn order_starts_before_another_job_uses_stock() -> Result<(), SchedError> {
     p.receipt("stock", 1.into(), SchedTime(0), None);
     p.receipt("purchase", 1.into(), SchedTime(5), None);
     let later = NodeKey::Operation(op_key(&s.orders[0].order_ref, "later"));
-    p.upfront.insert(later.clone(), node("J0000"));
-    p.need(later, 1.into());
+    let nodes = Nodes::new(
+        &s,
+        &material::MaterialContext {
+            scope: material::MaterialScope::Order,
+            started: &Default::default(),
+            ejected: &Default::default(),
+        },
+    );
+    nodes.need(&mut p, later, 1.into());
     p.need(node("J0001"), 1.into());
     s.pools.push(p);
     assert_eq!(starts(&s)?, [Some(0), Some(6), Some(3)]);
+    Ok(())
+}
+
+#[test]
+fn order_scope_takes_the_parts_of_the_second_step_at_the_first() -> Result<(), SchedError> {
+    use material::MaterialScope::{Operation, Order};
+    for (scope, second_job) in [(Operation, 3), (Order, 5)] {
+        let mut s = plant(2);
+        s.orders[1].earliest_start_at = Some(SchedTime(3));
+        let mut step = s.orders[0].operations[0].clone();
+        step.line_number = 2;
+        step.op_id = ExtKey("later".into());
+        step.durable_key = "later".into();
+        step.material_status = MaterialStatus::ReadyAt(SchedTime(6));
+        s.orders[0].operations.push(step);
+        let nodes = Nodes::new(
+            &s,
+            &material::MaterialContext {
+                scope,
+                started: &Default::default(),
+                ejected: &Default::default(),
+            },
+        );
+        let mut p = Pool::new("part");
+        p.receipt("stock", 1.into(), SchedTime(0), None);
+        p.receipt("purchase", 1.into(), SchedTime(5), None);
+        let later = NodeKey::Operation(op_key(&s.orders[0].order_ref, "later"));
+        nodes.need(&mut p, later, 1.into());
+        p.need(node("J0001"), 1.into());
+        s.pools.push(p);
+        assert_eq!(
+            starts(&s)?,
+            [Some(0), Some(6), Some(second_job)],
+            "{scope:?}"
+        );
+    }
     Ok(())
 }
 

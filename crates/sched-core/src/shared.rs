@@ -63,9 +63,6 @@ pub struct Pool {
     pub receipts: Vec<Receipt>,
     /// Consumer and units.
     pub needs: Vec<(NodeKey, Decimal)>,
-    /// The first step checks these later needs before work starts.
-    #[serde(default)]
-    pub upfront: BTreeMap<NodeKey, NodeKey>,
     /// Producer, units and goods processing.
     pub outputs: Vec<(NodeKey, Decimal, Option<EdgeLag>)>,
 }
@@ -80,7 +77,6 @@ impl Pool {
             item_id: crate::ExtKey(item.into()),
             receipts: vec![],
             needs: vec![],
-            upfront: Default::default(),
             outputs: vec![],
         }
     }
@@ -390,7 +386,6 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
         replay
             .consumers
             .extend(p.needs.iter().map(|(k, _)| k.clone()));
-        replay.consumers.extend(p.upfront.values().cloned());
         for (at, key, sale, mut qty) in uses {
             for (r, source, maker) in &mut lots {
                 if r.qty.is_zero() || r.at > at || r.last.is_some_and(|last| at > last) {
@@ -471,12 +466,9 @@ impl Nodes {
         }
         nodes
     }
-    /// Adds a need at its step and checks it at the start under order scope.
+    /// Adds a need at the first step under order scope, otherwise at its own step.
     pub fn need(&self, p: &mut Pool, key: NodeKey, qty: Decimal) {
-        if let Some(first) = self.upfront.get(&key) {
-            p.upfront.insert(key.clone(), first.clone());
-        }
-        p.need(key, qty);
+        p.need(self.upfront.get(&key).cloned().unwrap_or(key), qty);
     }
     /// Returns the step or dispatch which takes the units.
     pub fn consumer(&self, c: crate::material::Consumer) -> Option<NodeKey> {

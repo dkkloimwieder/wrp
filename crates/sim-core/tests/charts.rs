@@ -449,7 +449,10 @@ fn the_shipped_value_of_a_day_has_the_shipments_with_its_date() {
             .filter_map(|sale| Some((sale, sale.shipped_at?)));
         let (mut late, mut early) = (Decimal::ZERO, Decimal::ZERO);
         for (sale, at) in ends {
-            if counted(sale) && at >= period.end_at() {
+            if counted(sale)
+                && sale.order.need_date < plant.clock.date_at(period.end_at()).unwrap()
+                && at >= period.end_at()
+            {
                 late += value(sale);
             } else if !counted(sale) && at >= period.counted_from() {
                 early += value(sale);

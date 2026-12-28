@@ -532,8 +532,8 @@ fn a_loss_reaches_a_planned_lot_through_real_orders() {
         let (day, levels, canceled_items): (_, _, &[&str]) = match (replan_days, release_days) {
             (1, _) | (2, 9) => (22, 0, &[]),
             (2, _) => (24, 1, &["tower"]),
-            (3 | 4, _) => (24, 2, &["house", "tower"]),
-            (7, _) => (28, 2, &["house", "tower"]),
+            (3 | 4, _) => (25, 2, &["house", "tower"]),
+            (7, _) => (29, 2, &["house", "tower"]),
             _ => unreachable!("known plan interval"),
         };
         let ship = SchedTime(hour(day, 0).0 + levels * 98 * 3600 / 25);

@@ -2179,3 +2179,69 @@ async fn shared_sale_reservation(pool: PgPool) -> TestResult {
     assert!(ready >= at(8), "{ready}");
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn shared_phantom_sale_uses_both_parts(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let shop = SchedFixture { base: &f };
+    let cal = shop.calendar("full").await?;
+    shop.exception(cal, at(0), at(20), true).await?;
+    shop.resource("one", cal, "work_center", Some(f.site.work_center))
+        .await?;
+    let kit = f.item("kit").await?;
+    f.policy(
+        kit,
+        Policy {
+            phantom: true,
+            ..Policy::default()
+        },
+    )
+    .await?;
+    let bom = f.bom("kit", kit).await?;
+    f.make(kit, bom, 1).await?;
+    for (n, name) in [(1, "bolt"), (2, "nut")] {
+        let part = f.item(name).await?;
+        f.buy(part, 1).await?;
+        f.component(bom, n, part, 1, 0).await?;
+        if n == 1 {
+            f.work_order("maker", part, 1, 0, 1, 2).await?;
+            sqlx::query("UPDATE work_order_operation SET run_rate=1")
+                .execute(&pool)
+                .await?;
+        } else {
+            f.purchase_line(f.purchase_order(name).await?, 1, part, 1, 0, 5)
+                .await?;
+        }
+    }
+    f.sales_line(f.sales_order("sale").await?, 1, kit, 1, 0, 3)
+        .await?;
+    let options = ExtractOptions {
+        mrp_run_id: Some(run_mrp(&pool).await?.run_id),
+        material_mode: MaterialConstraintMode::On,
+        horizon_end_at: at(20),
+        ..shop.options()
+    };
+    let data = extract(&pool, &options).await?;
+    let mut times = schedule(&data.snapshot)?.sale_times;
+    times.sort_by_key(|row| row.2);
+    assert_eq!(times.len(), 2);
+    assert_eq!(times[0].0, times[1].0);
+    assert_ne!(times[0].1, times[1].1);
+    assert!(times[0].2 < times[1].2);
+    let id = run(
+        &pool,
+        &RunOptions {
+            extract: options,
+            run_type: RunType::Simulation,
+        },
+    )
+    .await?
+    .run_id;
+    let ready: DateTime<Utc> =
+        sqlx::query_scalar("SELECT usable_at FROM sched_sale WHERE sched_run_id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(ready, snapshot_at() + Duration::seconds(times[1].2.0));
+    Ok(())
+}

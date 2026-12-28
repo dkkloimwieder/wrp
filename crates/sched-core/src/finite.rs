@@ -13,11 +13,7 @@ use crate::{
     ScheduleConfig, SchedulingResult, SchedulingSnapshot, TimeInterval, crp,
 };
 
-struct Need {
-    required: Decimal,
-    consumed: Decimal,
-}
-type Needs<'a> = BTreeMap<&'a NodeKey, BTreeMap<usize, Need>>;
+type Needs<'a> = BTreeMap<&'a NodeKey, BTreeMap<usize, Decimal>>;
 
 #[derive(Default)]
 pub(crate) struct Limits {
@@ -77,23 +73,10 @@ pub(crate) fn schedule<'v>(
                 if !pending.contains_key(k) {
                     return Err(crate::error::missing_reference("unknown shared consumer"));
                 }
-                for target in std::iter::once(k).chain(p.upfront.get(k)) {
-                    let row = needs.entry(target).or_default().entry(i).or_insert(Need {
-                        required: Decimal::ZERO,
-
-                        consumed: Decimal::ZERO,
-                    });
-                    let increase = |amount: Decimal| {
-                        amount
-                            .checked_add(*q)
-                            .ok_or_else(|| crate::error::invalid_snapshot("shared need overflow"))
-                    };
-                    row.required = increase(row.required)?;
-
-                    if target == k {
-                        row.consumed = increase(row.consumed)?;
-                    }
-                }
+                let amount = needs.entry(k).or_default().entry(i).or_default();
+                *amount = amount
+                    .checked_add(*q)
+                    .ok_or_else(|| crate::error::invalid_snapshot("shared need overflow"))?;
             }
 
             for (k, q, lag) in &p.outputs {
@@ -156,8 +139,7 @@ pub(crate) fn schedule<'v>(
                     )?;
                 };
                 at = at.max(t);
-                for (&i, need) in parts {
-                    let q = need.required;
+                for (&i, &q) in parts {
                     let first = profiles[i].first(at, q)?;
                     match first {
                         Ok(t) => {
@@ -194,8 +176,7 @@ pub(crate) fn schedule<'v>(
                 (at, deadline),
                 |time| {
                     if let Some(parts) = needs.get(key) {
-                        for (&i, need) in parts {
-                            let q = need.required;
+                        for (&i, &q) in parts {
                             let profile = &profiles[i];
                             if profile.expires_between(from, time)
                                 && profile.first(time, q)? != Ok(time)
@@ -278,10 +259,8 @@ pub(crate) fn schedule<'v>(
             }
 
             if let Some(parts) = needs.get(key) {
-                for (&i, need) in parts {
-                    if !need.consumed.is_zero() {
-                        profiles[i].take(start, need.consumed)?;
-                    }
+                for (&i, &q) in parts {
+                    profiles[i].take(start, q)?;
                 }
             }
             if let Some(rows) = outputs.get(key) {

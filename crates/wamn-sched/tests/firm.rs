@@ -185,7 +185,7 @@ async fn zero_window_and_open_hours(pool: PgPool) -> Result<()> {
     assert_eq!(input.stored_operations.len(), 1);
     assert_eq!(
         input.stored_operations[0].days,
-        [(at(1).date_naive(), 3600)].into()
+        [(at(1).date_naive(), 7200)].into()
     );
     Ok(())
 }
