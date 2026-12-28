@@ -142,9 +142,9 @@ fn row_01_wait_for_the_earlier_receipt() -> Result<(), PlanError> {
     Ok(())
 }
 
-/// 10 needed Day 2, existing PO 4 Day 4 + PO 6 Day 30, new buy Day 5.
+/// 10 needed Day 2, existing PO 4 Day 4 + PO 6 Day 30.
 #[test]
-fn row_02_buy_only_the_balance() -> Result<(), PlanError> {
+fn row_02_two_late_orders_cover_the_balance() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("motor");
     b.buy(&item, 5);
@@ -153,41 +153,24 @@ fn row_02_buy_only_the_balance() -> Result<(), PlanError> {
     let distant = b.po(&item, 6, 30);
 
     let result = plan(&b.build())?;
-    assert_eq!(result.planned_orders.len(), 1);
-    let order = &result.planned_orders[0];
-    let buy = assert_order(order, &item, OrderType::Purchase, 6, [-3, 0, 5, 5]);
-    let row = assert_coverage(&result, &sale, 2, 10, [0, 10, 0], Some(5), true);
+    assert!(result.planned_orders.is_empty());
+    let row = assert_coverage(&result, &sale, 2, 10, [0, 10, 0], Some(30), true);
     assert_pegs(
         &result,
         row,
-        &[(&early, 4, Late(4), None), (&buy, 6, Late(5), None)],
+        &[(&early, 4, Late(4), None), (&distant, 6, Late(30), None)],
     );
-    assert!(result.peggings.iter().all(|p| p.supply != distant));
-    assert_eq!(result.actions.len(), 3);
-    assert_action(
-        &result.actions[0],
-        ActionType::PastDueRelease,
-        ActionTarget::PlannedOrder(order.id),
-        6,
-        Some(-3),
-        Some(0),
-    );
-    assert_action(
-        &result.actions[1],
-        ActionType::Cancel,
-        ActionTarget::PurchaseOrderLine(external_id(&distant)),
-        6,
-        Some(30),
-        None,
-    );
-    assert_action(
-        &result.actions[2],
-        ActionType::RescheduleIn,
-        ActionTarget::PurchaseOrderLine(external_id(&early)),
-        4,
-        Some(4),
-        Some(2),
-    );
+    assert_eq!(result.actions.len(), 2);
+    for (i, po, q, d) in [(0, early, 4, 4), (1, distant, 6, 30)] {
+        assert_action(
+            &result.actions[i],
+            ActionType::RescheduleIn,
+            ActionTarget::PurchaseOrderLine(external_id(&po)),
+            q,
+            Some(d),
+            Some(2),
+        );
+    }
     Ok(())
 }
 
@@ -235,7 +218,7 @@ fn row_03_reuse_the_minimum_lot_and_explode_once() -> Result<(), PlanError> {
 
 /// 10 needed Day 2, existing PO 10 Day 30, earliest new PO Day 2.
 #[test]
-fn row_04_buy_on_time_and_flag_excess() -> Result<(), PlanError> {
+fn row_04_report_the_late_purchase() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("motor");
     b.buy(&item, 2);
@@ -243,24 +226,17 @@ fn row_04_buy_on_time_and_flag_excess() -> Result<(), PlanError> {
     let sale = b.sale(&item, 10, 2);
 
     let result = plan(&b.build())?;
-    assert_eq!(result.planned_orders.len(), 1);
-    let buy = assert_order(
-        &result.planned_orders[0],
-        &item,
-        OrderType::Purchase,
-        10,
-        [0, 0, 2, 2],
-    );
-    let row = assert_coverage(&result, &sale, 2, 10, [10, 0, 0], Some(2), false);
-    assert_pegs(&result, row, &[(&buy, 10, OnTime(2), None)]);
+    assert!(result.planned_orders.is_empty());
+    let row = assert_coverage(&result, &sale, 2, 10, [0, 10, 0], Some(30), true);
+    assert_pegs(&result, row, &[(&po, 10, Late(30), None)]);
     assert_eq!(result.actions.len(), 1);
     assert_action(
         &result.actions[0],
-        ActionType::Cancel,
+        ActionType::RescheduleIn,
         ActionTarget::PurchaseOrderLine(external_id(&po)),
         10,
         Some(30),
-        None,
+        Some(2),
     );
     Ok(())
 }
@@ -928,6 +904,8 @@ fn row_19_poq_covers_the_peak_before_the_receipt() -> Result<(), PlanError> {
     let later = b.sale(&item, 4, 4);
     let po = b.po(&item, 10, 3);
     let mut snapshot = b.build();
+    // Measure the peak before the day 3 purchase.
+    snapshot.open_order_tolerance_days = Some(0);
     snapshot.policies[0].lot_sizing_rule = LotSizingRule::Poq;
     snapshot.policies[0].period_order_days = Some(3);
 
@@ -940,30 +918,18 @@ fn row_19_poq_covers_the_peak_before_the_receipt() -> Result<(), PlanError> {
         14,
         [1; 4],
     );
-    for (sale, need, qty) in [(first, 1, 8), (second, 2, 6)] {
-        let row = assert_coverage(&result, &sale, need, qty, [qty, 0, 0], Some(1), false);
-        assert_pegs(&result, row, &[(&lot, qty, OnTime(1), None)]);
-    }
+    let row = assert_coverage(&result, &first, 1, 8, [8, 0, 0], Some(1), false);
+    assert_pegs(&result, row, &[(&lot, 8, OnTime(1), None)]);
+    let row = assert_coverage(&result, &second, 2, 6, [6, 0, 0], Some(1), false);
+    assert_pegs(&result, row, &[(&lot, 6, OnTime(1), None)]);
     assert_lots_fully_used(&result);
     let row = assert_coverage(&result, &later, 4, 4, [4, 0, 0], Some(3), false);
     assert_pegs(&result, row, &[(&po, 4, OnTime(3), None)]);
-    assert_eq!(result.actions.len(), 2);
-    assert_action(
-        &result.actions[0],
-        ActionType::DecreaseQty,
-        ActionTarget::PurchaseOrderLine(external_id(&po)),
-        10,
-        Some(3),
-        None,
-    );
-    assert_eq!(result.actions[0].suggested_qty, Some(4.into()));
-    assert_action(
-        &result.actions[1],
-        ActionType::RescheduleOut,
-        ActionTarget::PurchaseOrderLine(external_id(&po)),
-        10,
-        Some(3),
-        Some(4),
+    assert!(
+        result
+            .actions_by_type(ActionType::RescheduleIn)
+            .next()
+            .is_none()
     );
     Ok(())
 }
@@ -1102,13 +1068,13 @@ fn row_23_rop_min_max_preserves_late_coverage_without_a_second_refill() -> Resul
     assert_eq!(order.trigger_type, TriggerType::RopTrigger);
     let refill = assert_order(order, &item, OrderType::Purchase, 18, [0, 0, 4, 4]);
     assert_eq!(result.requirements.len(), 2);
-    let row = assert_coverage(&result, &due, 0, 3, [0, 3, 0], Some(3), true);
-    assert_pegs(&result, row, &[(&po, 3, Late(3), None)]);
+    let row = assert_coverage(&result, &due, 0, 3, [0, 3, 0], Some(4), true);
+    assert_pegs(&result, row, &[(&refill, 3, Late(4), None)]);
     let row = assert_coverage(&result, &future, 1, 25, [0, 25, 0], Some(4), true);
     assert_pegs(
         &result,
         row,
-        &[(&po, 7, Late(3), None), (&refill, 18, Late(4), None)],
+        &[(&refill, 15, Late(4), None), (&po, 10, Late(3), None)],
     );
     assert_lots_fully_used(&result);
     Ok(())
@@ -1178,6 +1144,54 @@ fn row_25_hard_safety_stock_reports_the_breach_and_recovery_separately() -> Resu
         Some(0),
         Some(2),
     );
+    Ok(())
+}
+
+#[test]
+fn job_uses_safety_stock_before_a_delayed_purchase() -> Result<(), PlanError> {
+    delayed_purchase(4)
+}
+
+#[test]
+fn job_without_safety_stock_waits_for_parts() -> Result<(), PlanError> {
+    delayed_purchase(0)
+}
+
+fn delayed_purchase(opening: i32) -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let part = b.item("gear");
+    let pump = b.item("pump");
+    b.buy(&part, 15);
+    b.buy(&pump, 1);
+    b.sale(&pump, 1, 11);
+    let stock = b.free_stock(&part, opening);
+    b.po(&part, 4, 15);
+    let job = b.work_order(&pump, 1, 10, 11, Some(1));
+    let input = b.work_order_input(&job, &part, 4, 10);
+    let mut snapshot = b.build();
+    snapshot.supplies[0].mrp_dates = Some(mrp_core::MrpDates {
+        start: day(-5),
+        due: day(10),
+    });
+    snapshot.policies[0].safety_stock_qty = 4.into();
+    let result = plan_in_both_orders(&snapshot)?;
+    if opening == 4 {
+        let row = assert_coverage(&result, &input, 10, 4, [4, 0, 0], Some(0), false);
+        assert_pegs(&result, row, &[(&stock, 4, OnHand, None)]);
+        assert!(result.planned_orders.is_empty());
+        assert!(result.actions.is_empty());
+    } else {
+        assert_coverage(&result, &input, 10, 4, [0, 4, 0], Some(15), true);
+        assert_eq!(
+            result
+                .actions_by_type(ActionType::RescheduleIn)
+                .filter(|a| a.node == part)
+                .count(),
+            1,
+            "{:?}",
+            result.actions
+        );
+    }
     Ok(())
 }
 
@@ -1358,8 +1372,7 @@ fn reschedule_out_checks_the_hard_floor_until_suggested_availability() -> Result
 }
 
 #[test]
-fn x3_reschedule_out_of_a_retained_job_preserves_excess_above_the_hard_floor()
--> Result<(), PlanError> {
+fn x3_stock_before_a_retained_job_preserves_excess_above_the_hard_floor() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let motor = b.item("motor");
     let pump = b.item("pump");
@@ -1367,7 +1380,7 @@ fn x3_reschedule_out_of_a_retained_job_preserves_excess_above_the_hard_floor()
     b.buy(&motor, 1);
     b.buy(&pump, 1);
     b.buy(&gear, 1);
-    b.free_stock(&motor, 1);
+    let stock = b.free_stock(&motor, 1);
     let retained = b.work_order(&motor, 1, 2, 2, Some(0));
     let sale = b.sale(&pump, 1, 1);
     let pump_job = b.work_order(&pump, 1, 5, 6, Some(1));
@@ -1386,8 +1399,8 @@ fn x3_reschedule_out_of_a_retained_job_preserves_excess_above_the_hard_floor()
     s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
 
     let result = plan_in_both_orders(&s)?;
-    let row = assert_coverage(&result, &need, 5, 1, [1, 0, 0], Some(2), false);
-    assert_pegs(&result, row, &[(&retained, 1, OnTime(2), None)]);
+    let row = assert_coverage(&result, &need, 5, 1, [1, 0, 0], Some(0), false);
+    assert_pegs(&result, row, &[(&stock, 1, OnHand, None)]);
     let row = assert_coverage(&result, &input, 1, 1, [0, 1, 0], Some(3), true);
     assert_pegs(&result, row, &[(&purchase, 1, Late(3), Some(&lock))]);
     let unused_job = ActionTarget::WorkOrder(external_id(&unused));
@@ -1400,15 +1413,7 @@ fn x3_reschedule_out_of_a_retained_job_preserves_excess_above_the_hard_floor()
     assert_eq!(delay.suggested_date, Some(day(3)));
     let reschedule_out_messages: Vec<_> =
         result.actions_by_type(ActionType::RescheduleOut).collect();
-    assert_eq!(reschedule_out_messages.len(), 1);
-    assert_action(
-        reschedule_out_messages[0],
-        ActionType::RescheduleOut,
-        ActionTarget::WorkOrder(external_id(&retained)),
-        1,
-        Some(2),
-        Some(5),
-    );
+    assert!(reschedule_out_messages.is_empty());
     let cancellations: Vec<_> = result.actions_by_type(ActionType::Cancel).collect();
     assert_eq!(
         cancellations.len(),
@@ -1691,14 +1696,10 @@ fn review_receipt_only_when_delayed_make_arrives_later() -> Result<(), PlanError
         let sale = b.sale(&pump, 6, 2);
         let po = b.po(&pump, 10, 4);
         let later = b.po(&pump, 3, 11);
+        let make = b.work_order(&pump, 6, 0, 2, Some(2));
+        b.work_order_input(&make, &part, 6, 0);
         let result = plan_in_both_orders(&b.build())?;
-        let make = assert_order(
-            &result.planned_orders[0],
-            &pump,
-            OrderType::Work,
-            6,
-            [0, 0, 2, projected],
-        );
+        assert!(result.planned_orders_for_node(&pump).next().is_none());
         let (coverage, timing) = if projected > 2 {
             ([0, 6, 0], Late(projected))
         } else {
@@ -1734,24 +1735,16 @@ fn purchase_under_review_for_a_delayed_make_is_not_rescheduled_out() -> Result<(
         let later = b.sale(&pump, 1, 5);
         let purchase = b.po(&pump, 2, 2);
         let component = b.po(&gear, 1, gear_day);
+        let make = b.work_order(&pump, 1, 0, 1, Some(1));
+        let line = b.work_order_input(&make, &gear, 1, 0);
         let result = plan_in_both_orders(&b.build())?;
 
         // Only the component arrival changes. The make nets on D1 in both runs.
-        assert_eq!(result.planned_orders.len(), 1);
-        let order = &result.planned_orders[0];
+        assert!(result.planned_orders.is_empty());
         let projected = gear_day + 1;
-        let make = assert_order(order, &pump, OrderType::Work, 1, [0, 0, 1, projected]);
         let delayed = gear_day == 2;
         let coverage = if delayed { [0, 1, 0] } else { [1, 0, 0] };
-        let input = assert_coverage(
-            &result,
-            &DemandRef::PlannedWorkOrder(order.id),
-            0,
-            1,
-            coverage,
-            Some(gear_day),
-            delayed,
-        );
+        let input = assert_coverage(&result, &line, 0, 1, coverage, Some(gear_day), delayed);
         let timing = if delayed { Late(2) } else { OnTime(0) };
         assert_pegs(&result, input, &[(&component, 1, timing, None)]);
         let first = assert_coverage(&result, &early, 1, 1, coverage, Some(projected), delayed);
@@ -1835,7 +1828,13 @@ fn displaced_receipt_stays_under_review_after_firming_the_delayed_make() -> Resu
             s.supplies[1].remaining_run_days = Some(1);
         }
         let result = plan_in_both_orders(&s)?;
-        let supply = existing.unwrap_or_else(|| SupplyRef::Planned(result.planned_orders[0].id));
+        let Some(supply) = existing else {
+            assert!(result.planned_orders.is_empty());
+            let row = assert_coverage(&result, &sale, 1, 1, [0, 1, 0], Some(2), true);
+            assert_pegs(&result, row, &[(&po, 1, Late(2), None)]);
+            assert_eq!(result.actions_by_type(ActionType::RescheduleIn).count(), 1);
+            continue;
+        };
         let row = assert_coverage(&result, &sale, 1, 1, [0, 1, 0], Some(3), true);
         assert_pegs(&result, row, &[(&supply, 1, Late(3), None)]);
         assert_purchase_advice(&result, &po, ActionType::ReviewDisplacedReceipt, 1, 2);
@@ -2148,6 +2147,8 @@ fn review_dated_receipt_when_the_pegged_make_becomes_uncertain() -> Result<(), P
     let sale = b.sale(&pump, 6, 2);
     let alternative = b.po(&pump, 6, 4);
     let components = b.po(&gear, 5, 8);
+    let job = b.work_order(&pump, 6, 0, 2, Some(2));
+    let line = b.work_order_input(&job, &gear, 6, 0);
     let mut snapshot = b.build();
     snapshot.policies[1].planning_method = PlanningMethod::None;
 
@@ -2155,26 +2156,11 @@ fn review_dated_receipt_when_the_pegged_make_becomes_uncertain() -> Result<(), P
     snapshot.supplies.reverse();
     snapshot.policies.reverse();
     assert_eq!(plan(&snapshot)?, result);
-    assert_eq!(result.planned_orders.len(), 1);
-    let make = &result.planned_orders[0];
-    assert_eq!(make.available_date, day(2));
-    assert_eq!(make.projected_available_date, None);
-    let input = assert_coverage(
-        &result,
-        &DemandRef::PlannedWorkOrder(make.id),
-        0,
-        6,
-        [0, 5, 1],
-        None,
-        true,
-    );
+    assert!(result.planned_orders.is_empty());
+    let input = assert_coverage(&result, &line, 0, 6, [0, 5, 1], None, true);
     assert_pegs(&result, input, &[(&components, 5, Late(8), None)]);
     let customer = assert_coverage(&result, &sale, 2, 6, [0, 0, 6], None, true);
-    assert_pegs(
-        &result,
-        customer,
-        &[(&SupplyRef::Planned(make.id), 6, Unknown, None)],
-    );
+    assert_pegs(&result, customer, &[(&job, 6, Unknown, None)]);
     assert_purchase_advice(
         &result,
         &alternative,

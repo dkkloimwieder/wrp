@@ -169,9 +169,33 @@ fn keep_condition(document: &mut Value, stored: &Value, number: u32) -> Option<(
     Some(())
 }
 
+#[test]
+fn an_old_policy_keeps_its_work_dates_and_netting() {
+    let mut p = json!({"name":"old"});
+    keep_old_rules(&mut p).unwrap();
+    assert_eq!(p["supply_links"], "fixed");
+    assert_eq!(p["released_work_dates"], "planned");
+    assert_eq!(p["combine_start"], "first_need");
+    assert_eq!(p["open_order_tolerance_days"], 0);
+    assert_eq!(p["capacity_period_days"], 1);
+}
+
 /// Writes the rules of an old policy into it. A start would fill in the defaults of a new run.
 fn keep_old_rules(policy: &mut Value) -> Result<(), Error> {
+    if policy.get("supply_links").is_none() {
+        policy["supply_links"] = json!("fixed");
+    }
     let old: Policy = serde_json::from_value(policy.clone()).map_err(decode)?;
+    policy["released_work_dates"] = json!(
+        old.released_work_dates
+            .unwrap_or(sim_core::settings::ReleasedWorkDates::Planned)
+    );
+    policy["combine_start"] = json!(
+        old.combine_start
+            .unwrap_or(mrp_core::CombineStart::FirstNeed)
+    );
+    policy["open_order_tolerance_days"] = json!(old.open_order_tolerance_days.unwrap_or(Some(0)));
+    policy["capacity_period_days"] = json!(old.capacity_period_days.unwrap_or(1));
     policy["schedule_days"] = json!(old.effective_schedule_days());
     policy["release_days"] = json!(old.effective_release_days());
     policy["allow_short_production"] = json!(old.effective_short_production());

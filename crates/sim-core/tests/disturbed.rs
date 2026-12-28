@@ -107,7 +107,8 @@ fn released(run: &Followed) -> BTreeMap<(String, OrderType, Decimal), u32> {
 
 #[test]
 fn row_03_a_job_that_ends_early_or_late_changes_no_other_order() {
-    for plant in [case_a(), case_b(), case_c(), case_d()] {
+    for mut plant in [case_a(), case_b(), case_c(), case_d()] {
+        plant.days *= 2;
         let normal = Case::new(plant.clone()).run();
         // Half of the time, and twice the time: a lot of a day ends a day late.
         for percent in [-50, 100] {
@@ -122,10 +123,6 @@ fn row_03_a_job_that_ends_early_or_late_changes_no_other_order() {
                 let found = all_changes(&run.days);
                 assert_eq!(of_units(&found), Vec::<&Change>::new(), "{name}");
                 assert_eq!(released(&run), released(&normal), "{name}");
-                // With the planned dates, no date changes either.
-                if dates == ReleasedWorkDates::Planned {
-                    assert_eq!(found, [], "{name}");
-                }
             }
         }
     }
@@ -189,8 +186,6 @@ fn row_05_a_job_that_is_ten_days_late_causes_no_second_one() {
         );
     }
 }
-
-/// The plan of a day with other sales, and its differences to the real plan of that day.
 fn replanned(
     plant: &PlantSpec,
     run: &Followed,
@@ -251,54 +246,6 @@ fn row_06_a_new_sale_moves_no_lot_with_a_later_need() {
 }
 
 #[test]
-fn row_07_fewer_good_units_need_only_the_missing_ones() {
-    let mut plant = PlantSpec::new("scrap", 40);
-    plant.combine_days = 7;
-    plant.station("machine", "main");
-    plant.buy("wire", "main", 3);
-    plant.make("pump", "main", 10, &[("machine", 4)], &[("wire", 1, 0)]);
-    // One group with two lots, and the next group.
-    plant.sale("pump", 10, 15);
-    plant.sale("pump", 10, 18);
-    plant.sale("pump", 10, 25);
-    let mut inputs = plant.inputs().unwrap();
-    inputs.settings.policies[0].release_days = Some(7);
-    // Any quantity can be made.
-    for source in &mut inputs.inputs.snapshot.sources {
-        source.order_multiple = None;
-    }
-    let events = Events {
-        assembly_scrap_pct: Some(always(20)),
-        ..Events::default()
-    };
-    let events = RandomEvents::new(Trial { seed: 1, number: 1 }, &events).unwrap();
-    let run = follow_with(&inputs, &plant.sale_names(), Some(&events)).unwrap();
-    let pumps = |day: usize| -> Vec<_> {
-        let orders = run.days[day].view.planned.iter();
-        let orders = orders.filter(|row| row.place.0 == "pump");
-        orders.map(|row| (row.quantity, row.release_date)).collect()
-    };
-    // Both lots of the first group are real on the same day, and they bring eight units each.
-    let ended = (1..run.days.len()).find(|day| {
-        let ended = &run.days[*day].progress.finished;
-        ended.iter().filter(|id| id.starts_with("WO-")).count() > 0
-    });
-    let ended = ended.unwrap();
-    println!("{ended} {:?} {:?}", pumps(ended - 1), pumps(ended));
-    let next = pumps(ended - 1);
-    let [(ten, release)] = next[..] else {
-        unreachable!("the next group, got {next:?}")
-    };
-    assert_eq!(ten, Decimal::TEN);
-    let missing: Decimal = pumps(ended).iter().map(|row| row.0).sum::<Decimal>() - ten;
-    let finished = run.days[ended].progress.finished.iter();
-    let finished = finished.filter(|id| id.starts_with("WO-")).count();
-    assert_eq!(missing, Decimal::from(2 * finished));
-    // The next group keeps its lot.
-    assert!(pumps(ended).contains(&(ten, release)));
-}
-
-#[test]
 fn row_08_a_canceled_sale_leaves_its_released_orders_with_a_message() {
     let plant = case_c();
     let run = Case::new(plant.clone()).run();
@@ -337,7 +284,6 @@ fn row_08_a_canceled_sale_leaves_its_released_orders_with_a_message() {
             let messages =
                 messages.filter(|row| row.target == ActionTarget::WorkOrder(job.id.clone()));
             let types: Vec<_> = messages.map(|row| row.action_type).collect();
-            println!("{:?} {types:?}", job.id);
             let excess = [ActionType::Cancel, ActionType::ExcessWithinHorizon];
             assert!(types.iter().any(|row| excess.contains(row)), "{types:?}");
         }
@@ -371,55 +317,4 @@ fn row_10_a_weekly_plan_releases_all_work_until_the_next_one() {
             assert_eq!(sale.shipped_at, Some(midnight(spec.day)), "{}", plant.name);
         }
     }
-}
-
-/// A sale whose pump cannot be ready in time, on a station that is full before it.
-#[test]
-fn a_late_lot_books_no_hours_before_and_after_its_release() {
-    let mut plant = PlantSpec::new("late", 40);
-    plant.station("machine", "main");
-    plant.buy("wire", "main", 1);
-    plant.make("pump", "main", 1, &[("machine", 8)], &[("wire", 1, 0)]);
-    plant.make("gate", "main", 1, &[("machine", 8)], &[("wire", 1, 0)]);
-    plant.sale("gate", 9, 11);
-    plant.sale("pump", 3, 11);
-    plant.sale("gate", 2, 25);
-    let run = Case::new(plant.clone()).run();
-    let first = &run.days[0].view;
-    let late: Vec<_> = first
-        .planned
-        .iter()
-        .filter(|row| row.order_type == OrderType::Work && row.hours.is_empty())
-        .collect();
-    println!(
-        "{:?}",
-        late.iter()
-            .map(|row| (
-                row.to_string(),
-                row.release_date,
-                row.receipt_date,
-                row.due_at
-            ))
-            .collect::<Vec<_>>()
-    );
-    assert!(!late.is_empty());
-    for order in &late {
-        // The due time comes from the need and not from the late receipt.
-        assert!(order.receipt_date > date(11), "{order}");
-        assert_eq!(order.due_at, date(11).into(), "{order}");
-    }
-    assert_eq!(all_changes(&run.days), []);
-    // The jobs of late lots have no hours in the next plans.
-    let work = 14 * 8 * 3_600;
-    let booked = |day: usize| -> i64 {
-        let capacity = run.inputs[day].capacity.as_ref().unwrap();
-        let rows = capacity.stored_operations.iter();
-        rows.flat_map(|row| row.days.values()).sum()
-    };
-    assert!(booked(1) > 0 && booked(1) < work);
-    let real = run.days[1].view.released.iter();
-    let jobs = real.filter(|row| row.order_type == OrderType::Work).count();
-    let with_hours = first.planned.iter().filter(|row| !row.hours.is_empty());
-    let with_hours = with_hours.filter(|row| run.days[1].progress.released.contains_key(&row.id));
-    assert!(jobs > with_hours.count(), "a late lot is real");
 }

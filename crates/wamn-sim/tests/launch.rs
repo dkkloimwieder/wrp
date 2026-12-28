@@ -21,6 +21,7 @@ fn document() -> Value {
             "name": "own", "replan_days": 7, "schedule_days": 3, "release_days": 0,
             "released_work_dates": "schedule", "allow_short_production": false,
             "display_horizon_days": 60, "combine_days": "item",
+            "combine_start":"fixed", "open_order_tolerance_days":5, "capacity_period_days":1,
             "plan_capacity": false, "capacity_limit_pct": "85.50", "capacity_buffer_days": 0,
             "max_days_early": -1, "material_scope": "order", "priority_policy": "critical_ratio"
         }],
@@ -48,7 +49,8 @@ async fn runs(pool: &PgPool) -> sqlx::Result<i64> {
 async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> TestResult {
     sqlx::query(
         "UPDATE system_setting SET timezone = 'America/New_York', plan_capacity = true,
-                capacity_limit_pct = 92.50, capacity_buffer_days = 3, combine_days = 14",
+                capacity_limit_pct = 92.50, capacity_buffer_days = 3, combine_days = 14,
+                open_order_tolerance_days = 4, capacity_period_days = 7, combine_start = 'first_need'",
     )
     .execute(&pool)
     .await?;
@@ -67,17 +69,21 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
         "stock_data_set": null,
         "policies": [{
             "name": "system", "replan_days": 1, "schedule_days": 1, "release_days": 7,
-            "released_work_dates": "planned", "allow_short_production": true,
+            "released_work_dates": "schedule", "allow_short_production": true,
+            "combine_start":"first_need", "open_order_tolerance_days":4, "capacity_period_days":7,
             "display_horizon_days": 180, "combine_days": 14, "plan_capacity": true,
             "capacity_limit_pct": "92.5", "capacity_buffer_days": 3,
             "max_days_early": 0, "material_scope": "operation", "priority_policy": "due_date",
+            "supply_links": "shared",
             "forecast_scenario": "baseline", "item_settings": {}, "vendor_choice": "stored"
         }, {
             "name": "own", "replan_days": 7, "schedule_days": 3, "release_days": 0,
             "released_work_dates": "schedule", "allow_short_production": false,
             "display_horizon_days": 60, "combine_days": "item",
+            "combine_start":"fixed", "open_order_tolerance_days":5, "capacity_period_days":1,
             "plan_capacity": false, "capacity_limit_pct": "85.50", "capacity_buffer_days": 0,
             "max_days_early": -1, "material_scope": "order", "priority_policy": "critical_ratio",
+            "supply_links": "shared",
             "forecast_scenario": "baseline", "item_settings": {}, "vendor_choice": "stored"
         }],
         "conditions": [{"name": "stored data"}],

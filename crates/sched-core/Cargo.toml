@@ -12,6 +12,7 @@ serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+mrp-core = { workspace = true, features = ["test-util"] }
 sched-core = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
 serde_json.workspace = true

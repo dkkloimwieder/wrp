@@ -568,3 +568,57 @@ async fn missing_and_increased_inputs_warn_once_at_the_consumer(pool: PgPool) ->
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn step_20_the_first_slot_firms_work_with_an_undated_second_part(pool: PgPool) -> TestResult {
+    let (job, planned_id, need) = planned(&pool).await?;
+    sqlx::raw_sql(
+        "INSERT INTO work_center_shift_calendar SELECT w.id,c.id FROM work_center w CROSS JOIN shift_calendar c;
+         INSERT INTO shift_calendar_window SELECT uuidv7(),id,d,'08:00','16:00',NULL
+         FROM shift_calendar CROSS JOIN generate_series(0,6) d;"
+    ).execute(&pool).await?;
+    let due = at(4).date_naive();
+    sqlx::query("UPDATE mrp_planned_order SET mrp_due_date = $2 WHERE id = $1")
+        .bind(planned_id)
+        .bind(due)
+        .execute(&pool)
+        .await?;
+    job.peg(
+        need,
+        "purchase_order_line",
+        Some(job.purchase_line().await?),
+        None,
+        false,
+    )
+    .await?;
+    job.publish_mrp().await?;
+    let mut opts = options(&job, Operation, 0);
+    opts.run_type = RunType::Authoritative;
+    let result = run(&pool, &opts).await?;
+    assert_eq!(result.firmed_orders, 1);
+    let slots: Vec<(i32, bool, bool)> = sqlx::query_as(
+        "SELECT line_number, scheduled_start_at IS NOT NULL, scheduled_end_at IS NOT NULL
+         FROM sched_operation_schedule WHERE sched_run_id = $1 ORDER BY line_number",
+    )
+    .bind(result.run_id)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(slots, [(10, true, true), (20, false, false)]);
+    let firm: Uuid = sqlx::query_scalar(
+        "SELECT id FROM mrp_firm_planned_order WHERE origin_planned_order_id = $1",
+    )
+    .bind(planned_id)
+    .fetch_one(&pool)
+    .await?;
+    let input = wamn_mrp::extract(&pool, &wamn_mrp::ExtractOptions::new(at(1)))
+        .await?
+        .snapshot;
+    let supply = input
+        .supplies
+        .iter()
+        .find(|s| s.id.0 == firm.to_string())
+        .ok_or("missing firm supply")?;
+    assert_eq!(supply.mrp_dates.map(|d| d.due), Some(due));
+    assert_eq!(supply.revised_eta_date, None);
+    Ok(())
+}

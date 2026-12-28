@@ -310,7 +310,7 @@ async fn selected_runs(pool: PgPool) -> Result {
                         .as_array()
                         .ok_or("Expected array")?
                         .len(),
-                    1
+                    2
                 );
             }
             check_results(&pool, &data, prefix, tables, run).await?;

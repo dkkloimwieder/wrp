@@ -847,6 +847,11 @@ async fn future_sale_reserves_stock_without_covering_a_current_sale(pool: PgPool
     assert!(s.hard_allocations.is_empty());
     assert!(s.opening_stock[0].free_qty.is_zero());
     assert_eq!(s.opening_stock[0].hard_inventory[&ExtKey(stock)], 10.into());
+    assert!(
+        mrp_core::shared::pools(&s)?
+            .iter()
+            .all(|p| p.supplies.is_empty())
+    );
     let result = plan(&s)?;
     assert_eq!(result.planned_orders.len(), 1);
     assert_eq!(result.planned_orders[0].quantity, 10.into());

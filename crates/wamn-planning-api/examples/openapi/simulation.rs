@@ -217,16 +217,20 @@ fn policy() -> Value {
     json!({
         "replan_days":whole(1, i32::MAX.into(), "Calendar days from one MRP run to the next. Default 1."),
         "schedule_days":whole(1, i32::MAX.into(), "Calendar days from one schedule to the next, at most replan_days. Each MRP run also makes a new schedule. Default 1."),
-        "release_days":whole(0, i32::MAX.into(), "Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more."),
-        "released_work_dates":nullable(json!({"type":"string","enum":["planned","schedule"],"description":"Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default planned."})),
+        "release_days":whole(0, i32::MAX.into(), "Calendar days of the release window. A planned work order with a scheduled start in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more."),
+        "released_work_dates":nullable(json!({"type":"string","enum":["planned","schedule"],"description":"MRP uses the dates and hours at release (planned) or from the last schedule (schedule, the default). With schedule, the published start stays visible. The finish is no earlier than today. MRP books overdue open hours today and counts only the remaining part of a running slot."})),
         "allow_short_production":{"type":["boolean","null"],"description":"Whether each released work order or transfer that waits for lost units runs with fewer units. MRP then plans the missing units as new orders. false means that the order keeps its quantity and waits until the units are made again. true also lets a job start with the units that its parts allow, if its real use of parts is above the plan. An order that waits for a late purchase, transfer or job always keeps its quantity. Default true."},
         "display_horizon_days":whole(1, i32::MAX.into(), "Calendar days that each plan covers. At least replan_days. Default 180."),
+        "combine_start":nullable(json!({"type":"string","enum":["fixed","first_need"]})),
+        "open_order_tolerance_days":whole(0, i32::MAX.into(), "Count open orders up to this many days late. Zero means on time. Null counts every order from the first day. Omit to use the system setting."),
+        "capacity_period_days":nullable(json!({"type":"integer","enum":[1,7]})),
         "combine_days":{"type":["integer","string","null"],"minimum":0,"maximum":i32::MAX,"pattern":"^item$","description":format!("Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. {system}")},
         "plan_capacity":{"type":["boolean","null"],"description":format!("Whether MRP plans with capacity. {system}")},
         "capacity_limit_pct":nullable(json!({"type":"string","description":format!("Decimal string from 1 to 100. A limit on the work center wins. {system}")})),
         "capacity_buffer_days":whole(0, i32::MAX.into(), &format!("Preferred buffer in site working days. {system}")),
         "max_days_early":whole(-1, i32::MAX.into(), "Calendar days that an order may start before the MRP release date. -1 removes the limit. Default 0."),
         "material_scope":nullable(json!({"type":"string","enum":["operation","order"],"description":"Default operation."})),
+        "supply_links":json!({"type":"string","enum":["shared","fixed"],"default":"shared"}),
         "priority_policy":nullable(json!({"type":"string","enum":["due_date","priority_due_date","critical_ratio","latest_start"],"description":format!("Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default {}.", DEFAULT_PRIORITY_RULE.name())})),
         "forecast_scenario":nullable(json!({"type":"string","description":"Default baseline. Every other scenario needs at least one forecast row."})),
         "item_settings":with_note(nullable(object(item_settings(), &[])), "Changes of the stored item settings that only the planner of this policy sees."),
@@ -874,7 +878,7 @@ fn check() -> Value {
 fn setting_list() -> Value {
     let text = json!({"type":"string"});
     let maybe_text = json!({"type":["string","null"]});
-    let choice = json!({"value":{"type":["string","boolean"]},"label":text});
+    let choice = json!({"value":{"type":["string","boolean","integer"]},"label":text});
     let named = json!({"value":text,"label":text});
     let mut distribution = named.clone();
     distribution["help"] = text.clone();

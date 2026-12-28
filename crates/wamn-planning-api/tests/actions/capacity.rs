@@ -9,9 +9,10 @@ const FIRM: &str = "/api/mrp/planned-order/firm";
 #[sqlx::test(migrations = "../../migrations")]
 async fn capacity_setting_limits_and_run_override(pool: PgPool) -> Result<()> {
     for limit in [json!(1), json!(100), json!("87.25")] {
-        let body = json!({"plan_capacity":true,"capacity_limit_pct":limit});
+        let body = json!({"plan_capacity":true,"capacity_limit_pct":limit,"supply_links":"fixed"});
         let response = call(&pool, "PUT", SETTING, &serde_json::to_vec(&body)?, 200).await?;
         assert_eq!(response["plan_capacity"], true);
+        assert_eq!(response["supply_links"], "fixed");
     }
     for limit in ["0.99", "100.01"] {
         let body = json!({"plan_capacity":false,"capacity_limit_pct":limit});
@@ -19,6 +20,7 @@ async fn capacity_setting_limits_and_run_override(pool: PgPool) -> Result<()> {
     }
     let setting = &get(&pool, "/api/catalog").await?["system_setting"][0];
     assert_eq!(setting["plan_capacity"], true);
+    assert_eq!(setting["supply_links"], "fixed");
     assert_eq!(setting["capacity_limit_pct"], "87.25");
     let on = plan(&pool).await?;
     assert_eq!(on["plan_capacity"], true);
@@ -137,6 +139,14 @@ async fn capacity_firms_commit_each_order_with_its_load(pool: PgPool) -> Result<
     let result = post(&pool, FIRM, body.clone(), 200).await?;
     eprintln!("Firm 1,000 orders via HTTP took {:?}", start.elapsed());
     assert_eq!(result["done"], 1000);
+    let orders: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mrp_firm_planned_order f
+         JOIN mrp_planned_order p ON p.mrp_run_id=f.origin_run_id AND p.id=f.origin_planned_order_id
+         WHERE (p.mrp_start_date,p.mrp_due_date)=(f.mrp_start_date,f.mrp_due_date)",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(orders, 1000);
     let (orders, statements, transactions): (i64, i64, i64) = sqlx::query_as(
         "SELECT count(DISTINCT f.id),count(DISTINCT (l.xmin::text,l.cmin::text)),count(DISTINCT f.xmin::text)
          FROM mrp_firm_planned_order f JOIN mrp_firm_planned_order_load l ON l.firm_planned_order_id=f.id AND l.xmin=f.xmin

@@ -98,6 +98,7 @@ ledger!(Order, "sched_order", {
 });
 
 struct Step {
+    remaining_qty: Decimal,
     sched_order_id: Uuid,
     line_number: i32,
     schedule_id: Option<Uuid>,
@@ -114,6 +115,7 @@ ledger!(Operation, "sched_operation_schedule", {
     scheduled_end_at: Option<DateTime<Utc>>,
     setup_s: i32,
     run_s: i32,
+    remaining_qty: Option<Decimal>,
     late_s: i64,
     status: &'static str,
     status_reason: Option<&'static str>,
@@ -253,6 +255,7 @@ fn prepare_orders(
                 op_id: op.op_id.clone(),
             };
             let step = Step {
+                remaining_qty: op.remaining_qty,
                 sched_order_id: id,
                 line_number: op.line_number,
                 schedule_id: None,
@@ -342,6 +345,7 @@ fn prepare_transfers(
     {
         return Ok(Vec::new());
     }
+    let shared = sched_core::shared::replay(&extracted.snapshot, result)?;
     let suppliers = suppliers(extracted);
     // Equal times need an order that does not depend on identifiers.
     let orders = extracted.snapshot.orders.iter();
@@ -386,6 +390,8 @@ fn prepare_transfers(
                 .get(id)
                 .into_iter()
                 .flatten()
+                .copied()
+                .chain(shared.suppliers.get(id).into_iter().flatten())
                 .filter_map(|op| operations.get(op))
                 .filter(|op| op.scheduled_end_at.is_some())
                 .max_by_key(|op| {
@@ -397,6 +403,7 @@ fn prepare_transfers(
             let receiving = receipt
                 .users
                 .iter()
+                .chain(shared.users.get(id).into_iter().flatten())
                 .filter_map(|op| operations.get(op))
                 .filter(|op| op.scheduled_start_at.is_some())
                 .min_by_key(|op| (op.scheduled_start_at, names.get(&op.op_key.order_ref)));
@@ -495,6 +502,7 @@ pub(crate) async fn persist(
             scheduled_end_at,
             setup_s: integer("operation setup_s", r.setup_s)?,
             run_s: integer("operation run_s", r.run_s)?,
+            remaining_qty: work.then_some(step.remaining_qty),
             late_s: integer("operation late_s", r.late_s)?,
             status: r.status.code(),
             status_reason: r.status_reason.as_ref().map(Code::code),
@@ -521,6 +529,7 @@ pub(crate) async fn persist(
                 scheduled_end_at: None,
                 setup_s: 0,
                 run_s: 0,
+                remaining_qty: None,
                 late_s: 0,
                 status: OperationScheduleStatus::Unscheduled.code(),
                 status_reason: Some(INVALID_DATA),

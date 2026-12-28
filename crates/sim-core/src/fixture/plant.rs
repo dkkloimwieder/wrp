@@ -155,6 +155,8 @@ pub struct Good {
     pub yield_pct: u32,
     /// Units in stock at the start.
     pub stock: u32,
+    /// Units to keep in stock.
+    pub safety_stock: u32,
 }
 
 /// One sales order with one line.
@@ -262,6 +264,7 @@ impl PlantSpec {
             lot,
             yield_pct: 100,
             stock: 0,
+            safety_stock: 0,
         });
     }
 
@@ -471,6 +474,9 @@ impl PlantSpec {
         let mut policies: Vec<_> = self.goods.iter().map(|good| self.policy(good)).collect();
         policies.sort_by_key(|row| (row.item_id.clone(), row.site_location_id.clone()));
         PlanningSnapshot {
+            open_order_tolerance_days: None,
+            combine_start: Default::default(),
+            round_up_small_needs: false,
             max_plan_rows: None,
             capacity: Some(CapacityInput {
                 work_centers: self.work_centers(),
@@ -548,7 +554,6 @@ impl PlantSpec {
                 .collect(),
             hard_allocations: Vec::new(),
             retained_orders: BTreeSet::new(),
-            history: None,
         }
     }
 
@@ -617,7 +622,7 @@ impl PlantSpec {
                 _ => 1,
             },
             order_early_days: 0,
-            safety_stock_qty: Decimal::ZERO,
+            safety_stock_qty: good.safety_stock.into(),
             safety_stock_policy: SafetyStockPolicy::Soft,
             reorder_point_qty: None,
             max_stock_qty: None,
@@ -901,6 +906,21 @@ pub fn case_c() -> PlantSpec {
     plant
 }
 
+/// Case C with opening stock at the soft floor.
+pub fn case_c_with_safety_stock() -> PlantSpec {
+    let mut plant = case_c();
+    for good in &mut plant.goods {
+        good.safety_stock = match good.item.as_str() {
+            "bolt" => 8,
+            "wire" => 6,
+            "steel" | "plate" | "frame" | "shaft" | "motor" => 4,
+            _ => 0,
+        };
+        good.stock = good.safety_stock;
+    }
+    plant
+}
+
 /// Case D: case C with a second site that makes the motor and sends it in two days.
 pub fn case_d() -> PlantSpec {
     let mut plant = PlantSpec::new("D", 61);
@@ -971,4 +991,59 @@ fn products(plant: &mut PlantSpec) {
     ] {
         plant.sale(item, quantity, day);
     }
+}
+
+/// Check final units in case C, in item number order.
+pub fn check_final_units(units: impl Iterator<Item = Decimal>, extra: i32, scrap: i32) {
+    let pumps = 68 + extra;
+    let motors = pumps + 44;
+    let shafts = motors + 4 * scrap;
+    let expected = [
+        4 * pumps + 104,
+        44,
+        52,
+        52,
+        motors,
+        52,
+        pumps,
+        shafts,
+        shafts + 148,
+        3 * motors,
+    ];
+    assert_eq!(units.collect::<Vec<_>>(), expected.map(Decimal::from));
+}
+
+/// One four-hour job with no parts.
+pub fn short_job() -> PlantSpec {
+    let mut plant = PlantSpec::new("short", 8);
+    plant.station("machine", "main");
+    plant.make("pump", "main", 1, &[("machine", 4)], &[]);
+    plant.sale("pump", 1, 4);
+    plant
+}
+
+/// Check that MRP keeps one open job and all four hours today.
+pub fn check_open_job(s: &PlanningSnapshot) -> Result<(), mrp_core::PlanError> {
+    let today = s.snapshot_date;
+    let result = mrp_core::plan(s)?;
+    assert!(result.planned_orders.is_empty());
+    let loads: Vec<_> = result
+        .capacity_loads
+        .iter()
+        .map(|l| (l.load_date, l.existing_s))
+        .collect();
+    assert_eq!(loads, [(today, 14400)]);
+    assert_eq!(s.supplies.len(), 1);
+    assert_eq!(s.supplies[0].revised_eta_date, Some(today));
+    Ok(())
+}
+
+/// Twelve wheels take two shifts, with a closed night between them.
+pub fn twelve_wheels() -> PlantSpec {
+    let mut plant = PlantSpec::new("wheels", 12);
+    plant.shift = (8, 16);
+    plant.station("press", "main");
+    plant.make("wheel", "main", 12, &[("press", 12)], &[]);
+    plant.sale("wheel", 12, 10);
+    plant
 }

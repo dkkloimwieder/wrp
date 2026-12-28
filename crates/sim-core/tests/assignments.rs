@@ -15,6 +15,7 @@ use mrp_core::{
 };
 use rust_decimal::Decimal;
 use sched_core::material::MaterialScope::{Operation, Order};
+use sched_core::shared::SupplyLinks::{Fixed, Shared};
 use sched_core::{SchedTime, Trip};
 use sim_core::SimError;
 use sim_core::assign::{NewPlan, RouteLine, Routes, read_plan};
@@ -57,6 +58,7 @@ fn supply_row(
     receipt: chrono::NaiveDate,
 ) -> SupplyOccurrence {
     SupplyOccurrence {
+        mrp_dates: None,
         durable_key,
         supply_type,
         id,
@@ -68,7 +70,6 @@ fn supply_row(
         started: false,
         fixed_receipt_date: Some(receipt),
         wanted_date: None,
-        refill_date: None,
         revised_eta_date: None,
         available_date: Some(receipt),
         start_date: None,
@@ -145,7 +146,7 @@ fn planning(mut catalog: PlanningSnapshot, world: &World, today: u32) -> Plannin
 fn replan(catalog: &PlanningSnapshot, routes: &Routes, world: &mut World, today: u32) {
     let input = planning(catalog.clone(), world, today);
     let result = plan_compact(&input).unwrap();
-    let plan = read_plan(&result, world, routes, |_| Ok(midnight(today))).unwrap();
+    let plan = read_plan(&result, world, routes, Fixed, |_| Ok(midnight(today))).unwrap();
     world.apply_plan(plan).unwrap();
     world.check();
 }
@@ -248,7 +249,7 @@ fn row_26_a_sale_never_takes_the_parts_of_a_waiting_job() {
 }
 
 #[test]
-fn a_short_arrival_serves_date_then_priority_then_key() {
+fn a_short_arrival_serves_date_then_key() {
     let mut catalog = SnapshotBuilder::default();
     let p = catalog.item("P");
     catalog.buy(&p, 9);
@@ -276,7 +277,7 @@ fn a_short_arrival_serves_date_then_priority_then_key() {
         .collect();
     assert_eq!(
         line,
-        [3, 1, 2, 0].map(|index| NeedKey::Sale(SaleId(index), 0))
+        [1, 2, 3, 0].map(|index| NeedKey::Sale(SaleId(index), 0))
     );
 
     // A job is the only supply that can bring fewer units than planned.
@@ -286,6 +287,7 @@ fn a_short_arrival_serves_date_then_priority_then_key() {
     let rows = (1..).zip(keys);
     let made = PegSupply::Order(SupplyKey::Planned(lots[0].id));
     let plan = NewPlan {
+        links: sched_core::shared::SupplyLinks::Fixed,
         needs: rows.map(|(rank, key)| need(key, rank, &p, 4)).collect(),
         pegs: keys.map(|key| peg(key, made, 4)).to_vec(),
         lots,
@@ -322,6 +324,7 @@ fn a_sale_from_free_units_leaves_no_reservation() {
     let supply = PegSupply::Order(SupplyKey::Purchase(PurchaseId(1)));
     world
         .apply_plan(NewPlan {
+            links: sched_core::shared::SupplyLinks::Fixed,
             lots: vec![],
             needs: vec![need(first, 1, &p, 3), need(second, 2, &p, 4)],
             pegs: vec![peg(first, supply, 3), peg(second, supply, 2)],
@@ -361,6 +364,7 @@ fn two_lines_of_one_job_share_the_free_units() {
     let work = WorkRef::Planned(row.id);
     world
         .apply_plan(NewPlan {
+            links: sched_core::shared::SupplyLinks::Fixed,
             lots: vec![row],
             needs: vec![first.clone(), second],
             pegs: vec![peg(first.key, PegSupply::Stock, 1)],
@@ -617,6 +621,7 @@ fn a_transfer_leaves_once_and_brings_its_value() {
     let supply = PegSupply::Order(SupplyKey::Planned(id));
     world
         .apply_plan(NewPlan {
+            links: sched_core::shared::SupplyLinks::Fixed,
             lots: vec![row],
             needs: vec![need(sold, 1, &east, 6), need(sent, 2, &west, 6)],
             pegs: vec![peg(sold, supply, 6), peg(sent, PegSupply::Stock, 6)],
@@ -672,6 +677,7 @@ fn a_job_without_good_units_leaves_its_needs_open() {
     let supply = PegSupply::Order(SupplyKey::Planned(id));
     world
         .apply_plan(NewPlan {
+            links: sched_core::shared::SupplyLinks::Fixed,
             lots: vec![row],
             needs: vec![need(sold, 1, &a, 2)],
             pegs: vec![peg(sold, supply, 2)],
@@ -738,6 +744,7 @@ fn a_plan_that_does_not_fit_the_factory_is_an_error() {
         (vec![row(3)], vec![peg(sold, missing, 1)]),
     ] {
         let plan = NewPlan {
+            links: sched_core::shared::SupplyLinks::Fixed,
             lots: vec![],
             needs,
             pegs,
@@ -781,6 +788,7 @@ fn a_plan_that_does_not_fit_the_factory_is_an_error() {
     // A planned lot gives away its own units only.
     let made = PegSupply::Order(SupplyKey::Planned(mrp_core::PlannedOrderId(1)));
     let plan = NewPlan {
+        links: sched_core::shared::SupplyLinks::Fixed,
         lots: vec![lot(1, OrderType::Work, &p, 4)],
         needs: vec![need(sold, 1, &p, 5)],
         pegs: vec![peg(sold, made, 5)],
@@ -887,4 +895,134 @@ fn numbers_are_unique_and_sort_by_creation() {
     let counts: Vec<_> = world.purchases().values().map(|p| p.count).collect();
     assert_eq!(counts, [1, 2, 3, 1]);
     assert_eq!(world.jobs()[&JobId(3)].count, 1);
+}
+
+#[test]
+fn jobs_transfers_and_sales_can_take_only_unbound_stock() {
+    for kind in [OrderType::Work, OrderType::Transfer, OrderType::Purchase] {
+        for (links, hard) in [
+            (Shared, false),
+            (Shared, true),
+            (Fixed, false),
+            (Fixed, true),
+        ] {
+            let mut b = SnapshotBuilder::default();
+            let p = b.item("P");
+            b.buy(&p, 3);
+            let product = match kind {
+                OrderType::Work => {
+                    let a = b.item("A");
+                    let revision = b.bom(&a);
+                    b.component(&revision, &p, 1);
+                    b.make(&a, &revision, 0);
+                    a
+                }
+                OrderType::Transfer => {
+                    let site = b.site(&ExtKey("daily".into()));
+                    let a = b.item_at("P", &site);
+                    b.transfer(&a, &p.site_location_id, 1);
+                    a
+                }
+                OrderType::Purchase => p.clone(),
+            };
+            let first = sale("1", &p, 4, 0);
+            if hard {
+                let stock = b.hard_inventory(&p, 4);
+                b.hard_allocation(&stock, &first.demand, 4);
+            } else {
+                b.free_stock(&p, 4);
+            }
+            let mut world = World::new(Opening {
+                stock: vec![(p.clone(), units(4))],
+                sales: vec![first, sale("2", &product, 4, 6)],
+                ..Opening::default()
+            })
+            .unwrap();
+            let mut input = b.build();
+            input
+                .demands
+                .extend(world.sales().iter().map(|s| demand_row(&s.order)));
+            let result = plan_compact(&input).unwrap();
+            let plan =
+                read_plan(&result, &world, &routes(&input), links, |_| Ok(midnight(0))).unwrap();
+            assert!(plan.pegs.iter().any(
+                |peg| peg.need == NeedKey::Sale(SaleId(0), 0) && peg.supply == PegSupply::Stock
+            ));
+            world.apply_plan(plan).unwrap();
+            let allowed = links == Shared && !hard;
+            let lot = world
+                .lots()
+                .values()
+                .find(|o| o.order_type == kind)
+                .unwrap()
+                .id;
+            match kind {
+                OrderType::Work => {
+                    let job = world.create_job(lot);
+                    assert_eq!(
+                        world.has_parts(WorkRef::Job(job), 0, Operation).unwrap(),
+                        allowed
+                    );
+                    if allowed {
+                        world.take_parts(job, 0, Operation, no_value).unwrap();
+                    }
+                }
+                OrderType::Transfer => {
+                    let id = world.order_transfer(lot);
+                    assert_eq!(world.can_dispatch(id).unwrap(), allowed);
+                    if allowed {
+                        world
+                            .dispatch(
+                                id,
+                                Trip {
+                                    dispatch_at: midnight(0),
+                                    arrival_at: midnight(1),
+                                },
+                                no_value,
+                            )
+                            .unwrap();
+                    }
+                }
+                OrderType::Purchase => {
+                    assert_eq!(world.can_ship(SaleId(1)).unwrap(), allowed);
+                    if allowed {
+                        world.ship(SaleId(1), midnight(0), no_value).unwrap();
+                    }
+                }
+            }
+            assert_eq!(world.can_ship(SaleId(0)).unwrap(), !allowed);
+            world.check();
+        }
+    }
+}
+
+#[test]
+fn sale_can_use_safety_stock_and_stock_pegged_to_a_forecast() {
+    let mut b = SnapshotBuilder::default();
+    let p = b.item("P");
+    b.buy(&p, 10);
+    b.forecast(&p, 4, 0);
+    let mut catalog = b.build();
+    catalog.policies[0].safety_stock_qty = units(4);
+    let mut world = World::new(Opening {
+        stock: vec![(p.clone(), units(8))],
+        sales: vec![sale("1", &p, 8, 30)],
+        ..Opening::default()
+    })
+    .unwrap();
+    let input = planning(catalog, &world, 0);
+    let result = plan_compact(&input).unwrap();
+    let plan = read_plan(&result, &world, &Routes::default(), Shared, |_| {
+        Ok(midnight(0))
+    })
+    .unwrap();
+    assert!(
+        plan.pegs
+            .iter()
+            .any(|peg| matches!(peg.need, NeedKey::Other(_)) && peg.supply == PegSupply::Stock)
+    );
+    world.apply_plan(plan).unwrap();
+    assert!(world.can_ship(SaleId(0)).unwrap());
+    world.ship(SaleId(0), midnight(0), no_value).unwrap();
+    assert_eq!(world.stock().balance(&p).usable(), Decimal::ZERO);
 }

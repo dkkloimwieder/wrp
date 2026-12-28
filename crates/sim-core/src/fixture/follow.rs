@@ -32,6 +32,10 @@ pub struct Followed {
     pub inputs: Vec<PlanningSnapshot>,
     /// Last state of the factory.
     pub world: World,
+    /// Releases after the final plan.
+    pub last_progress: Progress,
+    /// Planned receipt and actual operation times of completed jobs.
+    pub completed: BTreeMap<String, (NaiveDate, SchedTime, SchedTime)>,
 }
 
 /// Runs a plant without random events and keeps every plan.
@@ -55,7 +59,7 @@ pub fn follow_with(
     sales: &BTreeMap<String, String>,
     events: Option<&RandomEvents>,
 ) -> Result<Followed, SimError> {
-    follow_trial(plant, sales, events, false)
+    follow_trial(plant, sales, events, false, Change::None)
 }
 
 /// Runs a plant with short production. Orders get smaller if units below them are lost.
@@ -68,7 +72,32 @@ pub fn follow_short(
     sales: &BTreeMap<String, String>,
     events: Option<&RandomEvents>,
 ) -> Result<Followed, SimError> {
-    follow_trial(plant, sales, events, true)
+    follow_trial(plant, sales, events, true, Change::None)
+}
+
+/// One change in a plant.
+#[derive(Debug, Clone, Copy)]
+pub enum Change {
+    /// No change.
+    None,
+    /// Add the last sale on this date.
+    Add(NaiveDate),
+    /// Cancel on the first date the sale due on the second.
+    Cancel(NaiveDate, NaiveDate),
+    /// Shift one released job in the schedule read by MRP.
+    Move(i64),
+}
+
+/// Follows a plant with one change.
+///
+/// # Errors
+/// Returns errors from the simulation.
+pub fn follow_change(
+    plant: &PlantInputs,
+    sales: &BTreeMap<String, String>,
+    change: Change,
+) -> Result<Followed, SimError> {
+    follow_trial(plant, sales, None, false, change)
 }
 
 fn follow_trial(
@@ -76,6 +105,7 @@ fn follow_trial(
     sales: &BTreeMap<String, String>,
     events: Option<&RandomEvents>,
     short_production: bool,
+    change: Change,
 ) -> Result<Followed, SimError> {
     let settings = &plant.settings;
     let policy = &settings.policies[0];
@@ -83,6 +113,7 @@ fn follow_trial(
     let seen = RefCell::new(Seen::default());
     let progress = RefCell::new(Progress::default());
     let mut follower = Follower {
+        change,
         planner: PolicyPlanner::new(
             &plant.factory,
             &plant.inputs,
@@ -114,17 +145,26 @@ fn follow_trial(
         events,
         short_production,
     };
+    let mut completed = BTreeMap::new();
+    let mut opening = plant.inputs.opening.clone();
+    let extra = if matches!(change, Change::Add(_)) {
+        opening.sales.pop()
+    } else {
+        None
+    };
     let ended = simulate(
         &plant.factory.factory(),
         &trial,
-        World::new(plant.inputs.opening.clone())?,
+        World::new(opening)?,
         &mut follower,
-        &mut Reporter(&progress),
+        &mut Reporter(&progress, &mut completed, change, extra),
     )?;
     Ok(Followed {
         days: follower.days,
         inputs: follower.inputs,
         world: ended.world,
+        last_progress: progress.take(),
+        completed,
     })
 }
 
@@ -412,6 +452,7 @@ impl PlanWatch for Watch<'_> {
 }
 
 struct Follower<'a> {
+    change: Change,
     planner: PolicyPlanner<'a, Watch<'a>>,
     names: Names<'a>,
     seen: &'a RefCell<Seen>,
@@ -437,6 +478,20 @@ impl Planner for Follower<'_> {
         now: SchedTime,
         world: &World,
     ) -> Result<NewPlan, SimError> {
+        let mut moved;
+        let world = if let Change::Move(days) = self.change
+            && let Some((&id, _)) = world.jobs().iter().find(|(_, j)| {
+                j.operations[0]
+                    .scheduled_start_at
+                    .is_some_and(|at| at > now)
+            }) {
+            moved = world.clone();
+            moved.shift_schedule(id, days);
+            self.change = Change::None;
+            &moved
+        } else {
+            world
+        };
         let plan = self.planner.plan(date, now, world)?;
         let mut seen = self.seen.take();
         // The due time of the planned lot and not the one of its later job, so the next plan
@@ -484,18 +539,6 @@ impl Planner for Follower<'_> {
         let Some(open) = self.open.take() else {
             return Ok(answer);
         };
-        // The factory can release orders between the plan and its schedule. The view of the
-        // plan has them as planned orders, and the next progress reports the release.
-        let started = self.progress.borrow();
-        let old: BTreeMap<&str, &str> = started
-            .released
-            .iter()
-            .map(|(old, new)| (new.as_str(), old.as_str()))
-            .collect();
-        let name = |order: SupplyKey| {
-            let id = real(order);
-            old.get(id.as_str()).map_or(id, |old| (*old).to_owned())
-        };
         let mut orders = schedule.map(|input| input.orders).unwrap_or_default();
         // The same order as in the scheduler with the due date rule.
         orders.sort_by(|a, b| (a.due_at, &a.durable_key).cmp(&(b.due_at, &b.durable_key)));
@@ -512,7 +555,7 @@ impl Planner for Follower<'_> {
             }
             Some(match work {
                 WorkRef::Planned(lot) => planned(lot),
-                WorkRef::Job(job) => name(SupplyKey::Job(job)),
+                WorkRef::Job(job) => real(SupplyKey::Job(job)),
             })
         });
         let seen = open.seen;
@@ -531,13 +574,22 @@ impl Planner for Follower<'_> {
         Ok(answer)
     }
 
+    fn knows_sale(&self, sale: &crate::world::OpenSale, date: NaiveDate) -> bool {
+        self.planner.knows_sale(sale, date)
+    }
+
     fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
         self.planner.part_use(source, path)
     }
 }
 
 /// Reports what the factory did since the last plan.
-struct Reporter<'a>(&'a RefCell<Progress>);
+struct Reporter<'a>(
+    &'a RefCell<Progress>,
+    &'a mut BTreeMap<String, (NaiveDate, SchedTime, SchedTime)>,
+    Change,
+    Option<crate::world::OpenSale>,
+);
 
 impl Reporter<'_> {
     fn became(&self, lot: PlannedOrderId, order: SupplyKey) {
@@ -551,6 +603,19 @@ impl Reporter<'_> {
 }
 
 impl Observer for Reporter<'_> {
+    fn change_sales(&mut self, date: NaiveDate, world: &mut World) -> bool {
+        match self.2 {
+            Change::Add(d) if d == date => {
+                let Some(order) = self.3.take() else {
+                    return false;
+                };
+                world.add_sale(order);
+            }
+            Change::Cancel(d, due) if d == date => world.cancel_sale(due),
+            _ => return false,
+        }
+        true
+    }
     fn reduced(&mut self, order: SupplyKey) {
         self.0.borrow_mut().reduced.insert(real(order));
     }
@@ -609,6 +674,17 @@ impl Observer for Reporter<'_> {
         good: Decimal,
         usable_at: SchedTime,
     ) -> Result<Job, SimError> {
+        let row = &world.jobs()[&job];
+        let times = row.operations.iter().filter_map(|op| match &op.status {
+            OperationStatus::Done(t) => Some((t.start_at, t.end_at)),
+            _ => None,
+        });
+        if let Some(start) = times.clone().map(|t| t.0).min()
+            && let Some(end) = times.map(|t| t.1).max()
+        {
+            self.1
+                .insert(real(SupplyKey::Job(job)), (row.receipt_date, start, end));
+        }
         self.ended(SupplyKey::Job(job));
         NoObserver.finish_job(world, job, good, usable_at)
     }

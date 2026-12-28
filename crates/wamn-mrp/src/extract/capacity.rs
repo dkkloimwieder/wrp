@@ -33,7 +33,11 @@ async fn days(
     limit_pct: Option<Decimal>,
 ) -> Result<Vec<Day>, Error> {
     Ok(sqlx::query_as(concat!(
+        "WITH capacity_options AS (
+            SELECT $5::uuid[] AS centers, $6::numeric AS override_pct
+         )",
         include_str!("capacity_stations.sql"),
+        include_str!("shift_bounds.sql"),
         include_str!("shift_intervals.sql"),
         include_str!("capacity_days.sql")
     ))
@@ -123,14 +127,22 @@ pub(super) async fn load(
     horizon: NaiveDate,
     route_centers: BTreeSet<Uuid>,
     warnings: &mut Vec<String>,
+    hours: super::WorkHours<'_>,
 ) -> Result<(CapacityInput, usize), Error> {
     let mut input = CapacityInput::default();
-    let (missing, centers) =
-        work_orders::load_capacity(db, options, timezone, route_centers, &mut input, None).await?;
+    let (missing, centers) = work_orders::load_capacity(
+        db,
+        options,
+        timezone,
+        hours,
+        route_centers,
+        &mut input,
+        None,
+    )
+    .await?;
     let centers = centers.as_deref();
     let limit_pct = options.capacity_limit_pct;
     input.work_centers = regular_week(db, centers, limit_pct, warnings).await?;
-    // A conversion can fall back to reconstruction even when it has stored days.
     for op in input.existing_orders.iter().flat_map(|job| &job.operations) {
         check_center(&input, &op.work_center_id)?;
     }

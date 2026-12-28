@@ -84,6 +84,8 @@ ledger!(SaleRow, "sched_sale", {
     late_s: Option<i64>,
     late_days: Option<i32>,
     reason: Option<&'static str>,
+    made: bool,
+    transferred: bool,
     last_operation_id: Option<Uuid>,
     last_transfer_id: Option<Uuid>,
     last_order_id: Option<Uuid>,
@@ -268,7 +270,8 @@ impl Stored<'_> {
     }
 
     fn sale(&self, e: &Explanation, index: usize, id: Uuid) -> Result<SaleRow, Error> {
-        let line = &self.extracted.sales[index];
+        let (line, release) = sale_position(e, index);
+        let line = &self.extracted.sales[line];
         let sale = &e.sales[index];
         let reason = match (sale.times, sale.last) {
             (Some(_), _) => None,
@@ -295,7 +298,7 @@ impl Stored<'_> {
             customer_id: line.customer_id,
             item_id: line.item_id,
             site_location_id: line.site_location_id,
-            need_date: line.need_dates[sale.supply],
+            need_date: line.need_dates[release],
             status: if times.is_some() {
                 "scheduled"
             } else {
@@ -307,6 +310,8 @@ impl Stored<'_> {
                 .map(|t| integer("late_days", t.late_days))
                 .transpose()?,
             reason,
+            made: e.sale_sources[index].0,
+            transferred: e.sale_sources[index].1,
             last_operation_id: last.operation,
             last_transfer_id: last.transfer,
             last_order_id: last.order,
@@ -494,7 +499,8 @@ pub(super) async fn insert(
     insert_rows!(HolderRow, db, holders);
 
     let pairs = e.holder_sales.iter().map(|pair| {
-        let line = &stored.extracted.sales[pair.sale];
+        let (line, release) = sale_position(e, pair.sale);
+        let line = &stored.extracted.sales[line];
         let sale = &e.sales[pair.sale];
         Ok(HolderSaleRow {
             sched_run_id,
@@ -502,7 +508,7 @@ pub(super) async fn insert(
             sched_sale_id: sale_ids[pair.sale],
             own: pair.own,
             customer_id: line.customer_id,
-            need_date: line.need_dates[sale.supply],
+            need_date: line.need_dates[release],
             late_s: optional("late_s", sale.times.map(|t| t.late_s))?,
             late_days: optional("late_days", sale.times.map(|t| t.late_days))?,
             saved_s: optional("saved_s", pair.saved.map(|s| s.seconds))?,
@@ -527,4 +533,11 @@ pub(super) async fn insert(
     .execute(db)
     .await?;
     Ok(())
+}
+
+fn sale_position(e: &Explanation, index: usize) -> (usize, usize) {
+    let j = e.sales[index].supply;
+    e.sale_rows
+        .get(index)
+        .map_or((index, j), |(i, positions)| (*i, positions[j]))
 }

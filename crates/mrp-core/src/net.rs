@@ -22,15 +22,15 @@ use crate::{
 };
 
 mod actions;
-mod early;
 mod explode;
 mod forecast;
 mod hard;
 mod hold;
 mod lineage;
-mod moved;
+mod material;
 mod phantom;
 mod places;
+pub mod shared;
 mod soft;
 mod state;
 
@@ -42,6 +42,7 @@ pub(crate) use state::{is_overdue, physical_date, receipt_timing};
 /// Run-local output and the pools still waiting for their parents to finish.
 #[derive(Debug)]
 struct PlanState<'a> {
+    parents: material::Parents,
     with_capacity: bool,
     // Hours of existing orders, only with capacity.
     existing: Option<Bookings>,
@@ -49,11 +50,8 @@ struct PlanState<'a> {
     calc_horizon_date: NaiveDate,
     pending: state::PendingNodes<'a>,
     #[cfg(feature = "test-util")]
-    cutoffs: Option<&'a mut BTreeMap<ReqId, NaiveDate>>,
-    retained_orders: BTreeSet<EnabledSupply>,
-    // Latest releases of open orders without the hours of other work.
-    plan_releases: BTreeMap<EnabledSupply, NaiveDate>,
-    kept_firm_orders: BTreeSet<ExtKey>,
+    trace: Option<(PoolNodeKey, &'a mut String)>,
+    firm_needs: BTreeMap<ReqId, NaiveDate>,
     // Owned requirements, orders and pegs live only for the active pool.
     result: PlanningResult,
     // Places of the active pool's orders, and the business keys of its requirements.
@@ -91,12 +89,11 @@ impl PlanRows {
 /// Item and site lookups shared by netting and explosion.
 #[derive(Debug)]
 struct Catalog<'a> {
+    round_up_small_needs: bool,
     policies: BTreeMap<(&'a ExtKey, &'a ExtKey), &'a ItemPlanningPolicy>,
     sources: BTreeMap<(&'a ExtKey, &'a ExtKey), Vec<&'a ItemSource>>,
     components: BTreeMap<&'a ExtKey, Vec<&'a BomComponentLine>>,
     common_pool_id: &'a ExtKey,
-    /// Only a simulation has a history.
-    simulated: bool,
 }
 
 impl<'a> Catalog<'a> {
@@ -141,7 +138,7 @@ impl<'a> Catalog<'a> {
             sources,
             components,
             common_pool_id: &snapshot.common_pool_id,
-            simulated: snapshot.history.is_some(),
+            round_up_small_needs: snapshot.round_up_small_needs,
         }
     }
 }
@@ -152,8 +149,8 @@ pub(crate) struct ProjectionInputs<'a> {
     pub(crate) receipts: Vec<UnassignedReceipt<'a>>,
     pub(crate) requirement_keys: Pages<Lineage<'a>>,
     pub(crate) safety_floors: Vec<SafetyFloor>,
-    /// Firm orders that cover a need too late, because only hours moved this need.
-    pub(crate) kept_firm_orders: BTreeSet<ExtKey>,
+    /// Material dates of component needs assigned to firm receipts.
+    pub(crate) firm_needs: BTreeMap<ReqId, NaiveDate>,
     /// Hours of existing orders, only with capacity.
     pub(crate) existing: Option<Bookings>,
     /// One row for each planned lot.
@@ -198,8 +195,6 @@ pub(crate) struct SafetyFloor {
     pub(crate) protected_qty: Decimal,
     pub(crate) requirements: Range<usize>,
     pub(crate) unassigned: Vec<(SupplyRef, Decimal)>,
-    /// Free units beyond the calculation horizon that support the floor.
-    pub(crate) distant: BTreeMap<SupplyRef, Decimal>,
     /// Unused lot quantities by last usable day, including lots removed from the queue.
     pub(crate) expiring: Vec<(NaiveDate, Decimal)>,
 }
@@ -258,18 +253,30 @@ pub(crate) fn run<'a>(
     )
 }
 
-/// Record the free receipt cutoff for each requirement in a shortage group.
+/// Prints the daily balance of one pool.
 ///
 /// # Errors
-/// Returns the same validation and netting errors as the planner.
+/// Returns validation and netting errors.
 #[cfg(feature = "test-util")]
-pub fn group_cutoffs(snapshot: &PlanningSnapshot) -> Result<BTreeMap<ReqId, NaiveDate>, PlanError> {
+pub fn day_table(snapshot: &PlanningSnapshot, node: &PoolNodeKey) -> Result<String, PlanError> {
     let (calendars, graph) = crate::validate::prepare(snapshot)?;
-    let mut cutoffs = BTreeMap::new();
+    let mut text = String::from("day need supply before lots allowed after\n");
     let mut plan = PlanState::new(snapshot, &graph, &calendars)?;
-    plan.cutoffs = Some(&mut cutoffs);
+    plan.trace = Some((node.clone(), &mut text));
     net_pools(snapshot, &graph, &calendars, plan)?;
-    Ok(cutoffs)
+    Ok(text)
+}
+
+fn phantom_source<'a>(
+    sources: &[&'a ItemSource],
+    day: NaiveDate,
+    snapshot: &PlanningSnapshot,
+    node: &crate::NodeKey,
+) -> Result<&'a ItemSource, PlanError> {
+    let (day, valid) = sources_for(sources, day, snapshot);
+    choose(valid.into_iter().map(|source| (source, ())), |_| None)
+        .map(|(source, ())| source)
+        .ok_or_else(|| error::missing_route(node.clone(), day, Box::new([])))
 }
 
 fn net_pools<'a>(
@@ -325,7 +332,6 @@ fn net_pools<'a>(
         let routes =
             soft::replenishment(snapshot, node, policy, sources, calendars, &subsidiaries)?;
         for (pool_id, mut pool) in pools {
-            let first_action = plan.result.actions.len();
             let mut requirements = plan.prepare_pool(&mut pool, policy, &pool_id)?;
             let pool_node = std::sync::Arc::new(PoolNodeKey {
                 item_id: node.item_id.clone(),
@@ -334,68 +340,42 @@ fn net_pools<'a>(
             });
             let common = (protect_floor && pool_node.demand_pool_id == snapshot.common_pool_id)
                 .then(|| (*pool_node).clone());
-            if policy.requires_engineering_def {
-                // Phantoms never consume stock. Other held items can wait for any
-                // eligible receipt.
-                if !policy.phantom {
-                    soft::run(plan, &mut pool, requirements.clone(), None, None)?;
-                }
-            } else if policy.phantom {
-                phantom::expand(plan, &pool, requirements.clone(), &catalog, |day| {
-                    let (day, valid) = sources_for(sources, day, snapshot);
-                    choose(valid.into_iter().map(|source| (source, ())), |_| None)
-                        .map(|(source, ())| source)
-                        .ok_or_else(|| error::missing_route(node.clone(), day, Box::new([])))
-                })?;
-            } else {
+            if !policy.phantom {
                 if policy.planning_method == PlanningMethod::Rop
                     && let (Some(routes), Some(common_pool)) = (&routes, &common)
                 {
-                    routes
-                        .reorder(plan, &mut pool, requirements.clone(), common_pool)
-                        .map_err(|e| e.at_lot_limit(node, plan.rows.limit, plan.rows.remaining))?;
+                    routes.reorder(plan, &mut pool, requirements.clone(), common_pool)?;
                 }
-                early::free_unused(plan, &mut pool, &pool_node, policy.safety_stock_qty)?;
-                let floor = common
-                    .as_ref()
-                    .filter(|_| policy.safety_stock_qty > Decimal::ZERO);
-                let safety_stock_qty = floor.map_or(Decimal::ZERO, |_| policy.safety_stock_qty);
-                let mut kept = match &routes {
-                    Some(routes) => moved::keep_orders(plan, &mut pool, routes, safety_stock_qty)?,
-                    None => Vec::new(),
-                };
-                soft::run(
+                material::run(
                     plan,
                     &mut pool,
-                    requirements.clone(),
+                    &pool_node,
+                    policy,
                     routes.as_ref(),
-                    floor,
+                    common.is_some(),
+                    (snapshot.combine_start, snapshot.open_order_tolerance_days),
                 )
                 .map_err(|e| e.at_lot_limit(node, plan.rows.limit, plan.rows.remaining))?;
-                // The lots of a period can restore the safety stock.
-                let refills = floor.is_some() && policy.lot_sizing_rule == LotSizingRule::Poq;
-                if plan.with_capacity
-                    && let Some(routes) = &routes
-                {
-                    places::settle(routes, plan, &mut pool, refills)?;
-                }
-                moved::join_parts(&pool, &mut kept);
-                early::join_parts(plan, &mut pool)?;
-                moved::add_pegs(plan, &mut pool, routes.as_ref(), kept)?;
                 if let Some(routes) = &routes {
-                    moved::plan_releases(plan, &pool, routes, policy, safety_stock_qty)?;
-                    places::record(plan, &pool, &pool_node, policy, refills);
+                    places::record(
+                        plan,
+                        &pool,
+                        &pool_node,
+                        common.is_some() && !policy.safety_stock_qty.is_zero(),
+                    );
                     explode::run(plan, &pool, &catalog, &graph.nodes[node], routes)?;
                 }
+            } else if !policy.requires_engineering_def {
+                phantom::expand(plan, &pool, requirements.clone(), &catalog, |day| {
+                    phantom_source(sources, day, snapshot, node)
+                })?;
             }
-            early::settle(plan, &mut pool, &pool_node, first_action)?;
             requirements.end = plan.result.requirements.len();
             // Netting is over, so the parts of real orders get their real need dates.
             for (id, real) in &pool.real_rows {
                 let row = id.slot() - plan.completed.len();
                 plan.result.requirements[row].need_date = real.need_date;
             }
-            places::prefer_receipts(plan, &mut pool)?;
             if policy.requires_engineering_def {
                 hold::run(plan, &pool, requirements.clone());
             }
@@ -411,10 +391,6 @@ fn net_pools<'a>(
                         .iter()
                         .filter(|key| !matches!(key, SupplyRef::LotInventory { .. }))
                         .map(|key| (key.clone(), pool.supplies[key].remaining_qty))
-                        .collect(),
-                    distant: pool
-                        .distant_floor_supply()
-                        .map(|(key, balance)| (key.clone(), balance.remaining_qty))
                         .collect(),
                     expiring: pool
                         .supplies
@@ -479,12 +455,11 @@ fn net_pools<'a>(
             planned_order_loads: plan.result.planned_order_loads,
             capacity_loads: plan.result.capacity_loads,
             capacity_delays: Vec::new(),
-            lot_origins: None,
         },
         ProjectionInputs {
             requirement_keys: plan.requirement_keys,
             safety_floors,
-            kept_firm_orders: plan.kept_firm_orders,
+            firm_needs: plan.firm_needs,
             receipts,
             existing: plan.existing,
             lots: plan.lots,
@@ -510,12 +485,13 @@ impl<'a> PlanState<'a> {
         graph: &SourcingGraph,
         calendars: &CalendarIndex<'_>,
     ) -> Result<Self, PlanError> {
-        let (pending, retained_orders) = state::group(snapshot, graph, calendars)?;
+        let pending = state::group(snapshot, graph, calendars)?;
         let remaining = snapshot
             .max_plan_rows
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(usize::MAX);
         Ok(Self {
+            parents: material::parents(snapshot),
             with_capacity: snapshot.capacity.is_some(),
             existing: match snapshot.capacity {
                 Some(_) => Some(Bookings::preload(snapshot)?),
@@ -525,10 +501,8 @@ impl<'a> PlanState<'a> {
             calc_horizon_date: snapshot.calc_horizon_date,
             pending,
             #[cfg(feature = "test-util")]
-            cutoffs: None,
-            retained_orders,
-            plan_releases: BTreeMap::new(),
-            kept_firm_orders: BTreeSet::new(),
+            trace: None,
+            firm_needs: BTreeMap::new(),
             places: Vec::new(),
             keys: Vec::new(),
             lots: Vec::new(),
@@ -559,7 +533,7 @@ impl<'a> PlanState<'a> {
     ) -> Result<(), PlanError> {
         let (today, horizon) = (self.snapshot_date, self.calc_horizon_date);
         // All parents have now contributed their demands to this pool.
-        pool.sort_demands(self.with_capacity.then_some(&self.lots));
+        material::sort(pool, &self.parents);
         forecast::consume(&mut pool.demands, policy)?;
         let first_bucket = today
             .checked_sub_days(Days::new(policy.forecast_consume_back_days.into()))
@@ -593,12 +567,7 @@ impl<'a> PlanState<'a> {
             .reserve(pool.demands.len().min(self.rows.remaining));
         for pending in std::mem::take(&mut pool.demands) {
             // Components and dispatches already reserved their rows at explosion.
-            let part = pending.details.as_ref().and_then(|d| d.part.as_ref());
-            let real = part.map(|part| part.row);
-            if self.rows.limit.is_some()
-                && pending.snapshot().is_some()
-                && real.is_none_or(|row| !row.early)
-            {
+            if self.rows.limit.is_some() && pending.snapshot().is_some() {
                 self.rows.reserve(1)?;
             }
             let id = self.rows.next_requirement;
@@ -611,9 +580,6 @@ impl<'a> PlanState<'a> {
                     .unwrap_or_else(|| pending.quantity.into());
                 pool.phantom_basis.insert(id, basis);
             }
-            if let Some(row) = real {
-                pool.real_rows.insert(id, row);
-            }
             pool.open_qty.insert(id, pending.quantity);
             pool.requirement_priority.insert(id, pending.priority);
             self.add_requirement(
@@ -625,14 +591,19 @@ impl<'a> PlanState<'a> {
                 },
             );
             let row = &self.result.requirements[id.slot() - self.completed.len()];
-            if row.need_date > self.calc_horizon_date
-                && row
-                    .enables_supply
-                    .as_ref()
-                    .is_some_and(|order| self.retained_orders.contains(order))
+            if let Some(parent) = row
+                .enables_supply
+                .as_ref()
+                .and_then(|key| self.parents.get(key))
             {
-                pool.future_inputs.insert(id);
+                pool.real_rows.insert(
+                    id,
+                    state::RealRow {
+                        need_date: parent.scheduled,
+                    },
+                );
             }
+
             if let Some(output) = state::output_of_user(row)
                 && pool.supplies.contains_key(&output)
             {
@@ -724,7 +695,7 @@ mod tests {
     use super::{run, state};
     use crate::{
         ActionType, DemandRef, ExtKey, NodeKey, OpeningStock, PlanError, PlannedOrderId,
-        PlanningResult, PlanningSnapshot, PoolNodeKey, ReqId, SafetyStockPolicy, TriggerType,
+        PlanningResult, PlanningSnapshot, PoolNodeKey, ReqId,
         fixture::{SnapshotBuilder, day},
         graph, qty,
         schedule::CalendarIndex,
@@ -748,7 +719,6 @@ mod tests {
             &graph::build(snapshot)?,
             &CalendarIndex::new(snapshot)?,
         )
-        .map(|(pending, _)| pending)
     }
 
     fn pool<'a, 's>(
@@ -760,67 +730,6 @@ mod tests {
             site_location_id: key.site_location_id.clone(),
         };
         &nodes[&node][&key.demand_pool_id]
-    }
-
-    #[test]
-    fn u1_unrelated_job_still_needs_one_motor_refill() -> Result<(), PlanError> {
-        check_motor_floor(2)
-    }
-
-    #[test]
-    fn u1_ordinary_sale_keeps_its_motor_refill_on_the_cutoff_date() -> Result<(), PlanError> {
-        check_motor_floor(1)
-    }
-
-    fn check_motor_floor(ordinary_day: i32) -> Result<(), PlanError> {
-        let mut b = SnapshotBuilder::default();
-        let pump = b.item("pump");
-        let motor = b.item("motor");
-        b.buy(&pump, 0);
-        b.buy(&motor, 0);
-        let stock = b.free_stock(&motor, 2);
-        let po = b.po(&motor, 2, 2);
-        let sale = b.sale(&pump, 1, 1);
-        let job = b.work_order(&pump, 1, 2, 3, Some(1));
-        b.hard_allocation(&job, &sale, 1);
-        let retained = b.work_order_input(&job, &motor, 1, 2);
-        let ordinary = if ordinary_day == 1 {
-            b.sale(&motor, 1, 1)
-        } else {
-            let later = b.sale(&pump, 1, 4);
-            let other = b.work_order(&pump, 1, 2, 3, Some(1));
-            b.hard_allocation(&other, &later, 1);
-            b.work_order_input(&other, &motor, 1, 2)
-        };
-        let mut s = b.build();
-        s.display_horizon_date = day(1);
-        s.calc_horizon_date = day(1);
-        s.policies[1].safety_stock_qty = Decimal::TWO;
-        s.policies[1].safety_stock_policy = SafetyStockPolicy::Hard;
-
-        let result = crate::plan(&s)?;
-        for (demand, supply) in [(retained, po), (ordinary, stock)] {
-            let row = result.requirement(&demand).expect("motor requirement");
-            assert_eq!(row.covered_on_time_qty, Decimal::ONE);
-            assert_eq!(
-                result.pegs(row.id).next().expect("motor peg").supply,
-                supply
-            );
-        }
-        let refills: Vec<_> = result
-            .planned_orders_for_node(&motor)
-            .map(|lot| (lot.trigger_type, lot.available_date, lot.quantity))
-            .collect();
-        assert_eq!(
-            refills,
-            [(
-                TriggerType::SafetyStockRefill,
-                day(ordinary_day),
-                Decimal::ONE
-            )]
-        );
-        assert_eq!(result.actions_by_type(ActionType::Shortage).count(), 0);
-        Ok(())
     }
 
     #[test]
@@ -1054,7 +963,7 @@ mod tests {
     }
 
     #[test]
-    fn only_receipts_past_the_inclusive_horizon_are_kept_for_review() -> Result<(), PlanError> {
+    fn receipts_beyond_the_horizon_join_the_queue() -> Result<(), PlanError> {
         let mut b = SnapshotBuilder::default();
         let item = b.item("part");
         b.buy(&item, 1);
@@ -1063,14 +972,13 @@ mod tests {
         let snapshot = b.build();
         let nodes = grouped(&snapshot)?;
         let pool = pool(&nodes, &item);
-        assert_eq!(pool.queue, [at_end]);
-        assert_eq!(pool.beyond_horizon, [later]);
+        assert_eq!(pool.queue, [at_end, later]);
         assert!(pool.uncertain.is_empty());
         Ok(())
     }
 
     #[test]
-    fn demands_sort_by_need_priority_and_key_with_unsettled_coverage() -> Result<(), PlanError> {
+    fn demands_sort_by_need_and_key_with_unsettled_coverage() -> Result<(), PlanError> {
         let mut b = SnapshotBuilder::default();
         let item = b.item("part");
         b.buy(&item, 1);
@@ -1089,9 +997,9 @@ mod tests {
 
         let result = net(&snapshot)?;
         let demands: Vec<_> = result.requirements.iter().map(|r| &r.demand).collect();
-        assert_eq!(demands, [&earliest, &urgent, &first_key, &second_key]);
+        assert_eq!(demands, [&earliest, &first_key, &second_key, &urgent]);
         let row = &result.requirements[0];
-        assert_eq!(row.parent_requirement_id, Some(ReqId(4)));
+        assert_eq!(row.parent_requirement_id, Some(ReqId(3)));
         assert_eq!(
             row.bom_operation_line_id,
             snapshot.demands[0].bom_operation_line_id
@@ -1143,7 +1051,7 @@ mod tests {
             demand.bom_operation_line_id = Some(ExtKey(line.into()));
             pool.demands.push(demand.into());
         }
-        pool.sort_demands(None);
+        super::material::sort(&mut pool, &Default::default());
         assert_eq!(pool.demands[0].quantity, Decimal::from(2));
     }
 
@@ -1160,7 +1068,7 @@ mod tests {
             pending.details.as_mut().unwrap().phantom_parent = Some(id);
             pool.demands.push(pending);
         }
-        pool.sort_demands(None);
+        super::material::sort(&mut pool, &Default::default());
         assert_eq!(
             pool.demands[0].details.as_ref().unwrap().phantom_parent,
             Some(ReqId(1))

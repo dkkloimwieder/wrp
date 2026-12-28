@@ -35,7 +35,7 @@ pub(super) fn run<'a>(
                         origin: Parent::Order(order.id),
                         node: &order.node,
                         basis: order.start_qty.into(),
-                        need_date: order.release_date,
+                        need_date: order.mrp_start_date.unwrap_or(order.release_date),
                         priority,
                     },
                 )?;
@@ -112,7 +112,6 @@ pub(super) fn components<'a>(
                         line: Some(line.bom_operation_line_id.clone()),
                         phantom_parent: None,
                         basis: Some(basis),
-                        part: None,
                     })
                 });
                 (Lineage::planned(id, Some(line)), details)
@@ -126,7 +125,6 @@ pub(super) fn components<'a>(
                     line: Some(line.bom_operation_line_id.clone()),
                     phantom_parent: Some(row.id),
                     basis: Some(basis),
-                    part: None,
                 })),
             ),
         };
@@ -140,7 +138,7 @@ pub(super) fn components<'a>(
                 details,
                 need_date: parent.need_date,
                 priority: parent.priority,
-                quantity: if catalog.simulated {
+                quantity: if catalog.round_up_small_needs {
                     basis.required_or_smallest(child.whole_units)?
                 } else {
                     basis.required(child.whole_units)?
@@ -170,7 +168,7 @@ fn dispatch(
         PendingDemand {
             key: Lineage::planned(order.id, None),
             details: None,
-            need_date: order.release_date,
+            need_date: order.mrp_start_date.unwrap_or(order.release_date),
             quantity: order.quantity,
             priority,
         },
@@ -309,7 +307,7 @@ mod tests {
         for (i, (lot, motors)) in [(8, 16), (6, 12)].into_iter().enumerate() {
             let order = &result.planned_orders[i];
             assert_eq!(order.quantity, Decimal::from(lot));
-            let child = &result.requirements[i + 1];
+            let child = &result.requirements[1 + i];
             assert_eq!(child.node, motor);
             assert_eq!(child.required_qty, Decimal::from(motors));
             assert_eq!(child.demand, DemandRef::PlannedWorkOrder(order.id));
@@ -442,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_inherits_priority_over_a_same_day_sale_at_the_origin() -> Result<(), PlanError> {
+    fn dispatch_key_precedes_a_same_day_sale_at_the_origin() -> Result<(), PlanError> {
         let (mut b, destination, origin) = transfer();
         b.sale(&destination, 4, 9);
         let local = b.sale(&origin, 1, 6);
@@ -568,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_child_sorts_both_parents_and_direct_needs_by_priority() -> Result<(), PlanError> {
+    fn shared_child_uses_order_keys_before_sale_keys() -> Result<(), PlanError> {
         let mut b = SnapshotBuilder::default();
         let first = b.item("first");
         let second = b.item("second");
@@ -589,7 +587,7 @@ mod tests {
         snapshot.demands[0].priority = 5;
         snapshot.demands[1].priority = -1;
 
-        // Both parents release on Day 6. The second parent's demand wins the stock.
+        // Planned order keys precede the sale, regardless of numeric priority.
         let result = net(&snapshot)?;
         assert_eq!(result.requirements.len(), 6);
         let needs = &result.requirements[2..];
@@ -600,19 +598,22 @@ mod tests {
         );
         assert_eq!(
             needs[0].demand,
-            DemandRef::PlannedWorkOrder(PlannedOrderId(2))
-        );
-        assert_eq!(needs[1].demand, direct);
-        assert_eq!(
-            needs[2].demand,
             DemandRef::PlannedWorkOrder(PlannedOrderId(1))
         );
-        assert_eq!(needs[2].bom_operation_line_id, Some(line_one));
-        assert_eq!(needs[3].bom_operation_line_id, Some(line_two));
-        assert_eq!(result.peggings[2].requirement_id, needs[0].id);
-        assert_eq!(result.peggings[2].supply, free);
-        assert_eq!(result.peggings[2].pegged_qty, Decimal::from(6));
-
+        assert_eq!(needs[0].bom_operation_line_id, Some(line_one));
+        assert_eq!(needs[1].bom_operation_line_id, Some(line_two));
+        assert_eq!(
+            needs[2].demand,
+            DemandRef::PlannedWorkOrder(PlannedOrderId(2))
+        );
+        assert_eq!(needs[3].demand, direct);
+        let uses: Vec<_> = result
+            .peggings
+            .iter()
+            .filter(|p| p.supply == free)
+            .map(|p| (p.requirement_id, p.pegged_qty))
+            .collect();
+        assert_eq!(uses, [(needs[0].id, 4.into()), (needs[1].id, 2.into())]);
         snapshot.boms[0].components.reverse();
         snapshot.boms.reverse();
         snapshot.policies.reverse();

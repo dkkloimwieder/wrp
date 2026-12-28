@@ -258,10 +258,10 @@ fn gap_before_another_job_must_fit_the_whole_operation() -> Result<(), SchedErro
 fn zero_work_releases_urgent_successor_before_next_pick() -> Result<(), SchedError> {
     let mut b = shop(DueDate);
     b.order("B", 10, [work("B", 4)]);
-    b.order("Z", 20, [work("Z", 0)]);
+    b.order("Z", 3, [work("Z", 0)]);
     b.order("A", 3, [work("A", 3)]);
     b.edge(key("Z"), key("A"), EdgeLag::WallSeconds(0));
-    // Z is due after B. A can win only if Z is processed before selection.
+    // A can win against B only if Z is processed before selection.
     let r = checked(&b.build())?;
     assert_plan(
         &r,

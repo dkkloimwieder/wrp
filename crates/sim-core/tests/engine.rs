@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use common::{HOUR, Options, Plant, PlantBuilder, Run, hour, step, units};
-use mrp_core::{ExtKey, LotGroupId, OrderType, PlannedOrderId, PoolNodeKey, SupplyType};
+use mrp_core::{ExtKey, OrderType, PlannedOrderId, PoolNodeKey, SupplyType};
 use rust_decimal::Decimal;
 use sched_core::material::MaterialScope;
-use sched_core::{BookingPhase, MaterialStatus, SchedTime};
+use sched_core::{BookingPhase, SchedTime};
 use sim_core::SimError;
 use sim_core::assign::{NeedRow, NewPlan, PegRow, PlannedLot};
 use sim_core::engine::{PartUse, Planner, RandomEvents};
@@ -21,7 +21,7 @@ use sim_core::ids::{
     JobId, NeedKey, PegSupply, PurchaseId, SaleId, SupplyKey, TransferId, WorkRef,
 };
 use sim_core::random::Trial;
-use sim_core::settings::{Events, LateVariant, Range, StopVariant};
+use sim_core::settings::{Events, LateVariant, PriorityRule, Range, StopVariant};
 use sim_core::stations::{Schedule, ScheduledDispatch, ScheduledWork};
 use sim_core::world::{Opening, OperationStatus, World};
 
@@ -86,6 +86,7 @@ fn row_26_a_sale_waits_for_its_own_receipt() {
             });
             let run = plant.run(&Options {
                 days: 5,
+                supply_links: sched_core::shared::SupplyLinks::Fixed,
                 replan_days,
                 scope,
                 ..Options::default()
@@ -115,10 +116,14 @@ fn row_27_work_and_a_transfer_across_two_plans_count_once() {
         sales: vec![sale("1", &east, 2, 3), sale("2", &west, 1, 2)],
         ..Opening::default()
     });
-    let run = plant.run(&Options {
+    let options = Options {
         days: 6,
         ..Options::default()
-    });
+    };
+    // The transfer and the long job come before the sale at the west site.
+    let mut prepared = plant.prepare(&options);
+    prepared.policy.priority_policy = PriorityRule::LatestStart;
+    let run = plant.run_prepared(&prepared, &options);
     assert_eq!(run.plans.len(), 6);
     assert_eq!(run.work(&west), [(0, hour(0, 0), hour(2, 10))]);
     let [started] = &run.log.started[..] else {
@@ -236,18 +241,27 @@ fn row_35_two_policies_see_the_same_stops() {
 }
 
 /// Date of the first receipt that MRP sees, and the ready time of the first operation.
-fn known(run: &Run, day: usize) -> (NaiveDate, MaterialStatus) {
+fn known(run: &Run, day: usize) -> (NaiveDate, SchedTime) {
     let plan = run.plan_of(day);
     let supplies: Vec<_> = plan.input.supplies.iter().collect();
     let [supply] = supplies[..] else {
         unreachable!("one supply on day {day}, got {supplies:?}")
     };
-    let status = plan.sched_input().orders[0].operations[0].material_status;
-    (supply.fixed_receipt_date.unwrap(), status)
+    let input = plan.sched_input();
+    let receipts: Vec<_> = input.pools.iter().flat_map(|p| &p.receipts).collect();
+    assert_eq!(receipts.len(), 1);
+    let ready_at = receipts[0].at;
+    (
+        supply
+            .revised_eta_date
+            .or(supply.fixed_receipt_date)
+            .unwrap(),
+        ready_at,
+    )
 }
 
-fn ready(day: i64, from: i64) -> MaterialStatus {
-    MaterialStatus::ReadyAt(SchedTime((day - from) * DAY_S))
+fn ready(day: i64, from: i64) -> SchedTime {
+    SchedTime((day - from) * DAY_S)
 }
 
 #[test]
@@ -360,7 +374,9 @@ fn a_transfer_that_is_later_than_the_clock_does_not_stop_the_run() {
                 .iter()
                 .filter(|row| row.supply_type == SupplyType::TransferInTransit);
             let first = sent.next();
-            let receipt = first.unwrap().fixed_receipt_date;
+            let sent = first.unwrap();
+            assert_eq!(sent.fixed_receipt_date, Some(date(3)));
+            let receipt = sent.revised_eta_date.or(sent.fixed_receipt_date);
             let expected = if day < 3 { date(3) } else { date(60) };
             assert_eq!(
                 receipt,
@@ -405,7 +421,10 @@ fn row_37_an_order_that_is_due_today_shows_its_delay_at_once() {
     assert_eq!(run.plan_of(0).plan.lots.len(), 2);
     // The next plan knows the real dates. A promise in the past would not count.
     let supplies = &run.plan_of(1).input.supplies;
-    let dates: Vec<_> = supplies.iter().map(|row| row.fixed_receipt_date).collect();
+    let dates: Vec<_> = supplies
+        .iter()
+        .map(|row| row.revised_eta_date.or(row.fixed_receipt_date))
+        .collect();
     assert_eq!(dates, [Some(date(3)); 2]);
     assert_eq!([run.shipped(0), run.shipped(1)], [Some(hour(3, 0)); 2]);
 }
@@ -476,7 +495,7 @@ fn a_job_that_needs_fewer_parts_gives_the_others_back() {
         ..Events::default()
     });
     let (mut plant, [a, p, _]) = two_steps(10);
-    // The last two units of P are free as soon as the job starts.
+    // The sale takes two units first. The schedule waits for ten even though the job uses eight.
     plant.opening.sales.push(sale("2", &p, 2, 0));
     let run = plant.run(&Options {
         days: 3,
@@ -484,10 +503,10 @@ fn a_job_that_needs_fewer_parts_gives_the_others_back() {
         events: Some(&events),
         ..Options::default()
     });
-    assert_eq!(run.work(&a)[0].1, hour(0, 0));
+    assert_eq!(run.work(&a)[0].1, hour(2, 0));
     assert_eq!(
         [run.shipped(0), run.shipped(1)],
-        [Some(hour(0, 2)), Some(hour(0, 0))]
+        [Some(hour(2, 2)), Some(hour(0, 0))]
     );
 }
 
@@ -662,6 +681,7 @@ impl Bench {
         let mut log = common::Log::default();
         let mut script = script(|_, _: &World| {
             let plan = NewPlan {
+                links: sched_core::shared::SupplyLinks::Fixed,
                 lots: self.lots.clone(),
                 needs: self.needs.clone(),
                 pegs: self.pegs.clone(),
@@ -712,6 +732,17 @@ fn half_time() -> Events {
 
 fn row(item: &str, operation: usize, from: i64, to: i64) -> (String, usize, i64, i64) {
     (item.to_owned(), operation, from, to)
+}
+
+#[test]
+fn an_incomplete_schedule_starts_the_first_operation() {
+    let mut bench = Bench::default();
+    bench.lot(vec![
+        (work(4), Some("M1"), 0, 4),
+        (work(4), Some("M1"), 4, 8),
+    ]);
+    bench.schedule.operations.pop();
+    assert_eq!(starts(&bench.run(None)), [row("A1", 0, 0, 4)]);
 }
 
 #[test]
@@ -1083,7 +1114,7 @@ impl Planner for TwoOrders {
             let mut row = lot(id, self.order_type, &self.here, 10);
             row.release_date = date(day);
             row.receipt_date = date(day + 2);
-            row.group = Some(LotGroupId(1));
+            row.group = PlannedOrderId(1);
             if self.order_type == OrderType::Transfer {
                 let goods = NeedKey::PlannedTransfer(row.id, 0);
                 plan.needs.push(need(goods, id, &self.there, 10));
@@ -1228,6 +1259,7 @@ fn the_last_second_ships_sales_but_starts_nothing() {
     plant.schedule.operations = bench.routes.clone();
     let mut script = script(|_, _: &World| {
         let plan = NewPlan {
+            links: sched_core::shared::SupplyLinks::Fixed,
             lots: bench.lots.clone(),
             needs: bench.needs.clone(),
             pegs: bench.pegs.clone(),

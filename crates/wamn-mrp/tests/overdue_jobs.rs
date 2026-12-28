@@ -120,7 +120,17 @@ async fn an_order_that_comes_later_keeps_its_first_date(pool: PgPool) -> TestRes
         let input = wamn_mrp::extract(&pool, &ExtractOptions::new(at(0))).await?;
         let rows = input.snapshot.supplies.into_iter();
         let mut rows: Vec<_> = rows
-            .map(|row| (row.supply_type, row.wanted_date, row.fixed_receipt_date))
+            .map(|row| {
+                (
+                    row.supply_type,
+                    if row.supply_type == SupplyType::FirmPlannedOrder {
+                        row.mrp_dates.map(|dates| dates.due)
+                    } else {
+                        row.wanted_date
+                    },
+                    row.fixed_receipt_date,
+                )
+            })
             .collect();
         rows.sort();
         Ok(rows)

@@ -26,6 +26,12 @@ use crate::world::{
 /// What the planning data does not say about an open work order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkProgress {
+    /// Whether the scheduler sees work or material consumption before the trial.
+    pub started: bool,
+    /// Valid booked days by BOM operation for work without a slot.
+    pub stored: BTreeMap<ExtKey, mrp_core::StoredOperation>,
+    /// The last published slots by operation number.
+    pub scheduled: BTreeMap<i32, PublishedSlot>,
     /// BOM revision, if the order names one.
     pub bom_revision_id: Option<ExtKey>,
     /// Date on which the order must be complete, if it has one.
@@ -39,6 +45,19 @@ pub struct WorkProgress {
     pub operations: Vec<OperationProgress>,
     /// Parts of all operations.
     pub parts: Vec<PartProgress>,
+}
+
+/// The slot of an operation at the start of a simulation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedSlot {
+    /// Local start date, even before the trial clock.
+    pub start_date: NaiveDate,
+    /// Start relative to the start of the trial.
+    pub start: SchedTime,
+    /// Finish in the same clock.
+    pub end: SchedTime,
+    /// Seconds by local date.
+    pub days: BTreeMap<NaiveDate, i64>,
 }
 
 /// One operation of an open work order.
@@ -236,6 +255,8 @@ impl<'a> Loader<'a> {
         };
         let overdue_s = date.signed_duration_since(promised).num_seconds();
         Ok(Ok(Transfer {
+            scheduled: row.start_date.zip(row.fixed_receipt_date),
+            mrp_dates: row.mrp_dates,
             count: 0,
             item_source_id,
             origin_site_location_id,
@@ -261,6 +282,7 @@ impl<'a> Loader<'a> {
         Ok(self
             .lane(row)
             .map(|(item_source_id, origin)| OrderedTransfer {
+                mrp_dates: row.mrp_dates,
                 count: 0,
                 item_source_id,
                 origin_site_location_id: origin,
@@ -482,7 +504,13 @@ impl<'a> Loader<'a> {
             } else {
                 OperationStatus::Waiting
             };
+            let slot = order.scheduled.get(&step.line_number);
             operations.push(JobOperation {
+                scrapped: Decimal::ZERO,
+                published_start: slot.map(|s| s.start_date),
+                scheduled_start_at: slot.map(|s| s.start),
+                scheduled_end_at: slot.map(|s| s.end),
+                scheduled: slot.map(|s| s.days.clone()).unwrap_or_default(),
                 before_s: if before.remaining_qty.is_zero() {
                     (0, 0)
                 } else {
@@ -493,10 +521,10 @@ impl<'a> Loader<'a> {
                 },
                 done_qty,
                 status,
-                ..JobOperation::default()
             });
         }
         Ok(Ok(Some(Job {
+            mrp_dates: row.mrp_dates,
             count: 0,
             node: Arc::new(node.clone()),
             item_source_id: source.id.clone(),
@@ -508,8 +536,26 @@ impl<'a> Loader<'a> {
             release_date,
             receipt_date,
             wanted_date: row.wanted_date,
-            started_before: row.started,
-            booked: None,
+            started_before: row.started || order.started,
+            booked: self
+                .snapshot
+                .capacity
+                .as_ref()
+                .filter(|_| !order.stored.is_empty())
+                .and_then(|capacity| capacity.routes.get(revision))
+                .map(|steps| {
+                    steps
+                        .iter()
+                        .map(|step| crate::world::BookedOperation {
+                            work_center_id: step.work_center_id.clone(),
+                            days: order
+                                .stored
+                                .get(&step.bom_operation_id)
+                                .map(|op| op.days.clone())
+                                .unwrap_or_default(),
+                        })
+                        .collect()
+                }),
             due_at: self
                 .factory
                 .clock

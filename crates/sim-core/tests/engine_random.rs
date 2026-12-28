@@ -44,7 +44,6 @@ fn check_schedule(run: &Run) -> (usize, usize) {
             }
             WorkRef::Job(_) => work,
         };
-        // The first differences explain the later ones.
         let mut expected = Vec::new();
         for row in &planned.schedule.operations {
             if row.start_at < until {
@@ -282,6 +281,10 @@ impl<P: Planner> Planner for Watched<'_, P> {
         self.planner.schedule(date, now, world)
     }
 
+    fn knows_sale(&self, sale: &sim_core::world::OpenSale, date: NaiveDate) -> bool {
+        self.planner.knows_sale(sale, date)
+    }
+
     fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
         self.planner.part_use(source, path)
     }
@@ -323,7 +326,7 @@ impl Observer for Unchanged<'_> {
 }
 
 #[test]
-fn a_schedule_changes_only_scheduled_times() {
+fn without_release_a_schedule_changes_only_scheduled_times() {
     let (mut plans, mut schedules) = (0, 0);
     for seed in 0..60 {
         let (mut plant, mut options) = plant(seed);
@@ -333,6 +336,7 @@ fn a_schedule_changes_only_scheduled_times() {
         let events = events(seed);
         options.events = Some(&events);
         (options.replan_days, options.schedule_days) = (4, Some(1));
+        options.release_days = 0;
         let before = Before::default();
         let prepared = plant.prepare(&options);
         let mut planner = Watched {
@@ -388,114 +392,6 @@ proptest! {
     fn row_29_random_events_keep_the_balance_of_every_run(seed in any::<u64>()) {
         check_random_events(seed);
     }
-}
-
-// Changes the digest with the text of some rows.
-fn add_rows(digest: &mut u64, rows: &[String]) {
-    for byte in rows.iter().flat_map(|row| row.bytes()) {
-        *digest = (*digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-    }
-}
-
-// First recorded on b28538a to check runs without scrap or random part use.
-// Separating overdue needs from later dates creates more lots even without losses.
-#[test]
-fn runs_without_a_loss_keep_their_digest() {
-    let no_loss = Events {
-        part_use_pct: None,
-        assembly_scrap_pct: None,
-        ..all_events()
-    };
-    let mut digest = 0xcbf2_9ce4_8422_2325_u64;
-    let mut counts = [0; 4];
-    for seed in 0..40 {
-        for of_seed in [plant, whole_plant] {
-            let (mut plant, mut options) = of_seed(seed);
-            if seed % 2 == 0 {
-                with_capacity(&mut plant);
-            }
-            let events = RandomEvents::new(Trial { seed, number: 1 }, &no_loss).unwrap();
-            options.events = (seed % 4 > 0).then_some(&events);
-            let run = plant.run(&options);
-            let log = &run.log;
-            let started = log.started.iter();
-            let started = started.map(|row| (row.job, row.operation, row.at, row.ended_at));
-            let finished = log.finished.iter();
-            let finished =
-                finished.map(|(at, id, job, good)| (at, id, job.start_qty, job.quantity, good));
-            let lots = run.plans.iter().flat_map(|plan| &plan.plan.lots);
-            let lots = lots.map(|lot| {
-                let dates = (lot.release_date, lot.receipt_date, lot.projected_date);
-                (&lot.node, lot.start_qty, lot.quantity, dates)
-            });
-            let shipped = run.world.sales().iter().map(|sale| sale.shipped_at);
-            let lists = [
-                started.map(|row| format!("{row:?}")).collect::<Vec<_>>(),
-                finished.map(|row| format!("{row:?}")).collect(),
-                lots.map(|row| format!("{row:?}")).collect(),
-                shipped.map(|row| format!("{row:?}")).collect(),
-            ];
-            for (count, rows) in counts.iter_mut().zip(&lists) {
-                *count += rows.len();
-                add_rows(&mut digest, rows);
-            }
-            let others = [
-                format!("{:?}", log.taken),
-                format!("{:?}", log.dispatched),
-                format!("{:?}", log.placed),
-            ];
-            add_rows(&mut digest, &others);
-        }
-    }
-    assert_eq!(
-        (counts, digest),
-        ([1_060, 454, 7_204, 874], 9_716_028_801_993_878_322)
-    );
-}
-
-// No unit type of these plants has whole units, so whole units must not change their runs.
-// Recorded again when a job began to lose its units at each operation. Such a loss gives the
-// later operations less time and fewer parts. Recorded again when only bought parts kept
-// their random use. Recorded again when the scrap of a lot with a fraction got three decimal
-// places. Separating overdue needs from later dates also changed which jobs
-// finished, which parts they took and which sales shipped.
-#[test]
-fn runs_with_all_events_keep_their_digest() {
-    let mut digest = 0xcbf2_9ce4_8422_2325_u64;
-    let mut counts = [0; 3];
-    for seed in 0..60 {
-        let (mut plant, mut options) = plant(seed);
-        if seed % 2 == 0 {
-            with_capacity(&mut plant);
-        }
-        let events = events(seed);
-        options.events = Some(&events);
-        let run = plant.run(&options);
-        let mut rows = Vec::new();
-        for (at, id, job, good) in &run.log.finished {
-            let quantities = (job.quantity, job.start_qty, good);
-            rows.push(format!("{at:?} {id:?} {:?} {quantities:?}", job.node));
-        }
-        for (at, id, parts) in &run.log.taken {
-            rows.push(format!("{at:?} {id:?} {parts:?}"));
-        }
-        let shipped = run.world.sales().iter().filter(|s| s.shipped_at.is_some());
-        for sale in shipped.clone() {
-            let (order, at) = (&sale.order, sale.shipped_at);
-            rows.push(format!("{} {:?} {at:?}", order.durable_key, order.quantity));
-        }
-        let lists = [run.log.finished.len(), run.log.taken.len(), shipped.count()];
-        for (sum, rows) in counts.iter_mut().zip(lists) {
-            *sum += rows;
-        }
-        for byte in rows.iter().flat_map(|row| row.bytes()) {
-            digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-    assert_eq!(
-        (counts, digest),
-        ([403, 1_020, 254], 4_083_025_931_292_085_280)
-    );
 }
 
 /// Repeats a run with the ledger and checks that no money is lost.

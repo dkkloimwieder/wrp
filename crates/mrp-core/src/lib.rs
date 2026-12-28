@@ -19,11 +19,11 @@ mod error;
 )]
 pub mod fixture;
 pub mod graph;
-mod history;
 pub mod horizon;
 mod ids;
 pub mod lot_sizing;
 mod net;
+pub use net::shared;
 mod pages;
 pub mod pooling;
 mod propagate;
@@ -49,10 +49,6 @@ pub use compact::{
 #[doc(inline)]
 pub use error::PlanError;
 #[doc(inline)]
-pub use history::{
-    EarlyPart, LotGroup, LotGroupId, LotOrigin, OpenPart, PastGroup, PastOrder, PlanHistory,
-};
-#[doc(inline)]
 pub use ids::{
     DemandRef, EnabledSupply, ExtKey, NodeKey, PlannedOrderId, PoolNodeKey, ReqId, SupplyRef,
     SupplyType,
@@ -64,9 +60,10 @@ pub use result::{
 };
 #[doc(inline)]
 pub use snapshot::{
-    BlockedInventory, BomComponentLine, BomRevisionDef, CalendarDef, DemandOccurrence,
-    ExpiringStock, HardAllocation, ItemPlanningPolicy, ItemSource, LotSizingRule, OpeningStock,
-    PlanningMethod, PlanningSnapshot, SafetyStockPolicy, SiteDef, SourceType, SupplyOccurrence,
+    BlockedInventory, BomComponentLine, BomRevisionDef, CalendarDef, CombineStart,
+    DemandOccurrence, ExpiringStock, HardAllocation, ItemPlanningPolicy, ItemSource, LotSizingRule,
+    MrpDates, OpeningStock, PlanningMethod, PlanningSnapshot, SafetyStockPolicy, SiteDef,
+    SourceType, SupplyOccurrence,
 };
 #[doc(inline)]
 pub use sourcing::sources_for;
@@ -113,13 +110,6 @@ fn plan_stages(
     // With capacity, each lot now gets its hours and its real dates.
     capacity::by_date::run(snapshot, &calendars, &mut inputs, &mut result)?;
     finished("hours");
-    if snapshot.history.is_some() {
-        let dates = result
-            .planned_orders
-            .iter()
-            .map(|order| order.available_date);
-        result.lot_origins = Some(history::lot_origins(&inputs.lots, dates));
-    }
     // Steps 5–6 propagate delays, reconcile coverage and check conservation.
     propagate::run(snapshot, &calendars, inputs, &mut result)?;
     finished("propagate");

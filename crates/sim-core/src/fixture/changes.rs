@@ -516,6 +516,12 @@ impl fmt::Display for Change {
 
 /// Compares two runs. An empty answer means that the plan is the same.
 pub fn changes(before: &PlanView, after: &PlanView, progress: &Progress) -> Vec<Change> {
+    let mut check = compare(before, after, progress);
+    check.priority();
+    check.found
+}
+
+fn compare<'a>(before: &'a PlanView, after: &'a PlanView, progress: &'a Progress) -> Check<'a> {
     let real = before.released.iter().chain(&after.released);
     let mut check = Check {
         before: Index::new(before),
@@ -528,8 +534,7 @@ pub fn changes(before: &PlanView, after: &PlanView, progress: &Progress) -> Vec<
     };
     check.released(progress);
     check.planned(progress);
-    check.priority();
-    check.found
+    check
 }
 
 /// The reason of a change with the order that is behind it.
@@ -1202,7 +1207,7 @@ fn released_changes(old: &OrderView, new: &OrderView) -> Vec<(Field, String, Str
         order.receipt_date.to_string()
     });
     check(Field::Due, old.due_at == new.due_at, |order| {
-        order.due_at.to_string()
+        format!("{} for {:?}", order.due_at, order.needs)
     });
     found
 }
@@ -1230,6 +1235,64 @@ pub fn all_changes(days: &[Day]) -> Vec<Change> {
     pairs
         .flat_map(|[before, after]| changes(&before.view, &after.view, &after.progress))
         .collect()
+}
+
+/// Compares plans with an exact check of the order of waiting jobs across release.
+///
+/// A new work order number replaces the planned key. It may reverse a tie
+/// with another job, but cannot reorder two jobs that were already real.
+/// A preview still waiting for release has no work number in either plan.
+/// Every changed due time is reported with both sets of pegged needs so
+/// a test must name the reassignment before accepting a change.
+pub fn release_changes(days: &[Day]) -> Vec<Change> {
+    let mut changes = Vec::new();
+    for [before, after] in days.array_windows() {
+        let progress = &after.progress;
+        let mut check = compare(&before.view, &after.view, progress);
+        let waiting = check.after.waiting();
+        let ranks: BTreeMap<_, _> = waiting
+            .iter()
+            .filter(|row| check.real.contains(row.id.as_str()))
+            .enumerate()
+            .map(|(i, row)| (row.id.as_str(), (i, *row)))
+            .collect();
+        let pairs: Vec<_> = check
+            .before
+            .waiting()
+            .into_iter()
+            .filter_map(|old| {
+                let released = progress.released.get(&old.id);
+                let id = released.unwrap_or(&old.id);
+                let &(rank, new) = ranks.get(id.as_str())?;
+                Some((old, new, rank, released.is_some()))
+            })
+            .collect();
+        for (i, &(a, b, rank, new_job)) in pairs.iter().enumerate() {
+            for &(c, d, other, other_new) in &pairs[i + 1..] {
+                if rank < other {
+                    continue;
+                }
+                if (new_job || other_new) && a.due_at == c.due_at && b.due_at == d.due_at {
+                    continue;
+                }
+                let detail = format!(
+                    "{} -> {} ({}, {}) crossed {} -> {} ({}, {})",
+                    a.id, b.id, a.due_at, b.due_at, c.id, d.id, c.due_at, d.due_at
+                );
+                check.add(
+                    b,
+                    Field::Priority,
+                    (
+                        format!("{} before {}", a.id, c.id),
+                        format!("{} before {}", d.id, b.id),
+                    ),
+                    Why::new(Reason::SortKey, detail),
+                );
+            }
+        }
+        changes.extend(check.found);
+    }
+    changes
 }
 
 /// Counts the differences of each day by value and reason, one line for each day.

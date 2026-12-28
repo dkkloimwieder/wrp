@@ -1,8 +1,8 @@
 -- A group takes precedence even when empty. Only an absent group AND absent
 -- direct resource allow one station with the work center's own calendars.
-WITH stations AS (
+, stations AS (
     SELECT w.id AS work_center_id, w.number, NOT w.plan_capacity AS unlimited,
-           coalesce(w.capacity_limit_pct, $6::numeric, s.capacity_limit_pct) AS limit_pct,
+           coalesce(w.capacity_limit_pct, opt.override_pct, s.capacity_limit_pct) AS limit_pct,
            CASE WHEN r.active THEN r.id END AS resource_id,
            CASE WHEN r.active THEN ARRAY[r.shift_calendar_id]
                 WHEN g.id IS NULL AND r.id IS NULL THEN ARRAY(
@@ -16,7 +16,8 @@ WITH stations AS (
     LEFT JOIN sched_resource_group_member m ON m.group_id = g.id
     LEFT JOIN sched_resource r ON r.id = m.resource_id
         OR (g.id IS NULL AND r.work_center_id = w.id)
-    WHERE $5::uuid[] IS NULL OR w.id = ANY($5)
+    CROSS JOIN capacity_options opt
+    WHERE opt.centers IS NULL OR w.id = ANY(opt.centers)
 ), bindings AS (
     -- Expand each distinct combination of calendars just once.
     SELECT DISTINCT station, c.id AS shift_calendar_id

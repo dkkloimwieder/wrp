@@ -29,8 +29,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::NaiveDate;
 use clap::Parser;
 use mrp_core::{
-    CompactPlanningResult, DemandRef, ExtKey, LotOrigin, OrderType, PlannedOrderId,
-    PlanningSnapshot, PoolNodeKey, SupplyRef,
+    CompactPlanningResult, DemandRef, ExtKey, OrderType, PlannedOrderId, PlanningSnapshot,
+    PoolNodeKey, SupplyRef,
 };
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -95,13 +95,7 @@ struct Row {
     changed: BTreeMap<Reason, Changed>,
 }
 
-/// A lot in all plans: item, site and pool, first day and trigger of the group, number.
-type LotKey = (PoolNodeKey, mrp_core::LotGroup, u32);
-
-fn lot_key(node: &PoolNodeKey, origin: &LotOrigin) -> LotKey {
-    (node.clone(), origin.group, origin.number)
-}
-
+type LotKey = (PoolNodeKey, NaiveDate, NaiveDate, Decimal, usize);
 /// A planned lot of the last plan.
 struct Lot {
     id: PlannedOrderId,
@@ -373,11 +367,19 @@ impl Clock {
         });
         self.real = real.collect();
         self.known.clear();
-        for past in input.history.iter().flat_map(|history| &history.orders) {
-            let key = lot_key(&past.node, &past.origin);
-            if let Some(id) = external_id(&past.supply)
-                && self.last.lots.contains_key(&key)
-            {
+        let mut counts = BTreeMap::new();
+        for past in &input.supplies {
+            let Some(d) = past.mrp_dates else {
+                continue;
+            };
+            let units = past.remaining_qty + past.received_qty + past.withheld_qty;
+            let n = counts
+                .entry((&past.node, d.start, d.due, units))
+                .or_insert(0);
+            *n += 1;
+            let key = (past.node.clone(), d.start, d.due, units, *n);
+            let id = &past.id;
+            if self.last.lots.contains_key(&key) {
                 if self.last.late.contains(&key) {
                     self.late_jobs.insert(id.0.clone());
                 }
@@ -398,11 +400,16 @@ impl Clock {
             .map(|row| row.planned_order_id)
             .collect();
         let mut next = Last::default();
+        let mut counts = BTreeMap::new();
         for row in result.planned_orders() {
-            let Some(origin) = result.lot_origin(row.id) else {
+            let (Some(start), Some(due)) = (row.mrp_start_date, row.mrp_due_date) else {
                 continue;
             };
-            let key = lot_key(row.node, origin);
+            let n = counts
+                .entry((row.node, start, due, row.quantity))
+                .or_insert(0);
+            *n += 1;
+            let key = (row.node.clone(), start, due, row.quantity, *n);
             if row.order_type == OrderType::Work && !with_hours.contains(&row.id) {
                 next.late.insert(key.clone());
             }
@@ -436,7 +443,7 @@ impl Clock {
 
     // Jobs of late lots with the seconds that they still need.
     fn read_schedule(&mut self, input: &SchedulingSnapshot) {
-        // Lots that became jobs after the plan are not in its history yet.
+        // Lots that became jobs after the plan are absent from its inputs.
         let mut seconds = 0;
         for order in &input.orders {
             let OrderRef::WorkOrder(id) = &order.order_ref else {
@@ -472,7 +479,7 @@ fn progress(
             }
             progress.released.insert(planned(lot.id), real.clone());
         } else if lot.release_date < today && !next.lots.contains_key(key) {
-            // The order ended before this plan, and its history ended too.
+            // The order ended before this plan, and has left the inputs.
             let gone = format!("gone {}", lot.id.0);
             progress.released.insert(planned(lot.id), gone);
         }

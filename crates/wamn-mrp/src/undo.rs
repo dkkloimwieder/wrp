@@ -66,7 +66,7 @@ impl RefusalReason {
 
 /// Cancels firm planned orders that have no operational order yet.
 ///
-/// The next run plans their needs again. The frozen lines and hours stay, so
+/// The next run plans their needs again. The frozen lines stay, so
 /// [firm_planned_order](crate::firm_planned_order) can firm the same planned order again
 /// while its run is the published one. An authoritative run that read the firm orders
 /// before this call ends as stale.

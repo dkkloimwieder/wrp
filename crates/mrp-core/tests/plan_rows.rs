@@ -121,6 +121,7 @@ fn lookahead_and_source_trials_do_not_spend_rows() {
     b.sale(&item, 1, 8);
     let mut s = b.build();
     s.sources[1].priority = 2;
+    s.sources[1].max_order_qty = Some(Decimal::ONE);
     s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
     s.policies[0].period_order_days = Some(7);
     let expected = plan(&s).unwrap();

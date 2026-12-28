@@ -20,10 +20,7 @@ use sim_core::ids::{JobId, PurchaseId, SaleId, TransferId, WorkRef};
 use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
 use sim_core::release::ReleaseRule;
 use sim_core::stations::Schedule;
-use sim_core::world::{OperationRun, OperationStatus, Purchase, Transfer, World};
-
-/// Seconds of one finished operation by date, with its work center.
-pub type BookedDays = (ExtKey, BTreeMap<NaiveDate, i64>);
+use sim_core::world::{OperationRun, Purchase, Transfer, World};
 
 /// One operation in a schedule: work, line number, start and end.
 pub type Placed = (WorkRef, i32, Option<SchedTime>, Option<SchedTime>);
@@ -35,9 +32,6 @@ pub enum Event {
     Plan {
         /// Date of the plan.
         date: NaiveDate,
-        /// Days that MRP booked for operations that are finished. The database keeps only
-        /// the days of open work.
-        finished: Vec<BookedDays>,
     },
     /// The schedule after a plan.
     Schedule(Vec<Placed>),
@@ -139,18 +133,7 @@ impl Planner for Office<'_> {
         now: SchedTime,
         world: &World,
     ) -> Result<NewPlan, SimError> {
-        let closed = world.history().hours().values().flatten();
-        let jobs = world.jobs().values().flat_map(|job| {
-            let booked = job.booked.iter().flatten();
-            let steps = booked.zip(&job.operations);
-            steps.filter(|(_, step)| matches!(step.status, OperationStatus::Done(_)))
-        });
-        let finished = closed.chain(jobs.map(|(booked, _)| booked));
-        let finished = finished.map(|row| (row.work_center_id.clone(), row.days.clone()));
-        self.log.add(Event::Plan {
-            date,
-            finished: finished.collect(),
-        });
+        self.log.add(Event::Plan { date });
         self.planner.plan(date, now, world)
     }
 
@@ -161,6 +144,10 @@ impl Planner for Office<'_> {
         world: &World,
     ) -> Result<Schedule, SimError> {
         self.planner.schedule(date, now, world)
+    }
+
+    fn knows_sale(&self, sale: &sim_core::world::OpenSale, date: NaiveDate) -> bool {
+        self.planner.knows_sale(sale, date)
     }
 
     fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {

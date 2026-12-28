@@ -194,6 +194,8 @@ async fn first_firming_freezes_the_make_lot_and_retry_changes_nothing(pool: PgPo
             release_date: day(6),
             receipt_date: day(9),
             available_date: day(10),
+            mrp_start_date: Some(day(6)),
+            mrp_due_date: Some(day(10)),
             status: "firmed".into(),
             converted_purchase_order_id: None,
             converted_work_order_id: None,

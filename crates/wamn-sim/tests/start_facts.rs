@@ -18,7 +18,7 @@ use wamn_sim::test_util::fingerprint_tables;
 use wamn_sim::{SimulationSettings, StartedRun, read_record, start_data, start_run};
 
 /// Tables that do not change a simulation or that must be empty for a start.
-const LEFT_OUT: [&str; 24] = [
+const LEFT_OUT: [&str; 21] = [
     // Results and the settings of a run.
     "_sqlx_migrations",
     "item_standard_cost",
@@ -35,10 +35,7 @@ const LEFT_OUT: [&str; 24] = [
     "sched_exception_message",
     "sched_gap",
     "sched_holder",
-    "sched_operation_schedule",
-    "sched_order",
     "sched_planning_control",
-    "sched_resource_booking",
     "sched_run",
     "sched_sale",
     "sched_start_reason",
@@ -73,8 +70,11 @@ async fn every_table_is_in_a_checksum_or_left_out_on_purpose(pool: PgPool) -> Te
 
 /// Runs a small simulation and returns the checksums that it stored.
 async fn checksums(pool: &PgPool) -> TestResult<Value> {
+    policy_checksums(pool, &["a"]).await
+}
+async fn policy_checksums(pool: &PgPool, names: &[&str]) -> TestResult<Value> {
     let run: StartedRun = loop {
-        let settings = SimulationSettings::from(settings(2, &["a"]));
+        let settings = SimulationSettings::from(settings(2, names));
         match start_run(pool, settings).await {
             // PostgreSQL frees the lock of the last run a moment later.
             Err(error) if error.is_run_in_progress() => {}
@@ -92,6 +92,7 @@ async fn a_change_of_the_data_changes_only_the_checksum_of_its_part(pool: PgPool
     let f = Factory::new(&pool, "UTC").await?;
     f.demand().await?;
     let mut last = checksums(&pool).await?;
+    assert_eq!(policy_checksums(&pool, &["a", "b"]).await?, last);
     // The results of a run are not a part of the next start.
     assert_eq!(checksums(&pool).await?, last);
 

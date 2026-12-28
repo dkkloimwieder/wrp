@@ -35,7 +35,7 @@ into UTC [start_at, end_at) intervals      SchedError>
 
 ### Strict Separation from `mrp-core`
 
-* **No BOM Netting Inside `sched-core`:** Inventory netting, lot sizing, and supply pegging stay strictly in `mrp-core`.
+* **No BOM Netting Inside `sched-core`:** MRP sizes lots and records their links. The finite scheduler checks the shared balance at each start.
 
 * **No Cross-Engine Control Lock:** `wamn-sched` coordinates its own authoritative runs via `sched_planning_control`. It never locks `mrp_planning_control` (full cross-command lock alignment across all WAMN writers remains a platform integration prerequisite matching `docs/wamn-adaptation.md`).
 
@@ -81,6 +81,32 @@ into UTC [start_at, end_at) intervals      SchedError>
      A value of `-1` removes the release date limit. Work orders have no release date limit.
      The scheduler rejects values below `-1`. Any value other than zero requires `material_mode = 'on'`.
 
+   * **Supply links.** With material checks on, a finite schedule uses `supply_links`.
+     The default is `shared`. Only hard allocations bind a need to a supply.
+     Remove the reserved units from both sides before sharing the rest.
+     With `fixed`, every MRP link binds the need to its supply.
+     Use `--supply-links` or the field `supply_links` of `POST /api/scheduling/run` to override the system setting.
+
+     Share stock and receipts by item, site and demand pool. Safety stock can cover any need.
+     Read usable stock, real orders and open inputs at the time of the schedule with the MRP rules.
+     Take planned orders from the selected run. Count an order that became real only once.
+     Include all sites and all open inputs of scheduled jobs, even beyond the MRP horizon.
+     Leave out ejected work and its inputs. Ignore uncertain external receipts.
+     Use expiring stock first and only through its last usable day. A reservation keeps its lot.
+     Compare only resources that can start while the parts are usable.
+     A scheduled job or transfer adds units at its end plus goods processing, even without an original receipt date.
+
+     Take ready work in priority order. Start when parts are available and placed work keeps its units.
+     A job short of parts waits without reserving stock. Placing a maker or transfer returns its waiting jobs to the queue.
+     Verify shared balances and hard links without searching for an earlier start.
+     Report `material_unavailable` with the item and missing units. A wait for shared material gives `material_delayed`.
+
+     For sales, use the units left after scheduled work. A sale waits for all its units.
+     Count production at its last finish and a transfer after goods processing.
+     Count a line that uses both in both groups. The last supply explains the delay.
+     When an external receipt comes last, it sets the time without a link to scheduled work.
+     A sale with only external receipts has no scheduled source and stays outside the detailed table.
+
    * **Material scope.** `ExtractOptions.material_scope` applies to the whole run. The default is `operation`.
      Each operation waits for its predecessors and its own parts when material checks are on.
      With `order`, the first operation also waits for every later operation's parts.
@@ -123,22 +149,22 @@ into UTC [start_at, end_at) intervals      SchedError>
 
      A positive balance after rounding keeps the input open. If the balance rounds to zero but the gross quantity rounds to a positive value in base units, the input is used up. For outstanding inputs it retains for planning, MRP rejects an incompatible unit or a positive gross quantity that rounds to zero in base units. It skips these checks for inputs beyond the calculation horizon that it does not retain. Scheduling keeps inputs with either fault for the material check.
 
-   * **Changes since MRP.** Match the work order input to its requirement in the selected MRP run. Use the parent requirement for a phantom. For a converted order, use the matching firm line or planned leaf. A different item or demand pool counts as a missing input. If the remaining base quantity exceeds `required_qty`, set `UnknownBlocked`. Warn once per input. Name the input, operation, both quantities and MRP run. Say that MRP must run again. An equal or smaller balance uses the existing coverage checks. Check for growth even when the phantom has no material leaves.
+   * **Changes since MRP with fixed links.** Match the work order input to its requirement in the selected MRP run. Use the parent requirement for a phantom. For a converted order, use the matching firm line or planned leaf. A different item or demand pool counts as a missing input. If the remaining base quantity exceeds `required_qty`, set `UnknownBlocked`. Warn once per input. Name the input, operation, both quantities and MRP run. Say that MRP must run again. An equal or smaller balance uses the existing coverage checks. Check for growth even when the phantom has no material leaves.
 
-   * **Unassigned quantity.** With an MRP run, check each material requirement separately. Count only leaves with at least one peg or a positive `uncovered_qty`. A phantom parent gets its coverage from its children and adds no separate coverage check. An empty phantom expansion adds no coverage constraint. If an open material input has no matching requirement at all, the extractor warns and sets `UnknownBlocked`.
+   * **Unassigned quantity with fixed links.** With an MRP run, check each material requirement separately. Count only leaves with at least one peg or a positive `uncovered_qty`. A phantom parent gets its coverage from its children and adds no separate coverage check. An empty phantom expansion adds no coverage constraint. If an open material input has no matching requirement at all, the extractor warns and sets `UnknownBlocked`.
 
      Compute `unassigned = required_qty - sum(pegged_qty)` for each such leaf. Include uncertain pegs. With no pegs, the sum is zero. A positive unassigned quantity sets `UnknownBlocked`. MRP includes uncertain pegs in `uncovered_qty`, so that total alone cannot tell whether any units are unassigned.
 
-   * **Supply in the snapshot.** Resolve firming and conversion before checking each peg. If the supply order is in the snapshot, add a precedence edge from its last operation to the consuming operation. If the supply is a transfer in the snapshot, the edge starts at the transfer. The edge alone determines readiness for those units, even for an uncertain peg. Several pegs between the same two nodes give one edge. The same rules apply when a transfer consumes the goods.
+   * **Binding supply in the snapshot.** Resolve firming and conversion before checking each peg. If the supply order is in the snapshot, add a precedence edge from its last operation to the consuming operation. If the supply is a transfer in the snapshot, the edge starts at the transfer. The edge alone determines readiness for those units, even for an uncertain peg. Several pegs between the same two nodes give one edge. The same rules apply when a transfer consumes the goods.
 
-   * **Ejected supply.** The extractor checks for an ejected supply order before it checks the peg for uncertainty. For an ejected supply, it sets `MaterialStatus::UnknownBlocked` on the waiting operation. It adds no precedence edge or `ReadyAt` date for that peg. With material constraints on, this blocks the operation. When the engine reports `material_unavailable`, `wamn-sched` appends one sentence to the stored reason. It names each ejected supply order or transfer once, in durable key order.
+   * **Ejected supply of a binding link.** The extractor checks for an ejected supply order before it checks the peg for uncertainty. For an ejected supply, it sets `MaterialStatus::UnknownBlocked` on the waiting operation. It adds no precedence edge or `ReadyAt` date for that peg. With material constraints on, this blocks the operation. When the engine reports `material_unavailable`, `wamn-sched` appends one sentence to the stored reason. It names each ejected supply order or transfer once, in durable key order.
 
-   * **External supply.** An uncertain peg to a purchase receipt, goods in transit or any other supply outside the snapshot sets `UnknownBlocked`. A cancelled firm planned order also sets `UnknownBlocked`. So does a peg to a work order that is not open any more, if the order built fewer units than the MRP run pegged to it. With material checks on, the operation then waits with the message `material_unavailable` until MRP runs again. The built units also contain units from before the MRP run, so a partly built order can still give the date of the peg. For each certain external peg with an `effective_avail_date`, use `sched_site_policy.receiving_cutoff_time` on that date in the planning time zone. The cutoff defaults to midnight. The latest of these times gives `external_material_ready_at`. Only certain, usable stock on hand can supply an operation without an `effective_avail_date`.
+   * **External supply of a binding link.** An uncertain peg to a purchase receipt, goods in transit or any other supply outside the snapshot sets `UnknownBlocked`. A cancelled firm planned order also sets `UnknownBlocked`. So does a peg to a work order that is not open any more, if the order built fewer units than the MRP run pegged to it. With material checks on, the operation then waits with the message `material_unavailable` until MRP runs again. The built units also contain units from before the MRP run, so a partly built order can still give the date of the peg. For each certain external peg with an `effective_avail_date`, use `sched_site_policy.receiving_cutoff_time` on that date in the planning time zone. The cutoff defaults to midnight. The latest of these times gives `external_material_ready_at`. Only certain, usable stock on hand can supply an operation without an `effective_avail_date`.
      Dated stock must wait for the receiving cutoff on that date.
      For any other external supply without a date, the extractor sets `UnknownBlocked` even if `supply_uncertain` is false.
      With material checks on, the operation stays unscheduled. This rule also applies when `max_days_early` is zero.
 
-   * **Lot expiry after placement.** With material checks on and an MRP run, check each scheduled operation against the lots pegged to its inputs. For a planned order, use the operation on the root BOM line and the pegs on the material leaves. Use `mrp_supply.lot_id` for free stock and follow `mrp_supply.inventory_id` to `inventory.lot_id` for reserved stock. Compare the start date and the date of `lot.expiration_at` in the `planning_timezone` of the run. If the start falls on or after the expiration date, write one `expired_lot` message per operation and lot. Set both `sched_order_id` and `operation_schedule_id`. Set `occur_at` to the scheduled start. Name the lot, item number and last usable day, the day before expiration. Null and positive infinity mean no expiry. Negative infinity means the lot has expired and has no last usable day. Keep placement, bookings and status unchanged.
+   * **Lot expiry after placement for binding links.** With material checks on and an MRP run, check each scheduled operation against the lots pegged to its inputs. For a planned order, use the operation on the root BOM line and the pegs on the material leaves. Use `mrp_supply.lot_id` for free stock and follow `mrp_supply.inventory_id` to `inventory.lot_id` for reserved stock. Compare the start date and the date of `lot.expiration_at` in the `planning_timezone` of the run. If the start falls on or after the expiration date, write one `expired_lot` message per operation and lot. Set both `sched_order_id` and `operation_schedule_id`. Set `occur_at` to the scheduled start. Name the lot, item number and last usable day, the day before expiration. Null and positive infinity mean no expiry. Negative infinity means the lot has expired and has no last usable day. Keep placement, bookings and status unchanged.
 
 5. **Past-due starts.** An unstarted operation with `prior_planned_start_at < 0` emits `PastDueStart` even if it cannot be scheduled. If scheduled, it starts at or after `0`.
 
@@ -206,7 +232,7 @@ into UTC [start_at, end_at) intervals      SchedError>
 
     * **Dates of a transfer order line.** The planned dispatch is `dispatch_at` and the due time is `delivery_at`. The transit days are the days between both local dates. If one of the two dates is missing, use `lead_time_days` of the active transfer source for the item and both sites, as MRP does. Exactly one source must be valid on the snapshot date of the MRP run. Without `dispatch_at`, the transfer can leave at the run start. Without `delivery_at`, the due time is the end of the horizon, as for a work order. The extractor never assumes zero transit days.
 
-    * **Supplies.** The extractor follows every peg of the dispatch requirement. Production and transfers in the snapshot give an edge. Stock gives no limit. Dated stock, purchases, goods in transit and other external supply give their date with goods processing at the origin. An unassigned quantity, a supply without a date and a balance above the MRP quantity block the transfer. If the dispatch requirement is missing from the MRP run, the extractor blocks the transfer and adds a warning that names it.
+    * **Supplies.** A dispatch draws from the shared pool at the origin. For fixed links the extractor follows every peg of the dispatch requirement. Production and transfers in the snapshot give an edge. Stock gives no limit. Dated stock, purchases, goods in transit and other external supply give their date with goods processing at the origin. An unassigned quantity, a supply without a date and a balance above the MRP quantity block the transfer. If the dispatch requirement is missing from the MRP run, the extractor blocks the transfer and adds a warning that names it.
 
     * **Cycles.** MRP accepts supplies that depend on each other and reports a `dependency_cycle`. For example, two open transfer orders can supply each other. The engine rejects a cycle. So the extractor ejects each transfer that waits for its own goods. The cycle can include other transfers and production. The `invalid_data` message names the shortest cycle. Work that waits for such a transfer follows the rules for an ejected supply. This also applies with `material_mode = 'off'`. With `fail_fast = true`, the run fails. A cycle of production orders alone is still an engine error.
 
@@ -826,7 +852,7 @@ Canonical output ordering:
 
 4. **Forward Placement (`Direction::Forward`):**
 
-   * **Ready list:** An op is ready when it is not marked `Unscheduled`, and every direct predecessor has an end time. One list holds the ready ops of all orders. Pick one, place it, then add the successors that became ready. A ready op with zero setup and zero run is placed at once at `earliest_allowed_start(op)`, with no booking, before the next pick.
+   * **Ready list:** An op is ready when it is not marked `Unscheduled`, and every direct predecessor has an end time. One list holds the ready ops of all orders. Pick one, place it, then add the successors that became ready.
 
    * **Pick order by `PriorityPolicy` (the lowest key is first):**
 
@@ -920,7 +946,7 @@ A transfer is a node of the precedence graph, like an operation. It uses no reso
 
 * **Receiving work** waits for the arrival plus goods processing at the destination.
 
-* **Placement.** In finite mode, place a transfer as soon as all its supplies have a place. It takes no part in the priority of jobs.
+* **Placement.** In finite mode, rank transfers with jobs. Transit is their work time. Latest start is the due time minus transit. Equal ranks and due times put real orders before firm planned orders, then planned orders, then sort by name.
 
 * **Unscheduled transfers.** If a direct predecessor is unscheduled, the reason is `PredecessorUnscheduled`. If external parts have no known date, it is `MaterialUnavailable`. If the arrival is after the horizon, it is `NoFitInHorizon`. Work that waits for the transfer is then unscheduled too.
 
@@ -1247,6 +1273,10 @@ If the calculation puts the date outside the supported range, extraction fails.
 With `-1`, the extractor leaves `earliest_start_at` null.
 The `sched_order` row keeps the value the engine uses, even if it precedes `snapshot_at`.
 The engine always respects `snapshot_at`, predecessors and the material and capacity rules for the run.
+
+Publication firms planned work when the first operation has a slot in the firm window.
+A missing part can block a later operation without blocking the first one under operation scope.
+Until the job has an end, its supply keeps the MRP due date.
 
 Each operation points to an order of the same run and keeps its source line number. Work orders use `work_order_operation_id`. Both types of planned order use `bom_operation_id`.
 

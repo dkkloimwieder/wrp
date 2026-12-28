@@ -455,6 +455,9 @@ fn the_list_has_every_field_of_the_types_and_no_other_one() {
         plan_capacity: Some(true),
         capacity_limit_pct: Some(Decimal::ONE),
         capacity_buffer_days: Some(1),
+        combine_start: Some(mrp_core::CombineStart::Fixed),
+        open_order_tolerance_days: Some(Some(5)),
+        capacity_period_days: Some(1),
         item_settings: ItemSettings {
             safety_stock_qty: number,
             safety_stock_days: days,
@@ -491,7 +494,7 @@ fn the_list_has_every_field_of_the_types_and_no_other_one() {
     let orders = serde_json::to_value(orders).unwrap();
     let stock = serde_json::to_value(GeneratedStock::default()).unwrap();
     for (place, fields, count) in [
-        (Place::Policy, keys(policy, &["name", "item_settings"]), 15),
+        (Place::Policy, keys(policy, &["name", "item_settings"]), 19),
         (Place::ItemSettings, keys(items, &[]), 11),
         (Place::Conditions, keys(condition, &["name"]), 5),
         (Place::GeneratedOrders, keys(orders, &[]), 16),

@@ -149,6 +149,10 @@ fn a_late_purchase_gets_no_second_order() -> Result<(), PlanError> {
         for late in [1, 5, 10] {
             let s = purchase(capacity, |row| {
                 row.wanted_date = Some(day(5));
+                row.mrp_dates = Some(mrp_core::MrpDates {
+                    start: day(2),
+                    due: day(5),
+                });
                 row.fixed_receipt_date = Some(day(5 + late));
                 row.available_date = row.fixed_receipt_date;
             });
@@ -163,10 +167,14 @@ fn a_late_purchase_gets_no_second_order() -> Result<(), PlanError> {
 }
 
 #[test]
-fn a_moved_purchase_counts_from_the_earlier_date() -> Result<(), PlanError> {
+fn a_moved_purchase_keeps_its_mrp_date() -> Result<(), PlanError> {
     for (wanted, expected) in [(5, 3), (3, 5), (3, 30)] {
         let s = purchase(false, |row| {
             row.wanted_date = Some(day(wanted));
+            row.mrp_dates = Some(mrp_core::MrpDates {
+                start: day(wanted - 3),
+                due: day(wanted),
+            });
             row.fixed_receipt_date = Some(day(expected));
             row.available_date = row.fixed_receipt_date;
         });
@@ -179,13 +187,13 @@ fn a_moved_purchase_counts_from_the_earlier_date() -> Result<(), PlanError> {
             .and_then(|peg| peg.effective_avail_date);
         assert_eq!((row.need_date, covered), (day(5), Some(day(expected))));
     }
-    // Without the first date, a distant receipt covers only the distant need.
+    // Empty tolerance counts the receipt even without an MRP date.
     let s = purchase(false, |row| {
         row.fixed_receipt_date = Some(day(30));
         row.available_date = row.fixed_receipt_date;
     });
     let first = plan(&s)?.planned_orders.remove(0);
-    assert_eq!(first.available_date, day(5));
+    assert_eq!(first.available_date, day(40));
     Ok(())
 }
 

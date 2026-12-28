@@ -18,7 +18,6 @@ use rust_decimal::Decimal;
 use sched_core::{BookingPhase, SchedTime, TimeInterval, material::MaterialScope};
 
 use crate::assign::{Assignments, Claim, NewPlan, PlannedLot};
-use crate::history::{BookedOperation, History, TakenPart};
 use crate::ids::{JobId, NeedKey, PurchaseId, SaleId, SupplyKey, TransferId, WorkRef};
 use crate::stations::WorkHours;
 use crate::stock::{Issue, Receipt, Stock, add};
@@ -27,6 +26,15 @@ use crate::{SimError, error};
 mod short;
 pub(crate) use short::largest_units;
 pub use short::{LossEffects, LostUnits, PartNeeds};
+
+/// Hours that MRP booked for one operation of a lot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookedOperation {
+    /// Work center that does the work.
+    pub work_center_id: ExtKey,
+    /// Seconds of each day. Empty only for a late lot, which books no hours.
+    pub days: BTreeMap<NaiveDate, i64>,
+}
 
 /// State of the factory before the first plan. The order of the rows has no meaning.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -105,6 +113,10 @@ pub struct Sale {
 /// A real purchase whose goods have not arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Purchase {
+    /// Scheduled release before a whole group was issued.
+    pub planned_release: Option<NaiveDate>,
+    /// Material dates fixed by the plan that created this order.
+    pub mrp_dates: Option<mrp_core::MrpDates>,
     /// Place among the real purchases of this item and site, from one.
     pub count: u32,
     /// Item, site and pool that get the goods.
@@ -137,6 +149,8 @@ pub struct Purchase {
 /// [Assignments], so a plan can still give it other units.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderedTransfer {
+    /// Material dates fixed by the plan that created this order.
+    pub mrp_dates: Option<mrp_core::MrpDates>,
     /// Place among the real transfers of this item between both sites, from one.
     pub count: u32,
     /// Source of the plan.
@@ -158,6 +172,10 @@ pub struct OrderedTransfer {
 /// A transfer on its way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transfer {
+    /// Scheduled departure and receipt before dispatch.
+    pub scheduled: Option<(NaiveDate, NaiveDate)>,
+    /// Material dates fixed by the plan that created this order.
+    pub mrp_dates: Option<mrp_core::MrpDates>,
     /// Place among the real transfers of this item between both sites, from one.
     pub count: u32,
     /// Source of the plan.
@@ -185,6 +203,8 @@ pub struct Transfer {
 /// Goods that arrived or were made but are not usable yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessingLot {
+    /// Material dates fixed by the plan that created this order.
+    pub mrp_dates: Option<mrp_core::MrpDates>,
     /// Item, site and pool that get the goods.
     pub node: Arc<PoolNodeKey>,
     /// Units in the lot.
@@ -200,6 +220,8 @@ pub struct ProcessingLot {
 /// A real work order until its last operation ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
+    /// Material dates fixed by the plan that created this order.
+    pub mrp_dates: Option<mrp_core::MrpDates>,
     /// Place among the real jobs of this item and site, from one.
     pub count: u32,
     /// Item, site and pool that get the good units.
@@ -268,6 +290,8 @@ impl Job {
 /// One operation of a job.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobOperation {
+    /// Original local date of a slot imported at the start of the trial.
+    pub published_start: Option<NaiveDate>,
     /// Start in the current schedule. Absent if the schedule has no place for it.
     pub scheduled_start_at: Option<SchedTime>,
     /// End in the current schedule. A running operation keeps the end known at the last schedule.
@@ -447,16 +471,49 @@ pub struct World {
     stations: BTreeMap<sched_core::ExtKey, Station>,
     // The scheduler gives an operation without work no station.
     without_station: VecDeque<QueuedOperation>,
+    // Reservations survive completion, but never cancellation. Only planned
+    // work dates use these hours when building the next snapshot.
+    pub(crate) finished_bookings: Vec<BookedOperation>,
     // Scheduled seconds of planned lots. A lot that becomes a job takes them with it.
     lot_hours: BTreeMap<(PlannedOrderId, usize), BTreeMap<NaiveDate, i64>>,
     // Units that needs miss because of a loss. Only the rules of short production read them,
     // and no plan does. An entry of a need that is not open any more has no meaning.
     lost: BTreeMap<NeedKey, Vec<LostUnits>>,
-    history: History,
     counters: Counters,
 }
 
 impl World {
+    pub(crate) fn expire_bookings(&mut self, today: NaiveDate) {
+        self.finished_bookings.retain_mut(|op| {
+            while op
+                .days
+                .first_key_value()
+                .is_some_and(|(date, _)| *date < today)
+            {
+                op.days.pop_first();
+            }
+            !op.days.is_empty()
+        });
+    }
+
+    /// Models manual orders without a source plan or a published schedule.
+    #[cfg(feature = "test-util")]
+    pub fn manual_orders(&mut self) {
+        self.set_queues(BTreeMap::new(), Vec::new());
+        for job in self.jobs.values_mut() {
+            job.mrp_dates = None;
+            for op in &mut job.operations {
+                op.published_start = None;
+                op.scheduled_start_at = None;
+                op.scheduled_end_at = None;
+            }
+        }
+        for transfer in self.transfers.values_mut() {
+            transfer.mrp_dates = None;
+            transfer.scheduled = None;
+        }
+    }
+
     /// Builds the factory at the start of a trial.
     ///
     /// # Errors
@@ -499,12 +556,14 @@ impl World {
             open.insert(
                 id,
                 Purchase {
+                    mrp_dates: None,
                     count: count(&mut counters.purchases, item_site(&row.node)),
                     node: Arc::new(row.node),
                     item_source_id: row.item_source_id,
                     vendor_id: row.vendor_id,
                     quantity: row.quantity,
                     received_qty: row.received_qty,
+                    planned_release: None,
                     issue_date: row.issue_date,
                     receipt_date: row.receipt_date,
                     first_date: row.wanted_date.unwrap_or(row.promised_date),
@@ -571,9 +630,9 @@ impl World {
                 .map(|id| (id, Station::default()))
                 .collect(),
             without_station: VecDeque::new(),
+            finished_bookings: Vec::new(),
             lot_hours: BTreeMap::new(),
             lost: BTreeMap::new(),
-            history: History::default(),
             counters,
         })
     }
@@ -623,6 +682,45 @@ impl World {
         &self.sales
     }
 
+    #[cfg(feature = "test-util")]
+    pub(crate) fn add_sale(&mut self, order: OpenSale) {
+        self.sale_ids
+            .insert(order.demand.clone(), SaleId(self.sales.len()));
+        self.sales.push(Sale {
+            order,
+            shipped_at: None,
+        });
+    }
+
+    #[cfg(feature = "test-util")]
+    pub(crate) fn cancel_sale(&mut self, due: NaiveDate) {
+        let index = self.sales.iter().position(|s| s.order.need_date == due);
+        self.sales.remove(found(index, "sale due on", due));
+        self.sale_ids = self
+            .sales
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.order.demand.clone(), SaleId(i)))
+            .collect();
+    }
+
+    #[cfg(feature = "test-util")]
+    pub(crate) fn shift_schedule(&mut self, id: JobId, days: i64) {
+        let job = found(self.jobs.get_mut(&id), "job", id);
+        for op in &mut job.operations {
+            for at in [&mut op.scheduled_start_at, &mut op.scheduled_end_at]
+                .into_iter()
+                .flatten()
+            {
+                at.0 += days * 86400;
+            }
+            op.scheduled = std::mem::take(&mut op.scheduled)
+                .into_iter()
+                .map(|(d, s)| (d + chrono::TimeDelta::days(days), s))
+                .collect();
+        }
+    }
+
     /// Finds the sale behind an MRP demand.
     pub fn sale_id(&self, demand: &DemandRef) -> Option<SaleId> {
         self.sale_ids.get(demand).copied()
@@ -638,18 +736,6 @@ impl World {
         &self.without_station
     }
 
-    /// Returns what the factory remembers of the plans that made its orders.
-    pub fn history(&self) -> &History {
-        &self.history
-    }
-
-    /// Removes the remembered values that ended before this date.
-    pub fn forget(&mut self, today: NaiveDate) {
-        let mut history = std::mem::take(&mut self.history);
-        history.forget(today, |order| self.arrival(order).is_some());
-        self.history = history;
-    }
-
     /// Replaces the planned orders and every assignment by a new plan.
     ///
     /// Units in stock, real orders and taken parts stay. The queues of the
@@ -661,6 +747,7 @@ impl World {
     /// have, or if it gives away more units than there are.
     pub fn apply_plan(&mut self, plan: NewPlan) -> Result<(), SimError> {
         let NewPlan {
+            links,
             mut lots,
             mut needs,
             pegs,
@@ -694,13 +781,13 @@ impl World {
             .iter()
             .filter(|row| matches!(row.key, NeedKey::PlannedLine(..)))
             .count();
-        if parts != self.lots.values().map(|lot| lot.lines.len()).sum() {
+        if parts != self.lots.values().map(|lot| lot.lines.len()).sum::<usize>() {
             return Err(error::invalid_plan(
                 "a part of a planned lot has no requirement",
             ));
         }
         self.lost = self.share_losses(&needs, &pegs)?;
-        self.assignments = Assignments::rebuild(&mut self.stock, needs, pegs)?;
+        self.assignments = Assignments::rebuild(&mut self.stock, needs, pegs, links)?;
         for (supply, claims) in self.assignments.coming() {
             let (units, claimed) = self.claimed(supply, claims)?;
             if claimed > units {
@@ -797,6 +884,7 @@ impl World {
         for operation in self.jobs.values_mut().flat_map(|job| &mut job.operations) {
             match &operation.status {
                 OperationStatus::Waiting => {
+                    operation.published_start = None;
                     operation.scheduled_start_at = None;
                     operation.scheduled_end_at = None;
                 }
@@ -839,7 +927,11 @@ impl World {
     /// Panics if a job or an operation does not exist.
     pub fn set_hours(&mut self, hours: WorkHours) {
         for operation in self.jobs.values_mut().flat_map(|job| &mut job.operations) {
-            operation.scheduled.clear();
+            // The scheduler blocks the station for running work and gives
+            // it no new slot. Keep its original hours for elapsed time.
+            if !matches!(operation.status, OperationStatus::Running(_)) {
+                operation.scheduled.clear();
+            }
         }
         self.lot_hours.clear();
         for ((work, operation), days) in hours {
@@ -916,18 +1008,20 @@ impl World {
     /// Panics if the current plan has no such purchase.
     pub fn place_purchase(&mut self, lot: PlannedOrderId, issue_date: NaiveDate) -> PurchaseId {
         let id = PurchaseId(self.counters.next());
-        let row = self.take_lot(lot, OrderType::Purchase, SupplyKey::Purchase(id));
+        let row = self.take_lot(lot, OrderType::Purchase);
         self.assignments
             .rename_supply(SupplyKey::Planned(lot), SupplyKey::Purchase(id));
         self.purchases.insert(
             id,
             Purchase {
+                mrp_dates: Some(row.mrp_dates),
                 count: count(&mut self.counters.purchases, item_site(&row.node)),
                 node: row.node,
                 item_source_id: Some(row.item_source_id),
                 vendor_id: row.vendor_id,
                 quantity: row.quantity,
                 received_qty: Decimal::ZERO,
+                planned_release: Some(row.release_date),
                 issue_date: Some(issue_date),
                 receipt_date: row.receipt_date,
                 first_date: row.receipt_date,
@@ -938,19 +1032,9 @@ impl World {
         id
     }
 
-    // Removes a lot from the plan and remembers it under the key of its real order.
-    fn take_lot(
-        &mut self,
-        id: PlannedOrderId,
-        order_type: OrderType,
-        order: SupplyKey,
-    ) -> PlannedLot {
-        let mut lot = found(self.lots.remove(&id), "planned lot", id);
+    fn take_lot(&mut self, id: PlannedOrderId, order_type: OrderType) -> PlannedLot {
+        let lot = found(self.lots.remove(&id), "planned lot", id);
         assert_eq!(lot.order_type, order_type, "{id:?} has another type");
-        if let Some(memory) = lot.memory.take() {
-            self.history
-                .begin(order, &lot.node, lot.release_date, memory);
-        }
         lot
     }
 
@@ -987,6 +1071,7 @@ impl World {
     ) -> Result<Purchase, SimError> {
         let purchase = found(self.purchases.remove(&id), "purchase", id);
         let lot = ProcessingLot {
+            mrp_dates: purchase.mrp_dates,
             node: purchase.node.clone(),
             quantity: purchase.quantity,
             first_date: Some(purchase.first_date),
@@ -1025,7 +1110,6 @@ impl World {
             supply,
         );
         self.stock.release(&lot.node, lot.quantity)?;
-        self.history.add_units(supply, lot.quantity)?;
         self.assignments
             .arrive(&mut self.stock, supply, &lot.node, lot.quantity)?;
         Ok(lot)
@@ -1048,7 +1132,7 @@ impl World {
     /// Panics if [Self::can_order] is false.
     pub fn order_transfer(&mut self, lot: PlannedOrderId) -> TransferId {
         let id = TransferId(self.counters.next());
-        let row = self.take_lot(lot, OrderType::Transfer, SupplyKey::Transfer(id));
+        let row = self.take_lot(lot, OrderType::Transfer);
         let mut origin = None;
         for (index, (key, _)) in (0..).zip(self.assignments.of_planned_transfer(lot)) {
             let node = found(self.assignments.need(key), "need", key).node();
@@ -1063,6 +1147,7 @@ impl World {
         self.ordered.insert(
             id,
             OrderedTransfer {
+                mrp_dates: Some(row.mrp_dates),
                 count: count(&mut self.counters.transfers, lane),
                 item_source_id: row.item_source_id,
                 origin_site_location_id: origin,
@@ -1118,16 +1203,12 @@ impl World {
             total = add(total, value(&node, quantity)?)?;
             self.assignments
                 .take(&mut self.stock, key, Issue::Send, quantity)?;
-            let part = TakenPart {
-                node,
-                path: Vec::new(),
-                quantity,
-            };
-            self.history.add_part(SupplyKey::Transfer(id), part);
         }
         self.transfers.insert(
             id,
             Transfer {
+                scheduled: row.mrp_dates.map(|_| (row.release_date, row.receipt_date)),
+                mrp_dates: row.mrp_dates,
                 count: row.count,
                 item_source_id: row.item_source_id,
                 origin_site_location_id: row.origin_site_location_id,
@@ -1175,6 +1256,7 @@ impl World {
     ) -> Result<Transfer, SimError> {
         let transfer = found(self.transfers.remove(&id), "transfer", id);
         let lot = ProcessingLot {
+            mrp_dates: transfer.mrp_dates,
             node: transfer.node.clone(),
             quantity: transfer.quantity,
             first_date: None,
@@ -1194,7 +1276,7 @@ impl World {
     /// Panics if the current plan has no such work order.
     pub fn create_job(&mut self, lot: PlannedOrderId) -> JobId {
         let id = JobId(self.counters.next());
-        let row = self.take_lot(lot, OrderType::Work, SupplyKey::Job(id));
+        let row = self.take_lot(lot, OrderType::Work);
         self.assignments
             .rename_supply(SupplyKey::Planned(lot), SupplyKey::Job(id));
         let mut lines = Vec::with_capacity(row.lines.len());
@@ -1232,6 +1314,7 @@ impl World {
         self.jobs.insert(
             id,
             Job {
+                mrp_dates: Some(row.mrp_dates),
                 count: count(&mut self.counters.jobs, item_site(&row.node)),
                 node: row.node,
                 item_source_id: row.item_source_id,
@@ -1320,12 +1403,6 @@ impl World {
             line.units = units;
             self.assignments
                 .take(&mut self.stock, key, Issue::Use, quantity)?;
-            let part = TakenPart {
-                node: line.node.clone(),
-                path: line.path.clone(),
-                quantity,
-            };
-            self.history.add_part(SupplyKey::Job(id), part);
             taken.push(index);
         }
         Ok(taken)
@@ -1454,15 +1531,13 @@ impl World {
         );
         self.leave_queues(id, &job);
         assert!(good >= Decimal::ZERO, "{id:?} cannot make {good} units");
-        if let Some(booked) = &job.booked {
-            self.history.keep_hours(id, booked.clone());
-        }
         let supply = SupplyKey::Job(id);
         if good.is_zero() {
             self.assignments
                 .arrive(&mut self.stock, supply, &job.node, good)?;
         } else {
             let lot = ProcessingLot {
+                mrp_dates: job.mrp_dates,
                 node: job.node.clone(),
                 quantity: good,
                 first_date: job.wanted_date,

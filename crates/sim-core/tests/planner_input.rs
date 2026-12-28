@@ -15,7 +15,7 @@ use mrp_core::{
 };
 use rust_decimal::Decimal;
 use sched_core::material::MaterialScope;
-use sched_core::{MaterialStatus, ResourceGroup, ResourceSelector, RunDuration};
+use sched_core::{ResourceGroup, ResourceSelector, RunDuration};
 use sim_core::assign::NewPlan;
 use sim_core::engine::{NoObserver, Planner, RandomEvents};
 use sim_core::fixture::{DAY_S, date, lot, part, peg, purchase, sale};
@@ -225,9 +225,15 @@ fn goods_in_processing_stay_a_supply_until_they_are_usable() {
         assert_eq!(row.gr_processing_days, 0);
         assert_eq!(run.plan_of(day).ordered(&p), units(0));
         // The scheduler knows the second.
-        let status = run.plan_of(day).sched_input().orders[0].operations[0].material_status;
+        let pools = &run.plan_of(day).sched_input().pools;
         let ready = hour(4 - u32::try_from(day).unwrap(), 9);
-        assert_eq!(status, MaterialStatus::ReadyAt(ready));
+        assert!(
+            pools
+                .iter()
+                .filter(|pool| pool.item_id.0 == p.item_id.0)
+                .flat_map(|pool| &pool.receipts)
+                .any(|r| r.qty == units(4) && r.at == ready)
+        );
     }
     assert_eq!(run.work(&a)[0].1, hour(5, 0));
     // The made units are in processing on day 6.
@@ -254,7 +260,9 @@ fn only_a_job_or_an_ordered_transfer_of_a_random_plant_has_a_receipt_in_the_past
                 let job = row.supply_type == SupplyType::WorkOrder;
                 let waits = row.supply_type == SupplyType::TransferAwaitingDispatch;
                 assert!(
-                    job || waits || row.fixed_receipt_date >= Some(plan.input.snapshot_date),
+                    job || waits
+                        || row.revised_eta_date.or(row.fixed_receipt_date)
+                            >= Some(plan.input.snapshot_date),
                     "plant {seed}: {row:?}"
                 );
                 assert!(row.available_date >= row.fixed_receipt_date);
@@ -359,7 +367,8 @@ fn row_04_a_late_purchase_from_before_the_start_causes_no_second_one() {
             assert_eq!(plan.ordered(&p), units(0), "{name} at {:?}", plan.at);
             // The first date is in the row as soon as another date is expected.
             for row in &plan.input.supplies {
-                let expected = Some(first).filter(|date| Some(*date) < row.fixed_receipt_date);
+                let expected = Some(first)
+                    .filter(|date| Some(*date) < row.revised_eta_date.or(row.fixed_receipt_date));
                 assert_eq!(row.wanted_date, expected, "{name}: {row:?}");
             }
         }
@@ -494,6 +503,7 @@ fn free_units_give_a_job_its_place_in_the_schedule() {
         let supply = PegSupply::Order(SupplyKey::Purchase(PurchaseId(1)));
         world
             .apply_plan(NewPlan {
+                links: sched_core::shared::SupplyLinks::Fixed,
                 lots: vec![job],
                 pegs: vec![peg(need.key, supply, 8)],
                 needs: vec![need],
@@ -581,6 +591,7 @@ fn booked(run: &Run, day: usize) -> BTreeMap<(String, NaiveDate), i64> {
 fn a_job_keeps_the_days_that_mrp_booked_until_they_are_over() {
     let (plant, a) = three_stations();
     let run = plant.run(&Options {
+        work_dates: ReleasedWorkDates::Planned,
         days: 12,
         release_days: 7,
         ..Options::default()
@@ -680,28 +691,33 @@ fn hours_of_past_days_that_are_still_open_have_their_own_place() {
 fn mrp_can_use_the_dates_of_the_last_schedule() {
     let (plant, a) = three_stations();
     let run = plant.run(&Options {
-        days: 6,
+        days: 12,
         release_days: 14,
         work_dates: ReleasedWorkDates::Schedule,
         ..Options::default()
     });
-    // The schedule begins with 6 hours on day 0, then come 30 hours and 5 hours.
+    // The preview reserves day 7 and day 8. The next schedule can start the real job earlier.
     assert_eq!(run.log.created, [(hour(0, 0), JobId(1))]);
     let row = |station: &str, day, hours| ((station.to_owned(), date(day)), hours * HOUR);
     assert_eq!(
         booked(&run, 1),
-        BTreeMap::from([row("M2", 1, 12), row("M3", 1, 5)])
+        BTreeMap::from([
+            row("M1", 7, 6),
+            row("M2", 7, 18),
+            row("M2", 8, 12),
+            row("M3", 8, 5)
+        ])
     );
     let supply = supply_of(&run, 1, &a);
-    assert_eq!(supply.revised_eta_date, Some(date(1)));
+    assert_eq!(supply.revised_eta_date, Some(date(8)));
     // The planned date stays in the row.
     assert_eq!(
         supply.fixed_receipt_date,
         Some(run.plans[0].plan.lots[0].receipt_date)
     );
-    assert_eq!(run.log.finished[0].0, hour(1, 17));
+    assert_eq!(run.log.finished[0].0, hour(2, 17));
     // Finished work uses no hours.
-    assert!(booked(&run, 2).is_empty());
+    assert!(booked(&run, 3).is_empty());
 }
 
 #[test]
@@ -1027,4 +1043,26 @@ fn the_start_splits_master_data_and_the_state_of_the_factory() {
         s.opening_stock[0].expiring.insert(key("lot"), lot);
     });
     refused(&|s| s.demands[1].demand = DemandRef::SalesOrderLineRelease(key("unknown")));
+}
+
+#[test]
+fn a_long_slot_reserves_more_than_the_nominal_hours() {
+    let (mut plant, _) = three_stations();
+    plant
+        .catalog
+        .capacity
+        .as_mut()
+        .unwrap()
+        .routes
+        .values_mut()
+        .next()
+        .unwrap()[0]
+        .setup_s = Decimal::ZERO;
+    let run = plant.run(&Options {
+        days: 12,
+        release_days: 14,
+        work_dates: ReleasedWorkDates::Schedule,
+        ..Options::default()
+    });
+    assert_eq!(booked(&run, 1)[&("M1".into(), date(7))], 6 * HOUR);
 }

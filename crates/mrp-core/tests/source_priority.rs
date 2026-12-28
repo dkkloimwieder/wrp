@@ -1,8 +1,8 @@
 //! Source priority in netting and phantom expansion.
 
 use mrp_core::{
-    ActionTarget, ActionType, DemandRef, ExtKey, LotSizingRule, OrderType, PlanError,
-    PlanningMethod, PlanningResult, PlanningSnapshot, TriggerType,
+    ActionType, DemandRef, ExtKey, LotSizingRule, OrderType, PlanError, PlanningMethod,
+    PlanningResult, PlanningSnapshot, TriggerType,
     fixture::{SnapshotBuilder, day},
     plan,
 };
@@ -319,8 +319,7 @@ fn replan_with_purchases(
 }
 
 #[test]
-fn row_149_immediate_refill_makes_the_later_purchase_redundant_on_both_runs()
--> Result<(), PlanError> {
+fn row_149_the_later_purchase_covers_the_floor_on_both_runs() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 25);
@@ -330,22 +329,11 @@ fn row_149_immediate_refill_makes_the_later_purchase_redundant_on_both_runs()
     s.sources[1].vendor_id = Some(ExtKey("backup".into()));
     s.sources[1].priority = 2;
     s.policies[0].safety_stock_qty = 3.into();
-    let later = ActionTarget::PurchaseOrderLine(s.supplies[0].id.clone());
     let result = plan(&s)?;
-    assert_eq!(result.planned_orders.len(), 1);
-    let refill = &result.planned_orders[0];
-    assert_eq!(refill.trigger_type, TriggerType::SafetyStockRefill);
-    assert_eq!(refill.item_source_id, s.sources[1].id);
-    assert_eq!((refill.quantity, refill.available_date), (3.into(), day(2)));
-
     let second = replan_with_purchases(s, &result)?;
-    assert_eq!(order_summary(&second), []);
     for run in [&result, &second] {
-        let cancels: Vec<_> = run
-            .actions_by_type(ActionType::Cancel)
-            .map(|a| &a.target)
-            .collect();
-        assert_eq!(cancels, [&later]);
+        assert!(run.planned_orders.is_empty());
+        assert_eq!(run.actions_by_type(ActionType::Cancel).count(), 0);
     }
     Ok(())
 }
@@ -619,6 +607,7 @@ fn row_138_poq_keeps_later_needs_through_the_cutoff() -> Result<(), PlanError> {
     b.sale(&item, 1, 9);
     b.sale(&item, 3, 12);
     let mut s = b.build();
+    s.combine_start = mrp_core::CombineStart::FirstNeed;
     s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
     s.policies[0].period_order_days = Some(5);
     s.sources[1].effective_date = Some(day(10));
@@ -672,12 +661,12 @@ fn row_146_shortened_poq_window_falls_back_when_the_resized_lot_misses_a_cutoff(
     let item = b.item("pump");
     let bom = b.bom(&item);
     let make = b.make(&item, &bom, 1);
-    let buy = b.buy(&item, 1);
+    b.buy(&item, 1);
     b.sale(&item, 4, 1);
     let second = b.sale(&item, 6, 2);
     b.sale(&item, 2, 3);
     let mut s = b.build();
-    // The D3 purchase distinguishes a shorter window from surplus used later.
+    // The two sixes cover all demand, leaving no shortage for the D3 source.
     s.policies[0].combine_days = 0;
     s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
     s.policies[0].period_order_days = Some(5);
@@ -696,11 +685,7 @@ fn row_146_shortened_poq_window_falls_back_when_the_resized_lot_misses_a_cutoff(
         .collect();
     assert_eq!(
         lots,
-        [
-            (&make, 6.into(), day(6)),
-            (&make, 6.into(), day(6)),
-            (&buy, 2.into(), day(3)),
-        ]
+        [(&make, 6.into(), day(6)), (&make, 6.into(), day(6)),]
     );
     assert_eq!(
         result
@@ -730,12 +715,12 @@ fn check_first_need_cutoff(third_qty: i32) -> Result<(), PlanError> {
     let item = b.item("pump");
     let bom = b.bom(&item);
     let make = b.make(&item, &bom, 1);
-    let buy = b.buy(&item, 1);
+    b.buy(&item, 1);
     b.sale(&item, 1, 1);
     b.sale(&item, 7, 2);
     b.sale(&item, third_qty, 3);
     let mut s = b.build();
-    // The D3 purchase distinguishes a shorter window from surplus used later.
+    // The two sixes cover all demand, leaving no shortage for the D3 source.
     s.policies[0].combine_days = 0;
     s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
     s.policies[0].period_order_days = Some(5);
@@ -754,31 +739,26 @@ fn check_first_need_cutoff(third_qty: i32) -> Result<(), PlanError> {
         .collect();
     assert_eq!(
         lots,
-        [
-            (&make, 6.into(), day(6)),
-            (&make, 6.into(), day(6)),
-            (&buy, third_qty.into(), day(3)),
-        ]
+        [(&make, 6.into(), day(6)), (&make, 6.into(), day(6)),]
     );
     Ok(())
 }
 
 #[test]
-fn fastest_source_sets_the_cutoff_for_a_late_receipt() -> Result<(), PlanError> {
+fn a_faster_source_does_not_replace_a_late_receipt() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 25);
-    let backup = b.buy(&item, 2);
+    b.buy(&item, 2);
     b.sale(&item, 3, 10);
     let receipt = b.po(&item, 3, 20);
     let mut s = b.build();
     s.sources[1].priority = 2;
 
-    let orders = plan(&s)?.planned_orders;
-    assert_eq!(orders.len(), 1);
-    assert_eq!(orders[0].item_source_id, backup);
-    assert_eq!(orders[0].available_date, day(10));
-
+    let first = plan(&s)?;
+    assert!(first.planned_orders.is_empty());
+    assert_eq!(first.peggings[0].supply, receipt);
+    assert!(first.peggings[0].late);
     s.sources[1].active = false;
     let result = plan(&s)?;
     assert!(result.planned_orders.is_empty());
@@ -788,7 +768,7 @@ fn fastest_source_sets_the_cutoff_for_a_late_receipt() -> Result<(), PlanError> 
 }
 
 #[test]
-fn fastest_source_sets_the_refill_cutoff() -> Result<(), PlanError> {
+fn a_faster_source_does_not_duplicate_a_refill() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 25);
@@ -798,11 +778,7 @@ fn fastest_source_sets_the_refill_cutoff() -> Result<(), PlanError> {
     s.policies[0].safety_stock_qty = 3.into();
     s.sources[1].priority = 2;
 
-    let orders = plan(&s)?.planned_orders;
-    assert_eq!(orders.len(), 1);
-    assert_eq!(orders[0].trigger_type, TriggerType::SafetyStockRefill);
-    assert_eq!(orders[0].quantity, 3.into());
-
+    assert!(plan(&s)?.planned_orders.is_empty());
     // Neither source can be scheduled before day 21 in this initial gap.
     for source in &mut s.sources {
         source.effective_date = Some(day(21));

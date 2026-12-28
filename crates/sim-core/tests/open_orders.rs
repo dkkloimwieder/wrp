@@ -133,12 +133,15 @@ fn untouched(plant: &Plant, node: &PoolNodeKey) -> WorkProgress {
         total_qty: units(5),
     });
     WorkProgress {
+        started: false,
         bom_revision_id: None,
         due_date: None,
         start_qty: units(5),
         from_bom: None,
         operations: operations.collect(),
         parts: parts.collect(),
+        stored: BTreeMap::new(),
+        scheduled: BTreeMap::new(),
     }
 }
 
@@ -332,4 +335,22 @@ fn an_order_with_only_its_units_starts_the_rest_at_the_first_operation() {
         }
         assert!(job.operations.iter().all(|row| row.done_qty.is_zero()));
     }
+}
+
+#[test]
+fn opening_work_keeps_the_published_slot() {
+    let mut orders = Orders::new();
+    orders.progress[1].scheduled.insert(
+        20,
+        sim_core::open_orders::PublishedSlot {
+            start_date: date(1),
+            start: SchedTime(86400),
+            end: SchedTime(90000),
+            days: BTreeMap::from([(date(1), 3600)]),
+        },
+    );
+    let job = orders.pumps();
+    assert_eq!(job.operations[0].scheduled_start_at, None);
+    assert_eq!(job.operations[1].scheduled_end_at, Some(SchedTime(90000)));
+    assert_eq!(job.operations[1].scheduled[&date(1)], 3600);
 }

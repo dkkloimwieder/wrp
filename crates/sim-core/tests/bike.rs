@@ -1,0 +1,265 @@
+//! The bike of the owner in the simulation, with MRP and a schedule on each day.
+//!
+//! The press and the bench are open from 08:00 to 16:00 on every day. A wheel takes one hour and a
+//! bike two hours. Capacity planning in MRP is off.
+
+mod common;
+
+use std::sync::Arc;
+
+use chrono::NaiveDate;
+use common::losses::losing;
+use common::{HOUR, Options, Plant, PlantBuilder, Run, hour, step, units};
+use mrp_core::{ExtKey, PoolNodeKey};
+use rust_decimal::Decimal;
+use sched_core::{RunDuration, SchedOperation, SchedTime};
+use sim_core::SimError;
+use sim_core::assign::{NeedRow, NewPlan};
+use sim_core::engine::{NoObserver, PartUse, Planner, RandomEvents};
+use sim_core::fixture::{need, sale};
+use sim_core::ids::{NeedKey, SaleId};
+use sim_core::planner::NoWatch;
+use sim_core::settings::{Events, ReleasedWorkDates};
+use sim_core::stations::Schedule;
+use sim_core::world::{OpenSale, Opening, World};
+
+type Nodes = [PoolNodeKey; 4];
+
+fn work(station: &str, hours: i64) -> Vec<SchedOperation> {
+    let mut row = step(10, station, 0, 0);
+    row.run_duration = RunDuration::RatePerHour(Decimal::ONE / units(hours));
+    vec![row]
+}
+
+/// A bike has 2 wheels and 1 frame, a wheel has 3 spokes. The sale of 4 bikes is due on day 10.
+fn shop() -> (Plant, Nodes) {
+    let mut b = PlantBuilder::new(200);
+    let nodes = ["bike", "wheel", "frame", "spoke"].map(|name| b.item(name));
+    let [bike, wheel, frame, spoke] = &nodes;
+    for station in ["press", "bench"] {
+        b.station(
+            station,
+            &bike.site_location_id,
+            &[(8 * HOUR, 16 * HOUR)],
+            &[],
+        );
+    }
+    b.make(
+        bike,
+        1,
+        work("bench", 2),
+        &[(wheel, units(2), 0), (frame, units(1), 0)],
+    );
+    b.make(wheel, 1, work("press", 1), &[(spoke, units(3), 0)]);
+    b.catalog.buy(frame, 3);
+    b.catalog.buy(spoke, 2);
+    let mut plant = b.build(Opening {
+        sales: vec![sale("1", bike, 4, 10)],
+        ..Opening::default()
+    });
+    for node in &nodes {
+        plant.make_whole(&node.item_id);
+    }
+    (plant, nodes)
+}
+
+fn run(plant: &Plant, days: u32, events: Option<&RandomEvents>) -> Run {
+    plant.run(&Options {
+        days,
+        events,
+        ..Options::default()
+    })
+}
+
+/// Units of an item that came from a vendor.
+fn bought(run: &Run, node: &PoolNodeKey) -> Decimal {
+    let rows = run.log.arrived.iter().filter(|row| row.3 == *node);
+    rows.map(|row| row.4).sum()
+}
+
+/// Started, good and lost units of all jobs of an item.
+fn made(run: &Run, node: &PoolNodeKey) -> [Decimal; 3] {
+    let mut sum = [Decimal::ZERO; 3];
+    for (_, _, job, good) in run.log.finished.iter().filter(|row| *row.2.node == *node) {
+        for (total, units) in sum.iter_mut().zip([job.start_qty, *good, job.scrapped()]) {
+            *total += units;
+        }
+    }
+    sum
+}
+
+/// Prints every event, for a comparison with the table.
+fn show(run: &Run, nodes: &Nodes) {
+    let text = |at: SchedTime| {
+        format!(
+            "day {} {:02}:{:02}",
+            at.0 / 86_400,
+            at.0 % 86_400 / 3_600,
+            at.0 % 3_600 / 60
+        )
+    };
+    for (at, _, usable, node, units) in &run.log.arrived {
+        println!(
+            "{} arrived {units} {}, usable {}",
+            text(*at),
+            node.item_id.0,
+            text(*usable)
+        );
+    }
+    for node in nodes {
+        for (_, from, to) in run.work(node) {
+            println!("{} to {} work on {}", text(from), text(to), node.item_id.0);
+        }
+    }
+    println!("shipped {:?}", run.shipped(0).map(text));
+}
+
+/// Nothing is left in stock, on order or in work.
+fn check_empty(run: &Run, nodes: &Nodes) {
+    for node in nodes {
+        let balance = run.world.stock().balance(node);
+        assert_eq!(
+            balance.usable() + balance.processing(),
+            Decimal::ZERO,
+            "{node:?}"
+        );
+    }
+    assert!(run.world.purchases().is_empty() && run.world.jobs().is_empty());
+}
+
+#[test]
+fn step_12_the_base_in_twelve_days() {
+    let (plant, nodes) = shop();
+    let run = run(&plant, 12, None);
+    show(&run, &nodes);
+    let [bike, wheel, frame, spoke] = &nodes;
+    assert_eq!(
+        [bought(&run, spoke), bought(&run, frame)],
+        [24, 4].map(units)
+    );
+    assert_eq!(made(&run, wheel), [8, 8, 0].map(units));
+    assert_eq!(made(&run, bike), [4, 4, 0].map(units));
+    assert_eq!(run.shipped(0), Some(hour(10, 0)));
+    check_empty(&run, &nodes);
+}
+
+#[test]
+fn step_13_the_wheel_job_loses_one_wheel() {
+    let (plant, nodes) = shop();
+    let [bike, wheel, frame, spoke] = &nodes;
+    let events = losing(&[(wheel, 1, 0, 1)], &Events::default());
+    let run = run(&plant, 16, Some(&events));
+    show(&run, &nodes);
+    assert_eq!(
+        [bought(&run, spoke), bought(&run, frame)],
+        [27, 4].map(units)
+    );
+    assert_eq!(made(&run, wheel), [9, 8, 1].map(units));
+    assert_eq!(made(&run, bike), [4, 4, 0].map(units));
+    assert!(run.shipped(0).unwrap() > hour(10, 0));
+    check_empty(&run, &nodes);
+}
+
+/// The planner knows only the first sale of the factory. It plans one time, on day 0.
+struct OneSale<P> {
+    planner: P,
+    known: World,
+    new: NeedRow,
+}
+
+impl<P: Planner> Planner for OneSale<P> {
+    fn plan(&mut self, date: NaiveDate, now: SchedTime, _: &World) -> Result<NewPlan, SimError> {
+        let mut plan = self.planner.plan(date, now, &self.known)?;
+        self.known.apply_plan(plan.clone())?;
+        plan.needs.push(self.new.clone());
+        Ok(plan)
+    }
+
+    fn schedule(
+        &mut self,
+        date: NaiveDate,
+        now: SchedTime,
+        _: &World,
+    ) -> Result<Schedule, SimError> {
+        self.planner.schedule(date, now, &self.known)
+    }
+
+    fn knows_sale(&self, sale: &OpenSale, date: NaiveDate) -> bool {
+        sale.durable_key == "sale:known" && self.planner.knows_sale(sale, date)
+    }
+
+    fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
+        self.planner.part_use(source, path)
+    }
+}
+
+#[test]
+fn step_17_a_new_sale_takes_only_free_units() {
+    let (mut plant, [bike, ..]) = shop();
+    plant.opening.stock = vec![(bike.clone(), units(9))];
+    plant.opening.sales = vec![sale("new", &bike, 4, 8)];
+    let once = Options {
+        days: 12,
+        replan_days: 12,
+        ..Options::default()
+    };
+    // a) The sale is known only on its day.
+    let mut prepared = plant.prepare(&once);
+    prepared.known_days = Some(0);
+    let run = plant.run_prepared(&prepared, &once);
+    assert_eq!(run.shipped(0), Some(hour(8, 0)));
+
+    // b) A known sale on day 9 takes 6 units, so only 3 are free.
+    plant.opening.sales = vec![sale("known", &bike, 6, 9)];
+    let prepared = plant.prepare(&once);
+    let mut planner = OneSale {
+        planner: prepared.planner(NoWatch),
+        known: plant.world(),
+        new: need(NeedKey::Sale(SaleId(1), 0), 2, &bike, 4),
+    };
+    let new = sale("new", &bike, 4, 8);
+    plant.opening.sales.push(new);
+    let world = plant
+        .run_with(&once, &mut planner, &mut NoObserver)
+        .unwrap();
+    let shipped: Vec<_> = world.sales().iter().map(|row| row.shipped_at).collect();
+    assert_eq!(shipped, [Some(hour(9, 0)), None]);
+}
+
+#[test]
+fn step_20_the_press_can_start_a_job_without_a_date_for_its_second_part() {
+    let mut builder = PlantBuilder::new(30);
+    let [a, b, part] = ["A", "B", "part"].map(|name| builder.item(name));
+    builder.station("press", &a.site_location_id, &[(8 * HOUR, 16 * HOUR)], &[]);
+    let press = step(10, "press", 0, 14400);
+    builder.make(
+        &a,
+        1,
+        vec![press.clone(), step(20, "press", 0, 3600)],
+        &[(&part, units(1), 1)],
+    );
+    builder.make(&b, 1, vec![press], &[]);
+    builder.station(
+        "closed",
+        &a.site_location_id,
+        &[(8 * HOUR, 16 * HOUR)],
+        &[0, 1, 2, 3, 4],
+    );
+    builder.make(&part, 1, work("closed", 1), &[]);
+    let plant = builder.build(Opening {
+        sales: vec![sale("A", &a, 1, 1), sale("B", &b, 1, 2)],
+        ..Opening::default()
+    });
+    let options = Options {
+        days: 2,
+        release_days: 7,
+        work_dates: ReleasedWorkDates::Schedule,
+        max_days_early: -1,
+        ..Options::default()
+    };
+    let mut prepared = plant.prepare(&options);
+    prepared.policy.display_horizon_days = 3;
+    let run = plant.run_prepared(&prepared, &options);
+    assert_eq!(run.work(&a), [(0, hour(0, 8), hour(0, 12))]);
+    assert_eq!(run.work(&b), [(0, hour(0, 12), hour(0, 16))]);
+}

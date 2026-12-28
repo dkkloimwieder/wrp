@@ -327,9 +327,6 @@ impl Waits {
         }
     }
 
-    /// Keeps the time of the plan before for a lot that becomes real ahead of its schedule.
-    ///
-    /// The rule is the one of [Self::scheduled].
     pub(crate) fn keep_time(&mut self, lot: PlannedOrderId, node: &Arc<PoolNodeKey>) {
         if let Some(at) = self.overdue.get_mut(node).and_then(Vec::pop) {
             self.allowed.insert(lot, (node.clone(), at));

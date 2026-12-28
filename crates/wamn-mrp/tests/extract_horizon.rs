@@ -898,7 +898,8 @@ async fn the_group_includes_sales_across_the_display_boundary(pool: PgPool) -> T
     f.sales_line(so, 1, item, 1, 0, 7).await?;
     f.sales_line(so, 2, item, 2, 0, 9).await?;
     let result = compare_plans(&pool, 9).await?;
-    assert_eq!(result.planned_orders.len(), 1);
-    assert_eq!(result.planned_orders[0].quantity, 3.into());
+    assert_eq!(result.planned_orders.len(), 2);
+    assert_eq!(result.planned_orders[0].quantity, 1.into());
+    assert_eq!(result.planned_orders[1].quantity, 2.into());
     Ok(())
 }

@@ -10,13 +10,42 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    DemandRef, EnabledSupply, ExtKey, OrderType, PlanHistory, PoolNodeKey, SupplyRef, SupplyType,
-};
+use crate::{DemandRef, EnabledSupply, ExtKey, OrderType, PoolNodeKey, SupplyRef, SupplyType};
+
+/// Calendar anchor of a group of shortages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CombineStart {
+    /// Count from the first uncovered need.
+    #[serde(alias = "FirstNeed")]
+    FirstNeed,
+    /// Count from Monday 1970-01-05.
+    #[default]
+    #[serde(alias = "Fixed")]
+    Fixed,
+}
+
+/// Dates fixed when a planned lot becomes real.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MrpDates {
+    /// Empty shop release.
+    pub start: NaiveDate,
+    /// First need.
+    pub due: NaiveDate,
+}
 
 /// All data needed to replay one planning run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanningSnapshot {
+    /// Keep positive component needs that round to zero.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub round_up_small_needs: bool,
+    /// Calendar days to look ahead for open orders.
+    #[serde(default)]
+    pub open_order_tolerance_days: Option<u32>,
+    /// Start of each grouping window.
+    #[serde(default)]
+    pub combine_start: CombineStart,
     /// Maximum planned orders plus requirements, including phantom parents and children.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_plan_rows: Option<i64>,
@@ -59,13 +88,6 @@ pub struct PlanningSnapshot {
     /// one whose future lines were omitted. Older snapshots make no such claim.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub retained_orders: BTreeSet<EnabledSupply>,
-    /// Values of earlier plans, only from the simulation.
-    ///
-    /// `None` for a snapshot of the database. An empty history is not the same,
-    /// because it asks for the [origin of each lot](crate::CompactPlanningResult::lot_origin).
-    /// With a history, a part need that rounds to zero is 0.000001 and not an error.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub history: Option<PlanHistory>,
 }
 
 impl PlanningSnapshot {
@@ -432,6 +454,9 @@ pub struct BlockedInventory {
 /// depend on inputs through [DemandOccurrence::enables_supply].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupplyOccurrence {
+    /// Original MRP dates, if this order came from a dated plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrp_dates: Option<MrpDates>,
     /// Business key for ordering ties. Equal or empty keys fall back to the reference.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub durable_key: String,
@@ -464,12 +489,6 @@ pub struct SupplyOccurrence {
     /// the need for which somebody placed it, and MRP plans no second order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wanted_date: Option<NaiveDate>,
-    /// Date on which a late order could be usable without the hours of other work.
-    ///
-    /// Set it only for an order that a plan made for the safety stock. Such an order counts
-    /// for the stock from this date on, so MRP plans no second one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refill_date: Option<NaiveDate>,
     /// Revised receipt estimate, if supplied for an overdue order.
     pub revised_eta_date: Option<NaiveDate>,
     /// Nominal usable date after processing, including a firm planned order's frozen floor.
@@ -499,6 +518,10 @@ pub struct SupplyOccurrence {
 }
 
 impl SupplyOccurrence {
+    pub(crate) fn material_due(&self) -> Option<NaiveDate> {
+        self.mrp_dates.map(|d| d.due).or(self.available_date)
+    }
+
     /// Identifies the order whose material or dispatch requirements enable this receipt.
     pub fn dependent_order(&self) -> Option<EnabledSupply> {
         match self.supply_type {

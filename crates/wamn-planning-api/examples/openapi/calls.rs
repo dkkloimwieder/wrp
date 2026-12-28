@@ -119,6 +119,7 @@ fn runs(paths: &mut Value) {
     options["material_mode"] =
         json!({"type":["string","null"],"enum":["on","off",null],"default":"on"});
     options["material_scope"] = json!({"type":["string","null"],"enum":["operation","order",null],"default":"operation","description":"Each operation waits for its own parts. With order, an unstarted job waits for all parts before it starts. Order requires material_mode on."});
+    options["supply_links"] = json!({"type":"string","enum":["shared","fixed"],"description":"Defaults to the system setting."});
     options["max_days_early"] = json!({"type":["integer","null"],"minimum":-1,"maximum":2147483647,"default":0,"description":"Allow planned and firm planned orders to start this many calendar days before the MRP release date. Use -1 to remove the limit. Any value other than zero requires material_mode on.","examples":[0,2,-1]});
     options["priority_policy"] = json!({"type":["string","null"],"enum":["due_date","priority_due_date","critical_ratio","latest_start","setup_aware_due_date",null],"default":"due_date","description":"Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Days that pass do not change its order. Finite capacity does not support setup_aware_due_date."});
     options["lookahead_s"] = json!({"type":["integer","null"],"minimum":0,"maximum":2147483647,"description":"Supply seconds only for setup_aware_due_date. That policy requires this value."});
@@ -135,6 +136,7 @@ fn runs(paths: &mut Value) {
                 "exceptions",
                 "orders",
                 "transfers",
+                "firmed_orders",
                 "late_transfers",
             ],
         )),
@@ -362,7 +364,8 @@ fn orders(paths: &mut Value, schemas: &mut Value, columns: &TableColumns) {
     let mut firm = schemas["mrp_firm_planned_order"]["properties"].clone();
     if let Some(fields) = firm.as_object_mut() {
         // Only the table has the dates that a clear fills.
-        fields.retain(|name, _| !["first_need_date", "refill_date"].contains(&&**name));
+        fields.remove("first_need_date");
+        fields.remove("refill_date");
     }
     firm["origin_snapshot_at"] = json!({"type":["string","null"],"format":"date-time"});
     firm["created"] = json!({"type":"boolean","description":"True if this call firmed the planned order. This includes an order that was cancelled before."});
@@ -1211,6 +1214,12 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
         "plan_capacity":{"type":"boolean"},
         "capacity_limit_pct":{"type":["number","string"],"minimum":1,"maximum":100,"description":"Percentage from 1 to 100 inclusive, as a number or decimal string."}
     });
+    let mut capacity = capacity;
+    capacity["firm_window_days"] = json!({"type":["integer","null"],"minimum":0,"maximum":i32::MAX,"description":"Firm work starting in this many calendar days. Zero means today. Null means all scheduled work."});
+    capacity["open_order_tolerance_days"] = json!({"type":["integer","null"],"minimum":0,"maximum":i32::MAX,"description":"Count open orders up to this many days late. Zero means on time. Null counts every order from the first day."});
+    capacity["capacity_period_days"] = json!({"type":"integer","enum":[1,7]});
+    capacity["combine_start"] = json!({"type":"string","enum":["first_need","fixed"]});
+    capacity["supply_links"] = json!({"type":"string","enum":["shared","fixed"]});
     let mut saved = capacity.clone();
     saved["capacity_buffer_days"] = json!({"type":"integer","minimum":0,"maximum":i32::MAX});
     saved["capacity_limit_pct"] = json!({"type":"string","description":"Decimal percentage without trailing fractional zeros."});

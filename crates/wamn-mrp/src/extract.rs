@@ -7,11 +7,12 @@ mod catalog;
 pub use catalog::{Catalog, CatalogFault, CatalogFaults, catalog_faults};
 mod duration;
 mod firm_planned_orders;
-mod first_needs;
 mod forecasts;
 mod horizon;
 mod master;
+mod published;
 pub use master::cost::{cost_input, cost_snapshot};
+pub use published::{PublishedOperation, PublishedWork};
 mod orders;
 mod stock;
 mod transfers;
@@ -149,6 +150,9 @@ pub struct Extracted {
 pub(crate) struct UsedSettings {
     pub(crate) plan_capacity: bool,
     pub(crate) combine_days: Option<u32>,
+    pub(crate) tolerance: Option<i32>,
+    pub(crate) period: i32,
+    pub(crate) start: &'static str,
 }
 
 pub(crate) fn key(id: Uuid) -> ExtKey {
@@ -165,6 +169,8 @@ pub(crate) fn node(item: Uuid, site: Uuid, pool: Uuid) -> PoolNodeKey {
 
 // Collect orders separately while their calendars and policies borrow the snapshot.
 struct Occurrences<'a> {
+    schedule: published::Schedule,
+    all_inputs: bool,
     snapshot: &'a PlanningSnapshot,
     calendars: schedule::CalendarIndex<'a>,
     processing: BTreeMap<(&'a ExtKey, &'a ExtKey), u32>,
@@ -174,9 +180,15 @@ struct Occurrences<'a> {
 }
 
 impl<'a> Occurrences<'a> {
-    fn new(snapshot: &'a PlanningSnapshot) -> Result<Self, Error> {
+    fn new(
+        snapshot: &'a PlanningSnapshot,
+        schedule: published::Schedule,
+        all_inputs: bool,
+    ) -> Result<Self, Error> {
         Ok(Self {
             snapshot,
+            schedule,
+            all_inputs,
             calendars: schedule::CalendarIndex::new(snapshot).map_err(error::receipt_schedule)?,
             processing: snapshot
                 .policies
@@ -215,6 +227,7 @@ impl<'a> Occurrences<'a> {
             .transpose()
             .map_err(error::receipt_schedule)?;
         Ok(SupplyOccurrence {
+            mrp_dates: None,
             durable_key,
             supply_type,
             id: key(id),
@@ -226,7 +239,6 @@ impl<'a> Occurrences<'a> {
             started: false,
             fixed_receipt_date,
             wanted_date: None,
-            refill_date: None,
             revised_eta_date: None,
             available_date,
             start_date: None,
@@ -242,7 +254,9 @@ impl<'a> Occurrences<'a> {
     }
 
     fn push_demand(&mut self, demand: DemandOccurrence) {
-        if demand.need_date <= self.snapshot.calc_horizon_date {
+        if demand.need_date <= self.snapshot.calc_horizon_date
+            || (self.all_inputs && demand.enables_supply.is_some())
+        {
             self.demands.push(demand);
         } else {
             self.future_demands.push(demand);
@@ -289,7 +303,7 @@ pub async fn extract_on(
     db: &mut PgConnection,
     options: &ExtractOptions,
 ) -> Result<Extracted, Error> {
-    Ok(read_inputs(db, options, &mut None, None).await?.0)
+    Ok(read_inputs(db, options, &mut None, None, None).await?.0)
 }
 
 /// Opens a read-only, repeatable-read transaction for the inputs of a plan.
@@ -319,16 +333,81 @@ pub(crate) async fn extract_snapshot(
     used: &mut Option<UsedSettings>,
 ) -> Result<(Extracted, Option<String>), Error> {
     let mut tx = begin_read(pool).await?;
-    let result = read_inputs(&mut tx, options, used, None).await?;
+    let result = read_inputs(&mut tx, options, used, None, None).await?;
     tx.commit().await?;
     Ok(result)
 }
 
+/// Hours behind the MRP dates of a simulation start.
+#[derive(Debug, Default)]
+pub struct OpeningHours {
+    /// Slots in the last published schedule.
+    pub published: PublishedWork,
+    /// Valid fallback days by job and BOM operation.
+    pub stored: BTreeMap<ExtKey, BTreeMap<ExtKey, mrp_core::StoredOperation>>,
+}
+
+struct WorkHours<'a> {
+    schedule: &'a published::Schedule,
+    stored: Option<&'a mut BTreeMap<ExtKey, BTreeMap<ExtKey, mrp_core::StoredOperation>>>,
+}
+
+/// Reads a simulation start with the bookings behind the MRP dates.
+///
+/// # Errors
+///
+/// Returns the same errors as [extract_on].
+pub async fn extract_with_work(
+    db: &mut PgConnection,
+    options: &ExtractOptions,
+) -> Result<(Extracted, OpeningHours), Error> {
+    let mut work = OpeningHours::default();
+    let (data, _) = read_inputs(db, options, &mut None, None, Some(&mut work)).await?;
+    Ok((data, work))
+}
+
+/// Reads live material for a schedule without estimating new production.
+///
+/// # Errors
+/// Returns catalog, order, inventory and database errors from extraction.
+pub async fn schedule_material(
+    db: &mut PgConnection,
+    options: &ExtractOptions,
+    scheduled: &BTreeSet<Uuid>,
+    ejected: &BTreeSet<Uuid>,
+) -> Result<PlanningSnapshot, Error> {
+    let mut options = options.clone();
+    options.plan_capacity = Some(false);
+    Ok(read_rows(
+        db,
+        &options,
+        &mut None,
+        None,
+        None,
+        Some((scheduled, ejected)),
+    )
+    .await?
+    .0
+    .snapshot)
+}
+
 async fn read_inputs(
+    db: &mut PgConnection,
+    options: &ExtractOptions,
+    used: &mut Option<UsedSettings>,
+    editing: Option<&mut catalog::Faults>,
+    work: Option<&mut OpeningHours>,
+) -> Result<(Extracted, Option<String>), Error> {
+    read_rows(db, options, used, editing, work, None).await
+}
+
+async fn read_rows(
     db: &mut sqlx::PgConnection,
     options: &ExtractOptions,
     used: &mut Option<UsedSettings>,
     mut editing: Option<&mut catalog::Faults>,
+    mut work: Option<&mut OpeningHours>,
+    scheduled: Option<(&BTreeSet<Uuid>, &BTreeSet<Uuid>)>,
 ) -> Result<(Extracted, Option<String>), Error> {
     if let Some(limit) = options.capacity_limit_pct
         && !(Decimal::ONE..=Decimal::ONE_HUNDRED).contains(&limit)
@@ -344,10 +423,14 @@ async fn read_inputs(
         buffer_days,
         max_plan_rows,
         combine_days,
-    ) = sqlx::query_as::<_, (i64, Uuid, String, Option<String>, i32, Option<i64>, Option<i32>)>(
+        tolerance,
+        period,
+        start,
+    ) = sqlx::query_as::<_, (i64, Uuid, String, Option<String>, i32, Option<i64>, Option<i32>, Option<i32>, i32, String)>(
         "SELECT c.last_firming_seq, p.id, s.timezone,
                 CASE WHEN coalesce($1, s.plan_capacity) THEN trim_scale(s.capacity_limit_pct)::text END,
-                s.capacity_buffer_days, s.max_plan_rows, s.combine_days
+                s.capacity_buffer_days, s.max_plan_rows, s.combine_days,
+                s.open_order_tolerance_days, s.capacity_period_days, s.combine_start
          FROM mrp_planning_control c JOIN system_setting s USING (singleton_key)
          CROSS JOIN demand_pool p
          WHERE c.singleton_key AND p.is_default
@@ -368,7 +451,15 @@ async fn read_inputs(
             .map(|days| master::days("combine_days", days))
             .transpose()?,
     };
+    let (start, combine_start) = match start.as_str() {
+        "fixed" => ("fixed", mrp_core::CombineStart::Fixed),
+        "first_need" => ("first_need", mrp_core::CombineStart::FirstNeed),
+        _ => return Err(error::unknown("combine_start", start)),
+    };
     *used = Some(UsedSettings {
+        tolerance,
+        period,
+        start,
         plan_capacity,
         combine_days,
     });
@@ -389,6 +480,11 @@ async fn read_inputs(
         .checked_add_days(Days::new(options.display_horizon_days.into()))
         .ok_or_else(error::horizon)?;
     let mut snapshot = PlanningSnapshot {
+        combine_start,
+        round_up_small_needs: false,
+        open_order_tolerance_days: tolerance
+            .map(|n| master::days("open_order_tolerance_days", n))
+            .transpose()?,
         max_plan_rows,
         capacity: None,
         snapshot_date,
@@ -410,7 +506,6 @@ async fn read_inputs(
         demands: Vec::new(),
         hard_allocations: Vec::new(),
         retained_orders: Default::default(),
-        history: None,
     };
     let catalog_only = editing.is_some();
     let revisions =
@@ -430,6 +525,13 @@ async fn read_inputs(
     let operations = master::operations(db, revisions).await?;
     let mut replenishing = BTreeSet::new();
     let mut missing_orders = 0;
+    let schedule = published::load(
+        db,
+        options,
+        &timezone,
+        work.as_deref_mut().map(|w| &mut w.published),
+    )
+    .await?;
     if plan_capacity {
         replenishing = capacity::replenishing_revisions(&snapshot);
         let centers = operations
@@ -443,8 +545,13 @@ async fn read_inputs(
             snapshot.calc_horizon_date,
             centers,
             &mut warnings,
+            WorkHours {
+                schedule: &schedule,
+                stored: work.map(|w| &mut w.stored),
+            },
         )
         .await?;
+        input.period_days = master::days("capacity_period_days", period)?;
         input.capacity_buffer_days = match options.capacity_buffer_days {
             Some(days) => days,
             None => u32::try_from(buffer_days)
@@ -453,7 +560,9 @@ async fn read_inputs(
         snapshot.capacity = Some(input);
         missing_orders = missing;
     }
-    master::load_durations(db, operations, &replenishing, &mut snapshot).await?;
+    if scheduled.is_none() {
+        master::load_durations(db, operations, &replenishing, &mut snapshot).await?;
+    }
     if let Some(input) = &snapshot.capacity {
         capacity::check(&replenishing, input, missing_orders, &mut warnings)?;
     }
@@ -468,18 +577,17 @@ async fn read_inputs(
     } else {
         stock::load(db, options.snapshot_at, &timezone, snapshot_date).await?
     };
-    let mut rows = Occurrences::new(&data.snapshot)?;
+    let mut rows = Occurrences::new(&data.snapshot, schedule, scheduled.is_some())?;
     let (mut pending_inputs, mut releases) = (Vec::new(), orders::Releases::default());
     if let Some(sales) = &options.rows.sales {
         for sale in sales.iter() {
             rows.push_demand(orders::given_sale(sale, common_pool));
         }
     } else {
-        pending_inputs = work_orders::load(db, &timezone, &mut rows).await?;
+        pending_inputs = work_orders::load(db, &timezone, &mut rows, scheduled).await?;
         releases = orders::load(db, &timezone, options, &mut rows, &mut data.warnings).await?;
         transfers::load(db, &timezone, &mut rows, &mut data.warnings).await?;
         firm_planned_orders::load(db, &mut rows).await?;
-        first_needs::load(db, &mut rows).await?;
     }
     let Occurrences {
         supplies,

@@ -140,6 +140,9 @@ pub struct SchedExceptionMessage {
 /// Canonical scheduling output ordered by the business keys of section 3.4.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchedulingResult {
+    /// Shared sales that took their units, by line, release and time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sale_times: Vec<(usize, usize, SchedTime)>,
     /// One outcome per operation.
     pub operations: Vec<ScheduledOperation>,
     /// One outcome per transfer, ordered by durable key.

@@ -1928,9 +1928,25 @@
             "format": "uuid",
             "type": "string"
           },
+          "mrp_due_date": {
+            "description": "Date of the need covered by the order. A later finish does not change this date.",
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "mrp_run_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "mrp_start_date": {
+            "description": "Original start date in MRP. The schedule can move the actual start.",
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "order_type": {
             "enum": [
@@ -2017,7 +2033,9 @@
           "intercompany",
           "item_id",
           "item_source_id",
+          "mrp_due_date",
           "mrp_run_id",
+          "mrp_start_date",
           "order_type",
           "past_due",
           "projected_available_date",
@@ -5823,6 +5841,17 @@
                     "null"
                   ]
                 },
+                "capacity_period_days": {
+                  "enum": [
+                    1,
+                    7,
+                    null
+                  ],
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
                 "combine_days": {
                   "description": "Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. Omit or send null for the system setting.",
                   "maximum": 2147483647,
@@ -5830,6 +5859,17 @@
                   "pattern": "^item$",
                   "type": [
                     "integer",
+                    "string",
+                    "null"
+                  ]
+                },
+                "combine_start": {
+                  "enum": [
+                    "fixed",
+                    "first_need",
+                    null
+                  ],
+                  "type": [
                     "string",
                     "null"
                   ]
@@ -6530,6 +6570,15 @@
                   "minLength": 1,
                   "type": "string"
                 },
+                "open_order_tolerance_days": {
+                  "description": "Count open orders up to this many days late. Zero means on time. Null counts every order from the first day. Omit to use the system setting.",
+                  "maximum": 2147483647,
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
                 "plan_capacity": {
                   "description": "Whether MRP plans with capacity. Omit or send null for the system setting.",
                   "type": [
@@ -6552,7 +6601,7 @@
                   ]
                 },
                 "release_days": {
-                  "description": "Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                  "description": "Calendar days of the release window. A planned work order with a scheduled start in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
                   "maximum": 2147483647,
                   "minimum": 0,
                   "type": [
@@ -6561,7 +6610,7 @@
                   ]
                 },
                 "released_work_dates": {
-                  "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default planned.",
+                  "description": "MRP uses the dates and hours at release (planned) or from the last schedule (schedule, the default). With schedule, the published start stays visible. The finish is no earlier than today. MRP books overdue open hours today and counts only the remaining part of a running slot.",
                   "enum": [
                     "planned",
                     "schedule",
@@ -6589,6 +6638,14 @@
                     "integer",
                     "null"
                   ]
+                },
+                "supply_links": {
+                  "default": "shared",
+                  "enum": [
+                    "shared",
+                    "fixed"
+                  ],
+                  "type": "string"
                 },
                 "vendor_choice": {
                   "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
@@ -7915,6 +7972,17 @@
                     "null"
                   ]
                 },
+                "capacity_period_days": {
+                  "enum": [
+                    1,
+                    7,
+                    null
+                  ],
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
                 "combine_days": {
                   "description": "Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. Omit or send null for the system setting.",
                   "maximum": 2147483647,
@@ -7922,6 +7990,17 @@
                   "pattern": "^item$",
                   "type": [
                     "integer",
+                    "string",
+                    "null"
+                  ]
+                },
+                "combine_start": {
+                  "enum": [
+                    "fixed",
+                    "first_need",
+                    null
+                  ],
+                  "type": [
                     "string",
                     "null"
                   ]
@@ -8622,6 +8701,15 @@
                   "minLength": 1,
                   "type": "string"
                 },
+                "open_order_tolerance_days": {
+                  "description": "Count open orders up to this many days late. Zero means on time. Null counts every order from the first day. Omit to use the system setting.",
+                  "maximum": 2147483647,
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
                 "plan_capacity": {
                   "description": "Whether MRP plans with capacity. Omit or send null for the system setting.",
                   "type": [
@@ -8644,7 +8732,7 @@
                   ]
                 },
                 "release_days": {
-                  "description": "Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                  "description": "Calendar days of the release window. A planned work order with a scheduled start in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
                   "maximum": 2147483647,
                   "minimum": 0,
                   "type": [
@@ -8653,7 +8741,7 @@
                   ]
                 },
                 "released_work_dates": {
-                  "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default planned.",
+                  "description": "MRP uses the dates and hours at release (planned) or from the last schedule (schedule, the default). With schedule, the published start stays visible. The finish is no earlier than today. MRP books overdue open hours today and counts only the remaining part of a running slot.",
                   "enum": [
                     "planned",
                     "schedule",
@@ -8681,6 +8769,14 @@
                     "integer",
                     "null"
                   ]
+                },
+                "supply_links": {
+                  "default": "shared",
+                  "enum": [
+                    "shared",
+                    "fixed"
+                  ],
+                  "type": "string"
                 },
                 "vendor_choice": {
                   "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
@@ -14588,6 +14684,22 @@
             "format": "uuid",
             "type": "string"
           },
+          "mrp_due_date": {
+            "description": "Date of the need covered by the order. A later finish does not change this date.",
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mrp_start_date": {
+            "description": "Original start date in MRP. The schedule can move the actual start.",
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "order_type": {
             "enum": [
               "purchase",
@@ -14667,6 +14779,8 @@
           "intercompany",
           "item_id",
           "item_source_id",
+          "mrp_due_date",
+          "mrp_start_date",
           "order_type",
           "origin_planned_order_id",
           "origin_run_id",
@@ -14890,9 +15004,25 @@
             "format": "uuid",
             "type": "string"
           },
+          "mrp_due_date": {
+            "description": "Date of the need covered by the order. A later finish does not change this date.",
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "mrp_run_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "mrp_start_date": {
+            "description": "Original start date in MRP. The schedule can move the actual start.",
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "order_type": {
             "enum": [
@@ -14971,7 +15101,9 @@
           "intercompany",
           "item_id",
           "item_source_id",
+          "mrp_due_date",
           "mrp_run_id",
+          "mrp_start_date",
           "order_type",
           "past_due",
           "projected_available_date",
@@ -15228,9 +15360,26 @@
             "format": "date",
             "type": "string"
           },
+          "capacity_period_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "combine_days": {
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "combine_start": {
+            "enum": [
+              "first_need",
+              "fixed",
+              null
+            ],
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -15259,6 +15408,12 @@
           "id": {
             "format": "uuid",
             "type": "string"
+          },
+          "open_order_tolerance_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "plan_capacity": {
             "type": "boolean"
@@ -15295,13 +15450,16 @@
           "admission_seq",
           "base_firming_seq",
           "calc_horizon_date",
+          "capacity_period_days",
           "combine_days",
+          "combine_start",
           "completed_at",
           "display_horizon_days",
           "engine_version",
           "error_message",
           "forecast_scenario",
           "id",
+          "open_order_tolerance_days",
           "plan_capacity",
           "simulation",
           "snapshot_at",
@@ -17367,6 +17525,13 @@
           "line_number": {
             "type": "integer"
           },
+          "remaining_qty": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "run_s": {
             "type": "integer"
           },
@@ -17421,6 +17586,7 @@
           "id",
           "late_s",
           "line_number",
+          "remaining_qty",
           "run_s",
           "sched_order_id",
           "sched_run_id",
@@ -17818,6 +17984,18 @@
           "fail_fast": {
             "type": "boolean"
           },
+          "firm_window_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "firmed_orders": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "horizon_end_at": {
             "format": "date-time",
             "type": "string"
@@ -17910,6 +18088,13 @@
           "status": {
             "type": "string"
           },
+          "supply_links": {
+            "enum": [
+              "shared",
+              "fixed"
+            ],
+            "type": "string"
+          },
           "transfer_holders": {
             "description": "Number of transfers with a value above zero. Null without an explanation.",
             "type": [
@@ -17934,6 +18119,8 @@
           "error_message",
           "explained",
           "fail_fast",
+          "firm_window_days",
+          "firmed_orders",
           "horizon_end_at",
           "id",
           "lookahead_s",
@@ -17952,6 +18139,7 @@
           "snapshot_uri",
           "started_at",
           "status",
+          "supply_links",
           "transfer_holders",
           "work_center_holders"
         ],
@@ -18010,6 +18198,12 @@
               "null"
             ]
           },
+          "made": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "need_date": {
             "description": "Need date of the supply that decides the end. Releases have their own dates.",
             "format": "date",
@@ -18054,6 +18248,12 @@
             ],
             "type": "string"
           },
+          "transferred": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "usable_at": {
             "description": "When the last direct production ends or the last transfer is usable, as in the summary. Null without a date.",
             "format": "date-time",
@@ -18072,6 +18272,7 @@
           "last_transfer_id",
           "late_days",
           "late_s",
+          "made",
           "need_date",
           "reason",
           "sales_order_id",
@@ -18079,6 +18280,7 @@
           "sched_run_id",
           "site_location_id",
           "status",
+          "transferred",
           "usable_at"
         ],
         "type": "object"
@@ -19293,7 +19495,23 @@
             "description": "Decimal without trailing fractional zeros.",
             "type": "string"
           },
+          "capacity_period_days": {
+            "type": "integer"
+          },
           "combine_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "combine_start": {
+            "enum": [
+              "first_need",
+              "fixed"
+            ],
+            "type": "string"
+          },
+          "firm_window_days": {
             "type": [
               "integer",
               "null"
@@ -19309,11 +19527,24 @@
               "null"
             ]
           },
+          "open_order_tolerance_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "plan_capacity": {
             "type": "boolean"
           },
           "singleton_key": {
             "type": "boolean"
+          },
+          "supply_links": {
+            "enum": [
+              "shared",
+              "fixed"
+            ],
+            "type": "string"
           },
           "timezone": {
             "type": "string"
@@ -19322,11 +19553,16 @@
         "required": [
           "capacity_buffer_days",
           "capacity_limit_pct",
+          "capacity_period_days",
           "combine_days",
+          "combine_start",
+          "firm_window_days",
           "holding_cost_pct",
           "max_plan_rows",
+          "open_order_tolerance_days",
           "plan_capacity",
           "singleton_key",
+          "supply_links",
           "timezone"
         ],
         "type": "object"
@@ -24770,6 +25006,8 @@
           "name"
         ],
         "system_setting": [
+          "combine_start",
+          "supply_links",
           "timezone"
         ],
         "transfer_order_line_status": [
@@ -28450,6 +28688,7 @@
           "demand_work_order.number"
         ],
         "mrp_run": [
+          "combine_start",
           "engine_version",
           "error_message",
           "forecast_scenario",
@@ -28678,6 +28917,24 @@
                           },
                           "item_source_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_due_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_due_date_from": {
+                            "type": "string"
+                          },
+                          "mrp_due_date_to": {
+                            "type": "string"
+                          },
+                          "mrp_start_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_start_date_from": {
+                            "type": "string"
+                          },
+                          "mrp_start_date_to": {
+                            "type": "string"
                           },
                           "order_type": {
                             "$ref": "#/components/schemas/OrderStringFilter"
@@ -29147,6 +29404,24 @@
                           },
                           "item_source_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_due_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_due_date_from": {
+                            "type": "string"
+                          },
+                          "mrp_due_date_to": {
+                            "type": "string"
+                          },
+                          "mrp_start_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_start_date_from": {
+                            "type": "string"
+                          },
+                          "mrp_start_date_to": {
+                            "type": "string"
                           },
                           "order_type": {
                             "$ref": "#/components/schemas/OrderStringFilter"
@@ -29688,8 +29963,26 @@
                           "item_source_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
+                          "mrp_due_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_due_date_from": {
+                            "type": "string"
+                          },
+                          "mrp_due_date_to": {
+                            "type": "string"
+                          },
                           "mrp_run_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_start_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_start_date_from": {
+                            "type": "string"
+                          },
+                          "mrp_start_date_to": {
+                            "type": "string"
                           },
                           "order_type": {
                             "$ref": "#/components/schemas/OrderStringFilter"
@@ -30083,6 +30376,22 @@
                       "format": "uuid",
                       "type": "string"
                     },
+                    "mrp_due_date": {
+                      "description": "Date of the need covered by the order. A later finish does not change this date.",
+                      "format": "date",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "mrp_start_date": {
+                      "description": "Original start date in MRP. The schedule can move the actual start.",
+                      "format": "date",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
                     "order_type": {
                       "enum": [
                         "purchase",
@@ -30162,6 +30471,8 @@
                     "intercompany",
                     "item_id",
                     "item_source_id",
+                    "mrp_due_date",
+                    "mrp_start_date",
                     "order_type",
                     "origin_planned_order_id",
                     "origin_run_id",
@@ -30969,6 +31280,7 @@
           "demand_work_order.number"
         ],
         "mrp_run": [
+          "combine_start",
           "engine_version",
           "error_message",
           "forecast_scenario",
@@ -32736,7 +33048,8 @@
           "planning_timezone",
           "priority_policy",
           "snapshot_uri",
-          "status"
+          "status",
+          "supply_links"
         ],
         "sched_sale": [
           "reason",
@@ -33324,6 +33637,14 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "supply_links": {
+                    "description": "Defaults to the system setting.",
+                    "enum": [
+                      "shared",
+                      "fixed"
+                    ],
+                    "type": "string"
                   }
                 },
                 "required": [],
@@ -33353,6 +33674,9 @@
                         "exceptions": {
                           "type": "integer"
                         },
+                        "firmed_orders": {
+                          "type": "integer"
+                        },
                         "late_transfers": {
                           "type": "integer"
                         },
@@ -33372,6 +33696,7 @@
                       "required": [
                         "bookings",
                         "exceptions",
+                        "firmed_orders",
                         "late_transfers",
                         "load_rows",
                         "operations",
@@ -34381,7 +34706,8 @@
           "planning_timezone",
           "priority_policy",
           "snapshot_uri",
-          "status"
+          "status",
+          "supply_links"
         ],
         "sched_sale": [
           "reason",
@@ -34491,8 +34817,31 @@
                       "string"
                     ]
                   },
+                  "capacity_period_days": {
+                    "enum": [
+                      1,
+                      7
+                    ],
+                    "type": "integer"
+                  },
                   "combine_days": {
                     "description": "Calendar days of needs that MRP combines into one lot for items with only make sources and the rule l4l or poq. Zero keeps every need separate. Null uses the policy of each item. Omit to keep the current setting.",
+                    "maximum": 2147483647,
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "combine_start": {
+                    "enum": [
+                      "first_need",
+                      "fixed"
+                    ],
+                    "type": "string"
+                  },
+                  "firm_window_days": {
+                    "description": "Firm work starting in this many calendar days. Zero means today. Null means all scheduled work.",
                     "maximum": 2147483647,
                     "minimum": 0,
                     "type": [
@@ -34509,8 +34858,24 @@
                       "null"
                     ]
                   },
+                  "open_order_tolerance_days": {
+                    "description": "Count open orders up to this many days late. Zero means on time. Null counts every order from the first day.",
+                    "maximum": 2147483647,
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
                   "plan_capacity": {
                     "type": "boolean"
+                  },
+                  "supply_links": {
+                    "enum": [
+                      "shared",
+                      "fixed"
+                    ],
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -34539,7 +34904,30 @@
                       "description": "Decimal percentage without trailing fractional zeros.",
                       "type": "string"
                     },
+                    "capacity_period_days": {
+                      "enum": [
+                        1,
+                        7
+                      ],
+                      "type": "integer"
+                    },
                     "combine_days": {
+                      "maximum": 2147483647,
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "combine_start": {
+                      "enum": [
+                        "first_need",
+                        "fixed"
+                      ],
+                      "type": "string"
+                    },
+                    "firm_window_days": {
+                      "description": "Firm work starting in this many calendar days. Zero means today. Null means all scheduled work.",
                       "maximum": 2147483647,
                       "minimum": 0,
                       "type": [
@@ -34555,16 +34943,37 @@
                         "null"
                       ]
                     },
+                    "open_order_tolerance_days": {
+                      "description": "Count open orders up to this many days late. Zero means on time. Null counts every order from the first day.",
+                      "maximum": 2147483647,
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
                     "plan_capacity": {
                       "type": "boolean"
+                    },
+                    "supply_links": {
+                      "enum": [
+                        "shared",
+                        "fixed"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
                     "capacity_buffer_days",
                     "capacity_limit_pct",
+                    "capacity_period_days",
                     "combine_days",
+                    "combine_start",
+                    "firm_window_days",
                     "max_plan_rows",
-                    "plan_capacity"
+                    "open_order_tolerance_days",
+                    "plan_capacity",
+                    "supply_links"
                   ],
                   "type": "object"
                 }
@@ -36298,6 +36707,17 @@
                                   "null"
                                 ]
                               },
+                              "capacity_period_days": {
+                                "enum": [
+                                  1,
+                                  7,
+                                  null
+                                ],
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
                               "combine_days": {
                                 "description": "Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. Omit or send null for the system setting.",
                                 "maximum": 2147483647,
@@ -36305,6 +36725,17 @@
                                 "pattern": "^item$",
                                 "type": [
                                   "integer",
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "combine_start": {
+                                "enum": [
+                                  "fixed",
+                                  "first_need",
+                                  null
+                                ],
+                                "type": [
                                   "string",
                                   "null"
                                 ]
@@ -36988,6 +37419,15 @@
                                   "null"
                                 ]
                               },
+                              "open_order_tolerance_days": {
+                                "description": "Count open orders up to this many days late. Zero means on time. Null counts every order from the first day. Omit to use the system setting.",
+                                "maximum": 2147483647,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
                               "plan_capacity": {
                                 "description": "Whether MRP plans with capacity. Omit or send null for the system setting.",
                                 "type": [
@@ -37010,7 +37450,7 @@
                                 ]
                               },
                               "release_days": {
-                                "description": "Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                                "description": "Calendar days of the release window. A planned work order with a scheduled start in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
                                 "maximum": 2147483647,
                                 "minimum": 0,
                                 "type": [
@@ -37019,7 +37459,7 @@
                                 ]
                               },
                               "released_work_dates": {
-                                "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default planned.",
+                                "description": "MRP uses the dates and hours at release (planned) or from the last schedule (schedule, the default). With schedule, the published start stays visible. The finish is no earlier than today. MRP books overdue open hours today and counts only the remaining part of a running slot.",
                                 "enum": [
                                   "planned",
                                   "schedule",
@@ -37047,6 +37487,14 @@
                                   "integer",
                                   "null"
                                 ]
+                              },
+                              "supply_links": {
+                                "default": "shared",
+                                "enum": [
+                                  "shared",
+                                  "fixed"
+                                ],
+                                "type": "string"
                               },
                               "vendor_choice": {
                                 "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
@@ -37107,6 +37555,17 @@
                                   "null"
                                 ]
                               },
+                              "capacity_period_days": {
+                                "enum": [
+                                  1,
+                                  7,
+                                  null
+                                ],
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
                               "combine_days": {
                                 "description": "Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. Omit or send null for the system setting.",
                                 "maximum": 2147483647,
@@ -37114,6 +37573,17 @@
                                 "pattern": "^item$",
                                 "type": [
                                   "integer",
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "combine_start": {
+                                "enum": [
+                                  "fixed",
+                                  "first_need",
+                                  null
+                                ],
+                                "type": [
                                   "string",
                                   "null"
                                 ]
@@ -37808,6 +38278,15 @@
                                   "null"
                                 ]
                               },
+                              "open_order_tolerance_days": {
+                                "description": "Count open orders up to this many days late. Zero means on time. Null counts every order from the first day. Omit to use the system setting.",
+                                "maximum": 2147483647,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
                               "plan_capacity": {
                                 "description": "Whether MRP plans with capacity. Omit or send null for the system setting.",
                                 "type": [
@@ -37830,7 +38309,7 @@
                                 ]
                               },
                               "release_days": {
-                                "description": "Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                                "description": "Calendar days of the release window. A planned work order with a scheduled start in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
                                 "maximum": 2147483647,
                                 "minimum": 0,
                                 "type": [
@@ -37839,7 +38318,7 @@
                                 ]
                               },
                               "released_work_dates": {
-                                "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default planned.",
+                                "description": "MRP uses the dates and hours at release (planned) or from the last schedule (schedule, the default). With schedule, the published start stays visible. The finish is no earlier than today. MRP books overdue open hours today and counts only the remaining part of a running slot.",
                                 "enum": [
                                   "planned",
                                   "schedule",
@@ -37867,6 +38346,14 @@
                                   "integer",
                                   "null"
                                 ]
+                              },
+                              "supply_links": {
+                                "default": "shared",
+                                "enum": [
+                                  "shared",
+                                  "fixed"
+                                ],
+                                "type": "string"
                               },
                               "vendor_choice": {
                                 "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
@@ -39752,7 +40239,8 @@
                                     "value": {
                                       "type": [
                                         "string",
-                                        "boolean"
+                                        "boolean",
+                                        "integer"
                                       ]
                                     }
                                   },
@@ -40688,6 +41176,17 @@
                                   "null"
                                 ]
                               },
+                              "capacity_period_days": {
+                                "enum": [
+                                  1,
+                                  7,
+                                  null
+                                ],
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
                               "combine_days": {
                                 "description": "Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. Omit or send null for the system setting.",
                                 "maximum": 2147483647,
@@ -40695,6 +41194,17 @@
                                 "pattern": "^item$",
                                 "type": [
                                   "integer",
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "combine_start": {
+                                "enum": [
+                                  "fixed",
+                                  "first_need",
+                                  null
+                                ],
+                                "type": [
                                   "string",
                                   "null"
                                 ]
@@ -41378,6 +41888,15 @@
                                   "null"
                                 ]
                               },
+                              "open_order_tolerance_days": {
+                                "description": "Count open orders up to this many days late. Zero means on time. Null counts every order from the first day. Omit to use the system setting.",
+                                "maximum": 2147483647,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
                               "plan_capacity": {
                                 "description": "Whether MRP plans with capacity. Omit or send null for the system setting.",
                                 "type": [
@@ -41400,7 +41919,7 @@
                                 ]
                               },
                               "release_days": {
-                                "description": "Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                                "description": "Calendar days of the release window. A planned work order with a scheduled start in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
                                 "maximum": 2147483647,
                                 "minimum": 0,
                                 "type": [
@@ -41409,7 +41928,7 @@
                                 ]
                               },
                               "released_work_dates": {
-                                "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default planned.",
+                                "description": "MRP uses the dates and hours at release (planned) or from the last schedule (schedule, the default). With schedule, the published start stays visible. The finish is no earlier than today. MRP books overdue open hours today and counts only the remaining part of a running slot.",
                                 "enum": [
                                   "planned",
                                   "schedule",
@@ -41437,6 +41956,14 @@
                                   "integer",
                                   "null"
                                 ]
+                              },
+                              "supply_links": {
+                                "default": "shared",
+                                "enum": [
+                                  "shared",
+                                  "fixed"
+                                ],
+                                "type": "string"
                               },
                               "vendor_choice": {
                                 "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
@@ -41960,6 +42487,17 @@
                                   "null"
                                 ]
                               },
+                              "capacity_period_days": {
+                                "enum": [
+                                  1,
+                                  7,
+                                  null
+                                ],
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
                               "combine_days": {
                                 "description": "Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. Omit or send null for the system setting.",
                                 "maximum": 2147483647,
@@ -41967,6 +42505,17 @@
                                 "pattern": "^item$",
                                 "type": [
                                   "integer",
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "combine_start": {
+                                "enum": [
+                                  "fixed",
+                                  "first_need",
+                                  null
+                                ],
+                                "type": [
                                   "string",
                                   "null"
                                 ]
@@ -42661,6 +43210,15 @@
                                   "null"
                                 ]
                               },
+                              "open_order_tolerance_days": {
+                                "description": "Count open orders up to this many days late. Zero means on time. Null counts every order from the first day. Omit to use the system setting.",
+                                "maximum": 2147483647,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
                               "plan_capacity": {
                                 "description": "Whether MRP plans with capacity. Omit or send null for the system setting.",
                                 "type": [
@@ -42683,7 +43241,7 @@
                                 ]
                               },
                               "release_days": {
-                                "description": "Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                                "description": "Calendar days of the release window. A planned work order with a scheduled start in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
                                 "maximum": 2147483647,
                                 "minimum": 0,
                                 "type": [
@@ -42692,7 +43250,7 @@
                                 ]
                               },
                               "released_work_dates": {
-                                "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default planned.",
+                                "description": "MRP uses the dates and hours at release (planned) or from the last schedule (schedule, the default). With schedule, the published start stays visible. The finish is no earlier than today. MRP books overdue open hours today and counts only the remaining part of a running slot.",
                                 "enum": [
                                   "planned",
                                   "schedule",
@@ -42720,6 +43278,14 @@
                                   "integer",
                                   "null"
                                 ]
+                              },
+                              "supply_links": {
+                                "default": "shared",
+                                "enum": [
+                                  "shared",
+                                  "fixed"
+                                ],
+                                "type": "string"
                               },
                               "vendor_choice": {
                                 "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
@@ -46510,6 +47076,17 @@
                                   "null"
                                 ]
                               },
+                              "capacity_period_days": {
+                                "enum": [
+                                  1,
+                                  7,
+                                  null
+                                ],
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
                               "combine_days": {
                                 "description": "Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. Omit or send null for the system setting.",
                                 "maximum": 2147483647,
@@ -46517,6 +47094,17 @@
                                 "pattern": "^item$",
                                 "type": [
                                   "integer",
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "combine_start": {
+                                "enum": [
+                                  "fixed",
+                                  "first_need",
+                                  null
+                                ],
+                                "type": [
                                   "string",
                                   "null"
                                 ]
@@ -47200,6 +47788,15 @@
                                   "null"
                                 ]
                               },
+                              "open_order_tolerance_days": {
+                                "description": "Count open orders up to this many days late. Zero means on time. Null counts every order from the first day. Omit to use the system setting.",
+                                "maximum": 2147483647,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
                               "plan_capacity": {
                                 "description": "Whether MRP plans with capacity. Omit or send null for the system setting.",
                                 "type": [
@@ -47222,7 +47819,7 @@
                                 ]
                               },
                               "release_days": {
-                                "description": "Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                                "description": "Calendar days of the release window. A planned work order with a scheduled start in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
                                 "maximum": 2147483647,
                                 "minimum": 0,
                                 "type": [
@@ -47231,7 +47828,7 @@
                                 ]
                               },
                               "released_work_dates": {
-                                "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default planned.",
+                                "description": "MRP uses the dates and hours at release (planned) or from the last schedule (schedule, the default). With schedule, the published start stays visible. The finish is no earlier than today. MRP books overdue open hours today and counts only the remaining part of a running slot.",
                                 "enum": [
                                   "planned",
                                   "schedule",
@@ -47259,6 +47856,14 @@
                                   "integer",
                                   "null"
                                 ]
+                              },
+                              "supply_links": {
+                                "default": "shared",
+                                "enum": [
+                                  "shared",
+                                  "fixed"
+                                ],
+                                "type": "string"
                               },
                               "vendor_choice": {
                                 "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",
@@ -47319,6 +47924,17 @@
                                   "null"
                                 ]
                               },
+                              "capacity_period_days": {
+                                "enum": [
+                                  1,
+                                  7,
+                                  null
+                                ],
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
                               "combine_days": {
                                 "description": "Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. Omit or send null for the system setting.",
                                 "maximum": 2147483647,
@@ -47326,6 +47942,17 @@
                                 "pattern": "^item$",
                                 "type": [
                                   "integer",
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "combine_start": {
+                                "enum": [
+                                  "fixed",
+                                  "first_need",
+                                  null
+                                ],
+                                "type": [
                                   "string",
                                   "null"
                                 ]
@@ -48020,6 +48647,15 @@
                                   "null"
                                 ]
                               },
+                              "open_order_tolerance_days": {
+                                "description": "Count open orders up to this many days late. Zero means on time. Null counts every order from the first day. Omit to use the system setting.",
+                                "maximum": 2147483647,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
                               "plan_capacity": {
                                 "description": "Whether MRP plans with capacity. Omit or send null for the system setting.",
                                 "type": [
@@ -48042,7 +48678,7 @@
                                 ]
                               },
                               "release_days": {
-                                "description": "Calendar days of the release window. A planned work order with a release date in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
+                                "description": "Calendar days of the release window. A planned work order with a scheduled start in the window becomes a real job. 0 means at its start. Otherwise at least replan_days. Default 7, or replan_days if it is more.",
                                 "maximum": 2147483647,
                                 "minimum": 0,
                                 "type": [
@@ -48051,7 +48687,7 @@
                                 ]
                               },
                               "released_work_dates": {
-                                "description": "Finish dates and hours that MRP uses for released jobs: the planned ones of the release, or those of the last schedule. Default planned.",
+                                "description": "MRP uses the dates and hours at release (planned) or from the last schedule (schedule, the default). With schedule, the published start stays visible. The finish is no earlier than today. MRP books overdue open hours today and counts only the remaining part of a running slot.",
                                 "enum": [
                                   "planned",
                                   "schedule",
@@ -48079,6 +48715,14 @@
                                   "integer",
                                   "null"
                                 ]
+                              },
+                              "supply_links": {
+                                "default": "shared",
+                                "enum": [
+                                  "shared",
+                                  "fixed"
+                                ],
+                                "type": "string"
                               },
                               "vendor_choice": {
                                 "description": "Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored.",

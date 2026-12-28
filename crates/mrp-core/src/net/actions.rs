@@ -177,24 +177,23 @@ mod tests {
     }
 
     #[test]
-    fn row_04_day_30_purchase_is_excess_after_buying_for_day_2() -> Result<(), PlanError> {
+    fn row_04_move_the_day_30_purchase_in_for_day_2() -> Result<(), PlanError> {
         let (mut b, item) = buy(2);
         b.sale(&item, 10, 2);
         let po = b.po(&item, 10, 30);
         let result = plan(&b.build())?;
-        assert_eq!(result.planned_orders.len(), 1);
-        assert_eq!(result.planned_orders[0].quantity, Decimal::TEN);
-        assert_eq!(result.planned_orders[0].available_date, day(2));
+        assert!(result.planned_orders.is_empty());
         assert_eq!(result.actions.len(), 1);
-        assert_message(
-            &result.actions[0],
-            &item,
-            ActionType::Cancel,
-            ActionTarget::PurchaseOrderLine(id(po)),
-            10,
-            30,
-            None,
+        let message = &result.actions[0];
+        assert_eq!(message.node, item);
+        assert_eq!(message.action_type, ActionType::RescheduleIn);
+        assert_eq!(message.target, ActionTarget::PurchaseOrderLine(id(po)));
+        assert_eq!(message.scheduled_qty, Some(Decimal::TEN));
+        assert_eq!(
+            (message.scheduled_date, message.suggested_date),
+            (Some(day(30)), Some(day(2)))
         );
+        assert!(message.reason.contains("28 days late"));
         Ok(())
     }
 
@@ -277,18 +276,20 @@ mod tests {
         let mut snapshot = b.build();
         snapshot.sources[0].min_order_qty = Decimal::TEN;
         let result = plan(&snapshot)?;
-        assert_eq!(result.planned_orders.len(), 1);
-        assert_eq!(result.planned_orders[0].quantity, Decimal::TEN);
-        assert_eq!(result.actions.len(), 1);
+        assert!(result.planned_orders.is_empty());
+        assert_eq!(result.peggings[0].supply, last);
+        assert_eq!(result.peggings[0].pegged_qty, Decimal::TWO);
+        assert_eq!(result.actions.len(), 2, "{:?}", result.actions);
         assert_message(
             &result.actions[0],
             &item,
             ActionType::ExcessWithinHorizon,
             ActionTarget::PurchaseOrderLine(id(last)),
-            3,
+            1,
             180,
             None,
         );
+        assert_eq!(result.actions[1].action_type, ActionType::RescheduleIn);
         Ok(())
     }
 
@@ -336,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn split_releases_then_excess_then_reviews_follow_key_order() -> Result<(), PlanError> {
+    fn release_reviews_and_late_receipts_follow_key_order() -> Result<(), PlanError> {
         let (mut b, item) = buy(5);
         b.sale(&item, 10, 2);
         let first_review = b.undated_po(&item, 1);
@@ -346,41 +347,47 @@ mod tests {
         let mut snapshot = b.build();
         snapshot.sources[0].max_order_qty = Some(Decimal::from(6));
         let result = plan(&snapshot)?;
-        assert_eq!(result.planned_orders.len(), 2);
-        assert_eq!(result.actions.len(), 6);
-        // Day 2 minus five lead days is Day -3. Both lots can start on Day 0.
-        for (index, qty) in [(0, 6), (1, 4)] {
-            assert_message(
-                &result.actions[index],
-                &item,
-                ActionType::PastDueRelease,
-                ActionTarget::PlannedOrder(result.planned_orders[index].id),
-                qty,
-                -3,
-                Some(0),
-            );
-        }
-        for (index, action_type, po, qty, date) in [
-            (2, ActionType::Cancel, first_excess, 2, Some(50)),
-            (3, ActionType::Cancel, second_excess, 4, Some(30)),
-            (4, ActionType::ReviewDisplacedReceipt, first_review, 1, None),
+        assert_eq!(result.planned_orders.len(), 1);
+        assert_eq!(result.planned_orders[0].quantity, Decimal::from(4));
+        let expected = [
             (
-                5,
-                ActionType::ReviewDisplacedReceipt,
-                second_review,
-                3,
-                None,
+                ActionType::PastDueRelease,
+                ActionTarget::PlannedOrder(result.planned_orders[0].id),
+                4,
             ),
-        ] {
-            assert_message(
-                &result.actions[index],
-                &item,
-                action_type,
-                ActionTarget::PurchaseOrderLine(id(po)),
-                qty,
-                date,
-                None,
-            );
+            (
+                ActionType::ReviewDisplacedReceipt,
+                ActionTarget::PurchaseOrderLine(id(first_review)),
+                1,
+            ),
+            (
+                ActionType::ReviewDisplacedReceipt,
+                ActionTarget::PurchaseOrderLine(id(second_review)),
+                3,
+            ),
+            (
+                ActionType::RescheduleIn,
+                ActionTarget::PurchaseOrderLine(id(first_excess)),
+                2,
+            ),
+            (
+                ActionType::RescheduleIn,
+                ActionTarget::PurchaseOrderLine(id(second_excess)),
+                4,
+            ),
+        ];
+        assert_eq!(result.actions.len(), expected.len(), "{:?}", result.actions);
+        let dates = [
+            (Some(-3), Some(0)),
+            (None, None),
+            (None, None),
+            (Some(50), Some(2)),
+            (Some(30), Some(2)),
+        ];
+        for ((a, (kind, target, units)), (date, suggested)) in
+            result.actions.iter().zip(expected).zip(dates)
+        {
+            assert_message(a, &item, kind, target, units, date, suggested);
         }
         snapshot.supplies.reverse();
         assert_eq!(plan(&snapshot)?, result);

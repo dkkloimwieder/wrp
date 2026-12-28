@@ -120,13 +120,13 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
         check_mrp_run(&mut tx, id, options.run_type).await?;
     }
     let run_id = Uuid::now_v7();
-    sqlx::query(
+    let links: String = sqlx::query_scalar(
         "INSERT INTO sched_run
             (id, mrp_run_id, admission_seq, simulation, status, engine_version, planning_timezone,
              capacity_mode, direction, material_mode, priority_policy, lookahead_s, fail_fast,
-             snapshot_at, horizon_end_at, max_days_early, material_scope)
-         SELECT $1, $2, $3, $4, 'running', $5, timezone, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
-         FROM system_setting WHERE singleton_key ORDER BY singleton_key RETURNING id",
+             snapshot_at, horizon_end_at, max_days_early, material_scope, firm_window_days, supply_links)
+         SELECT $1, $2, $3, $4, 'running', $5, timezone, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, firm_window_days, coalesce($16, supply_links)
+         FROM system_setting WHERE singleton_key ORDER BY singleton_key RETURNING supply_links",
     )
     .bind(run_id)
     .bind(extract.mrp_run_id)
@@ -143,13 +143,22 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     .bind(clock.to_utc(horizon)?)
     .bind(extract.max_days_early)
     .bind(extract.material_scope.code())
+    .bind(extract.supply_links.map(|v| v.code()))
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(RunHandle {
         run_id,
         admission_seq,
-        options: options.clone(),
+        options: {
+            let mut o = options.clone();
+            o.extract.supply_links = Some(if links == "fixed" {
+                sched_core::shared::SupplyLinks::Fixed
+            } else {
+                sched_core::shared::SupplyLinks::Shared
+            });
+            o
+        },
         // Free the pool slot while the session holds the lock.
         session: (!simulation).then(|| conn.detach()),
     })
@@ -232,8 +241,21 @@ pub(crate) async fn finish(
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
+    let mut authority = None;
     let (status, prior): (_, Option<Uuid>) = match run.options.run_type {
         RunType::Authoritative => {
+            authority = sqlx::query_scalar(
+                "SELECT authoritative_run_id FROM mrp_planning_control WHERE singleton_key FOR UPDATE",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if run.options.extract.mrp_run_id.is_some()
+                && run.options.extract.mrp_run_id != authority
+            {
+                return Err(error::invalid_result(
+                    "The MRP plan changed. Run the scheduler again.",
+                ));
+            }
             let prior = sqlx::query_scalar(
                 "SELECT authoritative_run_id FROM sched_planning_control
                  WHERE singleton_key ORDER BY singleton_key FOR UPDATE",
@@ -256,6 +278,42 @@ pub(crate) async fn finish(
         .execute(&mut *tx)
         .await?;
     let counts = persist::persist(&mut tx, run, extracted, result, explanation).await?;
+    let mut firmed_orders = 0;
+    if status == RunStatus::Published {
+        let ids = sqlx::query_scalar(
+            "SELECT o.planned_order_id FROM sched_run r JOIN sched_order o ON o.sched_run_id=r.id
+             JOIN sched_operation_schedule a ON a.sched_run_id=r.id AND a.sched_order_id=o.id
+             JOIN mrp_planned_order p ON p.mrp_run_id=r.mrp_run_id AND p.id=o.planned_order_id
+             WHERE r.id=$1 AND p.order_type='work'
+             GROUP BY o.planned_order_id,r.id
+             HAVING (array_agg(a.status='scheduled' ORDER BY a.line_number))[1]
+             AND (r.firm_window_days IS NULL OR
+                  (min(a.scheduled_start_at) AT TIME ZONE r.planning_timezone)::date -
+                  (r.snapshot_at AT TIME ZONE r.planning_timezone)::date < greatest(1,r.firm_window_days))
+             ORDER BY o.planned_order_id"
+        )
+        .bind(run.run_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !ids.is_empty() {
+            let orders = wamn_mrp::firm::firm_in_transaction(&mut tx, authority, &ids)
+                .await
+                .map_err(|e| {
+                    if e.is_stale_planned_order() {
+                        error::invalid_result("The MRP plan changed. Run the scheduler again.")
+                    } else {
+                        error::invalid_result(e.to_string())
+                    }
+                })?;
+            firmed_orders = i32::try_from(orders.iter().filter(|o| o.created).count())
+                .map_err(|_| error::invalid_result("Too many firm orders"))?;
+        }
+    }
+    sqlx::query("UPDATE sched_run SET firmed_orders=$2 WHERE id=$1")
+        .bind(run.run_id)
+        .bind(firmed_orders)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "UPDATE sched_run SET status = $2, completed_at = now() WHERE id = $1 RETURNING id",
     )
@@ -289,5 +347,6 @@ pub(crate) async fn finish(
         admission_seq: run.admission_seq(),
         warnings: extracted.warnings.clone(),
         counts,
+        firmed_orders,
     })
 }

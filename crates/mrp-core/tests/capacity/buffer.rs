@@ -266,27 +266,32 @@ fn each_lot_of_a_split_uses_its_own_buffer() {
     assert!(zero.actions.is_empty());
     cap(&mut s).capacity_buffer_days = 1;
     let r = plan(&s).unwrap();
+    assert!(
+        r.planned_orders
+            .iter()
+            .all(|o| o.mrp_due_date == Some(day(4)))
+    );
+    assert_eq!(
+        r.peggings.iter().map(|p| p.pegged_qty).sum::<Decimal>(),
+        64.into()
+    );
     // The first lot keeps one day of buffer. Only one of the four days is left for the
     // second lot, which would fit without the buffer.
-    assert_dates(&r, &[(1, 1, 4), (1, 1, 7)]);
+    assert_dates(&r, &[(1, 1, 7), (1, 1, 4)]);
     assert_eq!(r.actions.len(), 1);
     assert_eq!(r.actions[0].action_type, ActionType::CapacityDelay);
-    assert_eq!(
-        mrp_core::fixture::group_cutoffs(&s).unwrap()[&r.requirements[0].id],
-        day(4)
-    );
 
     // The second lot fits Thursday and Friday with zero buffer. Keep two on the first.
     s.demands[0].need_date = day(7);
     cap(&mut s).capacity_buffer_days = 2;
-    assert_dates(&plan(&s).unwrap(), &[(1, 1, 7), (3, 3, 7)]);
+    assert_dates(&plan(&s).unwrap(), &[(3, 3, 7), (1, 1, 7)]);
 
     // Two lots of three days have room for the whole buffer.
     let mut s = shop(1, 96, 10);
     s.sources[0].max_order_qty = Some(48.into());
     cap(&mut s).capacity_buffer_days = 2;
     let partial = plan(&s).unwrap();
-    assert_dates(&partial, &[(3, 3, 10), (0, 0, 7)]);
+    assert_dates(&partial, &[(0, 0, 7), (3, 3, 10)]);
     assert!(partial.actions.is_empty());
 }
 
@@ -341,6 +346,7 @@ fn review_poq_buffers_a_later_sale_in_the_window() {
     b.sale(&item, 8, 8);
     let mut s = single_center(b, rev);
     s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.combine_start = mrp_core::CombineStart::FirstNeed;
     cap(&mut s).capacity_buffer_days = 1;
     for (days, first) in [(1, 4), (2, 3)] {
         s.policies[0].period_order_days = Some(days);

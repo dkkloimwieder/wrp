@@ -42,7 +42,7 @@ async fn order(pool: &PgPool, item: Uuid) -> TestResult {
 async fn replan(pool: &PgPool) -> TestResult<(PlanningResult, Vec<(SupplyType, Option<i64>)>)> {
     let snapshot = wamn_mrp::extract(pool, &extract_options()).await?.snapshot;
     let wanted = snapshot.supplies.iter().map(|row| {
-        let date = row.wanted_date.map(|date| (date - day(0)).num_days());
+        let date = row.mrp_dates.map(|dates| (dates.due - day(0)).num_days());
         (row.supply_type, date)
     });
     Ok((plan(&snapshot)?, wanted.collect()))
@@ -71,7 +71,7 @@ async fn a_late_converted_purchase_is_not_ordered_again(pool: PgPool) -> TestRes
     let item = f.item("motor").await?;
     f.buy(item, 9).await?;
     assert_eq!(after_a_shorter_lead_time(&f, item).await?, [Some(5)]);
-    // Without the run, only the dates of the purchase are left.
+    // A change to the request does not change the MRP date.
     sqlx::query("UPDATE mrp_firm_planned_order SET origin_run_id = uuidv7()")
         .execute(&pool)
         .await?;
@@ -80,7 +80,7 @@ async fn a_late_converted_purchase_is_not_ordered_again(pool: PgPool) -> TestRes
         .execute(&pool)
         .await?;
     let (_, wanted) = replan(&pool).await?;
-    assert_eq!(wanted, [(SupplyType::PurchaseOrderLine, Some(7))]);
+    assert_eq!(wanted, [(SupplyType::PurchaseOrderLine, Some(5))]);
     Ok(())
 }
 
@@ -154,7 +154,7 @@ async fn more_processing_days_after_the_conversion_order_nothing(pool: PgPool) -
     );
     assert_eq!(wanted.len(), 3);
     assert!(
-        wanted.iter().all(|(_, date)| *date == Some(3)),
+        wanted.iter().all(|(_, date)| *date == Some(5)),
         "{wanted:?}"
     );
     Ok(())

@@ -135,6 +135,10 @@ pub(super) fn eject(
         .iter()
         .map(|t| (t.transfer_ref.clone().into(), &t.durable_key))
         .collect();
+    for pool in &mut snapshot.pools {
+        pool.needs.retain(|(key, _)| !names.contains_key(key));
+        pool.outputs.retain(|(key, _, _)| !names.contains_key(key));
+    }
     for transfer in &ejected {
         links.users.remove(&transfer.transfer_ref);
     }
@@ -246,7 +250,17 @@ mod tests {
             ])
         );
 
+        let mut pool = sched_core::shared::Pool::new("part");
+        pool.need(node(&back), 1.into());
+        pool.output(node(&there), 1.into(), None);
+        snapshot.pools.push(pool);
         let ejected = eject(&mut snapshot, &mut links, &faults);
+        assert!(
+            snapshot
+                .pools
+                .iter()
+                .all(|p| p.needs.is_empty() && p.outputs.is_empty())
+        );
         let names: Vec<_> = ejected
             .iter()
             .map(|e| e.transfer.durable_key.as_str())

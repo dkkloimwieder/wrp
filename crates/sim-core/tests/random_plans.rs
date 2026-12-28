@@ -1,21 +1,16 @@
 //! Row 15 of the release order: random plants with all work as the schedule says.
 //!
-//! No plan may differ from the one before it. The plants have two sites, transfers, stock,
+//! Check the next plan against the work that remains. The plants have two sites, transfers, stock,
 //! safety stock, periods, lot limits, buffers, time fences and all settings of the release.
 
 #![expect(clippy::unwrap_used, reason = "a failed step stops the test")]
 
-use std::collections::BTreeMap;
-
 use mrp_core::{LotSizingRule, SafetyStockPolicy, SourceType};
 use rust_decimal::Decimal;
-use sim_core::fixture::changes::{OrderView, Place, Reason, all_changes};
 use sim_core::fixture::follow::{Followed, follow};
 use sim_core::fixture::plant::{PlantInputs, PlantSpec};
 use sim_core::random::Generator;
 use sim_core::settings::{CombineDays, ReleasedWorkDates};
-
-mod plain;
 
 struct Choices(Generator);
 
@@ -147,75 +142,43 @@ fn run(seed: u64) -> (PlantInputs, Followed) {
     (inputs, run)
 }
 
-/// Counts the planned orders by item, site and units. Some of them became real.
-fn lots(
-    orders: &[OrderView],
-    real: &BTreeMap<String, String>,
-) -> BTreeMap<(Place, Decimal), usize> {
-    let mut counts = BTreeMap::new();
-    for order in orders.iter().filter(|order| !real.contains_key(&order.id)) {
-        let key = (order.place.clone(), order.quantity);
-        *counts.entry(key).or_default() += 1;
-    }
-    counts
-}
-
-/// PLANTS sets another number of plants.
+/// Only orders released from a schedule are firm. A preview can regroup.
 #[test]
-fn row_15_random_plants_keep_their_plans() {
-    let (mut plans, mut orders, mut moved, mut compared) = (0, 0, 0, 0);
-    let plants = std::env::var("PLANTS").map_or(30, |text| text.parse().unwrap());
-    let mut reasons = BTreeMap::<Reason, usize>::new();
-    let mut wrong = Vec::new();
-    for seed in 0..plants {
+fn row_15_random_plants_keep_released_orders() {
+    let mut compared = [0; 2];
+    for seed in 0..30 {
         let (inputs, run) = run(seed);
-        plans += run.days.len();
-        orders += run
-            .days
-            .iter()
-            .map(|day| day.view.planned.len())
-            .sum::<usize>();
-        let mut found = all_changes(&run.days);
-        // With the dates of the schedule, a lot that is not released can take another day.
-        // Lots with other dates get other partners, so compare the units without the dates.
-        if inputs.settings.policies[0].released_work_dates == Some(ReleasedWorkDates::Schedule) {
-            moved += found.len();
-            found.clear();
-            for [before, after] in run.days.array_windows() {
-                let date = after.view.date;
-                let old = lots(&before.view.planned, &after.progress.released);
+        let planned =
+            inputs.settings.policies[0].released_work_dates == Some(ReleasedWorkDates::Planned);
+        for [before, after] in run.days.array_windows() {
+            for old in before.view.planned.iter().chain(&before.view.released) {
+                let id = after.progress.released.get(&old.id).unwrap_or(&old.id);
+                if id == &old.id && old.split_index != 0 || after.progress.finished.contains(id) {
+                    continue;
+                }
+                let new = after
+                    .view
+                    .released
+                    .iter()
+                    .find(|row| row.id == *id)
+                    .unwrap();
                 assert_eq!(
-                    old,
-                    lots(&after.view.planned, &BTreeMap::new()),
-                    "{seed}: {date}"
+                    (&old.place, old.quantity, &old.source),
+                    (&new.place, new.quantity, &new.source),
+                    "seed {seed} {}",
+                    after.view.date
                 );
+                if planned && old.id == *id {
+                    assert_eq!(
+                        (old.release_date, old.receipt_date),
+                        (new.release_date, new.receipt_date),
+                        "seed {seed} {}",
+                        after.view.date
+                    );
+                }
+                compared[usize::from(planned)] += 1;
             }
         }
-        if inputs.settings.policies[0].released_work_dates == Some(ReleasedWorkDates::Planned) {
-            let plain = plain::compare(&inputs, true).unwrap();
-            assert_eq!(plain.faults, [""; 0], "{seed}");
-            compared += plain.compared;
-        }
-        for change in &found {
-            *reasons.entry(change.root).or_default() += 1;
-        }
-        if let Some(first) = found.first() {
-            let policy = &inputs.settings.policies[0];
-            wrong.push(format!(
-                "{seed}: {} replan {} schedule {:?} release {:?}: {first}",
-                found.len(),
-                policy.replan_days,
-                policy.schedule_days,
-                policy.release_days
-            ));
-        }
     }
-    println!(
-        "{plans} plans, {orders} planned orders, {moved} moved with the schedule, {reasons:?}"
-    );
-    for row in &wrong {
-        println!("{row}");
-    }
-    assert!(compared > 0);
-    assert!(wrong.is_empty(), "{} of {plants} plants", wrong.len());
+    assert!(compared.iter().all(|n| *n > 0));
 }

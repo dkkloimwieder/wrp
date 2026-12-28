@@ -25,6 +25,7 @@ fn options() -> RunOptions {
             capacity_mode: CapacityMode::Infinite,
             direction: Direction::Forward,
             material_mode: MaterialConstraintMode::Off,
+            supply_links: None,
             material_scope: wamn_sched::MaterialScope::Operation,
             max_days_early: 0,
             priority_policy: PriorityPolicy::DueDate,
@@ -87,6 +88,7 @@ async fn fixture(pool: &PgPool) -> TestResult<Case> {
         required_capabilities: vec![key(capability)],
     };
     let result = SchedulingResult {
+        sale_times: Vec::new(),
         operations: vec![
             ScheduledOperation {
                 op_key: op.clone(),

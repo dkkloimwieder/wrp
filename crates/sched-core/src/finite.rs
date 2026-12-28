@@ -1,20 +1,26 @@
 //! Finite-capacity forward placement (section 4.4).
 
-use std::cmp::Ordering;
+use rust_decimal::Decimal;
+
 use std::collections::BTreeMap;
 
 use crate::crp::{OperationWindow, Placement, Projection};
 use crate::validate::{Validated, op_sort_key};
 use crate::{
     BookingPhase, Direction, ExceptionType, ExtKey, LoadTarget, MaterialConstraintMode,
-    MaterialStatus, NodeKey, PriorityPolicy, ResourceBooking, RunDuration, SchedError, SchedTime,
+    MaterialStatus, NodeKey, PriorityPolicy, ResourceBooking, SchedError, SchedTime,
     ScheduleConfig, SchedulingResult, SchedulingSnapshot, TimeInterval, crp,
 };
 
+type Needs<'a> = BTreeMap<&'a NodeKey, BTreeMap<usize, Decimal>>;
+
+#[derive(Default)]
+pub(crate) struct Limits {
+    pub parts: BTreeMap<NodeKey, crate::material::PartDates>,
+    pub makers: BTreeMap<NodeKey, (NodeKey, crate::EdgeLag)>,
+}
+
 /// Places ready work in priority order.
-///
-/// A ready transfer precedes every pick, because it uses no resource. Its
-/// receiving work then takes part in the next pick.
 ///
 /// Also return the operations and transfers in the order of their placement,
 /// including those without a place. Each one follows its predecessors.
@@ -26,6 +32,7 @@ use crate::{
 pub(crate) fn schedule<'v>(
     snapshot: &SchedulingSnapshot,
     view: &'v Validated<'_>,
+    mut limits: Option<&mut Limits>,
 ) -> Result<(SchedulingResult, Vec<&'v NodeKey>), SchedError> {
     let config = &snapshot.config;
     let mut placements = BTreeMap::new();
@@ -34,19 +41,268 @@ pub(crate) fn schedule<'v>(
     let baselines = crp::baselines(view, config)?;
     let mut pending = BTreeMap::new();
     let mut ready = BTreeMap::new();
-    for (rank, key) in pick_order(view, config.priority_policy)?
+    for (rank, pick) in pick_order(view, config.priority_policy, &snapshot.pools)?
         .into_iter()
         .enumerate()
     {
+        let Pick::Work(key) = pick else {
+            if config.material_mode == MaterialConstraintMode::On {
+                ready.insert(rank, pick);
+            }
+            continue;
+        };
         let count = view.predecessors[key].len();
         pending.insert(key, (rank, count));
         if count == 0 {
-            ready.insert(rank, key);
+            ready.insert(rank, pick);
         }
     }
 
-    while let Some((_, key)) = ready.pop_first() {
-        let placement = place(view, config, key, &placements, &mut occupied)?;
+    let mut profiles = Vec::new();
+
+    let mut needs = Needs::new();
+    let mut outputs = BTreeMap::new();
+    let mut issues = BTreeMap::new();
+    let mut expires = BTreeMap::new();
+    if config.material_mode == MaterialConstraintMode::On {
+        for (i, p) in snapshot.pools.iter().enumerate() {
+            profiles.push(crate::shared::Profile::new(p, config.horizon_end_at)?);
+            for (n, (k, q)) in p.needs.iter().enumerate() {
+                if !p.consumers.is_empty() && profiles[i].has_lots() {
+                    issues
+                        .entry((k, i))
+                        .or_insert_with(Vec::new)
+                        .push((p.consumers.get(&n), *q));
+                }
+                if !pending.contains_key(k) {
+                    return Err(crate::error::missing_reference("unknown shared consumer"));
+                }
+                let amount = needs.entry(k).or_default().entry(i).or_default();
+                *amount = amount
+                    .checked_add(*q)
+                    .ok_or_else(|| crate::error::invalid_snapshot("shared need overflow"))?;
+            }
+
+            for (k, q, lag) in &p.outputs {
+                outputs
+                    .entry(k)
+                    .or_insert_with(Vec::new)
+                    .push((i, *q, lag.as_ref()));
+            }
+        }
+    }
+    let mut arrivals: BTreeMap<_, (&str, &NodeKey, Option<&crate::EdgeLag>)> = BTreeMap::new();
+    let mut waits = BTreeMap::new();
+    let mut waiting = BTreeMap::new();
+    let mut sale_times = Vec::new();
+    let mut blocked = vec![std::collections::BTreeSet::new(); profiles.len()];
+    let mut reasons: BTreeMap<&NodeKey, (usize, String)> = BTreeMap::new();
+    'pick: while let Some((rank, pick)) = ready.pop_first() {
+        let key = match pick {
+            Pick::Work(key) => key,
+            Pick::Sale(i, j) => {
+                let (date, line, release, q) = snapshot.pools[i].sales[j];
+                if let Ok(at) = profiles[i].first(date.max(SchedTime(0)), q)? {
+                    profiles[i].take(at, q)?;
+                    sale_times.push((line, release, at));
+                } else {
+                    blocked[i].insert(rank);
+                    waiting.insert(rank, pick);
+                }
+                continue;
+            }
+        };
+        let mut at = SchedTime(0);
+        let mut limit_by = None;
+        let placement = loop {
+            let from = at;
+            let mut shortage = None;
+            if let Some(parts) = needs.get(key) {
+                let status = match key {
+                    NodeKey::Operation(k) => view.operations[k].material_status,
+                    NodeKey::Transfer(k) => view.transfers[k].material_status,
+                };
+                if let MaterialStatus::ReadyAt(t) = status {
+                    at = at.max(t);
+                }
+                let Some(t) =
+                    crp::earliest_without_material(view, key, config.horizon_end_at, |k| {
+                        placements
+                            .get(k)
+                            .and_then(|p: &Placement| p.window.ok().map(|w| w.1))
+                    })
+                else {
+                    break unscheduled(
+                        view,
+                        key,
+                        if status == MaterialStatus::UnknownBlocked {
+                            ExceptionType::MaterialUnavailable
+                        } else {
+                            ExceptionType::NoFitInHorizon
+                        },
+                    )?;
+                };
+                at = at.max(t);
+                for (&i, &q) in parts {
+                    let first = profiles[i].first(at, q)?;
+                    match first {
+                        Ok(t) => {
+                            if t > at {
+                                limit_by = Some((i, Some(t)));
+                            }
+                            at = t;
+                        }
+                        Err(missing) => {
+                            blocked[i].insert(rank);
+                            shortage = Some((
+                                i,
+                                format!("{} missing {missing} units", snapshot.pools[i].item),
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(reason) = shortage {
+                reasons.insert(key, reason);
+                waiting.insert(rank, pick);
+                continue 'pick;
+            }
+            let deadline = limit_by
+                .and_then(|_| baselines.get(key))
+                .map(|b| b.latest_finish_at);
+            let placement = place(
+                view,
+                config,
+                key,
+                &placements,
+                &occupied,
+                (at, deadline),
+                |time| {
+                    if let Some(parts) = needs.get(key) {
+                        for (&i, &q) in parts {
+                            let profile = &profiles[i];
+                            if profile.expires_between(from, time)
+                                && profile.first(time, q)? != Ok(time)
+                            {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    Ok(true)
+                },
+            )?;
+            // Another part or a closed shift can move the start past expiry.
+            // Every retry moves the lower bound strictly forward.
+            if let Ok((start, _)) = placement.window
+                && start > from
+                && needs.get(key).is_some_and(|parts| {
+                    parts
+                        .keys()
+                        .any(|&i| profiles[i].expires_between(from, start))
+                })
+            {
+                at = start;
+                continue;
+            }
+            if let Ok((start, _)) = placement.window
+                && let Some(&(last, i)) = expires.get(key)
+                && start > last
+            {
+                let pool: &crate::shared::Pool = &snapshot.pools[i];
+                reasons.insert(key, (i, format!("{} expired before use", pool.item)));
+                break unscheduled(view, key, ExceptionType::MaterialUnavailable)?;
+            }
+            break placement;
+        };
+        if let Some((i, ready)) = limit_by {
+            let pool = &snapshot.pools[i];
+            if let Some(trace) = limits.as_mut() {
+                if let Some((_, maker, lag)) = ready.and_then(|t| arrivals.get(&(i, t))) {
+                    trace.makers.insert(
+                        key.clone(),
+                        (
+                            (*maker).clone(),
+                            lag.cloned().unwrap_or(crate::EdgeLag::WallSeconds(0)),
+                        ),
+                    );
+                } else {
+                    let item = std::sync::Arc::new(crate::material::PartItem {
+                        number: pool.item.clone(),
+                        id: pool.item_id.clone(),
+                    });
+                    trace
+                        .parts
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(item, ready);
+                }
+            }
+            if let Some(t) = ready {
+                let name = arrivals.get(&(i, t)).map(|r| r.0).or_else(|| {
+                    pool.receipts
+                        .iter()
+                        .find(|r| r.at == t)
+                        .map(|r| r.name.as_str())
+                });
+                if let Some(name) = name {
+                    waits.insert(key, format!("{} ready from {name}", pool.item));
+                }
+            }
+        }
+        if let Ok((start, end)) = placement.window {
+            if start < end
+                && let Some(LoadTarget::Resource(id)) =
+                    placement.bookings.first().map(|b| &b.target)
+            {
+                let busy = occupied.entry(id.clone()).or_default();
+                // Merge touching neighbors so a run of consecutive jobs costs one retry.
+                let first = busy.partition_point(|i| i.end_at < start);
+                let limit = busy.partition_point(|i| i.start_at <= end);
+                let mut span = TimeInterval {
+                    start_at: start,
+                    end_at: end,
+                };
+                for neighbor in &busy[first..limit] {
+                    span.start_at = span.start_at.min(neighbor.start_at);
+                    span.end_at = span.end_at.max(neighbor.end_at);
+                }
+                busy.splice(first..limit, [span]);
+            }
+
+            if let Some(parts) = needs.get(key) {
+                for (&i, &q) in parts {
+                    if let Some(rows) = issues.get(&(key, i)) {
+                        for &(consumer, amount) in rows {
+                            let last = profiles[i].take(start, amount)?;
+                            if let (Some(k), Some(t)) = (consumer, last) {
+                                let limit = expires.entry(k).or_insert((t, i));
+                                *limit = (*limit).min((t, i));
+                            }
+                        }
+                    } else {
+                        profiles[i].take(start, q)?;
+                    }
+                }
+            }
+            if let Some(rows) = outputs.get(key) {
+                for &(i, q, lag) in rows {
+                    if let Some(t) = crate::shared::usable(snapshot, end, lag) {
+                        profiles[i].change(t, q)?;
+                        let name = match key {
+                            NodeKey::Operation(k) => view.orders[&k.order_ref].durable_key.as_str(),
+                            NodeKey::Transfer(id) => view.transfers[id].durable_key.as_str(),
+                        };
+                        arrivals.insert((i, t), (name, key, lag));
+                        for rank in std::mem::take(&mut blocked[i]) {
+                            if let Some(k) = waiting.remove(&rank) {
+                                ready.insert(rank, k);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let scheduled = placement.window.is_ok();
         placements.insert(key, placement);
         sequence.push(key);
@@ -61,9 +317,27 @@ pub(crate) fn schedule<'v>(
                 unreachable!("each outgoing edge must match a pending predecessor")
             });
             if *count == 0 {
-                ready.insert(*rank, succ);
+                ready.insert(*rank, Pick::Work(succ));
             }
         }
+    }
+    for pick in waiting.into_values() {
+        let Pick::Work(key) = pick else { continue };
+        if let Some(trace) = limits.as_mut() {
+            let pool = &snapshot.pools[reasons[key].0];
+            trace.parts.entry(key.clone()).or_default().insert(
+                std::sync::Arc::new(crate::material::PartItem {
+                    number: pool.item.clone(),
+                    id: pool.item_id.clone(),
+                }),
+                None,
+            );
+        }
+        placements.insert(
+            key,
+            unscheduled(view, key, ExceptionType::MaterialUnavailable)?,
+        );
+        sequence.push(key);
     }
     // Only successful placements release successors. Visit the blocked
     // remainder in graph order so each failure reaches its direct successors.
@@ -82,35 +356,80 @@ pub(crate) fn schedule<'v>(
             sequence.push(key);
         }
     }
-    Ok((crp::report(view, placements, &baselines)?, sequence))
+    let mut result = crp::report(view, placements, &baselines)?;
+    result.sale_times = sale_times;
+    for e in &mut result.exceptions {
+        let Some(k) = e
+            .op_key
+            .clone()
+            .map(NodeKey::Operation)
+            .or_else(|| e.transfer_ref.clone().map(NodeKey::Transfer))
+        else {
+            continue;
+        };
+        if e.exception_type == ExceptionType::MaterialUnavailable
+            && let Some((_, reason)) = reasons.get(&k)
+        {
+            e.reason.clone_from(reason);
+        } else if let Some(wait) = waits.get(&k) {
+            e.reason.push_str(". ");
+            e.reason.push_str(wait);
+        }
+    }
+    Ok((result, sequence))
 }
 
 // One operation with every value of its rank. Lookups in the maps of the view
 // for each comparison take most of the time in a large snapshot.
+#[derive(Clone, Copy)]
+enum Pick<'v> {
+    Work(&'v NodeKey),
+    Sale(usize, usize),
+}
 struct Candidate<'v> {
-    node: &'v NodeKey,
-    has_work: bool,
+    node: Pick<'v>,
     // Only for latest_start, an order whose due time is just the end of the horizon.
     undated: bool,
     // The priority, the latest start, or the work of this and all later operations.
     value: i128,
     due_at: SchedTime,
+    order_type: u8,
     sort_key: (&'v str, i32, &'v str),
 }
 
-// Assign each operation a unique rank once. Zero work outranks every pick,
-// including when a zero-length chain becomes ready during placement.
-// Transfers come first in graph order and never affect each other's trip.
+// Assign each candidate a unique rank once.
 fn pick_order<'v>(
     view: &'v Validated<'_>,
     policy: PriorityPolicy,
-) -> Result<Vec<&'v NodeKey>, SchedError> {
+    pools: &[crate::shared::Pool],
+) -> Result<Vec<Pick<'v>>, SchedError> {
     let mut totals = BTreeMap::new();
-    let mut ranked = Vec::with_capacity(view.operations.len());
+    let mut ranked = Vec::with_capacity(view.topological_order.len());
     // Routing edges guarantee reverse line order within each order.
     for node in view.topological_order.iter().rev() {
-        let NodeKey::Operation(key) = node else {
-            continue;
+        let key = match node {
+            NodeKey::Operation(key) => key,
+            NodeKey::Transfer(id) => {
+                let trip = view.transfers[id];
+                let transit = i128::from(trip.transit_days) * 86_400;
+                ranked.push(Candidate {
+                    node: Pick::Work(node),
+                    undated: false,
+                    value: match policy {
+                        PriorityPolicy::LatestStart => i128::from(trip.due_at.0) - transit,
+                        PriorityPolicy::CriticalRatio => transit,
+                        _ => 0,
+                    },
+                    due_at: trip.due_at,
+                    order_type: match id {
+                        crate::TransferRef::TransferOrderLine(_) => 1,
+                        crate::TransferRef::FirmPlannedOrder(_) => 2,
+                        crate::TransferRef::PlannedOrder(_) => 3,
+                    },
+                    sort_key: (&trip.durable_key, 0, ""),
+                });
+                continue;
+            }
         };
         let op = view.operations[key];
         let order = view.orders[&key.order_ref];
@@ -135,26 +454,40 @@ fn pick_order<'v>(
                 unreachable!("validation rejects setup-aware selection")
             }
         };
-        let has_work = op.base_setup_s > 0
-            || match op.run_duration {
-                RunDuration::FixedSeconds(s) => s > 0,
-                RunDuration::RatePerHour(_) => !op.remaining_qty.is_zero(),
-            };
         ranked.push(Candidate {
-            node,
-            has_work,
+            node: Pick::Work(node),
             undated: policy == PriorityPolicy::LatestStart && order.without_due_time,
             value,
             due_at: order.due_at,
+            order_type: match key.order_ref {
+                crate::OrderRef::WorkOrder(_) => 1,
+                crate::OrderRef::FirmPlannedOrder(_) => 2,
+                crate::OrderRef::PlannedOrder(_) => 3,
+            },
             sort_key: op_sort_key(view, key),
         });
     }
-    ranked.sort_unstable_by(|a, b| {
-        a.has_work
-            .cmp(&b.has_work)
-            .then_with(|| a.undated.cmp(&b.undated))
+    for (i, p) in pools.iter().enumerate() {
+        for (j, &(due_at, _, _, _)) in p.sales.iter().enumerate() {
+            // Compare a sale by its date alongside ordinary work.
+            ranked.push(Candidate {
+                node: Pick::Sale(i, j),
+                undated: false,
+                value: if policy == PriorityPolicy::LatestStart {
+                    i128::from(due_at.0)
+                } else {
+                    0
+                },
+                due_at,
+                order_type: 0,
+                sort_key: ("", 0, ""),
+            });
+        }
+    }
+    ranked.sort_by(|a, b| {
+        a.undated
+            .cmp(&b.undated)
             .then_with(|| match policy {
-                PriorityPolicy::CriticalRatio if !a.has_work => Ordering::Equal,
                 PriorityPolicy::CriticalRatio => {
                     // Each product of an i64 due time and a u64 work total fits in i128.
                     (i128::from(a.due_at.0) * b.value).cmp(&(i128::from(b.due_at.0) * a.value))
@@ -162,15 +495,10 @@ fn pick_order<'v>(
                 _ => a.value.cmp(&b.value),
             })
             .then_with(|| a.due_at.cmp(&b.due_at))
+            .then_with(|| a.order_type.cmp(&b.order_type))
             .then_with(|| a.sort_key.cmp(&b.sort_key))
     });
-    let transfers = view
-        .topological_order
-        .iter()
-        .filter(|key| matches!(key, NodeKey::Transfer(_)));
-    Ok(transfers
-        .chain(ranked.into_iter().map(|row| row.node))
-        .collect())
+    Ok(ranked.into_iter().map(|row| row.node).collect())
 }
 
 // Sorted, disjoint intervals covering whole operation windows at or after zero.
@@ -198,7 +526,9 @@ fn place(
     config: &ScheduleConfig,
     node: &NodeKey,
     placements: &BTreeMap<&NodeKey, Placement>,
-    occupied: &mut Occupancy,
+    occupied: &Occupancy,
+    (shared, deadline): (SchedTime, Option<SchedTime>),
+    usable: impl Fn(SchedTime) -> Result<bool, SchedError>,
 ) -> Result<Placement, SchedError> {
     let finish = |pred: &NodeKey| placements[pred].window.ok().map(|(_, end)| end);
     let material = config.material_mode == MaterialConstraintMode::On;
@@ -206,7 +536,11 @@ fn place(
     let key = match node {
         NodeKey::Operation(key) => key,
         NodeKey::Transfer(id) => {
-            let input = view.transfers[id];
+            let mut input = view.transfers[id].clone();
+            if shared > SchedTime(0) && input.material_status != MaterialStatus::UnknownBlocked {
+                input.material_status = MaterialStatus::ReadyAt(shared);
+            }
+            let input = &input;
             return match crp::place_transfer(view, node, input, horizon, material, finish) {
                 Ok((trip, delayed_by)) => Ok(Placement {
                     window: Ok((trip.dispatch_at, trip.arrival_at)),
@@ -233,11 +567,13 @@ fn place(
     if material && let MaterialStatus::ReadyAt(ready) = op.material_status {
         start = start.max(ready);
     }
+    start = start.max(shared);
     if start > horizon {
         return unscheduled(view, node, ExceptionType::NoFitInHorizon);
     }
 
     let mut free = None;
+    let mut missed = None;
     let mut best: Option<(Projection<'_>, OperationWindow)> = None;
     // Projections are in durable-key order, so keep the first exact tie.
     for candidate in candidates {
@@ -252,6 +588,15 @@ fn place(
         let Some(w) = avoid_collisions(candidate, window, busy) else {
             continue;
         };
+        if !usable(w.start_at)? {
+            if missed
+                .as_ref()
+                .is_none_or(|(_, old): &(_, OperationWindow)| w.start_at < old.start_at)
+            {
+                missed = Some((candidate, w));
+            }
+            continue;
+        }
         if best
             .as_ref()
             .is_none_or(|(_, old)| (w.end_at, w.start_at) < (old.end_at, old.start_at))
@@ -259,24 +604,9 @@ fn place(
             best = Some((candidate, w));
         }
     }
-    let Some((winner, w)) = best else {
+    let Some((winner, w)) = best.or(missed) else {
         return unscheduled(view, node, ExceptionType::NoFitInHorizon);
     };
-    if w.start_at < w.end_at {
-        let busy = occupied.entry(winner.resource_id.clone()).or_default();
-        // Merge touching neighbors so a run of consecutive jobs costs one retry.
-        let first = busy.partition_point(|i| i.end_at < w.start_at);
-        let limit = busy.partition_point(|i| i.start_at <= w.end_at);
-        let mut span = TimeInterval {
-            start_at: w.start_at,
-            end_at: w.end_at,
-        };
-        for neighbor in &busy[first..limit] {
-            span.start_at = span.start_at.min(neighbor.start_at);
-            span.end_at = span.end_at.max(neighbor.end_at);
-        }
-        busy.splice(first..limit, [span]);
-    }
     let mut bookings = Vec::new();
     for (phase, segments) in [(BookingPhase::Setup, w.setup), (BookingPhase::Run, w.run)] {
         bookings.extend(segments.into_iter().map(|segment| ResourceBooking {
@@ -294,11 +624,13 @@ fn place(
         run_s: winner.run_s,
         bookings,
         waited: free != Some((w.end_at, w.start_at)),
-        delayed_by: None,
+        delayed_by: free
+            .zip(deadline)
+            .and_then(|((end, _), due)| (end > due).then_some(ExceptionType::MaterialDelayed)),
     })
 }
 
-fn avoid_collisions(
+pub(crate) fn avoid_collisions(
     candidate: Projection<'_>,
     mut window: OperationWindow,
     busy: &[TimeInterval],
@@ -699,7 +1031,7 @@ mod tests {
             ResourceSelector::Specific(m.clone()),
             RunDuration::FixedSeconds(0),
         );
-        let chain = b.order("Z", 20, [zero, second]);
+        let chain = b.order("Z", 6, [zero, second]);
         let urgent = b.order("B", 6, [job(&m, 2)]);
         b.edge(
             op_key(&chain, "second"),
@@ -708,32 +1040,16 @@ mod tests {
         );
         b.order("P", 3, [job(&m, 3)]);
         let mut snapshot = finite(b, PriorityPolicy::DueDate);
-        for policy in [PriorityPolicy::DueDate, PriorityPolicy::CriticalRatio] {
+        // The critical ratio puts work without duration last, so A goes before B there.
+        for (policy, a, b) in [
+            (PriorityPolicy::DueDate, (5, 9), (3, 5)),
+            (PriorityPolicy::CriticalRatio, (3, 7), (7, 9)),
+        ] {
             snapshot.config.priority_policy = policy;
-            if policy == PriorityPolicy::CriticalRatio {
-                // A wins at 10/4 < 6/2. At 14/4 it must yield to the newly ready B.
-                assert_eq!(
-                    windows(&schedule(&snapshot)?),
-                    [
-                        Some((3, 7)),
-                        Some((7, 9)),
-                        Some((0, 3)),
-                        Some((2, 2)),
-                        Some((2, 2))
-                    ]
-                );
-                snapshot.orders[0].due_at = SchedTime(14);
-            }
             let r = schedule(&snapshot)?;
             assert_eq!(
                 windows(&r),
-                [
-                    Some((5, 9)),
-                    Some((3, 5)),
-                    Some((0, 3)),
-                    Some((2, 2)),
-                    Some((2, 2))
-                ]
+                [Some(a), Some(b), Some((0, 3)), Some((2, 2)), Some((2, 2))]
             );
             assert_eq!(r.bookings.len(), 3);
             assert!(

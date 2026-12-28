@@ -107,7 +107,7 @@ async fn late_orders(
              FROM mrp_planned_order WHERE mrp_run_id = $1 AND order_type = 'work'
              UNION ALL
              SELECT id, origin_run_id, origin_planned_order_id, site_location_id,
-                    receipt_date, available_date, first_need_date
+                    receipt_date, available_date, mrp_due_date
              FROM mrp_firm_planned_order WHERE status = 'firmed' AND order_type = 'work'
          ), needs AS (
              SELECT w.id, min(r.need_date) AS first_need FROM work w

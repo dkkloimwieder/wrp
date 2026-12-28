@@ -19,7 +19,7 @@ use rust_decimal::Decimal;
 use sched_core::{SchedTime, SetupFrom, SetupMatrixEntry};
 use sim_core::conditions::{apply, factory, warnings};
 use sim_core::engine::RandomEvents;
-use sim_core::fixture::changes::all_changes;
+use sim_core::fixture::changes::release_changes;
 use sim_core::fixture::follow::{follow_short, follow_with};
 use sim_core::fixture::plant::{case_a, case_b, case_c, case_d};
 use sim_core::fixture::{DAY_S, date, purchase, sale, settings};
@@ -516,6 +516,7 @@ fn a_known_sale_ships_on_its_date_and_not_before() {
         sales: vec![sale("1", &p, 4, 8)],
         ..Opening::default()
     });
+    // Between two schedules a new sale takes free units on its day.
     for (notice, replan_days) in [(0, 1), (2, 1), (0, 5), (1, 3), (0, 30)] {
         let options = Options {
             replan_days,
@@ -537,6 +538,7 @@ fn a_new_sale_between_two_plans_takes_only_free_units() {
         ..Opening::default()
     });
     let weekly = Options {
+        supply_links: sched_core::shared::SupplyLinks::Fixed,
         replan_days: 14,
         ..days(10)
     };
@@ -547,12 +549,21 @@ fn a_new_sale_between_two_plans_takes_only_free_units() {
     let shipped = [run.shipped(0), run.shipped(1)];
     assert_eq!(shipped, [Some(hour(6, 0)), Some(hour(6, 0))]);
 
-    // One unit less, so the new sale has to wait for the next plan.
+    // The shared schedule does not know the new sale, so this sale takes only free units too.
+    let shared = Options {
+        supply_links: sched_core::shared::SupplyLinks::Shared,
+        ..weekly
+    };
+    let run = run_in(&plant, &known(3), &shared);
+    let shipped = [run.shipped(0), run.shipped(1)];
+    assert_eq!(shipped, [Some(hour(6, 0)), Some(hour(6, 0))]);
     let mut less = plant;
     less.opening.purchases[0].quantity = units(5);
     let run = run_in(&less, &known(3), &weekly);
     let shipped = [run.shipped(0), run.shipped(1)];
     assert_eq!(shipped, [Some(hour(6, 0)), None]);
+    let run = run_in(&less, &known(3), &shared);
+    assert_eq!([run.shipped(0), run.shipped(1)], [Some(hour(6, 0)), None]);
 }
 
 #[test]
@@ -667,7 +678,21 @@ fn real_orders(plan: &Planned) -> BTreeMap<&str, String> {
     let rows = rows.filter(|row| row.start_date.is_some());
     rows.map(|row| {
         let values = (&row.node, row.remaining_qty, row.start_qty);
-        let dates = (row.start_date, row.fixed_receipt_date);
+        // The schedule can replace the start in the snapshot. Check the
+        // immutable release and receipt on the job itself.
+        let start = if row.supply_type == mrp_core::SupplyType::WorkOrder {
+            let (release, receipt) = plan.fixed_jobs[&row.durable_key];
+            assert_eq!(row.fixed_receipt_date, Some(receipt));
+            Some(release)
+        } else {
+            row.start_date
+        };
+        let dates = (
+            start,
+            row.fixed_receipt_date,
+            row.mrp_dates,
+            &row.item_source_id,
+        );
         (row.durable_key.as_str(), format!("{values:?} {dates:?}"))
     })
     .collect()
@@ -815,7 +840,7 @@ fn a_job_gets_its_place_although_an_unknown_sale_can_take_the_same_free_units() 
         .iter()
         .map(|row| row.schedule.operations.len())
         .collect();
-    assert_eq!(placed[1..4], [0, 0, 1]);
+    assert_eq!(placed[1..4], [1, 1, 1]);
     assert_eq!(run.work(&a), [(0, hour(3, 0), hour(3, 1))]);
     // Nothing is left for the sale.
     assert_eq!((run.shipped(0), run.shipped(1)), (Some(hour(4, 0)), None));
@@ -840,10 +865,10 @@ fn no_schedule_sees_a_sale_that_is_not_known() {
         for (index, item) in ["P", "Q"].iter().enumerate() {
             let node = sim_core::fixture::node(item, "site");
             let key = format!("new {index}");
-            plant.opening.sales.push(sale(&key, &node, 2, 6));
+            plant.opening.sales.push(sale(&key, &node, 2, 11));
         }
         let with = run_in(&plant, &known(5), &options);
-        for day in 0..=6 {
+        for day in 0..=5 {
             let [one, other] = [&without, &with].map(|run| &run.schedules[day].schedule);
             assert_eq!(one, other, "plant {seed}, day {day}");
             compared += usize::from(!one.operations.is_empty());
@@ -1018,7 +1043,7 @@ fn a_notice_changes_no_released_order_in_the_cases_a_to_d() {
         let mut changes = |notice: Option<u32>, short: bool| {
             inputs.settings.conditions[0].sales_known_days = notice.map(Change::Set);
             let follow = if short { follow_short } else { follow_with };
-            all_changes(&follow(&inputs, &names, None).unwrap().days)
+            release_changes(&follow(&inputs, &names, None).unwrap().days)
         };
         // A notice that hides nothing is the same as no notice.
         for notice in [None, Some(3_650)] {
@@ -1418,4 +1443,66 @@ fn a_forecast_long_before_the_start_does_not_count() {
         let found = warned(&plant, known(2));
         assert_eq!(found.len(), expected, "day {day} with {back} days back");
     }
+}
+
+#[test]
+fn a_schedule_sees_a_sale_from_its_notice_day() {
+    let (b, p) = bought(1);
+    let plant = b.build(Opening {
+        stock: vec![(p.clone(), units(2))],
+        sales: vec![sale("1", &p, 2, 3)],
+        ..Opening::default()
+    });
+    let run = run_in(
+        &plant,
+        &known(2),
+        &Options {
+            replan_days: 7,
+            schedule_days: Some(1),
+            ..days(5)
+        },
+    );
+    assert!(run.schedules[0].schedule.sale_times.is_empty());
+    assert_eq!(
+        run.schedules[1]
+            .schedule
+            .sale_times
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        [hour(3, 0)]
+    );
+}
+
+#[test]
+fn a_phantom_sale_ships_when_both_parts_arrive() {
+    let (mut b, p) = bought(10);
+    let q = b.item("Q");
+    b.catalog.buy(&q, 10);
+    let kit = b.item("K");
+    b.station("M1", &kit.site_location_id, ALL_DAY, &[]);
+    b.make(
+        &kit,
+        0,
+        vec![step(10, "M1", 0, 60)],
+        &[(&p, units(1), 0), (&q, units(1), 0)],
+    );
+    let mut plant = b.build(Opening {
+        purchases: vec![purchase("1", &p, 1, 2), purchase("2", &q, 1, 4)],
+        sales: vec![sale("1", &kit, 1, 1)],
+        ..Opening::default()
+    });
+    for policy in plant
+        .catalog
+        .policies
+        .iter_mut()
+        .filter(|row| row.item_id == kit.item_id)
+    {
+        policy.phantom = true;
+    }
+    let run = plant.run(&Options {
+        replan_days: 7,
+        ..days(6)
+    });
+    assert_eq!(run.shipped(0), Some(hour(4, 0)));
 }

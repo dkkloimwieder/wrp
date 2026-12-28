@@ -15,9 +15,8 @@ use rust_decimal::Decimal;
 use serde::{Serialize, Serializer};
 
 use crate::{
-    ActionMessage, CapacityLoad, DemandRef, EnabledSupply, ExtKey, LotGroupId, LotOrigin,
-    PlannedOrderId, PlannedOrderLoad, PlanningResult, PoolNodeKey, ReqId, Requirement,
-    net::Lineage, pages::Pages,
+    ActionMessage, CapacityLoad, DemandRef, EnabledSupply, ExtKey, PlannedOrderId,
+    PlannedOrderLoad, PlanningResult, PoolNodeKey, ReqId, Requirement, net::Lineage, pages::Pages,
 };
 
 /// A lot that is late because other work has the hours of a work center.
@@ -50,9 +49,6 @@ pub struct CompactPlanningResult<'a> {
     // Not in the stored result. The messages have the same lots and dates.
     #[serde(skip)]
     pub(crate) capacity_delays: Vec<CapacityDelay>,
-    // One row for each lot, only for a snapshot with a history.
-    #[serde(skip)]
-    pub(crate) lot_origins: Option<Vec<(LotOrigin, LotGroupId)>>,
 }
 
 fn serialize_orders<S: Serializer>(
@@ -130,30 +126,6 @@ impl CompactPlanningResult<'_> {
     /// Work center loads by day.
     pub fn capacity_loads(&self) -> &[CapacityLoad] {
         &self.capacity_loads
-    }
-
-    /// Returns the values of a planned lot that a later plan needs.
-    ///
-    /// `None` only if the snapshot has no history, because a plan of the database
-    /// does not need the memory. With a history, also an empty one, each lot has values.
-    /// [PlanningResult] does not contain them.
-    ///
-    /// # Panics
-    /// Panics if the snapshot has a history and the run has no such lot.
-    pub fn lot_origin(&self, id: PlannedOrderId) -> Option<&LotOrigin> {
-        Some(&self.lot_origins.as_ref()?[id.slot()].0)
-    }
-
-    /// Returns the number of the group to which a planned lot belongs.
-    ///
-    /// Lots with the same number belong together. Do not use the split index for this.
-    /// `None` only if the snapshot has no history. Otherwise each lot has a group,
-    /// also if it is the only lot in it.
-    ///
-    /// # Panics
-    /// Panics if the snapshot has a history and the run has no such lot.
-    pub fn lot_group_id(&self, id: PlannedOrderId) -> Option<LotGroupId> {
-        Some(self.lot_origins.as_ref()?[id.slot()].1)
     }
 
     /// Returns the earliest need date of each planned lot from the final pegs.

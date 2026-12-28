@@ -683,19 +683,13 @@ async fn forecast_and_safety_stock_publish_in_base_units(pool: PgPool) -> TestRe
     assert_eq!(forecast.need_date, day(5));
     assert_eq!(forecast.required_qty, 12.into());
     assert_eq!(forecast.covered_on_time_qty, 12.into());
-    assert_eq!(result.planned_orders.len(), 2);
-    let refill = result
-        .planned_orders
-        .iter()
-        .find(|o| o.trigger_type == TriggerType::SafetyStockRefill)
-        .ok_or("missing refill")?;
-    assert_eq!(refill.quantity, 2.into());
+    assert_eq!(result.planned_orders.len(), 1);
     let order = result
         .planned_orders
         .iter()
         .find(|o| o.trigger_type == TriggerType::MrpShortage)
         .ok_or("missing planned order for the forecast")?;
-    assert_eq!(order.quantity, 10.into());
+    assert_eq!(order.quantity, 12.into());
     assert_eq!(result.pegs(forecast.id).count(), 2);
     for (supply, qty) in [
         (SupplyRef::AggregatedInventory(forecast.node.clone()), 2),

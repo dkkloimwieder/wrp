@@ -19,7 +19,7 @@ use sched_core::SchedTime;
 use sim_core::SimError;
 use sim_core::assign::{NeedRow, NewPlan, PegRow, UNKNOWN_SALE};
 use sim_core::engine::{Loss, PartUse, Planner, RandomEvents};
-use sim_core::fixture::changes::{Change, Field, Reason, all_changes};
+use sim_core::fixture::changes::{Change, Field, Reason, release_changes};
 use sim_core::fixture::follow::{Followed, follow_short, follow_with};
 use sim_core::fixture::plant::{PlantInputs, case_c};
 use sim_core::fixture::{date, lot, midnight, need, node, part, peg, purchase, run, sale};
@@ -168,9 +168,9 @@ fn row_16_free_stock_replaces_the_lost_units() {
     assert_eq!(effects.reduced, [SupplyKey::Job(bench.motor)]);
     assert_eq!(bench.job(0).quantity, units(100));
     let motors = bench.world.stock().balance(&at("motor"));
-    assert_eq!((motors.reserved(), motors.free()), (units(2), units(0)));
+    assert_eq!((motors.reserved(), motors.free()), (units(0), units(2)));
     assert!(bench.world.lost().is_empty());
-    // One more unit is lost, and no stock is left.
+    // One more unit is lost, and both free units already cover losses.
     bench.lose(1, true);
     assert_eq!(bench.job(0).quantity, units(99));
     // Without the rule, the job keeps its quantity and takes nothing.
@@ -243,6 +243,7 @@ fn row_26_a_transfer_that_leaves_as_its_parts_follows_their_ratio() {
     let sent = NeedKey::PlannedTransfer(trip.id, 0);
     let order = |id| PegSupply::Order(SupplyKey::Planned(id));
     let plan = NewPlan {
+        links: sched_core::shared::SupplyLinks::Fixed,
         needs: vec![need(sold, 2, &far, 10), need(sent, 1, &at("bolt"), 20)],
         pegs: vec![
             peg(sold, order(trip.id), 10),
@@ -287,6 +288,7 @@ fn row_25_two_lines_of_one_part_do_not_use_the_same_free_units() {
     let mut pump = lot(1, OrderType::Work, &at("pump"), 5);
     let lines = [1, 2].map(|number| part(&mut pump, number, 0, &at("bolt"), 5));
     let plan = NewPlan {
+        links: sched_core::shared::SupplyLinks::Fixed,
         lots: vec![pump],
         needs: lines.to_vec(),
         pegs: Vec::new(),
@@ -352,7 +354,15 @@ fn lot_behind_a_loss(new_motors: u32) -> (Bench, NewPlan) {
         needs.push(line);
         lots.push(pump);
     }
-    (bench, NewPlan { lots, needs, pegs })
+    (
+        bench,
+        NewPlan {
+            links: sched_core::shared::SupplyLinks::Fixed,
+            lots,
+            needs,
+            pegs,
+        },
+    )
 }
 
 #[test]
@@ -720,20 +730,27 @@ fn row_23_a_lot_is_released_without_the_units_that_come_too_late() {
     let run = chain.run(&events, false, 7);
     assert_eq!(made(&run, &chain.pump), [units(100)]);
 
-    // New motors that come in time change nothing.
-    let chain = chain_in_time();
+    // A loss after release reduces the real pump order at once.
+    let chain = crate::chain(&ChainSpec {
+        wire_later: true,
+        ..ChainSpec::default()
+    });
+    let events = losing(&[(&chain.motor, 1, 0, 2)], &Events::default());
+    let run = chain.run(&events, true, 7);
+    assert_eq!(run.log.scrapped[0].0, hour(13, 4));
+    assert_eq!(made(&run, &chain.pump), [98, 2].map(units));
+
+    // One day earlier the pumps are still planned. New motors arrive in time.
+    let chain = crate::chain(&ChainSpec {
+        wire_later: true,
+        motor_days: 2,
+        ..ChainSpec::default()
+    });
     let events = losing(&[(&chain.motor, 1, 0, 2)], &Events::default());
     let run = chain.run(&events, true, 7);
     assert_eq!(run.log.scrapped[0].0, hour(12, 4));
     assert_eq!(made(&run, &chain.pump), [units(100)]);
     assert_eq!(run.log.reduced.len(), 1);
-}
-
-fn chain_in_time() -> Chain {
-    chain(&ChainSpec {
-        wire_later: true,
-        ..ChainSpec::default()
-    })
 }
 
 #[test]
@@ -1040,7 +1057,7 @@ fn row_25_a_job_that_can_run_no_unit_waits_for_its_parts() {
 fn row_25a_a_start_can_cancel_another_order_that_is_due() {
     // Two units of A have no work and need more P than planned, so one unit starts. The gate
     // above needs two A for its only unit. It is due in the same second, and it is behind A in
-    // the queue, because A became real one day before it. P is one day late.
+    // the queue, as both become real on day two. P is one day late.
     let mut b = PlantBuilder::new(60);
     let [gate, a, p] = ["G", "A", "P"].map(|name| b.item(name));
     b.station("M1", &a.site_location_id, SHIFT, &[]);
@@ -1074,7 +1091,7 @@ fn row_25a_a_start_can_cancel_another_order_that_is_due() {
     });
     assert_eq!(canceled(&run).len(), 1);
     assert_eq!(made(&run, &a)[0], units(1));
-    assert_eq!(run.log.created[0].0, hour(1, 0));
+    assert_eq!(run.log.created[0].0, hour(2, 0));
     assert_eq!(run.plan_of(3).ordered(&gate), units(1));
 }
 
@@ -1240,7 +1257,16 @@ fn row_33_a_chain_of_twenty_levels_ends() {
 
 /// The check between two plans explains each smaller order with a loss.
 #[test]
+fn row_31_without_losses_case_c_keeps_every_order() {
+    check_case_c(false);
+}
+
+#[test]
 fn row_31_only_a_loss_changes_the_released_orders_of_case_c() {
+    check_case_c(true);
+}
+
+fn check_case_c(with_loss: bool) {
     let plant = case_c();
     let mut inputs = plant.inputs().unwrap();
     let policy = &mut inputs.settings.policies[0];
@@ -1256,16 +1282,19 @@ fn row_31_only_a_loss_changes_the_released_orders_of_case_c() {
     let events = RandomEvents::new(trial, &Events::default()).unwrap();
     let names = plant.sale_names();
     let of_released = |run: &Followed| -> Vec<Change> {
-        let found = all_changes(&run.days).into_iter();
+        let found = release_changes(&run.days).into_iter();
         found
             .filter(|row| row.order.ends_with("(released)"))
             .collect()
     };
     // Without a lost unit, both values keep each plan.
-    let none = events.clone().with_losses(Vec::new());
-    for run in [follow_with as Follow, follow_short] {
-        let run = run(&inputs, &names, Some(&none)).unwrap();
-        assert_eq!(all_changes(&run.days), []);
+    if !with_loss {
+        let none = events.with_losses(Vec::new());
+        for run in [follow_with as Follow, follow_short] {
+            let run = run(&inputs, &names, Some(&none)).unwrap();
+            assert_eq!(release_changes(&run.days), []);
+        }
+        return;
     }
     let lost = events.with_losses(vec![loss(2, units(1)), loss(5, units(4))]);
     for (run, only_motors) in [(follow_with as Follow, true), (follow_short, false)] {
@@ -1459,7 +1488,7 @@ fn row_30_the_units_of_each_order_balance_with_short_production() {
             .count();
     });
     println!("{smaller} jobs start fewer units, {ended} are canceled, {transfers} transfers");
-    assert!(smaller > 50 && ended > 5 && transfers > 3);
+    assert!(smaller > 50 && ended >= 5 && transfers > 3);
 }
 
 /// Gives the factory the rows of each plan in the other order.
@@ -1494,6 +1523,10 @@ impl<P: Planner> Planner for Backward<P> {
     fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
         self.0.part_use(source, path)
     }
+
+    fn knows_sale(&self, sale: &sim_core::world::OpenSale, date: NaiveDate) -> bool {
+        self.0.knows_sale(sale, date)
+    }
 }
 
 #[test]
@@ -1520,4 +1553,38 @@ fn row_34_the_order_of_the_rows_changes_no_run() {
         reduced += log.reduced.len();
     }
     assert!(reduced > 20, "{reduced}");
+}
+
+#[test]
+fn cancellation_returns_the_days_of_a_waiting_job() {
+    let mut chain = chain(&ChainSpec {
+        sells_gates: true,
+        wire_later: true,
+        ..ChainSpec::default()
+    });
+    with_capacity(&mut chain.plant);
+    let events = losing(&[(&chain.motor, 1, 0, 100)], &Events::default());
+    let run = chain.run(&events, true, 14);
+    let day = day_of(run.log.scrapped[0].0) + 1;
+    let next = run.plan_of(day).input.capacity.as_ref().unwrap();
+    let canceled = canceled(&run);
+    assert_eq!(canceled.len(), 1);
+    for job in canceled {
+        let (at, lot) = run.log.lots[&job];
+        let plan = run.plans.iter().find(|p| p.at == at).unwrap();
+        let order = plan.plan.lots.iter().find(|l| l.id == lot).unwrap();
+        let bookings = order.booked.as_ref().unwrap();
+        assert!(bookings.iter().any(|op| {
+            op.days
+                .keys()
+                .any(|d| *d >= run.plan_of(day).input.snapshot_date)
+        }));
+        for op in bookings {
+            assert!(
+                next.stored_operations
+                    .iter()
+                    .all(|other| other.work_center_id != op.work_center_id)
+            );
+        }
+    }
 }

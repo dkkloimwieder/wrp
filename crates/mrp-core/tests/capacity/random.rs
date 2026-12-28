@@ -168,12 +168,10 @@ pub(super) fn convert(mut s: PlanningSnapshot, r: &PlanningResult, half: bool) -
         let gr_days = policy.unwrap().gr_processing_days;
         let due = mrp_core::schedule::due_date(&site, o.receipt_date, need, gr_days).unwrap();
         row.wanted_date = Some(due).filter(|date| *date < o.receipt_date);
-        let delay = r.actions.iter().find(|m| {
-            m.action_type == mrp_core::ActionType::CapacityDelay
-                && m.target == mrp_core::ActionTarget::PlannedOrder(o.id)
-        });
-        let refill = o.trigger_type == mrp_core::TriggerType::SafetyStockRefill;
-        row.refill_date = delay.and_then(|m| m.suggested_date).filter(|_| refill);
+        row.mrp_dates = o
+            .mrp_start_date
+            .zip(o.mrp_due_date)
+            .map(|(start, due)| mrp_core::MrpDates { start, due });
         row.bom_id = o.bom_id.clone();
         row.vendor_id = o.vendor_id.clone();
         row.available_date = Some(o.available_date);
@@ -242,6 +240,60 @@ fn check_consecutive(seed: u64, wc: &WorkCenterCapacity, rows: &[&mrp_core::Plan
         expected.collect::<Vec<_>>(),
         "seed {seed}, {rows:?}"
     );
+}
+
+// These plants have only free stock, purchases and planned work.
+// Check the balance immediately before this split on its material date.
+#[expect(clippy::unwrap_used, reason = "the fixture rows exist")]
+fn restores_floor(s: &PlanningSnapshot, r: &PlanningResult, lot: &mrp_core::PlannedOrder) -> bool {
+    let due = lot.mrp_due_date.unwrap();
+    let node = &lot.node;
+    let policy = s
+        .policies
+        .iter()
+        .find(|p| p.item_id == node.item_id && p.site_location_id == node.site_location_id)
+        .unwrap();
+    let stock: Decimal = s
+        .opening_stock
+        .iter()
+        .filter(|b| &b.node == node)
+        .map(|b| b.free_qty)
+        .sum();
+    let purchases: Decimal = s
+        .supplies
+        .iter()
+        .filter(|p| &p.node == node && p.available_date.is_some_and(|d| d <= due))
+        .map(|p| p.remaining_qty)
+        .sum();
+    let prior: Decimal = r
+        .planned_orders
+        .iter()
+        .filter(|o| &o.node == node && o.id < lot.id && o.mrp_due_date <= Some(due))
+        .map(|o| o.quantity)
+        .sum();
+    let used: Decimal = r
+        .requirements
+        .iter()
+        .filter(|row| {
+            let date = match row.enables_supply {
+                Some(mrp_core::EnabledSupply::PlannedOrder(id)) => r
+                    .planned_orders
+                    .iter()
+                    .find(|o| o.id == id)
+                    .unwrap()
+                    .mrp_start_date
+                    .unwrap(),
+                _ => row.need_date,
+            };
+            &row.node == node && date <= due
+        })
+        .map(|r| r.required_qty)
+        .sum();
+    let balance = stock + purchases + prior - used;
+    due < lot.available_date
+        && policy.safety_stock_qty > Decimal::ZERO
+        && balance < policy.safety_stock_qty
+        && balance + lot.quantity > Decimal::ZERO
 }
 
 #[test]
@@ -313,21 +365,10 @@ fn capacity_12_random_load_and_sequence() {
                 && o.bom_revision_id.is_some()
                 && o.trigger_type == mrp_core::TriggerType::MrpShortage
             {
-                // The lots of a period with a safety stock are due on its first day, also
-                // if their first need is later.
-                let policies = s.policies.iter().filter(|row| {
-                    (&row.item_id, &row.site_location_id)
-                        == (&o.node.item_id, &o.node.site_location_id)
-                });
-                let refills = policies.clone().any(|row| {
-                    row.lot_sizing_rule == mrp_core::LotSizingRule::Poq
-                        && !row.safety_stock_qty.is_zero()
-                });
                 let on_time = o.available_date <= *need;
-                assert!(
-                    booked == on_time || refills && !booked,
-                    "seed {seed}, {o:?}"
-                );
+                if booked != on_time {
+                    assert!(!booked && restores_floor(&s, &r, o), "seed {seed}, {o:?}");
+                }
             }
             if let Some(rev) = o.bom_revision_id.as_ref().filter(|_| booked) {
                 let mut prev = o.release_date;
@@ -562,7 +603,7 @@ fn default_plan_digests() {
     }
     assert_eq!(
         digests,
-        [13_124_264_236_880_672_236, 18_260_473_178_879_967_258]
+        [13_484_483_150_210_204_483, 13_200_587_712_302_910_974]
     );
 }
 
@@ -734,6 +775,6 @@ fn transfer_phantom_and_cycle_digests() {
     add_plan_digests(snapshot, &mut digests).unwrap();
     assert_eq!(
         digests,
-        [4_329_983_718_779_203_872, 12_137_018_704_850_618_240]
+        [10_908_120_583_975_148_207, 539_279_054_748_804_851]
     );
 }

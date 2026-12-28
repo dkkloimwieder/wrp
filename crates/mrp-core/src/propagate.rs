@@ -340,7 +340,7 @@ pub(crate) fn run(
         &dates,
         &recommend::Receipts {
             unassigned: &inputs.receipts,
-            kept_firm_orders: &inputs.kept_firm_orders,
+            firm_needs: &inputs.firm_needs,
         },
         margins,
         result,
@@ -457,7 +457,12 @@ fn walk<'a>(
                     "Receipt {key} for item {item} is overdue. An input prevents a reliable availability date."
                 )
             }
-            (Some(day), _) => format!("Item {item} is projected to be available late on {day}."),
+            (Some(day), _) => {
+                let days = timing
+                    .nominal_date()
+                    .map_or(0, |due| (day - due).num_days());
+                format!("Item {item} is projected to arrive {days} days late on {day}.")
+            }
             (None, Timing::Existing(receipt))
                 if net::receipt_timing(receipt, snapshot_date, calendars)?.is_none() =>
             {
@@ -562,13 +567,25 @@ impl Timing<'_> {
                 if inputs.len() == 0 && (!work || receipt.remaining_run_days.is_none()) {
                     return Ok(Projected::On(date));
                 }
-                // Keep the original floor and honor a later revised ETA so propagation
-                // never promises availability earlier than netting did.
-                let floor = receipt.available_date.max(Some(date));
+                if receipt.revised_eta_date.is_some() && work {
+                    return Ok(Projected::On(date));
+                }
+                let floor = Some(date);
                 existing(receipt, floor, inputs, snapshot_date, calendars)
             }
         }
     }
+}
+
+/// Earliest receipt before any delay from other inputs.
+pub(crate) fn earliest_receipt(
+    receipt: &SupplyOccurrence,
+    today: NaiveDate,
+    calendars: &CalendarIndex<'_>,
+) -> Result<Option<NaiveDate>, PlanError> {
+    Ok(Timing::Existing(receipt)
+        .project(std::iter::empty(), today, calendars)?
+        .date())
 }
 
 fn existing(

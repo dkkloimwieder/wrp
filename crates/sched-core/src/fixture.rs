@@ -73,6 +73,7 @@ impl Default for SnapshotBuilder {
     fn default() -> Self {
         Self {
             snapshot: SchedulingSnapshot {
+                pools: Vec::new(),
                 config: ScheduleConfig {
                     capacity_mode: CapacityMode::Infinite,
                     direction: Direction::Forward,

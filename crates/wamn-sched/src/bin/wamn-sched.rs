@@ -63,6 +63,9 @@ struct RunArgs {
     /// Order requires --material on.
     #[arg(long, value_enum, default_value = "operation")]
     material_scope: MaterialScope,
+    /// Share free units or keep every MRP assignment.
+    #[arg(long,value_parser=["shared","fixed"])]
+    supply_links: Option<String>,
     /// Allow planned and firm planned orders to start this many calendar days early.
     /// Use -1 for no release date limit. Early starts require --material on.
     #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
@@ -131,6 +134,13 @@ fn options(args: RunArgs) -> Result<RunOptions> {
                 MaterialScope::Order => wamn_sched::MaterialScope::Order,
             },
             max_days_early: args.max_days_early,
+            supply_links: args.supply_links.as_deref().map(|v| {
+                if v == "fixed" {
+                    sched_core::shared::SupplyLinks::Fixed
+                } else {
+                    sched_core::shared::SupplyLinks::Shared
+                }
+            }),
             priority_policy,
             fail_fast: args.fail_fast,
             mrp_run_id: args.mrp_run,
@@ -155,6 +165,7 @@ async fn main() -> Result<()> {
         "Run {}  status {status}  admission {}",
         result.run_id, result.admission_seq
     );
+    println!("Firmed orders {}", result.firmed_orders);
     let counts = result.counts;
     println!(
         "Operations {}  Bookings {}  Load rows {}  Exceptions {}  Orders {}  Warnings {}",

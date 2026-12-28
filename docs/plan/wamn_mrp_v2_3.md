@@ -1087,449 +1087,72 @@ The extra centers do not bring in unrelated orders.
    For receipt on or before Day 0, place remaining work forward from Day 0.
    An order from a late lot has a receipt date after its expected finish. Place it backward from that date like all other orders.
 
-### 4.3 Per-Node Netting, Iterative Late-Supply Reconciliation & Explosion (`mrp-core`)
+### 4.3 Netting by day and hours by date (`mrp-core`)
 
-**Optional row limit.** With capacity on or off, `max_plan_rows` limits the sum of planned orders and requirements per run.
-The default is null, which means no limit. A plan that exactly meets the limit can proceed.
-Count each input requirement once after horizon filtering and forecast consumption.
-Count a phantom parent and each child separately. Before BOM explosion, reserve a row for each component requirement.
-Before creating a transfer dispatch requirement, reserve its row.
-After source selection, reserve one row per lot in the complete split before creating any of its orders.
-Discarded trials and retries use no rows. Supplies, pegs, messages and load rows do not count.
+Plan each item, site and pool after its parents. Honor hard reservations first.
+Keep expired stock and uncertain receipts out of free supply.
 
-If a reservation exceeds the remaining rows, stop planning immediately.
-If a split exceeds both the remaining rows and the 10,000-lot limit, report the row limit.
-Mark the run as `failed` and keep the published plan. The API returns HTTP 422.
-The API and command report the limit and suggest a shorter horizon, less demand or a larger maximum order quantity.
+**Step A.** Start with usable stock. Add open orders from their expected arrival
+minus `open_order_tolerance_days`, including orders beyond the horizon. Zero
+means on time. Empty (the default) counts every order from the first day.
+Subtract needs and expired stock. Ignore expiry after the calculation horizon. When the balance falls below safety stock,
+add lots sized by the item settings. A rework job cannot supply its own input.
 
-**Planning order.**
-Build one sourcing graph from all active sources that touch the calculation interval at nodes
-that need a route. Each make source links to its BOM components. Each transfer links to its
-origin for the same item. Only transfers across the selected `subsidiary_id` boundary end at
-external leaves. A consolidated simulation uses the same graph as an authoritative run.
-Reject a cycle even if the sources in it never share a day.
-Process parents before children in Kahn's topological order. Keep pools separate at each node.
-A node represents one item at one site. It becomes ready when all possible parents finish.
-Take the smallest ready item and site key, with capacity on or off. Finish the entire node before choosing another.
-This order never depends on hours.
+Report `reschedule_in` only when arrival is after the need.
+For a late firm order report lateness on the need. Recommend an earlier
+receipt only if hours brought its component need forward and the order
+would have covered the original date. Never recommend moving a firm order out.
 
-**Plan dates with capacity on.** Step 1 nets each node with the dates of the empty shop.
+Keep overdue dates separate, including for POQ. For POQ start the period
+at the first uncovered need. Compare each source at that date with the
+quantity through its last valid need in the period. If a later need can
+be met sooner on its own, shorten the late group before that need.
+Check the resized lots against the retained deadlines, including the first.
+If necessary compare sources again for the first need alone.
+After 10,000 lots, separate needs on one day can start
+another split. A single need still has the 10,000-lot limit.
 
-* A make lot with a rated route takes its release from the empty shop and not from its lead time. Purchases, transfers and routes without rates use the lead time.
-* Each lot of a split gets the date of the first need that it covers. This is its **plan date**. Its release in the empty shop is the need date of its parts.
-  To find it, MRP assigns the supplies of a pool to the needs a second time. The order of the supplies is first day of the group, last usable day, number in the group, and existing orders before new lots.
-  An existing order without a history takes the earlier of its own date and the first need that it covered.
-* Without a history, open orders with equal needs serve the lots with the first hours, by receipt date.
-  Planned lots with one need day and one priority have equal needs in step 1. Step 2 places the lot with the lowest number last.
-  So the new lots go to the lowest numbers, and the open order with the first receipt goes to the highest number. This changes no quantity. Stock stays with its need.
-* All lots of one item, site, pool and trigger with the same first need day are one **group**, also with `combine_days = 0`. A new lot takes the lowest free number of its group.
-* If the lots of a POQ period also restore the safety stock, they all keep the first day of the period.
-* Needs with equal date, priority and rank sort by their parent: item, site, pool, trigger, plan date and number in the group. The BOM line comes last.
-* A lot covers its needs from its plan date on, also if it arrives later. If a refill, a reorder lot or a late order takes a need from a receipt that comes sooner, give the need the receipt that comes sooner. This changes only pegs.
-* If an earlier and a later need both wait, the earlier need gets the receipt that comes first. This also holds with capacity off and for orders with a first date.
+For `combine_days`, group shortages that share a source. With `combine_start`
+set to `fixed` (the default), count windows from Monday 1970-01-05.
+With `first_need`, start at the first uncovered need.
 
-**Hours by date.** After all nodes are netted, step 2 gives hours to the lots. `capacity/by_date.rs` does this.
+**Step B.** Take needs by MRP date. On a tie, components of a pure
+planned safety refill follow regular needs. Within each rank compare
+business keys including the component path. Forecasts precede orders,
+which precede sales. Numeric priority does not decide. A planned key
+uses `order:planned:` and the lot sequence padded to 20 digits.
 
-1. Reserve the hours of existing orders under section 4.2.
-2. A lot is ready when all planned parents of its parts have their dates. Its need is the earliest need that it covers, at the release of its parent.
-3. Take the ready lot with the latest need. For equal needs, take the smaller item, site and lot number. Place it by section 4.1 and give its release to its parts.
-4. A refill belongs to the needs of its day. A reorder lot has no need, so it takes Day 0 and comes last.
-5. At the end, find the expected finish of the late lots.
+Use all stock first, including soft and hard safety stock.
+Only hard allocations reserve units. Soft links explain which needs use
+the supply. Units left after needs cover safety stock before any excess.
+A refill keeps its trigger and quantity even if a need uses it. Only hard
+policy reports a separate safety stock shortfall and recovery. Assign real orders and new lots together in
+`mrp_due_date` order. Real orders win ties. Among lots tied on the MRP date,
+use the earliest usable receipt first. This date order says which demand the
+order covers. With a tolerance, rank an open order by its expected arrival
+minus the tolerance, even when the tolerance is zero.
+Use `mrp_start_date` to calculate material quantities.
+Use the scheduled need date to check whether a lot is still usable.
 
-The latest need comes first, so a lot takes only hours that the lots after it left free. A release of the first lots then moves no later lot.
-Step 2 changes only dates. A full center makes a lot late. It never changes a quantity, a source or a peg.
-An open part that now comes too late stays with its parent. The parent gets `late_component`.
+**Hours by date.** Publishing a schedule firms planned work in the same transaction.
+Only the first operation needs a slot that starts within
+`firm_window_days` (7 days by default). An empty window setting firms all
+work with a first slot. Later jobs remain a preview.
 
-**Needs that hours moved.** An open order without a history keeps the day to which hours moved it. The need date of its parts is then earlier than in the plan that ordered them.
-This is not a real earlier need, so MRP keeps the open orders for these parts. It advises to expedite them and plans no second order.
-With capacity on, `net/moved.rs` finds the **plan day** of these parts again in each run. The plan day is the latest start of the parent without the hours of other work.
+For firm and open jobs, read the slots of the last published schedule.
+Use the first start, the last finish and the hours on each booked day.
+Count open shift hours of the work center from the actual start to the snapshot, even outside the slot.
+Count overlapping shifts once. Without an active calendar, no shift hours count.
+Keep open work in the remaining slot. Book the remaining open hours today if they no longer fit in the slot.
+An open job with a past slot finishes no earlier than today.
+Supply arrives at the finish. Apply goods processing before use.
+Firming copies the planned daily hours in the same transaction, including when publication firms the job.
+A job with a complete schedule uses its slots. Until the job has an end, its supply keeps the MRP due date.
+Use its valid stored days first, including after conversion. Otherwise reconstruct its hours as in section 4.2.
 
-1. Take the first need of each open work order, firm planned order and transfer awaiting dispatch.
-   With a safety stock, the order is needed at the latest when the supplies before it no longer cover the needs and the safety stock. Stock that expires covers nothing after its last usable day.
-   An order without a need and a reorder have no plan day.
-2. The plan day is the latest release for this need in the empty shop, but not before the start of the order.
-   A transfer and an order without rates use the lead time. They have a plan day only if they come before their need.
-3. Before the netting of the part, find which open orders serve which needs. The open orders must serve as many units as if each of these needs still had its plan day.
-   If the vendor delayed an order, its first date counts. This also holds for the need that gives its order away.
-   * Stock that expires in the plan first serves the first needs by their real dates.
-   * A need takes units that come by its plan day. A need without a plan day takes units that come by its real date.
-     If it still misses units, it takes a later receipt only if the receipt comes before a new lot.
-   * A need with a plan day gets at least as many units as with its real date.
-   * If all sources of the item are purchases, a need without a plan day can give its units away. This holds only if a new lot can serve it in time.
-   * The need with the first real date goes first. So the new lots are for the last needs.
-   * The safety stock is a need too. A receipt counts for it if the receipt does not come later than a refill of today.
-4. Compare with the real dates. The rule has a use if a need with a plan day or the safety stock gains units. It also has a use if fewer units are missing in total. Otherwise the plan stays as it is without this rule.
-   The production time of a made lot depends on its units. If the first comparison of a made item shows no use, compare again with the groups and the missing units of the netting.
-   If the rule has a use, take the needs that have a plan day out of the netting, together with their units.
-   If one of them or the safety stock still misses units, take the units of all other needs out too. A new lot can then not take their place.
-5. After the netting, exchange the units of each need that waits for its order. The need takes units that come sooner:
-   * free units, also those of the safety stock and of a new lot
-   * units of a later need, if the open order still comes in time for the later need.
-
-   A new lot of a made item counts only if it comes by the real date. The order that becomes free can serve the next need that waits.
-
-The netting has only real dates. The open order gets `reschedule_in` to the real date.
-MRP still plans a new lot for a real earlier need, for missing units and if the open order comes after the plan day. The new lot has the source of the real date.
-Orders for the safety stock follow the same rule. If a purchased item is on time for a need without this rule, it stays on time for this need. There are two exceptions. A need can wait until its plan day, and another need of the same day or of an earlier day can get the units.
-
-Known limits:
-
-* **Made items and transfers.** If an item has another source than a purchase, no need gives its order away. A new lot can wait for its own parts, and MRP plans these parts later.
-  Example: a pump job needs 8 frames on D4. An open job makes 8 frames for D9, and a sale needs 8 frames on D20. The sale keeps the open job, and MRP plans new frames for the pump job.
-* **Late parts of the kept order.** An open job counts from its planned receipt date, also if its own parts are late. The need then waits longer than its plan day. A planned lot has the same limit.
-  The units that stay for a later need can then belong to a job that ends too late.
-  In 300,000 random plants with a made item, 337,417 of its sales were on time without the rule. With the rule, 38 of them were late, and 387 other sales became on time.
-* **Jobs over several days.** The plan day uses the rates and the empty shop, but the hours of a real job can cover more days. If nobody follows the message, the job can end after its need.
-  In random plants in which only hours moved the jobs, 185,057 sales have a date. Without the rule, 153,695 are on time. With the rule, 583 of these are late in the projection.
-* **Lot limits.** A minimum or a multiple can make a new lot larger than the missing units. MRP can then order more units than without the rule.
-  This occurred in 747 of 74,822 random plants with a minimum or a multiple.
-* **Stock that expires.** It serves the first needs, although a job among them could wait for an open order. MRP then orders more units than for the plan days.
-  This occurred in 1,182 of 49,759 random plants with such stock.
-* **Several vendors and hours.** A later need can give its purchase away and then get a new lot from another vendor. MRP checks that this lot comes in time, but it does not know the maximum of the source and the hours of new lots at this point.
-  If these hours then need the parts earlier, the new lot can be late.
-* **A job for two needs.** The first need of a job sets the plan day of all its parts. If hours change the order of two jobs, more parts are necessary early. MRP orders the parts that no open order brings by this day.
-  In 40,000 random plants with a made part and one to three jobs, 3,017 plants ordered parts again. In each of them, the hours changed the order of the jobs.
-* **Safety stock.** If a need takes the safety stock, the order that fills it again gets no message, also if it comes much later.
-* **Delayed purchases.** A delayed order counts from its first date. So a sale can get the delayed order of a job that has more time, and the sale is then late.
-* **Refill beside a group.** With a safety stock and `combine_days` above 1, a need that moved can change its group. MRP can then plan a refill that is not necessary on the plan days.
-* **Smaller groups.** A need that leaves the netting makes its group smaller, so a new lot for the rest can come sooner. MRP can then plan this lot, although the complete group waits for an open order.
-* **Goods in transit.** They count like a work order in process. This is a decision of the owner. MRP keeps them for their need, although nobody can expedite them.
-* **Changes by a person.** The snapshot does not say who moved a date. If a person starts a job earlier or moves its sale to a later day, the same rule holds.
-
-**History (simulation only).** After a release, an order has other dates and its goods can come early. A new plan can then form other groups.
-The simulation keeps a few values of the plan that made each order and returns them in `PlanningSnapshot.history`. MRP then sees the same plan again.
-MRP writes one `LotOrigin` for each planned lot: plan date, plan release, group, number, priority, rank and planned available date.
-
-* An order with a history covers needs from its plan date on. Units that are in stock before this date still count from the plan date.
-* Units that no need uses from the plan date on are free. Early goods count at once. An open order that comes earlier than planned counts from its expected date. A refill keeps its units.
-* Parts that a job took before its plan release still count as needs on that day.
-* The output has the real dates and the real stock. No history row reaches the output.
-* If all work is as planned, early or late, no lot that is not released changes. Tests compare each day of many random plants.
-
-A snapshot from the database has no history. It uses the dates of the orders.
-Known limit: with capacity off, the lots of a split share one date and equal needs do not sort by their parent. So a release can change other lots, also with a history.
-In 300 random plants, this changed 1,587 of 600,539 lots.
-
-**Day for source selection.** Start with the date that triggered the order.
-
-| Lot | Day for source selection |
-| :--- | :--- |
-| Shortage | The shortage need date |
-| Period order quantity (POQ) | The first need date |
-| Reorder point (ROP) | `snapshot_date` |
-| Safety stock refill | The day of the refill check |
-
-In `sourcing.rs`, `sources_for` limits the lookup to `[snapshot_date, calc_horizon_date]`.
-Look up past needs on Day 0 and retained needs beyond the horizon on its last day.
-If any active sources are valid that day, keep the original date for scheduling.
-In a gap, find the latest earlier day in the interval with a valid source. If there is
-none, take the first later day with a valid source. Schedule for that day. The usual
-calendars and fence still apply. The order can arrive early or late. Always measure
-lateness against the original need date.
-
-**Source for a new order.** Choose a source for the quantity still to cover.
-Only the POQ rule in step 4 can require a second choice.
-For each source valid on the chosen day, size the lots with its own minimum, maximum and multiple.
-For POQ, use the period and the source lists to size each candidate before checking
-receipt cutoffs. Schedule each lot for its quantity under section 4.1.
-The latest `available_date` among the lots sets the source's available date.
-
-With capacity on, size and place each make lot in the empty shop. The hours of other work never change the source.
-A full center therefore makes the item late. It does not send the order to another source.
-A make source qualifies as on time only if all lots finish goods processing in the empty shop by the original need or refill day.
-
-For purchases, transfers and make sources with capacity off, check every lot's `required_release_date` before applying the fence.
-Each must fall on or after `snapshot_date + planning_time_fence_days`.
-For a refill, the latest available date must also fall on or before the original refill day.
-Use `choose` to compare sources.
-
-| Candidates to compare | First | Then | Last |
-| :--- | :--- | :--- | :--- |
-| All sources for an ROP lot | Lowest priority number | Earliest available date | Lowest source ID |
-| Only the sources on time, if any | Lowest priority number | Earliest available date | Lowest source ID |
-| All sources if none is on time | Earliest available date | Lowest priority number | Lowest source ID |
-
-Use the chosen source and its schedules for all lots, including every split at
-`max_order_qty`. Store its ID in `item_source_id`. The source sets the order type,
-vendor or origin, intercompany flag and BOM. Keep it even if the fence moves release past expiry.
-
-For make lots with a rated route and capacity on, use the empty shop for reorders and refills.
-For other reorders and refills, first schedule forward from Day 0 without the fence. If the
-target day is on or before that availability date, use the resulting release date.
-Otherwise schedule backward from the target day. A closed release
-calendar or a gap at the start can move the unfenced release to a later day.
-
-An ROP lot has no need date. Apply the date and gap rules to `snapshot_date`.
-Compare all sources for that day by priority, then available date, then source ID.
-Skip the on-time check. The fence still applies to release.
-
-The same refill rules apply on `snapshot_date` and on later days.
-For example, a release on Day 0 with availability on D2 misses a Day 0 refill even without a fence.
-
-1. **Phantom expansion.** For each need, apply the same date and gap rules to make sources
-   only. Choose the lowest priority number, then the lowest source ID. Ignore timing.
-   Expand its BOM at `need_date`. Keep `parent_requirement_id` and `enables_supply`.
-   Keep the intermediate requirement without separate supply assignments. Derive its coverage
-   and risk from its children and freeze only its leaf requirements when firming.
-2. **Pre-Match Hard Allocations:** Deduct `open_qty` from both supply and demand; emit
-   `mrp_pegging(pegging_type = 'hard')`. Never substitute a late or inspection-blocked hard
-   allocation without explicit release.
-3. **Engineering-Hold Gate:** If `requires_engineering_def = true`, after matching valid committed supply and hard allocations, place only remaining unassigned demand on `engineering_hold` (`projected_coverage_date = NULL`, `at_risk = true`) without resolving a generic BOM. Uncertain hard assignments remain uncovered without a duplicate engineering hold.
-4. **Iterative Chronological Netting & Late-Supply Reconciliation:**
-   Keep free stock, eligible receipts and surplus from earlier planned orders in one ordered queue.
-   Keep the source and stable key of each entry. Receipts and planned orders never expire.
-   Planned order surplus remains reusable on its attainable date beyond the ordinary calculation cutoff.
-   Hard allocations from demand inside the horizon retain work order inputs and transfer dispatches.
-   With capacity on, also retain the inputs and dispatches of committed orders under section 4.2.
-   Include their planned descendants. For each retained need, first assign
-   dependable unreserved receipts beyond the calculation horizon that become available by its need date. Then draw from
-   the ordinary queue, including free stock. Eligible receipts include purchase receipts, firm
-   planned purchase orders and goods in transit.
-   For work orders and transfers awaiting dispatch, verify that the snapshot includes all outstanding inputs.
-   Apply the same check to firm planned orders for production or transfer.
-   Insert each verified supplying order into `snapshot.retained_orders`, even if it has no outstanding inputs.
-   The planner excludes these receipts beyond the calculation horizon if the set lacks the supplying order.
-   Work order input lines, firm planned order lines and dispatch requirements at
-   the origin site become retained needs. Apply the same rule to those needs at each level.
-   With capacity off, also verify distant jobs and transfers for groups when the snapshot already includes all open inputs.
-   After the ordinary queue, groups can use remaining eligible receipts beyond the horizon through the running cutoff.
-   With capacity on, separate MRP needs can use them through their own attainable dates.
-   With capacity off, separate needs skip these remaining receipts. Safety stock uses the refill rule below.
-   With capacity on, the reorder position counts distant receipts separately.
-
-   Sort open requirements by need date, priority, rank and `durable_key`, all in ascending order.
-   At equal dates and priorities, regular demand precedes pure safety stock refills.
-   In the ordinary queue, keep one free stock line per expiring lot in each item, site and pool.
-   Use the lot with the earliest last usable day first. Break ties by ascending lot ID.
-   Next use the aggregate free stock, then receipts by availability date.
-   On the same day, existing receipts precede planned orders. Use `durable_key` to break ties.
-
-   | Requirement or receipt | `durable_key` |
-   |---|---|
-   | Work order input | `order:<work_order.id>/<operation line_number>/<line_number>` |
-   | Work order receipt | `order:<work_order.id>` |
-   | Transfer line demand and both receipt legs | `order:<transfer_order.id>/<line_number>` |
-   | Firm planned order line | `order:<firm_planned_order.id>/<line_number>` |
-   | Firm planned order receipt | `order:<firm_planned_order.id>` |
-   | Purchase line receipt | `order:<purchase_order.id>/<line_number>` |
-   | Purchase release receipt | `order:<purchase_order.id>/<line_number>/<release_number>` |
-   | Planned lot receipt and planned transfer dispatch | `order:planned:<PlannedOrderId>` |
-   | Planned component | `order:planned:<PlannedOrderId>` followed by the component path |
-
-   Write UUIDs in lowercase with hyphens. Pad line and release numbers with leading zeros to
-   10 digits and `PlannedOrderId` to 20 digits. Use the lot sequence for shortages, reorder
-   points and safety stock refills alike. For each nonempty BOM line key along the component
-   path, append a null byte, `component:` and the line key.
-   The text `planned` sorts after every UUID. Sales and forecasts keep their
-   `sale:` and `forecast:` keys. For equal need dates, priorities and ranks, the `order:`
-   prefix puts order requirements after forecasts and before sales. This holds through firming and conversion.
-   A component of a pure safety stock refill ranks after regular demand while the lot is planned.
-   Once the planner firms the lot, the component ranks as regular demand.
-
-   * In `consume`, use a lot line only for a soft peg with `need_date <= last_usable_date`.
-     When the need date passes the last usable day, drop the line from the queue.
-     Keep its unused balance for reporting.
-   * Consume free stock and on-time receipts (`supply.day <= need_date` and `!supply_uncertain`) in stable order until `remaining == 0`.
-   * **Separate needs.** FOQ always keeps needs separate. L4L and POQ keep them separate when `combine_days = 0`.
-     After hard reservations and the retained input rules, use the ordinary queue first.
-     With capacity on, also count eligible receipts beyond the calculation horizon that arrive by the need date.
-     This includes supply for a component that a new parent needs after the horizon. Apply this on-time pass to groups too.
-     Set the cutoff once from the quantity still open after all on-time supply.
-     Take late receipts through that date from the ordinary queue first.
-     With capacity on, then take eligible receipts beyond the horizon through the same date.
-     Count each unit once. Keep the cutoff fixed as late receipts reduce the shortage.
-   * **Combine needs.** For MRP with `l4l` or `poq`, `combine_days` defaults to 1.
-     Zero keeps the separate needs and cutoffs below. Read a snapshot without the field as zero.
-     Leave FOQ, reorder points, engineering holds and pure safety stock refills unchanged.
-     Apply hard reservations and the retained input rules first.
-     * Work in netting order within one item, site and pool. For grouping and the first supply pass,
-       use the snapshot date as the earliest day for available supply and the window start.
-       If the first need is overdue, combine only needs with its original date.
-       Stop POQ lookahead at the same boundary. Keep the original dates for scheduling and late reports.
-       The first need still open after supply through its day starts a group on day `t`.
-       Include following needs before `t + combine_days`. Skip needs already covered.
-     * Start with the sources from `sources_for` for the first need. Keep only sources valid for every
-       member after the gap rule. Stop before a need that leaves no common source or would require
-       more than 10,000 lots on any remaining candidate. Include the floor in this check for POQ.
-       Choose among the common sources for the final quantity with the usual ranking. This keeps
-       the group fixed even if a larger lot makes a backup source faster.
-     * Add the open quantities after supply through `t` only. Set one receipt cutoff for this total
-       using the common sources and the first need's schedule. Supply after `t` cannot reduce this total,
-       even when it arrives on time for a later member. A window longer than one day can accept a
-       receipt later than a single need would.
-     * Keep a running cutoff for this item, site and pool. Raise it to each group's cutoff and to
-       the latest availability of any new lot for the group. Each member takes free supply in date
-       order through the later of its own need date and the running cutoff. Use the ordinary queue
-       first, then qualifying receipts beyond the horizon. Only receipt matching and floor checks
-       use the running cutoff.
-     * Size the remaining shortage once for the group. Apply minimum, multiple and maximum under
-       section 4.1. Schedule each split separately. Assign the lots to members in availability order.
-       Preserve each need's priority and rank. For POQ the group is the trigger. Start the lookahead
-       after its last member. Use the group's own cutoff for the trigger and the usual individual
-       cutoffs for later needs. Stop before exceeding the split limit. A fallback to the trigger
-       alone keeps the entire group.
-       A later need can still make a joined lot late for an earlier need.
-       In a trial, replanning without those joins added setups and made more sales lines late.
-   * **Receipt cutoff.** Methods `none` and `rop` have no cutoff for late receipts.
-     For MRP, set `attainable_day` once per group, separate need or refill after counting supply through its first day.
-     Use the open quantity or the remaining gap below the floor. Exclude later needs.
-     Apply `sources_for` and the gap rule for the need date or refill day.
-     Size legal lots separately for each valid source under section 4.1.
-     * With capacity on, split the entire open quantity for `l4l` and `poq`. Schedule each split alone in the empty shop.
-       Exclude later POQ demand. Keep the group and running cutoff rules above.
-     * With capacity off, `l4l` and `poq` use the smaller of the open quantity and the source's effective maximum.
-       With no maximum, take the open quantity. Size one lot with the source's minimum and multiple.
-       One lot of 10 can take longer than two lots of 6.
-     * For `foq`, split the fixed quantity and repeat the complete split until the lots cover the open quantity.
-     * With capacity on, place fully rated make lots in the empty shop. The cutoff counts no hours of other work.
-       Schedule other lots with their own lead times and calendars. Apply the fence and goods processing in both cases.
-       Take the latest available date for each source. The earliest of these dates sets the cutoff, regardless of priority.
-       Keep it fixed as late receipts reduce the need or refill gap. Hard reservations keep their assignments.
-   * While `remaining > 0`:
-     * Peek at the earliest remaining dated future supply `s` (`s.day > need_date` and `!supply_uncertain`).
-     * Use the running cutoff for group members and `attainable_day` for separate needs.
-       A refill accepts ordinary receipts through the later of these two dates.
-       With capacity on, apply the same limit to eligible receipts beyond the calculation horizon.
-       If the receipt falls on or before that cutoff, match `take = min(remaining, s.qty)` as late coverage,
-       decrement both and repeat.
-     * If no receipt qualifies, stop taking existing receipts.
-   * For `planning_method = 'mrp'`, split the target into legal lots. Phase 1 uses `l4l` for the
-     remaining shortage. Phase 2 also supports `foq` and `poq`. For `foq`, repeat the complete
-     legal split of the fixed quantity until the actual total covers the shortage. For `poq`,
-     use the peak cumulative deficit over the needs and receipts in the window
-     $\max_{k \in [t, e)} \max(0, \text{Floor}_k + \sum_{j=t}^k D_j - \text{Open}_t - \sum_{j=t}^k R_j)$.
-     The period ends at $e = t + W$. For each candidate, take needs in netting order.
-     Call `sources_for` on each following need date. Stop before the first need whose
-     list excludes the candidate. Size and schedule each candidate over its window.
-     Choose the source for the first need or refill that triggers the window.
-
-     For a POQ shortage, a later sale or forecast also qualifies the split for a buffer if it raises the peak deficit.
-     A need that existing receipts cover in full adds no buffer.
-     If the window gets shorter, determine eligibility again even if rounding keeps the same lot sizes.
-     If only the trigger remains, use only its eligibility. Keep individual cutoffs for later needs.
-
-     Check the window again for the chosen source only. Use the latest available date
-     of its splits from the choice. Skip the cutoff check if the lots are available by the later need's date.
-     Otherwise, count existing free supply
-     through the need date in netting order. For any quantity still open,
-     call `attainable_day` as in `consume`. Keep the need if the lot arrives on the
-     cutoff day or earlier. Stop before the first need whose cutoff the lot misses.
-     Keep the needs that already joined, including earlier needs on the same date.
-
-     Apply the following checks to both shortages and safety stock refills.
-     The trigger day is the original need date or refill day.
-     The trigger target is the shortage or refill gap after eligible receipts.
-     Reuse the trigger's receipt cutoff. If no cutoff exists, calculate it for the trigger target alone.
-
-     1. If a cutoff shortens the window, size and schedule the shorter window on the same source.
-        Compare the latest available date with every cutoff in the shorter window, including the trigger's cutoff.
-        Check even when rounding leaves the lots unchanged.
-        If the date exceeds any cutoff, size and schedule once more on the same source for the trigger alone.
-        Keep the floor for a shortage. A refill target already accounts for the floor.
-     2. Check the final lots even if the window stays the same.
-        Compare their latest available date with the trigger's cutoff and the trigger day.
-        Keep the current choice unless the latest available date falls after both dates.
-        If it falls after both dates, size and schedule every valid source for the trigger target alone.
-        Omit later needs and do not add the floor. Choose again from these lots with the same ranking.
-        Stop after this choice.
-
-     Net later needs in the usual order.
-     Count each receipt once. POQ refill sizing counts stock usable on the check day.
-     It misses the loss of unused stock when a lot expires later in the window. This is a known limit.
-   * For example, A takes 15 days and stays valid throughout. B starts on D10 and takes one day.
-     Demand is 2 units on D8 and 3 on D12. The five-day POQ window starts on D8.
-     B can deliver on D12, so the cutoff for the second need is D12. A arrives on D15.
-     Stop before D12. Order 2 from A for D15 and 3 from B for D12, for a total of 5.
-   * The known limits below hold for a snapshot without a history.
-   * **Known limit with combination off.** A lot for a later need can arrive before the lot for an earlier need.
-     A make source can finish a small lot before a larger lot. A faster buy source can become valid between the two needs.
-     After conversion, the next run can assign the faster receipt to the earlier need and order again for the later need.
-     In the example above, the D8 need takes 2 units from B's D12 receipt.
-     Only 1 unit remains for D12. A's D15 receipt misses the D12 cutoff, so the planner orders 2 more units from B for D12.
-     With combination on, the running cutoff in the POQ example stays at D15. The second need can take the remaining
-     units on D15. Reversing the receipt order alone no longer creates a demand shortage.
-     With capacity off, a separate need can still miss a converted receipt beyond the calculation horizon.
-     For example, make 2 for D0 at one unit per day with a D1 horizon. The D2 receipt stays outside the ordinary queue.
-     With capacity on, the separate need can take that receipt if its own cutoff reaches D2.
-     A receipt after that cutoff still cannot cover the need.
-   * **Known limit with a shorter make cutoff.** A converted lot available by the first day can
-     reduce the open quantity that sets the cutoff. This can happen with any `combine_days`.
-     Make one unit per day. Demand is 2 on D1 and a PO supplies 1 on D2. The D2 cutoff admits
-     the PO. Make 1 for D1. After conversion only 1 remains open through D1. Its cutoff is D1,
-     so the planner orders 1 again. The same happens for two D1 needs of 1 with combination on.
-     With several groups, an earlier receipt can also move the start of the next group.
-     A running cutoff cannot restore a later date that no group reaches on the new run.
-   * **Known limits with safety stock.** Make one unit per day with a floor of 2, a sale of 1
-     on D1 and a PO of 1 on D2. Two converted D1 refills leave a gap of 1 after the sale,
-     so the new refill cutoff is D1 and the planner orders 1 again.
-     * With a floor of 1, D1 sales of 2 and 1 and the same PO, three converted D1 units
-       cover both sales. No group remains to extend the refill cutoff to D2.
-     * With a two-day window, a floor of 3 and sales of 1 on D2 and D3, conversion brings
-       2 units on D2 and 3 on D3. The D2 sale leaves 1 and a new refill of 2 misses the D3 supply.
-     * Separate minimums can increase the repeat. With a minimum and floor of 2, demand of 5
-       on D2 and no PO, conversion leaves 4 due on D2 and 3 on D3. The planner orders
-       2 for demand and 2 for the floor, although only 3 became ineligible.
-     * More than one floor check can repeat. With a floor of 2, demand of 5 on D2 and 7
-       on D4, the new D2 cutoff misses 3 units on D3. The planner adds 1 for demand
-       and 2 at each of the D2 and D4 floor checks.
-     * With a three-day window, buy in one day for sales of 1 on D0 and D2, a D2 PO of 1
-       and a floor of 1. After conversion both sales take D1 supply before the D0 floor check,
-       which orders 1 again even though the group cutoff stays at D1.
-   * **Component lot limit.** Combining parent orders can push one component need above
-     10,000 lots and stop planning with a lot limit error naming that component.
-     Set a maximum on the parent source or use `combine_days = 0` on the parent.
-   * **Source dates and vendor calendars.** A preferred source can deliver after the cutoff
-     set by a backup when their valid dates and working days differ. After conversion the next run
-     can reject the preferred receipt and order again.
-   * Schedule each new make lot with its own quantity, including ROP and safety stock lots.
-     Lots for one need can have different release and availability dates.
-     Assign the new lots through the latest new availability date until they cover the full shortage.
-     Keep the earlier cutoff for existing receipts. Return each lot's surplus to the ordered supply
-     queue on that lot's availability date.
-   * **Phase 2 Safety Stock, Forecast Consumption & ROP (`'common'` pool only):**
-     * *Forecast consumption:* Both open and fulfilled units of eligible sales consume forecast.
-       Section 4.2 gives the dates for undated lines.
-       Keep eligible sales through the consumption window even after early shipment.
-       For each sale on date `s`, match forecast buckets within `[s - back, s + fwd]`.
-       Search backward from `s` first, then forward. Retain sufficient prior history
-       and include sales and buckets through `calc_horizon_date + forecast_consume_back_days` for
-       stable matching. Only positive residual common-pool buckets from
-       `snapshot_date - forecast_consume_back_days` through `calc_horizon_date` enter planning. Keep
-       their original need dates and ordinary late reporting. Matching-only history, zero residuals
-       and fulfilled sales create no requirements.
-     * **Reorder position.** Check once after hard matches and before soft assignment.
-       Add dependable unreserved receipts to free stock. Subtract open demand due through Day 0.
-       Exclude uncertain and undated receipts. With capacity off, count receipts only through `calc_horizon_date`.
-       With capacity on, include later dependable receipts even if the snapshot omits their inputs for ordinary netting.
-       This prevents a second reorder when capacity pushes the first receipt past the horizon.
-       At or below the reorder point, split one fixed quantity (`foq`) or the gap to `max_stock_qty` (`min_max`).
-       Skip a separate safety stock refill.
-       Count every lot line in free opening stock. Each lot is usable on `snapshot_date`.
-     * **Safety stock.** Check the free `'common'` balance. Skip separate refills for ROP.
-       Check on `snapshot_date` and on each later need date after serving demand for the day.
-       Also check the day after a lot's last usable day if the lot still has free units
-       and the check falls on or before `calc_horizon_date`. In `refill`, skip any lot
-       whose last usable day falls before the day under review.
-       With capacity on, count all eligible supply through the check day, including receipts beyond the calculation horizon.
-       A lot that waits for hours counts from its day, also if it is firm. A firm or converted refill counts from its refill date (section 4.1). So a late refill plans no second refill.
-       Find the attainable date for a new refill of the remaining gap before counting any late receipts.
-       Count dependable free receipts and pending refills once through the later of that date and the running cutoff.
-       With capacity on, use this same limit for receipts beyond the horizon, even without a shortage group.
-       With capacity off, count existing receipts beyond the horizon only through the running cutoff.
-       Check these receipts separately even if a pending refill arrives later.
-       Include the receipts that count toward the floor in the recovery projection. Keep the group cutoff unchanged.
-       Choose a source for any gap that remains after receipts through the cutoff.
-       Method `none` is exempt from floor reports.
-5. **Explosion:**
-   * Use each order's own source. A make lot uses its source's BOM and a transfer lot uses
-     its source's origin. Other sources in the graph add no demand for this lot.
-   * Before explosion, each split lot serving regular demand inherits the priority and rank of its first actual regular peg. Pure reserve lots rank last at equal date and priority.
-   * **`make` planned orders:** Explode child requirements from the final units started at
-     **`release_date`** with `EnabledSupply::PlannedOrder(planned_order.id)` (dropping
-     `demand_pool_id` to `'common'` when `child.pool_isolated = false`).
-   * **`transfer` planned orders:** Emit one origin dispatch requirement (`planned_transfer_order`)
-     at `src_site_location_id` on **`release_date`**, preserving `demand_pool_id` and setting
-     `EnabledSupply::PlannedOrder(planned_order.id)`.
+With capacity on, place new lots in the remaining hours, latest need first.
+`capacity_period_days` checks each day by default. Set it to 7 to check
+each week. Keep dates within a period that has enough hours.
 
 ### 4.4 Actual-Dependency Delay Propagation & Uncertain-Peg Reconciliation (`mrp-core`)
 1. **Memoized DFS Over Actual Edges:** For every supply occurrence (`work_order`,
@@ -1846,7 +1469,7 @@ For the random conversion test, use the same 1,000 cases with capacity off and w
 Convert all planned orders and plan again. Count cases in which MRP orders again.
 With capacity off, allow one such case in 500. With capacity on, the units ordered again must stay below 0.6 percent of the units of the first plan.
 Without a safety stock, they must stay below 0.1 percent.
-The rest has two known reasons. The check of the safety stock can plan a refill beside a late order. And a small open rest can come sooner than the complete quantity, so MRP does not wait for the late order.
+Order again only within the limit in section 4.3. An open order that covers the gap by the first possible arrival of a new lot prevents a second lot.
 
 | Regression Scenario | Required Result |
 | :--- | :--- |
@@ -1872,10 +1495,10 @@ The rest has two known reasons. The check of the safety stock can plan a refill 
 | 20. Forecast consumption. Forecast 5 on D2, 4 on D4 and 6 on D6. Sale 10 on D5. Look back 3 days and forward 1 day. | Consume 4 from D4, 5 from D2 and 1 from D6. Forecast 5 remains on D6. |
 | 21. Historical consumption and pool isolation. Fulfilled common sale 4 on D-1. Common forecast 10 and project demand 3 on D1. Look forward 2 days. | Common forecast 6 remains on D1. The fulfilled sale creates no demand. Project demand stays separate at 3. |
 | 22. ROP with FOQ. Free stock 8, open supply 4 and demand 2 due on D0. Reorder point 10 and fixed lot 6. | Inventory position (IP) 10 triggers one lot of 6. The reorder level of 16 protects all 4 open units. Report no excess. With free stock 9, IP 11 triggers no order. Firming the lot and rerunning creates no duplicate. |
-| 23. ROP with min/max. Receipt 10 on D3. Demand 3 on D0 and 25 on D1. IP 7, reorder point 10, maximum 25 and safety stock 9. Lead time 4 days. | Order 18 for D4 with no separate safety stock refill. The D0 demand stays late until D3. The D1 demand gets 7 on D3 and 18 on D4. |
+| 23. ROP with min/max. Receipt 10 on D3. Demand 3 on D0 and 25 on D1. IP 7, reorder point 10, maximum 25 and safety stock 9. Lead time 4 days. | Order 18 for D4 with no separate safety stock refill. The D0 demand gets 3 from the reorder lot on D4. The D1 demand gets 10 on D3 and 15 on D4. |
 | 24. Soft safety stock. Free stock 10, customer demand 8 on D0, safety stock 5 and lead time 2 days. | Cover all 8 on D0 without a shortage. Refill 3 on D2. A pending refill prevents a duplicate. |
 | 25. Hard safety stock. Free stock 10, customer demand 8 on D0, safety stock 5 and lead time 2 days. | Cover all 8 on D0 first. Report a separate floor shortfall of 3 on D0 and recovery on D2. Refill 3 once. No extra customer demand. |
-| 26. Reschedule in. Demand 10 on D3. Existing PO 10 available D6. Earliest replacement D8. | With a 2-day in-dampener, recommend `reschedule_in` to D3. A 3-day dampener suppresses it. Both runs keep the PO peg for 10 and show 3 days of lateness. |
+| 26. Reschedule in. Demand 10 on D3. Existing PO 10 available D6. Earliest replacement D8. Use zero tolerance for open orders. | With a 2-day in-dampener, recommend `reschedule_in` to D3. A 3-day dampener suppresses it. Both runs keep the PO peg for 10 and show 3 days of lateness. |
 | 27. Reschedule out. PO 10 arrives D2. Peg 4 to D6 and 6 to D9. Repeat with 1 day of receiving time. | With a 3-day out-dampener, recommend `reschedule_out` once to D6. A 4-day dampener suppresses it. With receiving time, recommend D5 at 2 days and suppress the message at 3 days. |
 | 28. Time fence. Demand 1 on D3. Make lead time 2 days, one component per unit and a 3-day fence. | Required release D1. Release and component need D3. Availability D5, 2 days late. A zero fence and a 1-day fence both allow D1 release and D3 availability. With a 3-day fence and D3 closed, release on D4 for D6. |
 | 29. Time fence with existing supply. Demand 1 on D3. Make lead time 2 days and a 3-day fence. Existing PO 1 available D4. | Use the PO on D4, 1 day late. No replacement make order or component demand. On regeneration, a firm order released D1 for D2 stays unchanged inside the fence. |

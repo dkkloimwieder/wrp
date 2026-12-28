@@ -215,11 +215,15 @@ const POLICY: &[Field] = &[
     optional("allow_short_production", Shape::Flag),
     optional("display_horizon_days", Shape::Whole(1, DAYS)),
     optional("combine_days", Shape::CombineDays),
+    optional("combine_start", Shape::OneOf(&["fixed", "first_need"])),
+    optional("open_order_tolerance_days", Shape::Whole(0, DAYS)),
+    optional("capacity_period_days", Shape::Whole(1, 7)),
     optional("plan_capacity", Shape::Flag),
     optional("capacity_limit_pct", Shape::Decimal),
     optional("capacity_buffer_days", Shape::Whole(0, DAYS)),
     optional("max_days_early", Shape::Whole(-1, DAYS)),
     optional("material_scope", Shape::OneOf(&["operation", "order"])),
+    optional("supply_links", Shape::OneOf(&["shared", "fixed"])),
     optional(
         "priority_policy",
         Shape::OneOf(&[
@@ -494,6 +498,7 @@ fn read_object(
     let mut read = Map::new();
     for field in fields {
         let value = match object.get(field.name) {
+            Some(Value::Null) if field.name == "open_order_tolerance_days" => Value::Null,
             _ if matches!(field.shape, Shape::Ignored) => continue,
             None | Some(Value::Null) if !field.required => continue,
             None | Some(Value::Null) => {
@@ -724,16 +729,29 @@ pub(crate) async fn complete(
 ) -> Result<Prepared, Error> {
     // Not every caller gets its settings from parse_settings.
     settings.run.validate(processors())?;
-    let (timezone, plan_capacity, limit, buffer, combine_days, holding_cost_pct): (
+    let (
+        timezone,
+        plan_capacity,
+        limit,
+        buffer,
+        combine_days,
+        holding_cost_pct,
+        tolerance,
+        period,
+        start,
+    ): (
         String,
         bool,
         Decimal,
         i32,
         Option<i32>,
         Decimal,
+        Option<i32>,
+        i32,
+        String,
     ) = sqlx::query_as(
         "SELECT timezone, plan_capacity, capacity_limit_pct, capacity_buffer_days, combine_days,
-                holding_cost_pct
+                holding_cost_pct, open_order_tolerance_days, capacity_period_days, combine_start
          FROM system_setting WHERE singleton_key",
     )
     .fetch_one(db)
@@ -763,7 +781,7 @@ pub(crate) async fn complete(
         policy.schedule_days.get_or_insert(DEFAULT_SCHEDULE_DAYS);
         policy
             .released_work_dates
-            .get_or_insert(ReleasedWorkDates::Planned);
+            .get_or_insert(ReleasedWorkDates::Schedule);
         policy.allow_short_production.get_or_insert(true);
         // The values of a preset come before the system settings.
         if run.start_preset.is_some() {
@@ -772,6 +790,17 @@ pub(crate) async fn complete(
                 .get_or_insert(StartPreset::PLAN_CAPACITY);
             policy.combine_days.get_or_insert(StartPreset::COMBINE_DAYS);
         }
+        policy
+            .open_order_tolerance_days
+            .get_or_insert(tolerance.map(i32::unsigned_abs));
+        policy
+            .capacity_period_days
+            .get_or_insert(period.unsigned_abs());
+        policy.combine_start.get_or_insert(if start == "fixed" {
+            mrp_core::CombineStart::Fixed
+        } else {
+            mrp_core::CombineStart::FirstNeed
+        });
         policy.plan_capacity.get_or_insert(plan_capacity);
         policy.capacity_limit_pct.get_or_insert(limit.normalize());
         policy

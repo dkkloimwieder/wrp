@@ -43,9 +43,18 @@ fn preset(preset: StartPreset) -> Value {
 ///
 /// Returns an error for a database failure.
 pub async fn setting_list(pool: &PgPool) -> Result<Value, Error> {
-    let system: (bool, Decimal, i32, Option<i32>, Decimal) = sqlx::query_as(
+    let system: (
+        bool,
+        Decimal,
+        i32,
+        Option<i32>,
+        Decimal,
+        Option<i32>,
+        i32,
+        String,
+    ) = sqlx::query_as(
         "SELECT plan_capacity, capacity_limit_pct, capacity_buffer_days, combine_days,
-                holding_cost_pct
+                holding_cost_pct, open_order_tolerance_days, capacity_period_days, combine_start
          FROM system_setting WHERE singleton_key",
     )
     .fetch_one(pool)
@@ -56,13 +65,17 @@ pub async fn setting_list(pool: &PgPool) -> Result<Value, Error> {
     .fetch_all(pool)
     .await?;
     let sites = catalog::sites(&mut *pool.acquire().await?, None, None).await?;
-    let (plan_capacity, limit, buffer, combine_days, holding_cost_pct) = system;
+    let (plan_capacity, limit, buffer, combine_days, holding_cost_pct, tolerance, period, start) =
+        system;
     let default = |setting: &Setting| match setting.default {
         DefaultValue::Stored => Value::Null,
         DefaultValue::Whole(number) => json!(number),
         DefaultValue::Text(text) => json!(text),
         DefaultValue::Flag(value) => json!(value),
         DefaultValue::System => match setting.key {
+            "combine_start" => json!(start),
+            "capacity_period_days" => json!(period),
+            "open_order_tolerance_days" => json!(tolerance),
             "plan_capacity" => json!(plan_capacity),
             "capacity_limit_pct" => json!(limit.normalize().to_string()),
             "capacity_buffer_days" => json!(buffer),

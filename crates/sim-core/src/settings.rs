@@ -167,7 +167,7 @@ pub struct Policy {
     pub release_days: Option<u32>,
     /// Finish dates and hours that MRP uses for released jobs.
     ///
-    /// Absent means the planned ones. Read it with [Self::effective_released_work_dates].
+    /// Absent in a stored policy means the original plan. Read it with [Self::effective_released_work_dates].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released_work_dates: Option<ReleasedWorkDates>,
     /// Whether a released order runs with fewer units if units that it waits for are lost.
@@ -181,6 +181,19 @@ pub struct Policy {
     /// Grouping of needs. Absent means the system setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub combine_days: Option<CombineDays>,
+    /// Start of a grouping window. Absent uses the system setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combine_start: Option<mrp_core::CombineStart>,
+    /// Calendar days to look ahead for open orders.
+    #[serde(
+        default,
+        deserialize_with = "tolerance",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub open_order_tolerance_days: Option<Option<u32>>,
+    /// One day or a week of capacity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_period_days: Option<u32>,
     /// Whether MRP plans with capacity. Absent means the system setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_capacity: Option<bool>,
@@ -203,6 +216,9 @@ pub struct Policy {
     /// Parts that a job needs before it starts.
     #[serde(default)]
     pub material_scope: MaterialScope,
+    /// Which MRP assignments bind a schedule.
+    #[serde(default)]
+    pub supply_links: sched_core::shared::SupplyLinks,
     /// Order in which the scheduler places work.
     #[serde(default = "default_priority_rule")]
     pub priority_policy: PriorityRule,
@@ -250,9 +266,9 @@ fn default_scenario() -> String {
 #[serde(rename_all = "snake_case")]
 pub enum ReleasedWorkDates {
     /// The dates and hours of the plan that released the job.
-    #[default]
     Planned,
     /// The dates and hours of the last schedule.
+    #[default]
     Schedule,
 }
 
@@ -308,6 +324,10 @@ pub enum VendorChoice {
     Fastest,
     /// The fewest days late on average first.
     MostReliable,
+}
+
+fn tolerance<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<u32>>, D::Error> {
+    Option::deserialize(d).map(Some)
 }
 
 /// Grouping of needs for items that can only be made.
@@ -820,15 +840,19 @@ impl Policy {
             replan_days: one(),
             schedule_days: None,
             release_days: None,
-            released_work_dates: None,
+            released_work_dates: Some(ReleasedWorkDates::Schedule),
             allow_short_production: None,
             display_horizon_days: default_display_horizon(),
             combine_days: None,
+            combine_start: None,
+            open_order_tolerance_days: None,
+            capacity_period_days: None,
             plan_capacity: None,
             capacity_limit_pct: None,
             capacity_buffer_days: None,
             max_days_early: 0,
             material_scope: MaterialScope::default(),
+            supply_links: Default::default(),
             priority_policy: PriorityRule::default(),
             forecast_scenario: default_scenario(),
             item_settings: ItemSettings::default(),
@@ -863,7 +887,8 @@ impl Policy {
     /// Returns which dates and hours MRP uses for released jobs.
     #[must_use]
     pub fn effective_released_work_dates(&self) -> ReleasedWorkDates {
-        self.released_work_dates.unwrap_or_default()
+        self.released_work_dates
+            .unwrap_or(ReleasedWorkDates::Planned)
     }
 
     /// Returns whether released orders run with fewer units if units below them are lost.
@@ -914,6 +939,11 @@ impl Policy {
             "must be from 1 to 100",
         );
         // The database stores day counts as 32-bit integers.
+        faults.check(
+            matches!(self.capacity_period_days, None | Some(1 | 7)),
+            path("capacity_period_days"),
+            "must be 1 or 7",
+        );
         let combined = match self.combine_days {
             Some(CombineDays::Days(days)) => Some(days),
             Some(CombineDays::Item) | None => None,
@@ -921,6 +951,10 @@ impl Policy {
         for (name, days) in [
             ("release_days", self.release_days),
             ("combine_days", combined),
+            (
+                "open_order_tolerance_days",
+                self.open_order_tolerance_days.flatten(),
+            ),
             ("capacity_buffer_days", self.capacity_buffer_days),
         ] {
             faults.check(

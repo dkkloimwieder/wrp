@@ -266,6 +266,10 @@ async fn collect(
         db,
         &current.options,
         &timezone,
+        super::WorkHours {
+            schedule: &Default::default(),
+            stored: None,
+        },
         centers,
         &mut input,
         Some(faults),
@@ -364,7 +368,8 @@ impl Catalog {
         options: ExtractOptions,
         mut faults: Faults,
     ) -> Result<Self, Error> {
-        let (data, capacity) = read_inputs(db, &options, &mut None, Some(&mut faults)).await?;
+        let (data, capacity) =
+            read_inputs(db, &options, &mut None, Some(&mut faults), None).await?;
         Ok(Self {
             options,
             snapshot: data.snapshot,

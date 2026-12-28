@@ -47,6 +47,7 @@ struct Order {
     rate: Decimal,
     /// Whether no unit is left to make.
     is_complete: bool,
+    started: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -87,16 +88,20 @@ pub(crate) async fn read(
     db: &mut PgConnection,
     timezone: &str,
     start: NaiveDate,
+    snapshot_at: chrono::DateTime<chrono::Utc>,
     from_bom: &FromBom,
 ) -> Result<OpenWork, Error> {
-    let orders: Vec<Order> = sqlx::query_as(
+    let orders: Vec<Order> = sqlx::query_as(concat!(
         "SELECT w.id, w.number, w.bom_revision_id,
-                (w.required_completion_at AT TIME ZONE $1)::date AS due_date,
+                (w.required_completion_at AT TIME ZONE $2)::date AS due_date,
                 w.start_qty * u.conversion_rate AS start_qty, u.conversion_rate AS rate,
-                w.quantity <= w.built_quantity AS is_complete
+                w.quantity <= w.built_quantity AS is_complete, ",
+        include_str!("../../wamn-sched/src/extract/started.sql"),
+        " AS started
          FROM work_order w JOIN work_order_status s ON s.id = w.status_id
-         JOIN unit_of_measure u ON u.id = w.uom_id WHERE s.open",
-    )
+         JOIN unit_of_measure u ON u.id = w.uom_id WHERE s.open"
+    ))
+    .bind(snapshot_at)
     .bind(timezone)
     .fetch_all(&mut *db)
     .await?;
@@ -115,6 +120,7 @@ pub(crate) async fn read(
             numbers.insert(key(row.id), row.number);
         }
         let order = WorkProgress {
+            started: row.started,
             bom_revision_id: row.bom_revision_id.map(key),
             due_date: row.due_date,
             start_qty: row.start_qty,

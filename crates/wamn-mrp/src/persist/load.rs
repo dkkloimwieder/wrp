@@ -26,6 +26,8 @@ impl LocalIds {
     fn order(&self, r: Order) -> Result<PlannedOrder, Error> {
         let (id, order_type) = lookup(&self.orders, r.id)?;
         Ok(PlannedOrder {
+            mrp_start_date: Some(r.mrp_start_date.unwrap_or(r.release_date)),
+            mrp_due_date: Some(r.mrp_due_date.unwrap_or(r.available_date)),
             id,
             node: node(r.item_id, r.site_location_id, r.demand_pool_id),
             item_source_id: key(r.item_source_id),

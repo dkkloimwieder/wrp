@@ -332,6 +332,9 @@ impl<'a> Routes<'a> {
         Self {
             all: &snapshot.sources,
             snapshot: PlanningSnapshot {
+                open_order_tolerance_days: None,
+                combine_start: Default::default(),
+                round_up_small_needs: false,
                 max_plan_rows: None,
                 capacity: None,
                 snapshot_date: snapshot.snapshot_date,
@@ -350,7 +353,6 @@ impl<'a> Routes<'a> {
                 demands: Vec::new(),
                 hard_allocations: Vec::new(),
                 retained_orders: Default::default(),
-                history: None,
             },
         }
     }

@@ -304,6 +304,7 @@ pub struct Plant {
 /// What a test changes about a run.
 #[derive(Debug, Clone, Copy)]
 pub struct Options<'a> {
+    pub supply_links: sched_core::shared::SupplyLinks,
     pub days: u32,
     pub replan_days: u32,
     /// Absent means only a schedule with each plan.
@@ -319,6 +320,7 @@ pub struct Options<'a> {
 impl Default for Options<'_> {
     fn default() -> Self {
         Self {
+            supply_links: Default::default(),
             days: 10,
             replan_days: 1,
             schedule_days: None,
@@ -641,6 +643,7 @@ fn policy_of(options: &Options<'_>) -> Policy {
         schedule_days: options.schedule_days,
         release_days: Some(options.release_days),
         released_work_dates: Some(options.work_dates),
+        supply_links: options.supply_links,
         material_scope: options.scope,
         max_days_early: options.max_days_early,
         ..Policy::new("base")
@@ -710,6 +713,11 @@ impl Planner for Keeper<'_> {
         self.plans.push(Planned {
             at: now,
             input: self.inputs.mrp.take().unwrap(),
+            fixed_jobs: world
+                .jobs()
+                .iter()
+                .map(|(id, job)| (id.durable_key(), (job.release_date, job.receipt_date)))
+                .collect(),
             sched_input: None,
             plan: plan.clone(),
         });
@@ -736,6 +744,10 @@ impl Planner for Keeper<'_> {
         Ok(schedule)
     }
 
+    fn knows_sale(&self, sale: &sim_core::world::OpenSale, date: NaiveDate) -> bool {
+        self.planner.knows_sale(sale, date)
+    }
+
     fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
         self.planner.part_use(source, path)
     }
@@ -745,6 +757,7 @@ impl Planner for Keeper<'_> {
 pub struct Planned {
     pub at: SchedTime,
     pub input: PlanningSnapshot,
+    pub fixed_jobs: BTreeMap<String, (NaiveDate, NaiveDate)>,
     sched_input: Option<SchedulingSnapshot>,
     pub plan: NewPlan,
 }

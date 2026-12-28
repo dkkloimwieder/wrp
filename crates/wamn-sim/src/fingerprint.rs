@@ -133,6 +133,9 @@ const PARTS: &[(&str, &[&str])] = &[
             "mrp_firm_planned_order",
             "mrp_firm_planned_order_line",
             "mrp_firm_planned_order_load",
+            "sched_order",
+            "sched_operation_schedule",
+            "sched_resource_booking",
             "production_execution",
             "production_execution_operation",
             "transfer_order",
@@ -198,14 +201,16 @@ pub(crate) async fn fingerprint(
             .filter(|table| orders.is_none() || !RESERVATIONS.contains(table));
         // The names are constants of this file.
         let rows = used.map(|table| {
-            format!("SELECT md5('{table}' || t::text) COLLATE \"C\" AS row FROM {table} t")
+            let filter = if matches!(*table, "sched_order" | "sched_operation_schedule" | "sched_resource_booking") {
+                " WHERE t.sched_run_id = (SELECT authoritative_run_id FROM sched_planning_control WHERE singleton_key AND to_regclass('pg_temp.work_order') IS NULL)"
+            } else { "" };
+            format!("SELECT md5('{table}' || t::text) COLLATE \"C\" AS row FROM {table} t{filter}")
         });
         let rows = rows.collect::<Vec<_>>().join(" UNION ALL ");
-        let checksum: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        let query = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT md5(coalesce(string_agg(row, '' ORDER BY row), '')) FROM ({rows}) r"
-        )))
-        .fetch_one(&mut *db)
-        .await?;
+        )));
+        let checksum: String = query.fetch_one(&mut *db).await?;
         parts.insert((*part).to_owned(), checksum.into());
     }
     Ok(Value::Object(parts))

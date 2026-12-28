@@ -119,6 +119,14 @@ fn snapshot_nodes(
 /// missing-route or duplicate-key error. A cycle returns a closed
 /// [path](PlanError::cycle_path) beginning at its smallest node.
 pub fn build(snapshot: &PlanningSnapshot) -> Result<SourcingGraph, PlanError> {
+    build_for(snapshot, crate::ItemPlanningPolicy::requires_route)
+}
+
+// A schedule expands only phantom kits. Real orders already have their inputs.
+pub(crate) fn build_for(
+    snapshot: &PlanningSnapshot,
+    expands: impl Fn(&crate::ItemPlanningPolicy) -> bool,
+) -> Result<SourcingGraph, PlanError> {
     let sites = index(
         snapshot
             .sites
@@ -158,7 +166,7 @@ pub fn build(snapshot: &PlanningSnapshot) -> Result<SourcingGraph, PlanError> {
     let expand: BTreeSet<_> = snapshot
         .policies
         .iter()
-        .filter(|p| p.requires_route() && in_scope(&p.site_location_id))
+        .filter(|p| expands(p) && in_scope(&p.site_location_id))
         .map(|p| node(&p.item_id, &p.site_location_id))
         .collect();
     for source in sources.into_values().flatten() {

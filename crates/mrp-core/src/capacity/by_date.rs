@@ -69,11 +69,14 @@ pub(crate) fn run(
     loop {
         let (position, day) = if let Some(position) = ready.pop() {
             // A split can leave a lot without a need. It keeps the day of its group.
-            let day = needs[position].unwrap_or(lots[position].place.first_day);
+            let day = needs[position]
+                .or_else(|| result.planned_orders[position].view(position).mrp_due_date)
+                .unwrap_or(lots[position].place.first_day);
             let order = &result.planned_orders[position];
             if rated_route(snapshot, order.source).is_some() {
                 let node = lots[position].node.as_ref();
-                let key = (&node.item_id, &node.site_location_id, position);
+                // Lots fill the latest shift from the end of the split.
+                let key = (&node.item_id, &node.site_location_id, !position, position);
                 queue.push((day, Reverse(key)));
                 continue;
             }
@@ -82,7 +85,7 @@ pub(crate) fn run(
             let dates = shop.by_lead_time(order, day)?;
             result.planned_orders[position].set_schedule(dates);
             (position, day)
-        } else if let Some((day, Reverse((_, _, position)))) = queue.pop() {
+        } else if let Some((day, Reverse((_, _, _, position)))) = queue.pop() {
             (position, day)
         } else {
             break;
@@ -154,7 +157,7 @@ pub(crate) fn run(
         ));
     }
     drop(links);
-    result.capacity_loads = booked.totals(input);
+    result.capacity_loads = booked.totals(input, snapshot.snapshot_date)?;
     for (id, &seconds) in &input.past_open_s {
         booked.book(input, id, snapshot.snapshot_date, seconds, None, true)?;
     }

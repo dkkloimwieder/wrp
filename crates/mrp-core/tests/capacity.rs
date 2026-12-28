@@ -148,8 +148,8 @@ fn capacity_01_old_snapshots_and_disabled_plans() {
             checksum = checksum.wrapping_mul(31).wrapping_add(u64::from(byte));
         }
     }
-    // Recorded before adding placement, over the complete ordered JSON results.
-    assert_eq!(checksum, 17_497_327_885_598_524_483);
+    // The ordered JSON includes the MRP dates.
+    assert_eq!(checksum, 11_261_730_869_910_750_757);
 }
 
 #[test]
@@ -547,21 +547,21 @@ fn capacity_08_closed_day_crosses_fence() {
 fn capacity_10_five_splits_and_three_delays() {
     let s = shop(16, 5, 2);
     let r = plan(&s).unwrap();
-    assert_dates(&r, &[(1, 1, 2), (0, 0, 1), (1, 1, 3), (1, 1, 4), (1, 1, 7)]);
+    assert_dates(&r, &[(1, 1, 3), (1, 1, 4), (1, 1, 7), (0, 0, 1), (1, 1, 2)]);
 
     assert_eq!(dates(&r), [1, 2, 3, 4, 7].map(day));
     assert_eq!(
         loads(&r),
         // The late lots book no hours, but each one sees the other late lots.
-        [1, 0]
+        [0, 1]
             .into_iter()
-            .zip(1..)
+            .zip(4..)
             .map(|(d, n)| (n, "weld", day(d), 16 * H))
             .collect::<Vec<_>>()
     );
     assert!(r.planned_orders.iter().all(|o| !o.past_due));
     assert_eq!(r.actions.len(), 3);
-    for ((a, d), id) in r.actions.iter().zip([3, 4, 7]).zip(3..) {
+    for ((a, d), id) in r.actions.iter().zip([3, 4, 7]).zip(1..) {
         assert_eq!(
             a.target,
             mrp_core::ActionTarget::PlannedOrder(mrp_core::PlannedOrderId(id))
@@ -579,7 +579,7 @@ fn capacity_11_cutoff_counts_no_other_work() {
     let mut s = shop(20, 3, 3);
     cap(&mut s).work_centers.insert(key("W"), center(16, 51840));
     let r = plan(&s).unwrap();
-    assert_dates(&r, &[(1, 1, 3), (0, 0, 2), (1, 1, 7)]);
+    assert_dates(&r, &[(1, 1, 7), (0, 0, 2), (1, 1, 3)]);
 
     assert_eq!(dates(&r), [day(2), day(3), day(7)]);
     assert_eq!(r.actions.len(), 1);
@@ -587,7 +587,7 @@ fn capacity_11_cutoff_counts_no_other_work() {
     assert_eq!(a.action_type, ActionType::CapacityDelay);
     assert_eq!(
         a.target,
-        mrp_core::ActionTarget::PlannedOrder(mrp_core::PlannedOrderId(3))
+        mrp_core::ActionTarget::PlannedOrder(mrp_core::PlannedOrderId(1))
     );
     assert_eq!(
         (a.scheduled_date, a.suggested_date),
@@ -596,10 +596,10 @@ fn capacity_11_cutoff_counts_no_other_work() {
     assert_eq!(
         loads(&r),
         [
-            (1, "weld", day(1), 20160),
-            (1, "weld", day(2), 51840),
             (2, "weld", day(0), 40320),
-            (2, "weld", day(1), 31680)
+            (2, "weld", day(1), 31680),
+            (3, "weld", day(1), 20160),
+            (3, "weld", day(2), 51840)
         ]
     );
     let mut b = SnapshotBuilder::default();
@@ -607,8 +607,8 @@ fn capacity_11_cutoff_counts_no_other_work() {
     b.po(&item, 1, 3);
     b.po(&item, 2, 4);
     s.supplies = b.build().supplies;
-    // Without other work, a new lot is ready on day 3. The later purchase does not count.
-    assert_eq!(plan(&s).unwrap().planned_orders.len(), 2);
+    // Both purchases count toward the total.
+    assert!(plan(&s).unwrap().planned_orders.is_empty());
 }
 
 #[test]
@@ -683,30 +683,6 @@ fn component_shop(
     (s, part, receipts)
 }
 
-fn check_component_cutoff_after_horizon(combine_days: u32) -> Result<(), mrp_core::PlanError> {
-    let (mut s, part, [on_time, late]) = component_shop(1, 17, 3, [(16, 4), (1, 7)]);
-    s.policies[1].combine_days = combine_days;
-    let result = plan(&s)?;
-    assert_eq!(result.planned_orders[0].release_date, day(4));
-    assert_eq!(result.requirements[1].need_date, day(4));
-    // All 17 would take until D7. After the D4 receipt, one hour on D3 suffices.
-    assert_eq!(result.planned_orders.len(), 2);
-    let lot = &result.planned_orders[1];
-    assert_eq!(lot.node, part);
-    assert_eq!(
-        (lot.quantity, lot.release_date, lot.available_date),
-        (Decimal::ONE, day(3), day(4))
-    );
-    assert!(
-        result
-            .peggings
-            .iter()
-            .any(|p| p.supply == on_time && p.pegged_qty == Decimal::from(16))
-    );
-    assert!(!result.peggings.iter().any(|p| p.supply == late));
-    Ok(())
-}
-
 // A second product for the same part. Its fence is one day longer.
 #[expect(clippy::unwrap_used, reason = "the fixture rows exist")]
 fn add_product(s: &mut PlanningSnapshot, units: i32) {
@@ -759,10 +735,18 @@ fn check_later_component_receipt(
     assert_eq!(r.planned_orders.len(), 3);
     assert_eq!(r.planned_orders[2].node, part);
     assert_eq!(r.planned_orders[2].quantity, Decimal::from(16 - second));
-    for ((receipt, qty), need) in receipts.iter().zip([8, second]).zip(needs) {
-        assert!(r.peggings.iter().any(|p| p.supply == *receipt
-            && p.requirement_id == need.id
-            && p.pegged_qty == Decimal::from(qty)));
+    // The new lot is due first. Split the first receipt over the remaining needs.
+    for (receipt, need, qty) in [
+        (&receipts[0], needs[0], second),
+        (&receipts[0], needs[1], 8 - second),
+        (&receipts[1], needs[1], second),
+    ] {
+        let pegged: Decimal = r
+            .pegs(need.id)
+            .filter(|p| p.supply == *receipt)
+            .map(|p| p.pegged_qty)
+            .sum();
+        assert_eq!(pegged, Decimal::from(qty));
     }
     Ok(())
 }
@@ -777,41 +761,6 @@ fn grouped_component_uses_its_own_on_time_receipt_after_horizon() -> Result<(), 
 fn poq_counts_each_on_time_receipt_after_horizon_once() -> Result<(), mrp_core::PlanError> {
     check_later_component_receipt(LotSizingRule::Poq, 0, 8)?;
     check_later_component_receipt(LotSizingRule::Poq, 0, 4)
-}
-
-#[test]
-fn poq_refill_skips_counted_receipts_but_keeps_them_for_the_cutoff() {
-    let (mut s, part, [first, _]) = component_shop(16, 1, 2, [(16, 3), (1, 4)]);
-    add_product(&mut s, 8);
-    let policy = &mut s.policies[1];
-    policy.combine_days = 0;
-    policy.lot_sizing_rule = LotSizingRule::Poq;
-    policy.period_order_days = Some(5);
-    policy.safety_stock_qty = 24.into();
-    let r = plan(&s).unwrap();
-    // Both receipts reduce the refill to seven. D3 is covered, so the
-    // whole window can wait until D4 for those seven plus 24 for demand.
-    let lots: Vec<_> = r.planned_orders.iter().filter(|o| o.node == part).collect();
-    assert_eq!(lots.len(), 1);
-    assert_eq!(
-        (lots[0].quantity, lots[0].available_date),
-        (31.into(), day(4))
-    );
-    assert!(
-        r.peggings
-            .iter()
-            .any(|p| p.supply == first && p.pegged_qty == 16.into())
-    );
-}
-
-#[test]
-fn separate_component_cutoff_after_horizon() -> Result<(), mrp_core::PlanError> {
-    check_component_cutoff_after_horizon(0)
-}
-
-#[test]
-fn grouped_component_cutoff_after_horizon() -> Result<(), mrp_core::PlanError> {
-    check_component_cutoff_after_horizon(1)
 }
 
 #[test]
@@ -1373,4 +1322,49 @@ fn review_6_skip_shutdown_in_both_directions() {
         eprintln!("backward {backward} open and 900 closed days {times:?}");
         assert!(times[1] < times[0] * 5, "backward {backward} {times:?}");
     }
+}
+
+#[test]
+fn weekly_period_counts_only_the_rest_of_the_first_week() -> Result<(), PlanError> {
+    let mut s = shop(8, 3, 4);
+    s.snapshot_date = day(2);
+    cap(&mut s).period_days = 7;
+    cap(&mut s)
+        .stored_operations
+        .push(stored("W", day(3), 16 * H));
+    let r = plan(&s)?;
+    assert_eq!(r.capacity_loads.len(), 1);
+    let row = &r.capacity_loads[0];
+    assert_eq!(
+        (row.load_date, row.capacity_s, row.existing_s, row.load_s),
+        (day(2), 48 * H, 16 * H, 40 * H)
+    );
+    assert_eq!(r.planned_order_loads.len(), 3);
+    assert!(r.planned_order_loads.iter().all(|l| l.load_date == day(3)));
+    for days in [0, 2, 6, 8] {
+        cap(&mut s).period_days = days;
+        assert!(plan(&s).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn distant_purchase_restores_stock_only_within_tolerance() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("product");
+    b.buy(&item, 0);
+    b.free_stock(&item, 4);
+    b.sale(&item, 4, 4);
+    b.po(&item, 4, 6);
+    let mut s = b.build();
+    s.capacity = Some(CapacityInput::default());
+    s.calc_horizon_date = day(5);
+    s.display_horizon_date = day(5);
+    s.policies[0].safety_stock_qty = 4.into();
+    for (fence, tolerance) in [(7, 0), (0, 2)] {
+        s.policies[0].planning_time_fence_days = fence;
+        s.open_order_tolerance_days = Some(tolerance);
+        assert_eq!(plan(&s)?.planned_orders.is_empty(), tolerance == 2);
+    }
+    Ok(())
 }

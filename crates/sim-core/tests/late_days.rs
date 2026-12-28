@@ -319,6 +319,8 @@ fn an_order_that_was_overdue_at_the_start_keeps_its_first_promised_date() {
             opening.purchases.push(row);
         } else {
             let row = Transfer {
+                scheduled: None,
+                mrp_dates: None,
                 count: 0,
                 item_source_id: ExtKey("lane".into()),
                 origin_site_location_id: ExtKey("origin".into()),

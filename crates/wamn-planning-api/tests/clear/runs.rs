@@ -40,6 +40,7 @@ fn schedule_options(run_type: wamn_sched::RunType) -> Result<wamn_sched::RunOpti
             capacity_mode: sched_core::CapacityMode::Finite,
             direction: sched_core::Direction::Forward,
             material_mode: sched_core::MaterialConstraintMode::On,
+            supply_links: None,
             material_scope: wamn_sched::MaterialScope::Operation,
             max_days_early: 0,
             priority_policy: sched_core::PriorityPolicy::DueDate,

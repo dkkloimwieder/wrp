@@ -75,6 +75,7 @@ impl Production<'_> {
             booked,
             unloaded: false,
             trial,
+            today: self.snapshot.snapshot_date,
             first: self.first_release()?,
             horizon: self.snapshot.calc_horizon_date,
         })
@@ -204,23 +205,6 @@ impl Production<'_> {
         }
         let (_, receipt, available) = self.dates(&rows, 0)?;
         Ok((receipt, available))
-    }
-
-    /// Returns the date of a new lot in the hours that existing orders leave.
-    pub fn available_beside(
-        &self,
-        start_qty: Decimal,
-        existing: &Bookings,
-    ) -> Result<NaiveDate, PlanError> {
-        match self.place(start_qty, existing)? {
-            Place::Booked(dates, _) => Ok(dates.available_date),
-            Place::Late(mut blocked) => {
-                let release = self.first_release()?;
-                let mut trial = Bookings::default();
-                let dates = self.finish(start_qty, release, existing, &mut trial, &mut blocked)?;
-                Ok(dates.1)
-            }
-        }
     }
 
     /// Returns the first work center of the route whose other work delays a late lot.

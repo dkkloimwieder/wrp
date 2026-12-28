@@ -27,6 +27,7 @@ pub mod keys;
 mod longer;
 pub mod material;
 mod result;
+pub mod shared;
 mod snapshot;
 mod transfer;
 mod validate;
@@ -72,7 +73,7 @@ pub fn schedule(snapshot: &SchedulingSnapshot) -> Result<SchedulingResult, Sched
     let view = validate::validate(snapshot)?;
     match snapshot.config.capacity_mode {
         CapacityMode::Infinite => crp::schedule(snapshot, &view),
-        CapacityMode::Finite => finite::schedule(snapshot, &view).map(|(result, _)| result),
+        CapacityMode::Finite => finite::schedule(snapshot, &view, None).map(|(result, _)| result),
     }
 }
 
@@ -91,8 +92,17 @@ pub fn schedule_explained(
 ) -> Result<(SchedulingResult, explain::Explanation), SchedError> {
     explain::check(snapshot)?;
     let view = validate::validate(snapshot)?;
-    let (result, sequence) = finite::schedule(snapshot, &view)?;
-    let explanation = explain::explain(snapshot, &view, &result, sequence, context)?;
+    let mut limits = finite::Limits {
+        parts: context.parts.clone(),
+        ..Default::default()
+    };
+    let (result, sequence) = finite::schedule(snapshot, &view, Some(&mut limits))?;
+    let context = &explain::ExplainContext {
+        parts: &limits.parts,
+        ..*context
+    };
+    let explanation =
+        explain::explain(snapshot, &view, &result, sequence, context, &limits.makers)?;
     Ok((result, explanation))
 }
 

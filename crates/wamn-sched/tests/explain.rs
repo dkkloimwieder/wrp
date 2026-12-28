@@ -173,7 +173,19 @@ async fn example_reasons_and_gaps_survive_the_database(pool: PgPool) -> Result<(
 #[sqlx::test(migrations = "../../migrations")]
 async fn example_sales_and_holders_survive_the_database(pool: PgPool) -> Result<()> {
     let example = Example::new(&pool).await?;
-    let id = run(&pool, &example.options()).await?.run_id;
+    let mut options = example.options();
+    let shared = run(&pool, &options).await?.run_id;
+    // A direct sale counts the finish of S1 before the receiving cutoff.
+    let usable: Time = sqlx::query_scalar(
+        "SELECT usable_at FROM sched_sale WHERE sched_run_id=$1 AND sales_order_line_id=$2",
+    )
+    .bind(shared)
+    .bind(example.lines[0])
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(usable, hour(1, 10));
+    options.extract.supply_links = Some(sched_core::shared::SupplyLinks::Fixed);
+    let id = run(&pool, &options).await?.run_id;
     let sales: Vec<SaleRow> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT a.sales_order_line_id, a.need_date - date '2026-01-05' + 0::bigint, a.usable_at,
                 a.late_s / 3600, a.late_days, {ITEM_OF} a.last_operation_id),

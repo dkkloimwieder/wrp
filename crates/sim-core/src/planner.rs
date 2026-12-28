@@ -16,7 +16,7 @@ use crate::sched_input::{SchedInput, Times};
 use crate::settings::{Policy, ReleasedWorkDates};
 use crate::shop::Shop;
 use crate::stations::Schedule;
-use crate::world::World;
+use crate::world::{OpenSale, World};
 use crate::{SimError, error};
 
 const DAY_S: u64 = 86_400;
@@ -125,14 +125,19 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
         self.watch.stage(date, Stage::Plan(&result));
         let due = self.sched_input(now, world, times)?;
         let first_needs = result.first_needs();
-        let mut plan = read_plan(&result, world, &self.factory.routes, |order| {
-            let first_need = first_needs.get(&order.id).copied();
-            due.due_at(self.input.due_date(order, first_need)?)
-        })?;
+        let mut plan = read_plan(
+            &result,
+            world,
+            &self.factory.routes,
+            self.policy.supply_links,
+            |order| {
+                let first_need = first_needs.get(&order.id).copied();
+                due.due_at(self.input.due_date(order, first_need)?)
+            },
+        )?;
         self.input.complete(&result, &mut plan.lots)?;
-        let replan_days = self.policy.replan_days;
         plan.needs
-            .extend(self.input.unknown_sales(date, replan_days, world));
+            .extend(self.input.unknown_sales(date, self.policy, world));
         Ok(plan)
     }
 
@@ -155,7 +160,7 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
     }
 
     fn schedule_with(
-        &self,
+        &mut self,
         date: NaiveDate,
         now: SchedTime,
         world: &World,
@@ -163,6 +168,9 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
     ) -> Result<Schedule, SimError> {
         self.go_on()?;
         self.watch.stage(date, Stage::ScheduleInput);
+        if self.policy.supply_links == sched_core::shared::SupplyLinks::Shared {
+            self.input.update_material(&self.shop, date, now, world)?;
+        }
         let input = self.sched_input(now, world, times)?;
         let snapshot = input.build()?;
         self.watch.stage(date, Stage::Schedule(&snapshot));
@@ -218,6 +226,10 @@ impl<W: PlanWatch> Planner for PolicyPlanner<'_, W> {
         world: &World,
     ) -> Result<Schedule, SimError> {
         self.schedule_with(date, now, world, Times::Exact)
+    }
+
+    fn knows_sale(&self, sale: &OpenSale, date: NaiveDate) -> bool {
+        self.input.knows(sale.need_date, date)
     }
 
     fn shows_until(&self, date: NaiveDate) -> Option<NaiveDate> {

@@ -65,6 +65,7 @@ pub(crate) enum RunStage {
     Admitted,
     SnapshotCommitPending,
     SnapshotRecorded {
+        today: chrono::NaiveDate,
         capacity: Option<mrp_core::CapacityInput>,
     },
     Persisted,
@@ -317,7 +318,7 @@ pub(crate) async fn record_snapshot(
     write()?;
     sqlx::query(
         "UPDATE mrp_run SET base_firming_seq = $2, calc_horizon_date = $3, snapshot_uri = $4,
-             plan_capacity = $5, combine_days = $6
+             plan_capacity = $5, combine_days = $6, open_order_tolerance_days=$7, capacity_period_days=$8, combine_start=$9
          WHERE id = $1",
     )
     .bind(run.run_id)
@@ -326,12 +327,16 @@ pub(crate) async fn record_snapshot(
     .bind(&run.options.snapshot_uri)
     .bind(extracted.snapshot.capacity.is_some())
     .bind(extracted.combine_days.map(i64::from))
+    .bind(run.used.and_then(|s| s.tolerance))
+    .bind(run.used.map(|s| s.period))
+    .bind(run.used.map(|s| s.start))
     .execute(&mut *tx)
     .await?;
     // An uncertain commit must allow neither a different snapshot nor persistence.
     *stage = RunStage::SnapshotCommitPending;
     tx.commit().await?;
     *stage = RunStage::SnapshotRecorded {
+        today: extracted.snapshot.snapshot_date,
         // Validate against the original calendars and routes even after catalog edits.
         capacity: extracted
             .snapshot
@@ -357,13 +362,16 @@ pub async fn fail(pool: &PgPool, run: &mut RunHandle, message: &str) -> Result<(
     sqlx::query(
         "UPDATE mrp_run SET status = 'failed', error_message = $2, completed_at = now(),
              plan_capacity = coalesce($3, plan_capacity),
-             combine_days = coalesce($4, combine_days)
+             combine_days = coalesce($4, combine_days),open_order_tolerance_days=$5, capacity_period_days=$6, combine_start=$7
          WHERE id = $1",
     )
     .bind(run.run_id)
     .bind(message.replace('\0', "\u{fffd}"))
     .bind(run.used.map(|used| used.plan_capacity))
     .bind(run.used.and_then(|used| used.combine_days).map(i64::from))
+    .bind(run.used.and_then(|s| s.tolerance))
+    .bind(run.used.map(|s| s.period))
+    .bind(run.used.map(|s| s.start))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

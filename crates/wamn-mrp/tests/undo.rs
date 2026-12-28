@@ -655,3 +655,33 @@ async fn calls_at_the_same_time_give_one_result_for_each_order(pool: PgPool) -> 
     assert_eq!(firming_seq(&pool).await?, seq + changes);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn conversion_keeps_the_mrp_dates_of_each_order_type(pool: PgPool) -> TestResult {
+    plant(&pool).await?;
+    sqlx::query("UPDATE system_setting SET open_order_tolerance_days=3, capacity_period_days=7, combine_start='first_need'").execute(&pool).await?;
+    let run_id = published(&pool).await?;
+    let settings:(i32,i32,String)=sqlx::query_as("SELECT open_order_tolerance_days,capacity_period_days,combine_start FROM mrp_run WHERE id=$1").bind(run_id).fetch_one(&pool).await?;
+    assert_eq!(settings, (3, 7, "first_need".into()));
+    let mut expected = Vec::new();
+    for kind in ["purchase", "work", "transfer"] {
+        let id = planned_order(&pool, run_id, kind).await?;
+        let (start, due) =
+            sqlx::query_as("SELECT mrp_start_date,mrp_due_date FROM mrp_planned_order WHERE id=$1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await?;
+        expected.push(mrp_core::MrpDates { start, due });
+        let order = firm(&pool, id).await?;
+        convert_firm_planned_order(&pool, order).await?;
+    }
+    let snapshot = wamn_mrp::extract(&pool, &options(0).extract)
+        .await?
+        .snapshot;
+    assert_eq!(snapshot.combine_start, mrp_core::CombineStart::FirstNeed);
+    assert_eq!(snapshot.supplies.len(), 3);
+    for dates in expected {
+        assert!(snapshot.supplies.iter().any(|s| s.mrp_dates == Some(dates)));
+    }
+    Ok(())
+}

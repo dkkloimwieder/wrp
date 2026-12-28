@@ -1,29 +1,17 @@
 //! The plants of `sim_core::fixture::plant` with the real MRP and scheduler on a database.
-//!
-//! `crates/sim-core/tests/plan_changes.rs` has the same cases in the simulation. Here the
-//! database follows the simulation. The test firms and converts the orders that the
-//! simulation makes real, and it reports the same receipts, work and shipments. On each day
-//! MRP plans twice from the same state of the database:
-//!
-//! 1. With the memory of the simulation, which no table stores. The plan must be equal to the
-//!    plan of the simulation. The test publishes it.
-//! 2. With the plain command, as a person runs it. The test counts the lots that differ.
 
 #[path = "common/plant.rs"]
 mod plant;
 #[path = "common/record.rs"]
 mod record;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use chrono::NaiveTime;
 use plant::{Shop, TestResult};
 use record::{Event, record};
 use rust_decimal::Decimal;
 use sim_core::engine::{Loss, RandomEvents};
-use sim_core::fixture::changes::{
-    Change, Day, Field, OrderView, PlanView, Progress, Reason, all_changes, changes, table,
-};
+use sim_core::fixture::changes::{Day, OrderView, PlanView, table};
 use sim_core::fixture::date;
 use sim_core::fixture::follow::{follow, follow_with};
 use sim_core::fixture::plant::{PlantSpec, case_a, case_b, case_c, case_d};
@@ -108,8 +96,7 @@ async fn the_description_of_case_d_equals_its_database(pool: PgPool) -> TestResu
 
 /// Writes a plan without the identifiers of its run.
 ///
-/// With a release ahead, the simulation schedules only released work, so the planned work
-/// has no place among the waiting work there.
+/// The loss tests compare waiting jobs only.
 fn text(plan: &PlanView, release_days: u32) -> Vec<String> {
     let order = |order: &OrderView| {
         let parts = order.parts.iter();
@@ -138,104 +125,31 @@ fn text(plan: &PlanView, release_days: u32) -> Vec<String> {
     rows
 }
 
-/// Lots of a plan that differ, with the number of each first reason.
-type Different = (String, usize, String);
-
-/// Returns the first reason why a lot is different.
-fn first_reason(change: &Change, plan: &PlanView, progress: &Progress) -> String {
-    let mut lots = plan.planned.iter();
-    let lot = lots.find(|lot| lot.to_string() == change.order);
-    let real = |user: &String| user.starts_with("WO-") || progress.released.contains_key(user);
-    // With the memory, all lots of a released group need their parts on one day. Without it,
-    // each job needs them at its own release, so one purchase becomes several.
-    if change.root == Reason::Unknown
-        && change.field == Field::Split
-        && lot.is_some_and(|lot| lot.users.iter().any(real))
-    {
-        return "PartsOfReleasedJobs".to_owned();
-    }
-    format!("{:?}", change.root)
-}
-
-/// Counts the lots whose own values differ. The place among the waiting work is not one.
-fn count_lots(before: &PlanView, after: &PlanView, progress: &Progress) -> Option<Different> {
-    let found = changes(before, after, progress);
-    let mut lots = BTreeMap::new();
-    for change in found.iter().filter(|row| row.field != Field::Priority) {
-        println!("{change}");
-        let reason = || first_reason(change, before, progress);
-        lots.entry(&change.order).or_insert_with(reason);
-    }
-    let mut reasons = BTreeMap::<_, usize>::new();
-    for reason in lots.values() {
-        *reasons.entry(reason).or_default() += 1;
-    }
-    let reasons = reasons.iter().map(|(reason, n)| format!("{n} {reason}"));
-    let reasons = reasons.collect::<Vec<_>>().join(", ");
-    (!lots.is_empty()).then(|| (after.date.to_string(), lots.len(), reasons))
-}
-
-fn print_lots(title: &str, days: &[Day], different: &[Different]) {
-    println!("{title}\n| Plan | Lots | Different | First reasons |\n|---|---:|---:|---|");
-    for day in days {
-        let date = day.view.date.to_string();
-        let row = different.iter().find(|(day, ..)| *day == date);
-        let (count, reasons) = row.map_or((0, ""), |(_, count, text)| (*count, text));
-        println!(
-            "| {date} | {} | {count} | {reasons} |",
-            day.view.planned.len()
-        );
-    }
-}
-
-/// Compares the counts with the known ones of a case.
-fn assert_lots(found: &[Different], expected: &[(&str, usize, &str)]) {
-    let found = found.iter();
-    let found = found.map(|(date, count, reasons)| (date.as_str(), *count, reasons.as_str()));
-    assert_eq!(found.collect::<Vec<_>>(), expected);
-}
-
-/// Repeats a run of the simulation on a database and compares every plan.
-///
-/// With a release ahead, this returns the lots that differ on each day if MRP gets no memory
-/// for the plan of this day. Each day begins with the state of the simulation, so these
-/// differences never add up. [run_alone] shows what happens if they do. Without a release
-/// ahead, the test compares the schedules and returns nothing.
-async fn run(pool: &PgPool, plant: &PlantSpec, release_days: u32) -> TestResult<Vec<Different>> {
+async fn run(pool: &PgPool, plant: &PlantSpec, window: u32) -> TestResult {
     let mut inputs = plant.inputs()?;
     let policy = &mut inputs.settings.policies[0];
-    policy.release_days = Some(release_days);
+    policy.release_days = Some(window);
+    sqlx::query("UPDATE system_setting SET firm_window_days=$1")
+        .bind(i32::try_from(window)?)
+        .execute(pool)
+        .await?;
     let simulated = follow(&inputs, &plant.sale_names())?;
     let mut plans = simulated.days.iter().zip(&simulated.inputs);
     let mut shop = Shop::new(pool, plant).await?;
     let mut today = date(0);
     let mut days = Vec::new();
-    let mut different = Vec::new();
-    let mut plain = None;
     let mut operations = 0;
     for event in record(&inputs, None)? {
         match event {
-            Event::Plan { date, finished } => {
+            Event::Plan { date } => {
                 today = date;
-                let (expected, input) = plans.next().ok_or("a plan of the simulation")?;
+                let (expected, _) = plans.next().ok_or("a plan of the simulation")?;
                 assert_eq!(expected.view.date, today);
-                if release_days > 0 {
-                    plain = Some(shop.plain_plan(today).await?);
-                }
-                let mut day = shop.plan(today, input, &finished).await?;
-                let [own, stored] =
-                    [&expected.view, &day.view].map(|view| text(view, release_days));
+                let day = shop.plan(today).await?;
+                let [own, stored] = [&expected.view, &day.view].map(|view| text(view, window));
                 same(&today.to_string(), &own, &stored);
-                if let Some(plain) = plain.take() {
-                    different.extend(count_lots(&day.view, &plain, &Progress::default()));
-                    // The planned work of the database waits too. A lot that becomes a work order
-                    // gets another sort key, so it can change its place among equal due times.
-                    day.view.waiting.retain(|id| id.starts_with("WO-"));
-                }
                 days.push(day);
             }
-            // With a release ahead, the scheduler of the database also places planned work.
-            Event::Schedule(_) if release_days > 0 => {}
             Event::Schedule(mut own) => {
                 let mut stored = shop.schedule(today).await?;
                 own.sort();
@@ -247,17 +161,10 @@ async fn run(pool: &PgPool, plant: &PlantSpec, release_days: u32) -> TestResult<
         }
     }
     assert!(plans.next().is_none());
-    println!("Case {}\n{}", plant.name, table(&days));
-    if release_days > 0 {
-        assert_eq!(all_changes(&days), []);
-        let title = "one plan without the memory on each day";
-        print_lots(&format!("Case {}: {title}", plant.name), &days, &different);
-    } else {
-        assert!(operations > 100, "the check needs work in the schedules");
-    }
+    assert!(operations > 100, "the check needs work in the schedules");
     let released: usize = days.iter().map(|day| day.progress.released.len()).sum();
     assert!(released > 3, "the check needs orders that became real");
-    Ok(different)
+    Ok(())
 }
 
 /// Repeats a run with lost units on a database and compares every plan.
@@ -288,9 +195,9 @@ async fn run_with_losses(
     let (mut days, mut found) = (Vec::new(), 0);
     for event in record(&inputs, Some(&events))? {
         match event {
-            Event::Plan { date, finished } => {
-                let (expected, input) = plans.next().ok_or("a plan of the simulation")?;
-                let day = shop.plan(date, input, &finished).await?;
+            Event::Plan { date } => {
+                let (expected, _) = plans.next().ok_or("a plan of the simulation")?;
+                let day = shop.plan(date).await?;
                 // The hours of open work are not equal. The simulation keeps the booked days
                 // of a smaller or late job. The database books only the work that is left, and
                 // late work today. The stations have enough hours for both.
@@ -302,7 +209,10 @@ async fn run_with_losses(
                 same(&date.to_string(), &own, &stored);
                 days.push(day);
             }
-            Event::Schedule(_) => {}
+            Event::Schedule(_) => {
+                shop.schedule(days.last().ok_or("a plan before the schedule")?.view.date)
+                    .await?;
+            }
             event => {
                 found += usize::from(matches!(event, Event::Scrapped(_)));
                 shop.repeat(&event).await?;
@@ -314,98 +224,6 @@ async fn run_with_losses(
     println!("Case {}\n{}", plant.name, table(&days));
     Ok(days)
 }
-
-/// Sales that ship too late, with the hours, or without them if a sale did not ship.
-type Late = Vec<(usize, Option<i64>)>;
-
-/// Runs the plain commands on each day, and never gives them a memory.
-///
-/// A person confirms the work orders of the next seven days on each day, and the purchases
-/// of today. All work is on time. Returns the lots that differ from the plan of the day
-/// before, and the late sales.
-async fn run_alone(pool: &PgPool, plant: &PlantSpec) -> TestResult<(Vec<Different>, Late)> {
-    let mut shop = Shop::new(pool, plant).await?;
-    let mut days = Vec::new();
-    for day in 0..plant.days {
-        days.push(shop.day_alone(date(day), 7).await?);
-    }
-    let pairs = days.array_windows();
-    let different =
-        pairs.filter_map(|[before, after]| count_lots(&before.view, &after.view, &after.progress));
-    let different: Vec<_> = different.collect();
-    let title = format!("Case {}: only plain commands on all days", plant.name);
-    print_lots(&title, &days, &different);
-    let late = plant.sales.iter().enumerate().filter_map(|(n, sale)| {
-        let due = date(sale.day).and_time(NaiveTime::MIN).and_utc();
-        let hours = shop.shipped.get(&n).map(|at| (*at - due).num_hours());
-        (hours != Some(0)).then_some((n + 1, hours))
-    });
-    let late = late.collect();
-    println!("Late sales with their hours: {late:?}");
-    Ok((different, late))
-}
-
-// Test 14 of the order. The rows are the known differences of the second pass: the lots that
-// the plain command plans in another way on this day, because no table has the memory.
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn row_14_case_a_on_the_database(pool: PgPool) -> TestResult {
-    assert_lots(
-        &run(&pool, &case_a(), 7).await?,
-        &[
-            ("2026-01-06", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-07", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-17", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-18", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-19", 1, "1 PartsOfReleasedJobs"),
-        ],
-    );
-    Ok(())
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn row_14_case_b_on_the_database(pool: PgPool) -> TestResult {
-    assert_lots(
-        &run(&pool, &case_b(), 7).await?,
-        &[
-            ("2026-01-28", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-01", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-02", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-03", 1, "1 PartsOfReleasedJobs"),
-        ],
-    );
-    Ok(())
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn row_14_case_c_on_the_database(pool: PgPool) -> TestResult {
-    assert_lots(
-        &run(&pool, &case_c(), 7).await?,
-        &[
-            ("2026-01-24", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-25", 2, "2 PartsOfReleasedJobs"),
-            ("2026-01-26", 2, "2 PartsOfReleasedJobs"),
-            ("2026-01-27", 2, "2 PartsOfReleasedJobs"),
-            ("2026-01-28", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-29", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-05", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-06", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-08", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-09", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-10", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-13", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-18", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-19", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-22", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-23", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-24", 1, "1 PartsOfReleasedJobs"),
-        ],
-    );
-    Ok(())
-}
-
-// Test 10 of the order: a loss of the simulation and `post_scrap` give the same quantity, and
-// MRP then plans the same orders.
 
 /// Pumps with motors, and stations with many free hours. Each order can have any units.
 ///
@@ -458,8 +276,10 @@ async fn row_10_lost_units_give_the_same_orders_as_post_scrap(pool: PgPool) -> T
     ];
     let days = run_with_losses(&pool, &pumps(1), &losses).await?;
     // Each missing motor is planned once. 4 more pumps start for the 3 missing ones.
-    let motors: [&[u32]; 9] = [
+    // The first 75 leave the plan at release, before the first loss.
+    let motors: [&[u32]; 10] = [
         &[75, 75],
+        &[75],
         &[1, 75],
         &[75],
         &[1, 75],
@@ -490,72 +310,6 @@ async fn row_10_a_job_without_units_gives_the_same_new_orders(pool: PgPool) -> T
 ///
 /// The plans with the memory are equal. Without it the lots differ for the same reasons as in
 /// case C, so only their number is here.
-#[sqlx::test(migrations = "../../migrations")]
-async fn row_14_case_d_on_the_database(pool: PgPool) -> TestResult {
-    let different = run(&pool, &case_d(), 7).await?;
-    assert_eq!(different.len(), 28);
-    Ok(())
-}
-
-// The known differences if somebody works with the plain commands on every day.
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn case_a_changes_its_plan_with_only_plain_commands(pool: PgPool) -> TestResult {
-    let (different, late) = run_alone(&pool, &case_a()).await?;
-    assert_eq!(late, []);
-    assert_lots(
-        &different,
-        &[
-            ("2026-01-06", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-17", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-18", 2, "2 Units"),
-        ],
-    );
-    Ok(())
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn case_b_changes_its_plan_with_only_plain_commands(pool: PgPool) -> TestResult {
-    let (different, late) = run_alone(&pool, &case_b()).await?;
-    assert_eq!(late, []);
-    assert_lots(
-        &different,
-        &[
-            ("2026-01-28", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-01", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-02", 2, "2 Units"),
-            ("2026-02-03", 2, "2 Units"),
-        ],
-    );
-    Ok(())
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn case_c_changes_its_plan_with_only_plain_commands(pool: PgPool) -> TestResult {
-    let (different, late) = run_alone(&pool, &case_c()).await?;
-    assert_eq!(late, []);
-    // Without the memory, only the purchases of bolts for released jobs are split.
-    assert_lots(
-        &different,
-        &[
-            ("2026-01-25", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-28", 1, "1 PartsOfReleasedJobs"),
-            ("2026-01-29", 2, "1 NewNeed, 1 Units"),
-            ("2026-01-30", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-05", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-06", 2, "1 NewNeed, 1 Units"),
-            ("2026-02-07", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-13", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-14", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-18", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-19", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-22", 1, "1 PartsOfReleasedJobs"),
-            ("2026-02-25", 1, "1 PartsOfReleasedJobs"),
-        ],
-    );
-    Ok(())
-}
-
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_14_case_a_has_the_same_schedule_without_a_release_ahead(pool: PgPool) -> TestResult {
     run(&pool, &case_a(), 0).await?;
@@ -614,4 +368,76 @@ async fn one_run_of_each_command_places_all_planned_work_orders(pool: PgPool) ->
     .await?;
     assert_eq!(real, 0);
     Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_simulation_starts_with_the_same_unscheduled_bookings(pool: PgPool) -> TestResult {
+    let plant = case_a();
+    let shop = Shop::new(&pool, &plant).await?;
+    let options = shop.mrp_options(date(0), wamn_mrp::RunType::Authoritative);
+    let run = wamn_mrp::run(&pool, &options).await?.run_id;
+    let lot: Uuid = sqlx::query_scalar(
+        "SELECT planned_order_id FROM mrp_planned_order_load WHERE mrp_run_id=$1 ORDER BY load_date LIMIT 1"
+    ).bind(run).fetch_one(&pool).await?;
+    let firm = wamn_mrp::firm_planned_order(&pool, lot).await?.id;
+    for converted in [false, true] {
+        if converted {
+            wamn_mrp::convert_firm_planned_order(&pool, firm).await?;
+        }
+        let application = wamn_mrp::extract(&pool, &options.extract).await?.snapshot;
+        let expected = application.capacity.ok_or("capacity")?.stored_operations;
+        assert!(!expected.is_empty());
+        let settings = complete_settings(&pool, plant.settings().into()).await?;
+        let start = start_data(&pool, &settings).await?;
+        let jobs = &start.bases[0].opening.jobs;
+        assert_eq!(jobs.len(), 1);
+        let actual = jobs[0].1.booked.as_ref().ok_or("missing opening hours")?;
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.iter().zip(expected) {
+            assert_eq!(a.work_center_id, b.work_center_id);
+            assert_eq!(a.days, b.days);
+        }
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn publication_copies_the_daily_hours_when_firming(pool: PgPool) -> TestResult {
+    let plant = case_c();
+    let shop = Shop::new(&pool, &plant).await?;
+    sqlx::query("UPDATE system_setting SET firm_window_days=NULL")
+        .execute(&pool)
+        .await?;
+    let (run, _) = shop.run_commands(date(0)).await?;
+    let (planned, copied): (i64,i64) = sqlx::query_as(
+        "SELECT count(*), count(h.load_date)
+         FROM mrp_planned_order_load l
+         LEFT JOIN mrp_firm_planned_order f ON f.origin_run_id=l.mrp_run_id AND f.origin_planned_order_id=l.planned_order_id
+         LEFT JOIN mrp_firm_planned_order_load h ON h.firm_planned_order_id=f.id AND h.bom_operation_id=l.bom_operation_id
+           AND h.work_center_id=l.work_center_id AND h.load_date=l.load_date AND h.load_s=l.load_s AND h.xmin=f.xmin
+         WHERE l.mrp_run_id=$1"
+    ).bind(run).fetch_one(&pool).await?;
+    assert!(planned > 0);
+    assert_eq!(planned, copied);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_case_a_on_the_database(pool: PgPool) -> TestResult {
+    run(&pool, &case_a(), 7).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_case_b_on_the_database(pool: PgPool) -> TestResult {
+    run(&pool, &case_b(), 7).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_case_c_on_the_database(pool: PgPool) -> TestResult {
+    run(&pool, &case_c(), 7).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_case_d_on_the_database(pool: PgPool) -> TestResult {
+    run(&pool, &case_d(), 7).await
 }

@@ -204,7 +204,7 @@ fn a_need_takes_the_units_that_older_needs_leave() {
     b.make(&y, 0, vec![step(10, "M2", 0, 3_600)], &[(&p, units(5), 0)]);
     b.make(&z, 0, vec![step(10, "M2", 0, 6 * 24 * 3_600)], &[]);
     b.catalog.buy(&p, 9);
-    // Y is due before X and owns 5 of the 10 old units. Its station works on Z until day 6.
+    // Y is due before X, but its station works on Z until day 6.
     let plant = b.build(Opening {
         stock: vec![(p.clone(), units(10))],
         purchases: vec![purchase("1", &p, 3, 4)],
@@ -221,17 +221,20 @@ fn a_need_takes_the_units_that_older_needs_leave() {
     });
     let row = &operations(&run, &x)[0];
     let part = row.part.as_ref().unwrap();
-    assert_eq!(row.started_at, hour(4, 0));
-    assert_eq!(part.order, Some(SupplyKey::Purchase(PurchaseId(1))));
-    assert_eq!(part.usable_at, hour(4, 0));
-    // The old units stay with Y.
+    assert_eq!(row.started_at, hour(1, 0));
+    assert_eq!(part.order, None);
+    assert_eq!(part.usable_at, hour(0, 0));
+    // Y gets the two remaining units and the three that arrive on day 4.
     let row = &operations(&run, &y)[0];
     assert_eq!(
         (row.started_at, row.reason()),
         (hour(6, 0), WaitReason::Station)
     );
     let part = row.part.as_ref().unwrap();
-    assert_eq!((part.order, part.usable_at), (None, hour(0, 0)));
+    assert_eq!(
+        (part.order, part.usable_at),
+        (Some(SupplyKey::Purchase(PurchaseId(1))), hour(4, 0))
+    );
 }
 
 #[test]

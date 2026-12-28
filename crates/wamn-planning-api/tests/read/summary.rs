@@ -86,6 +86,10 @@ async fn new_schedule_does_not_compare_every_order_with_every_finish(pool: PgPoo
 async fn row_213_direct_production_lateness(pool: PgPool) -> Result {
     let f = Fixture::new(pool.clone()).await?;
     wamn_mrp::set_planning_timezone(&pool, "Asia/Tokyo").await?;
+    // Keep the day 2 lot separate to test lateness across split lines.
+    sqlx::query("UPDATE system_setting SET open_order_tolerance_days = 0")
+        .execute(&pool)
+        .await?;
     let item = f.item("made").await?;
     let bom = f.bom("route", item).await?;
     f.make(item, bom, 1).await?;
@@ -385,7 +389,7 @@ async fn row_212_capacity_releases_and_direct_production_lateness(pool: PgPool) 
     lines.sort();
     sqlx::raw_sql(
         "UPDATE calendar SET workday_mask=31;
-         UPDATE system_setting SET capacity_limit_pct=100;
+         UPDATE system_setting SET capacity_limit_pct=100, firm_window_days=1;
          UPDATE bom_operation SET run_rate=1, setup_time=0;
          INSERT INTO work_center_shift_calendar SELECT w.id,c.id FROM work_center w CROSS JOIN shift_calendar c;
          INSERT INTO shift_calendar_window SELECT uuidv7(),id,d,'06:00','22:00',NULL

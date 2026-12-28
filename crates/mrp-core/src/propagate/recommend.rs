@@ -24,8 +24,8 @@ struct PoolDemand {
 /// Open orders that netting leaves for the advice.
 pub(super) struct Receipts<'a> {
     pub(super) unassigned: &'a [net::UnassignedReceipt<'a>],
-    /// Firm orders that are late only because hours moved their need.
-    pub(super) kept_firm_orders: &'a BTreeSet<ExtKey>,
+    /// Material dates of component needs assigned to firm receipts.
+    pub(super) firm_needs: &'a BTreeMap<crate::ReqId, NaiveDate>,
 }
 
 /// Assess unused balances and the earliest assigned need from the same final pegs.
@@ -115,6 +115,31 @@ pub(super) fn run(
                 Projected::On(available),
             ) = (peg.supply(), projected)
             {
+                let firm = *supply_type == SupplyType::FirmPlannedOrder;
+                let moved = firm
+                    && receipts
+                        .firm_needs
+                        .get(&crate::ReqId::from_slot(position))
+                        .is_some_and(|date| row.need_date < *date && available <= *date);
+                if *supply_type == SupplyType::TransferInTransit || (firm && !moved) {
+                    if available > row.need_date {
+                        result.actions.push(ActionMessage {
+                            node: (*row.node).clone(),
+                            target: ActionTarget::Requirement(crate::ReqId::from_slot(position)),
+                            action_type: ActionType::LateComponent,
+                            scheduled_date: Some(available),
+                            suggested_date: None,
+                            scheduled_qty: Some(peg.pegged_qty),
+                            suggested_qty: None,
+                            reason: format!(
+                                "The {kind} arrives on {available}, {} days late.",
+                                (available - row.need_date).num_days(),
+                                kind = if firm { "firm order" } else { "transfer" }
+                            ),
+                        });
+                    }
+                    continue;
+                }
                 let (need, _, reserved) = earliest.entry((*supply_type, id)).or_insert((
                     row.need_date,
                     available,
@@ -146,7 +171,6 @@ pub(super) fn run(
             &sources,
             calendars,
             earliest,
-            receipts.kept_firm_orders,
             &mut margins,
             &mut pools,
             &mut result.actions,
@@ -242,7 +266,6 @@ fn reschedule(
     sources: &ReceiptSources<'_>,
     calendars: &CalendarIndex<'_>,
     earliest: BTreeMap<(SupplyType, &ExtKey), (NaiveDate, NaiveDate, Decimal)>,
-    kept_firm_orders: &BTreeSet<ExtKey>,
     margins: &mut BTreeMap<&PoolNodeKey, Margin>,
     pools: &mut BTreeMap<&PoolNodeKey, PoolDemand>,
     actions: &mut Vec<ActionMessage>,
@@ -256,22 +279,16 @@ fn reschedule(
     let mut receipts: Vec<_> = snapshot.supplies.iter().collect();
     receipts.sort_unstable_by_key(|s| (&s.durable_key, s.supply_type, &s.id));
     for receipt in receipts {
-        // Firm planned orders are frozen. Only the undispatched leg of a transfer can move.
-        // If a firm order is late only because of hours, MRP plans no other order for its
-        // need, so it gets the message too.
-        let kept = receipt.supply_type == SupplyType::FirmPlannedOrder
-            && kept_firm_orders.contains(&receipt.id);
-        if receipt_route(receipt.supply_type).is_none() && !kept {
-            continue;
-        }
         let Some(&(need, available, reserved)) = earliest.get(&(receipt.supply_type, &receipt.id))
         else {
             continue;
         };
-        if available == need {
+        if available == need
+            || (receipt.supply_type == SupplyType::FirmPlannedOrder && available <= need)
+        {
             continue;
         }
-        let Some((scheduled, suggested, netting_date)) =
+        let Some((scheduled, suggested)) =
             receipt_dates(receipt, sources, calendars, available, need)
         else {
             continue;
@@ -293,16 +310,7 @@ fn reschedule(
                 {
                     continue;
                 }
-                // Distant receipts support the floor only with their unused balance.
-                let free = if netting_date <= snapshot.calc_horizon_date {
-                    qty::checked_sub(receipt.remaining_qty, reserved)?
-                } else {
-                    margins
-                        .get(node)
-                        .and_then(|margin| margin.distant.get(&key))
-                        .copied()
-                        .unwrap_or_default()
-                };
+                let free = qty::checked_sub(receipt.remaining_qty, reserved)?;
                 if free > Decimal::ZERO
                     && let Some(margin) = margins.get_mut(node)
                 {
@@ -340,7 +348,12 @@ fn reschedule(
             suggested_date: Some(suggested),
             scheduled_qty: Some(receipt.remaining_qty),
             suggested_qty: None,
-            reason: format!("The earliest assigned need is on {need}. Receive by {suggested} to allow for goods processing."),
+            reason: if available > need {
+                let days = (available - need).num_days();
+                format!("The order for {} is {days} days late for the need on {need}. Receive by {suggested}.", node.item_id.0)
+            } else {
+                format!("The earliest assigned need is on {need}. Receive by {suggested} to allow for goods processing.")
+            },
         });
     }
     Ok(())
@@ -684,14 +697,14 @@ fn receipt_dates(
     calendars: &CalendarIndex<'_>,
     available: NaiveDate,
     need: NaiveDate,
-) -> Option<(NaiveDate, NaiveDate, NaiveDate)> {
+) -> Option<(NaiveDate, NaiveDate)> {
     let snapshot_date = sources.snapshot.snapshot_date;
     let physical = net::physical_date(receipt)?;
     let site = calendars.site(&receipt.node.site_location_id).ok()?;
     let processing = receipt.gr_processing_days;
     // A delayed input can move the projected receipt past its original date.
-    let nominal = net::receipt_timing(receipt, snapshot_date, calendars).ok()?;
-    let scheduled = if nominal == Some(available) {
+    let nominal = net::receipt_timing(receipt, snapshot_date, calendars).ok()??;
+    let scheduled = if nominal == available {
         physical
     } else {
         receipt_by(&site, available, processing).ok()?
@@ -723,5 +736,5 @@ fn receipt_dates(
         let deadline = receipt_by(&site, need, processing).ok()?;
         site.next_working_day(deadline.max(snapshot_date)).ok()?
     };
-    Some((scheduled, suggested, nominal?))
+    Some((scheduled, suggested))
 }

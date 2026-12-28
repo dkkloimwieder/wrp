@@ -53,9 +53,13 @@ fn job(b: &mut SnapshotBuilder, name: &str, due_at: i64, steps: &[(&ExtKey, i64)
 // Order and line of each operation, the first pick first.
 fn ranks(s: &SchedulingSnapshot, policy: PriorityPolicy) -> Result<Vec<String>, SchedError> {
     let view = validate(s)?;
-    let picks = pick_order(&view, policy)?;
-    Ok(picks
+    let picks = pick_order(&view, policy, &[])?
         .into_iter()
+        .filter_map(|p| match p {
+            super::Pick::Work(k) => Some(k),
+            super::Pick::Sale(..) => None,
+        });
+    Ok(picks
         .map(|node| match node {
             NodeKey::Operation(key) => {
                 let order = view.orders[&key.order_ref];
@@ -328,11 +332,11 @@ fn an_old_snapshot_has_neither_field() -> Result<(), Box<dyn std::error::Error>>
 }
 
 #[test]
-fn work_without_time_goes_first() -> Result<(), SchedError> {
+fn work_without_time_has_the_same_rank_rule() -> Result<(), SchedError> {
     let (mut b, station) = shop(0);
     job(&mut b, "A", -DAY, &[(&station, 200)]);
     job(&mut b, "B", 90 * DAY, &[(&station, 0)]);
-    assert_eq!(latest(b)?, ["B1", "A1"]);
+    assert_eq!(latest(b)?, ["A1", "B1"]);
     Ok(())
 }
 

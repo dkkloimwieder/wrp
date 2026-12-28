@@ -4,7 +4,7 @@ mod load;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::NaiveDate;
+use chrono::{Datelike, Days, NaiveDate};
 use mrp_core::{
     ActionMessage, ActionTarget, ActionType, CompactPlanningResult, DemandRef, EnabledSupply,
     ExtKey, OrderType, PeggingType, PeggingView, PlannedOrderId, PlannedOrderView, ReqId,
@@ -114,6 +114,8 @@ ledger!(Order, "mrp_planned_order", {
     required_release_date: NaiveDate,
     release_date: NaiveDate,
     receipt_date: NaiveDate,
+    mrp_start_date: Option<NaiveDate>,
+    mrp_due_date: Option<NaiveDate>,
     available_date: NaiveDate,
     projected_available_date: Option<NaiveDate>,
     past_due: bool,
@@ -554,6 +556,8 @@ pub(crate) fn check_quantity(column: &str, value: Decimal) -> Result<(), Error> 
 fn validate_result(
     result: &Plan<'_>,
     capacity: Option<&mrp_core::CapacityInput>,
+    today: NaiveDate,
+    weekly: bool,
 ) -> Result<Ids, Error> {
     // Compact order IDs are defined by their position. Only test inputs can be sparse.
     let orders = match result {
@@ -585,6 +589,15 @@ fn validate_result(
                 }
             }
         }
+        let period = |date: NaiveDate| {
+            if !weekly {
+                return date;
+            }
+            let offset = date.weekday().num_days_from_monday();
+            date.checked_sub_days(Days::new(offset.into()))
+                .unwrap_or(NaiveDate::MIN)
+                .max(today)
+        };
         let mut seconds = BTreeMap::new();
         let mut placed = BTreeSet::new();
         for row in result.planned_order_loads() {
@@ -609,7 +622,7 @@ fn validate_result(
             placed.insert(order.id);
             if !center(&row.work_center_id)?.unlimited {
                 let total = seconds
-                    .entry((&row.work_center_id, row.load_date))
+                    .entry((&row.work_center_id, period(row.load_date)))
                     .or_insert(0_i64);
                 *total = total
                     .checked_add(row.load_s)
@@ -625,9 +638,20 @@ fn validate_result(
         }
         for row in result.capacity_loads() {
             let wc = center(&row.work_center_id)?;
-            if wc.unlimited || row.capacity_s != wc.on(row.load_date).bucket_s {
+            let days = if weekly {
+                7 - row.load_date.weekday().num_days_from_monday()
+            } else {
+                1
+            };
+            let limit = (0..days)
+                .filter_map(|i| row.load_date.checked_add_days(Days::new(i.into())))
+                .try_fold(0i64, |sum, date| sum.checked_add(wc.on(date).bucket_s));
+            if wc.unlimited
+                || period(row.load_date) != row.load_date
+                || Some(row.capacity_s) != limit
+            {
                 return Err(error::invalid_result(
-                    "daily capacity differs from the snapshot",
+                    "period capacity differs from the snapshot",
                 ));
             }
             let new = seconds
@@ -803,6 +827,8 @@ fn order(r: PlannedOrderView<'_>, orders: &Index<Uuid>) -> Result<Order, Error> 
         required_release_date: r.required_release_date,
         release_date: r.release_date,
         receipt_date: r.receipt_date,
+        mrp_start_date: Some(r.mrp_start_date.unwrap_or(r.release_date)),
+        mrp_due_date: Some(r.mrp_due_date.unwrap_or(r.available_date)),
         available_date: r.available_date,
         projected_available_date: r.projected_available_date,
         past_due: r.past_due,
@@ -957,12 +983,12 @@ pub(crate) async fn persist_in_batches(
         .await?;
     control::lock_running(&mut tx, run_id).await?;
     let mut stage = run.stage.lock().await;
-    let capacity = match &*stage {
+    let (capacity, today) = match &*stage {
         RunStage::Admitted | RunStage::SnapshotCommitPending => {
             return Err(error::invalid_result("run snapshot metadata is not final"));
         }
         RunStage::Persisted => return Err(error::invalid_result("run was already persisted")),
-        RunStage::SnapshotRecorded { capacity } => capacity.as_ref(),
+        RunStage::SnapshotRecorded { capacity, today } => (capacity.as_ref(), *today),
     };
     // A retry after a successful commit would assign fresh UUIDs and silently
     // double the quantities. Check under the same run lock as the inserts.
@@ -993,7 +1019,12 @@ pub(crate) async fn persist_in_batches(
         orders,
         needs,
         supplies: supply_ids,
-    } = validate_result(&result, capacity)?;
+    } = validate_result(
+        &result,
+        capacity,
+        today,
+        run.used.is_some_and(|s| s.period == 7),
+    )?;
     let positions = parents_first(&result)?;
 
     let planned_orders = {

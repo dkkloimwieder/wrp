@@ -179,17 +179,17 @@ async fn a_lot_in_time_keeps_its_due_date_after_a_change_of_the_calendar(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_firm_order_without_its_run_is_due_at_its_receipt(pool: PgPool) -> TestResult {
+async fn a_firm_order_without_its_run_keeps_its_mrp_due_date(pool: PgPool) -> TestResult {
     let (shop, run) = full_machine(&pool).await?;
     let firm = shop.firm_last(run).await?;
-    // Nobody knows the need of an order whose run was removed.
+    // The firm order keeps the date even if the run is gone.
     sqlx::query("UPDATE mrp_firm_planned_order SET origin_run_id = uuidv7() WHERE id = $1")
         .bind(firm)
         .execute(&pool)
         .await?;
     let next = shop.plan(true).await?;
-    assert!(shop.dates(next).await?.contains(&(day(3), day(3))));
-    assert_eq!(shop.convert(firm).await?, day(3));
+    assert!(shop.dates(next).await?.contains(&(day(3), day(2))));
+    assert_eq!(shop.convert(firm).await?, day(2));
     Ok(())
 }
 

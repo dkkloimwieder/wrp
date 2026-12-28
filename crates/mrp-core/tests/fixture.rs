@@ -252,6 +252,8 @@ fn result([sale, input]: [ReqId; 2], [job, purchase]: [PlannedOrderId; 2]) -> Pl
     let pump = f.item("pump");
     let motor = f.item("motor");
     let work = PlannedOrder {
+        mrp_start_date: None,
+        mrp_due_date: None,
         id: job,
         node: pump.clone(),
         item_source_id: ExtKey("assembly".into()),
