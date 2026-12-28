@@ -5,15 +5,23 @@
 
 mod common;
 
+use std::sync::Arc;
+
+use chrono::NaiveDate;
 use common::losses::losing;
 use common::{HOUR, Options, Plant, PlantBuilder, Run, hour, step, units};
-use mrp_core::PoolNodeKey;
+use mrp_core::{ExtKey, PoolNodeKey};
 use rust_decimal::Decimal;
 use sched_core::{RunDuration, SchedOperation, SchedTime};
-use sim_core::engine::RandomEvents;
-use sim_core::fixture::sale;
+use sim_core::SimError;
+use sim_core::assign::{NeedRow, NewPlan};
+use sim_core::engine::{NoObserver, PartUse, Planner, RandomEvents};
+use sim_core::fixture::{need, sale};
+use sim_core::ids::{NeedKey, SaleId};
+use sim_core::planner::NoWatch;
 use sim_core::settings::Events;
-use sim_core::world::Opening;
+use sim_core::stations::Schedule;
+use sim_core::world::{OpenSale, Opening, World};
 
 type Nodes = [PoolNodeKey; 4];
 
@@ -150,4 +158,70 @@ fn step_13_the_wheel_job_loses_one_wheel() {
     assert_eq!(made(&run, bike), [4, 4, 0].map(units));
     assert!(run.shipped(0).unwrap() > hour(10, 0));
     check_empty(&run, &nodes);
+}
+
+/// The planner knows only the first sale of the factory. It plans one time, on day 0.
+struct OneSale<P> {
+    planner: P,
+    known: World,
+    new: NeedRow,
+}
+
+impl<P: Planner> Planner for OneSale<P> {
+    fn plan(&mut self, date: NaiveDate, now: SchedTime, _: &World) -> Result<NewPlan, SimError> {
+        let mut plan = self.planner.plan(date, now, &self.known)?;
+        self.known.apply_plan(plan.clone())?;
+        plan.needs.push(self.new.clone());
+        Ok(plan)
+    }
+
+    fn schedule(
+        &mut self,
+        date: NaiveDate,
+        now: SchedTime,
+        _: &World,
+    ) -> Result<Schedule, SimError> {
+        self.planner.schedule(date, now, &self.known)
+    }
+
+    fn knows_sale(&self, sale: &OpenSale, date: NaiveDate) -> bool {
+        sale.durable_key == "sale:known" && self.planner.knows_sale(sale, date)
+    }
+
+    fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
+        self.planner.part_use(source, path)
+    }
+}
+
+#[test]
+fn step_17_a_new_sale_takes_only_free_units() {
+    let (mut plant, [bike, ..]) = shop();
+    plant.opening.stock = vec![(bike.clone(), units(9))];
+    plant.opening.sales = vec![sale("new", &bike, 4, 8)];
+    let once = Options {
+        days: 12,
+        replan_days: 12,
+        ..Options::default()
+    };
+    // a) The sale is known only on its day.
+    let mut prepared = plant.prepare(&once);
+    prepared.known_days = Some(0);
+    let run = plant.run_prepared(&prepared, &once);
+    assert_eq!(run.shipped(0), Some(hour(8, 0)));
+
+    // b) A known sale on day 9 takes 6 units, so only 3 are free.
+    plant.opening.sales = vec![sale("known", &bike, 6, 9)];
+    let prepared = plant.prepare(&once);
+    let mut planner = OneSale {
+        planner: prepared.planner(NoWatch),
+        known: plant.world(),
+        new: need(NeedKey::Sale(SaleId(1), 0), 2, &bike, 4),
+    };
+    let new = sale("new", &bike, 4, 8);
+    plant.opening.sales.push(new);
+    let world = plant
+        .run_with(&once, &mut planner, &mut NoObserver)
+        .unwrap();
+    let shipped: Vec<_> = world.sales().iter().map(|row| row.shipped_at).collect();
+    assert_eq!(shipped, [Some(hour(9, 0)), None]);
 }

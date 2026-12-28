@@ -1523,6 +1523,10 @@ impl<P: Planner> Planner for Backward<P> {
     fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
         self.0.part_use(source, path)
     }
+
+    fn knows_sale(&self, sale: &sim_core::world::OpenSale, date: NaiveDate) -> bool {
+        self.0.knows_sale(sale, date)
+    }
 }
 
 #[test]

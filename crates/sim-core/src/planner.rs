@@ -16,7 +16,7 @@ use crate::sched_input::{SchedInput, Times};
 use crate::settings::{Policy, ReleasedWorkDates};
 use crate::shop::Shop;
 use crate::stations::Schedule;
-use crate::world::World;
+use crate::world::{OpenSale, World};
 use crate::{SimError, error};
 
 const DAY_S: u64 = 86_400;
@@ -226,6 +226,10 @@ impl<W: PlanWatch> Planner for PolicyPlanner<'_, W> {
         world: &World,
     ) -> Result<Schedule, SimError> {
         self.schedule_with(date, now, world, Times::Exact)
+    }
+
+    fn knows_sale(&self, sale: &OpenSale, date: NaiveDate) -> bool {
+        self.input.knows(sale.need_date, date)
     }
 
     fn shows_until(&self, date: NaiveDate) -> Option<NaiveDate> {

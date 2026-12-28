@@ -58,7 +58,7 @@ use crate::waits::{
     missing_part,
 };
 use crate::world::{
-    Job, LossEffects, OperationRun, OperationStatus, PartNeeds, ProcessingLot, Purchase,
+    Job, LossEffects, OpenSale, OperationRun, OperationStatus, PartNeeds, ProcessingLot, Purchase,
     QueuedOperation, Sale, Transfer, World, largest_units,
 };
 use crate::{SimError, error};
@@ -135,6 +135,11 @@ pub trait Planner {
         now: SchedTime,
         world: &World,
     ) -> Result<Schedule, SimError>;
+
+    /// Whether a schedule of this date knows a sale. An unknown sale takes free units when it is due.
+    fn knows_sale(&self, _sale: &OpenSale, _date: NaiveDate) -> bool {
+        true
+    }
 
     /// Returns the last day on which a plan of this date shows every order.
     ///
@@ -954,6 +959,9 @@ struct Engine<'a, P> {
     places: BTreeMap<(WorkRef, usize), Place>,
     earliest_starts: BTreeMap<PlannedOrderId, SchedTime>,
     dispatches: BTreeMap<TransferId, ScheduledDispatch>,
+    // Times of the sales in the present schedule, and the sales that it does not know.
+    sale_times: BTreeMap<SaleId, SchedTime>,
+    unknown_sales: BTreeSet<SaleId>,
     // No decision reads these records.
     waits: Waits,
     orders: OrderBook,
@@ -1080,6 +1088,8 @@ impl<'a, P: Planner> Engine<'a, P> {
             places: BTreeMap::new(),
             earliest_starts: BTreeMap::new(),
             dispatches: BTreeMap::new(),
+            sale_times: BTreeMap::new(),
+            unknown_sales: BTreeSet::new(),
         };
         for index in 0..engine.stations.len() {
             engine.plan_stop(index);
@@ -1372,7 +1382,11 @@ impl<'a, P: Planner> Engine<'a, P> {
                 jobs.insert(id);
             }
         }
-        let sale_times = std::mem::take(&mut schedule.sale_times);
+        self.sale_times = std::mem::take(&mut schedule.sale_times);
+        self.unknown_sales = (self.world.sales().iter().enumerate())
+            .filter(|(_, sale)| !self.planner.knows_sale(&sale.order, date))
+            .map(|(index, _)| SaleId(index))
+            .collect();
         self.set_schedule(now, schedule)?;
         for id in jobs {
             self.create_job(now, id)?;
@@ -1384,8 +1398,11 @@ impl<'a, P: Planner> Engine<'a, P> {
                 break;
             }
             if sale.shipped_at.is_none() {
-                let at = if self.world.assignments().shared() {
-                    let Some(&at) = sale_times.get(id) else {
+                // A sale that the schedule does not know has no time there.
+                let by_schedule =
+                    self.world.assignments().shared() && !self.unknown_sales.contains(id);
+                let at = if by_schedule {
+                    let Some(&at) = self.sale_times.get(id) else {
                         continue;
                     };
                     at
@@ -1688,10 +1705,56 @@ impl<'a, P: Planner> Engine<'a, P> {
         Ok(())
     }
 
+    // A sale that the last schedule does not know takes only free units: the usable stock
+    // without the units that this schedule still takes before the next one.
+    fn can_ship(&self, id: SaleId) -> Result<bool, SimError> {
+        let shared = self.world.assignments().shared();
+        if !shared || !self.unknown_sales.contains(&id) || !self.world.can_ship(id)? {
+            return self.world.can_ship(id);
+        }
+        let world = &self.world;
+        let assignments = world.assignments();
+        let until = self.until.0;
+        let mut takes = BTreeMap::new();
+        let queues = world.stations().values().map(|station| &station.queue);
+        for entry in queues.chain([world.without_station()]).flatten() {
+            let open = match entry.work {
+                WorkRef::Job(id) => world.jobs().contains_key(&id),
+                WorkRef::Planned(id) => world.lots().contains_key(&id),
+            };
+            if open && entry.start_at < until {
+                takes.extend(world.parts(entry.work, entry.operation, self.scope));
+            }
+        }
+        for (id, row) in &self.dispatches {
+            if row.dispatch_at < until && world.ordered().contains_key(id) {
+                takes.extend(assignments.of_transfer(*id));
+            }
+        }
+        for (id, at) in &self.sale_times {
+            if *at < until {
+                takes.extend(assignments.of_sale(*id));
+            }
+        }
+        let sale = assignments.of_sale(id);
+        let nodes: BTreeSet<_> = sale
+            .iter()
+            .filter_map(|(key, _)| assignments.need(*key).map(|need| need.node()))
+            .collect();
+        takes.retain(|key, _| {
+            assignments
+                .need(*key)
+                .is_some_and(|need| nodes.contains(need.node()))
+        });
+        takes.extend(sale);
+        let takes: Vec<_> = takes.into_iter().collect();
+        assignments.can_take(world.stock(), &takes)
+    }
+
     fn ship_sales(&mut self, now: SchedTime) -> Result<(), SimError> {
         while let Some(rank) = self.checks.sales.pop_first() {
             let id = self.sales[rank];
-            if self.world.can_ship(id)? {
+            if self.can_ship(id)? {
                 let needs = self.world.assignments().of_sale(id);
                 if let Some(goods) = self.waits.take(&self.world, &needs)? {
                     self.waits.sales.insert(id, goods);

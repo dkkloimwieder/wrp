@@ -301,6 +301,10 @@ impl<P: Planner> Planner for Watched<'_, P> {
         self.planner.schedule(date, now, world)
     }
 
+    fn knows_sale(&self, sale: &sim_core::world::OpenSale, date: NaiveDate) -> bool {
+        self.planner.knows_sale(sale, date)
+    }
+
     fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
         self.planner.part_use(source, path)
     }

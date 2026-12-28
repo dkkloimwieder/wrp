@@ -516,23 +516,14 @@ fn a_known_sale_ships_on_its_date_and_not_before() {
         sales: vec![sale("1", &p, 4, 8)],
         ..Opening::default()
     });
-    for (notice, replan_days, ship) in [
-        (0, 1, Some(8)),
-        (2, 1, Some(8)),
-        (0, 5, Some(10)),
-        (1, 3, Some(9)),
-        (0, 30, None),
-    ] {
+    // Between two schedules a new sale takes free units on its day.
+    for (notice, replan_days) in [(0, 1), (2, 1), (0, 5), (1, 3), (0, 30)] {
         let options = Options {
             replan_days,
             ..days(12)
         };
         let run = run_in(&plant, &known(notice), &options);
-        assert_eq!(
-            run.shipped(0),
-            ship.map(|day| hour(day, 0)),
-            "{notice}, {replan_days}"
-        );
+        assert_eq!(run.shipped(0), Some(hour(8, 0)), "{notice}, {replan_days}");
     }
 }
 
@@ -558,13 +549,14 @@ fn a_new_sale_between_two_plans_takes_only_free_units() {
     let shipped = [run.shipped(0), run.shipped(1)];
     assert_eq!(shipped, [Some(hour(6, 0)), Some(hour(6, 0))]);
 
-    // The shared schedule never sees the smaller sale before the trial ends.
+    // The shared schedule does not know the new sale, so this sale takes only free units too.
     let shared = Options {
         supply_links: sched_core::shared::SupplyLinks::Shared,
         ..weekly
     };
     let run = run_in(&plant, &known(3), &shared);
-    assert_eq!([run.shipped(0), run.shipped(1)], [Some(hour(6, 0)), None]);
+    let shipped = [run.shipped(0), run.shipped(1)];
+    assert_eq!(shipped, [Some(hour(6, 0)), Some(hour(6, 0))]);
     let mut less = plant;
     less.opening.purchases[0].quantity = units(5);
     let run = run_in(&less, &known(3), &weekly);
