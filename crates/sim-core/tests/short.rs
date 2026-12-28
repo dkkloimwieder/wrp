@@ -1247,7 +1247,16 @@ fn row_33_a_chain_of_twenty_levels_ends() {
 
 /// The check between two plans explains each smaller order with a loss.
 #[test]
+fn row_31_without_losses_case_c_keeps_every_order() {
+    check_case_c(false);
+}
+
+#[test]
 fn row_31_only_a_loss_changes_the_released_orders_of_case_c() {
+    check_case_c(true);
+}
+
+fn check_case_c(with_loss: bool) {
     let plant = case_c();
     let mut inputs = plant.inputs().unwrap();
     let policy = &mut inputs.settings.policies[0];
@@ -1269,24 +1278,18 @@ fn row_31_only_a_loss_changes_the_released_orders_of_case_c() {
             .collect()
     };
     // Without a lost unit, both values keep each plan.
-    let none = events.clone().with_losses(Vec::new());
-    for run in [follow_with as Follow, follow_short] {
-        let run = run(&inputs, &names, Some(&none)).unwrap();
-        assert_eq!(
-            all_changes(&run.days)
-                .into_iter()
-                .filter(|row| row.field != Field::Priority)
-                .collect::<Vec<_>>(),
-            []
-        );
+    if !with_loss {
+        let none = events.with_losses(Vec::new());
+        for run in [follow_with as Follow, follow_short] {
+            let run = run(&inputs, &names, Some(&none)).unwrap();
+            assert_eq!(all_changes(&run.days), []);
+        }
+        return;
     }
     let lost = events.with_losses(vec![loss(2, units(1)), loss(5, units(4))]);
     for (run, only_motors) in [(follow_with as Follow, true), (follow_short, false)] {
         let run = run(&inputs, &names, Some(&lost)).unwrap();
-        let found: Vec<_> = of_released(&run)
-            .into_iter()
-            .filter(|row| row.field != Field::Priority)
-            .collect();
+        let found = of_released(&run);
         for row in &found {
             assert_eq!(
                 (row.field, row.reason),

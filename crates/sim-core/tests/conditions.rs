@@ -1033,9 +1033,6 @@ fn a_notice_changes_no_released_order_in_the_cases_a_to_d() {
             inputs.settings.conditions[0].sales_known_days = notice.map(Change::Set);
             let follow = if short { follow_short } else { follow_with };
             all_changes(&follow(&inputs, &names, None).unwrap().days)
-                .into_iter()
-                .filter(|row| row.field != sim_core::fixture::changes::Field::Priority)
-                .collect::<Vec<_>>()
         };
         // A notice that hides nothing is the same as no notice.
         for notice in [None, Some(3_650)] {

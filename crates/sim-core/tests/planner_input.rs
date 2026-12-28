@@ -584,6 +584,7 @@ fn booked(run: &Run, day: usize) -> BTreeMap<(String, NaiveDate), i64> {
 fn a_job_keeps_the_days_that_mrp_booked_until_they_are_over() {
     let (plant, a) = three_stations();
     let run = plant.run(&Options {
+        work_dates: ReleasedWorkDates::Planned,
         days: 12,
         release_days: 7,
         ..Options::default()
@@ -612,7 +613,7 @@ fn a_job_keeps_the_days_that_mrp_booked_until_they_are_over() {
     for day in release + 1..12 {
         let today = date(u32::try_from(day).unwrap());
         let mut open = planned.clone();
-        open.retain(|(_, date), _| *date >= today && plant.midnight(today) < finished);
+        open.retain(|(_, date), _| *date >= today);
         assert_eq!(booked(&run, day), open, "day {day}");
         // Nobody works on a day that is over, so nothing is late.
         let capacity = run.plan_of(day).input.capacity.as_ref().unwrap();
