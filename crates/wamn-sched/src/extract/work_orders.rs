@@ -5,7 +5,7 @@ use sched_core::{OrderRef, SchedOrder, SchedTime};
 use sqlx::{PgConnection, Row, postgres::PgRow};
 use uuid::Uuid;
 
-use super::{Clock, Extracted, Faults, operations::Routes};
+use super::{Clock, ExtractOptions, Extracted, Faults, operations::Routes};
 use crate::{Error, convert::key, error};
 
 fn timestamp(
@@ -37,7 +37,12 @@ fn timestamp(
     }
 }
 
-async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgRow>> {
+async fn open_steps(
+    db: &mut PgConnection,
+    clock: Clock,
+    timezone: &str,
+    max_days_early: i32,
+) -> Result<Vec<PgRow>, Error> {
     // Subtract in base units. Divide only the balance in millionths so
     // even a tiny remainder rounds up without rounding each completion.
     sqlx::query(concat!(
@@ -54,6 +59,23 @@ async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgR
                     CASE WHEN o.setup_time < 0 THEN -1 ELSE ceil(o.setup_time) END AS setup_s,
                     trunc(o.run_rate, 6) AS run_rate, o.planned_start_at,
                     o.quantity AS target, coalesce(o.uom_id, w.uom_id) AS unit,
+                    -- The limit of the planned order also holds until the job starts.
+                    CASE WHEN isfinite(w.planned_start_at) AND w.built_quantity = 0
+                          AND w.scrapped_quantity = 0 AND NOT EXISTS (
+                        SELECT FROM work_order_operation b
+                        JOIN work_order_operation_status bs ON bs.id = b.status_id
+                        WHERE b.work_order_id = w.id AND (bs.code IN ('started', 'in_progress', 'closed') OR EXISTS (
+                            SELECT FROM production_execution_operation e
+                            WHERE e.work_order_operation_id = b.id
+                              AND (e.completed_quantity > 0 OR e.started_at <= $1 OR e.ended_at <= $1)
+                        ) OR EXISTS (
+                            SELECT FROM work_order_operation_line l
+                            JOIN work_order_operation_line_type t ON t.id = l.type_id
+                            WHERE l.work_order_operation_id = b.id AND t.code = 'input'
+                              AND l.consumed_quantity > 0
+                        ))
+                    ) THEN ((w.planned_start_at AT TIME ZONE $2)::date - nullif($3::integer, -1))
+                        ::timestamp AT TIME ZONE $2 END AS earliest_start_at,
                     lost.scrapped_before, w.scrapped_quantity - lost.scrapped_before AS scrapped_from
              FROM work_order w
              JOIN work_order_status ws ON ws.id = w.status_id
@@ -96,18 +118,22 @@ async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgR
          ORDER BY s.work_order_id, s.line_number"
     ))
     .bind(clock.snapshot_at)
+    .bind(timezone)
+    .bind(max_days_early)
     .fetch_all(db)
     .await
+    .map_err(|e| super::advisory::early_error(e, max_days_early))
 }
 
 pub(super) async fn load(
     db: &mut PgConnection,
     clock: Clock,
     routes: &Routes,
-    fail_fast: bool,
+    options: &ExtractOptions,
     data: &mut Extracted,
 ) -> Result<(), Error> {
-    let rows = open_steps(db, clock).await?;
+    let fail_fast = options.fail_fast;
+    let rows = open_steps(db, clock, &data.planning_timezone, options.max_days_early).await?;
     let mut current: Option<SchedOrder> = None;
     let mut faults = Faults::default();
     for row in rows {
@@ -176,7 +202,10 @@ pub(super) async fn load(
                     item_id: key(row.try_get("item_id")?),
                     quantity: row.try_get("quantity")?,
                     priority: 0,
-                    earliest_start_at: None,
+                    earliest_start_at: row
+                        .try_get::<Option<_>, _>("earliest_start_at")?
+                        .map(|at| clock.to_sched(at))
+                        .transpose()?,
                     due_at: due_at.unwrap_or(data.snapshot.config.horizon_end_at),
                     without_due_time: due_at.is_none(),
                     operations: Vec::new(),

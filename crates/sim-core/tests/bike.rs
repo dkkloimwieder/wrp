@@ -19,7 +19,7 @@ use sim_core::engine::{NoObserver, PartUse, Planner, RandomEvents};
 use sim_core::fixture::{need, sale};
 use sim_core::ids::{NeedKey, SaleId};
 use sim_core::planner::NoWatch;
-use sim_core::settings::Events;
+use sim_core::settings::{Events, ReleasedWorkDates};
 use sim_core::stations::Schedule;
 use sim_core::world::{OpenSale, Opening, World};
 
@@ -224,4 +224,22 @@ fn step_17_a_new_sale_takes_only_free_units() {
         .unwrap();
     let shipped: Vec<_> = world.sales().iter().map(|row| row.shipped_at).collect();
     assert_eq!(shipped, [Some(hour(9, 0)), None]);
+}
+
+#[test]
+fn step_18_the_early_limit_holds_for_a_job_that_has_not_started() {
+    let (mut plant, [bike, wheel, frame, _]) = shop();
+    plant.opening.stock = vec![(wheel, units(8)), (frame, units(4))];
+    for (max_days_early, day) in [(0, 9), (2, 7)] {
+        let run = plant.run(&Options {
+            days: 12,
+            release_days: 7,
+            work_dates: ReleasedWorkDates::Schedule,
+            max_days_early,
+            ..Options::default()
+        });
+        println!("max_days_early {max_days_early}: {:?}", run.work(&bike));
+        assert_eq!(run.work(&bike), [(0, hour(day, 8), hour(day, 16))]);
+        assert_eq!(run.shipped(0), Some(hour(10, 0)));
+    }
 }

@@ -309,7 +309,7 @@ pub(crate) async fn extract_for_run(
         receiving_days: BTreeMap::new(),
         warnings: Vec::new(),
     };
-    work_orders::load(&mut tx, clock, &routes, options.fail_fast, &mut data).await?;
+    work_orders::load(&mut tx, clock, &routes, options, &mut data).await?;
     if let Some(run) = options.mrp_run_id {
         advisory::load(&mut tx, clock, run, &routes, options, &mut data).await?;
         transfers::load(&mut tx, clock, run, options.fail_fast, &mut data).await?;

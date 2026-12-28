@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use mrp_core::PlannedOrderId;
 use sched_core::{
     BookingPhase, ExtKey, LoadTarget, OpKey, OperationWindow, SchedOperation, SchedTime,
     SchedulingResult, SchedulingSnapshot, TimeInterval, TransferRef, project,
@@ -17,6 +16,7 @@ use crate::calendar::{Horizon, SimClock};
 use crate::events::{StationStops, station_stop};
 use crate::ids::{SaleId, TransferId, WorkRef};
 use crate::random::Trial;
+use crate::sched_input::has_progress;
 use crate::world::{OperationRun, WorkSegment, World};
 use crate::{SimError, error};
 
@@ -29,8 +29,8 @@ pub struct Schedule {
     pub operations: Vec<ScheduledWork>,
     /// Scheduled transfers in any order.
     pub transfers: Vec<ScheduledDispatch>,
-    /// Earliest start of each planned lot that has one.
-    pub earliest_starts: BTreeMap<PlannedOrderId, SchedTime>,
+    /// Earliest start of each planned lot and each job without progress that has one.
+    pub earliest_starts: BTreeMap<WorkRef, SchedTime>,
     /// Seconds of each scheduled operation by date, if MRP uses the days of the schedule.
     pub hours: WorkHours,
 }
@@ -174,9 +174,11 @@ impl Schedule {
         let mut earliest_starts = BTreeMap::new();
         for order in &snapshot.orders {
             if let Some(at) = order.earliest_start_at
-                && let Some(WorkRef::Planned(id)) = WorkRef::from_order_ref(&order.order_ref)
+                && let Some(work) = WorkRef::from_order_ref(&order.order_ref)
+                && !matches!(work, WorkRef::Job(id)
+                    if world.jobs().get(&id).is_none_or(has_progress))
             {
-                earliest_starts.insert(id, horizon.absolute(at)?);
+                earliest_starts.insert(work, horizon.absolute(at)?);
             }
         }
         let mut parts = BTreeMap::new();

@@ -180,6 +180,12 @@ impl SchedInput<'_, '_> {
                 #[cfg(feature = "test-util")]
                 Times::Dates => None,
             };
+            // The limit of the planned order also holds until the job starts.
+            let limit = if job.started_before || has_progress(job) {
+                None
+            } else {
+                self.earliest_start(job.release_date)?
+            };
             let durable_key = id.work_key();
             let route = job_route(self.shop.route(&job.bom_revision_id)?, job);
             let mut operations = operations(&route[first..], job.units());
@@ -202,13 +208,24 @@ impl SchedInput<'_, '_> {
                 earliest_start_at: earliest
                     .filter(|at| *at > self.horizon.now())
                     .map(|at| self.relative(at))
-                    .transpose()?,
+                    .transpose()?
+                    .or(limit),
                 due_at: self.relative(job.due_at)?,
                 without_due_time: false,
                 operations,
             });
         }
         Ok(orders)
+    }
+
+    // First instant at which the policy lets an order start. A negative number removes the limit.
+    fn earliest_start(&self, release: chrono::NaiveDate) -> Result<Option<SchedTime>, SimError> {
+        let days = u64::try_from(self.policy.max_days_early).ok();
+        days.map(|days| {
+            let date = release.checked_sub_days(chrono::Days::new(days));
+            self.midnight(date.unwrap_or(chrono::NaiveDate::MIN))
+        })
+        .transpose()
     }
 
     fn lag(&self, node: &PoolNodeKey) -> EdgeLag {
@@ -276,14 +293,6 @@ impl SchedInput<'_, '_> {
             for step in &operations {
                 shop.check_run(&order, step, self.horizon.now())?;
             }
-            // A negative number removes the limit.
-            let days = u64::try_from(self.policy.max_days_early).ok();
-            let earliest = days
-                .map(|days| {
-                    let date = lot.release_date.checked_sub_days(chrono::Days::new(days));
-                    self.midnight(date.unwrap_or(chrono::NaiveDate::MIN))
-                })
-                .transpose()?;
             orders.push(SchedOrder {
                 order_ref: WorkRef::Planned(lot.id).order_ref(),
                 durable_key,
@@ -291,7 +300,7 @@ impl SchedInput<'_, '_> {
                 item_id: key(&lot.node.item_id),
                 quantity: lot.quantity,
                 priority: 0,
-                earliest_start_at: earliest,
+                earliest_start_at: self.earliest_start(lot.release_date)?,
                 due_at: self.relative(due_at)?,
                 without_due_time: false,
                 operations,
@@ -477,7 +486,7 @@ fn no_trip(durable_key: &str) -> SimError {
     error::invalid_plan(format!("{durable_key} has no trip"))
 }
 
-fn has_progress(job: &Job) -> bool {
+pub(crate) fn has_progress(job: &Job) -> bool {
     job.operations
         .iter()
         .any(|row| row.status != OperationStatus::Waiting)

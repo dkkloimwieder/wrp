@@ -763,7 +763,10 @@ fn an_early_end_lets_only_the_next_operation_start_early() {
 
     // Never before its earliest start, not even if a third lot could start.
     bench.lot(vec![(work(4), Some("M1"), 10, 14)]);
-    bench.schedule.earliest_starts.insert(second, hour(0, 3));
+    bench
+        .schedule
+        .earliest_starts
+        .insert(WorkRef::Planned(second), hour(0, 3));
     let expected = [row("A1", 0, 0, 2), row("A2", 0, 3, 5), row("A3", 0, 5, 7)];
     assert_eq!(starts(&bench.run(Some(&events))), expected);
 
@@ -803,7 +806,10 @@ fn a_station_takes_the_next_operation_that_can_start() {
     assert_eq!(starts(&bench.run(Some(&events))), expected);
 
     // The second lot must not start yet, so the third one goes first.
-    bench.schedule.earliest_starts.insert(second, hour(0, 1));
+    bench
+        .schedule
+        .earliest_starts
+        .insert(WorkRef::Planned(second), hour(0, 1));
     let expected = [row("A3", 0, 0, 4), row("A2", 0, 4, 7), row("A1", 0, 24, 26)];
     assert_eq!(starts(&bench.run(Some(&events))), expected);
 }

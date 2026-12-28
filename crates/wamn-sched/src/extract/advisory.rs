@@ -136,6 +136,17 @@ async fn late_orders(
         .unzip())
 }
 
+/// Names the setting if its number of days gives an impossible date.
+pub(super) fn early_error(e: sqlx::Error, max_days_early: i32) -> Error {
+    if max_days_early > 0
+        && e.as_database_error().and_then(|db| db.code()).as_deref() == Some("22008")
+    {
+        error::invalid_max_days_early("puts the start date outside the supported range.")
+    } else {
+        Error::from(e)
+    }
+}
+
 pub(super) async fn load(
     db: &mut PgConnection,
     clock: Clock,
@@ -197,15 +208,7 @@ pub(super) async fn load(
     .bind(due_dates)
     .fetch_all(&mut *db)
     .await
-    .map_err(|e| {
-        if options.max_days_early > 0
-            && e.as_database_error().and_then(|db| db.code()).as_deref() == Some("22008")
-        {
-            error::invalid_max_days_early("puts the start date outside the supported range.")
-        } else {
-            Error::from(e)
-        }
-    })?;
+    .map_err(|e| early_error(e, options.max_days_early))?;
 
     let revisions: Vec<_> = rows.iter().map(|r| r.bom_revision_id).collect();
     let by_revision = bom_steps(db, &revisions).await?;
