@@ -315,10 +315,6 @@ impl SchedInput<'_, '_> {
             };
             rows.push(self.transfer(trip)?);
         }
-        // Planned transfers keep their projected date with a release window.
-        if self.policy.effective_release_days() > 0 {
-            return Ok(rows);
-        }
         for (lot, durable_key) in self.planned(OrderType::Transfer)? {
             let source = self.input.source(&lot.item_source_id)?;
             let origin = source.src_site_location_id.as_ref();
