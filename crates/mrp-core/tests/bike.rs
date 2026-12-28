@@ -86,3 +86,16 @@ fn step_01_four_bikes_on_day_10() {
     ];
     check(&b.build(), &nodes, &rows);
 }
+
+#[test]
+fn step_02_three_wheels_in_stock() {
+    let (mut b, nodes) = base();
+    b.free_stock(&nodes[1], 3);
+    let rows = [
+        ("bike", 4, 9, 10),
+        ("wheel", 5, 8, 9),
+        ("frame", 4, 6, 9),
+        ("spoke", 15, 6, 8),
+    ];
+    check(&b.build(), &nodes, &rows);
+}
