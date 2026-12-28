@@ -243,6 +243,7 @@ fn row_26_a_transfer_that_leaves_as_its_parts_follows_their_ratio() {
     let sent = NeedKey::PlannedTransfer(trip.id, 0);
     let order = |id| PegSupply::Order(SupplyKey::Planned(id));
     let plan = NewPlan {
+        links: sched_core::shared::SupplyLinks::Fixed,
         needs: vec![need(sold, 2, &far, 10), need(sent, 1, &at("bolt"), 20)],
         pegs: vec![
             peg(sold, order(trip.id), 10),
@@ -287,6 +288,7 @@ fn row_25_two_lines_of_one_part_do_not_use_the_same_free_units() {
     let mut pump = lot(1, OrderType::Work, &at("pump"), 5);
     let lines = [1, 2].map(|number| part(&mut pump, number, 0, &at("bolt"), 5));
     let plan = NewPlan {
+        links: sched_core::shared::SupplyLinks::Fixed,
         lots: vec![pump],
         needs: lines.to_vec(),
         pegs: Vec::new(),
@@ -352,7 +354,15 @@ fn lot_behind_a_loss(new_motors: u32) -> (Bench, NewPlan) {
         needs.push(line);
         lots.push(pump);
     }
-    (bench, NewPlan { lots, needs, pegs })
+    (
+        bench,
+        NewPlan {
+            links: sched_core::shared::SupplyLinks::Fixed,
+            lots,
+            needs,
+            pegs,
+        },
+    )
 }
 
 #[test]

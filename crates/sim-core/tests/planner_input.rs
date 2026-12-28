@@ -503,6 +503,7 @@ fn free_units_give_a_job_its_place_in_the_schedule() {
         let supply = PegSupply::Order(SupplyKey::Purchase(PurchaseId(1)));
         world
             .apply_plan(NewPlan {
+                links: sched_core::shared::SupplyLinks::Fixed,
                 lots: vec![job],
                 pegs: vec![peg(need.key, supply, 8)],
                 needs: vec![need],

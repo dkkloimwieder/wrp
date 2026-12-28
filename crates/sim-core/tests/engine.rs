@@ -12,7 +12,7 @@ use common::{HOUR, Options, Plant, PlantBuilder, Run, hour, step, units};
 use mrp_core::{ExtKey, OrderType, PlannedOrderId, PoolNodeKey, SupplyType};
 use rust_decimal::Decimal;
 use sched_core::material::MaterialScope;
-use sched_core::{BookingPhase, MaterialStatus, SchedTime};
+use sched_core::{BookingPhase, SchedTime};
 use sim_core::SimError;
 use sim_core::assign::{NeedRow, NewPlan, PegRow, PlannedLot};
 use sim_core::engine::{PartUse, Planner, RandomEvents};
@@ -86,6 +86,7 @@ fn row_26_a_sale_waits_for_its_own_receipt() {
             });
             let run = plant.run(&Options {
                 days: 5,
+                supply_links: sched_core::shared::SupplyLinks::Fixed,
                 replan_days,
                 scope,
                 ..Options::default()
@@ -236,24 +237,27 @@ fn row_35_two_policies_see_the_same_stops() {
 }
 
 /// Date of the first receipt that MRP sees, and the ready time of the first operation.
-fn known(run: &Run, day: usize) -> (NaiveDate, MaterialStatus) {
+fn known(run: &Run, day: usize) -> (NaiveDate, SchedTime) {
     let plan = run.plan_of(day);
     let supplies: Vec<_> = plan.input.supplies.iter().collect();
     let [supply] = supplies[..] else {
         unreachable!("one supply on day {day}, got {supplies:?}")
     };
-    let status = plan.sched_input().orders[0].operations[0].material_status;
+    let input = plan.sched_input();
+    let receipts: Vec<_> = input.pools.iter().flat_map(|p| &p.receipts).collect();
+    assert_eq!(receipts.len(), 1);
+    let ready_at = receipts[0].at;
     (
         supply
             .revised_eta_date
             .or(supply.fixed_receipt_date)
             .unwrap(),
-        status,
+        ready_at,
     )
 }
 
-fn ready(day: i64, from: i64) -> MaterialStatus {
-    MaterialStatus::ReadyAt(SchedTime((day - from) * DAY_S))
+fn ready(day: i64, from: i64) -> SchedTime {
+    SchedTime((day - from) * DAY_S)
 }
 
 #[test]
@@ -487,7 +491,7 @@ fn a_job_that_needs_fewer_parts_gives_the_others_back() {
         ..Events::default()
     });
     let (mut plant, [a, p, _]) = two_steps(10);
-    // The sale takes two units first. The job waits for the purchase.
+    // The sale takes two units first. The job needs only the remaining eight.
     plant.opening.sales.push(sale("2", &p, 2, 0));
     let run = plant.run(&Options {
         days: 3,
@@ -495,10 +499,10 @@ fn a_job_that_needs_fewer_parts_gives_the_others_back() {
         events: Some(&events),
         ..Options::default()
     });
-    assert_eq!(run.work(&a)[0].1, hour(2, 0));
+    assert_eq!(run.work(&a)[0].1, hour(0, 0));
     assert_eq!(
         [run.shipped(0), run.shipped(1)],
-        [Some(hour(2, 2)), Some(hour(0, 0))]
+        [Some(hour(0, 2)), Some(hour(0, 0))]
     );
 }
 
@@ -673,6 +677,7 @@ impl Bench {
         let mut log = common::Log::default();
         let mut script = script(|_, _: &World| {
             let plan = NewPlan {
+                links: sched_core::shared::SupplyLinks::Fixed,
                 lots: self.lots.clone(),
                 needs: self.needs.clone(),
                 pegs: self.pegs.clone(),
@@ -1250,6 +1255,7 @@ fn the_last_second_ships_sales_but_starts_nothing() {
     plant.schedule.operations = bench.routes.clone();
     let mut script = script(|_, _: &World| {
         let plan = NewPlan {
+            links: sched_core::shared::SupplyLinks::Fixed,
             lots: bench.lots.clone(),
             needs: bench.needs.clone(),
             pegs: bench.pegs.clone(),

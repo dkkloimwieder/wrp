@@ -168,6 +168,7 @@ pub fn plant(seed: u64) -> (Plant, Options<'static>) {
     }
     let replan_days = 1 + c.below(4);
     let options = Options {
+        supply_links: Default::default(),
         days: DAYS,
         replan_days,
         scope: [MaterialScope::Operation, MaterialScope::Order][c.below(2) as usize],

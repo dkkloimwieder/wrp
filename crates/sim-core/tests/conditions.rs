@@ -537,6 +537,7 @@ fn a_new_sale_between_two_plans_takes_only_free_units() {
         ..Opening::default()
     });
     let weekly = Options {
+        supply_links: sched_core::shared::SupplyLinks::Fixed,
         replan_days: 14,
         ..days(10)
     };
@@ -547,12 +548,23 @@ fn a_new_sale_between_two_plans_takes_only_free_units() {
     let shipped = [run.shipped(0), run.shipped(1)];
     assert_eq!(shipped, [Some(hour(6, 0)), Some(hour(6, 0))]);
 
-    // One unit less, so the new sale has to wait for the next plan.
+    // With shared stock, the smaller sale can ship while the large one waits.
+    let shared = Options {
+        supply_links: sched_core::shared::SupplyLinks::Shared,
+        ..weekly
+    };
+    let run = run_in(&plant, &known(3), &shared);
+    assert_eq!(
+        [run.shipped(0), run.shipped(1)],
+        [Some(hour(6, 0)), Some(hour(5, 0))]
+    );
     let mut less = plant;
     less.opening.purchases[0].quantity = units(5);
     let run = run_in(&less, &known(3), &weekly);
     let shipped = [run.shipped(0), run.shipped(1)];
     assert_eq!(shipped, [Some(hour(6, 0)), None]);
+    let run = run_in(&less, &known(3), &shared);
+    assert_eq!([run.shipped(0), run.shipped(1)], [None, Some(hour(5, 0))]);
 }
 
 #[test]
@@ -829,7 +841,7 @@ fn a_job_gets_its_place_although_an_unknown_sale_can_take_the_same_free_units() 
         .iter()
         .map(|row| row.schedule.operations.len())
         .collect();
-    assert_eq!(placed[1..4], [1, 0, 1]);
+    assert_eq!(placed[1..4], [1, 1, 1]);
     assert_eq!(run.work(&a), [(0, hour(3, 0), hour(3, 1))]);
     // Nothing is left for the sale.
     assert_eq!((run.shipped(0), run.shipped(1)), (Some(hour(4, 0)), None));

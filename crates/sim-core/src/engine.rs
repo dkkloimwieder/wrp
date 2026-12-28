@@ -1996,7 +1996,11 @@ impl<'a, P: Planner> Engine<'a, P> {
             Some(at) => at,
             None => return Ok(false),
         };
-        if !self.has_parts(work, operation, check)? {
+        // With variable consumption the real requirement can be smaller
+        // than the planned one. Check it when the operation tries to start.
+        let actual =
+            self.world.assignments().shared() && self.random.is_some_and(|r| r.parts.is_some());
+        if !actual && !self.has_parts(work, operation, check)? {
             return Ok(false);
         }
         let (revision, all) = match work {
@@ -2292,7 +2296,11 @@ impl<'a, P: Planner> Engine<'a, P> {
         if self.world.covers(id, &used)? {
             return Ok(Some(all));
         }
-        if self.short_production {
+        if self.short_production
+            && self
+                .world
+                .has_parts(WorkRef::Job(id), operation, self.scope)?
+        {
             let units = largest_units(all, true, |units| {
                 let used = self.used(id, operation, units)?;
                 self.world.covers(id, &used.unwrap_or_default())

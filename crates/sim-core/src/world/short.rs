@@ -862,7 +862,7 @@ impl World {
         }
         let mut short = Vec::new();
         for (node, (mut part, missing)) in parts {
-            let free = self.stock.balance(node).free();
+            let free = self.assignments.spare(&self.stock, node)?;
             let missing = subtract(missing, missing.min(free))?;
             if missing > Decimal::ZERO {
                 part.most = subtract(part.most, missing)?;

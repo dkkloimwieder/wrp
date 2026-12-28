@@ -125,10 +125,16 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
         self.watch.stage(date, Stage::Plan(&result));
         let due = self.sched_input(now, world, times)?;
         let first_needs = result.first_needs();
-        let mut plan = read_plan(&result, world, &self.factory.routes, |order| {
-            let first_need = first_needs.get(&order.id).copied();
-            due.due_at(self.input.due_date(order, first_need)?)
-        })?;
+        let mut plan = read_plan(
+            &result,
+            world,
+            &self.factory.routes,
+            self.policy.supply_links,
+            |order| {
+                let first_need = first_needs.get(&order.id).copied();
+                due.due_at(self.input.due_date(order, first_need)?)
+            },
+        )?;
         self.input.complete(&result, &mut plan.lots)?;
         let replan_days = self.policy.replan_days;
         plan.needs

@@ -747,6 +747,7 @@ impl World {
     /// have, or if it gives away more units than there are.
     pub fn apply_plan(&mut self, plan: NewPlan) -> Result<(), SimError> {
         let NewPlan {
+            links,
             mut lots,
             mut needs,
             pegs,
@@ -786,7 +787,7 @@ impl World {
             ));
         }
         self.lost = self.share_losses(&needs, &pegs)?;
-        self.assignments = Assignments::rebuild(&mut self.stock, needs, pegs)?;
+        self.assignments = Assignments::rebuild(&mut self.stock, needs, pegs, links)?;
         for (supply, claims) in self.assignments.coming() {
             let (units, claimed) = self.claimed(supply, claims)?;
             if claimed > units {

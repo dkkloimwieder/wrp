@@ -1,6 +1,6 @@
 //! Who may take which units.
 //!
-//! The pegs of the current plan give stock and coming orders to needs. A
+//! Hard links and fixed plans reserve stock. Soft claims track losses. A
 //! need takes the units that are reserved for it and free units, never the
 //! units of another need. The next plan replaces every assignment.
 
@@ -14,7 +14,7 @@ use mrp_core::{
     PoolNodeKey, ReqId, RequirementView,
 };
 use rust_decimal::Decimal;
-use sched_core::SchedTime;
+use sched_core::{SchedTime, shared::SupplyLinks};
 
 use crate::ids::{NeedKey, PegSupply, SaleId, SupplyKey, TransferId, job_line};
 use crate::stock::{Issue, Stock, add, subtract};
@@ -30,6 +30,8 @@ pub struct Need {
     need_date: NaiveDate,
     open: Decimal,
     reserved: Decimal,
+    // Credit for loss accounting only. Another need may take these units.
+    soft: Decimal,
     suppliers: Vec<SupplyKey>,
 }
 
@@ -66,6 +68,8 @@ impl Need {
 /// Units of a coming order that belong to one need.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Claim {
+    /// Units reserved on arrival. Soft claims only trace production losses.
+    pub binding: Decimal,
     /// Need that gets the units.
     pub need: NeedKey,
     /// Place in the line. MRP orders the needs of a pool by date, priority and key.
@@ -90,6 +94,7 @@ pub(crate) struct PartsArrival {
 /// Reservations in stock and claims on coming orders.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Assignments {
+    links: SupplyLinks,
     needs: BTreeMap<NeedKey, Need>,
     coming: BTreeMap<SupplyKey, Vec<Claim>>,
 }
@@ -148,6 +153,7 @@ impl Assignments {
         stock: &mut Stock,
         needs: Vec<NeedRow>,
         mut pegs: Vec<PegRow>,
+        links: SupplyLinks,
     ) -> Result<Self, SimError> {
         pegs.sort_unstable_by_key(|row| (row.need, row.supply));
         let mut open = Vec::with_capacity(needs.len());
@@ -160,6 +166,7 @@ impl Assignments {
                 need_date: row.need_date,
                 open: row.quantity,
                 reserved: Decimal::ZERO,
+                soft: Decimal::ZERO,
                 suppliers: Vec::new(),
             };
             // The assigned units include coming orders. They end at the open units.
@@ -167,12 +174,20 @@ impl Assignments {
             while let Some(first) = pegs.next_if(|peg| peg.need == row.key) {
                 // Netting can give units of one supply to a need in several passes.
                 let mut quantity = first.quantity;
+                let mut binding = if links.fixed(first.hard) {
+                    quantity
+                } else {
+                    Decimal::ZERO
+                };
                 let mut valid = quantity > Decimal::ZERO;
                 while let Some(more) =
                     pegs.next_if(|peg| (peg.need, peg.supply) == (first.need, first.supply))
                 {
                     valid &= more.quantity > Decimal::ZERO;
                     quantity = add(quantity, more.quantity)?;
+                    if links.fixed(more.hard) {
+                        binding = add(binding, more.quantity)?;
+                    }
                 }
                 assigned = add(assigned, quantity)?;
                 if !valid || assigned > need.open {
@@ -182,10 +197,14 @@ impl Assignments {
                     )));
                 }
                 match first.supply {
-                    PegSupply::Stock => need.reserved = quantity,
+                    PegSupply::Stock => {
+                        need.reserved = binding;
+                        need.soft = subtract(quantity, binding)?;
+                    }
                     PegSupply::Order(supply) => {
                         need.suppliers.push(supply);
                         let claim = Claim {
+                            binding,
                             need: row.key,
                             rank: row.rank,
                             quantity,
@@ -203,6 +222,7 @@ impl Assignments {
         }
         claims.sort_unstable_by_key(|(supply, claim)| (*supply, claim.rank, claim.need));
         let result = Self {
+            links,
             // Sorted rows fill a map much faster than single inserts.
             needs: open.into_iter().collect(),
             coming: claims
@@ -236,19 +256,13 @@ impl Assignments {
         stock: &Stock,
         wanted: &[(NeedKey, Decimal)],
     ) -> Result<bool, SimError> {
-        let mut from_free = BTreeMap::<&PoolNodeKey, Decimal>::new();
-        for (key, quantity) in wanted {
-            let Some(need) = self.needs.get(key).filter(|need| *quantity <= need.open) else {
-                return Ok(false);
-            };
-            if *quantity > need.reserved {
-                let total = from_free.entry(&need.node).or_default();
-                *total = add(*total, subtract(*quantity, need.reserved)?)?;
-            }
-        }
-        Ok(from_free
+        if wanted
             .iter()
-            .all(|(node, quantity)| *quantity <= stock.balance(node).free()))
+            .any(|(key, quantity)| self.needs.get(key).is_none_or(|need| *quantity > need.open))
+        {
+            return Ok(false);
+        }
+        self.covers(stock, wanted)
     }
 
     /// Whether these needs find their units now, reserved or free.
@@ -278,7 +292,7 @@ impl Assignments {
         let Some(need) = self.needs.get(&key) else {
             missing(key);
         };
-        let rest = subtract(need.open, need.reserved)?;
+        let rest = subtract(subtract(need.open, need.reserved)?, need.soft)?;
         self.claims_of(key)
             .try_fold(rest, |rest, (_, claim)| subtract(rest, claim.quantity))
     }
@@ -293,7 +307,23 @@ impl Assignments {
         })
     }
 
-    /// Reserves free units for a need, at most those that nobody brings. Returns their number.
+    pub(crate) fn shared(&self) -> bool {
+        self.links == SupplyLinks::Shared
+    }
+
+    // A lost unit can be replaced only once. Count the units already credited
+    // to other needs, even though the first consumer can still take them.
+    pub(crate) fn spare(&self, stock: &Stock, node: &PoolNodeKey) -> Result<Decimal, SimError> {
+        let free = stock.balance(node).free();
+        if !self.shared() {
+            return Ok(free);
+        }
+        let mut same = self.needs.values().filter(|n| n.node.as_ref() == node);
+        let rest = same.try_fold(free, |left, n| subtract(left, n.soft))?;
+        Ok(rest.max(Decimal::ZERO))
+    }
+
+    /// Credits spare stock against a loss and returns the quantity covered.
     pub(crate) fn cover(
         &mut self,
         stock: &mut Stock,
@@ -301,15 +331,20 @@ impl Assignments {
         most: Decimal,
     ) -> Result<Decimal, SimError> {
         let uncovered = self.uncovered(key)?;
+        let spare = self.spare(stock, &self.needs[&key].node)?;
         let Some(need) = self.needs.get_mut(&key) else {
             missing(key);
         };
-        let units = most.min(uncovered).min(stock.balance(&need.node).free());
+        let units = most.min(uncovered).min(spare);
         if units <= Decimal::ZERO {
             return Ok(Decimal::ZERO);
         }
-        stock.reserve(&need.node, units)?;
-        need.reserved = add(need.reserved, units)?;
+        if self.links == SupplyLinks::Shared {
+            need.soft = add(need.soft, units)?;
+        } else {
+            stock.reserve(&need.node, units)?;
+            need.reserved = add(need.reserved, units)?;
+        }
         Ok(units)
     }
 
@@ -335,6 +370,7 @@ impl Assignments {
             for claim in claims.iter_mut().filter(|claim| claim.need == key) {
                 let units = over.min(claim.quantity);
                 claim.quantity = subtract(claim.quantity, units)?;
+                claim.binding = claim.binding.min(claim.quantity);
                 over = subtract(over, units)?;
             }
             if claims.iter().any(|claim| claim.quantity.is_zero()) {
@@ -409,6 +445,8 @@ impl Assignments {
         };
         let reserved = quantity.min(giver.reserved);
         giver.reserved = subtract(giver.reserved, reserved)?;
+        let soft = subtract(quantity, reserved)?.min(giver.soft);
+        giver.soft = subtract(giver.soft, soft)?;
         let node = giver.node.clone();
         let Some(taker) = self.needs.get_mut(&to) else {
             missing(to);
@@ -416,7 +454,8 @@ impl Assignments {
         assert_eq!(taker.node, node, "{from:?} and {to:?} need other parts");
         taker.reserved = add(taker.reserved, reserved)?;
         let (rank, need_date) = (taker.rank, taker.need_date);
-        let mut rest = subtract(quantity, reserved)?;
+        taker.soft = add(taker.soft, soft)?;
+        let mut rest = subtract(subtract(quantity, reserved)?, soft)?;
         let claims = self.claims_of(from);
         let mut rows: Vec<_> = claims.map(|(supply, claim)| (supply, *claim)).collect();
         rows.sort_by_key(|(supply, claim)| (claim.late, *supply));
@@ -426,14 +465,18 @@ impl Assignments {
                 break;
             }
             rest = subtract(rest, units)?;
+            let binding = units.min(claim.binding);
             let claims = self.coming.entry(supply).or_default();
             for row in claims.iter_mut().filter(|row| row.need == from) {
                 row.quantity = subtract(row.quantity, units)?;
+                row.binding = subtract(row.binding, binding)?;
             }
             if let Some(row) = claims.iter_mut().find(|row| row.need == to) {
                 row.quantity = add(row.quantity, units)?;
+                row.binding = add(row.binding, binding)?;
             } else {
                 claims.push(Claim {
+                    binding,
                     need: to,
                     rank,
                     quantity: units,
@@ -521,8 +564,10 @@ impl Assignments {
                 .quantity
                 .min(subtract(need.open, need.reserved)?)
                 .min(rest);
-            stock.reserve(node, given)?;
-            need.reserved = add(need.reserved, given)?;
+            let reserved = given.min(claim.binding);
+            stock.reserve(node, reserved)?;
+            need.reserved = add(need.reserved, reserved)?;
+            need.soft = add(need.soft, subtract(given, reserved)?)?;
             need.suppliers.retain(|key| *key != supply);
             rest = subtract(rest, given)?;
         }
@@ -549,9 +594,12 @@ impl Assignments {
             && let Some(last) = claims.last_mut()
         {
             let lost = over.min(last.quantity);
+            let binding = last.binding;
             over = subtract(over, lost)?;
             last.quantity = subtract(last.quantity, lost)?;
+            last.binding = last.binding.min(last.quantity);
             rows.push(Claim {
+                binding: subtract(binding, last.binding)?,
                 quantity: lost,
                 ..*last
             });
@@ -586,6 +634,7 @@ impl Assignments {
             stock.unreserve(&need.node, subtract(need.reserved, quantity)?)?;
             need.reserved = quantity;
         }
+        need.soft = need.soft.min(subtract(quantity, need.reserved)?);
         need.open = quantity;
         if quantity.is_zero() {
             self.close(key);
@@ -711,6 +760,8 @@ pub struct NeedRow {
 /// Units that a plan gives to a need.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PegRow {
+    /// Whether these units belong exclusively to the need.
+    pub hard: bool,
     /// Need that gets the units.
     pub need: NeedKey,
     /// Stock or order that brings them.
@@ -797,6 +848,8 @@ pub struct LotLine {
 /// The part of a plan that the factory uses.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewPlan {
+    /// Which assignments reserve units in the factory.
+    pub links: SupplyLinks,
     /// Planned orders in any order.
     pub lots: Vec<PlannedLot>,
     /// Open needs in any order.
@@ -850,6 +903,7 @@ pub fn read_plan(
     plan: &CompactPlanningResult<'_>,
     world: &World,
     routes: &Routes,
+    links: SupplyLinks,
     mut due_at: impl FnMut(&PlannedOrderView<'_>) -> Result<SchedTime, SimError>,
 ) -> Result<NewPlan, SimError> {
     let mut nodes = NodeCache::default();
@@ -964,13 +1018,19 @@ pub fn read_plan(
         let supply = PegSupply::from_ref(&peg.supply)
             .ok_or_else(|| error::invalid_plan(format!("the factory has no {:?}", peg.supply)))?;
         pegs.push(PegRow {
+            hard: peg.pegging_type == mrp_core::PeggingType::Hard,
             need,
             supply,
             quantity: peg.pegged_qty,
             ready: peg.effective_avail_date,
         });
     }
-    Ok(NewPlan { lots, needs, pegs })
+    Ok(NewPlan {
+        links,
+        lots,
+        needs,
+        pegs,
+    })
 }
 
 // Returns the zero-based position of the next leaf of a demand.

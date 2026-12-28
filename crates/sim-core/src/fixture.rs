@@ -211,6 +211,7 @@ pub fn need(
 /// Gives units of a supply to a need. MRP expects them on day zero.
 pub fn peg(need: NeedKey, supply: PegSupply, quantity: impl Into<Decimal>) -> PegRow {
     PegRow {
+        hard: true,
         need,
         supply,
         quantity: quantity.into(),
