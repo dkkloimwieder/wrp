@@ -188,3 +188,34 @@ fn step_07_real_frames_come_three_days_late() {
     assert!(late.next().is_none());
     assert_eq!(covered(&result, &nodes[0]), Some(13));
 }
+
+#[test]
+fn step_08_the_plan_stays_while_the_work_goes_on() {
+    // Day 6, after ordering.
+    let (mut b, nodes) = base();
+    b.po(&nodes[2], 4, 9);
+    b.po(&nodes[3], 24, 8);
+    let mut s = b.build();
+    s.snapshot_date = day(6);
+    check(&s, &nodes, &[("bike", 4, 9, 10), ("wheel", 8, 8, 9)]);
+    // Day 8, the wheel job took its spokes.
+    let (mut b, nodes) = base();
+    b.po(&nodes[2], 4, 9);
+    b.work_order(&nodes[1], 8, 8, 9, Some(1));
+    let mut s = b.build();
+    s.snapshot_date = day(8);
+    check(&s, &nodes, &[("bike", 4, 9, 10)]);
+    // Day 9, the bike job took its wheels and frames.
+    let (mut b, nodes) = base();
+    b.work_order(&nodes[0], 4, 9, 10, Some(1));
+    let mut s = b.build();
+    s.snapshot_date = day(9);
+    check(&s, &nodes, &[]);
+    // Day 10, the bikes are in stock.
+    let (mut b, nodes) = base();
+    b.free_stock(&nodes[0], 4);
+    let mut s = b.build();
+    s.snapshot_date = day(10);
+    let result = check(&s, &nodes, &[]);
+    assert_eq!(result.actions, []);
+}
