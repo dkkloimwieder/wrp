@@ -562,7 +562,8 @@ impl SchedInput<'_, '_> {
             if need.open().is_zero() {
                 continue;
             }
-            let Some(c) = consumer_of(key, self.world, self.shop)?.and_then(|c| nodes.consumer(c))
+            let Some(c) = consumer_of(key, self.world, self.shop, Some(&self.factory.routes))?
+                .and_then(|c| nodes.consumer(c))
             else {
                 continue;
             };

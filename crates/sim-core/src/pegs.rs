@@ -132,7 +132,7 @@ pub(crate) fn material_rows(
     share_free_units(world, &mut shares)?;
     let mut rows = Vec::new();
     for share in shares {
-        let Some(consumer) = consumer_of(share.need, world, shop)? else {
+        let Some(consumer) = consumer_of(share.need, world, shop, None)? else {
             continue;
         };
         let row = |supply, uncertain, ready_at| MaterialRow {
@@ -168,6 +168,7 @@ pub(crate) fn consumer_of(
     need: NeedKey,
     world: &World,
     shop: &Shop<'_>,
+    shared: Option<&crate::assign::Routes>,
 ) -> Result<Option<Consumer>, SimError> {
     let unknown = || error::invalid_plan(format!("the factory has no {need:?}"));
     let (work, revision, operation) = match need {
@@ -175,7 +176,16 @@ pub(crate) fn consumer_of(
             let lot = world.lots().get(&id).ok_or_else(unknown)?;
             let line = lot.line(requirement).ok_or_else(unknown)?;
             let revision = lot.bom_revision_id.as_ref().ok_or_else(unknown)?;
-            (WorkRef::Planned(id), revision, line.operation)
+            // A shared kit uses the parent step. Fixed links keep the conversion step.
+            let operation = if let Some(routes) = shared
+                && line.path.len() > 1
+            {
+                let kit = shop.line_id(&line.path[0]).ok_or_else(unknown)?;
+                routes.lines.get(kit).ok_or_else(unknown)?.operation
+            } else {
+                line.operation
+            };
+            (WorkRef::Planned(id), revision, operation)
         }
         NeedKey::JobLine(id, line) => {
             let job = world.jobs().get(&id).ok_or_else(unknown)?;

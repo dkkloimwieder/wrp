@@ -164,7 +164,7 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
         self.go_on()?;
         self.watch.stage(date, Stage::ScheduleInput);
         if self.policy.supply_links == sched_core::shared::SupplyLinks::Shared {
-            self.input.update(&self.shop, date, now, world)?;
+            self.input.update_material(&self.shop, date, now, world)?;
         }
         let input = self.sched_input(now, world, times)?;
         let snapshot = input.build()?;
