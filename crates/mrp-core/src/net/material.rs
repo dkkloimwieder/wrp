@@ -114,6 +114,11 @@ fn peg(
 mod by_day;
 pub(super) use by_day::Peak;
 
+/// Returns the last usable day of a lot that expires within the calculation horizon.
+fn expiry(s: &SupplyBalance<'_>, horizon: NaiveDate) -> Option<NaiveDate> {
+    s.last_usable_date.filter(|last| *last < horizon)
+}
+
 /// Returns the arrival minus the tolerance. Stock has no date, and without a tolerance an open
 /// order counts from the start.
 fn counted_from(s: &SupplyBalance<'_>, tolerance: Option<u32>) -> Option<NaiveDate> {
@@ -159,7 +164,7 @@ fn daily(
         if !jobs.contains_key(k) {
             external = add(external, q)?;
         }
-        let target = if let Some(last) = s.last_usable_date {
+        let target = if let Some(last) = expiry(s, plan.calc_horizon_date) {
             input.expiry.entry(last).or_default()
         } else if let Some(start) = counted_from(s, tolerance) {
             &mut input.days.entry(start).or_default().supply
@@ -297,7 +302,7 @@ fn assign(
                 break;
             }
             if left.is_zero()
-                || pool.supplies[key].last_usable_date.is_some_and(|last| {
+                || expiry(&pool.supplies[key], plan.calc_horizon_date).is_some_and(|last| {
                     last < pool.real_rows.get(&id).map_or(date, |row| row.need_date)
                 })
                 || pool.rework.circular(id, key)

@@ -43,7 +43,10 @@ pub(super) fn report(
     for &(last, amount) in &floor.expiring {
         let opening = changes.entry(snapshot_date).or_default();
         *opening = qty::checked_add(*opening, amount)?;
-        if let Some(date) = last.succ_opt() {
+        // An expiry after the calculation horizon does not count.
+        if let Some(date) = last.succ_opt()
+            && date <= snapshot.calc_horizon_date
+        {
             let loss = expiries.entry(date).or_default();
             *loss = qty::checked_add(*loss, amount)?;
             changes.entry(date).or_default();

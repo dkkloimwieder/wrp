@@ -301,3 +301,24 @@ fn step_15_a_later_schedule_only_decides_if_a_lot_is_usable() {
         check(&s, &nodes, rows);
     }
 }
+
+#[test]
+fn step_16_expiry_after_the_horizon_does_not_count() {
+    let a = [("bike", 4, 9, 10), ("frame", 4, 6, 9)];
+    let b = [
+        ("bike", 4, 9, 10),
+        ("wheel", 2, 100, 101),
+        ("frame", 4, 6, 9),
+        ("spoke", 6, 98, 100),
+    ];
+    for (last, rows) in [(365, &a[..]), (100, &b)] {
+        let (mut b, nodes) = base();
+        b.free_stock(&nodes[1], 20);
+        let mut s = b.build();
+        assert_eq!(s.calc_horizon_date, day(180));
+        s.policies[1].safety_stock_qty = 2.into();
+        expires(&mut s, &nodes[1], last);
+        println!("last usable day {last}");
+        check(&s, &nodes, rows);
+    }
+}
