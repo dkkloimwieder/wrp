@@ -617,7 +617,7 @@ An operation starts when all these conditions are true.
 - Its assigned parts are in stock. With `material_scope` `order`, the first operation waits for all parts of the job and takes them.
 
 If the previous job on the station ended before its scheduled end, the first job in the line can start early.
-The simulation releases a job when it is scheduled, while in the database a person releases it and the firm order keeps its limit until then.
+The simulation releases a scheduled job only when its first scheduled start falls inside the firm window. In the database a person releases the job. The firm order keeps its limit until then.
 If the first job is due and cannot start, the station takes the next job in the line that can start.
 An operation without work needs no station.
 
