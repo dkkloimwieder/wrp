@@ -682,8 +682,9 @@ impl World {
         &self.sales
     }
 
+    /// Adds a sale during a test run.
     #[cfg(feature = "test-util")]
-    pub(crate) fn add_sale(&mut self, order: OpenSale) {
+    pub fn add_sale(&mut self, order: OpenSale) {
         self.sale_ids
             .insert(order.demand.clone(), SaleId(self.sales.len()));
         self.sales.push(Sale {
@@ -692,8 +693,9 @@ impl World {
         });
     }
 
+    /// Removes the sale due on this date during a test run.
     #[cfg(feature = "test-util")]
-    pub(crate) fn cancel_sale(&mut self, due: NaiveDate) {
+    pub fn cancel_sale(&mut self, due: NaiveDate) {
         let index = self.sales.iter().position(|s| s.order.need_date == due);
         self.sales.remove(found(index, "sale due on", due));
         self.sale_ids = self
@@ -704,8 +706,9 @@ impl World {
             .collect();
     }
 
+    /// Moves the scheduled slots of a job by days during a test run.
     #[cfg(feature = "test-util")]
-    pub(crate) fn shift_schedule(&mut self, id: JobId, days: i64) {
+    pub fn shift_schedule(&mut self, id: JobId, days: i64) {
         let job = found(self.jobs.get_mut(&id), "job", id);
         for op in &mut job.operations {
             for at in [&mut op.scheduled_start_at, &mut op.scheduled_end_at]

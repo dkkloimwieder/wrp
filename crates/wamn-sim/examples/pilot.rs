@@ -52,6 +52,9 @@ const HOUR_S: f64 = 3_600.0;
 
 #[derive(Parser)]
 struct Cli {
+    /// Write independent checks of each trial to this file.
+    #[arg(long)]
+    check: Option<PathBuf>,
     #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     database_url: String,
     /// Settings of the run in JSON.
@@ -813,6 +816,9 @@ async fn main() -> Result<()> {
         println!("Warning: {warning}");
     }
 
+    if let Some(path) = cli.check {
+        return checked_trials(&data, &path);
+    }
     let watch = Watch {
         count_changes: cli.changes,
         trials: Mutex::default(),
@@ -944,6 +950,99 @@ fn write_rows(path: &std::path::Path, trials: &BTreeMap<TrialId, Clock>) -> Resu
                 changed(|count| count.quantities + count.dates),
                 changed(|count| count.quantities),
             )?;
+        }
+    }
+    Ok(())
+}
+
+#[path = "../../sim-core/tests/common/checker/mod.rs"]
+pub mod checker;
+
+fn checked_trials(data: &sim_core::input::StartData, path: &std::path::Path) -> Result<()> {
+    use sim_core::{
+        engine::{RandomEvents, TrialPlan, simulate},
+        ledger::Ledger,
+        planner::PolicyPlanner,
+        random::Trial,
+        release::ReleaseRule,
+        settings::{Events, VendorChoice},
+        world::World,
+    };
+    let mut report = checker::Report::default();
+    let settings = &data.settings;
+    println!("Settings {settings:#?}");
+    let charts = data.chart_plan()?;
+    for start in &data.cases {
+        if let Some(fault) = &start.fault {
+            anyhow::bail!("{fault}")
+        }
+        let case = start.case;
+        let policy = &settings.policies[case.policy];
+        let inputs = data.inputs(start)?;
+        let factory = data.factory_of(start);
+        let release = ReleaseRule::new(policy, &inputs.snapshot);
+        let dates: Vec<_> = settings.replan_dates(policy).collect();
+        let schedules: Vec<_> = settings.schedule_dates(policy).collect();
+        let events = settings.events_of(case.condition);
+        for number in 1..=settings.trials {
+            let watch = checker::Watch::default();
+            {
+                let mut a = watch.0.borrow_mut();
+                a.names = factory.names.clone();
+                a.quiet = events == Events::default();
+                a.label = format!("run {:?} trial {number}", case.numbers());
+            }
+            let random = RandomEvents::new(
+                Trial {
+                    seed: settings.seed,
+                    number,
+                },
+                &events,
+            )?
+            .with_vendors(&data.vendors);
+            let world = World::new(inputs.opening.clone())?;
+            let mut ledger = Ledger::recording(data.basis_of(start), &world, &charts)?;
+            if policy.vendor_choice != VendorChoice::Stored {
+                ledger.choose_vendors(&inputs.snapshot);
+            }
+            let mut observer = checker::Floor::new(ledger, watch.clone(), &world);
+            observer.factory(factory, policy.material_scope);
+            observer.random_parts = events.part_use_pct;
+            let mut planner = PolicyPlanner::new(
+                factory,
+                &inputs,
+                &start.horizons,
+                settings.conditions[case.condition].known_days(),
+                policy,
+                watch.clone(),
+            )?;
+            let plan = TrialPlan {
+                scope: policy.material_scope,
+                release: &release,
+                replan_dates: &dates,
+                schedule_dates: &schedules,
+                counted_from: settings.counted_from().context("missing start")?,
+                end_date: settings.end_date().context("missing end")?,
+                last_date: settings.last_date().context("missing last day")?,
+                events: Some(&random),
+                short_production: policy.effective_short_production(),
+            };
+            let result = simulate(
+                &factory.factory(),
+                &plan,
+                world,
+                &mut planner,
+                &mut observer,
+            );
+            report.merge(std::mem::take(&mut watch.0.borrow_mut().report));
+            std::fs::write(path, report.text())?;
+            let ended = result?;
+            let trial = observer.inner.finish(&ended.world, &factory.clock)?;
+            println!("Case {:?}", case.numbers());
+            print_trial(usize::try_from(number)?, &trial.values);
+            for (date, t) in &watch.0.borrow().timings {
+                println!("  {date} MRP checker {:.6} s", t.as_secs_f64());
+            }
         }
     }
     Ok(())
