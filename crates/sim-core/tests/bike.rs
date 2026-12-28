@@ -348,3 +348,30 @@ fn step_22_two_separate_sales() {
     assert_eq!(run.shipped(1), Some(hour(12, 0)));
     check_empty(&run, &nodes);
 }
+
+#[test]
+fn step_23_safety_stock_covers_a_scrapped_wheel() {
+    let (mut plant, nodes) = shop();
+    let [bike, wheel, ..] = &nodes;
+    plant.opening.stock.push((wheel.clone(), units(2)));
+    for policy in &mut plant.catalog.policies {
+        if policy.item_id == wheel.item_id {
+            policy.safety_stock_qty = units(2);
+        }
+    }
+    let events = losing(&[(wheel, 1, 0, 1)], &Events::default());
+    let run = run(&plant, 16, Some(&events));
+    show(&run, &nodes);
+    orders(&run, &nodes, &[8, 1], &[4], 1, 0);
+    shifts(&run, wheel, &[(8, 8, 16), (11, 8, 9)]);
+    shifts(&run, bike, &[(9, 8, 16)]);
+    assert_eq!(run.shipped(0), Some(hour(10, 0)));
+    for node in &nodes {
+        let balance = run.world.stock().balance(node);
+        assert_eq!(
+            balance.usable(),
+            if node == wheel { units(2) } else { units(0) }
+        );
+        assert_eq!(balance.processing(), units(0));
+    }
+}
