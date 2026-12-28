@@ -60,21 +60,9 @@ async fn open_steps(
                     trunc(o.run_rate, 6) AS run_rate, o.planned_start_at,
                     o.quantity AS target, coalesce(o.uom_id, w.uom_id) AS unit,
                     -- The limit of the planned order also holds until the job starts.
-                    CASE WHEN isfinite(w.planned_start_at) AND w.built_quantity = 0
-                          AND w.scrapped_quantity = 0 AND NOT EXISTS (
-                        SELECT FROM work_order_operation b
-                        JOIN work_order_operation_status bs ON bs.id = b.status_id
-                        WHERE b.work_order_id = w.id AND (bs.code IN ('started', 'in_progress', 'closed') OR EXISTS (
-                            SELECT FROM production_execution_operation e
-                            WHERE e.work_order_operation_id = b.id
-                              AND (e.completed_quantity > 0 OR e.started_at <= $1 OR e.ended_at <= $1)
-                        ) OR EXISTS (
-                            SELECT FROM work_order_operation_line l
-                            JOIN work_order_operation_line_type t ON t.id = l.type_id
-                            WHERE l.work_order_operation_id = b.id AND t.code = 'input'
-                              AND l.consumed_quantity > 0
-                        ))
-                    ) THEN ((w.planned_start_at AT TIME ZONE $2)::date - nullif($3::integer, -1))
+                    CASE WHEN isfinite(w.planned_start_at) AND NOT ",
+        include_str!("started.sql"),
+        " THEN ((w.planned_start_at AT TIME ZONE $2)::date - nullif($3::integer, -1))
                         ::timestamp AT TIME ZONE $2 END AS earliest_start_at,
                     lost.scrapped_before, w.scrapped_quantity - lost.scrapped_before AS scrapped_from
              FROM work_order w

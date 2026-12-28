@@ -333,27 +333,14 @@ async fn started_orders(
     clock: Clock,
     work_steps: &[Uuid],
 ) -> sqlx::Result<BTreeSet<Uuid>> {
-    let ids = sqlx::query_scalar(
-        "SELECT DISTINCT w.id
-         FROM work_order w
-         JOIN work_order_operation o ON o.work_order_id = w.id
-         JOIN work_order_operation_status s ON s.id = o.status_id
-         LEFT JOIN production_execution_operation e ON e.work_order_operation_id = o.id
-         WHERE w.id IN (SELECT work_order_id FROM work_order_operation WHERE id = ANY($1))
-           AND (w.built_quantity > 0 OR w.scrapped_quantity > 0 OR e.completed_quantity > 0
-                OR e.started_at <= $2 OR e.ended_at <= $2
-                -- The open flag controls planning. Only the code describes progress.
-                OR s.code IN ('started', 'in_progress', 'closed')
-                -- Match MRP even when the input has no remaining demand.
-                OR EXISTS (
-                    SELECT FROM work_order_operation_line l
-                    JOIN work_order_operation_line_type t ON t.id = l.type_id
-                    WHERE l.work_order_operation_id = o.id
-                      AND t.code = 'input' AND l.consumed_quantity > 0
-                ))",
-    )
-    .bind(work_steps)
+    let ids = sqlx::query_scalar(concat!(
+        "SELECT w.id FROM work_order w
+         WHERE w.id IN (SELECT work_order_id FROM work_order_operation WHERE id = ANY($2))
+           AND ",
+        include_str!("started.sql")
+    ))
     .bind(clock.snapshot_at)
+    .bind(work_steps)
     .fetch_all(db)
     .await?;
     Ok(ids.into_iter().collect())

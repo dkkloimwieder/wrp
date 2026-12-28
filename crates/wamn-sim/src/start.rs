@@ -383,7 +383,16 @@ async fn read(
     facts.extend(problems::freed(db, &settings, &timezone).await?);
     let mut work = match &orders {
         Some(_) => OpenWork::default(),
-        None => open_orders::read(db, &timezone, settings.start_date, &known.from_bom).await?,
+        None => {
+            open_orders::read(
+                db,
+                &timezone,
+                settings.start_date,
+                start_at,
+                &known.from_bom,
+            )
+            .await?
+        }
     };
     // All groups see the same orders, but only a capacity plan reads stored days.
     let group = longs

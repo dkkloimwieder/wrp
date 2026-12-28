@@ -596,7 +596,7 @@ A late lot books no hours before and after its release. Its due time comes from 
 - The simulation keeps quantities by item, site and demand pool. It keeps cost by item and site.
 - The pegs of the current plan assign stock and coming supply to needs.
 - A job, a transfer or a sale takes only units that are assigned to it, or units that are assigned to nobody.
-- Units that the plan assigned to a forecast are not free. They become free at the next replan at the earliest.
+- With fixed links, a forecast keeps its assigned units until the next plan. With shared links, a forecast has no scheduled take.
 - If an order loses units, it serves its needs by need date, then priority, then ID. The last needs lose their units first. What they do then is in section 6.
 - If supply brings more units than its needs, the rest is free.
 - Each replan makes all assignments again. Parts that a job already took stay with the job.
@@ -712,7 +712,7 @@ With `schedule`, the lots that are not released can take other days in each plan
 
 - A sale that is not known yet is no demand, consumes no forecast and does not ship. This also holds in the extra days.
 - All sales count in the results. A trial also waits for a due line that no plan knows yet.
-- With `replan_days` above 1, a sale can be due before a plan knew it. On its need date it takes free units. It never takes units that belong to another need, also not those of a forecast. If they are not enough, it waits for new free units or for the next plan.
+- With `replan_days` above 1, a sale can be due before a plan knew it. On its need date it takes free units. With shared links, subtract all units the current schedule still takes before the next schedule from usable stock. This covers jobs, transfers and sales. A forecast takes none. With fixed links, the sale must leave all units assigned to other needs, including forecasts. If too few units are free, the sale waits for more stock or the next plan.
 - Until the next schedule, the sale has no scheduled time. The schedule gives free units first to the needs that the plan knows.
 - The parts of a phantom are unknown without a plan. So a sale of a phantom waits for the next plan.
 - A sale that becomes known changes no real order. MRP covers it with free units, with planned orders and with new orders.
@@ -1295,7 +1295,7 @@ Ctrl-C during `run` cancels the run. After a cancel, also from another process, 
 - With `schedule_days` below `replan_days`, the schedule of the simulation knows running work and the present dates of the supplies. The scheduler of the database does not.
 - With `release_days` 0, the lots of a group become real one after the other. The plan of the others can change then.
 - The calculated reorder point and the safety stock in days use the average of all sales of the simulated days, also of sales that no plan knows yet.
-- With `replan_days` above 1, a sale cannot take units that the plan assigned to a forecast before the next replan.
+- With fixed links, a sale between plans cannot take units assigned to a forecast.
 - Unfinished work at T has no labor for its running operation yet.
 - In the extra days, sales that a user enters later are missing. The order book of a real factory is thinner far in the future, so its open lines can ship earlier than in reality.
 - A warm-up that is shorter than the longest chain of lead times gives results that depend on the start.

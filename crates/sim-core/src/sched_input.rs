@@ -181,7 +181,7 @@ impl SchedInput<'_, '_> {
                 Times::Dates => None,
             };
             // The limit of the planned order also holds until the job starts.
-            let limit = if job.started_before || has_progress(job) {
+            let limit = if has_progress(job) {
                 None
             } else {
                 self.earliest_start(job.release_date)?
@@ -487,9 +487,11 @@ fn no_trip(durable_key: &str) -> SimError {
 }
 
 pub(crate) fn has_progress(job: &Job) -> bool {
-    job.operations
-        .iter()
-        .any(|row| row.status != OperationStatus::Waiting)
+    job.started_before
+        || job
+            .operations
+            .iter()
+            .any(|row| row.status != OperationStatus::Waiting)
 }
 
 fn operations(route: &[SchedOperation], units: Decimal) -> Vec<SchedOperation> {

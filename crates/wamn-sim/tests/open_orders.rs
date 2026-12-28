@@ -346,3 +346,32 @@ async fn an_order_with_its_own_values_has_a_name_and_a_reason(pool: PgPool) -> T
         .await?;
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_imported_partial_operation_counts_as_started(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let lot = planned(&pool, f.pump, 1).await?[0];
+    let id = converted(&pool, lot, "partial").await?;
+    sqlx::query(
+        "WITH execution AS (
+            INSERT INTO production_execution (number, site_location_id, started_at)
+            SELECT 'E', site_location_id, '2026-01-02' FROM work_order WHERE id = $1
+            RETURNING id, started_at
+         )
+         INSERT INTO production_execution_operation (production_execution_id, line_number, number,
+             work_order_operation_id, work_center_id, started_at, completed_quantity, uom_id)
+         SELECT e.id, 1, 'E-1', o.id, o.work_center_id, e.started_at, 1, w.uom_id
+         FROM execution e, work_order_operation o JOIN work_order w ON w.id = o.work_order_id
+         WHERE w.id = $1 AND o.line_number = 10",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await?;
+    let data = start_data(&pool, &prepare(&pool, short()).await?).await?;
+    let job = &data.bases[0].opening.jobs[0].1;
+    assert_eq!(job.operations[0].done_qty, Decimal::ONE);
+    assert_eq!(job.operations[0].status, OperationStatus::Waiting);
+    assert!(job.started_before);
+    Ok(())
+}

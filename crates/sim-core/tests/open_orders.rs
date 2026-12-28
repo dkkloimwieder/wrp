@@ -133,6 +133,7 @@ fn untouched(plant: &Plant, node: &PoolNodeKey) -> WorkProgress {
         total_qty: units(5),
     });
     WorkProgress {
+        started: false,
         bom_revision_id: None,
         due_date: None,
         start_qty: units(5),

@@ -26,6 +26,8 @@ use crate::world::{
 /// What the planning data does not say about an open work order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkProgress {
+    /// Whether the scheduler sees work or material consumption before the trial.
+    pub started: bool,
     /// Valid booked days by BOM operation for work without a slot.
     pub stored: BTreeMap<ExtKey, mrp_core::StoredOperation>,
     /// The last published slots by operation number.
@@ -534,7 +536,7 @@ impl<'a> Loader<'a> {
             release_date,
             receipt_date,
             wanted_date: row.wanted_date,
-            started_before: row.started,
+            started_before: row.started || order.started,
             booked: self
                 .snapshot
                 .capacity
