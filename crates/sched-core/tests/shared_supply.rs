@@ -388,7 +388,7 @@ fn order_starts_before_another_job_uses_stock() -> Result<(), SchedError> {
     nodes.need(&mut p, later, 1.into());
     p.need(node("J0001"), 1.into());
     s.pools.push(p);
-    assert_eq!(starts(&s)?, [Some(0), Some(6), Some(3)]);
+    assert_eq!(starts(&s)?, [Some(0), Some(6), Some(5)]);
     Ok(())
 }
 

@@ -873,10 +873,10 @@ fn no_schedule_sees_a_sale_that_is_not_known() {
         for (index, item) in ["P", "Q"].iter().enumerate() {
             let node = sim_core::fixture::node(item, "site");
             let key = format!("new {index}");
-            plant.opening.sales.push(sale(&key, &node, 2, 6));
+            plant.opening.sales.push(sale(&key, &node, 2, 11));
         }
         let with = run_in(&plant, &known(5), &options);
-        for day in 0..=6 {
+        for day in 0..=5 {
             let [one, other] = [&without, &with].map(|run| &run.schedules[day].schedule);
             assert_eq!(one, other, "plant {seed}, day {day}");
             compared += usize::from(!one.operations.is_empty());
@@ -1055,14 +1055,7 @@ fn a_notice_changes_no_released_order_in_the_cases_a_to_d() {
         };
         // A notice that hides nothing is the same as no notice.
         for notice in [None, Some(3_650)] {
-            let expected = if name == "D" {
-                include_str!("common/case_d_changes.txt").trim_end()
-            } else {
-                ""
-            };
-            let found = changes(notice, true);
-            let rows = found.iter().map(ToString::to_string).collect::<Vec<_>>();
-            assert_eq!(rows.join("\n"), expected, "{name}, {notice:?}");
+            assert_eq!(changes(notice, true), [], "{name}, {notice:?}");
         }
         let mut planned = 0;
         for notice in [5, 10, 20] {

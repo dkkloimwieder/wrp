@@ -946,7 +946,7 @@ A transfer is a node of the precedence graph, like an operation. It uses no reso
 
 * **Receiving work** waits for the arrival plus goods processing at the destination.
 
-* **Placement.** In finite mode, place a transfer as soon as all its supplies have a place. It takes no part in the priority of jobs.
+* **Placement.** In finite mode, rank transfers with jobs. Transit is their work time. Latest start is the due time minus transit. Equal ranks and due times put real orders before firm planned orders, then planned orders, then sort by name.
 
 * **Unscheduled transfers.** If a direct predecessor is unscheduled, the reason is `PredecessorUnscheduled`. If external parts have no known date, it is `MaterialUnavailable`. If the arrival is after the horizon, it is `NoFitInHorizon`. Work that waits for the transfer is then unscheduled too.
 

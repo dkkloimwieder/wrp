@@ -23,9 +23,6 @@ pub(crate) struct Limits {
 
 /// Places ready work in priority order.
 ///
-/// A ready transfer precedes every pick, because it uses no resource. Its
-/// receiving work then takes part in the next pick.
-///
 /// Also return the operations and transfers in the order of their placement,
 /// including those without a place. Each one follows its predecessors.
 ///
@@ -66,10 +63,18 @@ pub(crate) fn schedule<'v>(
 
     let mut needs = Needs::new();
     let mut outputs = BTreeMap::new();
+    let mut issues = BTreeMap::new();
+    let mut expires = BTreeMap::new();
     if config.material_mode == MaterialConstraintMode::On {
         for (i, p) in snapshot.pools.iter().enumerate() {
             profiles.push(crate::shared::Profile::new(p, config.horizon_end_at)?);
-            for (k, q) in &p.needs {
+            for (n, (k, q)) in p.needs.iter().enumerate() {
+                if !p.consumers.is_empty() && profiles[i].has_lots() {
+                    issues
+                        .entry((k, i))
+                        .or_insert_with(Vec::new)
+                        .push((p.consumers.get(&n), *q));
+                }
                 if !pending.contains_key(k) {
                     return Err(crate::error::missing_reference("unknown shared consumer"));
                 }
@@ -201,6 +206,14 @@ pub(crate) fn schedule<'v>(
                 at = start;
                 continue;
             }
+            if let Ok((start, _)) = placement.window
+                && let Some(&(last, i)) = expires.get(key)
+                && start > last
+            {
+                let pool: &crate::shared::Pool = &snapshot.pools[i];
+                reasons.insert(key, (i, format!("{} expired before use", pool.item)));
+                break unscheduled(view, key, ExceptionType::MaterialUnavailable)?;
+            }
             break placement;
         };
         if let Some((i, ready)) = limit_by {
@@ -260,7 +273,17 @@ pub(crate) fn schedule<'v>(
 
             if let Some(parts) = needs.get(key) {
                 for (&i, &q) in parts {
-                    profiles[i].take(start, q)?;
+                    if let Some(rows) = issues.get(&(key, i)) {
+                        for &(consumer, amount) in rows {
+                            let last = profiles[i].take(start, amount)?;
+                            if let (Some(k), Some(t)) = (consumer, last) {
+                                let limit = expires.entry(k).or_insert((t, i));
+                                *limit = (*limit).min((t, i));
+                            }
+                        }
+                    } else {
+                        profiles[i].take(start, q)?;
+                    }
                 }
             }
             if let Some(rows) = outputs.get(key) {
@@ -376,20 +399,41 @@ struct Candidate<'v> {
     sort_key: (&'v str, i32, &'v str),
 }
 
-// Assign each operation a unique rank once. Zero work outranks every pick,
+// Assign each candidate a unique rank once. Zero work outranks every pick,
 // including when a zero-length chain becomes ready during placement.
-// Transfers come first in graph order and never affect each other's trip.
 fn pick_order<'v>(
     view: &'v Validated<'_>,
     policy: PriorityPolicy,
     pools: &[crate::shared::Pool],
 ) -> Result<Vec<Pick<'v>>, SchedError> {
     let mut totals = BTreeMap::new();
-    let mut ranked = Vec::with_capacity(view.operations.len());
+    let mut ranked = Vec::with_capacity(view.topological_order.len());
     // Routing edges guarantee reverse line order within each order.
     for node in view.topological_order.iter().rev() {
-        let NodeKey::Operation(key) = node else {
-            continue;
+        let key = match node {
+            NodeKey::Operation(key) => key,
+            NodeKey::Transfer(id) => {
+                let trip = view.transfers[id];
+                let transit = i128::from(trip.transit_days) * 86_400;
+                ranked.push(Candidate {
+                    node: Pick::Work(node),
+                    has_work: transit > 0,
+                    undated: false,
+                    value: match policy {
+                        PriorityPolicy::LatestStart => i128::from(trip.due_at.0) - transit,
+                        PriorityPolicy::CriticalRatio => transit,
+                        _ => 0,
+                    },
+                    due_at: trip.due_at,
+                    order_type: match id {
+                        crate::TransferRef::TransferOrderLine(_) => 1,
+                        crate::TransferRef::FirmPlannedOrder(_) => 2,
+                        crate::TransferRef::PlannedOrder(_) => 3,
+                    },
+                    sort_key: (&trip.durable_key, 0, ""),
+                });
+                continue;
+            }
         };
         let op = view.operations[key];
         let order = view.orders[&key.order_ref];
@@ -467,14 +511,7 @@ fn pick_order<'v>(
             .then_with(|| a.order_type.cmp(&b.order_type))
             .then_with(|| a.sort_key.cmp(&b.sort_key))
     });
-    let transfers = view
-        .topological_order
-        .iter()
-        .filter(|key| matches!(key, NodeKey::Transfer(_)));
-    Ok(transfers
-        .map(Pick::Work)
-        .chain(ranked.into_iter().map(|row| row.node))
-        .collect())
+    Ok(ranked.into_iter().map(|row| row.node).collect())
 }
 
 // Sorted, disjoint intervals covering whole operation windows at or after zero.

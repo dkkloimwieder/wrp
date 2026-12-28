@@ -63,6 +63,9 @@ pub struct Pool {
     pub receipts: Vec<Receipt>,
     /// Consumer and units.
     pub needs: Vec<(NodeKey, Decimal)>,
+    /// Consuming step by need index when an earlier step books the part.
+    #[serde(default)]
+    pub consumers: BTreeMap<usize, NodeKey>,
     /// Producer, units and goods processing.
     pub outputs: Vec<(NodeKey, Decimal, Option<EdgeLag>)>,
 }
@@ -77,6 +80,7 @@ impl Pool {
             item_id: crate::ExtKey(item.into()),
             receipts: vec![],
             needs: vec![],
+            consumers: Default::default(),
             outputs: vec![],
         }
     }
@@ -147,7 +151,8 @@ impl Cursor {
         lots: &[Receipt],
         at: SchedTime,
         mut need: Decimal,
-    ) -> Result<Decimal, SchedError> {
+    ) -> Result<Option<SchedTime>, SchedError> {
+        let mut expiry = None;
         while let Some(lot) = lots.get(self.next).filter(|r| r.at <= at) {
             if let Some(last) = lot.last {
                 self.available.push(Reverse((last, lot.qty)));
@@ -161,6 +166,7 @@ impl Cursor {
             if last < at {
                 continue;
             }
+            expiry.get_or_insert(last);
             let take = need.min(qty);
             need -= take;
             if qty > take {
@@ -168,10 +174,13 @@ impl Cursor {
             }
         }
         add(&mut self.used, need)?;
-        Ok(self.used)
+        Ok(expiry)
     }
 }
 impl Profile {
+    pub fn has_lots(&self) -> bool {
+        !self.lots.is_empty()
+    }
     pub fn expires_between(&self, from: SchedTime, to: SchedTime) -> bool {
         self.lots
             .iter()
@@ -208,23 +217,29 @@ impl Profile {
         }
         Ok(())
     }
-    pub fn take(&mut self, t: SchedTime, q: Decimal) -> Result<(), SchedError> {
+    /// Returns the first expiry among the units booked now.
+    pub fn take(&mut self, t: SchedTime, q: Decimal) -> Result<Option<SchedTime>, SchedError> {
         if self.lots.is_empty() {
-            return self.change(t, -q);
+            self.change(t, -q)?;
+            return Ok(None);
         }
-        if q < Decimal::ZERO
-            || self
+        let expiry = if let Some(cursor) = &mut self.cursor
+            && self
                 .uses
                 .last_key_value()
-                .is_some_and(|(&last, _)| last > t)
+                .is_none_or(|(&last, _)| last <= t)
         {
+            cursor.consume(&self.lots, t, q)?
+        } else {
             self.cursor = None;
-        } else if let Some(cursor) = &mut self.cursor
-            && cursor.consume(&self.lots, t, q)? > Self::stock(&self.balance, t)
-        {
-            self.cursor = None;
-        }
-        add(self.uses.entry(t).or_default(), q)
+            let mut cursor = Cursor::default();
+            for (&at, &amount) in self.uses.range(..=t) {
+                cursor.consume(&self.lots, at, amount)?;
+            }
+            cursor.consume(&self.lots, t, q)?
+        };
+        add(self.uses.entry(t).or_default(), q)?;
+        Ok(expiry)
     }
     fn stock(balance: &BTreeMap<SchedTime, Decimal>, at: SchedTime) -> Decimal {
         balance
@@ -239,8 +254,9 @@ impl Profile {
                 .last_key_value()
                 .is_none_or(|(&last, _)| t >= last)
         {
-            let used = cursor.clone().consume(&self.lots, t, q)?;
-            return Ok((used - Self::stock(&self.balance, t)).max(Decimal::ZERO));
+            let mut cursor = cursor.clone();
+            cursor.consume(&self.lots, t, q)?;
+            return Ok((cursor.used - Self::stock(&self.balance, t)).max(Decimal::ZERO));
         }
         let mut cursor = Cursor::default();
         let mut short = Decimal::ZERO;
@@ -250,8 +266,8 @@ impl Profile {
             .chain(std::iter::once((&t, &q)))
             .chain(self.uses.range(t..));
         for (&at, &amount) in uses {
-            let used = cursor.consume(&self.lots, at, amount)?;
-            short = short.max(used - Self::stock(&self.balance, at));
+            cursor.consume(&self.lots, at, amount)?;
+            short = short.max(cursor.used - Self::stock(&self.balance, at));
         }
         Ok(short)
     }
@@ -358,7 +374,10 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
         let mut uses: Vec<_> = p
             .needs
             .iter()
-            .filter_map(|(k, q)| Some((windows.get(k)?.0, Some(k), None, *q)))
+            .enumerate()
+            .filter_map(|(i, (k, q))| {
+                Some((windows.get(k)?.0, Some(k), None, *q, p.consumers.get(&i)))
+            })
             .collect();
         for &(line, release, at) in &p.reserved_sales {
             replay
@@ -373,7 +392,7 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
                 if at < date.max(SchedTime(0)) {
                     return Err(error::material_violation("early sale"));
                 }
-                uses.push((at, None, Some(id), qty));
+                uses.push((at, None, Some(id), qty, None));
             } else {
                 replay
                     .sales
@@ -386,10 +405,21 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
         replay
             .consumers
             .extend(p.needs.iter().map(|(k, _)| k.clone()));
-        for (at, key, sale, mut qty) in uses {
+        replay.consumers.extend(p.consumers.values().cloned());
+        for (at, key, sale, mut qty, consumer) in uses {
             for (r, source, maker) in &mut lots {
                 if r.qty.is_zero() || r.at > at || r.last.is_some_and(|last| at > last) {
                     continue;
+                }
+                if let Some(last) = r.last
+                    && consumer
+                        .and_then(|k| windows.get(k))
+                        .is_some_and(|w| w.0 > last)
+                {
+                    return Err(error::material_violation(format!(
+                        "{} expired before use",
+                        p.item
+                    )));
                 }
                 if let Some(id) = sale {
                     replay
@@ -468,7 +498,12 @@ impl Nodes {
     }
     /// Adds a need at the first step under order scope, otherwise at its own step.
     pub fn need(&self, p: &mut Pool, key: NodeKey, qty: Decimal) {
-        p.need(self.upfront.get(&key).cloned().unwrap_or(key), qty);
+        if let Some(first) = self.upfront.get(&key) {
+            p.consumers.insert(p.needs.len(), key);
+            p.need(first.clone(), qty);
+        } else {
+            p.need(key, qty);
+        }
     }
     /// Returns the step or dispatch which takes the units.
     pub fn consumer(&self, c: crate::material::Consumer) -> Option<NodeKey> {

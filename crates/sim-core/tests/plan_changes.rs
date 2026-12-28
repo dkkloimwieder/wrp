@@ -353,12 +353,7 @@ fn row_13_nothing_changes_with_the_rule_latest_start() -> TestResult {
             days.set(&mut inputs);
             inputs.settings.policies[0].priority_policy = PriorityRule::LatestStart;
             let run = follow(&inputs, &plant.sale_names())?;
-            let expected: &[(usize, i64)] = if plant.name == "D" && days.replan == 1 {
-                &[(7, 10)]
-            } else {
-                &[]
-            };
-            assert_eq!(late_sales(&plant, &run), expected, "case {}", plant.name);
+            assert_eq!(late_sales(&plant, &run), [], "case {}", plant.name);
         }
     }
     Ok(())
@@ -432,15 +427,7 @@ fn the_check_agrees_with_a_plain_count_of_all_orders() -> TestResult {
                 let old = values(&before.view, &after.progress.released);
                 let new = values(&after.view, &BTreeMap::new());
                 assert_eq!(planned, old != new, "{}", after.view.date);
-                if release != 0 {
-                    assert_eq!(
-                        planned,
-                        plant.name == "D"
-                            && [date(40), date(43), date(44)].contains(&after.view.date),
-                        "{}",
-                        after.view.date
-                    );
-                }
+                assert!(!planned || release == 0, "{}", after.view.date);
                 // The release window now follows the schedule. Exercise a
                 // positive comparison even when consecutive plans agree.
                 if release == 0 && !after.view.planned.is_empty() {
