@@ -129,12 +129,11 @@ fn add(x: &mut Decimal, q: Decimal) -> Result<(), SchedError> {
     Ok(())
 }
 
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub(crate) struct Profile {
     // Cumulative free units at each change.
     balance: BTreeMap<SchedTime, Decimal>,
     lots: Vec<Receipt>,
-    processing: Vec<(SchedTime, SchedTime, Decimal)>,
     uses: BTreeMap<SchedTime, Decimal>,
     // For uses in time order we can continue from the last one.
     cursor: Option<Cursor>,
@@ -201,42 +200,6 @@ impl Profile {
         }
         Ok(a)
     }
-    pub fn produce(
-        &mut self,
-        key: &NodeKey,
-        end: SchedTime,
-        usable: Option<SchedTime>,
-        q: Decimal,
-    ) -> Result<(), SchedError> {
-        let at = usable.unwrap_or(SchedTime(i64::MAX));
-        if direct(key, end, at) {
-            self.processing.push((end, at, q));
-            self.processing.sort_by_key(|r| Reverse(r.1));
-        }
-        if usable.is_some() {
-            self.change(at, q)?;
-        }
-        Ok(())
-    }
-
-    // Direct sales may take finished units still in processing. Deduct those
-    // units from their future receipt so work cannot take them again.
-    pub fn sell(&mut self, at: SchedTime, mut qty: Decimal) -> Result<(), SchedError> {
-        let mut processing = std::mem::take(&mut self.processing);
-        for (end, ready, q) in &mut processing {
-            if *end <= at && at < *ready {
-                let take = qty.min(*q);
-                qty -= take;
-                *q -= take;
-                if ready.0 != i64::MAX {
-                    self.change(*ready, -take)?;
-                }
-            }
-        }
-        self.processing = processing;
-        self.take(at, qty)
-    }
-
     pub fn change(&mut self, t: SchedTime, q: Decimal) -> Result<(), SchedError> {
         let prev = self
             .balance
@@ -300,43 +263,19 @@ impl Profile {
         &self,
         from: SchedTime,
         q: Decimal,
-        sale: bool,
     ) -> Result<Result<SchedTime, Decimal>, SchedError> {
-        let direct = sale && !self.processing.is_empty();
-        if direct || !self.lots.is_empty() {
-            let shortage = |t| {
-                if !direct {
-                    return self.shortage(t, q);
-                }
-                let mut trial = self.clone();
-                trial.sell(t, q)?;
-                if trial.lots.is_empty() {
-                    Ok(-trial
-                        .balance
-                        .range(t..)
-                        .map(|(_, v)| *v)
-                        .min()
-                        .unwrap_or_default()
-                        .min(Decimal::ZERO))
-                } else {
-                    trial.cursor = None;
-                    trial.shortage(t, Decimal::ZERO)
-                }
-            };
-            let mut missing = shortage(from)?;
+        if !self.lots.is_empty() {
+            let mut missing = self.shortage(from, q)?;
             if missing.is_zero() {
                 return Ok(Ok(from));
             }
             let mut times = Vec::new();
             times.extend(self.balance.range(from..).map(|(&t, _)| t));
             times.extend(self.lots.iter().map(|r| r.at).filter(|t| *t >= from));
-            if direct {
-                times.extend(self.processing.iter().map(|r| r.0));
-            }
             times.sort_unstable();
             times.dedup();
             for t in times.into_iter().filter(|t| *t > from) {
-                let short = shortage(t)?;
+                let short = self.shortage(t, q)?;
                 if short.is_zero() {
                     return Ok(Ok(t));
                 }
@@ -359,10 +298,6 @@ impl Profile {
 }
 
 type SaleReceipts = Vec<(crate::material::Supply, Option<SchedTime>)>;
-
-fn direct(key: &NodeKey, finish: SchedTime, at: SchedTime) -> bool {
-    matches!(key, NodeKey::Operation(_)) && finish < at
-}
 
 /// Supply links from the scheduled takes of work and sales.
 #[derive(Debug, Default)]
@@ -468,34 +403,8 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
             .extend(p.needs.iter().map(|(k, _)| k.clone()));
         replay.consumers.extend(p.upfront.values().cloned());
         for (at, key, sale, mut qty) in uses {
-            let finished = |maker: Option<&NodeKey>, ready| {
-                maker.is_some_and(|k| {
-                    windows
-                        .get(k)
-                        .is_some_and(|w| w.1 <= at && direct(k, w.1, ready) && at < ready)
-                })
-            };
-            if sale.is_some() {
-                lots.sort_by_key(|(r, k, m)| {
-                    (
-                        !finished(*m, r.at),
-                        Reverse(if finished(*m, r.at) {
-                            r.at
-                        } else {
-                            SchedTime(0)
-                        }),
-                        r.last.is_none(),
-                        r.last,
-                        r.at,
-                        k.clone(),
-                    )
-                });
-            }
             for (r, source, maker) in &mut lots {
-                if r.qty.is_zero()
-                    || (r.at > at && !(sale.is_some() && finished(*maker, r.at)))
-                    || r.last.is_some_and(|last| at > last)
-                {
+                if r.qty.is_zero() || r.at > at || r.last.is_some_and(|last| at > last) {
                     continue;
                 }
                 // At a zero length step, take inputs before returning output.

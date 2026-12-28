@@ -115,8 +115,8 @@ pub(crate) fn schedule<'v>(
             Pick::Work(key) => key,
             Pick::Sale(i, j) => {
                 let (date, line, release, q) = snapshot.pools[i].sales[j];
-                if let Ok(at) = profiles[i].first(date.max(SchedTime(0)), q, true)? {
-                    profiles[i].sell(at, q)?;
+                if let Ok(at) = profiles[i].first(date.max(SchedTime(0)), q)? {
+                    profiles[i].take(at, q)?;
                     sale_times.push((line, release, at));
                 } else {
                     blocked[i].insert(rank);
@@ -158,7 +158,7 @@ pub(crate) fn schedule<'v>(
                 at = at.max(t);
                 for (&i, need) in parts {
                     let q = need.required;
-                    let first = profiles[i].first(at, q, false)?;
+                    let first = profiles[i].first(at, q)?;
                     match first {
                         Ok(t) => {
                             if t > at {
@@ -198,7 +198,7 @@ pub(crate) fn schedule<'v>(
                             let q = need.required;
                             let profile = &profiles[i];
                             if profile.expires_between(from, time)
-                                && profile.first(time, q, false)? != Ok(time)
+                                && profile.first(time, q)? != Ok(time)
                             {
                                 return Ok(false);
                             }
@@ -286,18 +286,17 @@ pub(crate) fn schedule<'v>(
             }
             if let Some(rows) = outputs.get(key) {
                 for &(i, q, lag) in rows {
-                    let usable = crate::shared::usable(snapshot, end, lag);
-                    profiles[i].produce(key, end, usable, q)?;
-                    if let Some(t) = usable {
+                    if let Some(t) = crate::shared::usable(snapshot, end, lag) {
+                        profiles[i].change(t, q)?;
                         let name = match key {
                             NodeKey::Operation(k) => view.orders[&k.order_ref].durable_key.as_str(),
                             NodeKey::Transfer(id) => view.transfers[id].durable_key.as_str(),
                         };
                         arrivals.insert((i, t), (name, key, lag));
-                    }
-                    for rank in std::mem::take(&mut blocked[i]) {
-                        if let Some(k) = waiting.remove(&rank) {
-                            ready.insert(rank, k);
+                        for rank in std::mem::take(&mut blocked[i]) {
+                            if let Some(k) = waiting.remove(&rank) {
+                                ready.insert(rank, k);
+                            }
                         }
                     }
                 }
