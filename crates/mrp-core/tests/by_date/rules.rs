@@ -244,3 +244,66 @@ fn a_refill_leaves_a_receipt_that_is_on_time_to_its_need() {
         .collect();
     assert_eq!(pegs, [(&purchase, false)]);
 }
+
+#[test]
+fn an_open_late_lot_leaves_only_the_first_day_of_the_period() {
+    let (mut s, pump) = pumps(&[(8, 3), (8, 3), (80, 9)]);
+    s.policies[0].combine_days = 0;
+    s.policies[0].lot_sizing_rule = mrp_core::LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(10);
+    let mut b = SnapshotBuilder::default();
+    b.work_order(&pump, 80, 0, 10, Some(10));
+    s.supplies = b.build().supplies;
+    s.supplies[0].mrp_dates = Some(mrp_core::MrpDates {
+        start: day(0),
+        due: day(9),
+    });
+    s.supplies[0].bom_id.clone_from(&s.sources[0].bom_id);
+    let result = plan(&s).unwrap();
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(result.planned_orders[0].quantity, Decimal::from(16));
+}
+
+#[test]
+fn earlier_finishes_keep_material_dates_and_lots() {
+    use super::plant::{Features, plant};
+    for features in ["pslt", "psltvLbfy", "psltvLbfyw"] {
+        let mut changes = 0;
+        for seed in 0..6 {
+            let mut s = super::with_orders(seed, plant(seed, Features(features)));
+            for row in &mut s.supplies {
+                let due = row.fixed_receipt_date.unwrap();
+                row.mrp_dates = Some(mrp_core::MrpDates {
+                    start: row.start_date.unwrap_or(due),
+                    due,
+                });
+            }
+            let before = plan(&s).unwrap();
+            for row in &mut s.supplies {
+                let due = row.fixed_receipt_date.unwrap();
+                if due > day(0) && row.start_date.is_none_or(|start| start < due) {
+                    row.available_date = due.pred_opt();
+                    row.fixed_receipt_date = row.available_date;
+                    changes += 1;
+                }
+            }
+            let after = plan(&s).unwrap();
+            let values = |r: &mrp_core::PlanningResult| {
+                r.planned_orders
+                    .iter()
+                    .map(|o| {
+                        (
+                            o.node.clone(),
+                            o.quantity,
+                            o.item_source_id.clone(),
+                            o.mrp_start_date,
+                            o.mrp_due_date,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(values(&before), values(&after), "{features} seed {seed}");
+        }
+        assert!(changes > 0);
+    }
+}

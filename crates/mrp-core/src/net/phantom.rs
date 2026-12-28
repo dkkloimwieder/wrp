@@ -373,11 +373,21 @@ mod tests {
         let free = f.b.free_stock(&f.bolt, 2);
         let mut snapshot = with_phantoms(f.b, &[&f.kit]);
         snapshot.demands[1].priority = -1;
+        snapshot.demands[0].durable_key = "sale:01".into();
+        snapshot.demands[1].durable_key = "sale:02".into();
         let result = net(&snapshot)?;
         assert_eq!(result.requirements[1].demand, direct);
         assert_eq!(result.requirements[2].demand, sale);
         assert_eq!(result.peggings[0].requirement_id, result.requirements[1].id);
         assert_eq!(result.peggings[0].supply, free);
+        snapshot.demands[1].durable_key = "sale:00".into();
+        let reversed = net(&snapshot)?;
+        assert_eq!(reversed.requirements[1].demand, sale);
+        assert_eq!(
+            reversed.peggings[0].requirement_id,
+            reversed.requirements[1].id
+        );
+        assert_eq!(reversed.peggings[0].supply, free);
         Ok(())
     }
 

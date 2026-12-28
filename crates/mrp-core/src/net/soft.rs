@@ -156,6 +156,9 @@ impl Routes<'_> {
         sources: &[&'a ItemSource],
     ) -> Result<(&'a ItemSource, ScheduledLots), PlanError> {
         let peaks = trigger.period;
+        // A discarded trial can exceed the remaining rows. Only the first
+        // need is common to every trial. Reserve the winner in plan_lots.
+        self.check_split(rows, sources, ReorderTarget::Good(peaks[0].units))?;
         let kind = trigger.trigger_type;
         let mut candidates = Vec::new();
         for &source in sources {
@@ -166,7 +169,6 @@ impl Routes<'_> {
                 })
                 .count();
             let target = peaks[count - 1].units;
-            self.check_split(rows, &[source], ReorderTarget::Good(target))?;
             let route = &self.by_id[&source.id];
             let lots = route.schedule_lots(kind, day, route.split_target(target)?)?;
             let available = latest_available(&lots)?;
