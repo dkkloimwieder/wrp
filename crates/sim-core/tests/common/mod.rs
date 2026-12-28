@@ -710,6 +710,11 @@ impl Planner for Keeper<'_> {
         self.plans.push(Planned {
             at: now,
             input: self.inputs.mrp.take().unwrap(),
+            fixed_jobs: world
+                .jobs()
+                .iter()
+                .map(|(id, job)| (id.durable_key(), (job.release_date, job.receipt_date)))
+                .collect(),
             sched_input: None,
             plan: plan.clone(),
         });
@@ -745,6 +750,7 @@ impl Planner for Keeper<'_> {
 pub struct Planned {
     pub at: SchedTime,
     pub input: PlanningSnapshot,
+    pub fixed_jobs: BTreeMap<String, (NaiveDate, NaiveDate)>,
     sched_input: Option<SchedulingSnapshot>,
     pub plan: NewPlan,
 }

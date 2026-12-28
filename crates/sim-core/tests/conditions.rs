@@ -667,7 +667,21 @@ fn real_orders(plan: &Planned) -> BTreeMap<&str, String> {
     let rows = rows.filter(|row| row.start_date.is_some());
     rows.map(|row| {
         let values = (&row.node, row.remaining_qty, row.start_qty);
-        let dates = (row.mrp_dates, &row.item_source_id);
+        // The schedule can replace the start in the snapshot. Check the
+        // immutable release and receipt on the job itself.
+        let start = if row.supply_type == mrp_core::SupplyType::WorkOrder {
+            let (release, receipt) = plan.fixed_jobs[&row.durable_key];
+            assert_eq!(row.fixed_receipt_date, Some(receipt));
+            Some(release)
+        } else {
+            row.start_date
+        };
+        let dates = (
+            start,
+            row.fixed_receipt_date,
+            row.mrp_dates,
+            &row.item_source_id,
+        );
         (row.durable_key.as_str(), format!("{values:?} {dates:?}"))
     })
     .collect()

@@ -685,10 +685,8 @@ fn row_19_an_order_waits_for_its_other_late_parts() {
     let events = losing(&[(&chain.motor, 1, 0, 2)], &late);
     let run = chain.run(&events, true, 7);
     let lost = run.log.scrapped[0].0;
-    let (start, _) = taken(&run, &chain.seal)
-        .into_iter()
-        .find(|row| row.1 == units(98))
-        .unwrap();
+    let (start, seals) = taken(&run, &chain.seal)[0];
+    assert_eq!(seals, units(98));
     let arrived = run.log.arrived.iter().find(|row| row.3 == chain.seal);
     assert_eq!(start.max(lost), start);
     assert!(start >= arrived.unwrap().2);
