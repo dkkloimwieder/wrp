@@ -823,3 +823,39 @@ async fn step_19_an_early_start_uses_the_open_shift_before_the_slot(pool: PgPool
     assert_eq!((loads[0].load_date, loads[0].existing_s), (date(3), 7200));
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn booked_station_hours(pool: PgPool) -> TestResult {
+    let mut spec = PlantSpec::new("split shifts", 8);
+    spec.shift = (8, 12);
+    spec.station("A", "main");
+    spec.make("pump", "main", 1, &[("A", 8)], &[]);
+    spec.sale("pump", 1, 4);
+    let mut shop = Shop::new(&pool, &spec).await?;
+    publish_job(&mut shop, &pool).await?;
+    // Add B after publication so the two mornings are booked on A.
+    sqlx::raw_sql("INSERT INTO shift_calendar (id,code,name) VALUES (gen_random_uuid(),'B','B');
+        INSERT INTO shift_calendar_window (id,shift_calendar_id,weekday,start_time,end_time)
+        SELECT gen_random_uuid(),id,d,'12:00','16:00' FROM shift_calendar,generate_series(0,6) d WHERE code='B';
+        INSERT INTO sched_resource_group (id,site_location_id,work_center_id,code,name)
+        SELECT gen_random_uuid(),site_location_id,work_center_id,'pair','pair' FROM sched_resource;
+        INSERT INTO sched_resource (id,site_location_id,code,name,shift_calendar_id,resource_type)
+        SELECT gen_random_uuid(),g.site_location_id,'B','B',c.id,'other'
+        FROM sched_resource_group g CROSS JOIN shift_calendar c WHERE c.code='B';
+        INSERT INTO sched_resource_group_member
+        SELECT g.id,r.id,g.site_location_id FROM sched_resource_group g CROSS JOIN sched_resource r")
+        .execute(&pool).await?;
+    let (job,line,start):(Uuid,i32,Time)=sqlx::query_as(
+        "SELECT w.work_order_id,w.line_number,s.scheduled_start_at FROM work_order_operation w CROSS JOIN sched_operation_schedule s")
+        .fetch_one(&pool).await?;
+    assert_eq!(start, at(start.date_naive()) + TimeDelta::hours(8));
+    shop.start(job, line, start).await?;
+    let mut options = shop
+        .mrp_options(start.date_naive(), wamn_mrp::RunType::Authoritative)
+        .extract;
+    options.snapshot_at = start + TimeDelta::hours(8);
+    let input = wamn_mrp::extract(&pool, &options).await?.snapshot;
+    let loads = mrp_core::plan(&input)?.capacity_loads;
+    assert_eq!(loads.iter().map(|row| row.existing_s).sum::<i64>(), 14400);
+    Ok(())
+}
