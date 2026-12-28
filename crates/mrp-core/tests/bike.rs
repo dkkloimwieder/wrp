@@ -1,0 +1,88 @@
+//! Small MRP steps of the owner, each one with a table calculated by hand.
+//!
+//! A row has the units, the start or order day and the due day. Every day is a working day.
+
+use mrp_core::{
+    PlanningResult, PlanningSnapshot, PoolNodeKey,
+    fixture::{SnapshotBuilder, day},
+    plan,
+};
+use rust_decimal::Decimal;
+
+const NAMES: [&str; 4] = ["bike", "wheel", "frame", "spoke"];
+type Nodes = [PoolNodeKey; 4];
+
+/// A bike has 2 wheels and 1 frame, and a wheel has 3 spokes. There is no stock and no order.
+fn shop() -> (SnapshotBuilder, Nodes) {
+    let mut b = SnapshotBuilder::default();
+    let nodes = NAMES.map(|name| b.item(name));
+    let [bike, wheel, frame, spoke] = &nodes;
+    let parts = b.bom(bike);
+    b.component(&parts, wheel, 2);
+    b.component(&parts, frame, 1);
+    b.make(bike, &parts, 1);
+    let parts = b.bom(wheel);
+    b.component(&parts, spoke, 3);
+    b.make(wheel, &parts, 1);
+    b.buy(frame, 3);
+    b.buy(spoke, 2);
+    (b, nodes)
+}
+
+/// The shop with a sale of 4 bikes on day 10.
+fn base() -> (SnapshotBuilder, Nodes) {
+    let (mut b, nodes) = shop();
+    b.sale(&nodes[0], 4, 10);
+    (b, nodes)
+}
+
+fn offset(date: chrono::NaiveDate) -> i64 {
+    (date - day(0)).num_days()
+}
+
+/// Compares all planned orders with the rows of the table.
+#[track_caller]
+fn check(
+    s: &PlanningSnapshot,
+    nodes: &Nodes,
+    expected: &[(&str, i64, i64, i64)],
+) -> PlanningResult {
+    let result = plan(s).unwrap();
+    let mut rows = Vec::new();
+    for (node, name) in nodes.iter().zip(NAMES) {
+        let orders = result.planned_orders_for_node(node);
+        let mut orders: Vec<_> = orders
+            .map(|o| {
+                (
+                    name,
+                    o.quantity,
+                    offset(o.release_date),
+                    offset(o.receipt_date),
+                )
+            })
+            .collect();
+        orders.sort_by_key(|row| row.3);
+        rows.extend(orders);
+    }
+    for (name, units, start, due) in &rows {
+        println!("{name} {units} ({start}>{due})");
+    }
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|&(name, units, start, due)| (name, Decimal::from(units), start, due))
+        .collect();
+    assert_eq!(rows, expected);
+    result
+}
+
+#[test]
+fn step_01_four_bikes_on_day_10() {
+    let (b, nodes) = base();
+    let rows = [
+        ("bike", 4, 9, 10),
+        ("wheel", 8, 8, 9),
+        ("frame", 4, 6, 9),
+        ("spoke", 24, 6, 8),
+    ];
+    check(&b.build(), &nodes, &rows);
+}
