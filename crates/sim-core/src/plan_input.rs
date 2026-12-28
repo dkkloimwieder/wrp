@@ -912,4 +912,32 @@ mod tests {
             BTreeMap::from([(date(0), 3600), (date(1), 7200)])
         );
     }
+
+    #[test]
+    fn step_19_an_early_start_uses_the_open_shift_before_the_slot() {
+        use sched_core::{ResourceSelector, RunDuration, fixture::operation};
+        let hour = |h: i64| SchedTime(h * 3600);
+        let station = sched_core::ExtKey("machine".into());
+        let step = operation(
+            "pump",
+            1,
+            ResourceSelector::Specific(station.clone()),
+            RunDuration::FixedSeconds(14400),
+        );
+        let shift = TimeInterval {
+            start_at: hour(6),
+            end_at: hour(16),
+        };
+        let work = crate::stations::begin(&station, &[shift], &step, 14400, hour(7)).unwrap();
+        assert_eq!(work.start_at, hour(7));
+        let op = JobOperation {
+            scheduled: BTreeMap::from([(date(0), 14400)]),
+            scheduled_start_at: Some(hour(8)),
+            scheduled_end_at: Some(hour(12)),
+            status: OperationStatus::Running(work),
+            ..JobOperation::default()
+        };
+        let days = scheduled_days(&clock(3, &[]), &op, hour(9), 7200).unwrap();
+        assert_eq!(days, BTreeMap::from([(date(0), 7200)]));
+    }
 }

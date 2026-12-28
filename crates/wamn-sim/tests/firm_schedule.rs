@@ -761,24 +761,65 @@ async fn a_late_start_keeps_the_hours_outside_the_slot_today(pool: PgPool) -> Te
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn step_19_closed_hours_do_not_finish_wheels(pool: PgPool) -> TestResult {
+    check_wheel_start(&pool, 8).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn step_19_a_start_on_the_second_day_leaves_four_hours(pool: PgPool) -> TestResult {
+    check_wheel_start(&pool, 9).await
+}
+
+async fn check_wheel_start(pool: &PgPool, day: u32) -> TestResult {
     let spec = sim_core::fixture::plant::twelve_wheels();
-    let shop = Shop::new(&pool, &spec).await?;
+    let shop = Shop::new(pool, &spec).await?;
     shop.run_commands(date(8)).await?;
     let firm: Uuid = sqlx::query_scalar("SELECT id FROM mrp_firm_planned_order")
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await?;
-    wamn_mrp::convert_firm_planned_order(&pool, firm).await?;
+    wamn_mrp::convert_firm_planned_order(pool, firm).await?;
+    let (job, line, start, end): (Uuid, i32, Time, Time) = sqlx::query_as(
+        "SELECT w.work_order_id, w.line_number, s.scheduled_start_at, s.scheduled_end_at
+         FROM work_order_operation w CROSS JOIN sched_operation_schedule s",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(start, at(date(8)) + TimeDelta::hours(8));
+    assert_eq!(end, at(date(9)) + TimeDelta::hours(12));
+    shop.start(job, line, at(date(day)) + TimeDelta::hours(8))
+        .await?;
+    let options = shop.mrp_options(date(day + 1), wamn_mrp::RunType::Authoritative);
+    let input = wamn_mrp::extract(pool, &options.extract).await?.snapshot;
+    sim_core::fixture::plant::check_open_job(&input)?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn step_19_an_early_start_uses_the_open_shift_before_the_slot(pool: PgPool) -> TestResult {
+    let mut spec = sim_core::fixture::plant::short_job();
+    spec.shift = (8, 16);
+    let mut shop = Shop::new(&pool, &spec).await?;
+    publish_job(&mut shop, &pool).await?;
     let (job, line, start, end): (Uuid, i32, Time, Time) = sqlx::query_as(
         "SELECT w.work_order_id, w.line_number, s.scheduled_start_at, s.scheduled_end_at
          FROM work_order_operation w CROSS JOIN sched_operation_schedule s",
     )
     .fetch_one(&pool)
     .await?;
-    assert_eq!(start, at(date(8)) + TimeDelta::hours(8));
-    assert_eq!(end, at(date(9)) + TimeDelta::hours(12));
-    shop.start(job, line, start).await?;
-    let options = shop.mrp_options(date(9), wamn_mrp::RunType::Authoritative);
-    let input = wamn_mrp::extract(&pool, &options.extract).await?.snapshot;
-    sim_core::fixture::plant::check_open_job(&input)?;
+    let midnight = at(date(3));
+    assert_eq!(start, midnight + TimeDelta::hours(8));
+    assert_eq!(end, midnight + TimeDelta::hours(12));
+    sqlx::query("UPDATE shift_calendar_window SET start_time='06:00'")
+        .execute(&pool)
+        .await?;
+    shop.start(job, line, midnight + TimeDelta::hours(7))
+        .await?;
+    let mut options = shop
+        .mrp_options(date(3), wamn_mrp::RunType::Authoritative)
+        .extract;
+    options.snapshot_at = midnight + TimeDelta::hours(9);
+    let input = wamn_mrp::extract(&pool, &options).await?.snapshot;
+    let loads = mrp_core::plan(&input)?.capacity_loads;
+    assert_eq!(loads.len(), 1);
+    assert_eq!((loads[0].load_date, loads[0].existing_s), (date(3), 7200));
     Ok(())
 }

@@ -1141,8 +1141,8 @@ work with a first slot. Later jobs remain a preview.
 
 For firm and open jobs, read the slots of the last published schedule.
 Use the first start, the last finish and the hours on each booked day.
-Count only booked hours between the actual start and the snapshot as work done.
-Count overlapping bookings for one operation once.
+Count open shift hours of the work center from the actual start to the snapshot, even outside the slot.
+Count overlapping shifts once. Without an active calendar, no shift hours count.
 Keep open work in the remaining slot. Book the remaining open hours today if they no longer fit in the slot.
 An open job with a past slot finishes no earlier than today.
 Supply arrives at the finish. Apply goods processing before use.

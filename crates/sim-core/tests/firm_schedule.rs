@@ -618,7 +618,8 @@ fn step_19_closed_hours_do_not_finish_wheels() {
     let policy = &mut plant.settings.policies[0];
     policy.replan_days = 1;
     policy.schedule_days = Some(1);
-    policy.release_days = Some(7);
+    // Release on day 8 so the job cannot run before the shift under test.
+    policy.release_days = Some(1);
     let log = follow_change(&plant, &spec.sale_names(), Change::None).unwrap();
     let input = &log.inputs[9];
     assert_eq!(input.supplies[0].start_date, Some(date(8)));

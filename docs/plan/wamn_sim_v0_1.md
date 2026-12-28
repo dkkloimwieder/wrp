@@ -688,7 +688,7 @@ If the current schedule does not know a sale on its need date, the sale takes on
 | Sales | Known from the start of the run. With `sales_known_days` N, known from N days before the need date. |
 | Item settings of the policy | They replace the stored values. The factory uses the real yield and the real part use of the random events. |
 | Shipped sale | Stays in the input as a fulfilled quantity, so it still consumes its forecast |
-| Running operation | Known end. MRP counts only booked open hours as work done. The scheduler gets the station closed until then. |
+| Running operation | Known end. MRP counts open shift hours from the actual start to the snapshot, even outside the slot. The scheduler gets the station closed until then. |
 | Later operation of a started job | Starts no earlier than the end of the previous one plus move, wait and queue time |
 | Parts of a job | Parts already taken are no longer a need. The other parts need their real quantity. |
 | Finish of an open job | With `released_work_dates` `planned`, its planned receipt. With `schedule`, the end of its last operation in the last schedule. Until the job has an end, its supply keeps the MRP due date. |

@@ -68,6 +68,9 @@ pub(super) async fn load(
     >(concat!(
         include_str!("capacity_steps.sql"),
         include_str!("operation_progress.sql"),
+        include_str!("published_slots.sql"),
+        include_str!("capacity_stations.sql"),
+        include_str!("shift_intervals.sql"),
         include_str!("published.sql")
     ))
     .bind(timezone)
