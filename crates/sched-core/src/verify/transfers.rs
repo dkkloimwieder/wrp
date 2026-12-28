@@ -105,8 +105,9 @@ pub(super) fn check_first_trips(
     };
     let horizon = snapshot.config.horizon_end_at;
     for transfer in transfers.values() {
-        if transfer.row.dispatch_at.is_some()
-            && replay.contested.contains(&transfer.row.transfer_ref)
+        if replay
+            .consumers
+            .contains(&crate::NodeKey::Transfer(transfer.row.transfer_ref.clone()))
         {
             continue;
         }

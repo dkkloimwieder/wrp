@@ -96,10 +96,9 @@ into UTC [start_at, end_at) intervals      SchedError>
      Compare only resources that can start while the parts are usable.
      A scheduled job or transfer adds units at its end plus goods processing, even without an original receipt date.
 
-     At each start or dispatch, leave enough units through the horizon for placed work and more urgent waiting work.
-     Count waiting work from the later of its MRP need date and the first day its other parts and earlier work allow.
-     Try a short job again when a maker gets a place. If no job can start, try in priority order without waiting needs.
-     Return to normal priority after placing a maker. Only a full retry without progress ends the search.
+     Take ready work in priority order. Start when parts are available and placed work keeps its units.
+     A job short of parts waits without reserving stock. Placing a maker or transfer returns its waiting jobs to the queue.
+     Verify shared balances and hard links without searching for an earlier start.
      Report `material_unavailable` with the item and missing units. A wait for shared material gives `material_delayed`.
 
      For sales, use the units left after scheduled work. A sale waits for all its units.

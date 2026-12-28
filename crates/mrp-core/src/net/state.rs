@@ -172,8 +172,7 @@ pub(super) struct SupplyBalance<'a> {
     pub(super) remaining_qty: Decimal,
     /// Date from which the supply covers needs. On-hand inventory has no date.
     ///
-    /// An order that comes later than planned keeps its place, so MRP plans no
-    /// second order for its need.
+    /// Material date for assignment. The balance uses the expected date.
     pub(super) netting_date: Option<NaiveDate>,
     /// Date on which a receipt is really expected, if it is not the netting date.
     pub(super) later_date: Option<NaiveDate>,

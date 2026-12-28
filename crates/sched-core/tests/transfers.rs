@@ -955,7 +955,7 @@ fn shared_trip(day: i64) -> SchedulingSnapshot {
     let id = shop.ship("trip");
     let mut s = shop.b.build();
     let mut p = sched_core::shared::Pool::new("part");
-    p.need(id.into(), 1.into(), SchedTime(0));
+    p.need(id.into(), 1.into());
     p.receipt("buy", 1.into(), SchedTime(at(day, 0)), None);
     s.pools.push(p);
     s
@@ -967,24 +967,6 @@ fn shared_no_fit() -> Result<(), SchedError> {
     assert_eq!(r.transfers[0].status_reason, Some(NoFitInHorizon));
     verify_schedule(&s, &r)
 }
-#[test]
-fn shared_idle() -> Result<(), SchedError> {
-    let mut s = shared_trip(10);
-    let r = schedule(&s)?;
-    s.pools[0].receipt("stock", 1.into(), SchedTime(0), None);
-    assert!(verify_schedule(&s, &r).is_err());
-    Ok(())
-}
-#[test]
-fn shared_false_shortage() -> Result<(), SchedError> {
-    let mut s = shared_trip(10);
-    s.pools[0].receipts.clear();
-    let r = schedule(&s)?;
-    s.pools[0].receipt("stock", 1.into(), SchedTime(0), None);
-    assert!(verify_schedule(&s, &r).is_err());
-    Ok(())
-}
-
 #[test]
 fn shared_random_plants() -> Result<(), SchedError> {
     use proptest::{
@@ -1039,14 +1021,14 @@ fn shared_random_plants() -> Result<(), SchedError> {
                 SchedTime(at(rng.random_range(1..4), 0)),
                 Some(SchedTime(at(rng.random_range(6..12), 0))),
             );
-            raw.need(jobs[i].clone().into(), qty, SchedTime(0));
+            raw.need(jobs[i].clone().into(), qty);
             part.output(jobs[i].clone().into(), 1.into(), None);
-            moved.need(jobs[i + 2].clone().into(), 1.into(), SchedTime(0));
+            moved.need(jobs[i + 2].clone().into(), 1.into());
             kit.output(jobs[i + 2].clone().into(), 1.into(), None);
-            kit.need(jobs[i + 4].clone().into(), 1.into(), SchedTime(0));
+            kit.need(jobs[i + 4].clone().into(), 1.into());
         }
-        part.need(trip.clone().into(), 1.into(), SchedTime(0));
-        part.need(jobs[4].clone().into(), 1.into(), SchedTime(0));
+        part.need(trip.clone().into(), 1.into());
+        part.need(jobs[4].clone().into(), 1.into());
         moved.output(trip.into(), 1.into(), None);
         moved.receipt(
             "buy",
@@ -1090,11 +1072,11 @@ fn shared_random_plants() -> Result<(), SchedError> {
         }
         claims.receipt("later", units.into(), SchedTime(at(9, 0)), None);
         for id in [urgent, later] {
-            claims.need(id.into(), units.into(), SchedTime(0));
+            claims.need(id.into(), units.into());
         }
         let mut extra = Pool::new("extra");
         extra.output(jobs[1].clone().into(), 1.into(), None);
-        extra.need(jobs[4].clone().into(), 1.into(), SchedTime(0));
+        extra.need(jobs[4].clone().into(), 1.into());
         s.pools = vec![raw, part, moved, kit, claims, extra];
         let covered = s.pools.iter().all(|p| {
             let stock: Decimal = p
@@ -1120,7 +1102,7 @@ fn shared_random_plants() -> Result<(), SchedError> {
                 .find(|t| t.transfer_ref == TransferRef::PlannedOrder(ExtKey("wait".into())))
                 .unwrap()
                 .dispatch_at,
-            Some(SchedTime(at(9, 0))),
+            Some(SchedTime(at(2, 0))),
             "seed {seed}"
         );
         s.orders.reverse();
@@ -1138,23 +1120,6 @@ fn shared_random_plants() -> Result<(), SchedError> {
 }
 
 #[test]
-fn a_later_pick_can_move_a_trip_back_inside_the_horizon() -> Result<(), SchedError> {
-    let mut shop = Shop::new();
-    shop.b.finite(PriorityPolicy::DueDate);
-    let trip = shop.ship("trip");
-    let job = shop.make("maker", "west", 1);
-    let mut s = shop.b.build();
-    let mut pool = sched_core::shared::Pool::new("part");
-    pool.need(trip.into(), 1.into(), SchedTime(0));
-    pool.receipt("buy", 1.into(), SchedTime(at(13, 0)), None);
-    pool.output(op_key(&job, "work").into(), 1.into(), None);
-    s.pools.push(pool);
-    let r = schedule(&s)?;
-    assert_eq!(r.transfers[0].dispatch_at, Some(SchedTime(at(2, 0))));
-    verify_schedule(&s, &r)
-}
-
-#[test]
 fn processing_can_end_past_the_horizon() -> Result<(), SchedError> {
     let mut shop = Shop::new();
     shop.b.finite(PriorityPolicy::DueDate);
@@ -1166,7 +1131,7 @@ fn processing_can_end_past_the_horizon() -> Result<(), SchedError> {
         calendar.intervals[0].end_at = s.config.horizon_end_at;
     }
     let mut pool = sched_core::shared::Pool::new("part");
-    pool.need(trip.into(), 1.into(), SchedTime(0));
+    pool.need(trip.into(), 1.into());
     pool.output(
         op_key(&job, "work").into(),
         1.into(),
@@ -1179,7 +1144,7 @@ fn processing_can_end_past_the_horizon() -> Result<(), SchedError> {
 }
 
 #[test]
-fn transfer_waits_for_claim() -> Result<(), SchedError> {
+fn ready_transfer_takes_stock_before_blocked_transfer() -> Result<(), SchedError> {
     let mut shop = Shop::new();
     shop.b.finite(PriorityPolicy::DueDate);
     let a = shop.ship("a");
@@ -1189,14 +1154,14 @@ fn transfer_waits_for_claim() -> Result<(), SchedError> {
     let mut s = shop.b.build();
     let mut p = sched_core::shared::Pool::new("x");
     for trip in [a, b] {
-        p.need(trip.into(), 4.into(), SchedTime(0));
+        p.need(trip.into(), 4.into());
     }
     for day in [1, 10] {
         p.receipt("buy", 4.into(), SchedTime(at(day, 0)), None);
     }
     s.pools.push(p);
     let r = schedule(&s)?;
-    assert_eq!(r.transfers[1].dispatch_at, Some(SchedTime(at(10, 0))));
+    assert_eq!(r.transfers[1].dispatch_at, Some(SchedTime(at(2, 0))));
     verify_schedule(&s, &r)
 }
 
@@ -1209,7 +1174,7 @@ fn many_dispatches() -> Result<(), SchedError> {
     for i in 0..5000 {
         let trip = shop.ship(&format!("trip{i:04}"));
         let time = SchedTime(at(2, 0) + i);
-        p.need(trip.into(), 1.into(), time);
+        p.need(trip.into(), 1.into());
         p.receipt("buy", 1.into(), time, None);
     }
     let mut s = shop.b.build();

@@ -314,6 +314,7 @@ Send `"material_scope":"order"` to wait for all parts.
 
 Finite scheduling shares free stock and receipts by item, site and demand pool.
 A job can use safety stock. Only hard allocations reserve units.
+Ready jobs take parts in priority order while protecting placed work. A job short of parts waits without reserving stock until a maker or transfer gets a place.
 A shortage message names the item and the missing units.
 Use `wamn-mrp set-supply-links fixed` to keep every MRP assignment.
 Use `shared` to restore the default. The same setting is available as `supply_links`

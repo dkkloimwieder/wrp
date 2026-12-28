@@ -294,7 +294,7 @@ pub(super) async fn load(
             if let Some(k) = nodes.consumer(consumer.clone())
                 && !qty.is_zero()
             {
-                nodes.need(&mut pool, k, qty, time(&p.node, r.need_date).0);
+                nodes.need(&mut pool, k, qty);
             }
             for peg in p.hard.iter().filter(|peg| peg.requirement_id == r.id) {
                 rows.push(MaterialRow {
@@ -347,10 +347,8 @@ pub(super) async fn load(
                     row.try_get::<Option<Uuid>, _>("operation")?.map(key),
                 )
             };
-            if let Some(k) = nodes.consumer(consumer)
-                && let Some(d) = day
-            {
-                nodes.need(pool, k, qty, time(&n, d).0);
+            if let Some(k) = nodes.consumer(consumer) {
+                nodes.need(pool, k, qty);
             }
         } else {
             let s = if transfer {

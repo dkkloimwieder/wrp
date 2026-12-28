@@ -136,7 +136,7 @@ pub(super) fn eject(
         .map(|t| (t.transfer_ref.clone().into(), &t.durable_key))
         .collect();
     for pool in &mut snapshot.pools {
-        pool.needs.retain(|(key, _, _)| !names.contains_key(key));
+        pool.needs.retain(|(key, _)| !names.contains_key(key));
         pool.outputs.retain(|(key, _, _)| !names.contains_key(key));
     }
     for transfer in &ejected {

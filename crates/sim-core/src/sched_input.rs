@@ -501,17 +501,13 @@ impl SchedInput<'_, '_> {
         s: &mut SchedulingSnapshot,
         context: &MaterialContext<'_>,
     ) -> Result<(), SimError> {
-        use crate::ids::{NeedKey, PegSupply};
+        use crate::ids::PegSupply;
         use crate::pegs::{consumer_of, supply_of};
         use sched_core::shared::{Nodes, Pool};
         let nodes = Nodes::new(s, context);
         let mut pools = BTreeMap::new();
-        let mut dates = BTreeMap::new();
         for p in mrp_core::shared::pools(self.input.snapshot())? {
             let mut pool = Pool::new(&p.node.item_id.0);
-            for (r, _) in p.needs {
-                dates.insert(r.demand, r.need_date);
-            }
             for row in p.supplies {
                 match PegSupply::from_ref(&row.source) {
                     Some(PegSupply::Stock) => {
@@ -576,24 +572,10 @@ impl SchedInput<'_, '_> {
             else {
                 continue;
             };
-            let date = match key {
-                NeedKey::PlannedLine(id, r) => self.world.lots()[&id].line(r).map(|l| l.need_date),
-                NeedKey::PlannedTransfer(id, _) => Some(self.world.lots()[&id].release_date),
-                NeedKey::JobLine(id, line) => dates
-                    .get(&mrp_core::DemandRef::WorkOrderOperationLine(
-                        id.line_key(line),
-                    ))
-                    .copied(),
-                NeedKey::Transfer(id, _) => dates
-                    .get(&mrp_core::DemandRef::TransferOrderLine(id.key()))
-                    .copied(),
-                _ => None,
-            }
-            .ok_or_else(|| error::invalid_plan(format!("missing date for {key:?}")))?;
             let pool = pools
                 .entry(need.node().clone())
                 .or_insert_with(|| Pool::new(&need.node().item_id.0));
-            nodes.need(pool, c, need.open(), self.midnight(date)?);
+            nodes.need(pool, c, need.open());
         }
         s.pools = pools
             .into_values()

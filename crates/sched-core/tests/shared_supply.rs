@@ -50,13 +50,13 @@ fn pair(day: i64, links: SupplyLinks, hard: bool) -> SchedulingSnapshot {
         rows.push(link(0, Supply::Inventory, None));
     } else {
         pool.receipt("stock", 4.into(), SchedTime(0), None);
-        pool.need(node("J0000"), 4.into(), SchedTime(1));
+        pool.need(node("J0000"), 4.into());
     }
     if links.fixed(false) {
         rows.push(link(1, Supply::External, Some(SchedTime(10))));
     } else {
         pool.receipt("purchase", 4.into(), SchedTime(10), None);
-        pool.need(node("J0001"), 4.into(), SchedTime(1));
+        pool.need(node("J0001"), 4.into());
         s.pools.push(pool);
     }
     resolve(
@@ -150,11 +150,7 @@ fn g_random() -> Result<(), SchedError> {
             let mut p = Pool::new(item);
             for i in 0..s.orders.len() {
                 let qty = rng.random_range(1_i32..10).into();
-                p.need(
-                    node(&format!("J{i:04}")),
-                    qty,
-                    SchedTime(rng.random_range(0..30)),
-                );
+                p.need(node(&format!("J{i:04}")), qty);
                 p.receipt("purchase", qty, SchedTime(rng.random_range(0..30)), None);
             }
             s.pools.push(p);
@@ -184,7 +180,7 @@ fn speed() -> Result<(), SchedError> {
         let mut pool = Pool::new("part");
         for j in 0..30 {
             pool.receipt("order", 1.into(), SchedTime(j), None);
-            pool.need(node(&format!("J{:04}", i * 30 + j)), 1.into(), SchedTime(j));
+            pool.need(node(&format!("J{:04}", i * 30 + j)), 1.into());
         }
         s.pools.push(pool);
     }
@@ -207,7 +203,7 @@ fn calendar_misses_expiring_stock() -> Result<(), SchedError> {
 
 #[test]
 fn waiting_for_an_earlier_step() -> Result<(), SchedError> {
-    for (finish, second) in [(6, 10), (12, 0)] {
+    for finish in [6, 12] {
         let mut s = plant(3);
         s.pools = pair(0, SupplyLinks::Shared, false).pools;
         s.orders[2].earliest_start_at = Some(SchedTime(finish - 1));
@@ -216,21 +212,24 @@ fn waiting_for_an_earlier_step() -> Result<(), SchedError> {
             successor: node("J0000"),
             lag: EdgeLag::WallSeconds(0),
         });
-        assert_eq!(starts(&s)?, [Some(finish), Some(second), Some(finish - 1)]);
+        assert_eq!(
+            starts(&s)?,
+            [Some(finish.max(10)), Some(0), Some(finish - 1)]
+        );
     }
     Ok(())
 }
 
 #[test]
-fn retry_maker() -> Result<(), SchedError> {
+fn maker_wakes_waiting_job() -> Result<(), SchedError> {
     let mut s = plant(3);
     let mut x = Pool::new("x");
-    x.need(node("J0000"), 1.into(), SchedTime(0));
+    x.need(node("J0000"), 1.into());
     x.output(node("J0002"), 1.into(), None);
     let mut y = Pool::new("y");
     y.receipt("stock", 1.into(), SchedTime(0), None);
-    y.need(node("J0001"), 2.into(), SchedTime(0));
-    y.need(node("J0002"), 1.into(), SchedTime(0));
+    y.need(node("J0001"), 2.into());
+    y.need(node("J0002"), 1.into());
     s.pools = vec![x, y];
     assert_eq!(starts(&s)?, [Some(1), None, Some(0)]);
     Ok(())
@@ -252,7 +251,7 @@ fn expiry_machine() -> Result<(), SchedError> {
     let mut s = b.build();
     let mut p = Pool::new("part");
     p.receipt("lot", 1.into(), SchedTime(0), Some(SchedTime(1)));
-    p.need(node("job"), 1.into(), SchedTime(0));
+    p.need(node("job"), 1.into());
     s.pools.push(p);
     assert_eq!(starts(&s)?, [Some(0)]);
     Ok(())
@@ -276,7 +275,7 @@ fn common_start() -> Result<(), SchedError> {
             p.receipt("lot", 1.into(), SchedTime(0), Some(SchedTime(2)));
         }
         p.receipt("order", 1.into(), SchedTime(date), None);
-        p.need(node("J0000"), 1.into(), SchedTime(0));
+        p.need(node("J0000"), 1.into());
         s.pools.push(p);
     }
     assert_eq!(starts(&s)?[1], Some(0));
@@ -289,7 +288,7 @@ fn earlier_material() -> Result<(), SchedError> {
     let mut s = chain();
     let mut p = Pool::new("y");
     p.receipt("order", 1.into(), SchedTime(12), None);
-    p.need(node("J0002"), 1.into(), SchedTime(0));
+    p.need(node("J0002"), 1.into());
     s.pools.push(p);
     assert_eq!(starts(&s)?[1], Some(0));
     Ok(())
@@ -316,19 +315,10 @@ fn order_scope_expiry() -> Result<(), SchedError> {
         s.orders[0].order_ref.clone(),
         Some(step.op_id),
     )) {
-        nodes.need(&mut p, k, 1.into(), SchedTime(0));
+        nodes.need(&mut p, k, 1.into());
     }
     s.pools.push(p);
     assert_eq!(starts(&s)?, [Some(5), None]);
-    Ok(())
-}
-#[test]
-fn false_shortage() -> Result<(), SchedError> {
-    let mut s = pair(0, SupplyLinks::Shared, false);
-    s.pools[0].receipts.clear();
-    let r = schedule(&s)?;
-    s.pools[0].receipt("stock", 8.into(), SchedTime(0), None);
-    assert!(verify_schedule(&s, &r).is_err());
     Ok(())
 }
 #[test]
@@ -351,7 +341,7 @@ fn large_pools() -> Result<(), SchedError> {
         let mut p = Pool::new("part");
         for j in 0..n {
             let t = SchedTime(i64::from(j));
-            p.need(node(&format!("J{j:04}")), 1.into(), t);
+            p.need(node(&format!("J{j:04}")), 1.into());
             if n == 2000 {
                 p.receipt("lot", 1.into(), t, Some(SchedTime(t.0 + 10)));
                 s.orders[usize::try_from(j).unwrap_or_default()].earliest_start_at = Some(t);
@@ -388,8 +378,8 @@ fn order_starts_before_another_job_uses_stock() -> Result<(), SchedError> {
     p.receipt("purchase", 1.into(), SchedTime(5), None);
     let later = NodeKey::Operation(op_key(&s.orders[0].order_ref, "later"));
     p.upfront.insert(later.clone(), node("J0000"));
-    p.need(later, 1.into(), SchedTime(6));
-    p.need(node("J0001"), 1.into(), SchedTime(3));
+    p.need(later, 1.into());
+    p.need(node("J0001"), 1.into());
     s.pools.push(p);
     assert_eq!(starts(&s)?, [Some(0), Some(6), Some(3)]);
     Ok(())
@@ -409,30 +399,18 @@ fn route_past_horizon_has_no_start_to_check() -> Result<(), SchedError> {
 }
 
 #[test]
-fn pending_maker_protects_urgent_stock() -> Result<(), SchedError> {
+fn waiting_for_a_maker_does_not_reserve_stock() -> Result<(), SchedError> {
     let mut s = plant(3);
     let mut x = Pool::new("x");
     x.receipt("stock", 1.into(), SchedTime(0), None);
     for k in ["J0000", "J0001"] {
-        x.need(node(k), 1.into(), SchedTime(0));
+        x.need(node(k), 1.into());
     }
     let mut y = Pool::new("y");
-    y.need(node("J0000"), 1.into(), SchedTime(0));
+    y.need(node("J0000"), 1.into());
     y.output(node("J0002"), 1.into(), None);
     s.pools = vec![x, y];
-    assert_eq!(starts(&s)?, [Some(1), None, Some(0)]);
-    Ok(())
-}
-
-#[test]
-fn late_receipt_waits_for_maker() -> Result<(), SchedError> {
-    let mut s = plant(2);
-    let mut x = Pool::new("x");
-    x.receipt("buy", 1.into(), SchedTime(20000), None);
-    x.need(node("J0000"), 1.into(), SchedTime(0));
-    x.output(node("J0001"), 1.into(), None);
-    s.pools.push(x);
-    assert_eq!(starts(&s)?, [Some(1), Some(0)]);
+    assert_eq!(starts(&s)?, [None, Some(0), Some(0)]);
     Ok(())
 }
 
@@ -442,7 +420,7 @@ fn zero_work_cannot_feed_itself() -> Result<(), SchedError> {
     s.orders[0].operations[0].run_duration = RunDuration::FixedSeconds(0);
     let r = schedule(&s)?;
     let mut x = Pool::new("x");
-    x.need(node("J0000"), 1.into(), SchedTime(0));
+    x.need(node("J0000"), 1.into());
     x.output(node("J0000"), 1.into(), None);
     s.pools.push(x);
     assert!(verify_schedule(&s, &r).is_err());
@@ -456,7 +434,7 @@ fn lead_time_before_material() -> Result<(), SchedError> {
     s.orders[0].operations[0].run_duration = RunDuration::FixedSeconds(5);
     let mut x = Pool::new("x");
     x.receipt("buy", 1.into(), SchedTime(1), None);
-    x.need(node("J0000"), 1.into(), SchedTime(0));
+    x.need(node("J0000"), 1.into());
     s.pools.push(x);
     assert_eq!(
         schedule(&s)?.operations[0].status_reason,
@@ -475,7 +453,7 @@ fn capacity_after_timely_material() -> Result<(), SchedError> {
     s.orders[1].operations[0].requirements = s.orders[0].operations[0].requirements.clone();
     let mut x = Pool::new("x");
     x.receipt("buy", 1.into(), SchedTime(1), None);
-    x.need(node("J0001"), 1.into(), SchedTime(0));
+    x.need(node("J0001"), 1.into());
     s.pools.push(x);
     assert_eq!(
         schedule(&s)?.operations[1].status_reason,
@@ -492,7 +470,7 @@ fn zero_work_cycle_requires_stock() -> Result<(), SchedError> {
     }
     for (a, b) in [("J0000", "J0001"), ("J0001", "J0000")] {
         let mut p = Pool::new(a);
-        p.need(node(a), 1.into(), SchedTime(0));
+        p.need(node(a), 1.into());
         p.output(node(b), 1.into(), None);
         s.pools.push(p);
     }

@@ -1120,7 +1120,7 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
                 s.pools
                     .iter()
                     .flat_map(|p| &p.needs)
-                    .map(|(key, q, t)| (key.clone(), q.normalize(), *t))
+                    .map(|(key, q)| (key.clone(), q.normalize()))
                     .collect::<Vec<_>>()
             };
             let simulated = needs(&schedule);

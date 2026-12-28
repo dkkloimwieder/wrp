@@ -2042,7 +2042,7 @@ async fn shared_kit(pool: PgPool) -> TestResult {
             .pools
             .iter()
             .flat_map(|p| &p.needs)
-            .any(|(k, _, _)| k
+            .any(|(k, _)| k
                 .as_operation()
                 .is_some_and(|o| o.op_id.0 == assembly.to_string()))
     );

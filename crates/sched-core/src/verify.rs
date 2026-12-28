@@ -9,7 +9,7 @@
 //!    For each transfer, check status, planned dispatch, open days, transit,
 //!    `late_s` and reason.
 //! 4. Check precedence and material. Check the first possible trip
-//!    when no other transfer can claim the stock. Check group availability and durations.
+//!    for transfers outside shared supply. Check group availability and durations.
 //! 5. Check sparse load rows and the full multiset of exceptions.
 //!
 //! The verifier does not recompute latest finishes. Each latest finish
@@ -47,7 +47,7 @@ use transfers::Transfers;
 /// by type, order, operation, transfer, target, timestamp and count. Ignore
 /// reason text. Compute the exact arrival and `late_s` of each transfer from
 /// its reported dispatch.
-/// Check the first dispatch only when waiting claims cannot change it.
+/// Check the first dispatch only outside shared supply.
 /// Do not search for placements of operations or infer selection order, waiting, latest
 /// finishes, the exact value of an operation's `late_s` or root causes.
 ///
@@ -112,7 +112,7 @@ pub(crate) fn verify_schedule(
         if config.material_mode == MaterialConstraintMode::On {
             if !op.blocked_by(ExceptionType::MaterialUnavailable)
                 || !replay
-                    .short
+                    .consumers
                     .contains(&NodeKey::Operation(op.row.op_key.clone()))
             {
                 op.check_material()?;
@@ -124,13 +124,10 @@ pub(crate) fn verify_schedule(
             )));
         }
     }
-    for (id, transfer) in &mut transfers {
-        if let Some(t) = replay.dispatch.get(*id) {
-            transfer.wait_for(Some(*t));
-        }
+    for (id, transfer) in &transfers {
         if shared
             && transfer.blocked_by(ExceptionType::MaterialUnavailable)
-            && replay.short.contains(&NodeKey::Transfer((*id).clone()))
+            && replay.consumers.contains(&NodeKey::Transfer((*id).clone()))
         {
             continue;
         }
