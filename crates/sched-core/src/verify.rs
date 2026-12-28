@@ -1084,6 +1084,7 @@ mod tests {
         snapshot.resources[0].efficiency_factor = Decimal::new(5, 1);
         let result = SchedulingResult {
             placement_order: Vec::new(),
+            sale_times: Vec::new(),
             operations: vec![
                 scheduled(&cut, 0, 9, 2, 5),
                 scheduled(&mark, 12, 12, 0, 0),
@@ -1140,6 +1141,7 @@ mod tests {
         let run = booking(&key, &LoadTarget::Resource(id), BookingPhase::Run, 0, 1);
         let result = SchedulingResult {
             placement_order: Vec::new(),
+            sale_times: Vec::new(),
             operations: vec![scheduled(&key, 0, 1, 0, 1)],
             transfers: vec![],
             bookings: vec![run.clone(), run],
@@ -1201,6 +1203,7 @@ mod tests {
         };
         let result = SchedulingResult {
             placement_order: Vec::new(),
+            sale_times: Vec::new(),
             operations: vec![scheduled(&key, 0, 6, 0, 6)],
             transfers: vec![],
             bookings: vec![booking(&key, &target, BookingPhase::Run, 0, 6)],
@@ -1488,6 +1491,7 @@ mod tests {
         // [2,3) is closed, but the run skips the open second [3,4).
         let result = SchedulingResult {
             placement_order: Vec::new(),
+            sale_times: Vec::new(),
             operations: vec![scheduled(&key, 0, 5, 2, 1)],
             transfers: vec![],
             bookings: vec![
@@ -1557,6 +1561,7 @@ mod tests {
         let target = LoadTarget::Resource(s.resources[0].id.clone());
         let result = SchedulingResult {
             placement_order: Vec::new(),
+            sale_times: Vec::new(),
             operations: vec![scheduled(&key, start, end, 0, seconds)],
             transfers: vec![],
             bookings: if seconds == 0 {

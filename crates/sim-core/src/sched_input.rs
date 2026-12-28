@@ -547,6 +547,20 @@ impl SchedInput<'_, '_> {
             }
             pools.insert(p.node, pool);
         }
+        for (line, sale) in self.world.sales().iter().enumerate() {
+            let order = &sale.order;
+            if sale.shipped_at.is_some() || order.quantity.is_zero() {
+                continue;
+            }
+            let at = self.midnight(order.need_date)?;
+            if at <= s.config.horizon_end_at {
+                pools
+                    .entry(order.node.clone())
+                    .or_insert_with(|| Pool::new(&order.node.item_id.0))
+                    .sales
+                    .push((at, line, 0, order.quantity));
+            }
+        }
         for (id, lot) in self.world.lots() {
             let pool = pools
                 .entry((*lot.node).clone())
@@ -579,7 +593,7 @@ impl SchedInput<'_, '_> {
         }
         s.pools = pools
             .into_values()
-            .filter(|p| !p.needs.is_empty())
+            .filter(|p| !p.needs.is_empty() || !p.sales.is_empty())
             .collect();
         Ok(())
     }

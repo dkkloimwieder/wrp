@@ -144,6 +144,7 @@ pub(crate) fn report(
 ) -> Result<SchedulingResult, SchedError> {
     let mut result = SchedulingResult {
         placement_order: Vec::new(),
+        sale_times: Vec::new(),
         operations: Vec::with_capacity(view.operations.len()),
         transfers: Vec::with_capacity(view.transfers.len()),
         bookings: Vec::new(),
@@ -1814,6 +1815,7 @@ mod tests {
         s.orders[0].earliest_start_at = Some(SchedTime(3));
         let expected = |t| SchedulingResult {
             placement_order: Vec::new(),
+            sale_times: Vec::new(),
             operations: vec![ScheduledOperation {
                 op_key: op_key(&order, "check"),
                 scheduled_start_at: Some(SchedTime(t)),

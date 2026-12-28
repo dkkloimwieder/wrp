@@ -481,3 +481,46 @@ fn zero_work_cycle_requires_stock() -> Result<(), SchedError> {
     assert!(verify_schedule(&s, &r).is_err());
     Ok(())
 }
+
+fn sale_and_job(
+    due: i64,
+    need: i64,
+    arrival: i64,
+    qty: i32,
+) -> Result<SchedulingResult, SchedError> {
+    let mut s = plant(1);
+    s.orders[0].due_at = SchedTime(due);
+    let mut pool = Pool::new("shaft");
+    pool.receipt("stock", 4.into(), SchedTime(1), None);
+    pool.receipt("purchase", qty.into(), SchedTime(arrival), None);
+    pool.sales.push((SchedTime(need), 0, 0, qty.into()));
+    pool.need(node("J0000"), 4.into());
+    s.pools.push(pool);
+    let r = schedule(&s)?;
+    verify_schedule(&s, &r)?;
+    Ok(r)
+}
+
+#[test]
+fn sale_a_before_job() -> Result<(), SchedError> {
+    let r = sale_and_job(12, 3, 10, 4)?;
+    assert_eq!(r.operations[0].scheduled_start_at, Some(SchedTime(10)));
+    assert_eq!(r.sale_times, [(0, 0, SchedTime(3))]);
+    Ok(())
+}
+
+#[test]
+fn sale_b_after_job() -> Result<(), SchedError> {
+    let r = sale_and_job(2, 3, 10, 4)?;
+    assert_eq!(r.operations[0].scheduled_start_at, Some(SchedTime(1)));
+    assert_eq!(r.sale_times, [(0, 0, SchedTime(10))]);
+    Ok(())
+}
+
+#[test]
+fn sale_c_waits_for_all_ten() -> Result<(), SchedError> {
+    let r = sale_and_job(2, 5, 8, 10)?;
+    assert_eq!(r.operations[0].scheduled_start_at, Some(SchedTime(1)));
+    assert_eq!(r.sale_times, [(0, 0, SchedTime(8))]);
+    Ok(())
+}

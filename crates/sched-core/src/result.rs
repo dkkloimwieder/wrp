@@ -143,6 +143,9 @@ pub struct SchedulingResult {
     /// Placement order for checking which supplies were known at a start or dispatch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placement_order: Vec<crate::NodeKey>,
+    /// Shared sales that took their units, by line, release and time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sale_times: Vec<(usize, usize, SchedTime)>,
     /// One outcome per operation.
     pub operations: Vec<ScheduledOperation>,
     /// One outcome per transfer, ordered by durable key.

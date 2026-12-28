@@ -1123,6 +1123,22 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
                     .map(|(key, q)| (key.clone(), q.normalize()))
                     .collect::<Vec<_>>()
             };
+            // Line and release indices are local to each explanation.
+            let sales = |s: &SchedulingSnapshot| {
+                let mut rows: Vec<_> = s
+                    .pools
+                    .iter()
+                    .flat_map(|p| {
+                        p.sales
+                            .iter()
+                            .map(|&(date, _, _, q)| (p.item_id.clone(), date, q.normalize()))
+                    })
+                    .collect();
+                rows.sort();
+                rows
+            };
+            assert!(!sales(&schedule).is_empty());
+            assert_eq!(sales(&schedule), sales(&stored));
             let simulated = needs(&schedule);
             assert!(simulated.len() > 3);
             assert_eq!(sorted(&simulated, &own), sorted(&needs(&stored), &names));

@@ -53,9 +53,13 @@ fn job(b: &mut SnapshotBuilder, name: &str, due_at: i64, steps: &[(&ExtKey, i64)
 // Order and line of each operation, the first pick first.
 fn ranks(s: &SchedulingSnapshot, policy: PriorityPolicy) -> Result<Vec<String>, SchedError> {
     let view = validate(s)?;
-    let picks = pick_order(&view, policy)?;
-    Ok(picks
+    let picks = pick_order(&view, policy, &[])?
         .into_iter()
+        .filter_map(|p| match p {
+            super::Pick::Work(k) => Some(k),
+            super::Pick::Sale(..) => None,
+        });
+    Ok(picks
         .map(|node| match node {
             NodeKey::Operation(key) => {
                 let order = view.orders[&key.order_ref];
