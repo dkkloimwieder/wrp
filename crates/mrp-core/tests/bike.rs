@@ -3,7 +3,7 @@
 //! A row has the units, the start or order day and the due day. Every day is a working day.
 
 use mrp_core::{
-    PlanningResult, PlanningSnapshot, PoolNodeKey,
+    CombineStart, PlanningResult, PlanningSnapshot, PoolNodeKey,
     fixture::{SnapshotBuilder, day},
     plan,
 };
@@ -145,4 +145,22 @@ fn step_05_a_second_sale_on_day_12() {
         ("spoke", 12, 8, 10),
     ];
     check(&b.build(), &nodes, &rows);
+}
+
+#[test]
+fn step_06_seven_days_combined_from_the_first_need() {
+    let (mut b, nodes) = base();
+    b.sale(&nodes[0], 2, 12);
+    let mut s = b.build();
+    s.combine_start = CombineStart::FirstNeed;
+    for policy in &mut s.policies {
+        policy.combine_days = 7;
+    }
+    let rows = [
+        ("bike", 6, 9, 10),
+        ("wheel", 12, 8, 9),
+        ("frame", 6, 6, 9),
+        ("spoke", 36, 6, 8),
+    ];
+    check(&s, &nodes, &rows);
 }
