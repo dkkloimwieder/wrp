@@ -395,3 +395,25 @@ fn step_24_press_stops_at_noon() {
     assert_eq!(run.shipped(0), Some(hour(10, 12)));
     check_empty(&run, &nodes);
 }
+
+#[test]
+fn step_25_weekly_mrp_and_daily_schedules() {
+    let (plant, nodes) = shop();
+    let run = plant.run(&Options {
+        days: 12,
+        replan_days: 7,
+        schedule_days: Some(1),
+        ..Options::default()
+    });
+    show(&run, &nodes);
+    assert_eq!(run.log.plans, [hour(0, 0), hour(7, 0)]);
+    assert_eq!(
+        run.schedules.iter().map(|s| s.at).collect::<Vec<_>>(),
+        (0..12).map(|day| hour(day, 0)).collect::<Vec<_>>()
+    );
+    orders(&run, &nodes, &[8], &[4], 0, 0);
+    shifts(&run, &nodes[1], &[(8, 8, 16)]);
+    shifts(&run, &nodes[0], &[(9, 8, 16)]);
+    assert_eq!(run.shipped(0), Some(hour(10, 0)));
+    check_empty(&run, &nodes);
+}
