@@ -97,9 +97,7 @@ pub fn pools(snapshot: &PlanningSnapshot) -> Result<Vec<Pool>, PlanError> {
             let supplies = pool
                 .supplies
                 .into_iter()
-                .filter(|(_, v)| {
-                    (!v.uncertain || v.receipt.is_some()) && v.remaining_qty > Decimal::ZERO
-                })
+                .filter(|(key, v)| v.free(key) && (!v.uncertain || v.receipt.is_some()))
                 .map(|(source, v)| {
                     Ok(Supply {
                         uncertain: v.uncertain,
