@@ -357,9 +357,6 @@ pub(crate) fn schedule<'v>(
     }
     let mut result = crp::report(view, placements, &baselines)?;
     result.sale_times = sale_times;
-    if !profiles.is_empty() {
-        result.placement_order = sequence.iter().copied().cloned().collect();
-    }
     for e in &mut result.exceptions {
         let Some(k) = e
             .op_key
@@ -396,6 +393,7 @@ struct Candidate<'v> {
     // The priority, the latest start, or the work of this and all later operations.
     value: i128,
     due_at: SchedTime,
+    order_type: u8,
     sort_key: (&'v str, i32, &'v str),
 }
 
@@ -448,6 +446,11 @@ fn pick_order<'v>(
             undated: policy == PriorityPolicy::LatestStart && order.without_due_time,
             value,
             due_at: order.due_at,
+            order_type: match key.order_ref {
+                crate::OrderRef::WorkOrder(_) => 1,
+                crate::OrderRef::FirmPlannedOrder(_) => 2,
+                crate::OrderRef::PlannedOrder(_) => 3,
+            },
             sort_key: op_sort_key(view, key),
         });
     }
@@ -464,6 +467,7 @@ fn pick_order<'v>(
                     0
                 },
                 due_at,
+                order_type: 0,
                 sort_key: ("", 0, ""),
             });
         }
@@ -481,6 +485,7 @@ fn pick_order<'v>(
                 _ => a.value.cmp(&b.value),
             })
             .then_with(|| a.due_at.cmp(&b.due_at))
+            .then_with(|| a.order_type.cmp(&b.order_type))
             .then_with(|| a.sort_key.cmp(&b.sort_key))
     });
     let transfers = view

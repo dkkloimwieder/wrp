@@ -143,7 +143,6 @@ pub(crate) fn report(
     baselines: &BTreeMap<&NodeKey, Baseline>,
 ) -> Result<SchedulingResult, SchedError> {
     let mut result = SchedulingResult {
-        placement_order: Vec::new(),
         sale_times: Vec::new(),
         operations: Vec::with_capacity(view.operations.len()),
         transfers: Vec::with_capacity(view.transfers.len()),
@@ -1814,7 +1813,6 @@ mod tests {
         let mut s = b.build();
         s.orders[0].earliest_start_at = Some(SchedTime(3));
         let expected = |t| SchedulingResult {
-            placement_order: Vec::new(),
             sale_times: Vec::new(),
             operations: vec![ScheduledOperation {
                 op_key: op_key(&order, "check"),

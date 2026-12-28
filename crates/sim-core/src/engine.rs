@@ -1377,6 +1377,7 @@ impl<'a, P: Planner> Engine<'a, P> {
                 jobs.insert(id);
             }
         }
+        let sale_times = std::mem::take(&mut schedule.sale_times);
         self.set_schedule(now, schedule)?;
         for id in jobs {
             self.create_job(now, id)?;
@@ -1388,7 +1389,12 @@ impl<'a, P: Planner> Engine<'a, P> {
                 break;
             }
             if sale.shipped_at.is_none() {
-                let at = if sale.order.need_date > date {
+                let at = if self.world.assignments().shared() {
+                    let Some(&at) = sale_times.get(id) else {
+                        continue;
+                    };
+                    at
+                } else if sale.order.need_date > date {
                     self.clock.day(sale.order.need_date)?.first_midnight_at
                 } else {
                     now
@@ -1406,6 +1412,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             transfers,
             earliest_starts,
             hours,
+            ..
         } = schedule;
         // The sort is stable, so the sort key of the operation decides equal starts.
         operations.sort_by_key(|row| row.start_at);

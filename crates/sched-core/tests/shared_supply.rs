@@ -415,7 +415,7 @@ fn waiting_for_a_maker_does_not_reserve_stock() -> Result<(), SchedError> {
 }
 
 #[test]
-fn zero_work_cannot_feed_itself() -> Result<(), SchedError> {
+fn replay_counts_simultaneous_output() -> Result<(), SchedError> {
     let mut s = plant(1);
     s.orders[0].operations[0].run_duration = RunDuration::FixedSeconds(0);
     let r = schedule(&s)?;
@@ -423,8 +423,7 @@ fn zero_work_cannot_feed_itself() -> Result<(), SchedError> {
     x.need(node("J0000"), 1.into());
     x.output(node("J0000"), 1.into(), None);
     s.pools.push(x);
-    assert!(verify_schedule(&s, &r).is_err());
-    Ok(())
+    verify_schedule(&s, &r)
 }
 
 #[test]
@@ -463,7 +462,7 @@ fn capacity_after_timely_material() -> Result<(), SchedError> {
 }
 
 #[test]
-fn zero_work_cycle_requires_stock() -> Result<(), SchedError> {
+fn replay_counts_a_later_maker_in_the_same_second() -> Result<(), SchedError> {
     let mut s = plant(2);
     for o in &mut s.orders {
         o.operations[0].run_duration = RunDuration::FixedSeconds(0);
@@ -478,6 +477,8 @@ fn zero_work_cycle_requires_stock() -> Result<(), SchedError> {
     let r = schedule(&s)?;
     verify_schedule(&s, &r)?;
     s.pools[1].receipts.clear();
+    verify_schedule(&s, &r)?;
+    s.pools[1].needs[0].1 = 2.into();
     assert!(verify_schedule(&s, &r).is_err());
     Ok(())
 }
@@ -522,5 +523,19 @@ fn sale_c_waits_for_all_ten() -> Result<(), SchedError> {
     let r = sale_and_job(2, 5, 8, 10)?;
     assert_eq!(r.operations[0].scheduled_start_at, Some(SchedTime(1)));
     assert_eq!(r.sale_times, [(0, 0, SchedTime(8))]);
+    Ok(())
+}
+
+#[test]
+fn equal_due_dates_put_real_then_firm_then_planned_work_first() -> Result<(), SchedError> {
+    let mut s = plant(3);
+    let machine = s.orders[0].operations[0].requirements.clone();
+    s.orders[0].order_ref = OrderRef::PlannedOrder(ExtKey("A".into()));
+    s.orders[1].order_ref = OrderRef::FirmPlannedOrder(ExtKey("B".into()));
+    for order in &mut s.orders {
+        order.due_at = SchedTime(100);
+        order.operations[0].requirements.clone_from(&machine);
+    }
+    assert_eq!(starts(&s)?, [Some(2), Some(1), Some(0)]);
     Ok(())
 }

@@ -15,14 +15,16 @@ use sched_core::{
 
 use crate::calendar::{Horizon, SimClock};
 use crate::events::{StationStops, station_stop};
-use crate::ids::{TransferId, WorkRef};
+use crate::ids::{SaleId, TransferId, WorkRef};
 use crate::random::Trial;
 use crate::world::{OperationRun, WorkSegment, World};
 use crate::{SimError, error};
 
-/// Times of the work and the transfers of one plan, in seconds of the run.
+/// Times of work, sales and transfers of one plan, in seconds of the run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Schedule {
+    /// Times when shared sales may take their units.
+    pub sale_times: BTreeMap<SaleId, SchedTime>,
     /// Scheduled operations by their sort key. Equal starts keep this order.
     pub operations: Vec<ScheduledWork>,
     /// Scheduled transfers in any order.
@@ -177,7 +179,12 @@ impl Schedule {
                 earliest_starts.insert(id, horizon.absolute(at)?);
             }
         }
+        let mut sale_times = BTreeMap::new();
+        for &(line, _, at) in &result.sale_times {
+            sale_times.insert(SaleId(line), horizon.absolute(at)?);
+        }
         Ok(Self {
+            sale_times,
             operations,
             transfers,
             earliest_starts,

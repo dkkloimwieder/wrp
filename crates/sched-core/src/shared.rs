@@ -330,12 +330,6 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
             windows.insert(NodeKey::Transfer(o.transfer_ref.clone()), w);
         }
     }
-    let positions: BTreeMap<_, _> = r
-        .placement_order
-        .iter()
-        .enumerate()
-        .map(|(i, k)| (k, i))
-        .collect();
     let times: BTreeMap<_, _> = r.sale_times.iter().map(|&(l, j, t)| ((l, j), t)).collect();
     for p in &s.pools {
         let mut lots: Vec<_> = p
@@ -392,12 +386,7 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
                     .push((p.ejected.clone().unwrap_or(Supply::External), None));
             }
         }
-        // At one instant, finish zero length work before starting longer work.
-        let order = |k: &NodeKey| {
-            let (start, end) = windows[k];
-            (start != end, positions.get(k))
-        };
-        uses.sort_by_key(|(at, k, _, _)| (*at, k.is_none(), k.map(order), *k));
+        uses.sort_by_key(|row| row.0);
         replay
             .consumers
             .extend(p.needs.iter().map(|(k, _)| k.clone()));
@@ -405,13 +394,6 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
         for (at, key, sale, mut qty) in uses {
             for (r, source, maker) in &mut lots {
                 if r.qty.is_zero() || r.at > at || r.last.is_some_and(|last| at > last) {
-                    continue;
-                }
-                // At a zero length step, take inputs before returning output.
-                if let Some(source) = *maker
-                    && windows.get(source).is_some_and(|w| w.0 == at)
-                    && key.is_some_and(|k| order(source) >= order(k))
-                {
                     continue;
                 }
                 if let Some(id) = sale {

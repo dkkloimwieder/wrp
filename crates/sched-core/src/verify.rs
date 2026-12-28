@@ -1083,7 +1083,6 @@ mod tests {
         let mut snapshot = builder.build();
         snapshot.resources[0].efficiency_factor = Decimal::new(5, 1);
         let result = SchedulingResult {
-            placement_order: Vec::new(),
             sale_times: Vec::new(),
             operations: vec![
                 scheduled(&cut, 0, 9, 2, 5),
@@ -1140,7 +1139,6 @@ mod tests {
         let key = op_key(&b.order("parts", 1, [op]), "cut");
         let run = booking(&key, &LoadTarget::Resource(id), BookingPhase::Run, 0, 1);
         let result = SchedulingResult {
-            placement_order: Vec::new(),
             sale_times: Vec::new(),
             operations: vec![scheduled(&key, 0, 1, 0, 1)],
             transfers: vec![],
@@ -1202,7 +1200,6 @@ mod tests {
             required_capabilities: vec![],
         };
         let result = SchedulingResult {
-            placement_order: Vec::new(),
             sale_times: Vec::new(),
             operations: vec![scheduled(&key, 0, 6, 0, 6)],
             transfers: vec![],
@@ -1490,7 +1487,6 @@ mod tests {
         let mut s = b.build();
         // [2,3) is closed, but the run skips the open second [3,4).
         let result = SchedulingResult {
-            placement_order: Vec::new(),
             sale_times: Vec::new(),
             operations: vec![scheduled(&key, 0, 5, 2, 1)],
             transfers: vec![],
@@ -1560,7 +1556,6 @@ mod tests {
         let key = op_key(&order, "cut");
         let target = LoadTarget::Resource(s.resources[0].id.clone());
         let result = SchedulingResult {
-            placement_order: Vec::new(),
             sale_times: Vec::new(),
             operations: vec![scheduled(&key, start, end, 0, seconds)],
             transfers: vec![],
