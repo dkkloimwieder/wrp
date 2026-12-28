@@ -957,7 +957,7 @@ struct Engine<'a, P> {
     // The present schedule ends here. The next one replaces every wake-up.
     until: (SchedTime, NaiveDate),
     places: BTreeMap<(WorkRef, usize), Place>,
-    earliest_starts: BTreeMap<WorkRef, SchedTime>,
+    earliest_starts: BTreeMap<PlannedOrderId, SchedTime>,
     dispatches: BTreeMap<TransferId, ScheduledDispatch>,
     // Times of the sales in the present schedule, and the sales that it does not know.
     sale_times: BTreeMap<SaleId, SchedTime>,
@@ -2000,7 +2000,10 @@ impl<'a, P: Planner> Engine<'a, P> {
     }
 
     fn may_start_early(&mut self, now: SchedTime, entry: QueuedOperation, place: Place) -> bool {
-        let bound = self.earliest_starts.get(&entry.work).copied();
+        let bound = match entry.work {
+            WorkRef::Planned(id) => self.earliest_starts.get(&id).copied(),
+            WorkRef::Job(_) => None,
+        };
         match bound.filter(|at| *at > now) {
             Some(at) => {
                 self.wake(at, Check::Start(place));
@@ -2446,9 +2449,6 @@ impl<'a, P: Planner> Engine<'a, P> {
         let row = &self.world.jobs()[&id];
         self.orders
             .add(&row.node, Some(today), row.receipt_date, row.quantity);
-        if let Some(at) = self.earliest_starts.remove(&WorkRef::Planned(lot)) {
-            self.earliest_starts.insert(WorkRef::Job(id), at);
-        }
         for operation in 0..self.world.jobs()[&id].operations.len() {
             if let Some(place) = self.places.remove(&(WorkRef::Planned(lot), operation)) {
                 self.places.insert((WorkRef::Job(id), operation), place);

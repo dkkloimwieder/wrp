@@ -17,7 +17,7 @@ use sched_core::{SchedTime, TimeInterval};
 
 use crate::SimError;
 use crate::assign::Need;
-use crate::ids::{JobId, NeedKey, PurchaseId, SaleId, SupplyKey, TransferId, WorkRef};
+use crate::ids::{JobId, NeedKey, PurchaseId, SaleId, SupplyKey, TransferId};
 use crate::stock::{add, subtract};
 use crate::world::{ProcessingLot, World};
 
@@ -308,14 +308,13 @@ impl Waits {
     pub(crate) fn scheduled(
         &mut self,
         world: &World,
-        earliest_starts: &BTreeMap<WorkRef, SchedTime>,
+        earliest_starts: &BTreeMap<PlannedOrderId, SchedTime>,
         now: SchedTime,
         until: SchedTime,
     ) {
         let lots = world.lots().values();
         for lot in lots.filter(|lot| lot.order_type == OrderType::Work) {
-            let earliest = earliest_starts.get(&WorkRef::Planned(lot.id));
-            let mut at = earliest.map_or(now, |at| *at.max(&now));
+            let mut at = earliest_starts.get(&lot.id).map_or(now, |at| *at.max(&now));
             if at >= until || self.allowed.contains_key(&lot.id) {
                 continue;
             }

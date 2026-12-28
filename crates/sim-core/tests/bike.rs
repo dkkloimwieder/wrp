@@ -227,24 +227,6 @@ fn step_17_a_new_sale_takes_only_free_units() {
 }
 
 #[test]
-fn step_18_the_early_limit_holds_for_a_job_that_has_not_started() {
-    let (mut plant, [bike, wheel, frame, _]) = shop();
-    plant.opening.stock = vec![(wheel, units(8)), (frame, units(4))];
-    for (max_days_early, day) in [(0, 9), (2, 7)] {
-        let run = plant.run(&Options {
-            days: 12,
-            release_days: 7,
-            work_dates: ReleasedWorkDates::Schedule,
-            max_days_early,
-            ..Options::default()
-        });
-        println!("max_days_early {max_days_early}: {:?}", run.work(&bike));
-        assert_eq!(run.work(&bike), [(0, hour(day, 8), hour(day, 16))]);
-        assert_eq!(run.shipped(0), Some(hour(10, 0)));
-    }
-}
-
-#[test]
 fn step_20_the_press_can_start_a_job_without_a_date_for_its_second_part() {
     let mut builder = PlantBuilder::new(30);
     let [a, b, part] = ["A", "B", "part"].map(|name| builder.item(name));

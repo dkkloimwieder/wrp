@@ -108,7 +108,7 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 - A run from before `schedule_days`, `release_days` and `released_work_dates` has none of them. It made a schedule only with each plan, had no release ahead and used the planned dates.
 - A run from before `allow_short_production` has no value for it and works as with false.
 - `allow_short_production` is not a system setting. In the real app, a person decides to start a job with fewer units.
-- `max_days_early` applies until the job starts, even after release.
+- `max_days_early` applies to planned and firm planned orders.
 - `latest_start` puts the work with the earliest latest start first. This is the due time minus the remaining work of the job, counted in the normal opening hours of the stations. See section 4.4 of the scheduling document. Days that pass and repairs do not change the order of two waiting jobs. With `critical_ratio`, days alone can change it.
 - A run stores its `priority_policy`. Another default changes only new settings that name no rule.
 - The first policy is the base of the comparison.
@@ -490,7 +490,7 @@ The simulation starts with the open orders of the database or of the data set. T
 - The parts that the order took for the units that are left and the work on them are in the opening value at standard cost. If the order loses all its units, this value is a loss.
 - Goods in transit arrive on the delivery date. Goods past this date arrive on the start date. The value is the standard cost.
 - The units of a transfer that did not leave yet are a released transfer with its dispatch date.
-- A firm planned order starts as a released order with all parts and operations of the BOM. The early start limit applies until work begins.
+- A firm planned order starts as a released order with all parts and operations of the BOM. A released job has no early start limit.
 - The simulation does not keep reservations. The reserved units are free. One warning gives the number of the firm planned orders and of the reservations.
 - A work order that has all its good units starts no job. A warning names it.
 
@@ -617,7 +617,7 @@ An operation starts when all these conditions are true.
 - Its assigned parts are in stock. With `material_scope` `order`, the first operation waits for all parts of the job and takes them.
 
 If the previous job on the station ended before its scheduled end, the first job in the line can start early.
-The early start limit still holds after release. It ends when the job starts.
+The simulation releases a job when it is scheduled, while in the database a person releases it and the firm order keeps its limit until then.
 If the first job is due and cannot start, the station takes the next job in the line that can start.
 An operation without work needs no station.
 
