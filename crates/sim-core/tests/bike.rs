@@ -31,8 +31,8 @@ fn work(station: &str, hours: i64) -> Vec<SchedOperation> {
     vec![row]
 }
 
-/// A bike has 2 wheels and 1 frame, a wheel has 3 spokes. The sale of 4 bikes is due on day 10.
-fn shop() -> (Plant, Nodes) {
+/// A bike has 2 wheels and 1 frame, a wheel has 3 spokes.
+fn bike_builder() -> (PlantBuilder, Nodes) {
     let mut b = PlantBuilder::new(200);
     let nodes = ["bike", "wheel", "frame", "spoke"].map(|name| b.item(name));
     let [bike, wheel, frame, spoke] = &nodes;
@@ -53,6 +53,12 @@ fn shop() -> (Plant, Nodes) {
     b.make(wheel, 1, work("press", 1), &[(spoke, units(3), 0)]);
     b.catalog.buy(frame, 3);
     b.catalog.buy(spoke, 2);
+    (b, nodes)
+}
+
+fn shop() -> (Plant, Nodes) {
+    let (b, nodes) = bike_builder();
+    let bike = &nodes[0];
     let mut plant = b.build(Opening {
         sales: vec![sale("1", bike, 4, 10)],
         ..Opening::default()
@@ -416,4 +422,40 @@ fn step_25_weekly_mrp_and_daily_schedules() {
     shifts(&run, &nodes[0], &[(9, 8, 16)]);
     assert_eq!(run.shipped(0), Some(hour(10, 0)));
     check_empty(&run, &nodes);
+}
+
+#[test]
+fn step_26_two_days_to_the_second_site() {
+    let (mut b, nodes) = bike_builder();
+    let [bike, wheel, ..] = &nodes;
+    let site = b.site(&[], 0);
+    let destination = b.catalog.item_at("bike", &site);
+    b.catalog.transfer(&destination, &bike.site_location_id, 2);
+    let mut plant = b.build(Opening {
+        sales: vec![sale("1", &destination, 4, 10)],
+        ..Opening::default()
+    });
+    for node in &nodes {
+        plant.make_whole(&node.item_id);
+    }
+    let run = run(&plant, 12, None);
+    show(&run, &nodes);
+    orders(&run, &nodes, &[8], &[4], 0, 1);
+    shifts(&run, wheel, &[(6, 8, 16)]);
+    shifts(&run, bike, &[(7, 8, 16)]);
+    assert_eq!(run.log.sent, [(bike.clone(), units(4))]);
+    assert_eq!(run.log.dispatched.len(), 1);
+    let (at, id, trip) = &run.log.dispatched[0];
+    assert_eq!((*at, trip.arrival_at), (hour(8, 0), hour(10, 0)));
+    assert!(run.log.arrived.contains(&(
+        hour(10, 0),
+        sim_core::ids::SupplyKey::Transfer(*id),
+        hour(10, 0),
+        destination.clone(),
+        units(4)
+    )));
+    assert_eq!(run.shipped(0), Some(hour(10, 0)));
+    check_empty(&run, &nodes);
+    let stock = run.world.stock().balance(&destination);
+    assert_eq!(stock.usable() + stock.processing(), units(0));
 }
