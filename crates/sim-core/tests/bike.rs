@@ -3,8 +3,6 @@
 //! The press and the bench are open from 08:00 to 16:00 on every day. A wheel takes one hour and a
 //! bike two hours. Capacity planning in MRP is off.
 
-#![expect(clippy::unwrap_used, reason = "a failed step stops the test")]
-
 mod common;
 
 use common::losses::losing;

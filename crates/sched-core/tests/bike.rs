@@ -3,6 +3,8 @@
 //! The press and the bench are open from 08:00 to 16:00 on every day. A wheel takes one hour and a
 //! bike two hours.
 
+#![expect(clippy::unwrap_used, reason = "a failed step stops the test")]
+
 use rust_decimal::Decimal;
 use sched_core::{
     Direction, MaterialConstraintMode, NodeKey, PriorityPolicy, ResourceSelector, RunDuration,

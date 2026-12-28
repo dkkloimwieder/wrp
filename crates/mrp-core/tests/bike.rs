@@ -2,6 +2,8 @@
 //!
 //! A row has the units, the start or order day and the due day. Every day is a working day.
 
+#![expect(clippy::unwrap_used, reason = "a failed step stops the test")]
+
 use mrp_core::{
     ActionType, CombineStart, PlanningResult, PlanningSnapshot, PoolNodeKey,
     fixture::{SnapshotBuilder, day},
