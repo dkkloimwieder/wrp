@@ -15,6 +15,7 @@ fn options() -> ExtractOptions {
         capacity_mode: CapacityMode::Infinite,
         direction: Direction::Backward,
         material_mode: MaterialConstraintMode::On,
+        supply_links: None,
         material_scope: wamn_sched::MaterialScope::Operation,
         max_days_early: 0,
         priority_policy: PriorityPolicy::PriorityDueDate,

@@ -361,6 +361,7 @@ async fn swap_orders(pool: PgPool, split: bool) -> TestResult {
     .await?;
     let options = ExtractOptions {
         mrp_run_id: Some(run.run_id()),
+        supply_links: Some(sched_core::shared::SupplyLinks::Fixed),
         material_mode: MaterialConstraintMode::On,
         ..s.options()
     };

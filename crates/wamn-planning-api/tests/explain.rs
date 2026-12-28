@@ -63,7 +63,9 @@ async fn check_sales(pool: &PgPool, id: Uuid) -> Result<Value> {
 #[sqlx::test(migrations = "../../migrations")]
 async fn each_table_has_pages_filters_groups_and_a_file(pool: PgPool) -> Result<()> {
     let example = Example::new(&pool).await?;
-    let id = run(&pool, &example.options()).await?.run_id;
+    let mut options = example.options();
+    options.extract.supply_links = Some(sched_core::shared::SupplyLinks::Fixed);
+    let id = run(&pool, &options).await?.run_id;
     let whole = get(&pool, "/api/scheduling").await?;
     for table in TABLES {
         assert!(whole.get(table).is_none(), "the whole read returns {table}");
@@ -360,6 +362,12 @@ async fn the_path_of_a_sale_without_a_date_ends_at_the_missing_part(pool: PgPool
     .await?;
     let mut options = example.options();
     options.extract.mrp_run_id = Some(plan(&pool).await?);
+    let shared = run(&pool, &options).await?.run_id;
+    let sale = sale_row(&pool, shared, example.lines[0]).await?;
+    let path = get(&pool, &format!("{PATH}?sale={sale}")).await?;
+    assert_eq!(path["steps"][0]["reason"], "material_unavailable");
+    assert_eq!(path["steps"][1]["type"], "part");
+    options.extract.supply_links = Some(sched_core::shared::SupplyLinks::Fixed);
     let id = run(&pool, &options).await?.run_id;
     let sale = sale_row(&pool, id, example.lines[0]).await?;
     let answer = get(&pool, &format!("{PATH}?sale={sale}")).await?;

@@ -208,10 +208,75 @@ impl<'a> PlanInput<'a> {
         };
         let horizon = horizon
             .ok_or_else(|| error::invalid_start(format!("{today} has no calculation horizon")))?;
-        self.snapshot.snapshot_date = today;
+        self.update_material(shop, today, now, world)?;
         self.snapshot.display_horizon_date = display;
         self.snapshot.calc_horizon_date = horizon;
+        self.ship(world);
+        let sales = self.sales.iter();
+        #[cfg(feature = "test-util")]
+        let sales =
+            sales.filter(|row| row.quantity.is_zero() || world.sale_id(&row.demand).is_some());
+        let sales: Vec<_> = sales
+            // A line that shipped before the start only consumes its forecast.
+            .filter(|row| row.quantity.is_zero() || self.knows(row.need_date, today))
+            .collect();
+        let mut demands = window::demands(
+            &sales,
+            &self.inputs.forecasts,
+            &self.snapshot.policies,
+            horizon,
+        );
+        let first_input = demands.len();
+        demands.append(&mut self.snapshot.demands);
+        // The world has no reservations. Only retained receipts bring their
+        // future parts or dispatches into this day's plan.
+        let missing: BTreeSet<_> = demands[first_input..]
+            .iter()
+            .filter(|d| d.need_date > horizon)
+            .filter_map(|d| d.enables_supply.as_ref())
+            .collect();
+        for row in &self.snapshot.supplies {
+            if row.available_date <= Some(horizon) {
+                continue;
+            }
+            let Some(order) = row.dependent_order() else {
+                continue;
+            };
+            let key = (
+                row.node.item_id.0.as_str(),
+                row.node.site_location_id.0.as_str(),
+            );
+            let grouped = self.policies.get(&key).is_some_and(|p| p.combines_needs());
+            if let Some((_, true)) =
+                self.snapshot
+                    .future_receipt(row, grouped, missing.contains(&order))
+            {
+                self.snapshot.retained_orders.insert(order);
+            }
+        }
+        if !missing.is_empty() {
+            demands.retain(|d| {
+                d.need_date <= horizon
+                    || d.enables_supply
+                        .as_ref()
+                        .is_none_or(|order| self.snapshot.retained_orders.contains(order))
+            });
+        }
+        self.snapshot.demands = demands;
+        self.book_hours(today, now, world)
+    }
 
+    // A schedule between plans needs all open inputs, even beyond the last plan.
+    pub(crate) fn update_material(
+        &mut self,
+        shop: &Shop<'_>,
+        today: NaiveDate,
+        now: SchedTime,
+        world: &World,
+    ) -> Result<(), SimError> {
+        self.snapshot.snapshot_date = today;
+        self.snapshot.calc_horizon_date = self.inputs.snapshot.calc_horizon_date;
+        self.snapshot.retained_orders.clear();
         let stock = world.stock().iter();
         self.snapshot.opening_stock = stock
             .filter(|(_, balance)| !balance.usable().is_zero())
@@ -251,65 +316,15 @@ impl<'a> PlanInput<'a> {
         }
         self.snapshot.supplies = self.supplies(shop, today, now, world)?;
 
-        self.ship(world);
-        let sales = self.sales.iter();
-        #[cfg(feature = "test-util")]
-        let sales =
-            sales.filter(|row| row.quantity.is_zero() || world.sale_id(&row.demand).is_some());
-        let sales: Vec<_> = sales
-            // A line that shipped before the start only consumes its forecast.
-            .filter(|row| row.quantity.is_zero() || self.knows(row.need_date, today))
-            .collect();
-        let mut demands = window::demands(
-            &sales,
-            &self.inputs.forecasts,
-            &self.snapshot.policies,
-            horizon,
-        );
-        let first_input = demands.len();
+        let demands = &mut self.snapshot.demands;
+        demands.clear();
         for (id, job) in world.jobs() {
-            job_parts(shop, *id, job, &mut demands)?;
+            job_parts(shop, *id, job, demands)?;
         }
         for (id, transfer) in world.ordered() {
             demands.push(transfer_goods(*id, transfer));
         }
-        // The world has no reservations. Only retained receipts bring their
-        // future parts or dispatches into this day's plan.
-        let missing: BTreeSet<_> = demands[first_input..]
-            .iter()
-            .filter(|d| d.need_date > horizon)
-            .filter_map(|d| d.enables_supply.as_ref())
-            .collect();
-        self.snapshot.retained_orders.clear();
-        for row in &self.snapshot.supplies {
-            if row.available_date <= Some(horizon) {
-                continue;
-            }
-            let Some(order) = row.dependent_order() else {
-                continue;
-            };
-            let key = (
-                row.node.item_id.0.as_str(),
-                row.node.site_location_id.0.as_str(),
-            );
-            let grouped = self.policies.get(&key).is_some_and(|p| p.combines_needs());
-            if let Some((_, true)) =
-                self.snapshot
-                    .future_receipt(row, grouped, missing.contains(&order))
-            {
-                self.snapshot.retained_orders.insert(order);
-            }
-        }
-        if !missing.is_empty() {
-            demands.retain(|d| {
-                d.need_date <= horizon
-                    || d.enables_supply
-                        .as_ref()
-                        .is_none_or(|order| self.snapshot.retained_orders.contains(order))
-            });
-        }
-        self.snapshot.demands = demands;
-        self.book_hours(today, now, world)
+        Ok(())
     }
 
     // Replaces the hours of the real work by those of today.

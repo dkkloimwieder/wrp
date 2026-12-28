@@ -1,5 +1,6 @@
 //! External material readiness and dependencies on scheduled supplies.
 
+mod shared;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -110,15 +111,7 @@ async fn inputs(
          ), planned AS (
              SELECT r.*, row_number() OVER (PARTITION BY demand_planned_order_id ORDER BY id) AS line_number
              FROM leaves r WHERE demand_planned_order_id IS NOT NULL
-         ), planned_operations AS (
-             -- For expiry, each phantom leaf belongs to the step that uses the kit.
-             SELECT r.id, b.bom_operation_id
-             FROM needs r JOIN bom_operation_line b ON b.id = r.bom_operation_line_id
-             WHERE r.demand_planned_order_id IS NOT NULL AND r.parent_requirement_id IS NULL
-             UNION ALL
-             SELECT child.id, parent.bom_operation_id
-             FROM planned_operations parent JOIN needs child ON child.parent_requirement_id = parent.id
-         ), components AS (
+         ), ",include_str!("material/operations.sql"),", components AS (
              SELECT c.id, c.order_type, c.converted_work_order_id, c.converted_transfer_order_id, l.line_number, l.item_id, l.bom_operation_line_id,
                     coalesce(r.id, p.id) AS comparison_id,
                     coalesce(leaf.id, r.id, p.id) AS need_id
@@ -448,10 +441,11 @@ pub(super) async fn load(
     db: &mut PgConnection,
     clock: Clock,
     mrp_run_id: Uuid,
-    scope: MaterialScope,
-    fail_fast: bool,
+    options: &super::ExtractOptions,
     data: &mut Extracted,
 ) -> Result<(), Error> {
+    let scope = options.material_scope;
+    let fail_fast = options.fail_fast;
     let mut consumers = Consumers::default();
     for order in &data.snapshot.orders {
         if matches!(order.order_ref, OrderRef::WorkOrder(_)) {
@@ -494,19 +488,37 @@ pub(super) async fn load(
         .chain(ejected_transfers)
         .map(|t| t.transfer_ref.clone())
         .collect();
-    let mut items = BTreeMap::new();
-    let rows = inputs(db, mrp_run_id, &data.planning_timezone, &consumers)
-        .await?
-        .into_iter()
-        .map(|input| input.row(clock, &known, &mut items))
-        .collect::<Result<Vec<_>, _>>()?;
-    if data.snapshot.config.capacity_mode == CapacityMode::Finite {
-        data.sales = sales::load(db, clock, mrp_run_id, &data.planning_timezone, &known).await?;
-    }
     let context = MaterialContext {
         scope,
         started: &started,
         ejected: &ejected,
+    };
+    let shared = match options.supply_links {
+        Some(rule) => rule == sched_core::shared::SupplyLinks::Shared,
+        None => {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT supply_links='shared' FROM system_setting WHERE singleton_key",
+            )
+            .fetch_one(&mut *db)
+            .await?
+        }
+    };
+    let rows = if shared
+        && data.snapshot.config.capacity_mode == CapacityMode::Finite
+        && options.material_mode == sched_core::MaterialConstraintMode::On
+    {
+        shared::load(db, clock, mrp_run_id, data, &context, &known).await?
+    } else {
+        if data.snapshot.config.capacity_mode == CapacityMode::Finite {
+            data.sales =
+                sales::load(db, clock, mrp_run_id, &data.planning_timezone, &known).await?;
+        }
+        let mut items = BTreeMap::new();
+        inputs(db, mrp_run_id, &data.planning_timezone, &consumers)
+            .await?
+            .into_iter()
+            .map(|input| input.row(clock, &known, &mut items))
+            .collect::<Result<Vec<_>, _>>()?
     };
     let mut links = resolve(&mut data.snapshot, rows, &context);
     let cyclic = cycles::find(&data.snapshot, &links.edges);

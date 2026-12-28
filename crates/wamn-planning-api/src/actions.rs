@@ -134,6 +134,7 @@ pub(crate) struct Capacity {
     open_order_tolerance_days: Option<i32>,
     capacity_period_days: Option<i32>,
     combine_start: Option<String>,
+    supply_links: Option<sched_core::shared::SupplyLinks>,
     // Preserve explicit null so callers can clear a previously configured limit.
     #[serde(default, deserialize_with = "present")]
     max_plan_rows: Option<Value>,
@@ -222,8 +223,9 @@ pub(crate) async fn capacity(
         i32,
         i32,
         String,
+        String,
     );
-    let (saved, days, max_plan_rows, combined, window, tolerance, period, start): SavedCapacity =
+    let (saved, days, max_plan_rows, combined, window, tolerance, period, start, links): SavedCapacity =
         sqlx::query_as(
             "UPDATE system_setting SET plan_capacity=$1, capacity_limit_pct=$2,
              capacity_buffer_days=coalesce($3,capacity_buffer_days),
@@ -232,10 +234,10 @@ pub(crate) async fn capacity(
              firm_window_days=CASE WHEN $8 THEN $9 ELSE firm_window_days END,
              open_order_tolerance_days=coalesce($10,open_order_tolerance_days),
              capacity_period_days=coalesce($11,capacity_period_days),
-             combine_start=coalesce($12,combine_start)
+             combine_start=coalesce($12,combine_start), supply_links=coalesce($13,supply_links)
          WHERE singleton_key
          RETURNING capacity_limit_pct, capacity_buffer_days, max_plan_rows, combine_days,
-                   firm_window_days, open_order_tolerance_days, capacity_period_days, combine_start",
+                   firm_window_days, open_order_tolerance_days, capacity_period_days, combine_start, supply_links",
         )
         .bind(input.plan_capacity)
         .bind(limit)
@@ -249,6 +251,7 @@ pub(crate) async fn capacity(
         .bind(input.open_order_tolerance_days)
         .bind(input.capacity_period_days)
         .bind(input.combine_start)
+        .bind(input.supply_links.map(|v| v.code()))
         .fetch_one(&pool)
         .await?;
     Ok(Json(json!({
@@ -259,6 +262,7 @@ pub(crate) async fn capacity(
         "combine_days": combined,
         "firm_window_days":window,"open_order_tolerance_days":tolerance,
         "capacity_period_days":period,"combine_start":start,
+        "supply_links": links,
     })))
 }
 
@@ -436,6 +440,7 @@ pub(crate) struct Scheduling {
     direction: Option<String>,
     material_mode: Option<String>,
     material_scope: Option<Value>,
+    supply_links: Option<sched_core::shared::SupplyLinks>,
     max_days_early: Option<Value>,
     priority_policy: Option<String>,
     lookahead_s: Option<i64>,
@@ -532,6 +537,7 @@ impl Scheduling {
                 direction,
                 material_mode,
                 material_scope,
+                supply_links: self.supply_links,
                 max_days_early,
                 priority_policy,
                 fail_fast: self.fail_fast,

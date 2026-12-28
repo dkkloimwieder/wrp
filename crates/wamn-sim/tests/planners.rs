@@ -270,6 +270,7 @@ fn schedule_options(
         capacity_mode: CapacityMode::Finite,
         direction: Direction::Forward,
         material_mode: MaterialConstraintMode::On,
+        supply_links: Some(policy.supply_links),
         material_scope: policy.material_scope,
         max_days_early: policy.max_days_early,
         priority_policy: PriorityPolicy::from(policy.priority_policy),
@@ -1049,7 +1050,11 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
     let today = day(1);
     let now = zone(today)?;
     let at = midnight(&pool, today).await?;
-    for policy in &data.settings.policies {
+    let mut policies = data.settings.policies.clone();
+    for policy in &mut policies {
+        policy.supply_links = sched_core::shared::SupplyLinks::Fixed;
+    }
+    for policy in data.settings.policies.iter().chain(&policies) {
         let watch = Snapshots::default();
         let horizons = &data.cases[0].horizons;
         let mut planner = PolicyPlanner::new(factory, inputs, horizons, None, policy, &watch)?;
@@ -1107,7 +1112,20 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
             )
         }));
         own.rotate_left(simulated_names.len());
-        assert!(schedule.precedence_edges.len() > 3);
+        if policy.supply_links == sched_core::shared::SupplyLinks::Fixed {
+            assert!(schedule.precedence_edges.len() > 3);
+        } else {
+            let needs = |s: &SchedulingSnapshot| {
+                s.pools
+                    .iter()
+                    .flat_map(|p| &p.needs)
+                    .map(|(key, q, t)| (key.clone(), q.normalize(), *t))
+                    .collect::<Vec<_>>()
+            };
+            let simulated = needs(&schedule);
+            assert!(simulated.len() > 3);
+            assert_eq!(sorted(&simulated, &own), sorted(&needs(&stored), &names));
+        }
         for (simulated, stored) in [
             (
                 sorted(&schedule.orders, &own),

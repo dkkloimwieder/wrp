@@ -199,6 +199,10 @@ enum QueueOrder {
 }
 
 impl SupplyBalance<'_> {
+    pub(super) fn free(&self, key: &SupplyRef) -> bool {
+        !matches!(key, SupplyRef::HardInventory { .. }) && self.remaining_qty > Decimal::ZERO
+    }
+
     /// Returns the nominal date on which the units are usable.
     pub(super) fn expected_date(&self) -> Option<NaiveDate> {
         self.later_date.or(self.netting_date)
@@ -238,12 +242,12 @@ impl<'a> PoolState<'a> {
     fn index_supplies(&mut self, snapshot: &PlanningSnapshot) {
         let mut eligible = Vec::new();
         for (key, balance) in &self.supplies {
-            if matches!(key, SupplyRef::HardInventory { .. }) {
+            if !balance.free(key) {
                 continue;
             }
             if balance.uncertain {
                 self.uncertain.push(key.clone());
-            } else if balance.remaining_qty > Decimal::ZERO {
+            } else {
                 eligible.push(balance.queue_key(key));
             }
         }

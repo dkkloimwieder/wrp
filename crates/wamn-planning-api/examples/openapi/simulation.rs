@@ -230,6 +230,7 @@ fn policy() -> Value {
         "capacity_buffer_days":whole(0, i32::MAX.into(), &format!("Preferred buffer in site working days. {system}")),
         "max_days_early":whole(-1, i32::MAX.into(), "Calendar days that an order may start before the MRP release date. -1 removes the limit. Default 0."),
         "material_scope":nullable(json!({"type":"string","enum":["operation","order"],"description":"Default operation."})),
+        "supply_links":json!({"type":"string","enum":["shared","fixed"],"default":"shared"}),
         "priority_policy":nullable(json!({"type":"string","enum":["due_date","priority_due_date","critical_ratio","latest_start"],"description":format!("Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default {}.", DEFAULT_PRIORITY_RULE.name())})),
         "forecast_scenario":nullable(json!({"type":"string","description":"Default baseline. Every other scenario needs at least one forecast row."})),
         "item_settings":with_note(nullable(object(item_settings(), &[])), "Changes of the stored item settings that only the planner of this policy sees."),

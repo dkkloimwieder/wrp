@@ -55,6 +55,7 @@ impl SchedInput<'_, '_> {
         let schedule = &self.factory.schedule;
         let transfers = self.transfers()?;
         let mut snapshot = SchedulingSnapshot {
+            pools: Vec::new(),
             config: ScheduleConfig {
                 capacity_mode: CapacityMode::Finite,
                 direction: Direction::Forward,
@@ -408,10 +409,6 @@ impl SchedInput<'_, '_> {
     }
 
     fn material(&self, snapshot: &mut SchedulingSnapshot) -> Result<(), SimError> {
-        let mut rows = material_rows(self.world, self.shop, |supply| self.ready_at(supply))?;
-        for row in &mut rows {
-            row.ready_at = row.ready_at.map(|at| self.relative(at)).transpose()?;
-        }
         let jobs = self.world.jobs().iter();
         let started: BTreeSet<_> = jobs
             .filter(|(_, job)| has_progress(job))
@@ -422,6 +419,13 @@ impl SchedInput<'_, '_> {
             started: &started,
             ejected: &BTreeMap::new(),
         };
+        if self.policy.supply_links == sched_core::shared::SupplyLinks::Shared {
+            return self.shared(snapshot, &context);
+        }
+        let mut rows = material_rows(self.world, self.shop, |supply| self.ready_at(supply))?;
+        for row in &mut rows {
+            row.ready_at = row.ready_at.map(|at| self.relative(at)).transpose()?;
+        }
         let links = resolve(snapshot, rows, &context);
         assert!(
             links.issues.is_empty(),
@@ -489,4 +493,112 @@ fn operations(route: &[SchedOperation], units: Decimal) -> Vec<SchedOperation> {
         step.remaining_qty = units;
     }
     operations
+}
+
+impl SchedInput<'_, '_> {
+    fn shared(
+        &self,
+        s: &mut SchedulingSnapshot,
+        context: &MaterialContext<'_>,
+    ) -> Result<(), SimError> {
+        use crate::ids::{NeedKey, PegSupply};
+        use crate::pegs::{consumer_of, supply_of};
+        use sched_core::shared::{Nodes, Pool};
+        let nodes = Nodes::new(s, context);
+        let mut pools = BTreeMap::new();
+        let mut dates = BTreeMap::new();
+        for p in mrp_core::shared::pools(self.input.snapshot())? {
+            let mut pool = Pool::new(&p.node.item_id.0);
+            for (r, _) in p.needs {
+                dates.insert(r.demand, r.need_date);
+            }
+            for row in p.supplies {
+                match PegSupply::from_ref(&row.source) {
+                    Some(PegSupply::Stock) => {
+                        let last = row
+                            .last
+                            .and_then(|d| d.succ_opt())
+                            .map(|d| self.midnight(d))
+                            .transpose()?
+                            .map(|t| SchedTime(t.0.saturating_sub(1)));
+                        pool.receipt("stock", row.quantity, SchedTime(0), last);
+                    }
+                    Some(PegSupply::Order(k)) => {
+                        if let Some(key) = nodes.maker(&supply_of(k, self.world)) {
+                            pool.output(key, row.quantity, Some(self.lag(&p.node)));
+                        } else if !row.uncertain {
+                            let timed = self.world.processing().contains_key(&k)
+                                || !matches!(k, SupplyKey::Purchase(_));
+                            let ready = if self.times == Times::Exact && timed {
+                                self.ready_at(k)?
+                            } else {
+                                row.ready
+                                    .map(|d| cutoff(&self.factory.clock, &p.node, d))
+                                    .transpose()?
+                            };
+                            if let Some(t) = ready {
+                                pool.receipt(&row.name, row.quantity, self.relative(t)?, None);
+                            }
+                        }
+                    }
+                    None => {
+                        return Err(error::invalid_plan(format!(
+                            "unknown supply {:?}",
+                            row.source
+                        )));
+                    }
+                }
+            }
+            pools.insert(p.node, pool);
+        }
+        for (id, lot) in self.world.lots() {
+            let pool = pools
+                .entry((*lot.node).clone())
+                .or_insert_with(|| Pool::new(&lot.node.item_id.0));
+            let supply = SupplyKey::Planned(*id);
+            if let Some(key) = nodes.maker(&supply_of(supply, self.world)) {
+                pool.output(key, lot.quantity, Some(self.lag(&lot.node)));
+            } else if let Some(t) = self.ready_at(supply)? {
+                pool.receipt(
+                    &format!("order {}", id.0),
+                    lot.quantity,
+                    self.relative(t)?,
+                    None,
+                );
+            }
+        }
+        for (key, need) in self.world.assignments().needs() {
+            if need.open().is_zero() {
+                continue;
+            }
+            let Some(c) = consumer_of(key, self.world, self.shop, Some(&self.factory.routes))?
+                .and_then(|c| nodes.consumer(c))
+            else {
+                continue;
+            };
+            let date = match key {
+                NeedKey::PlannedLine(id, r) => self.world.lots()[&id].line(r).map(|l| l.need_date),
+                NeedKey::PlannedTransfer(id, _) => Some(self.world.lots()[&id].release_date),
+                NeedKey::JobLine(id, line) => dates
+                    .get(&mrp_core::DemandRef::WorkOrderOperationLine(
+                        id.line_key(line),
+                    ))
+                    .copied(),
+                NeedKey::Transfer(id, _) => dates
+                    .get(&mrp_core::DemandRef::TransferOrderLine(id.key()))
+                    .copied(),
+                _ => None,
+            }
+            .ok_or_else(|| error::invalid_plan(format!("missing date for {key:?}")))?;
+            let pool = pools
+                .entry(need.node().clone())
+                .or_insert_with(|| Pool::new(&need.node().item_id.0));
+            nodes.need(pool, c, need.open(), self.midnight(date)?);
+        }
+        s.pools = pools
+            .into_values()
+            .filter(|p| !p.needs.is_empty())
+            .collect();
+        Ok(())
+    }
 }

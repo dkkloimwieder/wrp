@@ -311,6 +311,14 @@ The scheduler rejects values below `-1`.
 For any value other than zero, keep `--material on` or `"material_mode":"on"`.
 The API returns HTTP 422 with code `invalid_data` if the value breaks either rule.
 Send `"material_scope":"order"` to wait for all parts.
+
+Finite scheduling shares free stock and receipts by item, site and demand pool.
+A job can use safety stock. Only hard allocations reserve units.
+A shortage message names the item and the missing units.
+Use `wamn-mrp set-supply-links fixed` to keep every MRP assignment.
+Use `shared` to restore the default. The same setting is available as `supply_links`
+in `PUT /api/setting/capacity`, `POST /api/scheduling/run` and simulation policies.
+Override it for one run with `wamn-sched run --supply-links fixed`.
 This scope also requires material checks. The API returns HTTP 422 for an invalid scope or combination.
 The `sched_run` table records both settings for each run.
 

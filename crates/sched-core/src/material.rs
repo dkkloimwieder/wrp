@@ -43,7 +43,7 @@ pub enum Consumer {
 }
 
 /// The source of the goods.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Supply {
     /// Stock on hand, ready without a date.
     Inventory,

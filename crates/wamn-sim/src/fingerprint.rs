@@ -207,11 +207,10 @@ pub(crate) async fn fingerprint(
             format!("SELECT md5('{table}' || t::text) COLLATE \"C\" AS row FROM {table} t{filter}")
         });
         let rows = rows.collect::<Vec<_>>().join(" UNION ALL ");
-        let checksum: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        let query = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT md5(coalesce(string_agg(row, '' ORDER BY row), '')) FROM ({rows}) r"
-        )))
-        .fetch_one(&mut *db)
-        .await?;
+        )));
+        let checksum: String = query.fetch_one(&mut *db).await?;
         parts.insert((*part).to_owned(), checksum.into());
     }
     Ok(Value::Object(parts))

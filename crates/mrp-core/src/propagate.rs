@@ -577,6 +577,17 @@ impl Timing<'_> {
     }
 }
 
+/// Earliest receipt before any delay from other inputs.
+pub(crate) fn earliest_receipt(
+    receipt: &SupplyOccurrence,
+    today: NaiveDate,
+    calendars: &CalendarIndex<'_>,
+) -> Result<Option<NaiveDate>, PlanError> {
+    Ok(Timing::Existing(receipt)
+        .project(std::iter::empty(), today, calendars)?
+        .date())
+}
+
 fn existing(
     receipt: &SupplyOccurrence,
     floor: Option<NaiveDate>,

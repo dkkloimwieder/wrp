@@ -223,6 +223,7 @@ const POLICY: &[Field] = &[
     optional("capacity_buffer_days", Shape::Whole(0, DAYS)),
     optional("max_days_early", Shape::Whole(-1, DAYS)),
     optional("material_scope", Shape::OneOf(&["operation", "order"])),
+    optional("supply_links", Shape::OneOf(&["shared", "fixed"])),
     optional(
         "priority_policy",
         Shape::OneOf(&[

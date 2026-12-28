@@ -9,9 +9,10 @@ const FIRM: &str = "/api/mrp/planned-order/firm";
 #[sqlx::test(migrations = "../../migrations")]
 async fn capacity_setting_limits_and_run_override(pool: PgPool) -> Result<()> {
     for limit in [json!(1), json!(100), json!("87.25")] {
-        let body = json!({"plan_capacity":true,"capacity_limit_pct":limit});
+        let body = json!({"plan_capacity":true,"capacity_limit_pct":limit,"supply_links":"fixed"});
         let response = call(&pool, "PUT", SETTING, &serde_json::to_vec(&body)?, 200).await?;
         assert_eq!(response["plan_capacity"], true);
+        assert_eq!(response["supply_links"], "fixed");
     }
     for limit in ["0.99", "100.01"] {
         let body = json!({"plan_capacity":false,"capacity_limit_pct":limit});
@@ -19,6 +20,7 @@ async fn capacity_setting_limits_and_run_override(pool: PgPool) -> Result<()> {
     }
     let setting = &get(&pool, "/api/catalog").await?["system_setting"][0];
     assert_eq!(setting["plan_capacity"], true);
+    assert_eq!(setting["supply_links"], "fixed");
     assert_eq!(setting["capacity_limit_pct"], "87.25");
     let on = plan(&pool).await?;
     assert_eq!(on["plan_capacity"], true);

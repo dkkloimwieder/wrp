@@ -8,8 +8,8 @@
 //!    calendar coverage, assignment policy, phase order and envelope.
 //!    For each transfer, check status, planned dispatch, open days, transit,
 //!    `late_s` and reason.
-//! 4. Check precedence and material. Then check that each transfer has the
-//!    first trip after its limits. Check group availability and durations.
+//! 4. Check precedence and material. Check the first possible trip
+//!    when no other transfer can claim the stock. Check group availability and durations.
 //! 5. Check sparse load rows and the full multiset of exceptions.
 //!
 //! The verifier does not recompute latest finishes. Each latest finish
@@ -47,7 +47,7 @@ use transfers::Transfers;
 /// by type, order, operation, transfer, target, timestamp and count. Ignore
 /// reason text. Compute the exact arrival and `late_s` of each transfer from
 /// its reported dispatch.
-/// The limits of a transfer allow exactly one dispatch, which this check requires.
+/// Check the first dispatch only when waiting claims cannot change it.
 /// Do not search for placements of operations or infer selection order, waiting, latest
 /// finishes, the exact value of an operation's `late_s` or root causes.
 ///
@@ -79,6 +79,13 @@ pub(crate) fn verify_schedule(
     if config.horizon_end_at <= SchedTime(0) {
         return Err(error::invalid_snapshot("nonpositive scheduling horizon"));
     }
+    let shared =
+        finite && config.material_mode == MaterialConstraintMode::On && !snapshot.pools.is_empty();
+    let replay = if shared {
+        crate::shared::replay(snapshot, result)?
+    } else {
+        Default::default()
+    };
     let buckets = index(&snapshot.load_buckets, |b| &b.bucket_id, "bucket")?;
     if buckets.values().any(|b| b.start_at >= b.end_at) {
         return Err(error::invalid_snapshot("empty or reversed load bucket"));
@@ -103,7 +110,13 @@ pub(crate) fn verify_schedule(
     check_precedence(config.horizon_end_at, &ops, &mut transfers, edges)?;
     for op in ops.values() {
         if config.material_mode == MaterialConstraintMode::On {
-            op.check_material()?;
+            if !op.blocked_by(ExceptionType::MaterialUnavailable)
+                || !replay
+                    .short
+                    .contains(&NodeKey::Operation(op.row.op_key.clone()))
+            {
+                op.check_material()?;
+            }
         } else if op.blocked_by(ExceptionType::MaterialUnavailable) {
             return Err(error::invalid_result(format!(
                 "material unavailable with material constraints off for {:?}",
@@ -111,10 +124,19 @@ pub(crate) fn verify_schedule(
             )));
         }
     }
-    for transfer in transfers.values() {
+    for (id, transfer) in &mut transfers {
+        if let Some(t) = replay.dispatch.get(*id) {
+            transfer.wait_for(Some(*t));
+        }
+        if shared
+            && transfer.blocked_by(ExceptionType::MaterialUnavailable)
+            && replay.short.contains(&NodeKey::Transfer((*id).clone()))
+        {
+            continue;
+        }
         transfer.check_material(config.material_mode)?;
     }
-    transfers::check_first_trips(snapshot, &transfers)?;
+    transfers::check_first_trips(snapshot, &transfers, &replay)?;
     for op in ops.values() {
         op.check_work()?;
     }
@@ -1064,6 +1086,7 @@ mod tests {
         let mut snapshot = builder.build();
         snapshot.resources[0].efficiency_factor = Decimal::new(5, 1);
         let result = SchedulingResult {
+            placement_order: Vec::new(),
             operations: vec![
                 scheduled(&cut, 0, 9, 2, 5),
                 scheduled(&mark, 12, 12, 0, 0),
@@ -1119,6 +1142,7 @@ mod tests {
         let key = op_key(&b.order("parts", 1, [op]), "cut");
         let run = booking(&key, &LoadTarget::Resource(id), BookingPhase::Run, 0, 1);
         let result = SchedulingResult {
+            placement_order: Vec::new(),
             operations: vec![scheduled(&key, 0, 1, 0, 1)],
             transfers: vec![],
             bookings: vec![run.clone(), run],
@@ -1179,6 +1203,7 @@ mod tests {
             required_capabilities: vec![],
         };
         let result = SchedulingResult {
+            placement_order: Vec::new(),
             operations: vec![scheduled(&key, 0, 6, 0, 6)],
             transfers: vec![],
             bookings: vec![booking(&key, &target, BookingPhase::Run, 0, 6)],
@@ -1465,6 +1490,7 @@ mod tests {
         let mut s = b.build();
         // [2,3) is closed, but the run skips the open second [3,4).
         let result = SchedulingResult {
+            placement_order: Vec::new(),
             operations: vec![scheduled(&key, 0, 5, 2, 1)],
             transfers: vec![],
             bookings: vec![
@@ -1533,6 +1559,7 @@ mod tests {
         let key = op_key(&order, "cut");
         let target = LoadTarget::Resource(s.resources[0].id.clone());
         let result = SchedulingResult {
+            placement_order: Vec::new(),
             operations: vec![scheduled(&key, start, end, 0, seconds)],
             transfers: vec![],
             bookings: if seconds == 0 {

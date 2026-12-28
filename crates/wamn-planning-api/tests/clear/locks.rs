@@ -111,6 +111,7 @@ async fn each_read_of_start_data_waits_for_a_deletion(pool: PgPool) -> TestResul
         capacity_mode: sched_core::CapacityMode::Finite,
         direction: sched_core::Direction::Forward,
         material_mode: sched_core::MaterialConstraintMode::On,
+        supply_links: None,
         material_scope: wamn_sched::MaterialScope::Operation,
         max_days_early: 0,
         priority_policy: sched_core::PriorityPolicy::DueDate,

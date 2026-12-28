@@ -99,7 +99,7 @@ pub(crate) struct Placement {
     pub(crate) bookings: Vec<ResourceBooking>,
     /// Whether busy resources delayed the window, always false in infinite mode (K20).
     pub(crate) waited: bool,
-    /// Why a transfer misses its planned dispatch, always absent for an operation.
+    /// Reason for a delayed dispatch or a shared material wait.
     pub(crate) delayed_by: Option<ExceptionType>,
 }
 
@@ -107,7 +107,7 @@ pub(crate) struct Placement {
 #[derive(Debug)]
 pub(crate) struct Baseline {
     /// Latest finish from section 4.3 step 3, or the due time of a transfer.
-    latest_finish_at: SchedTime,
+    pub(crate) latest_finish_at: SchedTime,
     /// Cause if the material-constrained infinite finish is late.
     cause: Option<ExceptionType>,
 }
@@ -143,6 +143,7 @@ pub(crate) fn report(
     baselines: &BTreeMap<&NodeKey, Baseline>,
 ) -> Result<SchedulingResult, SchedError> {
     let mut result = SchedulingResult {
+        placement_order: Vec::new(),
         operations: Vec::with_capacity(view.operations.len()),
         transfers: Vec::with_capacity(view.transfers.len()),
         bookings: Vec::new(),
@@ -187,13 +188,15 @@ pub(crate) fn report(
             let latest_finish_at = baseline.map_or(due_at, |b| b.latest_finish_at);
             if end > latest_finish_at {
                 outcome.late_s = end.0.abs_diff(latest_finish_at.0);
-                outcome.status_reason = Some(if let Some(cause) = baseline.and_then(|b| b.cause) {
-                    cause
-                } else if placement.waited {
-                    ExceptionType::CapacityConstrained
-                } else {
-                    ExceptionType::PredecessorDelayed
-                });
+                outcome.status_reason = Some(
+                    if let Some(reason) = baseline.and_then(|b| b.cause).or(placement.delayed_by) {
+                        reason
+                    } else if placement.waited {
+                        ExceptionType::CapacityConstrained
+                    } else {
+                        ExceptionType::PredecessorDelayed
+                    },
+                );
             }
             // Validation chains every adjacent pair of routing lines.
             if end > due_at
@@ -262,6 +265,7 @@ fn report_transfer(
             outcome.late_s = arrival_at.0.abs_diff(transfer.due_at.0);
             outcome.status_reason = baseline
                 .and_then(|b| b.cause)
+                .or(placement.delayed_by)
                 .or(Some(ExceptionType::PredecessorDelayed));
             report(ExceptionType::LateFinish, Some(arrival_at));
         }
@@ -1809,6 +1813,7 @@ mod tests {
         let mut s = b.build();
         s.orders[0].earliest_start_at = Some(SchedTime(3));
         let expected = |t| SchedulingResult {
+            placement_order: Vec::new(),
             operations: vec![ScheduledOperation {
                 op_key: op_key(&order, "check"),
                 scheduled_start_at: Some(SchedTime(t)),

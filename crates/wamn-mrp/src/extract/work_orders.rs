@@ -62,9 +62,11 @@ pub(super) async fn load(
     db: &mut PgConnection,
     timezone: &str,
     out: &mut Occurrences<'_>,
+    scheduled: Option<(&BTreeSet<Uuid>, &BTreeSet<Uuid>)>,
 ) -> Result<Vec<Input>, Error> {
     let mut pending = Vec::new();
-    let jobs_with_inputs = load_inputs(db, timezone, out, &mut pending).await?;
+    let (scheduled, ejected) = scheduled.unzip();
+    let jobs_with_inputs = load_inputs(db, timezone, out, &mut pending, scheduled).await?;
     let rows = sqlx::query_as::<_, Output>(
         "SELECT coalesce(f.mrp_start_date, f.release_date) AS mrp_start,
                 coalesce(f.mrp_due_date, f.available_date) AS mrp_due,
@@ -77,17 +79,24 @@ pub(super) async fn load(
                     JOIN work_order_operation_line_type t ON t.id = l.type_id
                     WHERE o.work_order_id = w.id AND t.code = 'input' AND l.consumed_quantity > 0
                 ) AS unstarted,
-                (w.planned_start_at AT TIME ZONE $1::text)::date AS planned_start_date,
-                (w.planned_end_at AT TIME ZONE $1::text)::date AS planned_end_date,
-                (w.required_completion_at AT TIME ZONE $1::text)::date AS required_completion_date
+                CASE WHEN NOT (w.id = ANY($2)) OR isfinite(w.planned_start_at)
+                     THEN (w.planned_start_at AT TIME ZONE $1::text)::date END AS planned_start_date,
+                CASE WHEN NOT (w.id = ANY($2)) OR isfinite(w.planned_end_at)
+                     THEN (w.planned_end_at AT TIME ZONE $1::text)::date END AS planned_end_date,
+                CASE WHEN NOT (w.id = ANY($2)) OR isfinite(w.required_completion_at)
+                     THEN (w.required_completion_at AT TIME ZONE $1::text)::date END AS required_completion_date
          FROM work_order w
          LEFT JOIN mrp_firm_planned_order f ON f.converted_work_order_id=w.id AND f.item_id=w.item_id
          JOIN work_order_status s ON s.id = w.status_id
          JOIN item i ON i.id = w.item_id
          LEFT JOIN unit_of_measure u ON u.id = w.uom_id AND u.uom_type_id = i.uom_type_id
-         WHERE s.open ORDER BY w.id",
+         WHERE s.open AND (NOT (w.id = ANY($3)) OR EXISTS (
+             SELECT FROM allocation_line l WHERE l.supply_work_order_id=w.id
+         )) ORDER BY w.id",
     )
     .bind(timezone)
+    .bind(scheduled.into_iter().chain(ejected).flatten().copied().collect::<Vec<_>>())
+    .bind(ejected.into_iter().flatten().copied().collect::<Vec<_>>())
     .fetch_all(&mut *db)
     .await?;
 
@@ -101,14 +110,24 @@ pub(super) async fn load(
         let rate = row
             .conversion_rate
             .ok_or_else(|| error::wrong_work_order_uom(&row.number, None, Some(row.uom_id)))?;
+        // Keep a hard endpoint without a date or free output.
+        let rejected = ejected.is_some_and(|ids| ids.contains(&row.id));
         let mut supply = out.receipt(
             SupplyType::WorkOrder,
             row.id,
             format!("order:{}", row.id),
             node(row.item_id, row.site_location_id, row.demand_pool_id),
             base_quantity(row.remaining, rate)?,
-            row.planned_end_date.or(row.required_completion_date),
+            if rejected {
+                None
+            } else {
+                row.planned_end_date.or(row.required_completion_date)
+            },
         )?;
+        if rejected {
+            out.supplies.push(supply);
+            continue;
+        }
         supply.mrp_dates = row
             .mrp_start
             .zip(row.mrp_due)
@@ -156,6 +175,10 @@ pub(super) async fn load(
             undated.insert(row.id, (out.supplies.len(), unprocessed));
         }
         out.supplies.push(supply);
+    }
+    // The schedule gives these jobs their times.
+    if let Some(jobs) = scheduled {
+        undated.retain(|id, _| !jobs.contains(id));
     }
     if !undated.is_empty() {
         estimate_durations(
@@ -341,6 +364,7 @@ async fn load_inputs(
     timezone: &str,
     out: &mut Occurrences<'_>,
     pending: &mut Vec<Input>,
+    scheduled: Option<&BTreeSet<Uuid>>,
 ) -> Result<BTreeSet<Uuid>, Error> {
     // Physical issues already include scrap. Subtract them from gross demand
     // in the line unit, then round only the final base-unit requirement.
@@ -355,6 +379,12 @@ async fn load_inputs(
 
     let mut jobs_with_inputs = BTreeSet::new();
     for row in rows {
+        if let Some(jobs) = scheduled {
+            let id = row.try_get("work_order_id")?;
+            if !jobs.contains(&id) {
+                continue;
+            }
+        }
         // A ratio alone is invalid even if the line also lacks an item.
         if let Some(line) = row.try_get::<Option<&str>, _>("ratio_line")? {
             return Err(error::posting_quantity(format!(
@@ -362,7 +392,7 @@ async fn load_inputs(
             )));
         }
         let row = Input::from_row(&row)?;
-        if row.need_date <= out.snapshot.calc_horizon_date {
+        if scheduled.is_some() || row.need_date <= out.snapshot.calc_horizon_date {
             jobs_with_inputs.insert(row.work_order_id);
         } else if !row.referenced || row.quantity == Some(Decimal::ZERO) {
             // A rounded zero cannot take a reservation, but must still fail

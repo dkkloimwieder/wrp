@@ -30,6 +30,7 @@ mod lineage;
 mod material;
 mod phantom;
 mod places;
+pub mod shared;
 mod soft;
 mod state;
 
@@ -269,6 +270,18 @@ pub fn day_table(snapshot: &PlanningSnapshot, node: &PoolNodeKey) -> Result<Stri
     Ok(text)
 }
 
+fn phantom_source<'a>(
+    sources: &[&'a ItemSource],
+    day: NaiveDate,
+    snapshot: &PlanningSnapshot,
+    node: &crate::NodeKey,
+) -> Result<&'a ItemSource, PlanError> {
+    let (day, valid) = sources_for(sources, day, snapshot);
+    choose(valid.into_iter().map(|source| (source, ())), |_| None)
+        .map(|(source, ())| source)
+        .ok_or_else(|| error::missing_route(node.clone(), day, Box::new([])))
+}
+
 fn net_pools<'a>(
     snapshot: &'a PlanningSnapshot,
     graph: &SourcingGraph,
@@ -357,10 +370,7 @@ fn net_pools<'a>(
                 }
             } else if !policy.requires_engineering_def {
                 phantom::expand(plan, &pool, requirements.clone(), &catalog, |day| {
-                    let (day, valid) = sources_for(sources, day, snapshot);
-                    choose(valid.into_iter().map(|source| (source, ())), |_| None)
-                        .map(|(source, ())| source)
-                        .ok_or_else(|| error::missing_route(node.clone(), day, Box::new([])))
+                    phantom_source(sources, day, snapshot, node)
                 })?;
             }
             requirements.end = plan.result.requirements.len();

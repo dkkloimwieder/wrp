@@ -438,3 +438,43 @@ async fn goods_from_outside_the_mrp_scope_count_like_a_purchase(pool: PgPool) ->
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn shared_sale_counts_both_sources(pool: PgPool) -> Result {
+    let origin = Fixture::new(pool.clone()).await?;
+    let dest = destination(&origin, origin.site.subsidiary).await?;
+    let s = SchedFixture { base: &origin };
+    let shifts = s.calendar("always").await?;
+    s.exception(shifts, at(0), at(30), true).await?;
+    for (name, f) in [("there", &dest), ("here", &origin)] {
+        s.resource(name, shifts, "work_center", Some(f.site.work_center))
+            .await?;
+    }
+    let item = moved(&origin, &dest, "part", 0).await?;
+    dest.work_order("local", item, 1, 0, 2, 3).await?;
+    dest.sales_line(dest.sales_order("sale").await?, 1, item, 2, 0, 6)
+        .await?;
+    let mrp = plan(&pool, None).await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate=1")
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE bom_operation SET run_rate=1")
+        .execute(&pool)
+        .await?;
+    let options = wamn_sched::RunOptions {
+        run_type: wamn_sched::RunType::Simulation,
+        extract: wamn_sched::ExtractOptions {
+            horizon_end_at: at(20),
+            material_mode: sched_core::MaterialConstraintMode::On,
+            mrp_run_id: Some(mrp),
+            ..s.options()
+        },
+    };
+    let run = wamn_sched::run(&pool, &options).await?.run_id;
+    let summary = get(&pool, &format!("{PATH}?run={run}")).await?;
+    let sales = &summary["sales_lines"];
+    assert_eq!(sales["made"], 1, "{sales}");
+    assert_eq!(sales["transferred"], 1, "{sales}");
+    assert_eq!(sales["evaluated"], 1, "{sales}");
+    Ok(())
+}

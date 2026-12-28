@@ -153,6 +153,7 @@ async fn converted_work_order_and_its_operations_appear_in_the_schedule(
     let run = &scheduling["sched_run"][0];
     assert_eq!(run["id"], schedule["run_id"]);
     assert_eq!(run["mrp_run_id"], second["run_id"]);
+    assert_eq!(run["supply_links"], "shared");
     assert_eq!(run["capacity_mode"], "finite");
     assert_eq!(run["direction"], "forward");
     assert_eq!(run["material_mode"], "on");
@@ -252,6 +253,7 @@ async fn a_second_authoritative_schedule_is_rejected(pool: PgPool) -> Result<()>
             capacity_mode: sched_core::CapacityMode::Finite,
             direction: sched_core::Direction::Forward,
             material_mode: sched_core::MaterialConstraintMode::On,
+            supply_links: None,
             material_scope: wamn_sched::MaterialScope::Operation,
             max_days_early: 0,
             priority_policy: sched_core::PriorityPolicy::DueDate,
@@ -392,7 +394,7 @@ async fn scheduling_uses_the_requested_plan_and_checks_options(pool: PgPool) -> 
         json!({
             "mrp_run_id":id, "snapshot_at":SNAPSHOT, "horizon_days":2, "capacity_mode":"infinite",
             "direction":"backward", "material_mode":"off", "priority_policy":"setup_aware_due_date",
-            "lookahead_s":3600, "fail_fast":true, "simulation":true
+            "lookahead_s":3600, "fail_fast":true, "simulation":true, "supply_links":"fixed"
         }),
         200,
     )
@@ -402,6 +404,7 @@ async fn scheduling_uses_the_requested_plan_and_checks_options(pool: PgPool) -> 
     let run = &doc["sched_run"][0];
     assert_eq!(run["mrp_run_id"], *id);
     assert_eq!(run["horizon_end_at"], "2026-01-07T00:00:00.000000Z");
+    assert_eq!(run["supply_links"], "fixed");
     assert_eq!(run["capacity_mode"], "infinite");
     assert_eq!(run["direction"], "backward");
     assert_eq!(run["material_mode"], "off");

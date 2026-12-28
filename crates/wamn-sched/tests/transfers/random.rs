@@ -239,6 +239,8 @@ async fn test_15_random_plants_follow_every_rule(pool: PgPool) -> Result<()> {
         local_chain(&local, n, &mut draw).await?;
     }
     let mut options = options(mrp(&pool).await?);
+    // CHECK calculates each trip from its MRP pegs.
+    options.extract.supply_links = Some(sched_core::shared::SupplyLinks::Fixed);
     options.extract.horizon_end_at = at(90);
     let data = extract(&pool, &options.extract).await?;
     assert_eq!(

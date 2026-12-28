@@ -129,6 +129,7 @@ impl<'a> Shop<'a> {
         result: &'a SchedulingResult,
         sequence: Vec<&'a NodeKey>,
         context: &ExplainContext<'a>,
+        makers: &'a BTreeMap<NodeKey, (NodeKey, EdgeLag)>,
     ) -> Self {
         let mut nodes = sequence.clone();
         nodes.sort_by_cached_key(|node| node_sort_key(view, node));
@@ -178,11 +179,14 @@ impl<'a> Shop<'a> {
                 })
                 .collect(),
             edges: Lists::collect(nodes.iter().map(|&node| {
-                view.predecessors[node].iter().map(|(from, lag)| Edge {
-                    from: positions[from],
-                    lag,
-                    days: crp::days(view, lag),
-                })
+                view.predecessors[node]
+                    .iter()
+                    .chain(makers.get(node))
+                    .map(|(from, lag)| Edge {
+                        from: positions[from],
+                        lag,
+                        days: crp::days(view, lag),
+                    })
             })),
             centers: centers(snapshot, view, &mut stations),
             buckets: view.load_buckets.values().copied().collect(),

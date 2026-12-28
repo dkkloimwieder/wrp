@@ -170,6 +170,7 @@ pub(crate) fn node(item: Uuid, site: Uuid, pool: Uuid) -> PoolNodeKey {
 // Collect orders separately while their calendars and policies borrow the snapshot.
 struct Occurrences<'a> {
     schedule: published::Schedule,
+    all_inputs: bool,
     snapshot: &'a PlanningSnapshot,
     calendars: schedule::CalendarIndex<'a>,
     processing: BTreeMap<(&'a ExtKey, &'a ExtKey), u32>,
@@ -179,10 +180,15 @@ struct Occurrences<'a> {
 }
 
 impl<'a> Occurrences<'a> {
-    fn new(snapshot: &'a PlanningSnapshot, schedule: published::Schedule) -> Result<Self, Error> {
+    fn new(
+        snapshot: &'a PlanningSnapshot,
+        schedule: published::Schedule,
+        all_inputs: bool,
+    ) -> Result<Self, Error> {
         Ok(Self {
             snapshot,
             schedule,
+            all_inputs,
             calendars: schedule::CalendarIndex::new(snapshot).map_err(error::receipt_schedule)?,
             processing: snapshot
                 .policies
@@ -248,7 +254,9 @@ impl<'a> Occurrences<'a> {
     }
 
     fn push_demand(&mut self, demand: DemandOccurrence) {
-        if demand.need_date <= self.snapshot.calc_horizon_date {
+        if demand.need_date <= self.snapshot.calc_horizon_date
+            || (self.all_inputs && demand.enables_supply.is_some())
+        {
             self.demands.push(demand);
         } else {
             self.future_demands.push(demand);
@@ -358,12 +366,48 @@ pub async fn extract_with_work(
     Ok((data, work))
 }
 
+/// Reads live material for a schedule without estimating new production.
+///
+/// # Errors
+/// Returns catalog, order, inventory and database errors from extraction.
+pub async fn schedule_material(
+    db: &mut PgConnection,
+    options: &ExtractOptions,
+    scheduled: &BTreeSet<Uuid>,
+    ejected: &BTreeSet<Uuid>,
+) -> Result<PlanningSnapshot, Error> {
+    let mut options = options.clone();
+    options.plan_capacity = Some(false);
+    Ok(read_rows(
+        db,
+        &options,
+        &mut None,
+        None,
+        None,
+        Some((scheduled, ejected)),
+    )
+    .await?
+    .0
+    .snapshot)
+}
+
 async fn read_inputs(
+    db: &mut PgConnection,
+    options: &ExtractOptions,
+    used: &mut Option<UsedSettings>,
+    editing: Option<&mut catalog::Faults>,
+    work: Option<&mut OpeningHours>,
+) -> Result<(Extracted, Option<String>), Error> {
+    read_rows(db, options, used, editing, work, None).await
+}
+
+async fn read_rows(
     db: &mut sqlx::PgConnection,
     options: &ExtractOptions,
     used: &mut Option<UsedSettings>,
     mut editing: Option<&mut catalog::Faults>,
     mut work: Option<&mut OpeningHours>,
+    scheduled: Option<(&BTreeSet<Uuid>, &BTreeSet<Uuid>)>,
 ) -> Result<(Extracted, Option<String>), Error> {
     if let Some(limit) = options.capacity_limit_pct
         && !(Decimal::ONE..=Decimal::ONE_HUNDRED).contains(&limit)
@@ -514,7 +558,9 @@ async fn read_inputs(
         snapshot.capacity = Some(input);
         missing_orders = missing;
     }
-    master::load_durations(db, operations, &replenishing, &mut snapshot).await?;
+    if scheduled.is_none() {
+        master::load_durations(db, operations, &replenishing, &mut snapshot).await?;
+    }
     if let Some(input) = &snapshot.capacity {
         capacity::check(&replenishing, input, missing_orders, &mut warnings)?;
     }
@@ -529,14 +575,14 @@ async fn read_inputs(
     } else {
         stock::load(db, options.snapshot_at, &timezone, snapshot_date).await?
     };
-    let mut rows = Occurrences::new(&data.snapshot, schedule)?;
+    let mut rows = Occurrences::new(&data.snapshot, schedule, scheduled.is_some())?;
     let (mut pending_inputs, mut releases) = (Vec::new(), orders::Releases::default());
     if let Some(sales) = &options.rows.sales {
         for sale in sales.iter() {
             rows.push_demand(orders::given_sale(sale, common_pool));
         }
     } else {
-        pending_inputs = work_orders::load(db, &timezone, &mut rows).await?;
+        pending_inputs = work_orders::load(db, &timezone, &mut rows, scheduled).await?;
         releases = orders::load(db, &timezone, options, &mut rows, &mut data.warnings).await?;
         transfers::load(db, &timezone, &mut rows, &mut data.warnings).await?;
         firm_planned_orders::load(db, &mut rows).await?;

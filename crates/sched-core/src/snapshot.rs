@@ -427,6 +427,9 @@ pub struct StaticSchedule {
 /// All inputs to one deterministic scheduling run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchedulingSnapshot {
+    /// Shared material by item, site and demand pool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pools: Vec<crate::shared::Pool>,
     /// Run policies and horizon.
     pub config: ScheduleConfig,
     /// Pre-expanded resource calendars.
