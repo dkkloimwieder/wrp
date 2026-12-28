@@ -375,3 +375,23 @@ fn step_23_safety_stock_covers_a_scrapped_wheel() {
         assert_eq!(balance.processing(), units(0));
     }
 }
+
+#[test]
+fn step_24_press_stops_at_noon() {
+    let (plant, nodes) = shop();
+    let mut events = losing(&[], &Events::default());
+    let press = sched_core::ExtKey("press".into());
+    let stop = sched_core::TimeInterval {
+        start_at: hour(8, 12),
+        end_at: hour(8, 16),
+    };
+    events.station_failure = Some((press.clone(), stop));
+    let run = run(&plant, 12, Some(&events));
+    show(&run, &nodes);
+    assert_eq!(run.log.stops, [(press, hour(8, 12), hour(8, 16))]);
+    orders(&run, &nodes, &[8], &[4], 0, 0);
+    shifts(&run, &nodes[1], &[(8, 8, 12), (9, 8, 12)]);
+    shifts(&run, &nodes[0], &[(9, 12, 16), (10, 8, 12)]);
+    assert_eq!(run.shipped(0), Some(hour(10, 12)));
+    check_empty(&run, &nodes);
+}
