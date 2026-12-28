@@ -3,7 +3,7 @@
 //! A row has the units, the start or order day and the due day. Every day is a working day.
 
 use mrp_core::{
-    CombineStart, PlanningResult, PlanningSnapshot, PoolNodeKey,
+    ActionType, CombineStart, PlanningResult, PlanningSnapshot, PoolNodeKey,
     fixture::{SnapshotBuilder, day},
     plan,
 };
@@ -38,6 +38,14 @@ fn base() -> (SnapshotBuilder, Nodes) {
 
 fn offset(date: chrono::NaiveDate) -> i64 {
     (date - day(0)).num_days()
+}
+
+/// Returns the day on which the only need of an item is covered.
+fn covered(result: &PlanningResult, node: &PoolNodeKey) -> Option<i64> {
+    let mut needs = result.requirements.iter().filter(|r| r.node == *node);
+    let need = needs.next().unwrap();
+    assert!(needs.next().is_none());
+    need.projected_coverage_date.map(offset)
 }
 
 /// Compares all planned orders with the rows of the table.
@@ -163,4 +171,20 @@ fn step_06_seven_days_combined_from_the_first_need() {
         ("spoke", 36, 6, 8),
     ];
     check(&s, &nodes, &rows);
+}
+
+#[test]
+fn step_07_real_frames_come_three_days_late() {
+    let (mut b, nodes) = base();
+    b.po(&nodes[2], 4, 12);
+    let rows = [("bike", 4, 9, 10), ("wheel", 8, 8, 9), ("spoke", 24, 6, 8)];
+    let result = check(&b.build(), &nodes, &rows);
+    let late = result.actions.iter();
+    let mut late = late.filter(|a| a.action_type == ActionType::RescheduleIn);
+    let frames = late.next().unwrap();
+    assert_eq!(frames.node, nodes[2]);
+    assert_eq!(frames.scheduled_date, Some(day(12)));
+    assert_eq!(frames.suggested_date, Some(day(9)));
+    assert!(late.next().is_none());
+    assert_eq!(covered(&result, &nodes[0]), Some(13));
 }
