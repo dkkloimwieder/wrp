@@ -219,3 +219,20 @@ fn step_08_the_plan_stays_while_the_work_goes_on() {
     let result = check(&s, &nodes, &[]);
     assert_eq!(result.actions, []);
 }
+
+#[test]
+fn step_09_the_wheel_job_gave_seven_wheels() {
+    let (mut b, nodes) = base();
+    b.free_stock(&nodes[1], 7);
+    b.free_stock(&nodes[2], 4);
+    let mut s = b.build();
+    s.snapshot_date = day(9);
+    // The spokes come on day 11, so the wheel is ready on day 12 and the bikes on day 13.
+    let rows = [("bike", 4, 9, 10), ("wheel", 1, 9, 10), ("spoke", 3, 9, 11)];
+    let result = check(&s, &nodes, &rows);
+    for (node, ready) in [(&nodes[3], 11), (&nodes[1], 12), (&nodes[0], 13)] {
+        let order = result.planned_orders_for_node(node).next().unwrap();
+        assert_eq!(order.projected_available_date, Some(day(ready)));
+    }
+    assert_eq!(covered(&result, &nodes[0]), Some(13));
+}
