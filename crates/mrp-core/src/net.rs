@@ -774,6 +774,19 @@ mod tests {
         s.policies[1].safety_stock_qty = Decimal::TWO;
         s.policies[1].safety_stock_policy = SafetyStockPolicy::Hard;
 
+        if ordinary_day == 1 {
+            // D1 draws below the floor. R6 admits the D2 purchase, so
+            // both inputs take stock and the purchase restores the floor.
+            let result = crate::plan(&s)?;
+            assert_eq!(result.planned_orders_for_node(&motor).count(), 0);
+            for demand in [&ordinary, &retained] {
+                let row = result.requirement(demand).expect("motor requirement");
+                assert_eq!(row.covered_on_time_qty, Decimal::ONE);
+                assert_eq!(result.pegs(row.id).next().unwrap().supply, stock);
+            }
+            // With no tolerance the D2 purchase is restricted to the retained job.
+            s.open_order_tolerance_days = 0;
+        }
         let result = crate::plan(&s)?;
         for (demand, supply) in [(retained, po), (ordinary, stock)] {
             let row = result.requirement(&demand).expect("motor requirement");

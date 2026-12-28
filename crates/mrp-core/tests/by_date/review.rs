@@ -255,3 +255,42 @@ fn an_overdue_firm_order_gets_no_second_order_after_less_processing() {
         assert_eq!(coverage(&result), on(&[3]));
     }
 }
+
+#[test]
+fn an_ungrouped_shortage_uses_the_tolerance_beyond_the_horizon() {
+    for (floor, fixed) in [(false, false), (false, true), (true, false)] {
+        let mut b = SnapshotBuilder::default();
+        let pump = b.item("pump");
+        b.buy(&pump, 0);
+        if !floor {
+            b.sale(&pump, 10, 5);
+        }
+        b.po(&pump, 10, 6);
+        let mut s = b.build();
+        s.calc_horizon_date = day(5);
+        s.display_horizon_date = day(5);
+        s.policies[0].combine_days = 0;
+        if fixed {
+            s.policies[0].lot_sizing_rule = LotSizingRule::Foq;
+            s.policies[0].fixed_order_qty = Some(Decimal::TEN);
+        }
+        s.open_order_tolerance_days = 5;
+        if floor {
+            s.policies[0].safety_stock_qty = Decimal::TEN;
+            s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
+            s.open_order_tolerance_days = 6;
+        }
+        let result = plan(&s).unwrap();
+        assert!(
+            result.planned_orders.is_empty(),
+            "floor {floor}, fixed {fixed}"
+        );
+        if !floor {
+            assert_eq!(coverage(&result), on(&[6]));
+        }
+        s.open_order_tolerance_days = 0;
+        let result = plan(&s).unwrap();
+        assert_eq!(result.planned_orders.len(), 1);
+        assert_eq!(result.planned_orders[0].quantity, Decimal::TEN);
+    }
+}

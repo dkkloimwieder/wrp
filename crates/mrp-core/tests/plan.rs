@@ -394,7 +394,7 @@ fn poq_counts_only_free_balances_once_and_excludes_the_end_date() -> Result<(), 
 }
 
 #[test]
-fn f9_future_production_is_only_for_retained_inputs() -> Result<(), PlanError> {
+fn f9_retained_production_also_restores_the_floor_within_tolerance() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let pump = b.item("pump");
     let motor = b.item("motor");
@@ -424,17 +424,15 @@ fn f9_future_production_is_only_for_retained_inputs() -> Result<(), PlanError> {
             supply
         );
     }
-    let lots: Vec<_> = result
-        .planned_orders_for_node(&motor)
-        .map(|lot| (lot.available_date, lot.quantity))
-        .collect();
-    assert_eq!(lots, [(day(4), Decimal::ONE)]);
+    // One of the five D2 units covers the retained input. The surplus
+    // restores the floor before a new purchase could arrive on D4.
+    assert_eq!(result.planned_orders_for_node(&motor).count(), 0);
     let breaches: Vec<_> = result
         .actions_by_type(ActionType::Shortage)
         .filter(|a| a.node == motor)
         .map(|a| (a.scheduled_date, a.suggested_date))
         .collect();
-    assert_eq!(breaches, [(Some(day(1)), Some(day(4)))]);
+    assert_eq!(breaches, [(Some(day(1)), Some(day(2)))]);
     let policy = &mut s.policies[1];
     policy.planning_method = PlanningMethod::Rop;
     policy.lot_sizing_rule = LotSizingRule::Foq;
@@ -757,7 +755,7 @@ fn check_retained_purchase_breach(stock: i32) -> Result<(), PlanError> {
     let job = b.work_order(&pump, 1, 3, 4, Some(1));
     b.hard_allocation(&job, &sale, 1);
     let input = b.work_order_input(&job, &motor, 1, 3);
-    b.free_stock(&motor, stock);
+    let inventory = b.free_stock(&motor, stock);
     b.sale(&motor, 1, 1);
     let po = b.po(&motor, 1, 2);
     let mut s = b.build();
@@ -772,11 +770,20 @@ fn check_retained_purchase_breach(stock: i32) -> Result<(), PlanError> {
         .filter(|a| a.node == motor)
         .map(|a| (a.scheduled_date, a.suggested_date, a.scheduled_qty))
         .collect();
-    assert_eq!(breaches, [(Some(day(1)), Some(day(4)), Some(Decimal::ONE))]);
+    let gap = |a, b| (Some(day(a)), Some(day(b)), Some(Decimal::ONE));
+    let supply = if stock == 2 {
+        // Both needs take stock. The D2 purchase restores the floor
+        // until the second draw on D3. The new purchase arrives on D4.
+        assert_eq!(breaches, [gap(1, 2), gap(3, 4)]);
+        inventory
+    } else {
+        assert_eq!(breaches, [gap(1, 4)]);
+        po
+    };
     let peg = result
         .requirement(&input)
         .and_then(|row| result.pegs(row.id).next());
-    assert_eq!(peg.map(|p| &p.supply), Some(&po));
+    assert_eq!(peg.map(|p| &p.supply), Some(&supply));
     assert_eq!(result.planned_orders.len(), 1);
     assert_eq!(result.planned_orders[0].available_date, day(4));
     assert_eq!(result.planned_orders[0].quantity, Decimal::ONE);

@@ -256,19 +256,12 @@ pub(super) fn run(
         }
     };
     if !pool.beyond_horizon.is_empty() {
-        // Only ordinary shortages can extend the shared pool. Use Step A
-        // with every candidate visible to discover how far its searches reach.
-        if let Some(routes) = routes
-            && policy.mrp_enabled()
-            && (plan.with_capacity || routes.group_days() > 0)
-        {
+        // Step A finds the shared cutoff for every MRP shortage, including
+        // the safety floor, independent of grouping and capacity.
+        if routes.is_some() && policy.mrp_enabled() {
             let mut probe = daily(plan, pool, true, 0, anchor)?;
             probe.cutoff = probe.cutoff.max(Some(plan.calc_horizon_date));
-            // Without capacity only a shortage of material extends the
-            // shared cutoff. The floor can still use receipts inside it.
-            if plan.with_capacity {
-                probe.safety = safety;
-            }
+            probe.safety = safety;
             probe.tolerance = tolerance;
             probe.run(arrival, |_, _| true, |peaks, _, _| Ok(vec![peaks[0].units]))?;
             pool.running_cutoff = probe.cutoff;
