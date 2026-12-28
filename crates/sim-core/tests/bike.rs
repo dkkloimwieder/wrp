@@ -329,3 +329,22 @@ fn step_21_frames_arrive_two_days_late() {
     assert_eq!(run.shipped(0), Some(hour(11, 16)));
     check_empty(&run, &nodes);
 }
+
+fn two_sales() -> (Plant, Nodes) {
+    let (mut plant, nodes) = shop();
+    plant.opening.sales.push(sale("2", &nodes[0], 2, 12));
+    (plant, nodes)
+}
+
+#[test]
+fn step_22_two_separate_sales() {
+    let (plant, nodes) = two_sales();
+    let run = run(&plant, 14, None);
+    show(&run, &nodes);
+    orders(&run, &nodes, &[8, 4], &[4, 2], 0, 0);
+    shifts(&run, &nodes[1], &[(8, 8, 16), (10, 8, 12)]);
+    shifts(&run, &nodes[0], &[(9, 8, 16), (11, 8, 12)]);
+    assert_eq!(run.shipped(0), Some(hour(10, 0)));
+    assert_eq!(run.shipped(1), Some(hour(12, 0)));
+    check_empty(&run, &nodes);
+}
