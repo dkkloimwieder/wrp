@@ -22,7 +22,9 @@ fn group() -> PlantSpec {
 #[test]
 fn daily_release_week() -> Result<(), Box<dyn std::error::Error>> {
     let mut failures = Vec::new();
-    for plant in [case_a(), case_b(), case_c(), case_d(), group()] {
+    let mut separate = case_c();
+    separate.combine_days = 0;
+    for plant in [case_a(), case_b(), case_c(), case_d(), separate, group()] {
         for combine_start in [CombineStart::FirstNeed, CombineStart::Fixed] {
             let mut input = plant.inputs()?;
             input.inputs.snapshot.combine_start = combine_start;

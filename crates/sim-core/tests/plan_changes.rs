@@ -4,6 +4,12 @@
 //! days for the rest. `crates/wamn-sim/tests/plan_changes.rs` runs the cases on a database.
 //! The check itself is in `sim_core::fixture::changes`.
 
+use mrp_core::horizon::calculation_horizon;
+use rust_decimal::Decimal;
+use sim_core::engine::RandomEvents;
+use sim_core::fixture::follow::{follow_short, follow_with};
+use sim_core::random::Trial;
+use sim_core::settings::{Events, PriorityRule, Range};
 use std::collections::BTreeMap;
 
 use sim_core::fixture::changes::{Field, PlanView, Progress, all_changes, changes, table};
@@ -301,5 +307,141 @@ fn a_canceled_order_frees_part_of_a_shared_day() -> TestResult {
         .ok_or("missing pump release")?;
     assert_eq!(change.reason, Reason::OtherOrder, "{change}");
     assert!(change.detail.contains("gate"));
+    Ok(())
+}
+#[test]
+fn row_13_nothing_changes_without_a_lost_unit() -> TestResult {
+    let zero = || Some(Range::normal(Decimal::ZERO, Decimal::ZERO));
+    let events = Events {
+        part_use_pct: zero(),
+        assembly_scrap_pct: zero(),
+        ..Events::default()
+    };
+    let events = RandomEvents::new(Trial { seed: 1, number: 1 }, &events)?;
+    let weekly = Days {
+        replan: 7,
+        ..daily(7)
+    };
+    for plant in [case_a(), case_b(), case_c(), case_d()] {
+        for days in [daily(7), weekly] {
+            let plain = run(&plant, days)?;
+            let mut inputs = plant.inputs()?;
+            days.set(&mut inputs);
+            let names = plant.sale_names();
+            for other in [
+                follow_with(&inputs, &names, Some(&events))?,
+                follow_short(&inputs, &names, Some(&events))?,
+            ] {
+                assert_eq!(other.days, plain.days, "case {}, {days:?}", plant.name);
+                assert_eq!(other.world, plain.world, "case {}, {days:?}", plant.name);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Test 13 of the order for another priority rule: work on time never changes a plan.
+#[test]
+fn row_13_nothing_changes_with_the_rule_latest_start() -> TestResult {
+    let weekly = Days {
+        replan: 7,
+        ..daily(7)
+    };
+    for plant in [case_a(), case_b(), case_c(), case_d()] {
+        for days in [daily(7), weekly] {
+            let mut inputs = plant.inputs()?;
+            days.set(&mut inputs);
+            inputs.settings.policies[0].priority_policy = PriorityRule::LatestStart;
+            let run = follow(&inputs, &plant.sale_names())?;
+            assert_eq!(late_sales(&plant, &run), [], "case {}", plant.name);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn early_purchases_keep_the_plan_and_the_shipping_days() -> TestResult {
+    for plant in [case_a(), case_b(), case_c(), case_d()] {
+        let once = shipping_days(&run_once(&plant)?);
+        let mut moved = 0;
+        for days in [
+            daily(7),
+            Days {
+                replan: 7,
+                ..daily(7)
+            },
+        ] {
+            let purchases = |early: u32| -> TestResult<_> {
+                let mut inputs = plant.inputs()?;
+                days.set(&mut inputs);
+                let snapshot = &mut inputs.inputs.snapshot;
+                for row in &mut snapshot.policies {
+                    row.order_early_days = early;
+                }
+                let display = chrono::Days::new(plant.days.into());
+                for (day, horizon) in &mut inputs.horizons {
+                    *horizon = calculation_horizon(snapshot, *day, *day + display)?;
+                }
+                let last = inputs.horizons.values().copied().max();
+                snapshot.calc_horizon_date = last.ok_or("a plan")?;
+                let run = follow(&inputs, &plant.sale_names())?;
+                assert_eq!(shipping_days(&run), once, "{} {early}", plant.name);
+                let first = run.days[0].view.planned.iter();
+                let bought = first.filter(|order| order.hours.is_empty());
+                let dates = bought.map(|order| (order.place.clone(), order.receipt_date));
+                let mut dates: Vec<_> = dates.collect();
+                dates.sort();
+                Ok(dates)
+            };
+            let (late, early) = (purchases(0)?, purchases(3)?);
+            assert_eq!(late.len(), early.len());
+            for (late, early) in late.iter().zip(&early) {
+                assert!(early.0 == late.0 && early.1 <= late.1, "{early:?} {late:?}");
+                moved += usize::from(early.1 < late.1);
+            }
+        }
+        assert!(moved > 0, "case {}", plant.name);
+    }
+    Ok(())
+}
+fn values(plan: &PlanView, gone: &BTreeMap<String, String>) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    let orders = plan.planned.iter();
+    for order in orders.filter(|order| !gone.contains_key(&order.id)) {
+        let (quantity, dates) = (order.quantity, (order.release_date, order.receipt_date));
+        let text = format!("{:?} {} {quantity} {dates:?}", order.place, order.source);
+        *counts.entry(text).or_default() += 1;
+    }
+    counts
+}
+
+#[test]
+fn the_check_agrees_with_a_plain_count_of_all_orders() -> TestResult {
+    let mut different = 0;
+    for plant in [case_c(), case_d()] {
+        for release in [0, 7] {
+            let run = run(&plant, daily(release))?;
+            for [before, after] in run.days.array_windows() {
+                let found = changes(&before.view, &after.view, &after.progress);
+                let planned = found.iter().any(|row| row.field != Field::Priority);
+                let old = values(&before.view, &after.progress.released);
+                let new = values(&after.view, &BTreeMap::new());
+                assert_eq!(planned, old != new, "{}", after.view.date);
+                assert!(!planned || release == 0, "{}", after.view.date);
+                // The release window now follows the schedule. Exercise a
+                // positive comparison even when consecutive plans agree.
+                if release == 0 && !after.view.planned.is_empty() {
+                    let mut edited = after.view.clone();
+                    edited.planned[0].quantity += Decimal::ONE;
+                    let found = changes(&before.view, &edited, &after.progress);
+                    let counted = values(&edited, &BTreeMap::new());
+                    assert_ne!(old, counted);
+                    assert!(found.iter().any(|row| row.field == Field::Quantity));
+                    different += 1;
+                }
+            }
+        }
+    }
+    assert!(different > 5, "{different}");
     Ok(())
 }

@@ -269,7 +269,26 @@ fn a_planned_lot_that_moves_to_an_earlier_need_replaces_no_unit() {
         },
     );
     let pumps = jobs(&short, &pump);
+    // The D35 sale enters the scheduled release window first. Both
+    // pieces retain that due time. The second sale keeps all 100 units.
     assert_eq!(pumps, [98, 2, 100].map(units));
+    let released: Vec<_> = short
+        .log
+        .created
+        .iter()
+        .filter_map(|(at, id)| {
+            let (_, _, job, qty) = short.log.finished.iter().find(|row| row.1 == *id)?;
+            (*job.node == pump).then_some((day_of(*at), day_of(job.due_at), *qty))
+        })
+        .collect();
+    assert_eq!(
+        released,
+        [
+            (28, 35, units(98)),
+            (29, 35, units(2)),
+            (32, 37, units(100))
+        ]
+    );
     let second = short
         .log
         .finished
@@ -507,42 +526,81 @@ fn a_loss_reaches_a_planned_lot_through_real_orders() {
         for item in &tower.items[1..] {
             assert_eq!(jobs(&run, item), [98, 2].map(units), "{name} {item:?}");
         }
-        // The gate, frame, house and tower can start short at successive plans.
-        // With nine days ahead and plans every two days they release in pairs.
-        let start = match (replan_days, release_days) {
-            (1, _) | (2, 9) => None,
-            (2, _) => Some(24), // D18, 20, 22, 24
-            (3, _) => Some(27), // D18, 21, 24, 27
-            (4, _) => Some(28), // D16, 20, 24, 28
-            (7, _) => Some(35), // D14, 21, 28, 35
+        // D22 and D23 cannot combine once overdue. Releasing the
+        // separate 98-unit jobs lets the upper levels run together
+        // while the two-unit orders still wait for the lost motors.
+        let (day, levels, canceled_items): (_, _, &[&str]) = match (replan_days, release_days) {
+            (1, _) | (2, 9) => (22, 0, &[]),
+            (2, _) => (24, 1, &["tower"]),
+            (3 | 4, _) => (24, 2, &["house", "tower"]),
+            (7, _) => (28, 2, &["house", "tower"]),
             _ => unreachable!("known plan interval"),
         };
-        let ship = start.map_or(hour(22, 0), |d| SchedTime(hour(d, 0).0 + 98 * 3600 / 25));
+        let ship = SchedTime(hour(day, 0).0 + levels * 98 * 3600 / 25);
         assert_eq!(run.shipped(0), Some(ship), "{name}");
-        assert_eq!(canceled(&run), 0, "{name}");
+        assert_eq!(canceled_pairs(&run), canceled_items, "{name}");
     }
 }
 
 /// The other part of the pumps comes late too, for its own reason.
 #[test]
 fn an_order_above_keeps_its_units_if_all_its_parts_come_together() {
-    // Replacement motors finish on D26 or D23. D33 first enters the
-    // seven or ten day window on D27 or D24, with all motors in stock.
-    for (seals, gates) in [(22, &[98, 2][..]), (33, &[100]), (34, &[100])] {
+    for seals in [22, 28, 32, 33, 34] {
         let tower = tower(&["motor", "pump", "gate"], 18, Some(seals));
-        for release_days in [7, 10] {
+        for (release_days, replacement) in [(7, 26), (10, 23)] {
             let run = tower.run(release_days);
-            println!("{seals} {release_days}: {:?}", run.shipped(0));
-            let made = jobs(&run, &tower.items[2]);
-            let expected: Vec<_> = gates.iter().copied().map(units).collect();
-            assert_eq!(
-                made, expected,
-                "seals on day {seals}, release {release_days}"
-            );
+            let motors = run
+                .log
+                .finished
+                .iter()
+                .find(|row| *row.2.node == tower.items[0] && row.3 == units(2))
+                .unwrap();
+            assert_eq!(day_of(motors.0), replacement);
+            // At release the replacement is still missing, or the D18
+            // and D19 orders already belong to separate overdue days.
+            let gates = &tower.items[2];
+            assert_eq!(jobs(&run, gates), [units(98), units(2)]);
+            let missing: &[&str] = if seals >= 33 || (seals == 22 && release_days == 10) {
+                &[]
+            } else {
+                &["gate", "pump"]
+            };
+            assert_eq!(canceled_pairs(&run), missing);
+            let gate = run
+                .log
+                .finished
+                .iter()
+                .find(|row| *row.2.node == *gates && row.3 == units(98))
+                .unwrap();
+            let created = run
+                .log
+                .created
+                .iter()
+                .find(|row| row.1 == gate.1)
+                .unwrap()
+                .0;
+            assert!(created < motors.0 || day_of(created) > 19);
             assert!(run.shipped(0) >= Some(hour(seals, 0)));
-            assert!(run.shipped(1).is_some() && canceled(&run) == 0);
+            assert!(run.shipped(1).is_some());
         }
     }
+}
+
+/// Every canceled job in the tower must be for exactly the two lost units.
+fn canceled_pairs(run: &Run) -> Vec<&str> {
+    let mut items = Vec::new();
+    for (_, id) in &run.log.created {
+        if run.log.finished.iter().any(|row| row.1 == *id) || run.world.jobs().contains_key(id) {
+            continue;
+        }
+        let (at, lot) = run.log.lots[id];
+        let plan = run.plans.iter().find(|p| p.at == at).unwrap();
+        let order = plan.plan.lots.iter().find(|l| l.id == lot).unwrap();
+        assert_eq!(order.quantity, units(2));
+        items.push(order.node.item_id.0.as_str());
+    }
+    items.sort_unstable();
+    items
 }
 
 /// Goods between two sites have the same rule as a job.
