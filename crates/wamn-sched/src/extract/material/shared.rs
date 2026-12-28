@@ -358,6 +358,21 @@ pub(super) async fn load(
             }
         }
     }
+    // A missing sale can name an ejected job. It supplies no units.
+    if !ejected.is_empty() {
+        for (id, item, site, group) in sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid)>(
+            "SELECT id, item_id, site_location_id, demand_pool_id
+             FROM work_order WHERE id = ANY($1) ORDER BY id",
+        )
+        .bind(ejected.into_iter().collect::<Vec<_>>())
+        .fetch_all(&mut *db)
+        .await?
+        {
+            if let Some(pool) = pools.get_mut(&node(item, site, group)) {
+                pool.ejected = Some(Supply::Order(OrderRef::WorkOrder(key(id))));
+            }
+        }
+    }
     let suppliers = pools
         .values()
         .flat_map(|p| p.outputs.iter().map(|r| &r.0))

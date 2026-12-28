@@ -90,18 +90,16 @@ pub(super) async fn load(
          JOIN work_order_status s ON s.id = w.status_id
          JOIN item i ON i.id = w.item_id
          LEFT JOIN unit_of_measure u ON u.id = w.uom_id AND u.uom_type_id = i.uom_type_id
-         WHERE s.open ORDER BY w.id",
+         WHERE s.open AND NOT (w.id = ANY($3)) ORDER BY w.id",
     )
     .bind(timezone)
     .bind(scheduled.into_iter().flatten().copied().collect::<Vec<_>>())
+    .bind(ejected.into_iter().flatten().copied().collect::<Vec<_>>())
     .fetch_all(&mut *db)
     .await?;
 
     let mut undated = BTreeMap::new();
     for row in rows {
-        if ejected.is_some_and(|ids| ids.contains(&row.id)) {
-            continue;
-        }
         // Core requires each input to name an existing supply. A job with
         // no output left can still have material to consume.
         if row.remaining.is_zero() && !jobs_with_inputs.contains(&row.id) {
