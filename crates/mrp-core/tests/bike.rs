@@ -129,3 +129,20 @@ fn step_04_safety_stock_of_two_wheels() {
     ];
     check(&s, &nodes, &rows);
 }
+
+#[test]
+fn step_05_a_second_sale_on_day_12() {
+    let (mut b, nodes) = base();
+    b.sale(&nodes[0], 2, 12);
+    let rows = [
+        ("bike", 4, 9, 10),
+        ("bike", 2, 11, 12),
+        ("wheel", 8, 8, 9),
+        ("wheel", 4, 10, 11),
+        ("frame", 4, 6, 9),
+        ("frame", 2, 8, 11),
+        ("spoke", 24, 6, 8),
+        ("spoke", 12, 8, 10),
+    ];
+    check(&b.build(), &nodes, &rows);
+}
