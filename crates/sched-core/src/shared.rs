@@ -53,6 +53,9 @@ pub struct Pool {
     /// Sale date, line and release positions in the explanation, and free units needed.
     #[serde(default)]
     pub sales: Vec<(SchedTime, usize, usize, Decimal)>,
+    /// Reserved external receipts by sale line and release.
+    #[serde(default)]
+    pub reserved_sales: Vec<(usize, usize, SchedTime)>,
     /// An ejected source can explain a shortage but provides no units.
     #[serde(default)]
     pub ejected: Option<crate::material::Supply>,
@@ -72,6 +75,7 @@ impl Pool {
         Self {
             item: item.into(),
             sales: Vec::new(),
+            reserved_sales: Vec::new(),
             ejected: None,
             item_id: crate::ExtKey(item.into()),
             receipts: vec![],
@@ -311,6 +315,7 @@ pub struct Replay {
     /// Operations that took goods from an arrival.
     pub users: BTreeMap<crate::TransferRef, Vec<crate::OpKey>>,
     pub(crate) short: std::collections::BTreeSet<NodeKey>,
+    pub(crate) contested: std::collections::BTreeSet<crate::TransferRef>,
     pub(crate) dispatch: BTreeMap<crate::TransferRef, SchedTime>,
     pub(crate) sales: BTreeMap<(usize, usize), SaleReceipts>,
 }
@@ -348,11 +353,21 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
             shortages.insert(NodeKey::Operation(o.op_key.clone()));
         }
     }
+    // Earlier waiting transfers can claim stock without a placement.
+    for p in &s.pools {
+        let trips = p.needs.iter().filter_map(|(k, _, _)| match k {
+            NodeKey::Transfer(id) => Some(id),
+            _ => None,
+        });
+        if trips.clone().take(2).count() == 2 {
+            replay.contested.extend(trips.cloned());
+        }
+    }
     for t in &r.transfers {
         let key = NodeKey::Transfer(t.transfer_ref.clone());
         if t.status_reason == Some(crate::ExceptionType::MaterialUnavailable) {
             shortages.insert(key);
-        } else if t.dispatch_at.is_some()
+        } else if (t.dispatch_at.is_some() && !replay.contested.contains(&t.transfer_ref))
             || t.status_reason == Some(crate::ExceptionType::NoFitInHorizon)
         {
             check.insert(key, Vec::new());
@@ -394,7 +409,7 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
             .iter()
             .filter_map(|(k, q, _)| Some((windows.get(k)?.0, k, *q)))
             .collect();
-        uses.sort_unstable();
+        uses.sort_unstable_by_key(|(at, k, _)| (*at, positions.get(k), *k));
         // Remove the candidate's own use from the final balance.
         let mut amounts = BTreeMap::new();
         for (key, q, _) in &p.needs {
@@ -448,24 +463,32 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
         }
         for (at, key, mut qty) in uses {
             for (r, _, maker) in &mut lots {
-                if r.qty > Decimal::ZERO && r.at <= at && r.last.is_none_or(|last| at <= last) {
-                    match (maker.as_deref(), key) {
-                        (Some(NodeKey::Operation(op)), NodeKey::Transfer(id)) => replay
-                            .suppliers
-                            .entry(id.clone())
-                            .or_default()
-                            .push(op.clone()),
-                        (Some(NodeKey::Transfer(id)), NodeKey::Operation(op)) => {
-                            replay.users.entry(id.clone()).or_default().push(op.clone())
-                        }
-                        _ => {}
+                if r.qty.is_zero() || r.at > at || r.last.is_some_and(|last| at > last) {
+                    continue;
+                }
+                // At a zero length step, take inputs before returning output.
+                if let Some(source) = *maker
+                    && windows.get(source).is_some_and(|w| w.0 == at)
+                    && positions.get(source) >= positions.get(key)
+                {
+                    continue;
+                }
+                match (maker.as_deref(), key) {
+                    (Some(NodeKey::Operation(op)), NodeKey::Transfer(id)) => replay
+                        .suppliers
+                        .entry(id.clone())
+                        .or_default()
+                        .push(op.clone()),
+                    (Some(NodeKey::Transfer(id)), NodeKey::Operation(op)) => {
+                        replay.users.entry(id.clone()).or_default().push(op.clone())
                     }
-                    let take = qty.min(r.qty);
-                    qty -= take;
-                    r.qty -= take;
-                    if qty.is_zero() {
-                        break;
-                    }
+                    _ => {}
+                }
+                let take = qty.min(r.qty);
+                qty -= take;
+                r.qty -= take;
+                if qty.is_zero() {
+                    break;
                 }
             }
             if qty > Decimal::ZERO {
@@ -485,6 +508,13 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
             }
         }
         lots.sort_by_key(|(r, k, _)| (r.last.is_none(), r.last, r.at, k.clone()));
+        for &(line, release, at) in &p.reserved_sales {
+            replay
+                .sales
+                .entry((line, release))
+                .or_default()
+                .push((Supply::External, Some(at)));
+        }
         let mut sales = p.sales.clone();
         sales.sort_unstable();
         for (date, line, release, mut qty) in sales {

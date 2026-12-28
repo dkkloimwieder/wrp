@@ -462,7 +462,10 @@ pub(crate) fn explain(
     let mut sale_rows = Vec::new();
     let mut external = BTreeMap::new();
     let mut lines = Vec::new();
-    let shared = snapshot.pools.iter().any(|p| !p.sales.is_empty());
+    let shared = snapshot
+        .pools
+        .iter()
+        .any(|p| !p.sales.is_empty() || !p.reserved_sales.is_empty());
     if shared {
         let replay = crate::shared::replay(snapshot, result)?;
         for (i, line) in context.sales.iter().enumerate() {

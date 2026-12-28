@@ -210,8 +210,19 @@ pub(super) async fn load(
                     .hard
                     .iter()
                     .filter(|g| g.requirement_id == r.id)
-                    .map(|g| source(&g.supply, known))
-                    .filter(|s| nodes.maker(s).is_some());
+                    .filter_map(|g| {
+                        let supply = source(&g.supply, known);
+                        if nodes.maker(&supply).is_some() || context.ejected.contains_key(&supply) {
+                            Some((supply, None))
+                        } else if !g.supply_uncertain && supply != Supply::Inventory {
+                            Some((
+                                Supply::Inventory,
+                                Some(time(&p.node, g.effective_avail_date?).1),
+                            ))
+                        } else {
+                            None
+                        }
+                    });
                 if qty.is_zero() && hard.clone().next().is_none() {
                     continue;
                 }
@@ -240,18 +251,18 @@ pub(super) async fn load(
                         supply,
                         need_end_at,
                     });
+                    line.need_dates.len() - 1
                 };
-                for supply in hard {
-                    link(supply);
+                for (supply, date) in hard {
+                    let release = link(supply);
+                    if let Some(t) = date {
+                        pool.reserved_sales.push((i, release, t));
+                    }
                 }
                 if !qty.is_zero() {
-                    link(Supply::Inventory);
-                    pool.sales.push((
-                        time(&p.node, r.need_date).0,
-                        i,
-                        line.need_dates.len() - 1,
-                        qty,
-                    ));
+                    let release = link(Supply::Inventory);
+                    pool.sales
+                        .push((time(&p.node, r.need_date).0, i, release, qty));
                 }
                 continue;
             }
@@ -382,7 +393,7 @@ pub(super) async fn load(
         for (k, _, lag) in &mut p.outputs {
             *lag = delays.get(k).cloned();
         }
-        if !p.needs.is_empty() || !p.sales.is_empty() {
+        if !p.needs.is_empty() || !p.sales.is_empty() || !p.reserved_sales.is_empty() {
             data.snapshot.pools.push(p);
         }
     }

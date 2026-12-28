@@ -2060,3 +2060,122 @@ async fn shared_reserved(pool: PgPool) -> TestResult {
     let on = run(&pool, &options).await?;
     check_lot(&pool, on.run_id, target, at(7), Some("test-part")).await
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn shared_future_reservation(pool: PgPool) -> TestResult {
+    let j = Job::new(&pool).await?;
+    let f = &j.f;
+    f.buy(j.part, 1).await?;
+    let stock = f.stock("bin", j.part, 2).await?;
+    let line = f
+        .sales_line(f.sales_order("sale").await?, 1, j.part, 2, 0, 300)
+        .await?;
+    f.lock(
+        f.allocation("lock").await?,
+        1,
+        j.part,
+        Supply::Inventory(&stock),
+        Demand::Sales(line, None),
+        2,
+    )
+    .await?;
+    let mut options = j.options();
+    options.supply_links = None;
+    let data = extract(&pool, &options).await?;
+    assert_eq!(
+        schedule(&data.snapshot)?.operations[0].status_reason,
+        Some(ExceptionType::MaterialUnavailable)
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn shared_ejected_reservation(pool: PgPool) -> TestResult {
+    let j = Job::new(&pool).await?;
+    let f = &j.f;
+    f.buy(j.part, 1).await?;
+    f.stock("bin", j.part, 2).await?;
+    let maker = f.work_order("maker", j.part, 2, 0, 1, 2).await?;
+    f.lock(
+        f.allocation("lock").await?,
+        1,
+        j.part,
+        Supply::Work(maker.id),
+        Demand::WorkInput(j.input),
+        2,
+    )
+    .await?;
+    sqlx::query("UPDATE work_order SET required_completion_at='infinity' WHERE id=$1")
+        .bind(maker.id)
+        .execute(&pool)
+        .await?;
+    let mut options = j.options();
+    options.supply_links = None;
+    let data = extract(&pool, &options).await?;
+    assert_eq!(data.ejected_orders.len(), 1);
+    assert_eq!(
+        schedule(&data.snapshot)?.operations[0].status_reason,
+        Some(ExceptionType::MaterialUnavailable)
+    );
+    assert!(
+        data.ejected_supplies
+            .values()
+            .flatten()
+            .any(|n| n.contains("maker"))
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn shared_sale_reservation(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let shop = SchedFixture { base: &f };
+    let cal = shop.calendar("full").await?;
+    shop.exception(cal, at(0), at(20), true).await?;
+    shop.resource("one", cal, "work_center", Some(f.site.work_center))
+        .await?;
+    let item = f.item("part").await?;
+    f.buy(item, 1).await?;
+    f.work_order("maker", item, 4, 0, 1, 2).await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate=1")
+        .execute(&pool)
+        .await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, item, 8, 0, 3)
+        .await?;
+    let buy = f
+        .purchase_line(f.purchase_order("buy").await?, 1, item, 4, 0, 8)
+        .await?;
+    f.lock(
+        f.allocation("lock").await?,
+        1,
+        item,
+        Supply::Purchase(buy, None),
+        Demand::Sales(sale, None),
+        4,
+    )
+    .await?;
+    let mrp = run_mrp(&pool).await?;
+    let extract = ExtractOptions {
+        mrp_run_id: Some(mrp.run_id),
+        material_mode: MaterialConstraintMode::On,
+        horizon_end_at: at(20),
+        ..shop.options()
+    };
+    let id = run(
+        &pool,
+        &RunOptions {
+            extract,
+            run_type: RunType::Simulation,
+        },
+    )
+    .await?
+    .run_id;
+    let ready: DateTime<Utc> =
+        sqlx::query_scalar("SELECT usable_at FROM sched_sale WHERE sched_run_id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(ready >= at(8), "{ready}");
+    Ok(())
+}

@@ -90,10 +90,12 @@ pub(super) async fn load(
          JOIN work_order_status s ON s.id = w.status_id
          JOIN item i ON i.id = w.item_id
          LEFT JOIN unit_of_measure u ON u.id = w.uom_id AND u.uom_type_id = i.uom_type_id
-         WHERE s.open AND NOT (w.id = ANY($3)) ORDER BY w.id",
+         WHERE s.open AND (NOT (w.id = ANY($3)) OR EXISTS (
+             SELECT FROM allocation_line l WHERE l.supply_work_order_id=w.id
+         )) ORDER BY w.id",
     )
     .bind(timezone)
-    .bind(scheduled.into_iter().flatten().copied().collect::<Vec<_>>())
+    .bind(scheduled.into_iter().chain(ejected).flatten().copied().collect::<Vec<_>>())
     .bind(ejected.into_iter().flatten().copied().collect::<Vec<_>>())
     .fetch_all(&mut *db)
     .await?;
@@ -108,14 +110,24 @@ pub(super) async fn load(
         let rate = row
             .conversion_rate
             .ok_or_else(|| error::wrong_work_order_uom(&row.number, None, Some(row.uom_id)))?;
+        // Keep a hard endpoint without a date or free output.
+        let rejected = ejected.is_some_and(|ids| ids.contains(&row.id));
         let mut supply = out.receipt(
             SupplyType::WorkOrder,
             row.id,
             format!("order:{}", row.id),
             node(row.item_id, row.site_location_id, row.demand_pool_id),
             base_quantity(row.remaining, rate)?,
-            row.planned_end_date.or(row.required_completion_date),
+            if rejected {
+                None
+            } else {
+                row.planned_end_date.or(row.required_completion_date)
+            },
         )?;
+        if rejected {
+            out.supplies.push(supply);
+            continue;
+        }
         supply.mrp_dates = row
             .mrp_start
             .zip(row.mrp_due)

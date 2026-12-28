@@ -114,8 +114,13 @@ pub(crate) fn schedule<'v>(
         if ready.is_empty() {
             if retry && !progress {
                 for (_, key) in waiting {
+                    let Some(&(i, _)) = reasons.get(key) else {
+                        placements
+                            .insert(key, unscheduled(view, key, ExceptionType::NoFitInHorizon)?);
+                        sequence.push(key);
+                        continue;
+                    };
                     if let Some(trace) = limits.as_mut() {
-                        let (i, _) = reasons[key];
                         let pool = &snapshot.pools[i];
                         trace.parts.entry(key.clone()).or_default().insert(
                             std::sync::Arc::new(crate::material::PartItem {
@@ -187,7 +192,7 @@ pub(crate) fn schedule<'v>(
                             let earlier = &needs[other][&i];
                             if let Some(limit) = claim_time(
                                 view,
-                                config,
+                                snapshot,
                                 other,
                                 &placements,
                                 &needs,
@@ -224,20 +229,42 @@ pub(crate) fn schedule<'v>(
                 waiting.insert(rank, key);
                 continue 'pick;
             }
-            let placement = place(view, config, key, &placements, &occupied, at, |time| {
-                if let Some(parts) = needs.get(key) {
-                    for (&i, need) in parts {
-                        let q = need.required;
-                        let profile = claims.get(&i).map_or(&profiles[i], |c| &c.1);
-                        if profile.expires_between(from, time)
-                            && profile.first(time, q)? != Ok(time)
-                        {
-                            return Ok(false);
+            let deadline = limit_by
+                .and_then(|_| baselines.get(key))
+                .map(|b| b.latest_finish_at);
+            let placement = place(
+                view,
+                config,
+                key,
+                &placements,
+                &occupied,
+                (at, deadline),
+                |time| {
+                    if let Some(parts) = needs.get(key) {
+                        for (&i, need) in parts {
+                            let q = need.required;
+                            let profile = claims.get(&i).map_or(&profiles[i], |c| &c.1);
+                            if profile.expires_between(from, time)
+                                && profile.first(time, q)? != Ok(time)
+                            {
+                                return Ok(false);
+                            }
                         }
                     }
+                    Ok(true)
+                },
+            )?;
+            if placement.window == Err(ExceptionType::NoFitInHorizon)
+                && let Some((i, _)) = limit_by
+                && (!retry || pending_maker(&snapshot.pools[i], &placements))
+            {
+                reasons.remove(key);
+                waiting.insert(rank, key);
+                for &pool in needs[key].keys() {
+                    blocked[pool].insert(rank);
                 }
-                Ok(true)
-            })?;
+                continue 'pick;
+            }
             // Another part or a closed shift can move the start past expiry.
             // Every retry moves the lower bound strictly forward.
             if let Ok((start, _)) = placement.window
@@ -255,11 +282,7 @@ pub(crate) fn schedule<'v>(
         };
         claims.clear();
         progress = true;
-        let mut placement = placement;
         if let Some((i, ready)) = limit_by {
-            if matches!(key, NodeKey::Operation(_)) && ready.is_some() && placement.window.is_ok() {
-                placement.delayed_by = Some(ExceptionType::MaterialDelayed);
-            }
             let pool = &snapshot.pools[i];
             if let Some(trace) = limits.as_mut() {
                 if let Some((_, maker, lag)) = ready.and_then(|t| arrivals.get(&(i, t))) {
@@ -383,9 +406,7 @@ pub(crate) fn schedule<'v>(
         }
     }
     let mut result = crp::report(view, placements, &baselines)?;
-    if !profiles.is_empty()
-        && (!result.transfers.is_empty() || snapshot.pools.iter().any(|p| !p.upfront.is_empty()))
-    {
+    if !profiles.is_empty() {
         result.placement_order = sequence.iter().copied().cloned().collect();
     }
     for e in &mut result.exceptions {
@@ -409,16 +430,21 @@ pub(crate) fn schedule<'v>(
     Ok((result, sequence))
 }
 
+fn pending_maker(pool: &crate::shared::Pool, placed: &BTreeMap<&NodeKey, Placement>) -> bool {
+    pool.outputs.iter().any(|(k, _, _)| !placed.contains_key(k))
+}
+
 // Project unfinished predecessors with their own parts and calendars.
 fn claim_time(
     view: &Validated<'_>,
-    config: &ScheduleConfig,
+    snapshot: &SchedulingSnapshot,
     key: &NodeKey,
     placed: &BTreeMap<&NodeKey, Placement>,
     needs: &Needs<'_>,
     profiles: &[Profile],
     (pool, date): (usize, SchedTime),
 ) -> Result<Option<SchedTime>, SchedError> {
+    let config = &snapshot.config;
     let mut ends = BTreeMap::new();
     let mut stack = vec![key];
     while let Some(node) = stack.pop() {
@@ -465,10 +491,11 @@ fn claim_time(
                     if node == key && pool == i {
                         continue;
                     }
-                    let Ok(t) = profiles[i].first(at, q)? else {
-                        return Ok(None);
-                    };
-                    at = t;
+                    match profiles[i].first(at, q)? {
+                        Ok(t) => at = t,
+                        Err(_) if pending_maker(&snapshot.pools[i], placed) => {}
+                        Err(_) => return Ok(None),
+                    }
                 }
             }
             if at > config.horizon_end_at {
@@ -622,7 +649,7 @@ fn place(
     node: &NodeKey,
     placements: &BTreeMap<&NodeKey, Placement>,
     occupied: &Occupancy,
-    shared: SchedTime,
+    (shared, deadline): (SchedTime, Option<SchedTime>),
     usable: impl Fn(SchedTime) -> Result<bool, SchedError>,
 ) -> Result<Placement, SchedError> {
     let finish = |pred: &NodeKey| placements[pred].window.ok().map(|(_, end)| end);
@@ -719,7 +746,9 @@ fn place(
         run_s: winner.run_s,
         bookings,
         waited: free != Some((w.end_at, w.start_at)),
-        delayed_by: None,
+        delayed_by: free
+            .zip(deadline)
+            .and_then(|((end, _), due)| (end > due).then_some(ExceptionType::MaterialDelayed)),
     })
 }
 

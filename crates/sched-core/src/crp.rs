@@ -107,7 +107,7 @@ pub(crate) struct Placement {
 #[derive(Debug)]
 pub(crate) struct Baseline {
     /// Latest finish from section 4.3 step 3, or the due time of a transfer.
-    latest_finish_at: SchedTime,
+    pub(crate) latest_finish_at: SchedTime,
     /// Cause if the material-constrained infinite finish is late.
     cause: Option<ExceptionType>,
 }
@@ -189,10 +189,7 @@ pub(crate) fn report(
             if end > latest_finish_at {
                 outcome.late_s = end.0.abs_diff(latest_finish_at.0);
                 outcome.status_reason = Some(
-                    if let Some(reason) = placement
-                        .delayed_by
-                        .or_else(|| baseline.and_then(|b| b.cause))
-                    {
+                    if let Some(reason) = baseline.and_then(|b| b.cause).or(placement.delayed_by) {
                         reason
                     } else if placement.waited {
                         ExceptionType::CapacityConstrained

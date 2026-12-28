@@ -8,8 +8,8 @@
 //!    calendar coverage, assignment policy, phase order and envelope.
 //!    For each transfer, check status, planned dispatch, open days, transit,
 //!    `late_s` and reason.
-//! 4. Check precedence and material. Then check that each transfer has the
-//!    first trip after its limits. Check group availability and durations.
+//! 4. Check precedence and material. Check the first possible trip
+//!    when no other transfer can claim the stock. Check group availability and durations.
 //! 5. Check sparse load rows and the full multiset of exceptions.
 //!
 //! The verifier does not recompute latest finishes. Each latest finish
@@ -47,7 +47,7 @@ use transfers::Transfers;
 /// by type, order, operation, transfer, target, timestamp and count. Ignore
 /// reason text. Compute the exact arrival and `late_s` of each transfer from
 /// its reported dispatch.
-/// The limits of a transfer allow exactly one dispatch, which this check requires.
+/// Check the first dispatch only when waiting claims cannot change it.
 /// Do not search for placements of operations or infer selection order, waiting, latest
 /// finishes, the exact value of an operation's `late_s` or root causes.
 ///
@@ -136,7 +136,7 @@ pub(crate) fn verify_schedule(
         }
         transfer.check_material(config.material_mode)?;
     }
-    transfers::check_first_trips(snapshot, &transfers)?;
+    transfers::check_first_trips(snapshot, &transfers, &replay)?;
     for op in ops.values() {
         op.check_work()?;
     }

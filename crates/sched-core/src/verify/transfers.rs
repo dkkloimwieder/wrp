@@ -1,7 +1,6 @@
 //! Independent checks of dispatch, transit and arrival.
 //!
-//! This module shares no placement calculation with the scheduler. A transfer
-//! uses no resource, so its supplies and dates allow exactly one dispatch.
+//! A waiting claim can delay a shared dispatch even on an open route.
 
 use std::collections::BTreeMap;
 
@@ -87,6 +86,7 @@ pub(super) fn check_trips(
 pub(super) fn check_first_trips(
     snapshot: &SchedulingSnapshot,
     transfers: &Transfers<'_>,
+    replay: &crate::shared::Replay,
 ) -> Result<(), SchedError> {
     if transfers.is_empty() {
         return Ok(());
@@ -105,6 +105,11 @@ pub(super) fn check_first_trips(
     };
     let horizon = snapshot.config.horizon_end_at;
     for transfer in transfers.values() {
+        if transfer.row.dispatch_at.is_some()
+            && replay.contested.contains(&transfer.row.transfer_ref)
+        {
+            continue;
+        }
         transfer.check_first_trip(&clock, horizon, snapshot.config.material_mode, margin)?;
     }
     Ok(())

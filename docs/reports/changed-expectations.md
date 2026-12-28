@@ -12,8 +12,9 @@ This table covers part 3 of the shared supply order. It compares the tests with
 | `one_call_runs_and_stores_a_complete_simulation` | The base policy omits `supply_links`. | It stores `shared`. | Part 3 sets this default for new simulation policies. |
 | `example_sales_and_holders_survive_the_database` | Shared sale at noon in 6035742 | Shared sale at 10:00 | Scheduling summary and review 18. A sale uses the production finish without goods processing. |
 | `test_01_late_production_moves_the_transfer_and_the_receiving_job` | Shared dispatch reports `predecessor_delayed` in 6035742 | Shared dispatch reports `material_delayed` | Review 16. A shared material wait gives this reason. |
+| `a_later_pick_can_move_a_trip_back_inside_the_horizon` | No fit with the last purchase. | Dispatch on day 2. | Review N3 waits for the earlier maker. |
 
-Part 3 changes one input assertion, two counts and two stored settings documents. The review changes two shared cases added in 6035742.
+Part 3 changes one input assertion, two counts and two stored settings documents. The first review changes two shared cases added in 6035742. The second changes one transfer case.
 No quantities changed. No tests were deleted. Earlier changes to the dates of released work
 belong to the scheduled work change.
 

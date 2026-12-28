@@ -407,3 +407,99 @@ fn route_past_horizon_has_no_start_to_check() -> Result<(), SchedError> {
     );
     verify_schedule(&s, &result)
 }
+
+#[test]
+fn pending_maker_protects_urgent_stock() -> Result<(), SchedError> {
+    let mut s = plant(3);
+    let mut x = Pool::new("x");
+    x.receipt("stock", 1.into(), SchedTime(0), None);
+    for k in ["J0000", "J0001"] {
+        x.need(node(k), 1.into(), SchedTime(0));
+    }
+    let mut y = Pool::new("y");
+    y.need(node("J0000"), 1.into(), SchedTime(0));
+    y.output(node("J0002"), 1.into(), None);
+    s.pools = vec![x, y];
+    assert_eq!(starts(&s)?, [Some(1), None, Some(0)]);
+    Ok(())
+}
+
+#[test]
+fn late_receipt_waits_for_maker() -> Result<(), SchedError> {
+    let mut s = plant(2);
+    let mut x = Pool::new("x");
+    x.receipt("buy", 1.into(), SchedTime(20000), None);
+    x.need(node("J0000"), 1.into(), SchedTime(0));
+    x.output(node("J0001"), 1.into(), None);
+    s.pools.push(x);
+    assert_eq!(starts(&s)?, [Some(1), Some(0)]);
+    Ok(())
+}
+
+#[test]
+fn zero_work_cannot_feed_itself() -> Result<(), SchedError> {
+    let mut s = plant(1);
+    s.orders[0].operations[0].run_duration = RunDuration::FixedSeconds(0);
+    let r = schedule(&s)?;
+    let mut x = Pool::new("x");
+    x.need(node("J0000"), 1.into(), SchedTime(0));
+    x.output(node("J0000"), 1.into(), None);
+    s.pools.push(x);
+    assert!(verify_schedule(&s, &r).is_err());
+    Ok(())
+}
+
+#[test]
+fn lead_time_before_material() -> Result<(), SchedError> {
+    let mut s = plant(1);
+    s.orders[0].due_at = SchedTime(3);
+    s.orders[0].operations[0].run_duration = RunDuration::FixedSeconds(5);
+    let mut x = Pool::new("x");
+    x.receipt("buy", 1.into(), SchedTime(1), None);
+    x.need(node("J0000"), 1.into(), SchedTime(0));
+    s.pools.push(x);
+    assert_eq!(
+        schedule(&s)?.operations[0].status_reason,
+        Some(ExceptionType::InsufficientLeadTime)
+    );
+    Ok(())
+}
+
+#[test]
+fn capacity_after_timely_material() -> Result<(), SchedError> {
+    let mut s = plant(2);
+    s.config.priority_policy = PriorityPolicy::DueDate;
+    s.orders[0].due_at = SchedTime(2);
+    s.orders[0].operations[0].run_duration = RunDuration::FixedSeconds(5);
+    s.orders[1].due_at = SchedTime(3);
+    s.orders[1].operations[0].requirements = s.orders[0].operations[0].requirements.clone();
+    let mut x = Pool::new("x");
+    x.receipt("buy", 1.into(), SchedTime(1), None);
+    x.need(node("J0001"), 1.into(), SchedTime(0));
+    s.pools.push(x);
+    assert_eq!(
+        schedule(&s)?.operations[1].status_reason,
+        Some(ExceptionType::CapacityConstrained)
+    );
+    Ok(())
+}
+
+#[test]
+fn zero_work_cycle_requires_stock() -> Result<(), SchedError> {
+    let mut s = plant(2);
+    for o in &mut s.orders {
+        o.operations[0].run_duration = RunDuration::FixedSeconds(0);
+    }
+    for (a, b) in [("J0000", "J0001"), ("J0001", "J0000")] {
+        let mut p = Pool::new(a);
+        p.need(node(a), 1.into(), SchedTime(0));
+        p.output(node(b), 1.into(), None);
+        s.pools.push(p);
+    }
+    s.pools[1].receipt("start", 1.into(), SchedTime(0), None);
+    let r = schedule(&s)?;
+    verify_schedule(&s, &r)?;
+    s.pools[1].receipts.clear();
+    assert!(verify_schedule(&s, &r).is_err());
+    Ok(())
+}
