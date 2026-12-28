@@ -813,9 +813,16 @@ fn scheduled_days(
         OperationStatus::Running(run) if !operation.scheduled.is_empty() => {
             // The schedule already excludes progress posted before the run.
             // No more units are posted until this operation ends. Consume
-            // elapsed seconds from the earliest booked day first.
+            // only worked seconds from the earliest booked day first.
             let today = clock.date_at(now)?;
-            let mut elapsed = now.0.saturating_sub(run.start_at.0).max(0);
+            let mut elapsed = run
+                .segments
+                .iter()
+                .map(|segment| {
+                    let span = segment.interval;
+                    (span.end_at.min(now).0 - span.start_at.0).max(0)
+                })
+                .sum::<i64>();
             let mut days = BTreeMap::new();
             for (&day, &seconds) in &operation.scheduled {
                 let used = elapsed.min(seconds);

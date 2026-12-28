@@ -758,3 +758,27 @@ async fn a_late_start_keeps_the_hours_outside_the_slot_today(pool: PgPool) -> Te
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn step_19_closed_hours_do_not_finish_wheels(pool: PgPool) -> TestResult {
+    let spec = sim_core::fixture::plant::twelve_wheels();
+    let shop = Shop::new(&pool, &spec).await?;
+    shop.run_commands(date(8)).await?;
+    let firm: Uuid = sqlx::query_scalar("SELECT id FROM mrp_firm_planned_order")
+        .fetch_one(&pool)
+        .await?;
+    wamn_mrp::convert_firm_planned_order(&pool, firm).await?;
+    let (job, line, start, end): (Uuid, i32, Time, Time) = sqlx::query_as(
+        "SELECT w.work_order_id, w.line_number, s.scheduled_start_at, s.scheduled_end_at
+         FROM work_order_operation w CROSS JOIN sched_operation_schedule s",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(start, at(date(8)) + TimeDelta::hours(8));
+    assert_eq!(end, at(date(9)) + TimeDelta::hours(12));
+    shop.start(job, line, start).await?;
+    let options = shop.mrp_options(date(9), wamn_mrp::RunType::Authoritative);
+    let input = wamn_mrp::extract(&pool, &options.extract).await?.snapshot;
+    sim_core::fixture::plant::check_open_job(&input)?;
+    Ok(())
+}

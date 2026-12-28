@@ -610,3 +610,17 @@ fn yesterday_scheduled_four_hours_of_open_work() {
     assert_eq!(input.supplies[0].start_date, Some(date(0)));
     sim_core::fixture::plant::check_open_job(input).unwrap();
 }
+
+#[test]
+fn step_19_closed_hours_do_not_finish_wheels() {
+    let spec = sim_core::fixture::plant::twelve_wheels();
+    let mut plant = spec.inputs().unwrap();
+    let policy = &mut plant.settings.policies[0];
+    policy.replan_days = 1;
+    policy.schedule_days = Some(1);
+    policy.release_days = Some(7);
+    let log = follow_change(&plant, &spec.sale_names(), Change::None).unwrap();
+    let input = &log.inputs[9];
+    assert_eq!(input.supplies[0].start_date, Some(date(8)));
+    sim_core::fixture::plant::check_open_job(input).unwrap();
+}

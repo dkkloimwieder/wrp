@@ -1037,3 +1037,13 @@ pub fn check_open_job(s: &PlanningSnapshot) -> Result<(), mrp_core::PlanError> {
     assert_eq!(s.supplies[0].revised_eta_date, Some(today));
     Ok(())
 }
+
+/// Twelve wheels take two shifts, with a closed night between them.
+pub fn twelve_wheels() -> PlantSpec {
+    let mut plant = PlantSpec::new("wheels", 12);
+    plant.shift = (8, 16);
+    plant.station("press", "main");
+    plant.make("wheel", "main", 12, &[("press", 12)], &[]);
+    plant.sale("wheel", 12, 10);
+    plant
+}

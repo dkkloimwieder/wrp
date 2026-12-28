@@ -29,7 +29,7 @@
 ), placed AS (
     SELECT n.id, n.operation,
            least(1, n.remaining / nullif(coalesce(a.remaining_qty * n.conversion_rate, n.target), 0)) AS share,
-           coalesce(extract(epoch FROM $2 - n.real_start), 0) AS elapsed,
+           n.real_start,
            a.id AS slot, a.line_number, a.scheduled_start_at, a.scheduled_end_at,
            bool_and(a.id IS NOT NULL AND a.scheduled_start_at IS NOT NULL
                     AND a.scheduled_end_at IS NOT NULL) OVER (PARTITION BY n.id) AS complete
@@ -52,6 +52,13 @@
     FROM sched_resource_booking
     WHERE sched_run_id=$3
     GROUP BY operation_schedule_id
+), worked AS (
+    -- Only booked time between the real start and the snapshot counts.
+    SELECT slot, sum(extract(epoch FROM least(upper(span), $2)
+                                      - greatest(lower(span), real_start))) AS elapsed
+    FROM spans JOIN placed USING (slot)
+    WHERE real_start < upper(span) AND lower(span) < $2
+    GROUP BY slot
 ), days AS (
     -- Keep the latest seconds first. Open work from earlier days belongs to today.
     SELECT slot, greatest(d::date, ($2::timestamptz AT TIME ZONE $1)::date) AS day,
@@ -64,11 +71,11 @@
 ), loads AS (
     -- Keep later days first. Today takes the rest, including work that
     -- no longer fits between now and the end of today's slot.
-    SELECT placed.*, day, seconds,
+    SELECT placed.*, day, seconds, coalesce(elapsed, 0) AS elapsed,
            sum(seconds) OVER (PARTITION BY slot) AS total,
            coalesce(sum(seconds) OVER (PARTITION BY slot ORDER BY day DESC
                ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS later
-    FROM placed LEFT JOIN days USING (slot)
+    FROM placed LEFT JOIN days USING (slot) LEFT JOIN worked USING (slot)
     WHERE complete
 )
 SELECT id, operation, (scheduled_start_at AT TIME ZONE $1)::date,
