@@ -474,7 +474,7 @@ impl PlantSpec {
         let mut policies: Vec<_> = self.goods.iter().map(|good| self.policy(good)).collect();
         policies.sort_by_key(|row| (row.item_id.clone(), row.site_location_id.clone()));
         PlanningSnapshot {
-            open_order_tolerance_days: 5,
+            open_order_tolerance_days: None,
             combine_start: Default::default(),
             round_up_small_needs: false,
             max_plan_rows: None,
@@ -990,60 +990,6 @@ fn products(plant: &mut PlantSpec) {
         ("pump", 20, 58),
     ] {
         plant.sale(item, quantity, day);
-    }
-}
-
-/// Check the daily lots of case C against open supply on its MRP dates.
-pub fn check_open_orders(s: &PlanningSnapshot, result: &mrp_core::PlanningResult) {
-    for lot in &result.planned_orders {
-        let Some(due) = lot.mrp_due_date else {
-            continue;
-        };
-        let mut receipts = Decimal::ZERO;
-        let mut later = Decimal::ZERO;
-        for order in s.supplies.iter().filter(|o| o.node == lot.node) {
-            if let Some(day) = order.mrp_dates.map(|d| d.due).or(order.available_date) {
-                if day <= due {
-                    receipts += order.remaining_qty;
-                } else if day <= lot.available_date {
-                    later += order.remaining_qty;
-                }
-            }
-        }
-        if later.is_zero() {
-            continue;
-        }
-        let stock: Decimal = s
-            .opening_stock
-            .iter()
-            .filter(|o| o.node == lot.node)
-            .map(|o| o.free_qty)
-            .sum();
-        let earlier: Decimal = result
-            .planned_orders
-            .iter()
-            .filter(|o| o.node == lot.node && (o.mrp_due_date, o.id) < (Some(due), lot.id))
-            .map(|o| o.quantity)
-            .sum();
-        let needs: Decimal = result
-            .requirements
-            .iter()
-            .filter(|r| r.node == lot.node && r.need_date <= due)
-            .map(|r| r.required_qty)
-            .sum();
-        let safety: Decimal = s
-            .policies
-            .iter()
-            .filter(|p| p.item_id == lot.node.item_id)
-            .map(|p| p.safety_stock_qty)
-            .sum();
-        let gap = needs + safety - stock - receipts - earlier;
-        assert!(
-            gap > later,
-            "On {} open orders cover {gap} by {} for {lot:?}",
-            s.snapshot_date,
-            lot.available_date
-        );
     }
 }
 

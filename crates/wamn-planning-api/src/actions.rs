@@ -131,7 +131,8 @@ pub(crate) struct Capacity {
     capacity_buffer_days: Option<i32>,
     #[serde(default, deserialize_with = "present")]
     firm_window_days: Option<Value>,
-    open_order_tolerance_days: Option<i32>,
+    #[serde(default, deserialize_with = "present")]
+    open_order_tolerance_days: Option<Value>,
     capacity_period_days: Option<i32>,
     combine_start: Option<String>,
     supply_links: Option<sched_core::shared::SupplyLinks>,
@@ -202,9 +203,10 @@ pub(crate) async fn capacity(
         None | Some(Value::Null) => None,
         Some(v) => Some(setting_days("firm_window_days", v, "null")?),
     };
-    if input.open_order_tolerance_days.is_some_and(|days| days < 0) {
-        return Err(invalid("open_order_tolerance_days must be nonnegative."));
-    }
+    let tolerance = match &input.open_order_tolerance_days {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(setting_days("open_order_tolerance_days", v, "null")?),
+    };
     if !matches!(input.capacity_period_days, None | Some(1 | 7)) {
         return Err(invalid("capacity_period_days must be 1 or 7."));
     }
@@ -220,7 +222,7 @@ pub(crate) async fn capacity(
         Option<i64>,
         Option<i32>,
         Option<i32>,
-        i32,
+        Option<i32>,
         i32,
         String,
         String,
@@ -232,7 +234,7 @@ pub(crate) async fn capacity(
              max_plan_rows=CASE WHEN $4 THEN $5 ELSE max_plan_rows END,
              combine_days=CASE WHEN $6 THEN $7 ELSE combine_days END,
              firm_window_days=CASE WHEN $8 THEN $9 ELSE firm_window_days END,
-             open_order_tolerance_days=coalesce($10,open_order_tolerance_days),
+             open_order_tolerance_days=CASE WHEN $14 THEN $10 ELSE open_order_tolerance_days END,
              capacity_period_days=coalesce($11,capacity_period_days),
              combine_start=coalesce($12,combine_start), supply_links=coalesce($13,supply_links)
          WHERE singleton_key
@@ -248,10 +250,11 @@ pub(crate) async fn capacity(
         .bind(combined)
         .bind(input.firm_window_days.is_some())
         .bind(window)
-        .bind(input.open_order_tolerance_days)
+        .bind(tolerance)
         .bind(input.capacity_period_days)
         .bind(input.combine_start)
         .bind(input.supply_links.map(|v| v.code()))
+        .bind(input.open_order_tolerance_days.is_some())
         .fetch_one(&pool)
         .await?;
     Ok(Json(json!({

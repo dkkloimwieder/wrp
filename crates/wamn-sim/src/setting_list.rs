@@ -43,7 +43,16 @@ fn preset(preset: StartPreset) -> Value {
 ///
 /// Returns an error for a database failure.
 pub async fn setting_list(pool: &PgPool) -> Result<Value, Error> {
-    let system: (bool, Decimal, i32, Option<i32>, Decimal, i32, i32, String) = sqlx::query_as(
+    let system: (
+        bool,
+        Decimal,
+        i32,
+        Option<i32>,
+        Decimal,
+        Option<i32>,
+        i32,
+        String,
+    ) = sqlx::query_as(
         "SELECT plan_capacity, capacity_limit_pct, capacity_buffer_days, combine_days,
                 holding_cost_pct, open_order_tolerance_days, capacity_period_days, combine_start
          FROM system_setting WHERE singleton_key",

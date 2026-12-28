@@ -284,14 +284,17 @@ fn reschedule(
             continue;
         };
         let tolerance = receipt.material_due().filter(|&due| {
-            due > need && (due - need).num_days() <= i64::from(snapshot.open_order_tolerance_days)
+            due > need
+                && snapshot
+                    .open_order_tolerance_days
+                    .is_none_or(|days| (due - need).num_days() <= i64::from(days))
         });
         if available == need
             || (receipt.supply_type == SupplyType::FirmPlannedOrder && available <= need)
         {
             continue;
         }
-        let Some((scheduled, suggested, netting_date)) =
+        let Some((scheduled, suggested)) =
             receipt_dates(receipt, sources, calendars, available, need)
         else {
             continue;
@@ -317,16 +320,7 @@ fn reschedule(
             {
                 continue;
             }
-            // Distant receipts support the floor only with their unused balance.
-            let free = if netting_date <= snapshot.calc_horizon_date {
-                qty::checked_sub(receipt.remaining_qty, reserved)?
-            } else {
-                margins
-                    .get(node)
-                    .and_then(|margin| margin.distant.get(&key))
-                    .copied()
-                    .unwrap_or_default()
-            };
+            let free = qty::checked_sub(receipt.remaining_qty, reserved)?;
             if free > Decimal::ZERO
                 && let Some(margin) = margins.get_mut(node)
             {
@@ -713,14 +707,14 @@ fn receipt_dates(
     calendars: &CalendarIndex<'_>,
     available: NaiveDate,
     need: NaiveDate,
-) -> Option<(NaiveDate, NaiveDate, NaiveDate)> {
+) -> Option<(NaiveDate, NaiveDate)> {
     let snapshot_date = sources.snapshot.snapshot_date;
     let physical = net::physical_date(receipt)?;
     let site = calendars.site(&receipt.node.site_location_id).ok()?;
     let processing = receipt.gr_processing_days;
     // A delayed input can move the projected receipt past its original date.
-    let nominal = net::receipt_timing(receipt, snapshot_date, calendars).ok()?;
-    let scheduled = if nominal == Some(available) {
+    let nominal = net::receipt_timing(receipt, snapshot_date, calendars).ok()??;
+    let scheduled = if nominal == available {
         physical
     } else {
         receipt_by(&site, available, processing).ok()?
@@ -752,5 +746,5 @@ fn receipt_dates(
         let deadline = receipt_by(&site, need, processing).ok()?;
         site.next_working_day(deadline.max(snapshot_date)).ok()?
     };
-    Some((scheduled, suggested, nominal?))
+    Some((scheduled, suggested))
 }

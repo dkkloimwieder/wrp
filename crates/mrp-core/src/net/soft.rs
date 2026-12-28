@@ -182,7 +182,7 @@ impl Routes<'_> {
         if available <= trigger.day {
             return Ok((source, lots));
         }
-        let first = self.attainable_day(kind, trigger.day, peaks[0].gap.max(peaks[0].units))?;
+        let first = self.attainable_day(kind, trigger.day, peaks[0].units)?;
         let mut cutoff = first;
         for i in 1..count {
             let Peak {
@@ -287,18 +287,6 @@ impl Routes<'_> {
         } else {
             0
         })
-    }
-
-    /// Returns the last day of a receipt that replaces a refill of the safety stock.
-    pub(super) fn first_refill(&self, today: NaiveDate, units: Decimal) -> Option<NaiveDate> {
-        self.attainable_day(TriggerType::SafetyStockRefill, today, units)
-            .ok()
-    }
-
-    /// Returns the first day on which a new lot can serve a need, or none without a source.
-    pub(super) fn first_new_lot(&self, need: NaiveDate, units: Decimal) -> Option<NaiveDate> {
-        self.attainable_day(TriggerType::MrpShortage, need, units)
-            .ok()
     }
 
     pub(super) fn source(&self, id: &ExtKey) -> &ItemSource {
@@ -470,19 +458,10 @@ impl Routes<'_> {
             ));
         };
         // After hard matches the queue contains only free stock and dependable
-        // receipts within the calculation horizon. Future needs have no claim yet.
+        // receipts. Future needs have no claim yet.
         let mut position = Decimal::ZERO;
         for key in &pool.queue {
             position = qty::checked_add(position, pool.supplies[key].remaining_qty)?;
-        }
-        if self.snapshot.capacity.is_some() {
-            // Include dependable work even if its input chain was not retained
-            // for ordinary netting beyond the calculation horizon.
-            for balance in pool.supplies.values().filter(|b| {
-                b.receipt.is_some() && !b.uncertain && b.netting_date > Some(plan.calc_horizon_date)
-            }) {
-                position = qty::checked_add(position, balance.remaining_qty)?;
-            }
         }
         for row in &plan.result.requirements[requirements] {
             if row.need_date > plan.snapshot_date {
@@ -979,7 +958,7 @@ mod tests {
             ReqId(2),
             &SupplyRef::Planned(first.id),
             6,
-            Some(day(2)),
+            Some(day(6)),
             false,
         );
         assert_soft(

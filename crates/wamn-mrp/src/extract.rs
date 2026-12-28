@@ -150,7 +150,7 @@ pub struct Extracted {
 pub(crate) struct UsedSettings {
     pub(crate) plan_capacity: bool,
     pub(crate) combine_days: Option<u32>,
-    pub(crate) tolerance: i32,
+    pub(crate) tolerance: Option<i32>,
     pub(crate) period: i32,
     pub(crate) start: &'static str,
 }
@@ -426,7 +426,7 @@ async fn read_rows(
         tolerance,
         period,
         start,
-    ) = sqlx::query_as::<_, (i64, Uuid, String, Option<String>, i32, Option<i64>, Option<i32>, i32, i32, String)>(
+    ) = sqlx::query_as::<_, (i64, Uuid, String, Option<String>, i32, Option<i64>, Option<i32>, Option<i32>, i32, String)>(
         "SELECT c.last_firming_seq, p.id, s.timezone,
                 CASE WHEN coalesce($1, s.plan_capacity) THEN trim_scale(s.capacity_limit_pct)::text END,
                 s.capacity_buffer_days, s.max_plan_rows, s.combine_days,
@@ -482,7 +482,9 @@ async fn read_rows(
     let mut snapshot = PlanningSnapshot {
         combine_start,
         round_up_small_needs: false,
-        open_order_tolerance_days: master::days("open_order_tolerance_days", tolerance)?,
+        open_order_tolerance_days: tolerance
+            .map(|n| master::days("open_order_tolerance_days", n))
+            .transpose()?,
         max_plan_rows,
         capacity: None,
         snapshot_date,

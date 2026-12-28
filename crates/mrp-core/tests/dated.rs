@@ -235,7 +235,7 @@ fn tolerance_keeps_the_deficit_until_the_order_arrives() -> Result<(), PlanError
     );
     s.supplies[0].mrp_dates = None;
     assert_eq!(plan(&s)?, result);
-    s.open_order_tolerance_days = 4;
+    s.open_order_tolerance_days = Some(4);
     assert_eq!(plan(&s)?.planned_orders[0].mrp_due_date, Some(day(4)));
     Ok(())
 }
@@ -261,15 +261,16 @@ fn an_earlier_finish_moves_the_peg() -> Result<(), PlanError> {
 }
 
 #[test]
-fn r6_refill_waits_for_an_earlier_purchase() -> Result<(), PlanError> {
-    for (lead, expected) in [(10, vec![(25, 16)]), (3, vec![(0, 4), (25, 12)])] {
+fn tolerance_sets_the_day_of_the_refill() -> Result<(), PlanError> {
+    for (tolerance, expected) in [(None, vec![(20, 16)]), (Some(5), vec![(0, 4), (20, 12)])] {
         let mut b = SnapshotBuilder::default();
         let x = b.item("steel");
-        b.buy(&x, lead);
+        b.buy(&x, 10);
         b.po(&x, 16, 6);
-        b.sale(&x, 12, 12);
-        b.sale(&x, 16, 25);
+        b.sale(&x, 12, 10);
+        b.sale(&x, 16, 20);
         let mut s = b.build();
+        s.open_order_tolerance_days = tolerance;
         s.policies[0].safety_stock_qty = Decimal::from(4);
         let result = plan(&s)?;
         assert_eq!(
@@ -288,7 +289,7 @@ fn r6_refill_waits_for_an_earlier_purchase() -> Result<(), PlanError> {
 }
 
 #[test]
-fn r6_sale_waits_for_an_earlier_purchase() -> Result<(), PlanError> {
+fn late_purchase_still_gets_advice() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let x = b.item("steel");
     b.buy(&x, 10);
@@ -311,7 +312,7 @@ fn r6_sale_waits_for_an_earlier_purchase() -> Result<(), PlanError> {
 }
 
 #[test]
-fn a_group_counts_open_orders_through_the_first_arrival_at_each_peak() -> Result<(), PlanError> {
+fn a_group_counts_open_orders_from_the_first_day() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let x = b.item("steel");
     b.buy(&x, 10);
@@ -327,25 +328,6 @@ fn a_group_counts_open_orders_through_the_first_arrival_at_each_peak() -> Result
     assert_eq!(result.planned_orders[0].mrp_due_date, Some(day(1)));
     assert_eq!(result.planned_orders[0].quantity, Decimal::from(10));
     assert_eq!(result.planned_orders[1].quantity, Decimal::from(8));
-    Ok(())
-}
-
-#[test]
-fn a_quantity_limit_does_not_turn_a_shortage_into_a_refill() -> Result<(), PlanError> {
-    let mut b = SnapshotBuilder::default();
-    let x = b.item("steel");
-    b.buy(&x, 1);
-    b.free_stock(&x, 4);
-    b.sale(&x, 8, 1);
-    b.po(&x, 4, 20);
-    let mut s = b.build();
-    s.policies[0].safety_stock_qty = Decimal::from(4);
-    let result = plan(&s)?;
-    assert_eq!(result.planned_orders[0].quantity, Decimal::from(4));
-    assert_eq!(
-        result.planned_orders[0].trigger_type,
-        mrp_core::TriggerType::MrpShortage
-    );
     Ok(())
 }
 
@@ -661,6 +643,7 @@ fn surplus_and_expiring_parts_cover_the_job_before_a_later_sale() -> Result<(), 
         let po = b.po(&part, 4, due);
         b.free_stock(&part, 0);
         let mut s = b.build();
+        s.open_order_tolerance_days = Some(5);
         if stock > 0 {
             s.opening_stock[0].expiring.insert(
                 mrp_core::ExtKey("batch".into()),
@@ -716,7 +699,7 @@ fn a_job_and_an_open_purchase_leave_only_the_reserve_to_buy() -> Result<(), Plan
     let lot = &r.planned_orders[0];
     assert_eq!(
         (lot.quantity, lot.release_date, lot.available_date),
-        (Decimal::TWO, day(0), day(1))
+        (Decimal::TWO, day(3), day(4))
     );
     let mut advice = r.actions_by_type(mrp_core::ActionType::RescheduleIn);
     let Some(msg) = advice.next() else {

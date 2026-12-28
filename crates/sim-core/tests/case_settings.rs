@@ -456,7 +456,7 @@ fn the_list_has_every_field_of_the_types_and_no_other_one() {
         capacity_limit_pct: Some(Decimal::ONE),
         capacity_buffer_days: Some(1),
         combine_start: Some(mrp_core::CombineStart::Fixed),
-        open_order_tolerance_days: Some(5),
+        open_order_tolerance_days: Some(Some(5)),
         capacity_period_days: Some(1),
         item_settings: ItemSettings {
             safety_stock_qty: number,

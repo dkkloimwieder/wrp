@@ -142,9 +142,8 @@ pub struct PlanningResult {
     /// Hard pegs follow demand and supply business keys, then allocation line ID,
     /// [SupplyRef], [DemandRef] and quantity.
     ///
-    /// A retained need takes eligible supply after the cutoff before free stock.
     /// The ordinary queue offers free stock first, then supply by netting date.
-    /// Within each pass, soft pegs follow [ReqId], then consumption order.
+    /// Soft pegs follow [ReqId], then consumption order.
     /// Existing receipts precede new lots on the same day, with business
     /// key and [SupplyRef] breaking ties within each group.
     /// Propagation preserves this order.

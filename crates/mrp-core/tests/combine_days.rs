@@ -178,7 +178,7 @@ fn row_173_converted_lots_cover_the_next_day_too() -> Result<(), PlanError> {
 }
 
 #[test]
-fn row_174_receipts_reduce_the_order_without_shortening_the_cutoff() -> Result<(), PlanError> {
+fn row_174_receipts_reduce_the_order_across_runs() -> Result<(), PlanError> {
     for days in 0..=2 {
         let mut s = production(&[(1, 0), (1, 1)], &[(1, 2)], true, false);
         s.policies[0].combine_days = days;
@@ -483,7 +483,7 @@ fn row_184_groups_use_distant_receipts_and_only_suggest_moving_them_in() -> Resu
 }
 
 #[test]
-fn row_185_surplus_through_the_running_cutoff_restores_the_floor() -> Result<(), PlanError> {
+fn row_185_surplus_restores_the_floor() -> Result<(), PlanError> {
     let mut s = production(&[(1, 0), (1, 0)], &[], true, true);
     s.sources[0].max_order_qty = Some(2.into());
     s.policies[0].safety_stock_qty = Decimal::ONE;
@@ -585,19 +585,6 @@ fn row_188_moving_a_distant_purchase_preserves_the_reserve() -> Result<(), PlanE
             );
         }
     }
-    Ok(())
-}
-
-#[test]
-fn row_189_a_partial_distant_receipt_keeps_the_poq_refill_cutoff() -> Result<(), PlanError> {
-    let mut s = production(&[(4, 0), (1, 3)], &[(5, 4)], true, true);
-    s.display_horizon_date = day(2);
-    s.calc_horizon_date = day(3);
-    s.policies[0].safety_stock_qty = 3.into();
-    let r = plan(&s)?;
-    assert_eq!(r.planned_orders.len(), 1);
-    let refill = &r.planned_orders[0];
-    assert_eq!((refill.quantity, refill.available_date), (3.into(), day(3)));
     Ok(())
 }
 

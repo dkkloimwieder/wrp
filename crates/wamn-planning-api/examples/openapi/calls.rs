@@ -1216,7 +1216,7 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     });
     let mut capacity = capacity;
     capacity["firm_window_days"] = json!({"type":["integer","null"],"minimum":0,"maximum":i32::MAX,"description":"Firm work starting in this many calendar days. Zero means today. Null means all scheduled work."});
-    capacity["open_order_tolerance_days"] = json!({"type":"integer","minimum":0,"maximum":i32::MAX,"description":"Days after a shortage to count open orders. Count them at least through the first day a new lot can arrive."});
+    capacity["open_order_tolerance_days"] = json!({"type":["integer","null"],"minimum":0,"maximum":i32::MAX,"description":"Count open orders up to this many days late. Zero means on time. Null counts every order from the first day."});
     capacity["capacity_period_days"] = json!({"type":"integer","enum":[1,7]});
     capacity["combine_start"] = json!({"type":"string","enum":["first_need","fixed"]});
     capacity["supply_links"] = json!({"type":"string","enum":["shared","fixed"]});

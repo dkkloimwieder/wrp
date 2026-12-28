@@ -1533,11 +1533,9 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Reservations. A hard allocation reserves supply for specific demand. Even during inspection or a delivery delay, active and unexpired reservations take precedence.
 - Future reservations. Extraction records receipt units reserved for demand outside the calculation horizon in `withheld_qty` and excludes them from `remaining_qty`. Reservations for retained demand stay in hard allocations.
 - Allocation order. Named releases take precedence over parent line claims. Other claims use remaining quantities in schedule order, with goods in transit first for transfers.
-- Netting. MRP nets by day. It orders at most total demand plus safety stock less usable stock and eligible orders, subject to lot sizes.
-  Use safety stock for needs first. The units left after all needs cover safety stock.
-  For sales, parts and refills, count open orders by MRP due date through the later of
-  the shortage date plus `open_order_tolerance_days` (default 5) and the first day a new lot can arrive.
-  Use route calendars and lead times without the hours of other work.
+- Netting. Add usable stock and receipts, subtract needs and expiry, and order enough to restore safety stock.
+  Count open orders from expected arrival minus `open_order_tolerance_days`, even beyond the horizon.
+  Zero means on time. Empty (default) counts all orders from day one. To clear it, send null or run `wamn-mrp set-open-order-tolerance-days` without days.
   Send `reschedule_in` only for a late arrival, even inside the tolerance.
   Stock comes first. Real orders and new lots follow in `mrp_due_date` order. Real orders win ties.
   The MRP dates stay fixed when a job moves. Its finish sets the receipt date.
@@ -1550,10 +1548,6 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Future jobs. From demand inside the calculation horizon, extraction follows matched hard allocations through every work order and transfer awaiting dispatch. It keeps the outstanding inputs and their reservations at each level.
   With capacity on, extraction also keeps open work orders and transfers awaiting dispatch beyond the horizon, including firm planned production and transfer orders.
   It follows their open inputs, dispatches and supplying orders even when a later sale reserves all the output.
-- Future inputs. Under default 9, retained needs can use dependable receipts beyond the calculation horizon through their need date.
-  Groups can use the remaining eligible receipts through the running cutoff.
-  With capacity on, FOQ needs and L4L or POQ needs with `combine_days = 0` can use them through their own cutoffs.
-  The reorder position also counts distant dependable receipts with capacity on.
 - Transfers. The source calendar controls dispatch, transit uses elapsed days and the destination calendar controls receipt. A zero-day transfer needs a shared working day within the 366-day search limit.
 - Transfer demand. Only units awaiting dispatch need origin stock, in the same pool on the dispatch date. A transfer from outside a simulation scope needs no local origin supply.
 - Scheduling. The engine works backward from the target date through destination processing and lead time. A required order start before Day 0 triggers `past_due_release` and forward scheduling from the first permitted release day.
@@ -1563,7 +1557,6 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Combined needs. The engine nets each day. L4L uses `combine_days` to group days. Zero and one both keep days separate.
   The default `combine_start` is `fixed`. Choose `first_need` to start a window at the first shortage.
   `system_setting.combine_days` or a run option can [replace this value for made items](#combine-the-needs-of-made-items).
-  Groups use the ordinary queue first, then eligible receipts beyond the calculation horizon through the latest group cutoff or lot availability so far.
   A combined work order takes longer because production time grows with quantity. Set `max_order_qty` on the source to limit each order.
 - Splitting. The engine rejects impossible positive lot sizes before netting. It schedules each lot separately. It covers the shortage through the last new lot and reuses surplus from each lot on its availability date.
 - Components. Gross demand includes a scrap allowance for expected loss. The engine multiplies before division and rounds each final requirement half-up once to six decimal places. For a part with whole units, it rounds up to a whole number once for each order line.
@@ -1615,10 +1608,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   priority number wins, then the earliest available date, then the lowest source ID.
 - Reorder size. At or below the threshold, `foq` orders one fixed quantity and `min_max` orders the gap to maximum stock. Both apply lot constraints.
 - Safety stock. This reserve targets a minimum free balance in the common pool after demand. Soft policy requests a refill without a shortage, and hard policy also reports the dated shortfall and recovery.
-- Reserve refills. Apply the same lot sizing and cutoff rules to the gap on the refill day.
-  Count each dependable receipt once through the later of the refill and running cutoffs.
-  With capacity on, this rule includes receipts beyond the calculation horizon. Count on-time supply before testing when a new refill can arrive.
-  With capacity off, existing receipts beyond the horizon qualify only through the running cutoff.
+- Reserve refills use the same lot sizes and tolerance.
   Choose a source on the refill day for the remaining gap. Hard safety stock reports include items on engineering hold.
 - Expiry and safety stock. Unused units leave free stock the day after the last usable day, before any refill.
   The planner checks for a refill that day within the calculation horizon. The protected margin reflects the loss.
@@ -1938,7 +1928,7 @@ The MRP document or an explicit user decision sets these rules.
 | 6c | Combined needs | MRP groups L4L and POQ shortages for `combine_days` calendar days. The database defaults to 1. Old snapshots use 0. For values above 1, set `reschedule_out_dampener_days` to `combine_days - 1`. | quantities, dates, coverage |
 | 7 | Source interval | Both effective and expiration dates count. Sources can overlap. In a gap, use the last earlier day with a valid source in the calculation period. If none came earlier, use the first later day with a valid source. | quantities, dates, coverage |
 | 8 | Phantom rows | Each phantom keeps an intermediate requirement without pegs. Its children inherit demand and supply links, its leaves determine coverage and risk, and firming freezes only the leaves. | coverage, firm planned orders |
-| 9 | Planned order surplus | Planned order surplus stays available from its attainable date, even beyond the cutoff. Hard allocations from demand inside the horizon retain work order inputs and transfer dispatches. With capacity on, extraction also retains these needs for committed orders beyond the horizon. Planned orders that supply these needs retain their inputs too. A retained input takes a receipt restricted to retained inputs before stock if it arrives by the need date. If the restricted receipt is late, the input takes stock first. Eligible receipts include purchase receipts, firm planned purchase orders and goods in transit. For work orders and transfers awaiting dispatch, the snapshot must include all open inputs and list the supplying order in `snapshot.retained_orders`. This also applies to firm planned production and transfer orders. The planner requires the entry even when the order has no open inputs. Work order input lines, firm planned order lines and dispatch requirements at the origin site become retained needs. Apply the same rule to those needs at each level. For grouped needs and for capacity planning, the daily balance includes safety stock and expiry. A shortage extends the receipt search through the later of the tolerance limit and the first attainable arrival for the full gap after on-time supply. With capacity on, the reorder position counts dependable receipts beyond the horizon. | quantities, dates, coverage |
+| 9 | Planned order surplus | Unused units carry forward. Every open receipt follows the same tolerance. | quantities, dates, coverage |
 | 10 | Distant receipts | Extraction retains open receipts beyond the calculation horizon. A late peg can prompt date advice. Unused balances receive no excess, cancellation or quantity advice. | dates, coverage |
 | 11 | Uncertain balances | If the pool generates planned orders or leaves demand unassigned, unused uncertain supply gets `review_displaced_receipt`. Otherwise report excess with `excess_within_horizon`. Never recommend `cancel` or `decrease_qty` for an uncertain balance. | none |
 | 12 | Engineering and reservations | Blocked allocations remain uncovered and trigger `blocked_allocation`. Only unassigned demand enters `engineering_hold`, so uncertain hard assignments receive no duplicate hold. | coverage, allocation |
@@ -1973,7 +1963,7 @@ The MRP document or an explicit user decision sets these rules.
 | 39b | Fixed lots | FOQ repeats the complete legal split until its actual cumulative quantity covers the shortage. If a target of ten yields two legal lots of six, one repetition covers eleven. | quantities |
 | 40 | Forecast window | A sale on `s` consumes `[s - back, s + fwd]` backward from `s`, then forward, nearest first in each direction. Section 5 rows 20 and 21 govern. | quantities, dates |
 | 41 | Residual forecast | Eligible positive residual forecasts in the common pool keep their original dates and ordinary late reporting. Matching history outside the demand window, zero residuals, project forecasts and fulfilled sales create no requirements. | quantities, dates |
-| 42 | Reorder timing | ROP runs once after hard matching and before soft assignment. It adds dependable unreserved receipts through the cutoff to free stock and subtracts remaining demand due through Day 0. With capacity on, it also counts later dependable receipts. It excludes uncertain and undated receipts and creates no separate safety refill. | quantities, dates, coverage |
+| 42 | Reorder timing | ROP runs once after hard matching and before soft assignment. It adds dependable unreserved receipts to free stock and subtracts remaining demand due through Day 0. It excludes uncertain and undated receipts and creates no separate safety refill. | quantities, dates, coverage |
 | 43 | Reserve priority | Dependable free receipts count once through the attainable refill date. The fastest source sets that date once for the gap left after supply through the refill day. Before explosion, each split lot inherits the priority and rank of its first regular peg. At equal dates and priorities, pure reserve lots rank last. | quantities, dates, coverage, allocation |
 | 44a | Fence and advice | A fence of N calendar days keeps automatic releases on or after Day 0 + N and preserves required dates. Existing supply wins ties, and advice leaves orders, reservations and coverage unchanged. | dates, coverage, allocation, firm planned orders |
 | 44b | Date advice | Without a working receipt date on or after Day 0, the planner omits date advice. For purchases and work orders, `reschedule_in` advice asks planners to shorten supply time. Lead time and remaining production duration do not limit these requests. For a transfer awaiting dispatch, the route calendars must allow dispatch, transit and receiving to finish by the need date. Otherwise the planner omits `reschedule_in` advice. Advice respects reservations and leaves netting dates unchanged. Each `reschedule_out` recommendation must preserve the stock level in default 46b together with all previous recommendations. Only free units count from original availability through the day before the new availability date. | dates, quantities, coverage |
@@ -2022,12 +2012,10 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 - The standard cost has one unit cost for each item, without a price for each vendor, without freight and without the cost of storage.
 - Retention. The engine cannot prune a terminal run with output rows. The guards protect immutable output without a blanket `DELETE` exception. Only a [clear](#clear-and-start-again) deletes runs, and always all of them.
 - Future orders. With capacity on, a committed order beyond the calculation horizon keeps its open inputs even if no current sale needs its output.
-  A receipt that misses the applicable cutoff cannot cover the shortage.
   Other future reservations still withhold supply. A cancelled allocation cannot hide a required input whose gross quantity rounds to zero.
 - With capacity off, extraction can miss inputs for needs that arise during planning.
   A reserved pump needs a motor on D2. With a D1 horizon, the planned motor needs a gear.
-  The snapshot lacks the existing gear job's steel input, so MRP orders another gear.
-  With a D5 horizon, MRP uses the existing job and the steel in stock.
+  The snapshot can include the gear receipt without the existing gear job’s steel input.
 - Inputs of unused jobs. A D2 purchase covers a retained D3 motor need. A D3 motor job still needs a
   gear. The planner plans that gear with either a D1 or a D3 cutoff. Extraction keeps the job's
   demand to avoid repeating the planner's supply matching.
@@ -2039,10 +2027,6 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
   A faster buy source can also become valid between two needs.
   The planner then orders from the slower source for the earlier need and from the faster source for the later need.
   After conversion, the next run can assign the faster receipt to the earlier need and order again for the later need.
-  With combination on, later groups accept receipts through the latest cutoff so far.
-  An on-time converted make lot can still shorten a cutoff and leave a late receipt unused.
-  Refills can repeat when the group disappears or later sales take stock before an earlier floor check.
-  A preferred vendor can also miss a backup source’s cutoff. See section 4.3 of the MRP document.
 - At an exact rounding tie, lead time estimates for a planned lot and an existing work order can differ by one day.
   At 1,500 units per hour and 8 hours per day, a planned lot of 12,000.000006 units takes 1 day.
   The work order takes 2 days. Both estimates give 1 day for 12,000.000005 units and 2 days for 12,000.000007 units.
@@ -2051,7 +2035,6 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 - PostgreSQL rounds excess fractional digits on assignment to `numeric(18, 6)`. Before writing, the persistence layer of `wamn-mrp` rejects any planning result with a quantity that the type cannot store exactly.
 - Extraction reads the full forecast history for each planned node. Until WAMN archives old buckets, that history grows without limit.
 - The stand-in stores cumulative fulfillment on the sales line. Extraction attributes it to closed releases first, then open releases in schedule order, then the line remainder.
-- A firm refill later than both the attainable refill date and the running cutoff cannot prevent a new refill. The planner excludes units needed for safety stock or the reorder level from excess advice.
 - `reschedule_in` and `reschedule_out` show eligible outstanding supply in `scheduled_qty`. This
   excludes quantities reserved beyond the horizon and can differ from the full open receipt. Date advice
   leaves `suggested_qty` empty.

@@ -185,8 +185,12 @@ pub struct Policy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub combine_start: Option<mrp_core::CombineStart>,
     /// Calendar days to look ahead for open orders.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub open_order_tolerance_days: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "tolerance",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub open_order_tolerance_days: Option<Option<u32>>,
     /// One day or a week of capacity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity_period_days: Option<u32>,
@@ -320,6 +324,10 @@ pub enum VendorChoice {
     Fastest,
     /// The fewest days late on average first.
     MostReliable,
+}
+
+fn tolerance<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<u32>>, D::Error> {
+    Option::deserialize(d).map(Some)
 }
 
 /// Grouping of needs for items that can only be made.
@@ -943,7 +951,10 @@ impl Policy {
         for (name, days) in [
             ("release_days", self.release_days),
             ("combine_days", combined),
-            ("open_order_tolerance_days", self.open_order_tolerance_days),
+            (
+                "open_order_tolerance_days",
+                self.open_order_tolerance_days.flatten(),
+            ),
             ("capacity_buffer_days", self.capacity_buffer_days),
         ] {
             faults.check(

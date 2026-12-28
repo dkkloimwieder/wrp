@@ -498,6 +498,7 @@ fn read_object(
     let mut read = Map::new();
     for field in fields {
         let value = match object.get(field.name) {
+            Some(Value::Null) if field.name == "open_order_tolerance_days" => Value::Null,
             _ if matches!(field.shape, Shape::Ignored) => continue,
             None | Some(Value::Null) if !field.required => continue,
             None | Some(Value::Null) => {
@@ -745,7 +746,7 @@ pub(crate) async fn complete(
         i32,
         Option<i32>,
         Decimal,
-        i32,
+        Option<i32>,
         i32,
         String,
     ) = sqlx::query_as(
@@ -791,7 +792,7 @@ pub(crate) async fn complete(
         }
         policy
             .open_order_tolerance_days
-            .get_or_insert(tolerance.unsigned_abs());
+            .get_or_insert(tolerance.map(i32::unsigned_abs));
         policy
             .capacity_period_days
             .get_or_insert(period.unsigned_abs());

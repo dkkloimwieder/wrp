@@ -225,15 +225,15 @@ fn the_latest_need_takes_its_hours_first() {
 }
 
 #[test]
-fn a_refill_leaves_a_receipt_that_is_on_time_to_its_need() {
-    // The refill of today arrives on day 3. The purchase of day 1 serves the sale.
+fn a_refill_precedes_the_purchase_by_material_date() {
+    // The day zero refill precedes the day one purchase in assignment.
     let (mut s, motor) = motors(&[(5, 1)], 0);
     let mut b = SnapshotBuilder::default();
     b.item("motor");
-    let purchase = b.po(&motor, 5, 1);
+    b.po(&motor, 5, 1);
     s.supplies = b.build().supplies;
     // Test a separate refill before the purchase.
-    s.open_order_tolerance_days = 0;
+    s.open_order_tolerance_days = Some(0);
     s.policies[0].safety_stock_qty = 5.into();
     let result = plan(&s).unwrap();
     assert_eq!(new_lots(&s), [lot(5, 0, 3)]);
@@ -242,7 +242,13 @@ fn a_refill_leaves_a_receipt_that_is_on_time_to_its_need() {
         .iter()
         .map(|p| (&p.supply, p.late))
         .collect();
-    assert_eq!(pegs, [(&purchase, false)]);
+    assert_eq!(
+        pegs,
+        [(
+            &mrp_core::SupplyRef::Planned(result.planned_orders[0].id),
+            true
+        )]
+    );
 }
 
 #[test]

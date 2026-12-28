@@ -111,12 +111,6 @@ pub(super) struct PoolState<'a> {
     pub(super) queue: VecDeque<SupplyRef>,
     /// External receipts without reliable dates, still available to hard matches.
     pub(super) uncertain: Vec<SupplyRef>,
-    /// Needs beyond the cutoff on a retained dependency chain.
-    pub(super) future_inputs: BTreeSet<ReqId>,
-    /// Latest receipt date accepted by a shortage group in this pool.
-    pub(super) running_cutoff: Option<NaiveDate>,
-    /// Verified receipts after the calculation horizon.
-    pub(super) beyond_horizon: VecDeque<SupplyRef>,
     /// Needs of real orders with their real dates.
     pub(super) real_rows: BTreeMap<ReqId, RealRow>,
     pub(super) rework: Rework,
@@ -230,16 +224,7 @@ impl SupplyBalance<'_> {
 }
 
 impl<'a> PoolState<'a> {
-    pub(super) fn distant_floor_supply(
-        &self,
-    ) -> impl Iterator<Item = (&SupplyRef, &SupplyBalance<'a>)> {
-        self.beyond_horizon
-            .iter()
-            .map(|key| (key, &self.supplies[key]))
-            .take_while(|(_, balance)| balance.netting_date <= self.running_cutoff)
-    }
-
-    fn index_supplies(&mut self, snapshot: &PlanningSnapshot) {
+    fn index_supplies(&mut self) {
         let mut eligible = Vec::new();
         for (key, balance) in &self.supplies {
             if !balance.free(key) {
@@ -252,15 +237,8 @@ impl<'a> PoolState<'a> {
             }
         }
         eligible.sort_unstable();
-        for (date, .., key) in eligible {
-            if date <= Some(snapshot.calc_horizon_date) {
-                self.queue.push_back(key.clone());
-            } else if self.supplies[key].receipt.is_some_and(|r| {
-                r.dependent_order()
-                    .is_none_or(|order| snapshot.retained_orders.contains(&order))
-            }) {
-                self.beyond_horizon.push_back(key.clone());
-            }
+        for (.., key) in eligible {
+            self.queue.push_back(key.clone());
         }
     }
 
@@ -375,7 +353,7 @@ pub(super) fn group<'a>(
     snapshot: &'a PlanningSnapshot,
     graph: &SourcingGraph,
     calendars: &CalendarIndex<'_>,
-) -> Result<(PendingNodes<'a>, BTreeSet<EnabledSupply>), PlanError> {
+) -> Result<PendingNodes<'a>, PlanError> {
     let mut pending = graph
         .order
         .iter()
@@ -451,28 +429,11 @@ pub(super) fn group<'a>(
     }
 
     let demands: BTreeMap<_, _> = snapshot.demands.iter().map(|d| (&d.demand, d)).collect();
-    let mut roots = Vec::new();
-    let mut upstream = BTreeMap::<_, Vec<_>>::new();
     for allocation in &snapshot.hard_allocations {
         // Validation guarantees both endpoints belong to the same pool.
         let demand = demands[&allocation.demand];
         if let Some(pool) = pool_mut(&mut pending, &demand.node) {
             pool.allocations.push(allocation);
-            let SupplyRef::External { supply_type, id } = &allocation.supply else {
-                continue;
-            };
-            let supplier = match supply_type {
-                SupplyType::WorkOrder => EnabledSupply::WorkOrder(id.clone()),
-                SupplyType::TransferAwaitingDispatch => {
-                    EnabledSupply::TransferAwaitingDispatch(id.clone())
-                }
-                _ => continue,
-            };
-            if demand.need_date <= snapshot.calc_horizon_date {
-                roots.push(supplier);
-            } else if let Some(parent) = &demand.enables_supply {
-                upstream.entry(parent).or_default().push(supplier);
-            }
         }
     }
     for demand in demands.values() {
@@ -498,20 +459,9 @@ pub(super) fn group<'a>(
                 a.open_qty,
             )
         });
-        pool.index_supplies(snapshot);
+        pool.index_supplies();
     }
-    // A future allocation continues a chain but cannot start one. Visit
-    // each order once, even for shared inputs and dependency cycles.
-    // Existing job inputs need not follow the current sourcing graph. Mark
-    // their chains before visiting any pool, even if the component sorts first.
-    let mut retained = snapshot.retained_orders.clone();
-    while let Some(order) = roots.pop() {
-        if let Some(suppliers) = upstream.remove(&order) {
-            roots.extend(suppliers);
-        }
-        retained.insert(order);
-    }
-    Ok((pending, retained))
+    Ok(pending)
 }
 
 /// Gives a new lot the priority of a need that it covers.

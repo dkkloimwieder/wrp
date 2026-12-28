@@ -196,8 +196,6 @@ async fn run(pool: PgPool, event: Event) -> TestResult {
                  code='cancelled') WHERE id=$1").bind(key(Row::SalesLine,n)).execute(&pool).await?;
         }
         let options = shop.mrp_options(date(day), wamn_mrp::RunType::Authoritative);
-        let s = wamn_mrp::extract(&pool, &options.extract).await?.snapshot;
-        sim_core::fixture::plant::check_open_orders(&s, &mrp_core::plan(&s)?);
         let mut run = wamn_mrp::run(&pool, &options).await?.run_id;
         if let Some((item, end, q)) = early.take() {
             assert!(at(date(day)) < end);

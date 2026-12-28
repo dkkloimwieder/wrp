@@ -896,7 +896,7 @@ async fn the_settings_list_has_every_setting_and_the_present_defaults(pool: PgPo
         ("released_work_dates", json!("schedule")),
         ("capacity_period_days", json!(1)),
         ("combine_start", json!("fixed")),
-        ("open_order_tolerance_days", json!(5)),
+        ("open_order_tolerance_days", json!(null)),
         ("allow_short_production", json!(true)),
         ("max_days_early", json!(0)),
         ("material_scope", json!("operation")),

@@ -34,10 +34,6 @@ pub struct MrpDates {
     pub due: NaiveDate,
 }
 
-fn tolerance() -> u32 {
-    5
-}
-
 /// All data needed to replay one planning run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanningSnapshot {
@@ -45,8 +41,8 @@ pub struct PlanningSnapshot {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub round_up_small_needs: bool,
     /// Calendar days to look ahead for open orders.
-    #[serde(default = "tolerance")]
-    pub open_order_tolerance_days: u32,
+    #[serde(default)]
+    pub open_order_tolerance_days: Option<u32>,
     /// Start of each grouping window.
     #[serde(default)]
     pub combine_start: CombineStart,

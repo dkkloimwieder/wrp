@@ -553,7 +553,7 @@ pub const SETTINGS: &[Setting] = &[
             policy(
                 "open_order_tolerance_days",
                 "Open order tolerance",
-                "Days after a shortage to count open orders. Count them at least through the first day a new lot can arrive.",
+                "Count open orders up to this many days late. Zero means on time. Null counts every order from the first day.",
             ),
             whole(0),
             MAX_STORED,

@@ -329,7 +329,7 @@ fn fixed_and_period_targets_respect_min_max_and_multiple() -> Result<(), PlanErr
 }
 
 #[test]
-fn poq_caps_a_peak_at_the_total_shortage() -> Result<(), PlanError> {
+fn poq_orders_the_peak() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 0);
@@ -339,7 +339,7 @@ fn poq_caps_a_peak_at_the_total_shortage() -> Result<(), PlanError> {
     b.po(&item, 5, 3);
     b.po(&item, 5, 3);
     let mut snapshot = b.build();
-    snapshot.open_order_tolerance_days = 0;
+    snapshot.open_order_tolerance_days = Some(0);
     snapshot.policies[0].lot_sizing_rule = LotSizingRule::Poq;
     snapshot.policies[0].period_order_days = Some(3);
 
@@ -347,10 +347,10 @@ fn poq_caps_a_peak_at_the_total_shortage() -> Result<(), PlanError> {
     let result = plan(&snapshot)?;
     assert_eq!(result.planned_orders.len(), 1);
     let order = &result.planned_orders[0];
-    assert_eq!(order.quantity, Decimal::from(3));
+    assert_eq!(order.quantity, Decimal::from(7));
     assert_eq!(order.available_date, day(1));
     assert_eq!(result.requirements.len(), 3);
-    for (row, (qty, late)) in result.requirements.iter().zip([(3, 0), (0, 4), (6, 0)]) {
+    for (row, (qty, late)) in result.requirements.iter().zip([(3, 0), (4, 0), (6, 0)]) {
         assert_eq!(row.covered_on_time_qty, Decimal::from(qty));
         assert_eq!(row.covered_late_qty, Decimal::from(late));
         assert_eq!(row.uncovered_qty, Decimal::ZERO);
@@ -374,7 +374,7 @@ fn poq_counts_only_free_balances_once_and_excludes_the_end_date() -> Result<(), 
     b.hard_allocation(&po, &outside, 3);
     b.undated_po(&item, 20);
     let mut snapshot = b.build();
-    snapshot.open_order_tolerance_days = 0;
+    snapshot.open_order_tolerance_days = Some(0);
     snapshot.policies[0].lot_sizing_rule = LotSizingRule::Poq;
     snapshot.policies[0].period_order_days = Some(3);
 
@@ -439,7 +439,7 @@ fn f9_retained_production_also_restores_the_floor_within_tolerance() -> Result<(
     policy.reorder_point_qty = Some(Decimal::ONE);
     policy.fixed_order_qty = Some(Decimal::ONE);
     policy.period_order_days = None;
-    assert_eq!(plan(&s)?.planned_orders_for_node(&motor).count(), 1);
+    assert_eq!(plan(&s)?.planned_orders_for_node(&motor).count(), 0);
 
     // An open job past its receipt date still covers the need. Without a date
     // it is uncertain.
@@ -449,71 +449,6 @@ fn f9_retained_production_also_restores_the_floor_within_tolerance() -> Result<(
     s.supplies[1].available_date = None;
     assert!(!plan(&s)?.peggings.iter().any(|p| p.supply == production));
     Ok(())
-}
-
-#[test]
-fn f9_r5_future_orders_without_retained_needs_do_not_cover_sales_or_stock() -> Result<(), PlanError>
-{
-    let mut b = SnapshotBuilder::default();
-    let origin = b.site(&ExtKey("daily".into()));
-    let items = [
-        b.item("firm planned work order"),
-        b.item("firm planned transfer order"),
-        b.item("work order"),
-        b.item("awaiting dispatch"),
-    ];
-    // D2 beats the earliest new purchase on D3 if a future order leaks into netting.
-    for item in &items {
-        b.buy(item, 3);
-        b.sale(item, 1, 1);
-    }
-    b.firm_planned_order(&items[0], 1, 2, OrderType::Work);
-    b.firm_planned_order(&items[1], 1, 2, OrderType::Transfer);
-    b.work_order(&items[2], 1, 2, 2, Some(0));
-    b.transfer_awaiting_dispatch("line", &items[3], &origin, 1, 2, 2);
-    let mut s = b.build();
-    s.supplies[1].src_site_location_id = Some(origin);
-    s.display_horizon_date = day(1);
-    s.calc_horizon_date = day(1);
-    // Extraction omits the D2 dispatch along with the other future inputs.
-    s.demands.retain(|d| d.need_date <= s.calc_horizon_date);
-    assert!(s.retained_orders.is_empty());
-
-    let check = |snapshot: &PlanningSnapshot, trigger| -> Result<(), PlanError> {
-        let result = plan(snapshot)?;
-        for item in &items {
-            let lots: Vec<_> = result
-                .planned_orders_for_node(item)
-                .map(|lot| (lot.trigger_type, lot.quantity, lot.available_date))
-                .collect();
-            assert_eq!(lots, [(trigger, Decimal::ONE, day(3))], "{item:?}");
-        }
-        assert_eq!(result.peggings.len(), snapshot.demands.len());
-        assert!(
-            result
-                .peggings
-                .iter()
-                .all(|p| matches!(p.supply, SupplyRef::Planned(_)))
-        );
-        Ok(())
-    };
-    check(&s, TriggerType::MrpShortage)?;
-
-    // Evaluate each stock policy without sales.
-    s.demands.clear();
-    for policy in &mut s.policies {
-        policy.safety_stock_qty = Decimal::ONE;
-    }
-    check(&s, TriggerType::SafetyStockRefill)?;
-
-    for policy in &mut s.policies {
-        policy.safety_stock_qty = Decimal::ZERO;
-        policy.planning_method = PlanningMethod::Rop;
-        policy.lot_sizing_rule = LotSizingRule::Foq;
-        policy.reorder_point_qty = Some(Decimal::ZERO);
-        policy.fixed_order_qty = Some(Decimal::ONE);
-    }
-    check(&s, TriggerType::RopTrigger)
 }
 
 #[test]
@@ -591,8 +526,8 @@ fn t3_motor_purchase_restores_the_floor_after_the_reserved_job() -> Result<(), P
     let job = b.work_order(&pump, 1, 2, 3, Some(1));
     b.hard_allocation(&job, &sale, 1);
     let input = b.work_order_input(&job, &motor, 1, 2);
-    b.free_stock(&motor, 1);
-    let po = b.po(&motor, 1, 2);
+    let stock = b.free_stock(&motor, 1);
+    b.po(&motor, 1, 2);
     let mut s = b.build();
     s.display_horizon_date = day(1);
     s.calc_horizon_date = day(1);
@@ -603,7 +538,7 @@ fn t3_motor_purchase_restores_the_floor_after_the_reserved_job() -> Result<(), P
         let result = plan(&s)?;
         let row = result.requirement(&input).expect("motor input");
         assert_eq!(row.covered_on_time_qty, Decimal::ONE);
-        assert_eq!(result.pegs(row.id).next().expect("motor peg").supply, po);
+        assert_eq!(result.pegs(row.id).next().expect("motor peg").supply, stock);
         assert_eq!(result.planned_orders.len(), 0);
         assert!(
             !result
@@ -612,55 +547,11 @@ fn t3_motor_purchase_restores_the_floor_after_the_reserved_job() -> Result<(), P
                 .any(|a| a.node == motor && a.action_type == ActionType::Shortage)
         );
     }
-    // A lock for a later sale alone cannot extend receipt eligibility.
-    s.demands[0].need_date = day(3);
-    let unrelated = plan(&s)?;
-    let refills: Vec<_> = unrelated
-        .planned_orders_for_node(&motor)
-        .map(|lot| (lot.trigger_type, lot.quantity))
-        .collect();
-    assert_eq!(refills, [(TriggerType::SafetyStockRefill, Decimal::ONE)]);
     Ok(())
 }
 
 #[test]
-fn t4_future_sale_does_not_extend_receipt_eligibility_through_two_jobs() -> Result<(), PlanError> {
-    let mut b = SnapshotBuilder::default();
-    let a = b.item("A");
-    let part_b = b.item("B");
-    let c = b.item("C");
-    b.buy(&a, 0);
-    b.buy(&part_b, 0);
-    let sale = b.sale(&a, 1, 5);
-    let first = b.work_order(&a, 1, 4, 5, Some(1));
-    let input = b.work_order_input(&first, &part_b, 1, 4);
-    let second = b.work_order(&part_b, 1, 3, 4, Some(1));
-    let leaf = b.work_order_input(&second, &c, 1, 3);
-    b.hard_allocation(&second, &input, 1);
-    b.hard_allocation(&first, &sale, 1);
-    let po = b.po(&c, 1, 3);
-    let mut s = b.build();
-    s.policies[2].planning_method = PlanningMethod::None;
-    s.display_horizon_date = day(1);
-    s.calc_horizon_date = day(1);
-
-    let result = plan(&s)?;
-    let row = result.requirement(&leaf).expect("C input");
-    assert_eq!(row.uncovered_qty, Decimal::ONE);
-    assert_eq!(result.pegs(row.id).count(), 0);
-    // The same hard chain is eligible when its sale falls inside the horizon.
-    s.demands[0].need_date = day(1);
-    let current = plan(&s)?;
-    let row = current.requirement(&leaf).expect("retained C input");
-    assert_eq!(current.pegs(row.id).next().expect("C peg").supply, po);
-    s.hard_allocations.reverse();
-    s.demands.reverse();
-    assert_eq!(plan(&s)?, current);
-    Ok(())
-}
-
-#[test]
-fn v1_later_purchase_cannot_replace_an_ordinary_refill() -> Result<(), PlanError> {
+fn v1_purchase_covers_both_jobs_before_refill() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let pump = b.item("pump");
     let motor = b.item("motor");
@@ -685,7 +576,7 @@ fn v1_later_purchase_cannot_replace_an_ordinary_refill() -> Result<(), PlanError
         .planned_orders_for_node(&motor)
         .map(|lot| (lot.available_date, lot.quantity))
         .collect();
-    assert_eq!(refills, [(day(2), Decimal::ONE), (day(3), Decimal::ONE)]);
+    assert_eq!(refills, [(day(4), Decimal::ONE)]);
     assert!(
         result
             .planned_orders
@@ -698,7 +589,7 @@ fn v1_later_purchase_cannot_replace_an_ordinary_refill() -> Result<(), PlanError
 }
 
 #[test]
-fn v2_one_day_poq_replaces_only_the_stock_used_by_the_ordinary_job() -> Result<(), PlanError> {
+fn v2_one_day_poq_replaces_the_stock_used_by_the_first_job() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let pump = b.item("pump");
     let motor = b.item("motor");
@@ -725,7 +616,7 @@ fn v2_one_day_poq_replaces_only_the_stock_used_by_the_ordinary_job() -> Result<(
         .map(|lot| (lot.available_date, lot.quantity))
         .collect();
     assert_eq!(lots, [(day(3), Decimal::ONE)]);
-    for (input, supply) in [(retained, po), (ordinary, stock)] {
+    for (input, supply) in [(retained, stock), (ordinary, po)] {
         let row = result.requirement(&input).expect("motor input");
         assert_eq!(
             result.pegs(row.id).next().expect("motor peg").supply,
@@ -777,7 +668,7 @@ fn check_retained_purchase_breach(stock: i32) -> Result<(), PlanError> {
         assert_eq!(breaches, [gap(1, 2), gap(3, 4)]);
         inventory
     } else {
-        assert_eq!(breaches, [gap(1, 4)]);
+        assert_eq!(breaches, [gap(1, 2), gap(3, 4)]);
         po
     };
     let peg = result
@@ -787,36 +678,6 @@ fn check_retained_purchase_breach(stock: i32) -> Result<(), PlanError> {
     assert_eq!(result.planned_orders.len(), 1);
     assert_eq!(result.planned_orders[0].available_date, day(4));
     assert_eq!(result.planned_orders[0].quantity, Decimal::ONE);
-    Ok(())
-}
-
-#[test]
-fn future_job_does_not_extend_receipt_eligibility_for_an_ordinary_sale() -> Result<(), PlanError> {
-    let mut b = SnapshotBuilder::default();
-    let pump = b.item("pump");
-    let motor = b.item("motor");
-    b.buy(&pump, 0);
-    let sale = b.sale(&pump, 1, 1);
-    let job = b.work_order(&pump, 1, 2, 3, Some(1));
-    b.hard_allocation(&job, &sale, 1);
-    b.work_order_input(&job, &motor, 1, 2);
-    let ordinary = b.sale(&motor, 1, 1);
-    let other = b.work_order(&pump, 1, 2, 3, Some(1));
-    let unrelated = b.work_order_input(&other, &motor, 1, 2);
-    // Direct snapshots can also include locks for sales beyond the cutoff.
-    let future_sale = b.sale(&pump, 1, 3);
-    b.hard_allocation(&other, &future_sale, 1);
-    b.po(&motor, 2, 2);
-    let mut s = b.build();
-    s.policies[1].planning_method = PlanningMethod::None;
-    s.display_horizon_date = day(1);
-    s.calc_horizon_date = day(1);
-    let result = plan(&s)?;
-    for demand in [ordinary, unrelated] {
-        let row = result.requirement(&demand).expect("expected motor demand");
-        assert_eq!(row.uncovered_qty, Decimal::ONE);
-        assert_eq!(result.pegs(row.id).count(), 0);
-    }
     Ok(())
 }
 
@@ -832,7 +693,7 @@ fn period_lot_excludes_a_future_input_with_its_own_on_time_receipt() -> Result<(
     b.hard_allocation(&job, &sale, 1);
     b.work_order_input(&job, &motor, 1, 2);
     let second = b.work_order_input(&job, &motor, 1, 3);
-    let receipt = b.po_release(&motor, 1, 3);
+    b.po_release(&motor, 1, 3);
     let mut s = b.build();
     s.policies[1].lot_sizing_rule = LotSizingRule::Poq;
     s.policies[1].period_order_days = Some(2);
@@ -841,7 +702,7 @@ fn period_lot_excludes_a_future_input_with_its_own_on_time_receipt() -> Result<(
     let result = plan(&s)?;
     assert_eq!(result.planned_orders.len(), 1);
     assert_eq!(result.planned_orders[0].quantity, Decimal::ONE);
-    // The D3 receipt takes precedence over the D2 fixed lot's surplus.
+    // With empty tolerance the receipt covers D2 and the lot covers D3.
     s.policies[1].lot_sizing_rule = LotSizingRule::Foq;
     s.policies[1].period_order_days = None;
     s.policies[1].fixed_order_qty = Some(Decimal::TWO);
@@ -849,7 +710,10 @@ fn period_lot_excludes_a_future_input_with_its_own_on_time_receipt() -> Result<(
     assert_eq!(fixed.planned_orders.len(), 1);
     let row = fixed.requirement(&second).expect("D3 motor input");
     assert_eq!(row.covered_on_time_qty, Decimal::ONE);
-    assert_eq!(fixed.pegs(row.id).next().expect("D3 peg").supply, receipt);
+    assert_eq!(
+        fixed.pegs(row.id).next().expect("D3 peg").supply,
+        SupplyRef::Planned(fixed.planned_orders[0].id)
+    );
 
     // Without the receipt, the same fixed lot still covers both days.
     s.supplies.pop();
@@ -869,28 +733,7 @@ fn period_lot_excludes_a_future_input_with_its_own_on_time_receipt() -> Result<(
 }
 
 #[test]
-fn future_input_cannot_rely_on_a_job_with_unverified_inputs() -> Result<(), PlanError> {
-    let mut b = SnapshotBuilder::default();
-    let pump = b.item("pump");
-    let motor = b.item("motor");
-    b.buy(&pump, 0);
-    b.buy(&motor, 0);
-    let sale = b.sale(&pump, 1, 1);
-    let job = b.work_order(&pump, 1, 2, 3, Some(1));
-    b.hard_allocation(&job, &sale, 1);
-    b.work_order_input(&job, &motor, 1, 2);
-    b.work_order(&motor, 1, 2, 2, Some(0));
-    let mut s = b.build();
-    s.display_horizon_date = day(1);
-    s.calc_horizon_date = day(1);
-    let result = plan(&s)?;
-    assert_eq!(result.planned_orders.len(), 1);
-    assert_eq!(result.planned_orders[0].node, motor);
-    Ok(())
-}
-
-#[test]
-fn rop_excludes_undated_and_beyond_horizon_supply() -> Result<(), PlanError> {
+fn rop_counts_dated_supply_beyond_the_horizon() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 2);
@@ -903,6 +746,8 @@ fn rop_excludes_undated_and_beyond_horizon_supply() -> Result<(), PlanError> {
     policy.lot_sizing_rule = LotSizingRule::Foq;
     policy.fixed_order_qty = Some(5.into());
 
+    assert!(plan(&snapshot)?.planned_orders.is_empty());
+    snapshot.supplies.pop();
     let result = plan(&snapshot)?;
     assert_eq!(result.planned_orders.len(), 1);
     assert_eq!(result.planned_orders[0].quantity, Decimal::from(5));
@@ -1540,18 +1385,18 @@ fn poq_includes_the_floor_and_counts_pending_supply_once() -> Result<(), PlanErr
     b.sale(&item, 4, 2);
     b.sale(&item, 3, 3);
     let mut s = b.build();
-    s.open_order_tolerance_days = 0;
+    s.open_order_tolerance_days = Some(0);
     let policy = &mut s.policies[0];
     policy.safety_stock_qty = 5.into();
     policy.lot_sizing_rule = LotSizingRule::Poq;
     policy.period_order_days = Some(4);
     let result = plan(&s)?;
     assert_eq!(result.planned_orders.len(), 2);
-    assert_eq!(result.planned_orders[0].quantity, 3.into());
-    assert_eq!(result.planned_orders[1].quantity, 7.into());
+    assert_eq!(result.planned_orders[0].quantity, 5.into());
+    assert_eq!(result.planned_orders[1].quantity, 5.into());
     assert_eq!(
         result.planned_orders[1].trigger_type,
-        TriggerType::MrpShortage
+        TriggerType::SafetyStockRefill
     );
     assert_eq!(
         result.planned_orders[0].trigger_type,
@@ -2011,15 +1856,13 @@ fn report_a_late_transfer_on_the_need_and_cancel_the_unpegged_purchase() -> Resu
 }
 
 #[test]
-fn reschedule_in_uses_the_first_receiving_day_before_testing_the_dampener() -> Result<(), PlanError>
-{
+fn reschedule_in_uses_the_first_receiving_day_even_inside_the_dampener() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 6);
     let po = b.po(&item, 10, 4);
     b.sale(&item, 10, 1);
     let mut s = b.build();
-    s.open_order_tolerance_days = 0;
     s.policies[0].gr_processing_days = 2;
     s.supplies[0].gr_processing_days = 2;
     s.supplies[0].available_date = Some(day(6));
@@ -2038,7 +1881,7 @@ fn reschedule_in_uses_the_first_receiving_day_before_testing_the_dampener() -> R
     s.calendars[0].exceptions.insert(day(0), false);
     assert_eq!(plan(&s)?.actions[0].suggested_date, Some(day(1)));
     s.policies[0].reschedule_in_dampener_days = 3;
-    assert!(plan(&s)?.actions.is_empty());
+    assert_eq!(plan(&s)?.actions.len(), 1);
     Ok(())
 }
 
@@ -2185,7 +2028,7 @@ fn exhausted_advisory_search_preserves_settled_coverage() -> Result<(), PlanErro
 }
 
 #[test]
-fn restricted_purchase_leaves_stock_for_an_ordinary_job() -> Result<(), PlanError> {
+fn stock_precedes_a_purchase_for_both_jobs() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let pump = b.item("pump");
     let motor = b.item("motor");
@@ -2208,7 +2051,7 @@ fn restricted_purchase_leaves_stock_for_an_ordinary_job() -> Result<(), PlanErro
 
     let result = plan(&s)?;
     assert!(result.planned_orders.is_empty());
-    for (input, supply, q) in [(&retained, &po, 2), (&ordinary, &stock, 1)] {
+    for (input, supply, q) in [(&retained, &stock, 2), (&ordinary, &po, 1)] {
         let row = result.requirement(input).expect("job input");
         assert_eq!(
             result

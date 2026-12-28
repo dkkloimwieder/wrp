@@ -916,6 +916,7 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
     let state = |started: bool| -> TestResult<_> {
         let mut world = World::new(opening.clone())?;
         world.apply_plan(NewPlan {
+            links: sched_core::shared::SupplyLinks::Shared,
             lots: vec![job.clone(), trip_row.clone()],
             needs: needs.clone(),
             pegs: Vec::new(),

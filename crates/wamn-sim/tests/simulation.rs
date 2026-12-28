@@ -103,7 +103,7 @@ async fn one_call_runs_and_stores_a_complete_simulation(pool: PgPool) -> TestRes
     let expected = json!({
         "name": "base", "replan_days": 1, "schedule_days": 1, "release_days": 7,
         "released_work_dates": "schedule", "allow_short_production": true,
-        "capacity_period_days":1, "combine_start":"fixed","open_order_tolerance_days":5,
+        "capacity_period_days":1, "combine_start":"fixed","open_order_tolerance_days":null,
         "display_horizon_days": factory::DISPLAY,
         "combine_days": "item", "plan_capacity": true, "capacity_limit_pct": "85",
         "capacity_buffer_days": 0, "max_days_early": 0, "material_scope": "operation",

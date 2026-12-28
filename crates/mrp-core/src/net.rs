@@ -51,7 +51,6 @@ struct PlanState<'a> {
     pending: state::PendingNodes<'a>,
     #[cfg(feature = "test-util")]
     trace: Option<(PoolNodeKey, &'a mut String)>,
-    retained_orders: BTreeSet<EnabledSupply>,
     firm_needs: BTreeMap<ReqId, NaiveDate>,
     // Owned requirements, orders and pegs live only for the active pool.
     result: PlanningResult,
@@ -196,8 +195,6 @@ pub(crate) struct SafetyFloor {
     pub(crate) protected_qty: Decimal,
     pub(crate) requirements: Range<usize>,
     pub(crate) unassigned: Vec<(SupplyRef, Decimal)>,
-    /// Free units beyond the calculation horizon that support the floor.
-    pub(crate) distant: BTreeMap<SupplyRef, Decimal>,
     /// Unused lot quantities by last usable day, including lots removed from the queue.
     pub(crate) expiring: Vec<(NaiveDate, Decimal)>,
 }
@@ -395,10 +392,6 @@ fn net_pools<'a>(
                         .filter(|key| !matches!(key, SupplyRef::LotInventory { .. }))
                         .map(|key| (key.clone(), pool.supplies[key].remaining_qty))
                         .collect(),
-                    distant: pool
-                        .distant_floor_supply()
-                        .map(|(key, balance)| (key.clone(), balance.remaining_qty))
-                        .collect(),
                     expiring: pool
                         .supplies
                         .values()
@@ -492,7 +485,7 @@ impl<'a> PlanState<'a> {
         graph: &SourcingGraph,
         calendars: &CalendarIndex<'_>,
     ) -> Result<Self, PlanError> {
-        let (pending, retained_orders) = state::group(snapshot, graph, calendars)?;
+        let pending = state::group(snapshot, graph, calendars)?;
         let remaining = snapshot
             .max_plan_rows
             .and_then(|n| usize::try_from(n).ok())
@@ -509,7 +502,6 @@ impl<'a> PlanState<'a> {
             pending,
             #[cfg(feature = "test-util")]
             trace: None,
-            retained_orders,
             firm_needs: BTreeMap::new(),
             places: Vec::new(),
             keys: Vec::new(),
@@ -611,14 +603,7 @@ impl<'a> PlanState<'a> {
                     },
                 );
             }
-            if row.need_date > self.calc_horizon_date
-                && row
-                    .enables_supply
-                    .as_ref()
-                    .is_some_and(|order| self.retained_orders.contains(order))
-            {
-                pool.future_inputs.insert(id);
-            }
+
             if let Some(output) = state::output_of_user(row)
                 && pool.supplies.contains_key(&output)
             {
@@ -710,7 +695,7 @@ mod tests {
     use super::{run, state};
     use crate::{
         ActionType, DemandRef, ExtKey, NodeKey, OpeningStock, PlanError, PlannedOrderId,
-        PlanningResult, PlanningSnapshot, PoolNodeKey, ReqId, SafetyStockPolicy, TriggerType,
+        PlanningResult, PlanningSnapshot, PoolNodeKey, ReqId,
         fixture::{SnapshotBuilder, day},
         graph, qty,
         schedule::CalendarIndex,
@@ -734,7 +719,6 @@ mod tests {
             &graph::build(snapshot)?,
             &CalendarIndex::new(snapshot)?,
         )
-        .map(|(pending, _)| pending)
     }
 
     fn pool<'a, 's>(
@@ -746,80 +730,6 @@ mod tests {
             site_location_id: key.site_location_id.clone(),
         };
         &nodes[&node][&key.demand_pool_id]
-    }
-
-    #[test]
-    fn u1_unrelated_job_needs_one_motor_above_the_floor() -> Result<(), PlanError> {
-        check_motor_floor(2)
-    }
-
-    #[test]
-    fn u1_ordinary_sale_gets_a_motor_on_the_cutoff_date() -> Result<(), PlanError> {
-        check_motor_floor(1)
-    }
-
-    fn check_motor_floor(ordinary_day: i32) -> Result<(), PlanError> {
-        let mut b = SnapshotBuilder::default();
-        let pump = b.item("pump");
-        let motor = b.item("motor");
-        b.buy(&pump, 0);
-        b.buy(&motor, 0);
-        let stock = b.free_stock(&motor, 2);
-        let po = b.po(&motor, 2, 2);
-        let sale = b.sale(&pump, 1, 1);
-        let job = b.work_order(&pump, 1, 2, 3, Some(1));
-        b.hard_allocation(&job, &sale, 1);
-        let retained = b.work_order_input(&job, &motor, 1, 2);
-        let ordinary = if ordinary_day == 1 {
-            b.sale(&motor, 1, 1)
-        } else {
-            let later = b.sale(&pump, 1, 4);
-            let other = b.work_order(&pump, 1, 2, 3, Some(1));
-            b.hard_allocation(&other, &later, 1);
-            b.work_order_input(&other, &motor, 1, 2)
-        };
-        let mut s = b.build();
-        s.display_horizon_date = day(1);
-        s.calc_horizon_date = day(1);
-        s.policies[1].safety_stock_qty = Decimal::TWO;
-        s.policies[1].safety_stock_policy = SafetyStockPolicy::Hard;
-
-        if ordinary_day == 1 {
-            // D1 draws below the floor. R6 admits the D2 purchase, so
-            // both inputs take stock and the purchase restores the floor.
-            let result = crate::plan(&s)?;
-            assert_eq!(result.planned_orders_for_node(&motor).count(), 0);
-            for demand in [&ordinary, &retained] {
-                let row = result.requirement(demand).expect("motor requirement");
-                assert_eq!(row.covered_on_time_qty, Decimal::ONE);
-                assert_eq!(result.pegs(row.id).next().unwrap().supply, stock);
-            }
-            // With no tolerance the D2 purchase is restricted to the retained job.
-            s.open_order_tolerance_days = 0;
-        }
-        let result = crate::plan(&s)?;
-        for (demand, supply) in [(retained, po), (ordinary, stock)] {
-            let row = result.requirement(&demand).expect("motor requirement");
-            assert_eq!(row.covered_on_time_qty, Decimal::ONE);
-            assert_eq!(
-                result.pegs(row.id).next().expect("motor peg").supply,
-                supply
-            );
-        }
-        let refills: Vec<_> = result
-            .planned_orders_for_node(&motor)
-            .map(|lot| (lot.trigger_type, lot.available_date, lot.quantity))
-            .collect();
-        assert_eq!(
-            refills,
-            [(
-                TriggerType::SafetyStockRefill,
-                day(ordinary_day),
-                Decimal::ONE
-            )]
-        );
-        assert_eq!(result.actions_by_type(ActionType::Shortage).count(), 0);
-        Ok(())
     }
 
     #[test]
@@ -1053,7 +963,7 @@ mod tests {
     }
 
     #[test]
-    fn only_receipts_past_the_inclusive_horizon_are_kept_for_review() -> Result<(), PlanError> {
+    fn receipts_beyond_the_horizon_join_the_queue() -> Result<(), PlanError> {
         let mut b = SnapshotBuilder::default();
         let item = b.item("part");
         b.buy(&item, 1);
@@ -1062,8 +972,7 @@ mod tests {
         let snapshot = b.build();
         let nodes = grouped(&snapshot)?;
         let pool = pool(&nodes, &item);
-        assert_eq!(pool.queue, [at_end]);
-        assert_eq!(pool.beyond_horizon, [later]);
+        assert_eq!(pool.queue, [at_end, later]);
         assert!(pool.uncertain.is_empty());
         Ok(())
     }

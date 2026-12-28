@@ -1092,19 +1092,12 @@ The extra centers do not bring in unrelated orders.
 Plan each item, site and pool after its parents. Honor hard reservations first.
 Keep expired stock and uncertain receipts out of free supply.
 
-**Step A.** Add free receipts and subtract open needs by day. Use the MRP due
-date of an order when known. Keep the safety stock in the common pool.
-Only count receipts beyond the horizon through the applicable cutoff for
-a retained need, a shortage or a refill. Use the gap after on-time supply
-to test when a new lot could arrive.
+**Step A.** Start with usable stock. Add open orders from their expected arrival
+minus `open_order_tolerance_days`, including orders beyond the horizon. Zero
+means on time. Empty (the default) counts every order from the first day.
+Subtract needs and expired stock. When the balance falls below safety stock,
+add lots sized by the item settings. A rework job cannot supply its own input.
 
-Order at most total demand plus safety stock less usable stock and eligible
-orders. Lot sizes can raise the quantity. For each shortage, count open orders
-through the later of the shortage date plus `open_order_tolerance_days`
-(default 5) and the first day a new lot can arrive. Use route lead times,
-calendars, goods processing and the fence. Ignore hours of other work.
-Keep each order on its MRP date in the balance. Apply this rule to sales,
-parts and refills, including shortages inside a group.
 Report `reschedule_in` only when arrival is after the need. Inside the
 tolerance, report a late arrival even within the dampener.
 For a late firm order report lateness on the need. Recommend an earlier
@@ -1116,8 +1109,8 @@ at the first uncovered need. Compare each source at that date with the
 quantity through its last valid need in the period. If a later need can
 be met sooner on its own, shorten the late group before that need.
 Check the resized lots against the retained deadlines, including the first.
-If necessary compare sources again for the first need alone. Keep the
-total limit above. After 10,000 lots, separate needs on one day can start
+If necessary compare sources again for the first need alone.
+After 10,000 lots, separate needs on one day can start
 another split. A single need still has the 10,000-lot limit.
 
 For `combine_days`, group shortages that share a source. With `combine_start`

@@ -895,7 +895,7 @@ fn row_18_foq_reuses_the_second_fixed_lot() -> Result<(), PlanError> {
 }
 
 #[test]
-fn row_19_poq_limits_the_peak_to_the_total_shortage() -> Result<(), PlanError> {
+fn row_19_poq_covers_the_peak_before_the_receipt() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 0);
@@ -905,7 +905,7 @@ fn row_19_poq_limits_the_peak_to_the_total_shortage() -> Result<(), PlanError> {
     let po = b.po(&item, 10, 3);
     let mut snapshot = b.build();
     // Measure the peak before the day 3 purchase.
-    snapshot.open_order_tolerance_days = 0;
+    snapshot.open_order_tolerance_days = Some(0);
     snapshot.policies[0].lot_sizing_rule = LotSizingRule::Poq;
     snapshot.policies[0].period_order_days = Some(3);
 
@@ -915,24 +915,21 @@ fn row_19_poq_limits_the_peak_to_the_total_shortage() -> Result<(), PlanError> {
         &result.planned_orders[0],
         &item,
         OrderType::Purchase,
-        8,
+        14,
         [1; 4],
     );
     let row = assert_coverage(&result, &first, 1, 8, [8, 0, 0], Some(1), false);
     assert_pegs(&result, row, &[(&lot, 8, OnTime(1), None)]);
-    let row = assert_coverage(&result, &second, 2, 6, [0, 6, 0], Some(3), true);
-    assert_pegs(&result, row, &[(&po, 6, Late(3), None)]);
+    let row = assert_coverage(&result, &second, 2, 6, [6, 0, 0], Some(1), false);
+    assert_pegs(&result, row, &[(&lot, 6, OnTime(1), None)]);
     assert_lots_fully_used(&result);
     let row = assert_coverage(&result, &later, 4, 4, [4, 0, 0], Some(3), false);
     assert_pegs(&result, row, &[(&po, 4, OnTime(3), None)]);
-    assert_eq!(result.actions.len(), 1);
-    assert_action(
-        &result.actions[0],
-        ActionType::RescheduleIn,
-        ActionTarget::PurchaseOrderLine(external_id(&po)),
-        10,
-        Some(3),
-        Some(2),
+    assert!(
+        result
+            .actions_by_type(ActionType::RescheduleIn)
+            .next()
+            .is_none()
     );
     Ok(())
 }
@@ -1274,11 +1271,9 @@ fn row_26_reschedule_in_only_beyond_the_in_dampener() -> Result<(), PlanError> {
     let sale = b.sale(&item, 10, 3);
     let po = b.po(&item, 10, 6);
     let mut s = b.build();
-    // Test the dampener outside the tolerance window.
-    s.open_order_tolerance_days = 0;
     s.sources[0].vendor_calendar_id = Some(vendor);
     s.policies[0].reschedule_in_dampener_days = 2;
-    let mut result = plan_in_both_orders(&s)?;
+    let result = plan_in_both_orders(&s)?;
     assert!(result.planned_orders.is_empty());
     let row = assert_coverage(&result, &sale, 3, 10, [0, 10, 0], Some(6), true);
     assert_pegs(&result, row, &[(&po, 10, Late(6), None)]);
@@ -1295,7 +1290,6 @@ fn row_26_reschedule_in_only_beyond_the_in_dampener() -> Result<(), PlanError> {
     );
 
     s.policies[0].reschedule_in_dampener_days = 3;
-    result.actions.clear();
     assert_eq!(plan_in_both_orders(&s)?, result);
     Ok(())
 }
@@ -1377,8 +1371,7 @@ fn reschedule_out_checks_the_hard_floor_until_suggested_availability() -> Result
 }
 
 #[test]
-fn x3_reschedule_out_of_a_retained_job_preserves_excess_above_the_hard_floor()
--> Result<(), PlanError> {
+fn x3_stock_before_a_retained_job_preserves_excess_above_the_hard_floor() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let motor = b.item("motor");
     let pump = b.item("pump");
@@ -1386,7 +1379,7 @@ fn x3_reschedule_out_of_a_retained_job_preserves_excess_above_the_hard_floor()
     b.buy(&motor, 1);
     b.buy(&pump, 1);
     b.buy(&gear, 1);
-    b.free_stock(&motor, 1);
+    let stock = b.free_stock(&motor, 1);
     let retained = b.work_order(&motor, 1, 2, 2, Some(0));
     let sale = b.sale(&pump, 1, 1);
     let pump_job = b.work_order(&pump, 1, 5, 6, Some(1));
@@ -1405,8 +1398,8 @@ fn x3_reschedule_out_of_a_retained_job_preserves_excess_above_the_hard_floor()
     s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
 
     let result = plan_in_both_orders(&s)?;
-    let row = assert_coverage(&result, &need, 5, 1, [1, 0, 0], Some(2), false);
-    assert_pegs(&result, row, &[(&retained, 1, OnTime(2), None)]);
+    let row = assert_coverage(&result, &need, 5, 1, [1, 0, 0], Some(0), false);
+    assert_pegs(&result, row, &[(&stock, 1, OnHand, None)]);
     let row = assert_coverage(&result, &input, 1, 1, [0, 1, 0], Some(3), true);
     assert_pegs(&result, row, &[(&purchase, 1, Late(3), Some(&lock))]);
     let unused_job = ActionTarget::WorkOrder(external_id(&unused));
@@ -1419,15 +1412,7 @@ fn x3_reschedule_out_of_a_retained_job_preserves_excess_above_the_hard_floor()
     assert_eq!(delay.suggested_date, Some(day(3)));
     let reschedule_out_messages: Vec<_> =
         result.actions_by_type(ActionType::RescheduleOut).collect();
-    assert_eq!(reschedule_out_messages.len(), 1);
-    assert_action(
-        reschedule_out_messages[0],
-        ActionType::RescheduleOut,
-        ActionTarget::WorkOrder(external_id(&retained)),
-        1,
-        Some(2),
-        Some(5),
-    );
+    assert!(reschedule_out_messages.is_empty());
     let cancellations: Vec<_> = result.actions_by_type(ActionType::Cancel).collect();
     assert_eq!(
         cancellations.len(),

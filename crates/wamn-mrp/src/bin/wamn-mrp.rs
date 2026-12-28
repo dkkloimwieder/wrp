@@ -31,8 +31,8 @@ enum Command {
         #[arg(value_parser=["shared","fixed"])]
         links: String,
     },
-    /// Set the tolerance for late open orders.
-    SetOpenOrderToleranceDays { days: i32 },
+    /// Set the tolerance for late open orders. Omit days to count all orders.
+    SetOpenOrderToleranceDays { days: Option<i32> },
     /// Plan capacity by day or week.
     SetCapacityPeriodDays { days: i32 },
     /// Start grouping on fixed dates or the first need.

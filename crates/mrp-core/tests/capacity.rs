@@ -683,40 +683,6 @@ fn component_shop(
     (s, part, receipts)
 }
 
-fn check_component_cutoff_after_horizon(combine_days: u32) -> Result<(), mrp_core::PlanError> {
-    let (mut s, part, [on_time, late]) = component_shop(1, 17, 3, [(16, 4), (1, 7)]);
-    s.policies[1].combine_days = combine_days;
-    s.open_order_tolerance_days = 0;
-    // The fence moves the release to D4. Netting still uses the earlier
-    // material date, so the full 17 hours set the R6 limit at D7.
-    let covered = plan(&s)?;
-    assert_eq!(covered.planned_orders.len(), 1);
-    assert!(covered.planned_orders[0].mrp_start_date < Some(day(4)));
-    assert!(covered.peggings.iter().any(|p| p.supply == late));
-    // Move the last unit outside the search and keep the first 16.
-    s.supplies[1].fixed_receipt_date = Some(day(8));
-    s.supplies[1].available_date = Some(day(8));
-    let result = plan(&s)?;
-    assert_eq!(result.planned_orders[0].release_date, day(4));
-    assert_eq!(result.requirements[1].need_date, day(4));
-    // All 17 would take until D7. After the D4 receipt, one hour on D3 suffices.
-    assert_eq!(result.planned_orders.len(), 2);
-    let lot = &result.planned_orders[1];
-    assert_eq!(lot.node, part);
-    assert_eq!(
-        (lot.quantity, lot.release_date, lot.available_date),
-        (Decimal::ONE, day(3), day(4))
-    );
-    assert!(
-        result
-            .peggings
-            .iter()
-            .any(|p| p.supply == on_time && p.pegged_qty == Decimal::from(16))
-    );
-    assert!(!result.peggings.iter().any(|p| p.supply == late));
-    Ok(())
-}
-
 // A second product for the same part. Its fence is one day longer.
 #[expect(clippy::unwrap_used, reason = "the fixture rows exist")]
 fn add_product(s: &mut PlanningSnapshot, units: i32) {
@@ -795,44 +761,6 @@ fn grouped_component_uses_its_own_on_time_receipt_after_horizon() -> Result<(), 
 fn poq_counts_each_on_time_receipt_after_horizon_once() -> Result<(), mrp_core::PlanError> {
     check_later_component_receipt(LotSizingRule::Poq, 0, 8)?;
     check_later_component_receipt(LotSizingRule::Poq, 0, 4)
-}
-
-#[test]
-fn poq_refill_skips_counted_receipts_but_keeps_them_for_the_cutoff() {
-    let (mut s, part, [first, _]) = component_shop(16, 1, 2, [(16, 3), (1, 4)]);
-    s.open_order_tolerance_days = 0;
-    add_product(&mut s, 8);
-    let policy = &mut s.policies[1];
-    policy.combine_days = 0;
-    policy.lot_sizing_rule = LotSizingRule::Poq;
-    policy.period_order_days = Some(5);
-    policy.safety_stock_qty = 24.into();
-    let r = plan(&s).unwrap();
-    // Both receipts arrive by the first possible refill.
-    let lots: Vec<_> = r
-        .planned_orders
-        .iter()
-        .filter(|o| o.node == part)
-        .map(|o| (o.quantity, o.available_date))
-        .collect();
-    assert_eq!(lots, [(7.into(), day(3)), (24.into(), day(4))]);
-    let pegs: Vec<_> = r
-        .peggings
-        .iter()
-        .filter(|p| p.supply == first)
-        .map(|p| p.pegged_qty)
-        .collect();
-    assert!(pegs.is_empty());
-}
-
-#[test]
-fn separate_component_cutoff_after_horizon() -> Result<(), mrp_core::PlanError> {
-    check_component_cutoff_after_horizon(0)
-}
-
-#[test]
-fn grouped_component_cutoff_after_horizon() -> Result<(), mrp_core::PlanError> {
-    check_component_cutoff_after_horizon(1)
 }
 
 #[test]
@@ -1421,7 +1349,7 @@ fn weekly_period_counts_only_the_rest_of_the_first_week() -> Result<(), PlanErro
 }
 
 #[test]
-fn distant_purchase_restores_stock_before_a_fenced_lot() -> Result<(), PlanError> {
+fn distant_purchase_restores_stock_only_within_tolerance() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("product");
     b.buy(&item, 0);
@@ -1435,8 +1363,8 @@ fn distant_purchase_restores_stock_before_a_fenced_lot() -> Result<(), PlanError
     s.policies[0].safety_stock_qty = 4.into();
     for (fence, tolerance) in [(7, 0), (0, 2)] {
         s.policies[0].planning_time_fence_days = fence;
-        s.open_order_tolerance_days = tolerance;
-        assert!(plan(&s)?.planned_orders.is_empty());
+        s.open_order_tolerance_days = Some(tolerance);
+        assert_eq!(plan(&s)?.planned_orders.is_empty(), tolerance == 2);
     }
     Ok(())
 }

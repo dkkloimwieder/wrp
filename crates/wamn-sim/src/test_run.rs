@@ -194,7 +194,7 @@ fn keep_old_rules(policy: &mut Value) -> Result<(), Error> {
         old.combine_start
             .unwrap_or(mrp_core::CombineStart::FirstNeed)
     );
-    policy["open_order_tolerance_days"] = json!(old.open_order_tolerance_days.unwrap_or(0));
+    policy["open_order_tolerance_days"] = json!(old.open_order_tolerance_days.unwrap_or(Some(0)));
     policy["capacity_period_days"] = json!(old.capacity_period_days.unwrap_or(1));
     policy["schedule_days"] = json!(old.effective_schedule_days());
     policy["release_days"] = json!(old.effective_release_days());

@@ -13,21 +13,20 @@ use crate::{
 
 /// Free stock above the protected quantity after each day's needs.
 #[derive(Debug)]
-pub(super) struct Margin<'a> {
-    pub(super) distant: &'a BTreeMap<SupplyRef, Decimal>,
+pub(super) struct Margin {
     pub(super) policy: SafetyStockPolicy,
     pub(super) protects_reorder_level: bool,
     pub(super) by_date: BTreeMap<NaiveDate, Decimal>,
 }
 
 /// Compute the margin for receipt advice and report shortages only for hard floors.
-pub(super) fn report<'a>(
-    floor: &'a SafetyFloor,
+pub(super) fn report(
+    floor: &SafetyFloor,
     snapshot: &PlanningSnapshot,
     dates: &Dates,
     assignments: &AssignmentIndex,
     result: &mut CompactPlanningResult,
-) -> Result<Margin<'a>, PlanError> {
+) -> Result<Margin, PlanError> {
     let snapshot_date = snapshot.snapshot_date;
     let mut changes = BTreeMap::from([(snapshot_date, Decimal::ZERO)]);
     let available = |key: &SupplyRef| match key {
@@ -35,12 +34,7 @@ pub(super) fn report<'a>(
         SupplyRef::HardInventory { .. } => None,
         _ => dates[key].date().map(|date| date.max(snapshot_date)),
     };
-    for (key, amount) in floor
-        .unassigned
-        .iter()
-        .map(|(key, amount)| (key, amount))
-        .chain(&floor.distant)
-    {
+    for (key, amount) in &floor.unassigned {
         let Some(date) = available(key) else { continue };
         let change = changes.entry(date).or_default();
         *change = qty::checked_add(*change, *amount)?;
@@ -64,13 +58,7 @@ pub(super) fn report<'a>(
             if peg.hard() || peg.supply_uncertain {
                 continue;
             }
-            // Receipts admitted only for retained needs never entered free stock.
             let supply = peg.supply();
-            if matches!(*supply, SupplyRef::External { .. })
-                && peg.effective_avail_date > Some(snapshot.calc_horizon_date)
-            {
-                continue;
-            }
             if let Some(date) = available(&supply)
                 && date < row.need_date
             {
@@ -122,7 +110,6 @@ pub(super) fn report<'a>(
         }
     }
     Ok(Margin {
-        distant: &floor.distant,
         policy: floor.policy,
         protects_reorder_level: floor.protected_qty > floor.safety_stock_qty,
         by_date: changes,

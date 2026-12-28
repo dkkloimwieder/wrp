@@ -38,7 +38,7 @@ fn hand_tables() -> Result<(), PlanError> {
             0,
             0,
             F,
-            vec![(11, 1)],
+            vec![(11, 4)],
         ),
         (
             [0, 0, 2 + 3, 0, 0, 0, 0],
@@ -116,7 +116,6 @@ fn hand_tables() -> Result<(), PlanError> {
             );
         }
         let result = input.run(
-            |_, _, _| None,
             |_, _| true,
             |peaks, _, _| Ok(vec![peaks.last().unwrap().units.max(min.into())]),
         )?;
@@ -129,30 +128,5 @@ fn hand_tables() -> Result<(), PlanError> {
                 .collect::<Vec<_>>()
         );
     }
-    Ok(())
-}
-
-#[test]
-fn arrival_uses_the_gap_before_late_receipts() -> Result<(), PlanError> {
-    use crate::fixture::day;
-    let mut input = Input::new(day(0), 0, CombineStart::FirstNeed);
-    input.tolerance = 2;
-    for d in [0, 20] {
-        input.days.entry(day(d)).or_default().need = Decimal::TEN;
-    }
-    for (d, q) in [(2, 6), (8, 4)] {
-        let row = input.days.entry(day(d)).or_default();
-        row.supply = q.into();
-        row.open = row.supply;
-    }
-    let lots = input.run(
-        |_, q, _| i32::try_from(q).ok().map(day),
-        |_, _| true,
-        |peaks, _, _| Ok(vec![peaks.last().unwrap().units]),
-    )?;
-    assert_eq!(
-        lots.iter().map(|l| (l.due, l.units)).collect::<Vec<_>>(),
-        [(day(20), Decimal::TEN)]
-    );
     Ok(())
 }

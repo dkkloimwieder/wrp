@@ -75,7 +75,7 @@ fn a_receipt_on_time_is_no_excess_beside_a_lot_that_waits_for_hours() {
     let (mut s, pump) = pumps(&[(10, 5), (10, 9)]);
     s.sources[0].min_order_qty = 20.into();
     // Test displacement by the minimum lot before the purchase.
-    s.open_order_tolerance_days = 0;
+    s.open_order_tolerance_days = Some(0);
     purchases(&mut s, &pump, &[(10, 8)]);
     let input = s.capacity.as_mut().unwrap();
     for route in input.routes.values_mut() {
@@ -274,11 +274,11 @@ fn an_ungrouped_shortage_uses_the_tolerance_beyond_the_horizon() {
             s.policies[0].lot_sizing_rule = LotSizingRule::Foq;
             s.policies[0].fixed_order_qty = Some(Decimal::TEN);
         }
-        s.open_order_tolerance_days = 5;
+        s.open_order_tolerance_days = Some(5);
         if floor {
             s.policies[0].safety_stock_qty = Decimal::TEN;
             s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
-            s.open_order_tolerance_days = 6;
+            s.open_order_tolerance_days = Some(6);
         }
         let result = plan(&s).unwrap();
         assert!(
@@ -288,7 +288,7 @@ fn an_ungrouped_shortage_uses_the_tolerance_beyond_the_horizon() {
         if !floor {
             assert_eq!(coverage(&result), on(&[6]));
         }
-        s.open_order_tolerance_days = 0;
+        s.open_order_tolerance_days = Some(0);
         let result = plan(&s).unwrap();
         assert_eq!(result.planned_orders.len(), 1);
         assert_eq!(result.planned_orders[0].quantity, Decimal::TEN);

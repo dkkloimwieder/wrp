@@ -133,6 +133,10 @@ async fn the_setting_saves_scheduling_and_netting_defaults(pool: PgPool) -> Resu
         assert_eq!(saved.get(key), body.get(key));
         assert_eq!(catalog["system_setting"][0].get(key), body.get(key));
     }
+    let mut clear = body.clone();
+    clear["open_order_tolerance_days"] = Value::Null;
+    let saved = call(&pool, "PUT", SETTING, &serde_json::to_vec(&clear)?, 200).await?;
+    assert_eq!(saved.get("open_order_tolerance_days"), Some(&Value::Null));
     for (key, value) in [
         ("firm_window_days", json!(-1)),
         ("capacity_period_days", json!(3)),
