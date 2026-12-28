@@ -19,7 +19,7 @@ use sched_core::SchedTime;
 use sim_core::SimError;
 use sim_core::assign::{NeedRow, NewPlan, PegRow, UNKNOWN_SALE};
 use sim_core::engine::{Loss, PartUse, Planner, RandomEvents};
-use sim_core::fixture::changes::{Change, Field, Reason, all_changes};
+use sim_core::fixture::changes::{Change, Field, Reason, release_changes};
 use sim_core::fixture::follow::{Followed, follow_short, follow_with};
 use sim_core::fixture::plant::{PlantInputs, case_c};
 use sim_core::fixture::{date, lot, midnight, need, node, part, peg, purchase, run, sale};
@@ -1272,7 +1272,7 @@ fn check_case_c(with_loss: bool) {
     let events = RandomEvents::new(trial, &Events::default()).unwrap();
     let names = plant.sale_names();
     let of_released = |run: &Followed| -> Vec<Change> {
-        let found = all_changes(&run.days).into_iter();
+        let found = release_changes(&run.days).into_iter();
         found
             .filter(|row| row.order.ends_with("(released)"))
             .collect()
@@ -1282,7 +1282,7 @@ fn check_case_c(with_loss: bool) {
         let none = events.with_losses(Vec::new());
         for run in [follow_with as Follow, follow_short] {
             let run = run(&inputs, &names, Some(&none)).unwrap();
-            assert_eq!(all_changes(&run.days), []);
+            assert_eq!(release_changes(&run.days), []);
         }
         return;
     }

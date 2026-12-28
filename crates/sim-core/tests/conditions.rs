@@ -19,7 +19,7 @@ use rust_decimal::Decimal;
 use sched_core::{SchedTime, SetupFrom, SetupMatrixEntry};
 use sim_core::conditions::{apply, factory, warnings};
 use sim_core::engine::RandomEvents;
-use sim_core::fixture::changes::all_changes;
+use sim_core::fixture::changes::release_changes;
 use sim_core::fixture::follow::{follow_short, follow_with};
 use sim_core::fixture::plant::{case_a, case_b, case_c, case_d};
 use sim_core::fixture::{DAY_S, date, purchase, sale, settings};
@@ -1032,7 +1032,7 @@ fn a_notice_changes_no_released_order_in_the_cases_a_to_d() {
         let mut changes = |notice: Option<u32>, short: bool| {
             inputs.settings.conditions[0].sales_known_days = notice.map(Change::Set);
             let follow = if short { follow_short } else { follow_with };
-            all_changes(&follow(&inputs, &names, None).unwrap().days)
+            release_changes(&follow(&inputs, &names, None).unwrap().days)
         };
         // A notice that hides nothing is the same as no notice.
         for notice in [None, Some(3_650)] {

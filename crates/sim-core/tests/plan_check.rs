@@ -740,3 +740,80 @@ fn a_split_across_need_dates_keeps_the_same_total() {
         assert_eq!(change.map(|c| c.reason), Some(Reason::Group), "{found:?}");
     }
 }
+
+#[test]
+fn only_a_new_work_number_can_reverse_a_tie_between_waiting_jobs() {
+    use sim_core::fixture::changes::{Day, release_changes};
+    let day = |number, new_id: &str, due, released| {
+        let mut p = Plan::new(number);
+        p.lot("WO-1", "pump", "first", 5, 10);
+        p.release();
+        p.lot(new_id, "pump", "second", 6, due);
+        if released {
+            p.release();
+        }
+        Day {
+            view: p.view(),
+            progress: Progress::default(),
+        }
+    };
+    let mut after = day(1, "WO-2", 10, true);
+    after.progress = progress(&[("PLAN", "WO-2")], &[]);
+    let before = day(0, "PLAN", 10, false);
+    assert_ne!(before.view.waiting[0], "WO-1");
+    assert_eq!(after.view.waiting[0], "WO-1");
+    assert!(release_changes(&[before, after.clone()]).is_empty());
+
+    let mut before = day(0, "PLAN", 11, false);
+    before.view.waiting.reverse();
+    after.view.released[1].due_at = date(11).into();
+    after.view.released[1].receipt_date = date(11);
+    after.view.released[1].release_date = date(11 - LEAD);
+    let changes = release_changes(&[before, after]);
+    assert!(changes.iter().any(|c| c.field == Field::Priority));
+
+    let before = day(0, "WO-2", 10, true);
+    let mut after = day(1, "WO-2", 10, true);
+    after.view.waiting.reverse();
+    let changes = release_changes(&[before, after]);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].field, Field::Priority);
+}
+
+#[test]
+fn a_changed_due_time_shows_the_needs_on_both_sides_of_release() {
+    use sim_core::fixture::changes::{Day, release_changes};
+    let plan = |day, sale: &str, due| {
+        let mut plan = Plan::new(day);
+        let user = User::Sale(sale.to_owned());
+        plan.lot_of("WO-1", "pump", user, 5, (10, due)).due_at = date(due).into();
+        plan.release();
+        Day {
+            view: plan.view(),
+            progress: Progress::default(),
+        }
+    };
+    // Step B assigns the same five units to an earlier sale. The two
+    // plans must show which sale lost them and which sale took them.
+    let before = plan(0, "sale 1", 10);
+    let after = plan(1, "sale 2", 8);
+    let found = release_changes(&[before.clone(), after]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].field, Field::Due);
+    assert_eq!(
+        found[0].old,
+        format!("{} 00:00:00 for {{\"sale 1\"}}", date(10))
+    );
+    assert_eq!(
+        found[0].new,
+        format!("{} 00:00:00 for {{\"sale 2\"}}", date(8))
+    );
+
+    // An arbitrary move with the same peg must still fail the stability check.
+    let mut same = plan(1, "sale 1", 10);
+    same.view.released[0].due_at = date(8).into();
+    let found = release_changes(&[before, same]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].field, Field::Due);
+    assert!(found[0].new.contains("sale 1"));
+}
