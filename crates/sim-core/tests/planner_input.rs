@@ -918,8 +918,8 @@ fn a_job_whose_station_never_opens_again_is_an_error() {
     let text = failure(&plant, 6).unwrap();
     assert!(
         text.contains(
-            "operation op 20 of the planned order for 1 of item number A at site number site, planned \
-             for 2026-01-09, needs 1 hour, but station M2 has 0 hours of shifts from 2026-01-08"
+            "operation op 20 of the work order for 1 of item number A at site number site, planned \
+             for 2026-01-06, needs 1 hour, but station M2 has 0 hours of shifts from 2026-01-08"
         ),
         "{text}"
     );

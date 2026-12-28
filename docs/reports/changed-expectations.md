@@ -74,3 +74,6 @@ These changes supersede the earlier sales results above.
 | 17 | `a_known_sale_ships_on_its_date_and_not_before` | Days 8, 8, 10, 9, unshipped | Day 8 for all five policies. A sale outside the current schedule can use free stock on its due date. |
 | 17 | `a_new_sale_between_two_plans_takes_only_free_units` | Shared (6, open) with either receipt | With 6 incoming both ship on day 6. With 5 the second stays open. The first sale keeps its units. |
 | 20 | `an_incomplete_schedule_leaves_the_lot_planned` → `an_incomplete_schedule_starts_the_first_operation` | No job | The first step runs from hour 0 to hour 4. The second waits for a slot. |
+| 20 | `row_25_without_events_every_operation_follows_its_schedule` | A job had to wait for a complete schedule. | Check every scheduled operation against actual work, even if later steps have no slot. |
+| 20 | `a_job_whose_station_never_opens_again_is_an_error` | Planned order for January 9 | The first step starts, so the error names the work order for January 6. |
+| 16 | `row_12_horizon_refill_precedes_later_receipts_and_expiry` → `row_12_horizon_refill_ignores_expiry_after_the_horizon` | Lots of 24 and 8 | Only 24. The stock expires on day 3, after the day 2 horizon. |

@@ -2454,7 +2454,7 @@ async fn row_11_horizon_converted_transfer_supplies_planned_subassembly(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn row_12_horizon_refill_precedes_later_receipts_and_expiry(pool: PgPool) -> Result<()> {
+async fn row_12_horizon_refill_ignores_expiry_after_the_horizon(pool: PgPool) -> Result<()> {
     let (f, _, item) = closed_station(&pool).await?;
     sqlx::query("UPDATE system_setting SET open_order_tolerance_days=0")
         .execute(&pool)
@@ -2473,7 +2473,7 @@ async fn row_12_horizon_refill_precedes_later_receipts_and_expiry(pool: PgPool) 
     let snapshot = extract(&pool, &short_run(true).extract).await?.snapshot;
     assert_eq!(snapshot.calc_horizon_date, day(2));
     let result = plan(&snapshot)?;
-    // The opening gap is 24. After the input, receipt and expiry another 8 are missing.
+    // The opening gap is 24. The stock expires on day 3, after the day 2 horizon.
     let lots: Vec<_> = result
         .planned_orders
         .iter()
@@ -2481,10 +2481,7 @@ async fn row_12_horizon_refill_precedes_later_receipts_and_expiry(pool: PgPool) 
         .collect();
     assert_eq!(
         lots,
-        [
-            (mrp_core::TriggerType::SafetyStockRefill, 24.into(), day(7)),
-            (mrp_core::TriggerType::SafetyStockRefill, 8.into(), day(4))
-        ]
+        [(mrp_core::TriggerType::SafetyStockRefill, 24.into(), day(7))]
     );
     Ok(())
 }
