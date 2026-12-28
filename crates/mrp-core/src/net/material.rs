@@ -3,7 +3,7 @@ use super::{
     Lineage, PlanState,
     places::soft_peg,
     soft::Routes,
-    state::{PendingDemand, PoolState, raise_lot},
+    state::{PendingDemand, PoolState, SupplyBalance, raise_lot},
 };
 use crate::{
     CombineStart, EnabledSupply, ItemPlanningPolicy, LotSizingRule, PlanError, PlannedOrderId,
@@ -114,6 +114,16 @@ fn peg(
 mod by_day;
 pub(super) use by_day::Peak;
 
+/// Returns the arrival minus the tolerance. Stock has no date, and without a tolerance an open
+/// order counts from the start.
+fn counted_from(s: &SupplyBalance<'_>, tolerance: Option<u32>) -> Option<NaiveDate> {
+    s.expected_date().map(|date| {
+        tolerance
+            .and_then(|days| date.checked_sub_days(chrono::Days::new(days.into())))
+            .unwrap_or(NaiveDate::MIN)
+    })
+}
+
 fn daily(
     plan: &PlanState<'_>,
     pool: &PoolState<'_>,
@@ -155,10 +165,7 @@ fn daily(
         }
         let target = if let Some(last) = s.last_usable_date {
             input.expiry.entry(last).or_default()
-        } else if let Some(date) = s.expected_date() {
-            let start = tolerance
-                .and_then(|days| date.checked_sub_days(chrono::Days::new(days.into())))
-                .unwrap_or(NaiveDate::MIN);
+        } else if let Some(start) = counted_from(s, tolerance) {
             &mut input.days.entry(start).or_default().supply
         } else {
             &mut input.stock
@@ -247,11 +254,15 @@ pub(super) fn run(
             );
         }
     }
-    assign(plan, pool)
+    assign(plan, pool, tolerance)
 }
 
 // Step B. Stock comes first. Real orders win ties on the material date.
-fn assign(plan: &mut PlanState<'_>, pool: &mut PoolState<'_>) -> Result<(), PlanError> {
+fn assign(
+    plan: &mut PlanState<'_>,
+    pool: &mut PoolState<'_>,
+    tolerance: Option<u32>,
+) -> Result<(), PlanError> {
     let mut available: Vec<_> = pool
         .queue
         .iter()
@@ -264,6 +275,8 @@ fn assign(plan: &mut PlanState<'_>, pool: &mut PoolState<'_>) -> Result<(), Plan
                 plan.result.planned_orders[id.slot() - plan.result.planned_orders[0].id.slot()]
                     .mrp_due_date
             }
+            // The date from which the calculation counts the units of an open order.
+            _ if tolerance.is_some() => counted_from(s, tolerance),
             _ => s
                 .receipt
                 .and_then(crate::SupplyOccurrence::material_due)

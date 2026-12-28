@@ -1049,13 +1049,7 @@ mod tests {
             let r = schedule(&snapshot)?;
             assert_eq!(
                 windows(&r),
-                [
-                    Some(a),
-                    Some(b),
-                    Some((0, 3)),
-                    Some((2, 2)),
-                    Some((2, 2))
-                ]
+                [Some(a), Some(b), Some((0, 3)), Some((2, 2)), Some((2, 2))]
             );
             assert_eq!(r.bookings.len(), 3);
             assert!(

@@ -5,7 +5,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed step stops the test")]
 
 use mrp_core::{
-    ActionType, CombineStart, PlanningResult, PlanningSnapshot, PoolNodeKey,
+    ActionType, CombineStart, MrpDates, PlanningResult, PlanningSnapshot, PoolNodeKey,
     fixture::{SnapshotBuilder, day},
     plan,
 };
@@ -237,4 +237,25 @@ fn step_09_the_wheel_job_gave_seven_wheels() {
         assert_eq!(order.projected_available_date, Some(day(ready)));
     }
     assert_eq!(covered(&result, &nodes[0]), Some(13));
+}
+
+#[test]
+fn step_14_late_frames_with_a_tolerance_of_zero_days() {
+    let (mut b, nodes) = base();
+    b.po(&nodes[2], 4, 12);
+    let mut s = b.build();
+    s.open_order_tolerance_days = Some(0);
+    s.supplies[0].mrp_dates = Some(MrpDates {
+        start: day(6),
+        due: day(9),
+    });
+    let rows = [
+        ("bike", 4, 9, 10),
+        ("wheel", 8, 8, 9),
+        ("frame", 4, 6, 9),
+        ("spoke", 24, 6, 8),
+    ];
+    let result = check(&s, &nodes, &rows);
+    // The bikes take the new frames. The late ones are left over.
+    assert_eq!(covered(&result, &nodes[0]), Some(10));
 }
