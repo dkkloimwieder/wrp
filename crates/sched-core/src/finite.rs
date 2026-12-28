@@ -1,7 +1,6 @@
 //! Finite-capacity forward placement (section 4.4).
 
 use rust_decimal::Decimal;
-use std::cmp::Ordering;
 
 use std::collections::BTreeMap;
 
@@ -9,7 +8,7 @@ use crate::crp::{OperationWindow, Placement, Projection};
 use crate::validate::{Validated, op_sort_key};
 use crate::{
     BookingPhase, Direction, ExceptionType, ExtKey, LoadTarget, MaterialConstraintMode,
-    MaterialStatus, NodeKey, PriorityPolicy, ResourceBooking, RunDuration, SchedError, SchedTime,
+    MaterialStatus, NodeKey, PriorityPolicy, ResourceBooking, SchedError, SchedTime,
     ScheduleConfig, SchedulingResult, SchedulingSnapshot, TimeInterval, crp,
 };
 
@@ -389,7 +388,6 @@ enum Pick<'v> {
 }
 struct Candidate<'v> {
     node: Pick<'v>,
-    has_work: bool,
     // Only for latest_start, an order whose due time is just the end of the horizon.
     undated: bool,
     // The priority, the latest start, or the work of this and all later operations.
@@ -399,8 +397,7 @@ struct Candidate<'v> {
     sort_key: (&'v str, i32, &'v str),
 }
 
-// Assign each candidate a unique rank once. Zero work outranks every pick,
-// including when a zero-length chain becomes ready during placement.
+// Assign each candidate a unique rank once.
 fn pick_order<'v>(
     view: &'v Validated<'_>,
     policy: PriorityPolicy,
@@ -417,7 +414,6 @@ fn pick_order<'v>(
                 let transit = i128::from(trip.transit_days) * 86_400;
                 ranked.push(Candidate {
                     node: Pick::Work(node),
-                    has_work: transit > 0,
                     undated: false,
                     value: match policy {
                         PriorityPolicy::LatestStart => i128::from(trip.due_at.0) - transit,
@@ -458,14 +454,8 @@ fn pick_order<'v>(
                 unreachable!("validation rejects setup-aware selection")
             }
         };
-        let has_work = op.base_setup_s > 0
-            || match op.run_duration {
-                RunDuration::FixedSeconds(s) => s > 0,
-                RunDuration::RatePerHour(_) => !op.remaining_qty.is_zero(),
-            };
         ranked.push(Candidate {
             node: Pick::Work(node),
-            has_work,
             undated: policy == PriorityPolicy::LatestStart && order.without_due_time,
             value,
             due_at: order.due_at,
@@ -482,7 +472,6 @@ fn pick_order<'v>(
             // Compare a sale by its date alongside ordinary work.
             ranked.push(Candidate {
                 node: Pick::Sale(i, j),
-                has_work: true,
                 undated: false,
                 value: if policy == PriorityPolicy::LatestStart {
                     i128::from(due_at.0)
@@ -496,11 +485,9 @@ fn pick_order<'v>(
         }
     }
     ranked.sort_by(|a, b| {
-        a.has_work
-            .cmp(&b.has_work)
-            .then_with(|| a.undated.cmp(&b.undated))
+        a.undated
+            .cmp(&b.undated)
             .then_with(|| match policy {
-                PriorityPolicy::CriticalRatio if !a.has_work => Ordering::Equal,
                 PriorityPolicy::CriticalRatio => {
                     // Each product of an i64 due time and a u64 work total fits in i128.
                     (i128::from(a.due_at.0) * b.value).cmp(&(i128::from(b.due_at.0) * a.value))
