@@ -113,3 +113,19 @@ fn step_03_ten_spokes_on_order() {
     ];
     check(&b.build(), &nodes, &rows);
 }
+
+#[test]
+fn step_04_safety_stock_of_two_wheels() {
+    let (mut b, nodes) = base();
+    b.free_stock(&nodes[1], 3);
+    b.po(&nodes[3], 10, 5);
+    let mut s = b.build();
+    s.policies[1].safety_stock_qty = 2.into();
+    let rows = [
+        ("bike", 4, 9, 10),
+        ("wheel", 7, 8, 9),
+        ("frame", 4, 6, 9),
+        ("spoke", 11, 6, 8),
+    ];
+    check(&s, &nodes, &rows);
+}
