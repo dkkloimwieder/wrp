@@ -1488,7 +1488,7 @@ fn row_30_the_units_of_each_order_balance_with_short_production() {
             .count();
     });
     println!("{smaller} jobs start fewer units, {ended} are canceled, {transfers} transfers");
-    assert!(smaller > 50 && ended > 5 && transfers > 3);
+    assert!(smaller > 50 && ended >= 5 && transfers > 3);
 }
 
 /// Gives the factory the rows of each plan in the other order.

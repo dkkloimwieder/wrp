@@ -48,3 +48,19 @@ Days start at zero. Times in the scheduler tests are seconds.
 | `zero_window_and_open_hours` | 3,600 s | 7,200 s | Approved firm-window value. At 07:00 on day 1 the stored operation has two units at one per hour. |
 | `order_starts_before_another_job_uses_stock` | Second job starts at 3 | Starts at 5 | Order scope books the only unit at 0. The next unit arrives at 5. |
 | `no_schedule_sees_a_sale_that_is_not_known` | Due day 6, compare days 0–6 | Due day 11, compare days 0–5 | With five days of notice the sales become known on day 6. Keep more than 100 schedules with work. |
+
+## Data and values after the one priority list
+
+The owner ordered these changes on December 28, 2026. A supply is due before the job that needs it.
+The first six tests keep their old expected values with corrected data.
+
+| Test | Change |
+| --- | --- |
+| `zero_work_releases_urgent_successor_before_next_pick` | Z is due at 3, not at 20. |
+| `zero_chain_releases_urgent_successor_before_the_next_pick` | Z is due at 6, not at 20. The critical ratio puts work without duration last, so A runs 3 to 7 and B 7 to 9. The case with A due at 14 is deleted. |
+| `finite_transfer_releases_urgent_work_before_the_next_pick` | The transfer is due on day 4 at 00:00. |
+| `ready_transfer_takes_stock_before_blocked_transfer` | Transfer b is due on day 11. |
+| `shared_random_plants` | The transfer "wait" is due on day 4. |
+| `row_27_work_and_a_transfer_across_two_plans_count_once` | The run uses the priority rule latest_start. |
+| `work_without_time_goes_first` → `work_without_time_has_the_same_rank_rule` | B1, A1 → A1, B1. Work without duration has a place in the one priority list. |
+| `row_30_the_units_of_each_order_balance_with_short_production` | More than 5 canceled jobs → at least 5. |

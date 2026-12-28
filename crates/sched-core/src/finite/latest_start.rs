@@ -332,11 +332,11 @@ fn an_old_snapshot_has_neither_field() -> Result<(), Box<dyn std::error::Error>>
 }
 
 #[test]
-fn work_without_time_goes_first() -> Result<(), SchedError> {
+fn work_without_time_has_the_same_rank_rule() -> Result<(), SchedError> {
     let (mut b, station) = shop(0);
     job(&mut b, "A", -DAY, &[(&station, 200)]);
     job(&mut b, "B", 90 * DAY, &[(&station, 0)]);
-    assert_eq!(latest(b)?, ["B1", "A1"]);
+    assert_eq!(latest(b)?, ["A1", "B1"]);
     Ok(())
 }
 

@@ -21,7 +21,7 @@ use sim_core::ids::{
     JobId, NeedKey, PegSupply, PurchaseId, SaleId, SupplyKey, TransferId, WorkRef,
 };
 use sim_core::random::Trial;
-use sim_core::settings::{Events, LateVariant, Range, StopVariant};
+use sim_core::settings::{Events, LateVariant, PriorityRule, Range, StopVariant};
 use sim_core::stations::{Schedule, ScheduledDispatch, ScheduledWork};
 use sim_core::world::{Opening, OperationStatus, World};
 
@@ -116,10 +116,14 @@ fn row_27_work_and_a_transfer_across_two_plans_count_once() {
         sales: vec![sale("1", &east, 2, 3), sale("2", &west, 1, 2)],
         ..Opening::default()
     });
-    let run = plant.run(&Options {
+    let options = Options {
         days: 6,
         ..Options::default()
-    });
+    };
+    // The transfer and the long job come before the sale at the west site.
+    let mut prepared = plant.prepare(&options);
+    prepared.policy.priority_policy = PriorityRule::LatestStart;
+    let run = plant.run_prepared(&prepared, &options);
     assert_eq!(run.plans.len(), 6);
     assert_eq!(run.work(&west), [(0, hour(0, 0), hour(2, 10))]);
     let [started] = &run.log.started[..] else {

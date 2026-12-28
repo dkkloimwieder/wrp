@@ -539,6 +539,8 @@ fn finite_transfer_releases_urgent_work_before_the_next_pick() -> Result<(), Sch
     s.config.capacity_mode = CapacityMode::Finite;
     s.orders[0].due_at = SchedTime(at(5, 0));
     s.orders[1].earliest_start_at = Some(SchedTime(at(4, 0)));
+    // The goods arrive before the job that needs them is due.
+    s.transfers[0].due_at = SchedTime(at(4, 0));
     for policy in [PriorityPolicy::DueDate, PriorityPolicy::CriticalRatio] {
         s.config.priority_policy = policy;
         let r = checked(&s)?;
@@ -1008,6 +1010,8 @@ fn shared_random_plants() -> Result<(), SchedError> {
             EdgeLag::WallSeconds(3 * 86400),
         );
         let mut s = shop.b.build();
+        // The arrival is in time for the need, before the other transfer is due.
+        s.transfers[2].due_at = SchedTime(at(4, 0));
         s.resources.retain(|r| r.id != ExtKey("north".into()));
         let mut raw = Pool::new("raw");
         let mut part = Pool::new("part");
@@ -1152,6 +1156,8 @@ fn ready_transfer_takes_stock_before_blocked_transfer() -> Result<(), SchedError
     let job = shop.make("0", "west", 120);
     shop.supply(&job, &a, 0);
     let mut s = shop.b.build();
+    // The blocked transfer is due later.
+    s.transfers[1].due_at = SchedTime(at(11, 0));
     let mut p = sched_core::shared::Pool::new("x");
     for trip in [a, b] {
         p.need(trip.into(), 4.into());

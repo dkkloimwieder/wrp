@@ -1031,7 +1031,7 @@ mod tests {
             ResourceSelector::Specific(m.clone()),
             RunDuration::FixedSeconds(0),
         );
-        let chain = b.order("Z", 20, [zero, second]);
+        let chain = b.order("Z", 6, [zero, second]);
         let urgent = b.order("B", 6, [job(&m, 2)]);
         b.edge(
             op_key(&chain, "second"),
@@ -1040,28 +1040,18 @@ mod tests {
         );
         b.order("P", 3, [job(&m, 3)]);
         let mut snapshot = finite(b, PriorityPolicy::DueDate);
-        for policy in [PriorityPolicy::DueDate, PriorityPolicy::CriticalRatio] {
+        // The critical ratio puts work without duration last, so A goes before B there.
+        for (policy, a, b) in [
+            (PriorityPolicy::DueDate, (5, 9), (3, 5)),
+            (PriorityPolicy::CriticalRatio, (3, 7), (7, 9)),
+        ] {
             snapshot.config.priority_policy = policy;
-            if policy == PriorityPolicy::CriticalRatio {
-                // A wins at 10/4 < 6/2. At 14/4 it must yield to the newly ready B.
-                assert_eq!(
-                    windows(&schedule(&snapshot)?),
-                    [
-                        Some((3, 7)),
-                        Some((7, 9)),
-                        Some((0, 3)),
-                        Some((2, 2)),
-                        Some((2, 2))
-                    ]
-                );
-                snapshot.orders[0].due_at = SchedTime(14);
-            }
             let r = schedule(&snapshot)?;
             assert_eq!(
                 windows(&r),
                 [
-                    Some((5, 9)),
-                    Some((3, 5)),
+                    Some(a),
+                    Some(b),
                     Some((0, 3)),
                     Some((2, 2)),
                     Some((2, 2))

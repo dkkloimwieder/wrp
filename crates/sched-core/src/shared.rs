@@ -394,11 +394,19 @@ pub fn replay(s: &SchedulingSnapshot, r: &SchedulingResult) -> Result<Replay, Sc
                 }
                 uses.push((at, None, Some(id), qty, None));
             } else {
-                replay
-                    .sales
-                    .entry(id)
-                    .or_default()
-                    .push((p.ejected.clone().unwrap_or(Supply::External), None));
+                // Work without a time explains the sale. Without such work, a source from
+                // outside the schedule does.
+                let waiting = lots.iter().filter_map(|(_, source, maker)| {
+                    maker
+                        .filter(|key| !windows.contains_key(key))
+                        .map(|_| (source.clone(), None))
+                });
+                let sources = replay.sales.entry(id).or_default();
+                let before = sources.len();
+                sources.extend(waiting);
+                if sources.len() == before {
+                    sources.push((p.ejected.clone().unwrap_or(Supply::External), None));
+                }
             }
         }
         uses.sort_by_key(|row| row.0);
