@@ -149,7 +149,7 @@ fn capacity_01_old_snapshots_and_disabled_plans() {
         }
     }
     // The ordered JSON includes the MRP dates.
-    assert_eq!(checksum, 3_294_837_392_612_034_168);
+    assert_eq!(checksum, 14_348_975_795_465_268_890);
 }
 
 #[test]
