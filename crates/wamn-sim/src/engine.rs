@@ -41,7 +41,7 @@ pub(crate) async fn simulate(
     let id = run.run_id();
     let writer = pool.clone();
     drive(PROGRESS_INTERVAL, run, start, move |data, progress| {
-        stream(&data, progress, &writer, id).map(Completion::Stored)
+        stream(&data, progress, &writer, id)
     })
     .await
 }
@@ -53,7 +53,7 @@ fn stream(
     progress: &Progress,
     pool: &PgPool,
     id: Uuid,
-) -> Result<Vec<String>, String> {
+) -> Result<Completion, String> {
     let runtime = tokio::runtime::Handle::current();
     let (send, receive) = mpsc::sync_channel(2);
     let named = |text: &str| message::with_lines(text, &data.owners);
@@ -90,7 +90,10 @@ fn stream(
             "each case must have a stored end"
         );
         let (early, open): (Vec<_>, Vec<_>) = warnings.into_values().unzip();
-        Ok(early.into_iter().chain(open).flatten().collect())
+        Ok(Completion::Stored(
+            early.into_iter().flatten().collect(),
+            open.into_iter().flatten().collect(),
+        ))
     })
 }
 

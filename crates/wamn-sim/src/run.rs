@@ -221,7 +221,7 @@ where
 
 pub(crate) enum Completion {
     Whole(Box<SimulationResult>),
-    Stored(Vec<String>),
+    Stored(Vec<String>, Vec<String>),
 }
 
 pub(crate) async fn drive<T, F, E, S>(
@@ -280,7 +280,7 @@ where
         Ok(mut result) => {
             let warnings = match &mut result {
                 Completion::Whole(result) => &mut result.warnings,
-                Completion::Stored(warnings) => warnings,
+                Completion::Stored(warnings, _) => warnings,
             };
             for warning in warnings {
                 *warning = run.readable(warning).await;
@@ -288,7 +288,10 @@ where
             let done = progress.counters();
             let published = match result {
                 Completion::Whole(result) => run.finish(&result, done).await,
-                Completion::Stored(warnings) => run.publish(&warnings, done).await,
+                Completion::Stored(mut warnings, open) => {
+                    warnings.extend(open);
+                    run.publish(&warnings, done).await
+                }
             };
             match published {
                 Ok(()) => return Ok(()),
