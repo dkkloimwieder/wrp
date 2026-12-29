@@ -1230,7 +1230,7 @@ A completed run without rows in `sim_case` is older than this table. It has one 
 
 `sim_run.start_data` has one checksum for each of five parts of the data: `catalog`, `stock`, `purchases`, `sales` and `open_orders`. An older run has no `open_orders`. Two runs with equal checksums started with the same data. Any change of a row counts, also of a name.
 If the run made its orders or its stock, these rows count in place of those of the database. With generated orders, the reservations do not count either.
-`sim_run.calculation_started_at` is the time after the read of the start data. `sim_run.seconds_per_replan` is the time from there to the end of the calculation, divided by the replans that the run made. A run in progress has its speed until now. A failed or canceled run has none. `sim_run.open_replans` is the number of plans that a run in progress probably still makes.
+`sim_run.calculation_started_at` is the time after the read of the start data. `sim_run.seconds_per_replan` is the time from there to the end of the calculation, divided by the replans that the run made. Time when all workers wait for storage and the time to finish writing after the calculation do not count. A run in progress has its speed until now. A failed or canceled run has none. `sim_run.open_replans` is the number of plans that a run in progress probably still makes.
 
 ## 11. One run in the database
 
