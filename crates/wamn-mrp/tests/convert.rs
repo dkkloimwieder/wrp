@@ -248,7 +248,9 @@ async fn purchase_round_trips_in_the_planning_timezone_and_base_unit(pool: PgPoo
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn tied_input_stays_between_forecast_and_sale_through_conversion(pool: PgPool) -> TestResult {
+async fn tied_work_input_precedes_sale_then_forecast_through_conversion(
+    pool: PgPool,
+) -> TestResult {
     let (f, pump, motor, _) = pump_assembly(&pool).await?;
     // Day 12 less two processing days and three production days.
     let sale = f
@@ -289,14 +291,14 @@ async fn tied_input_stays_between_forecast_and_sale_through_conversion(pool: PgP
             .collect::<Vec<_>>();
         assert_eq!(needs.len(), 3);
         assert!(needs.iter().all(|r| r.need_date == work.release_date));
+        assert_eq!(needs[0].enables_supply, Some(order));
         assert_eq!(
-            needs[0].demand,
-            DemandRef::Forecast(ExtKey(forecast.to_string()))
+            needs[1].demand,
+            DemandRef::SalesOrderLine(ExtKey(sale.to_string()))
         );
-        assert_eq!(needs[1].enables_supply, Some(order));
         assert_eq!(
             needs[2].demand,
-            DemandRef::SalesOrderLine(ExtKey(sale.to_string()))
+            DemandRef::Forecast(ExtKey(forecast.to_string()))
         );
     }
     Ok(())

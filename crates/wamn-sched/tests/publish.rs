@@ -26,7 +26,7 @@ fn options(run_type: RunType) -> RunOptions {
             supply_links: None,
             material_scope: wamn_sched::MaterialScope::Operation,
             max_days_early: 0,
-            priority_policy: PriorityPolicy::PriorityDueDate,
+            priority_policy: PriorityPolicy::DueDate,
             fail_fast: false,
             mrp_run_id: None,
         },

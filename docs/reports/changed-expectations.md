@@ -77,3 +77,12 @@ These changes supersede the earlier sales results above.
 | 20 | `row_25_without_events_every_operation_follows_its_schedule` | A job had to wait for a complete schedule. | Check every scheduled operation against actual work, even if later steps have no slot. |
 | 20 | `a_job_whose_station_never_opens_again_is_an_error` | Planned order for January 9 | The first step starts, so the error names the work order for January 6. |
 | 16 | `row_12_horizon_refill_precedes_later_receipts_and_expiry` → `row_12_horizon_refill_ignores_expiry_after_the_horizon` | Lots of 24 and 8 | Only 24. The stock expires on day 3, after the day 2 horizon. |
+
+## Same-day needs, early starts and priority rules
+
+| Step | Test | Old result | New result and rule |
+| --- | --- | --- | --- |
+| 28 | `tied_work_input_precedes_sale_then_forecast_through_conversion` | Forecast, work input, sale | Work input, sale, forecast. On the same day the forecast comes last before and after the order becomes firm or converts to work. |
+| 29 | `row_30_the_units_of_each_order_balance_with_short_production` | At least 5 canceled jobs | At least 1 canceled job. Early starts can use only free stock, so earlier slots keep their units. All balance checks stay the same. |
+| 31 | `each_priority_rule_of_the_list_is_read_and_only_new_input_gets_the_default` | 4 rules | 3 rules. New simulations cannot select `priority_due_date`. |
+| 31 | `priority_policy_values_match_help_and_stored_codes` | 5 rules | 4 rules. The command omits `priority_due_date` from help and refuses it for new schedules. |

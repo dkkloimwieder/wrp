@@ -412,12 +412,7 @@ async fn scheduling_uses_the_requested_plan_and_checks_options(pool: PgPool) -> 
     assert_eq!(run["priority_policy"], "setup_aware_due_date");
     assert_eq!(run["lookahead_s"], 3600);
     assert_eq!(run["fail_fast"], true);
-    for policy in [
-        "due_date",
-        "priority_due_date",
-        "critical_ratio",
-        "latest_start",
-    ] {
+    for policy in ["due_date", "critical_ratio", "latest_start"] {
         let body = json!({
             "mrp_run_id":id, "snapshot_at":SNAPSHOT, "horizon_days":2, "simulation":true,
             "priority_policy":policy
@@ -436,6 +431,7 @@ async fn scheduling_uses_the_requested_plan_and_checks_options(pool: PgPool) -> 
         json!({"direction":"invalid"}),
         json!({"material_mode":"invalid"}),
         json!({"priority_policy":"invalid"}),
+        json!({"priority_policy":"priority_due_date"}),
         json!({"lookahead_s":60}),
         json!({"priority_policy":"latest_start","lookahead_s":60}),
         json!({"priority_policy":"setup_aware_due_date"}),
