@@ -6,7 +6,7 @@
 //! trials. So it never calculates a statistic from another statistic.
 
 mod best;
-mod compare;
+pub(crate) mod compare;
 mod distribution;
 mod read;
 

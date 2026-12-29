@@ -342,6 +342,19 @@ pub async fn read_run(pool: &PgPool, id: Uuid) -> Result<StoredRun, Error> {
     let mut tx = pool.begin_with(READ_ONLY).await?;
     let record = record(&mut tx, id).await?;
     let results = if record.status == RunStatus::Completed {
+        use crate::metric::compare::{MAX_ROWS, too_many_rows};
+        let large: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM sim_result WHERE sim_run_id = $1 OFFSET $2 LIMIT 1)",
+        )
+        .bind(id)
+        .bind(i64::try_from(MAX_ROWS).unwrap_or(i64::MAX))
+        .fetch_one(&mut *tx)
+        .await?;
+        if large {
+            return Err(too_many_rows(format!(
+                "The report has more than {MAX_ROWS} trial rows. Read sim_result in pages or select metrics."
+            )));
+        }
         let ends = cases::read(&mut tx, id).await?;
         let rows = sqlx::query(
             "SELECT *, work_centers::text AS work_center_text FROM sim_result

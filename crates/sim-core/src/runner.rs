@@ -109,7 +109,7 @@ impl RunWatch for NoRunWatch {}
 /// panic.
 pub fn run(data: &StartData, watch: &impl RunWatch) -> Result<SimulationResult, SimError> {
     let rows = Mutex::new(BTreeMap::new());
-    run_cases(data, watch, |result| {
+    execute(data, watch, true, |result| {
         lock(&rows).insert(result.cases[0].case, result);
     })?;
     let mut all = empty_result();
@@ -151,6 +151,23 @@ pub fn run_cases(
     watch: &impl RunWatch,
     send: impl Fn(SimulationResult) + Sync,
 ) -> Result<(), SimError> {
+    execute(data, watch, false, send)
+}
+
+pub(crate) fn threads(settings: &RunSettings) -> usize {
+    settings
+        .threads
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
+        .max(1)
+}
+
+fn execute(
+    data: &StartData,
+    watch: &impl RunWatch,
+    collect_all: bool,
+    send: impl Fn(SimulationResult) + Sync,
+) -> Result<(), SimError> {
     let settings = &data.settings;
     let conditions = 0..settings.conditions.len();
     let expected = (0..settings.policies.len()).flat_map(|policy| {
@@ -172,14 +189,12 @@ pub fn run_cases(
     }
     let trials = usize::try_from(settings.trials).unwrap_or(usize::MAX);
     let pairs = trials.saturating_mul(data.cases.len());
-    let processors = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    let threads = settings
-        .threads
-        .and_then(|threads| usize::try_from(threads).ok())
-        .unwrap_or(processors)
-        .clamp(1, pairs.max(1));
-
-    let charts = data.chart_plan()?;
+    let threads = threads(settings).min(pairs.max(1));
+    let charts = if collect_all {
+        data.chart_plan()?
+    } else {
+        data.case_chart_plan(threads)?
+    };
     let cases = data.cases.iter().map(|_| CaseRun::new(trials));
     let run = Run {
         data,
@@ -386,13 +401,6 @@ impl Run<'_> {
                 self.done(index);
                 continue;
             }
-            {
-                let mut state = lock(&self.cases[index].state);
-                if !state.started {
-                    state.results.charts = self.charts.case_rows(index, self.data.basis_of(start));
-                    state.started = true;
-                }
-            }
             let own = PairWatch {
                 run: self,
                 outer: watch,
@@ -406,6 +414,13 @@ impl Run<'_> {
             // The panic of a scoped thread loses its text, so catch it here. Nobody
             // reads what the trial left behind.
             let result = catch_unwind(AssertUnwindSafe(|| {
+                {
+                    let mut state = lock(&self.cases[index].state);
+                    if !state.started {
+                        state.results.charts = self.charts.case_rows(index, self.data, start)?;
+                        state.started = true;
+                    }
+                }
                 let result = run_trial(self.data, self.charts, start, id, &own)?;
                 Ok::<_, SimError>(self.add(index, trial, result, own.last.get()))
             }));

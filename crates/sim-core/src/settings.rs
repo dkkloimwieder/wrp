@@ -398,7 +398,7 @@ pub enum FaultCode {
     MissingEvent,
     /// The run has more policies in conditions than the limit.
     TooManyCases,
-    /// The daily values of all items and work centers are too many to store.
+    /// The daily values of items and work centers exceed the memory limit.
     TooManyValues,
 }
 

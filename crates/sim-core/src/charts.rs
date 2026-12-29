@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use crate::basis::{CostBasis, Period, Place, WorkCenter, per, plus, times};
 use crate::calendar::SimClock;
-use crate::input::Case;
+use crate::input::{Case, CaseStart, StartData};
 use crate::item_check::{CenterWeekRow, ItemCheckRow};
 use crate::late_days::{LateLineRow, LateReasonRow};
 use crate::result::round_stored;
@@ -30,20 +30,20 @@ use crate::{SimError, error};
 
 /// Most rows of [Charts::days].
 const MAX_DAY_ROWS: usize = 50_000;
-/// Most days of all cases and trials.
+/// Most days of cases in memory and trials.
 const MAX_DAY_VALUES: usize = 400_000;
 /// Most rows of [Charts::site_days].
 const MAX_SITE_ROWS: usize = 25_000;
-/// Most days of all cases, sites and trials.
+/// Most days of cases in memory, sites and trials.
 const MAX_SITE_VALUES: usize = 300_000;
 /// Most rows of [Charts::lines].
 const MAX_LINE_ROWS: usize = 100_000;
-/// Most results of a sales line in all cases and trials.
+/// Most results of a sales line in cases in memory and trials.
 const MAX_LINE_VALUES: usize = 4_000_000;
 /// Most values of [Charts::item_stock] and [Charts::centers] together.
 ///
 /// This is (items at sites + work centers) * days * cases * trials. A value of an item needs
-/// 20 bytes until its case is stored. The limit counts the whole run.
+/// 20 bytes until its case is stored. Count only cases held together.
 /// For example, 10,000 items at one site with 90 days,
 /// 2 policies and 20 trials have 36 million values.
 pub const MAX_DAILY_VALUES: usize = 40_000_000;
@@ -408,6 +408,47 @@ fn seconds(from: SchedTime, until: SchedTime) -> Result<u32, SimError> {
     u32::try_from(until.0 - from.0).map_err(|_| error::invalid_clock("a day has no length"))
 }
 
+impl StartData {
+    pub(crate) fn case_chart_plan(&self, threads: usize) -> Result<ChartPlan, SimError> {
+        // Two finished cases can wait in the queue and one can be in the writer.
+        let count = self.cases.len().min(threads.saturating_add(3));
+        if count == self.cases.len() {
+            return self.chart_plan();
+        }
+        let missing = || error::invalid_start("each run needs a condition and a policy");
+        let factory = &self.conditions.first().ok_or_else(missing)?.factory;
+        let base = self.bases.first().ok_or_else(missing)?;
+        // Conditions change quantities only. All cases have the same lines and owners.
+        let sales = base.opening.sales.as_slice();
+        let cases = self
+            .cases
+            .iter()
+            .take(count)
+            .map(|start| (start.case, sales))
+            .collect();
+        let input = ChartInput {
+            clock: &factory.clock,
+            basis: &self.basis,
+            trials: self.settings.trials,
+            cases,
+            owners: &self.owners,
+        };
+        let plan = ChartPlan::build(&input, true)?;
+        // Check changes one condition at a time. Keep only the common template.
+        let whole = base.snapshot.whole_items();
+        for condition in &self.settings.conditions {
+            let changed =
+                crate::conditions::chart_sales(sales, condition, &whole, self.settings.seed)?;
+            if plan.has_lines
+                && let std::borrow::Cow::Owned(rows) = changed
+            {
+                line_rows(&self.basis, &self.owners, &rows, plan.cases[0])?;
+            }
+        }
+        Ok(plan)
+    }
+}
+
 impl ChartPlan {
     /// Chooses the days, sites and sales lines within the limits, every item and every work
     /// center.
@@ -422,6 +463,10 @@ impl ChartPlan {
     /// owner. Also fails if the clock does not contain the counted days or if a sum is too
     /// large.
     pub fn new(input: &ChartInput<'_>) -> Result<Self, SimError> {
+        Self::build(input, false)
+    }
+
+    fn build(input: &ChartInput<'_>, streaming: bool) -> Result<Self, SimError> {
         let period = input.basis.period();
         let trials = usize::try_from(input.trials).unwrap_or(usize::MAX);
         let cases = input.cases.len();
@@ -439,7 +484,12 @@ impl ChartPlan {
             warnings: Vec::new(),
         };
         plan.cut(input.clock)?;
-        check_values(input.basis, plan.days.len(), cases, trials)?;
+        check_values(input.basis, plan.days.len(), cases, trials, streaming)?;
+        let scope = if streaming {
+            format!(" For this limit, {cases} cases are in memory together.")
+        } else {
+            String::new()
+        };
 
         // Count first. The rows of many cases need much memory.
         let rows = input.cases.iter().map(|(_, sales)| {
@@ -450,7 +500,7 @@ impl ChartPlan {
         let values = rows.saturating_mul(trials);
         if let Some(limit) = exceeded(rows, values, MAX_LINE_ROWS, MAX_LINE_VALUES) {
             plan.warnings.push(format!(
-                "The charts have no single sales lines, because their results need {limit}."
+                "The charts have no single sales lines, because their results need {limit}.{scope}"
             ));
         } else {
             plan.has_lines = true;
@@ -460,7 +510,12 @@ impl ChartPlan {
                 let key = (sales.as_ptr(), sales.len());
                 let template = match templates.entry(key) {
                     Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(Arc::new(line_rows(input, sales, *case)?)),
+                    Entry::Vacant(entry) => entry.insert(Arc::new(line_rows(
+                        input.basis,
+                        input.owners,
+                        sales,
+                        *case,
+                    )?)),
                 };
                 *slot = Arc::clone(template);
             }
@@ -469,12 +524,17 @@ impl ChartPlan {
         let rows = plan.days.len().saturating_mul(cases);
         let values = rows.saturating_mul(trials);
         if let Some(limit) = exceeded(rows, values, MAX_DAY_ROWS, MAX_DAY_VALUES) {
+            let days = if streaming {
+                "their days"
+            } else {
+                "the days of all policies"
+            };
             plan.warnings.push(format!(
-                "The charts have no values by day or site, because the days of all policies need {limit}."
+                "The charts have no values by day or site, because {days} need {limit}.{scope}"
             ));
         } else {
             plan.has_days = true;
-            plan.choose_sites(input.basis);
+            plan.choose_sites(input.basis, &scope);
         }
         Ok(plan)
     }
@@ -497,7 +557,7 @@ impl ChartPlan {
     }
 
     /// Chooses every site with an item that has a standard cost, or none.
-    fn choose_sites(&mut self, basis: &CostBasis) {
+    fn choose_sites(&mut self, basis: &CostBasis, scope: &str) {
         let site = |place: &Place| place.node.site_location_id.clone();
         let sites: BTreeSet<_> = basis.places().iter().map(site).collect();
         let sites: Vec<_> = sites.into_iter().collect();
@@ -506,7 +566,7 @@ impl ChartPlan {
         let values = rows.saturating_mul(self.trials);
         if let Some(limit) = exceeded(rows, values, MAX_SITE_ROWS, MAX_SITE_VALUES) {
             self.warnings.push(format!(
-                "The charts have no values by site, because they need {limit}."
+                "The charts have no values by site, because they need {limit}.{scope}"
             ));
             return;
         }
@@ -575,8 +635,31 @@ impl ChartPlan {
             .collect()
     }
 
-    pub(crate) fn case_rows(&self, index: usize, basis: &CostBasis) -> Charts {
-        self.rows(basis, self.cases[index], (*self.lines[index]).clone())
+    pub(crate) fn case_rows(
+        &self,
+        index: usize,
+        data: &StartData,
+        start: &CaseStart,
+    ) -> Result<Charts, SimError> {
+        let lines = if self.cases.len() == data.cases.len() {
+            (*self.lines[index]).clone()
+        } else if self.has_lines
+            && data.settings.conditions[start.case.condition]
+                .sales_qty
+                .is_some()
+        {
+            let base = &data.bases[0];
+            let sales = crate::conditions::chart_sales(
+                &base.opening.sales,
+                &data.settings.conditions[start.case.condition],
+                &base.snapshot.whole_items(),
+                data.settings.seed,
+            )?;
+            line_rows(&data.basis, &data.owners, &sales, start.case)?
+        } else {
+            (*self.lines[0]).clone()
+        };
+        Ok(self.rows(data.basis_of(start), start.case, lines))
     }
 
     fn rows(&self, basis: &CostBasis, case: Case, mut lines: Vec<LineRow>) -> Charts {
@@ -699,12 +782,13 @@ impl ChartPlan {
     }
 }
 
-/// Refuses a run whose daily values of items and work centers are too many to store.
+/// Refuses a run whose daily values of items and work centers are too many to hold in memory.
 fn check_values(
     basis: &CostBasis,
     days: usize,
     cases: usize,
     trials: usize,
+    streaming: bool,
 ) -> Result<(), SimError> {
     let (items, centers) = (basis.places().len(), basis.work_centers().len());
     let factors = [items + centers, days, cases, trials];
@@ -712,13 +796,18 @@ fn check_values(
     if values <= MAX_DAILY_VALUES {
         return Ok(());
     }
+    let advice = if streaming {
+        "The case count includes only cases in memory together. Reduce the threads, trials or days."
+    } else {
+        "Reduce the trials, the days, the policies or the conditions."
+    };
     // The path names the value that can correct the fault.
     let field = if trials > 1 { "trials" } else { "days" };
     Err(error::invalid_settings(vec![SettingFault {
         code: FaultCode::TooManyValues,
         field: field.to_owned(),
         message: format!(
-            "gives ({items} items at sites + {centers} work centers) * {days} days * {cases} cases * {trials} trials = {values} daily values. The limit is {MAX_DAILY_VALUES}. Reduce the trials, the days, the policies or the conditions."
+            "gives ({items} items at sites + {centers} work centers) * {days} days * {cases} cases * {trials} trials = {values} daily values. The limit is {MAX_DAILY_VALUES}. {advice}"
         ),
     }]))
 }
@@ -743,12 +832,12 @@ fn counted(period: Period, sales: &[OpenSale]) -> impl Iterator<Item = &OpenSale
 }
 
 fn line_rows(
-    input: &ChartInput<'_>,
+    basis: &CostBasis,
+    owners: &BTreeMap<ExtKey, SalesLineOwner>,
     sales: &[OpenSale],
     case: Case,
 ) -> Result<Vec<LineRow>, SimError> {
     let (policy_number, condition_number) = case.numbers();
-    let basis = input.basis;
     let mut rows = BTreeMap::<&ExtKey, LineRow>::new();
     for sale in counted(basis.period(), sales) {
         match rows.entry(&sale.line) {
@@ -758,7 +847,7 @@ fn line_rows(
                 row.quantity = add(row.quantity, sale.quantity)?;
             }
             Entry::Vacant(place) => {
-                let owner = input.owners.get(&sale.line).ok_or_else(|| {
+                let owner = owners.get(&sale.line).ok_or_else(|| {
                     error::invalid_start(format!("sales line {} has no order", sale.line.0))
                 })?;
                 let node = basis.position(&sale.node).ok();

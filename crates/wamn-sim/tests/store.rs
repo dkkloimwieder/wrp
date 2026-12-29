@@ -411,3 +411,19 @@ async fn the_schema_refuses_contradictory_rows(pool: PgPool) -> TestResult {
     assert_eq!(result_rows(&pool).await?, (0, 0));
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn report_checks_the_trial_count_before_loading_values(pool: PgPool) -> TestResult {
+    let expected = result(keys(&pool).await?);
+    let mut run = admit(&pool, &new_run()).await?;
+    let id = run.run_id();
+    run.finish(&expected, DONE).await?;
+    assert_eq!(read_run(&pool, id).await?.results, Some(expected.cases));
+    // The view has only IDs. A read of the values would fail.
+    sqlx::raw_sql("ALTER TABLE sim_result RENAME TO original_results;
+        CREATE VIEW sim_result AS SELECT id AS sim_run_id FROM sim_run CROSS JOIN generate_series(1,500001)")
+        .execute(&pool).await?;
+    let error = read_run(&pool, id).await.err().ok_or("large report")?;
+    assert_eq!(json!(error.metric_faults())[0]["code"], "too_many_rows");
+    Ok(())
+}

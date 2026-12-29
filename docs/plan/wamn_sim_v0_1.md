@@ -1019,8 +1019,11 @@ So a reader can calculate a percentile of a day, a week, an item or a customer. 
 | Sales lines | 100,000 | 4,000,000 | no lines |
 | Stock of items and hours of work centers | no limit | 40,000,000 | no start |
 
+For all seven limits, count the smaller of the number of cases and the number of worker threads plus three. Two cases can wait in the queue while one is written. The default thread count is the number of processors. The library function `run` keeps and counts every case.
+The complete report and the results of a test of changes allow 500,000 stored trial rows. Above that, the API returns HTTP 422 with `too_many_rows` and the command cannot print the report. The stored rows remain available in pages.
+
 Above the first three limits, the run stores a warning and all other results.
-These two have (items at sites + work centers) * counted days * cases * trials values. For example, 500 items at one site and 20 work centers with 180 days, 8 policies and 20 trials have 14,976,000 values. Above its limit, the check gives the error `too_many_values` with these numbers. A start without a check fails before its first trial.
+The stock and hours together have (items at sites + work centers) * counted days * cases * trials values. For example, 500 items at one site and 20 work centers with 180 days, 8 policies, 5 threads and 20 trials have 14,976,000 values. Above its limit, the check gives the error `too_many_values` with these numbers. A start without a check fails before its first trial.
 
 ### Late days and their reasons
 

@@ -660,9 +660,8 @@ async fn read(
             data.add_extra_hours(&centers, &shifts, limit_pct)?;
         }
         // The run makes the same plan again. The user learns now what it leaves out.
-        let charts = data.chart_plan()?;
-        data.warnings.extend_from_slice(charts.warnings());
-        let lines = charts.lines_without_cost().into_iter().cloned().collect();
+        let (warnings, lines) = data.check_case_charts()?;
+        data.warnings.extend(warnings);
         Ok(Ok((data, chain, lines)))
     };
     let (mut data, chain, lines) = match progress.blocking(complete).await?? {

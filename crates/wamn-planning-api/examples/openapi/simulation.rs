@@ -512,7 +512,7 @@ fn schemas(schemas: &mut Value) {
         .collect();
     schemas["SimulationError"] = object(
         json!({
-            "code":{"type":"string","enum":codes,"description":"The first six codes name a wrong setting: invalid_setting for a wrong type, value or name, unsupported_mode, conflicting_settings, missing_event, too_many_cases and too_many_values. too_many_values means that the daily values of all items and work centers are too many to store. Every other code names data that a simulation cannot start with."},
+            "code":{"type":"string","enum":codes,"description":"The first six codes name a wrong setting: invalid_setting for a wrong type, value or name, unsupported_mode, conflicting_settings, missing_event, too_many_cases and too_many_values. too_many_values means that the daily values of items and work centers exceed the memory limit. Chart limits count at most the number of threads plus three cases. Every other code names data that a simulation cannot start with."},
             "field":field("Only for a wrong setting. Place of the value, for example policies[1].capacity_limit_pct or event_variants.late_purchases[0].days.high."),
             "message":field("For a wrong setting, the text continues a sentence that starts with the field."),
             "count":{"type":"integer","minimum":1,"description":"Number of rows with this data. Absent for a wrong setting."}
@@ -681,11 +681,11 @@ fn detail() -> Value {
     let mut get = operation(
         "Read one simulation with its report.",
         complete(fields),
-        &[400, 404, 500],
+        &[400, 404, 422, 500],
     );
     get["parameters"] = json!([{"in":"path","name":"id","required":true,"schema":{"type":"string","format":"uuid"}}]);
     get["description"] = json!(
-        "results is empty until the status is completed. A failed result has a message and no values. compared_with_first compares with the first policy in the same condition. It is null for the first policy and for a run with one trial. The answer has no single trials. Read them from the table sim_result. The results of a completed run never change, so stop reading it."
+        "results is empty until the status is completed. A failed result has a message and no values. compared_with_first compares with the first policy in the same condition. It is null for the first policy and for a run with one trial. The answer has no single trials. Read them from the table sim_result. Above 500000 stored trial rows the report returns 422 with too_many_rows. The results of a completed run never change, so stop reading it."
     );
     get
 }
@@ -1065,7 +1065,7 @@ fn test_result() -> Value {
     );
     get["parameters"] = test_parameter();
     get["description"] = json!(
-        "Each value is a policy of the test minus policy 1, first in each trial and then over the trials. 409 means that the test has no results yet. 422 means that the run is no test."
+        "Each value is a policy of the test minus policy 1, first in each trial and then over the trials. 409 means that the test has no results yet. 422 means that the run is no test or that it has more than 500000 stored trial rows (too_many_rows)."
     );
     get
 }

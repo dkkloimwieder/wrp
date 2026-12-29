@@ -334,7 +334,22 @@ pub struct StartData {
 }
 
 impl StartData {
-    /// Decides what every trial records for the charts.
+    /// Checks the charts for a run that writes each finished case.
+    ///
+    /// Returns the warnings and the sales lines without a cost.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [ChartPlan::new].
+    pub fn check_case_charts(&self) -> Result<(Vec<String>, Vec<ExtKey>), SimError> {
+        let plan = self.case_chart_plan(crate::runner::threads(&self.settings))?;
+        Ok((
+            plan.warnings().to_vec(),
+            plan.lines_without_cost().into_iter().cloned().collect(),
+        ))
+    }
+
+    /// Decides what every trial records when the caller keeps all cases.
     ///
     /// # Errors
     ///
