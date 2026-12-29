@@ -302,47 +302,47 @@ fn a_run_has_at_most_fifty_cases() {
         assert_eq!(run.cases(), policies * conditions);
         faults(&run)
     };
-    assert_eq!((run(10, 5), run(1, 50)), (vec![], vec![]));
+    assert_eq!((run(200, 5), run(1, 1000)), (vec![], vec![]));
     let many = |field: &str, text: &str| [fault(FaultCode::TooManyCases, field, text)];
     assert_eq!(
-        run(12, 5),
+        run(77, 13),
         many(
             "conditions",
-            "gives 12 policies * 5 conditions = 60 cases. The limit is 50."
+            "gives 77 policies * 13 conditions = 1001 cases. The limit is 1000."
         )
     );
     assert_eq!(
-        run(1, 51),
+        run(1, 1001),
         many(
             "conditions",
-            "gives 1 policy * 51 conditions = 51 cases. The limit is 50."
+            "gives 1 policy * 1001 conditions = 1001 cases. The limit is 1000."
         )
     );
-    let with_events = |run_times: i64, conditions: usize| {
-        let mut run = settings(10, &["1", "2", "3", "4", "5"]);
+    let with_events = |run_times: i64, conditions: usize, setups: i64, policies: usize| {
+        let mut run = settings(10, &["1", "2", "3", "4", "5", "6", "7"][..policies]);
         run.conditions = (0..conditions)
             .map(|n| Condition::new(n.to_string()))
             .collect();
         let range = |n: i64| Range::normal(n.into(), n.into());
         run.event_variants.run_time_pct = (0..run_times).map(range).collect();
-        run.event_variants.setup_time_pct = vec![range(0), range(1)];
+        run.event_variants.setup_time_pct = (0..setups).map(range).collect();
         faults(&run)
     };
-    assert_eq!(with_events(5, 1), []);
+    assert_eq!(with_events(100, 1, 2, 5), []);
     assert_eq!(
-        with_events(3, 2),
+        with_events(13, 11, 1, 7),
         many(
             "event_variants",
-            "gives 5 policies * 2 conditions * 6 event combinations = 60 cases. The limit is 50."
+            "gives 7 policies * 11 conditions * 13 event combinations = 1001 cases. The limit is 1000."
         )
     );
     // Too many policies alone keep their own fault.
     assert_eq!(
-        run(51, 1),
+        run(1001, 1),
         [fault(
             FaultCode::InvalidSetting,
             "policies",
-            "must have from 1 to 50 entries"
+            "must have from 1 to 1000 entries"
         )]
     );
 }

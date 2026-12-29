@@ -388,18 +388,18 @@ async fn faults_are_in_the_answer_and_no_data_is_read(pool: PgPool) -> TestResul
     let error = start(&pool, &settings).await.err().ok_or("refused")?;
     assert_eq!(error.setting_faults()[0].to_string(), fault);
 
-    let values: Vec<_> = (1..=49).collect();
+    let values: Vec<_> = (1..=999).collect();
     settings["policies"] = json!([{"name": "a"}, {"name": "b"}]);
     settings["vary"] = json!([vary("max_days_early", json!(values))]);
     let answer = check_settings(&pool, &settings).await?;
     assert_eq!(
         errors(&answer),
-        ["too_many_cases vary gives 51 policies * 1 condition = 51 cases. The limit is 50."]
+        ["too_many_cases vary gives 1001 policies * 1 condition = 1001 cases. The limit is 1000."]
     );
     // An equal entry does not count.
     settings["vary"][0]["values"][0] = json!(0);
     let answer = check_settings(&pool, &settings).await?;
-    assert_eq!((answer.policies.len(), answer.left_out), (50, 1));
+    assert_eq!((answer.policies.len(), answer.left_out), (1000, 1));
     assert_eq!(runs(&pool).await?, 0);
     Ok(())
 }
@@ -1356,11 +1356,13 @@ async fn vary_conditions_counts_single_changes_and_pairs(pool: PgPool) -> TestRe
     );
     assert_eq!(answer.replans, Some(12));
 
-    settings["vary"][1]["values"] = (1..=25).map(|n| json!({"percent":n.to_string()})).collect();
+    settings["vary"][1]["values"] = (1..=500)
+        .map(|n| json!({"percent":n.to_string()}))
+        .collect();
     let answer = check_settings(&pool, &settings).await?;
     assert_eq!(
         errors(&answer),
-        ["too_many_cases vary gives 1 policy * 51 conditions = 51 cases. The limit is 50."]
+        ["too_many_cases vary gives 1 policy * 1001 conditions = 1001 cases. The limit is 1000."]
     );
     Ok(())
 }

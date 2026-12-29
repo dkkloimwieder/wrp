@@ -184,16 +184,16 @@ fn a_name_that_exists_already_gets_a_number() {
 fn the_matrix_of_valid_settings_is_valid() {
     let mut run = settings(10, &["base"]);
     run.conditions[0].name = "x".repeat(200);
-    run.event_variants.run_time_pct = (0..50).map(|n| range(n, n)).collect();
+    run.event_variants.run_time_pct = (0..1000).map(|n| range(n, n)).collect();
     assert!(run.validate(8).is_ok());
     run.conditions = matrix(&run.conditions, &run.event_variants);
-    assert_eq!((run.cases(), run.replans()), (50, Some(500)));
+    assert_eq!((run.cases(), run.replans()), (1000, Some(10000)));
     // The names of the matrix are longer than the limit for a name.
     assert!(run.validate(8).is_ok());
     run.conditions[3].event_variants = EventChoice::default();
     assert!(run.validate(8).is_err());
     run.conditions.truncate(1);
-    run.event_variants.run_time_pct = (0..51).map(|n| range(n, n)).collect();
+    run.event_variants.run_time_pct = (0..1001).map(|n| range(n, n)).collect();
     run.conditions = vec![Condition::new("one")];
     assert!(run.validate(8).is_err());
 }

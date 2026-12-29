@@ -298,11 +298,11 @@ fn wrong_types_and_wrong_values_are_reported_together() {
 #[test]
 fn a_wrong_type_never_hides_the_number_of_policies() {
     let mut document = small();
-    let policies: Vec<_> = (0..51).map(|n| json!({"name": n})).collect();
+    let policies: Vec<_> = (0..1001).map(|n| json!({"name": n})).collect();
     document["policies"] = json!(policies);
     let found = faults(&document);
-    assert_eq!(found.len(), 52);
-    assert_eq!(found[51], "policies must have from 1 to 50 entries");
+    assert_eq!(found.len(), 1002);
+    assert_eq!(found[1001], "policies must have from 1 to 1000 entries");
 }
 
 #[test]
@@ -310,9 +310,9 @@ fn a_very_long_list_of_policies_gives_a_short_answer() {
     let mut document = small();
     document["policies"] = json!(vec![json!({}); 20_000]);
     let found = faults(&document);
-    assert_eq!(found.len(), 52);
-    assert_eq!(found[50], "policies[50].name is required");
-    assert_eq!(found[51], "policies must have from 1 to 50 entries");
+    assert_eq!(found.len(), 1002);
+    assert_eq!(found[1000], "policies[1000].name is required");
+    assert_eq!(found[1001], "policies must have from 1 to 1000 entries");
 }
 
 #[test]

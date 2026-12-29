@@ -249,11 +249,11 @@ fn the_size_of_a_run_has_limits() {
     let policies = |count: u32| {
         faults(|s| s.policies = (0..count).map(|n| Policy::new(n.to_string())).collect())
     };
-    assert_eq!((policies(1), policies(50)), (none.clone(), none.clone()));
-    for count in [0, 51] {
+    assert_eq!((policies(1), policies(1000)), (none.clone(), none.clone()));
+    for count in [0, 1001] {
         assert_eq!(
             policies(count),
-            ["policies: must have from 1 to 50 entries"]
+            ["policies: must have from 1 to 1000 entries"]
         );
     }
 

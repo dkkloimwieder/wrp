@@ -86,3 +86,18 @@ These changes supersede the earlier sales results above.
 | 29 | `row_30_the_units_of_each_order_balance_with_short_production` | At least 5 canceled jobs | At least 1 canceled job. Early starts can use only free stock, so earlier slots keep their units. All balance checks stay the same. |
 | 31 | `each_priority_rule_of_the_list_is_read_and_only_new_input_gets_the_default` | 4 rules | 3 rules. New simulations cannot select `priority_due_date`. |
 | 31 | `priority_policy_values_match_help_and_stored_codes` | 5 rules | 4 rules. The command omits `priority_due_date` from help and refuses it for new schedules. |
+
+## Simulation cases
+
+| Test | Before | After | Rule |
+| --- | --- | --- | --- |
+| `a_run_has_at_most_fifty_cases` | 50 cases, 51 or 60 refused | 200 × 5, 1 × 1000 and 5 × 1 × 200 fit. 77 × 13, 1 × 1001, 7 × 11 × 13 and 1001 × 1 fail | At most 1000 cases and 1000 policies |
+| `the_matrix_of_valid_settings_is_valid` | 50 variants, 500 replans, 51 refused | 1000 variants, 10000 replans, 1001 refused | At most 1000 cases |
+| `the_size_of_a_run_has_limits` | 50 policies, 51 refused | 1000 policies, 1001 refused | At most 1000 policies |
+| `the_number_of_cases_is_exact_for_a_long_list` | 60, 240000 and 3600 cases refused | 77 × 13, 77 × 20000 and 77 × 1 × 13 give 1001, 1540000 and 1001 cases, all refused | At most 1000 cases |
+| `vary_names_every_wrong_entry_and_value` | 1 to 49 | 1 to 999 | Values per entry |
+| `vary_has_limits_for_its_entries_values_and_combinations` | 49 values, 50 refused | 999 values, 1000 refused | At most 999 values per entry |
+| `faults_are_in_the_answer_and_no_data_is_read` | 51 policies, 50 after a duplicate | 999 + 2 gives 1001, then 1000 after a duplicate | Equal changes count once |
+| `vary_conditions_counts_single_changes_and_pairs` | 2 × 25 plus the base gives 51 | 2 × 500 plus the base gives 1001 | At most 1000 cases |
+| `a_wrong_type_never_hides_the_number_of_policies` | 51 wrong names, 52 faults | 1001 wrong names, 1002 faults | Count fault at index 1001 |
+| `a_very_long_list_of_policies_gives_a_short_answer` | 20000 policies, 52 faults | 20000 policies, 1002 faults | Last missing name at index 1000 and count fault at 1001 |

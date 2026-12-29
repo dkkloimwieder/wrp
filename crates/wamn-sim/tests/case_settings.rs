@@ -243,27 +243,30 @@ fn the_number_of_cases_is_exact_for_a_long_list() {
         let names = (0..count).map(|n| json!({"name": n.to_string()}));
         names.collect()
     };
-    document["policies"] = entries(12);
-    document["conditions"] = entries(5);
+    document["policies"] = entries(77);
+    document["conditions"] = entries(13);
     let many = |field: &str, text: &str| {
         [format!(
-            "too_many_cases {field} gives 12 policies * {text} cases. The limit is 50."
+            "too_many_cases {field} gives 77 policies * {text} cases. The limit is 1000."
         )]
     };
-    assert_eq!(faults(&document), many("conditions", "5 conditions = 60"));
+    assert_eq!(
+        faults(&document),
+        many("conditions", "13 conditions = 1001")
+    );
     document["conditions"] = entries(20_000);
     assert_eq!(
         faults(&document),
-        many("conditions", "20000 conditions = 240000")
+        many("conditions", "20000 conditions = 1540000")
     );
-    let variants = (0..300).map(|n| json!({"low": n.to_string(), "high": "400"}));
+    let variants = (0..13).map(|n| json!({"low": n.to_string(), "high": "400"}));
     document["conditions"] = json!(null);
     document["event_variants"] = json!({"run_time_pct": variants.collect::<Vec<_>>()});
     assert_eq!(
         faults(&document),
         many(
             "event_variants",
-            "1 condition * 300 event combinations = 3600"
+            "1 condition * 13 event combinations = 1001"
         )
     );
 }
@@ -306,7 +309,7 @@ fn vary_names_every_wrong_entry_and_value() {
             "invalid_setting vary[4].setting is not a setting of conditions",
             "invalid_setting vary[5].setting is not a setting of conditions",
             "unsupported_mode vary[6].group supports only purchased items",
-            "invalid_setting vary[6].values must have from 1 to 49 values",
+            "invalid_setting vary[6].values must have from 1 to 999 values",
             "invalid_setting vary[7].place must be one of: policy, item_settings, conditions",
             "invalid_setting vary[8].value is not a known setting",
             "invalid_setting vary[8].place is required",
@@ -329,13 +332,13 @@ fn vary_has_limits_for_its_entries_values_and_combinations() {
         document["vary_combinations"] = json!(combinations);
         faults(&document)
     };
-    let one = || entry("replan_days", 49);
+    let one = || entry("replan_days", 999);
     let two = || json!([one(), entry("max_days_early", 1)]);
     assert_eq!(found(json!([one()]), false), Vec::<String>::new());
     assert_eq!(found(two(), true), Vec::<String>::new());
     assert_eq!(
-        found(json!([entry("replan_days", 50)]), false),
-        ["invalid_setting vary[0].values must have from 1 to 49 values"]
+        found(json!([entry("replan_days", 1000)]), false),
+        ["invalid_setting vary[0].values must have from 1 to 999 values"]
     );
     let pair = "invalid_setting vary_combinations needs exactly 2 entries in vary";
     assert_eq!(found(json!([one()]), true), [pair]);
