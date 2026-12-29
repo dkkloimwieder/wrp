@@ -201,6 +201,7 @@ The repository separates planning, database access, and migrations.
   Add a new simulation setting to `sim-core/src/settings.rs`, to the field list in `wamn-sim/src/settings.rs` and to the OpenAPI example.
   Also add it to the list in `sim-core/src/registry.rs`. That list has the label, the limits and the modes of each setting.
   `DEFAULT_PRIORITY_RULE` in `settings.rs` is the only place for the default priority rule of a new run. `Policy::new` keeps the rule of an old run.
+  Read every item in a policy. A test needs at least one change. Count the base, each change and the combined policy for two or more changes against the limit of 1,000 cases across all conditions. Each policy allows 20 work centers with extra hours.
   A new item setting also needs its rule in `sim-core/src/item_settings.rs`. Such a rule changes only the inputs of the planner, never the costs or the factory.
   Also add it to `ItemEntry` in `settings/items.rs`, the change of a single item. `sim-core/src/proposals.rs` has the proposed changes. `wamn-sim/src/item_check/proposals.rs` fills their values from the run and the catalog, and `wamn-sim/src/test_run.rs` starts and reads a test of changes.
   A condition changes the data in `sim-core/src/conditions.rs`: `apply` for the planner and the sales, `factory` for the shop floor. Change both if a setting is real and planned. The costs must keep the stored data.

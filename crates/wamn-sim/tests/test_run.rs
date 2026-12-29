@@ -188,10 +188,6 @@ async fn a_wrong_test_names_its_fault(pool: PgPool) -> TestResult {
             "condition is not a condition of the first run",
         ),
         (
-            json!({"policy": 1, "items": []}),
-            "items must have from 1 to 10 entries",
-        ),
-        (
             json!({"policy": 1, "items": [entry]}),
             "items[0].order_early_days.set must be from 0 to 366",
         ),
@@ -369,5 +365,56 @@ async fn a_proposal_of_the_list_starts_a_test(pool: PgPool) -> TestResult {
         reason,
         "This item has no safety stock. Fewer units in stock need smaller orders."
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn item_tests_count_policies_before_copying_them(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?.demand().await?;
+    let id = first(&pool).await?;
+    let items = [
+        ("wire", "east"),
+        ("motor", "east"),
+        ("motor", "site"),
+        ("shell", "site"),
+        ("bolt", "site"),
+        ("pump", "site"),
+        ("slow", "site"),
+        ("valve", "site"),
+        ("cap", "site"),
+    ];
+    let mut entries: Vec<_> = items
+        .into_iter()
+        .map(|(item, site)| {
+            json!({"item":format!("test-{item}"), "site":format!("test-{site}"),
+            "safety_stock_qty":{"set":"40"}})
+        })
+        .collect();
+    for center in ["test-press", "test-site-center"] {
+        entries.push(json!({"work_center":center, "site":"test-site", "extra_hours":"2"}));
+    }
+    let body = request(json!({"policy":1,"items":entries}))?;
+    let check = check_test(&pool, id, &body).await?;
+    assert!(check.can_start, "{:?}", check.errors);
+    assert_eq!(check.policies.len(), 13);
+    let changes =
+        |count: usize| request(json!({"policy":1, "items":vec![entries[0].clone();count]}));
+    for (count, message) in [
+        (0, "must have at least 1 entry"),
+        (
+            499,
+            "gives 501 policies * 1 condition * 2 event combinations = 1002 cases. The limit is 1000.",
+        ),
+        (
+            1100,
+            "gives 1102 policies * 1 condition * 2 event combinations = 2204 cases. The limit is 1000.",
+        ),
+    ] {
+        let error = check_test(&pool, id, &changes(count)?)
+            .await
+            .err()
+            .ok_or("accepted")?;
+        assert_eq!(error.setting_faults()[0].message, message);
+    }
     Ok(())
 }

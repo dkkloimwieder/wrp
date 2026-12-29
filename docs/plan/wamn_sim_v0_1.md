@@ -322,7 +322,7 @@ order quantity = average daily demand * the longer of the order period and 2 * r
 
 **Changed items.** The check, the detail and the command show one row for each policy, condition, setting and group: the items to which the setting can apply, the changed items, and the average before and after. A setting that changes no item gives a warning.
 
-**Single items.** The list `items` of `item_settings` has at most 1,000 entries. Each entry has the number of an `item` and of a `site`, and the settings of the table with `set` or `percent`, for example `{"item": "D10-P0001", "site": "D10-SITE", "safety_stock_qty": {"set": "10"}}`.
+**Single items.** The list `items` of `item_settings` has no count limit. The request can contain up to 16 MiB. Each entry has the number of an `item` and of a `site`, and the settings of the table with `set` or `percent`, for example `{"item": "D10-P0001", "site": "D10-SITE", "safety_stock_qty": {"set": "10"}}`.
 
 - An entry wins over the group of its item, for each setting alone. The other settings of the item still follow the group.
 - One form of the safety stock in an entry replaces the other form of the group.
@@ -334,7 +334,8 @@ order quantity = average daily demand * the longer of the order period and 2 * r
 
 A test starts from a policy of a completed run. It has the same seed, trials, events, conditions and data setup. It can also have only one of the conditions.
 The selected policy must have results in each of these conditions. A policy of an old run keeps its old rules for schedules, releases and short production.
-Its first policy is the selected policy without a change. One policy follows for each change, at most 10, and a last policy has all changes together. With one change there is no last policy.
+A test needs at least one change. Count the base, each change and the combined policy for two or more changes against the limit of 1,000 cases across all conditions. Each policy allows 20 work centers with extra hours. The request limit is 16 MiB for the test and 2 MiB for `/test/check`.
+Its first policy is the selected policy without a change. One policy follows for each change, and a last policy has all changes together. With one change there is no last policy.
 
 - `settings.test` has the ID of the first run and the changes. A delete of the first run does not delete the test.
 - The result of a policy is its value minus the value of the first policy, first in each trial. The mean, the value at 10 percent and the value at 90 percent follow from these differences. The values are the late days, the lines on time, the average stock value and the holding cost.

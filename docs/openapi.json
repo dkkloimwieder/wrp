@@ -6042,7 +6042,6 @@
                       "items": {
                         "$ref": "#/components/schemas/SimulationItemChange"
                       },
-                      "maxItems": 1000,
                       "type": [
                         "array",
                         "null"
@@ -8172,7 +8171,6 @@
                       "items": {
                         "$ref": "#/components/schemas/SimulationItemChange"
                       },
-                      "maxItems": 1000,
                       "type": [
                         "array",
                         "null"
@@ -36903,7 +36901,6 @@
                                 "items": {
                                   "$ref": "#/components/schemas/SimulationItemChange"
                                 },
-                                "maxItems": 1000,
                                 "type": [
                                   "array",
                                   "null"
@@ -37754,7 +37751,6 @@
                                     "items": {
                                       "$ref": "#/components/schemas/SimulationItemChange"
                                     },
-                                    "maxItems": 1000,
                                     "type": [
                                       "array",
                                       "null"
@@ -41371,7 +41367,6 @@
                                 "items": {
                                   "$ref": "#/components/schemas/SimulationItemChange"
                                 },
-                                "maxItems": 1000,
                                 "type": [
                                   "array",
                                   "null"
@@ -42686,7 +42681,6 @@
                                     "items": {
                                       "$ref": "#/components/schemas/SimulationItemChange"
                                     },
-                                    "maxItems": 1000,
                                     "type": [
                                       "array",
                                       "null"
@@ -45866,7 +45860,7 @@
                     ]
                   },
                   "items": {
-                    "description": "The changes. An entry replaces the same settings of an old entry for this item or this work center.",
+                    "description": "The changes must fit within 1000 cases including the base and, for several changes, the combined policy. An entry replaces the same settings of an old entry for this item or this work center.",
                     "items": {
                       "oneOf": [
                         {
@@ -45877,7 +45871,6 @@
                         }
                       ]
                     },
-                    "maxItems": 10,
                     "minItems": 1,
                     "type": "array"
                   },
@@ -46150,7 +46143,7 @@
                     ]
                   },
                   "items": {
-                    "description": "The changes. An entry replaces the same settings of an old entry for this item or this work center.",
+                    "description": "The changes must fit within 1000 cases including the base and, for several changes, the combined policy. An entry replaces the same settings of an old entry for this item or this work center.",
                     "items": {
                       "oneOf": [
                         {
@@ -46161,7 +46154,6 @@
                         }
                       ]
                     },
-                    "maxItems": 10,
                     "minItems": 1,
                     "type": "array"
                   },
@@ -47282,7 +47274,6 @@
                                 "items": {
                                   "$ref": "#/components/schemas/SimulationItemChange"
                                 },
-                                "maxItems": 1000,
                                 "type": [
                                   "array",
                                   "null"
@@ -48133,7 +48124,6 @@
                                     "items": {
                                       "$ref": "#/components/schemas/SimulationItemChange"
                                     },
-                                    "maxItems": 1000,
                                     "type": [
                                       "array",
                                       "null"

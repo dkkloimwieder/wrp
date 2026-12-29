@@ -25,8 +25,6 @@ use crate::{
     parse_settings, read_record, read_run, start_run,
 };
 
-/// Most changes of one test.
-pub const MAX_CHANGES: usize = 10;
 /// The entries of the items and of the work centers in the policy that checks a request.
 const ITEMS: &str = "policies[0].item_settings.items";
 const CENTERS: &str = "policies[0].extra_hours";
@@ -220,9 +218,25 @@ fn document(first: &RunRecord, request: &TestRequest) -> Result<Value, Error> {
     {
         return Err(invalid("condition", "is not a condition of the first run"));
     }
-    if !(1..=MAX_CHANGES).contains(&request.items.len()) {
-        let message = format!("must have from 1 to {MAX_CHANGES} entries");
-        return Err(invalid("items", message));
+    let changes = request.items.len();
+    if changes == 0 {
+        return Err(invalid("items", "must have at least 1 entry"));
+    }
+    // Count the base, each change and the combined policy before copying the base.
+    let policies = 1 + changes + usize::from(changes > 1);
+    let conditions = document["conditions"].as_array().map_or(1, Vec::len);
+    let variants: sim_core::settings::EventVariants = document
+        .get("event_variants")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(decode)?
+        .unwrap_or_default();
+    let combinations = variants.combinations();
+    if let Some(fault) =
+        sim_core::settings::too_many_cases(policies, conditions, combinations, "items")
+    {
+        return Err(error::invalid_settings(vec![fault]));
     }
     document["note"] = json!(request.note);
     // A null is an omitted setting.
@@ -272,7 +286,7 @@ fn document(first: &RunRecord, request: &TestRequest) -> Result<Value, Error> {
         }
         policies.push(all);
     }
-    document["policies"] = json!(policies);
+    document["policies"] = Value::Array(policies);
     Ok(document)
 }
 

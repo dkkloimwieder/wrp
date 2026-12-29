@@ -550,8 +550,13 @@ fn read_value(value: &Value, shape: &Shape, path: &str, found: &mut Found) -> Va
         Shape::Any | Shape::Replaced(_) | Shape::Ignored => return value.clone(),
         Shape::List(shape) => match value {
             Value::Array(entries) => {
-                // One entry too many already breaks the rule for the number of cases.
-                let read = entries.iter().take(MAX_POLICIES + 1).enumerate();
+                // Individual items do not add cases. Read every change in the request.
+                let limit = if matches!(shape, Shape::Changes(Place::ItemSettings, _)) {
+                    entries.len()
+                } else {
+                    MAX_POLICIES + 1
+                };
+                let read = entries.iter().take(limit).enumerate();
                 let read = read.map(|(index, entry)| {
                     read_value(entry, shape, &format!("{path}[{index}]"), found)
                 });

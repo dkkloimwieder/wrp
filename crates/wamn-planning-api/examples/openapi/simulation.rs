@@ -6,10 +6,8 @@ use sim_core::registry::{
     self, DISTRIBUTIONS, EVENTS, Mode, Place, SETTINGS, Setting, ValueType as SettingType,
 };
 use sim_core::result::{TRIAL_VALUES, Unit, ValueInfo, ValueType, WORK_CENTER_VALUES};
-use sim_core::settings::{
-    DEFAULT_PRIORITY_RULE, FaultCode, MAX_EXTRA_HOURS, MAX_ITEM_ENTRIES, StartPreset,
-};
-use wamn_sim::{DataProblemCode, MAX_CHANGES, MAX_DELETED_RUNS};
+use sim_core::settings::{DEFAULT_PRIORITY_RULE, FaultCode, MAX_EXTRA_HOURS, StartPreset};
+use wamn_sim::{DataProblemCode, MAX_DELETED_RUNS};
 
 use super::calls::{JSON, error, error_schema, operation, response, table_read, write};
 use super::{TableColumns, array, complete, nullable, object, reference, tables};
@@ -177,7 +175,6 @@ fn item_entry() -> Value {
 fn item_settings() -> Value {
     let mut fields = changes(Place::ItemSettings);
     let mut items = nullable(array(reference("SimulationItemChange")));
-    items["maxItems"] = json!(MAX_ITEM_ENTRIES);
     items["description"] = json!(
         "Own changes of single items. An entry wins over the group of its item, for each setting alone. Its order_period_days also wins over combine_days of the policy. An unknown item and a setting without an effect on the item are an error of the case."
     );
@@ -973,12 +970,11 @@ fn test_body() -> Value {
         reference("SimulationItemChange"),reference("SimulationCenterChange")
     ]}));
     items["minItems"] = json!(1);
-    items["maxItems"] = json!(MAX_CHANGES);
     object(
         json!({
             "policy":{"type":"integer","minimum":1,"description":"Number of the policy of the first run that the changes start from."},
             "condition":{"type":["integer","null"],"minimum":1,"description":"Number of the only condition of the test. Omit it for all conditions of the first run."},
-            "items":with_note(items, "The changes. An entry replaces the same settings of an old entry for this item or this work center."),
+            "items":with_note(items, "The changes must fit within 1000 cases including the base and, for several changes, the combined policy. An entry replaces the same settings of an old entry for this item or this work center."),
             "note":{"type":["string","null"]}
         }),
         &["policy", "items"],

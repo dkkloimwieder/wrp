@@ -390,3 +390,14 @@ fn a_wrong_number_does_not_make_two_variants_equal() {
         ]
     );
 }
+
+#[test]
+fn the_reader_keeps_every_item_of_a_large_policy() {
+    let mut document = small();
+    let items = (1..=10_000).map(|n| {
+        json!({"item": n.to_string(), "site": "site", "safety_stock_qty": {"set": n.to_string()}})
+    });
+    document["policies"][0]["item_settings"] = json!({"items": items.collect::<Vec<_>>()});
+    let parsed = parse_settings(&document).unwrap();
+    assert_eq!(parsed.run.policies[0].item_settings.items.len(), 10_000);
+}

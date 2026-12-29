@@ -67,8 +67,7 @@ pub use store::{
 };
 pub use table::{format_check, format_run};
 pub use test_run::{
-    MAX_CHANGES, TestCase, TestChange, TestPolicy, TestRequest, TestResult, check_test, read_test,
-    start_test,
+    TestCase, TestChange, TestPolicy, TestRequest, TestResult, check_test, read_test, start_test,
 };
 pub use vary::Vary;
 

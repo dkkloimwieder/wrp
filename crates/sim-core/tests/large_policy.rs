@@ -1,4 +1,4 @@
-//! Independent item values at the policy limit.
+//! Independent item values in a large policy.
 
 mod common;
 use common::PlantBuilder;
@@ -9,10 +9,10 @@ use sim_core::item_settings::apply;
 use sim_core::world::Opening;
 
 #[test]
-fn one_thousand_individual_safety_stocks() -> Result<(), Box<dyn std::error::Error>> {
+fn ten_thousand_individual_safety_stocks() -> Result<(), Box<dyn std::error::Error>> {
     let mut builder = PlantBuilder::new(30);
     let mut items = Vec::new();
-    for n in 1..=1000 {
+    for n in 1..=10_000 {
         let node = builder.item(&n.to_string());
         builder.catalog.buy(&node, 1);
         items.push(
@@ -21,27 +21,20 @@ fn one_thousand_individual_safety_stocks() -> Result<(), Box<dyn std::error::Err
     }
     let plant = builder.build(Opening::default());
     let mut run = settings(12, &["base"]);
+    let mut inputs = plant.inputs();
+    let context = plant.context();
+    let started = std::time::Instant::now();
     run.policies[0].item_settings = serde_json::from_value(json!({"items":items}))?;
     run.validate(1)?;
-    let mut inputs = plant.inputs();
-    apply(
-        &mut inputs,
-        &run.policies[0],
-        &plant.context(),
-        &plant.demand(&run),
-    )?;
-    assert_eq!(inputs.snapshot.policies.len(), 1000);
+    apply(&mut inputs, &run.policies[0], &context, &Default::default())?;
+    assert_eq!(inputs.snapshot.policies.len(), 10_000);
     for item in inputs.snapshot.policies {
         assert_eq!(item.safety_stock_qty, item.item_id.0.parse::<Decimal>()?);
     }
-    items.push(json!({"item":"1001","site":"site","safety_stock_qty":{"set":"1001"}}));
-    run.policies[0].item_settings = serde_json::from_value(json!({"items":items}))?;
-    let error = run.validate(1).err().ok_or("accepted 1001 items")?;
     assert!(
-        error
-            .setting_faults()
-            .iter()
-            .any(|fault| fault.message == "must have at most 1000 entries")
+        started.elapsed().as_secs() < 5,
+        "checking and applying 10,000 entries took {:?}",
+        started.elapsed()
     );
     Ok(())
 }

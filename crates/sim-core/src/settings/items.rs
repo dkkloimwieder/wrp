@@ -185,9 +185,6 @@ pub struct ItemSettings {
     pub items: Vec<ItemEntry>,
 }
 
-/// Most entries of [ItemSettings::items] in one policy.
-pub const MAX_ITEM_ENTRIES: usize = 1_000;
-
 /// Changes of one item at one site.
 ///
 /// The fields are those of [ItemSettings]. An absent one follows the group of the item.
@@ -354,11 +351,6 @@ impl ItemSettings {
     }
 
     fn check_items(&self, path: &str, faults: &mut Faults) {
-        faults.check(
-            self.items.len() <= MAX_ITEM_ENTRIES,
-            path,
-            format!("must have at most {MAX_ITEM_ENTRIES} entries"),
-        );
         let mut places = BTreeMap::new();
         for (index, entry) in self.items.iter().enumerate() {
             let path = format!("{path}[{index}]");
