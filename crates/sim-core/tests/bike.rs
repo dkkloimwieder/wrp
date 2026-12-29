@@ -526,6 +526,16 @@ fn step_28_sale_before_remaining_forecast() {
     });
     assert_eq!(run.shipped(0), Some(hour(10, 0)));
     assert_eq!(made(&run, &bike), [4, 4, 0].map(units));
+    assert!(
+        run.plan_of(0)
+            .plan
+            .pegs
+            .iter()
+            .any(|peg| peg.need == NeedKey::Sale(SaleId(0), 0)
+                && peg.supply == sim_core::ids::PegSupply::Stock
+                && peg.quantity == units(4))
+    );
+    shifts(&run, &bike, &[(11, 8, 16)]);
 }
 
 #[test]
