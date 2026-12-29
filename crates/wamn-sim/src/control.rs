@@ -1,7 +1,7 @@
 //! Admission, progress and end of a simulation run.
 //!
-//! One database session owns the run. It holds the lock, writes the progress
-//! and writes the results. No other connection writes a result.
+//! One database session owns the run. It holds the lock and writes progress
+//! while another session stores cases.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -82,6 +82,7 @@ impl From<Vec<String>> for StartFacts {
 /// The end of a run that its own session stores.
 enum End<'a> {
     Completed(&'a store::Rows<'a>, Option<Decimal>),
+    Stored(&'a [String], Option<Decimal>),
     Failed(&'a str),
     Canceled,
 }
@@ -197,6 +198,15 @@ impl RunHandle {
         self.end(End::Completed(&rows, seconds), done).await
     }
 
+    pub(crate) async fn publish(
+        &mut self,
+        warnings: &[String],
+        done: Counters,
+    ) -> Result<(), Error> {
+        self.end(End::Stored(warnings, self.seconds_per_replan(done)), done)
+            .await
+    }
+
     // The threads work at the same time, so this is not the time of one unit.
     fn seconds_per_replan(&self, done: Counters) -> Option<Decimal> {
         let micros = self.calculation_started?.elapsed().as_micros();
@@ -245,6 +255,12 @@ impl RunHandle {
         let (status, message, seconds) = match end {
             End::Completed(rows, seconds) => {
                 rows.insert(&mut tx).await.map_err(write_failed)?;
+                (RunStatus::Completed, None, seconds)
+            }
+            End::Stored(warnings, seconds) => {
+                store::add_warnings(&mut tx, run_id, warnings)
+                    .await
+                    .map_err(write_failed)?;
                 (RunStatus::Completed, None, seconds)
             }
             End::Failed(message) => (RunStatus::Failed, Some(message), None),
@@ -437,7 +453,7 @@ pub(crate) async fn end_lost_runs(pool: &PgPool) -> Result<Vec<(Uuid, RunStatus)
     Ok(lost)
 }
 
-fn without_null(text: &str) -> String {
+pub(crate) fn without_null(text: &str) -> String {
     text.replace('\0', "\u{fffd}")
 }
 
@@ -451,6 +467,10 @@ async fn try_lock(session: &mut PgConnection) -> Result<bool, Error> {
 
 // Only the session that owns the lock may call this. No other run is then alive.
 async fn mark_lost_runs(db: &mut PgConnection) -> Result<Vec<(Uuid, RunStatus)>, Error> {
+    // Wait for an in-flight case before the cleanup statement takes its snapshot.
+    sqlx::query("SELECT id FROM sim_run WHERE status='running' ORDER BY id FOR UPDATE")
+        .fetch_all(&mut *db)
+        .await?;
     let lost = sqlx::query_as(
         "UPDATE sim_run SET completed_at = now(),
                 seconds_per_replan = NULL, open_replans = NULL,

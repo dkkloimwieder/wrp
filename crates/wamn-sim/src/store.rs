@@ -32,7 +32,7 @@ const RUN_COLUMNS: &str = "id, engine_version, settings::text AS settings, statu
     open_replans,
     start_data::text AS start_data,
     (SELECT count(*)::integer FROM sim_case
-     WHERE sim_run_id = sim_run.id AND sim_case.status = 'failed') AS failed_cases";
+     WHERE sim_run.status = 'completed' AND sim_run_id = sim_run.id AND sim_case.status = 'failed') AS failed_cases";
 
 /// The state of a stored run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, sqlx::Type)]
@@ -605,6 +605,16 @@ pub(crate) fn rows<'a>(
     messages: &BTreeMap<Case, String>,
 ) -> Result<Rows<'a>, Error> {
     validate(result)?;
+    let warnings = [result.warnings.clone(), open_line_warnings(&result.cases)].concat();
+    documents_of(run_id, result, messages, warnings)
+}
+
+pub(crate) fn documents_of<'a>(
+    run_id: Uuid,
+    result: &'a SimulationResult,
+    messages: &BTreeMap<Case, String>,
+    warnings: Vec<String>,
+) -> Result<Rows<'a>, Error> {
     charts::check_ids(&result.charts)?;
     let sim_run_id = &run_id.to_string();
     let mut trials = Vec::new();
@@ -652,7 +662,7 @@ pub(crate) fn rows<'a>(
         cases: documents(&ends, TRIALS_PER_INSERT)?,
         trials: documents(&trials, TRIALS_PER_INSERT)?,
         item_costs: documents(&item_costs, ITEMS_PER_INSERT)?,
-        warnings: [result.warnings.clone(), open_line_warnings(&result.cases)].concat(),
+        warnings,
     })
 }
 
@@ -705,16 +715,25 @@ impl Rows<'_> {
                 sqlx::query(sql).bind(document).execute(&mut *db).await?;
             }
         }
-        if !self.warnings.is_empty() {
-            sqlx::query(
-                "UPDATE sim_run SET warnings = coalesce(warnings, '[]') || $2::text::jsonb
-                 WHERE id = $1",
-            )
-            .bind(self.run_id)
-            .bind(json!(self.warnings).to_string())
-            .execute(&mut *db)
-            .await?;
-        }
+        add_warnings(db, self.run_id, &self.warnings).await?;
         charts::insert(db, self.run_id, self.charts).await
     }
+}
+
+pub(crate) async fn add_warnings(
+    db: &mut PgConnection,
+    id: Uuid,
+    warnings: &[String],
+) -> sqlx::Result<()> {
+    if !warnings.is_empty() {
+        sqlx::query(
+            "UPDATE sim_run SET warnings = coalesce(warnings, '[]') || $2::text::jsonb
+                 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(json!(warnings).to_string())
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
 }

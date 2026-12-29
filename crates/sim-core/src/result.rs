@@ -455,6 +455,30 @@ pub fn validate(result: &SimulationResult) -> Result<(), ResultError> {
     validate_charts(result).map_err(fault)
 }
 
+/// Checks one finished case against the work centers of the first result received.
+///
+/// # Errors
+///
+/// Returns a fault for inconsistent trials, costs or chart rows.
+pub fn validate_case(
+    result: &SimulationResult,
+    first: &mut Option<TrialValues>,
+) -> Result<(), ResultError> {
+    let [case] = result.cases.as_slice() else {
+        return Err(fault("expected one case"));
+    };
+    if let Ok(trials) = &case.outcome {
+        for (index, trial) in trials.iter().enumerate() {
+            let expected = first.get_or_insert_with(|| trial.clone());
+            validate_trial(trial)
+                .and_then(|()| validate_work_centers(trial, Some(expected)))
+                .map_err(|text| fault(format!("{}, trial {}: {text}", case.policy, index + 1)))?;
+        }
+    }
+    validate_items(result)?;
+    validate_charts(result).map_err(fault)
+}
+
 /// Checks the cases and trials as [validate] does, without the item costs.
 ///
 /// # Errors

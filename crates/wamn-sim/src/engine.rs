@@ -1,6 +1,13 @@
 //! The connection of an admitted run to the planners and the factory.
 
-use std::sync::Arc;
+use crate::run::{Completion, PROGRESS_INTERVAL, drive};
+use crate::{control, error, store};
+use sim_core::input::{Case, StartData};
+use sim_core::report::case_warnings;
+use sim_core::result::{SimulationResult, validate_case};
+use std::collections::BTreeMap;
+use std::sync::{Arc, mpsc};
+use uuid::Uuid;
 
 use chrono::NaiveDate;
 use sim_core::planner::Stage;
@@ -8,7 +15,7 @@ use sim_core::runner::{self, RunWatch, TrialId};
 use sqlx::PgPool;
 
 use crate::start::start_data_of_run;
-use crate::{CompleteSettings, Error, Progress, RunHandle, StartFacts, execute, message};
+use crate::{CompleteSettings, Error, Progress, RunHandle, StartFacts, message};
 
 /// Reads the start data, calculates all trials and stores the end of the run.
 ///
@@ -30,21 +37,102 @@ pub(crate) async fn simulate(
         };
         Ok((data, facts))
     };
-    execute(run, start, |data, progress| {
-        // Nobody but this data knows the numbers of generated sales lines.
-        let named = |text: &str| message::with_lines(text, &data.owners);
-        let mut result = runner::run(&data, progress).map_err(|error| named(&error.to_string()))?;
-        for case in &mut result.cases {
-            if let Err(message) = &mut case.outcome {
-                *message = named(message);
-            }
-        }
-        for warning in &mut result.warnings {
-            *warning = named(warning);
-        }
-        Ok::<_, String>(result)
+    let id = run.run_id();
+    let writer = pool.clone();
+    drive(PROGRESS_INTERVAL, run, start, move |data, progress| {
+        stream(&data, progress, &writer, id).map(Completion::Stored)
     })
     .await
+}
+
+// The calculation already runs on a blocking thread. Keep serialization
+// off the runtime thread that sends the signs of life.
+fn stream(
+    data: &StartData,
+    progress: &Progress,
+    pool: &PgPool,
+    id: Uuid,
+) -> Result<Vec<String>, String> {
+    let runtime = tokio::runtime::Handle::current();
+    let (send, receive) = mpsc::sync_channel(2);
+    let named = |text: &str| message::with_lines(text, &data.owners);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let result = runtime.block_on(write_cases(pool, id, data, progress, receive));
+            if result.is_err() {
+                progress.stop();
+            }
+            result
+        });
+        let calculated = runner::run_cases(data, progress, move |mut result| {
+            for case in &mut result.cases {
+                if let Err(message) = &mut case.outcome {
+                    *message = named(message);
+                }
+            }
+            for warning in &mut result.warnings {
+                *warning = named(warning);
+            }
+            // Dropping the receiver releases every blocked worker.
+            if send.send(result).is_err() {
+                progress.stop();
+            }
+        });
+        let warnings = writer
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            .map_err(|error| error.to_string())?;
+        calculated.map_err(|error| named(&error.to_string()))?;
+        assert_eq!(
+            warnings.len(),
+            data.cases.len(),
+            "each case must have a stored end"
+        );
+        let (early, open): (Vec<_>, Vec<_>) = warnings.into_values().unzip();
+        Ok(early.into_iter().chain(open).flatten().collect())
+    })
+}
+
+type Warnings = BTreeMap<Case, (Vec<String>, Vec<String>)>;
+
+async fn write_cases(
+    pool: &PgPool,
+    id: Uuid,
+    data: &StartData,
+    progress: &Progress,
+    receive: mpsc::Receiver<SimulationResult>,
+) -> Result<Warnings, Error> {
+    let mut warnings = Warnings::new();
+    let mut first = None;
+    for result in receive {
+        if progress.is_stopped() {
+            break;
+        }
+        let case = &result.cases[0];
+        validate_case(&result, &mut first)?;
+        let mut tx = pool.begin_with(control::READ_COMMITTED).await?;
+        let cancel:Option<bool>=sqlx::query_scalar(
+            "SELECT cancel_requested_at IS NOT NULL FROM sim_run WHERE id=$1 AND status='running' FOR KEY SHARE"
+        ).bind(id).fetch_optional(&mut *tx).await?;
+        match cancel {
+            None => return Err(error::run_ended(id)),
+            Some(true) => return Err(error::run_canceled(id)),
+            Some(false) => {}
+        }
+        let mut messages = BTreeMap::new();
+        if let Err(text) = &case.outcome {
+            messages.insert(
+                case.case,
+                message::readable(&mut tx, &control::without_null(text)).await,
+            );
+        }
+        let rows = store::documents_of(id, &result, &messages, Vec::new())?;
+        rows.insert(&mut tx).await?;
+        tx.commit().await?;
+        let open = case_warnings(&result.cases, data.settings.conditions.len() > 1);
+        warnings.insert(case.case, (result.warnings, open));
+    }
+    Ok(warnings)
 }
 
 impl RunWatch for Progress {

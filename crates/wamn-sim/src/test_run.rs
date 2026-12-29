@@ -483,7 +483,7 @@ pub async fn read_test(pool: &PgPool, id: Uuid) -> Result<TestResult, Error> {
         }
     }
     let engine: Option<String> =
-        sqlx::query_scalar("SELECT engine_version FROM sim_run WHERE id = $1")
+        sqlx::query_scalar("SELECT engine_version FROM sim_run WHERE id = $1 AND status = 'completed'")
             .bind(first)
             .fetch_optional(pool)
             .await?;

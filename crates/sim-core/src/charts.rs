@@ -7,6 +7,7 @@
 //! run has fewer charts. But every run has the stock of every item and the hours of every
 //! work center on every day, so a run with too many of these values cannot start.
 
+use std::sync::Arc;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use chrono::NaiveDate;
@@ -398,8 +399,8 @@ pub struct ChartPlan {
     site_of: Vec<usize>,
     // Whether the trials record the sales lines. False above the limits.
     has_lines: bool,
-    // One list for each case, sorted by line, until the rows leave the plan.
-    lines: Vec<Vec<LineRow>>,
+    // Policies with the same sales share a template without trial values.
+    lines: Vec<Arc<Vec<LineRow>>>,
     warnings: Vec<String>,
 }
 
@@ -434,7 +435,7 @@ impl ChartPlan {
             sites: Vec::new(),
             site_of: Vec::new(),
             has_lines: false,
-            lines: vec![Vec::new(); cases],
+            lines: vec![Arc::default(); cases],
             warnings: Vec::new(),
         };
         plan.cut(input.clock)?;
@@ -453,10 +454,16 @@ impl ChartPlan {
             ));
         } else {
             plan.has_lines = true;
-            let cases = input.cases.iter();
-            plan.lines = cases
-                .map(|(case, sales)| line_rows(input, sales, *case))
-                .collect::<Result<_, _>>()?;
+            let mut templates = BTreeMap::new();
+            for (slot,(case,sales)) in plan.lines.iter_mut().zip(&input.cases) {
+                // Slice identity only controls reuse. It never determines row order.
+                let key = (sales.as_ptr(),sales.len());
+                let template = match templates.entry(key) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(Arc::new(line_rows(input,sales,*case)?)),
+                };
+                *slot = Arc::clone(template);
+            }
         }
 
         let rows = plan.days.len().saturating_mul(cases);
@@ -522,7 +529,7 @@ impl ChartPlan {
     /// Nobody knows the value of such a line. Ask before the rows leave the plan.
     #[must_use]
     pub fn lines_without_cost(&self) -> BTreeSet<&ExtKey> {
-        let rows = self.lines.iter().flatten();
+        let rows = self.lines.iter().flat_map(|lines|lines.iter());
         rows.filter(|row| row.standard_cost.is_none())
             .map(|row| &row.sales_order_line_id)
             .collect()
@@ -562,8 +569,12 @@ impl ChartPlan {
         );
         let lines = lines.into_iter().zip(&self.cases).enumerate();
         lines
-            .map(|(index, (lines, case))| self.rows(basis(index), *case, lines))
+            .map(|(index, (lines, case))| self.rows(basis(index), *case, Arc::unwrap_or_clone(lines)))
             .collect()
+    }
+
+    pub(crate) fn case_rows(&self, index: usize, basis: &CostBasis) -> Charts {
+        self.rows(basis, self.cases[index], (*self.lines[index]).clone())
     }
 
     fn rows(&self, basis: &CostBasis, case: Case, mut lines: Vec<LineRow>) -> Charts {
@@ -629,6 +640,8 @@ impl ChartPlan {
             stock_value: empty(),
         });
         for line in &mut lines {
+            line.policy_number = policy_number;
+            line.condition_number = condition_number;
             line.results = vec![LineResult::Shipped { days_late: 0 }; self.trials];
         }
         let item_stock = self.days.first().into_iter().flat_map(|first| {

@@ -19,7 +19,7 @@ use tokio::time::sleep;
 use crate::remaining::Remaining;
 use crate::{Counters, Error, RunHandle, StartFacts, error};
 
-const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Counters that the threads of a simulation share with the database session.
 #[derive(Debug, Default)]
@@ -83,7 +83,7 @@ impl Progress {
         self.skipped.fetch_add(replans, Ordering::Relaxed);
     }
 
-    fn stop(&self) {
+    pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
     }
 
@@ -203,9 +203,32 @@ where
 /// Returns the errors of [execute].
 pub async fn execute_every<T, F, E, S>(
     interval: Duration,
-    mut run: RunHandle,
+    run: RunHandle,
     start: impl FnOnce(Arc<Progress>) -> S,
     calculate: impl FnOnce(T, &Progress) -> Result<SimulationResult, E> + Send + 'static,
+) -> Result<(), Error>
+where
+    T: Send + 'static,
+    E: Display + Send + 'static,
+    F: Into<StartFacts>,
+    S: Future<Output = Result<(T, F), E>>,
+{
+    drive(interval, run, start, move |data, progress| {
+        calculate(data, progress).map(|result| Completion::Whole(Box::new(result)))
+    })
+    .await
+}
+
+pub(crate) enum Completion {
+    Whole(Box<SimulationResult>),
+    Stored(Vec<String>),
+}
+
+pub(crate) async fn drive<T, F, E, S>(
+    interval: Duration,
+    mut run: RunHandle,
+    start: impl FnOnce(Arc<Progress>) -> S,
+    calculate: impl FnOnce(T, &Progress) -> Result<Completion, E> + Send + 'static,
 ) -> Result<(), Error>
 where
     T: Send + 'static,
@@ -255,10 +278,19 @@ where
 
     let (message, error) = match result {
         Ok(mut result) => {
-            for warning in &mut result.warnings {
+            let warnings = match &mut result {
+                Completion::Whole(result) => &mut result.warnings,
+                Completion::Stored(warnings) => warnings,
+            };
+            for warning in warnings {
                 *warning = run.readable(warning).await;
             }
-            match run.finish(&result, progress.counters()).await {
+            let done = progress.counters();
+            let published = match result {
+                Completion::Whole(result) => run.finish(&result, done).await,
+                Completion::Stored(warnings) => run.publish(&warnings, done).await,
+            };
+            match published {
                 Ok(()) => return Ok(()),
                 Err(error) if error.is_run_canceled() => return Err(error),
                 Err(error) => (run.readable(&error.to_string()).await, error),

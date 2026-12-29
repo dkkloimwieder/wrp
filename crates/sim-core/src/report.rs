@@ -213,6 +213,12 @@ fn extra_days(trials: &[TrialValues]) -> Option<ExtraDays> {
 #[must_use]
 pub fn open_line_warnings(cases: &[CaseTrials]) -> Vec<String> {
     let several = cases.iter().any(|row| row.case.condition > 0);
+    case_warnings(cases, several)
+}
+
+/// Gives the open line warnings of a subset of cases in a run.
+#[must_use]
+pub fn case_warnings(cases: &[CaseTrials], several: bool) -> Vec<String> {
     let texts = cases.iter().filter_map(|row| {
         let all = row.outcome.as_ref().ok()?;
         let open = all
