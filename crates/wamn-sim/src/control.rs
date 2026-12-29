@@ -346,15 +346,16 @@ pub async fn admit(pool: &PgPool, new: &NewRun) -> Result<RunHandle, Error> {
             faults.push(SettingFault::new(format!("policies[{index}].priority_policy"), "priority_due_date is only available in stored runs. Choose due_date, critical_ratio or latest_start."));
         }
     }
-    faults.extend(sim_core::settings::work_fault(new.replans_total.into()));
-    for (field, total) in [
-        ("trials_total", new.trials_total),
-        ("replans_total", new.replans_total),
-    ] {
-        if total == 0 || i32::try_from(total).is_err() {
-            faults.push(SettingFault::new(field, "must be from 1 to 2147483647"));
-        }
+    if new.trials_total == 0 || i32::try_from(new.trials_total).is_err() {
+        faults.push(SettingFault::new(
+            "trials_total",
+            "must be from 1 to 2147483647",
+        ));
     }
+    if new.replans_total == 0 {
+        faults.push(SettingFault::new("replans_total", "must be at least 1"));
+    }
+    faults.extend(sim_core::settings::work_fault(new.replans_total.into()));
     if !faults.is_empty() {
         return Err(error::invalid_settings(faults));
     }

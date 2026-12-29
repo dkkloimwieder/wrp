@@ -199,3 +199,22 @@ async fn failed_write_releases_waiting_workers(pool: PgPool) -> TestResult {
     assert_eq!(read_record(&pool, id).await?.status, RunStatus::Failed);
     empty(&pool, id).await
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn admission_reports_the_work_once_even_above_database_range(pool: PgPool) -> TestResult {
+    let new = wamn_sim::NewRun {
+        settings: serde_json::json!({}),
+        trials_total: 1_000_000,
+        replans_total: 4_016_000_000,
+    };
+    let error = wamn_sim::admit(&pool, &new)
+        .await
+        .err()
+        .ok_or("accepted excess work")?;
+    let [fault] = error.setting_faults() else {
+        return Err(format!("{error}").into());
+    };
+    assert_eq!(fault.field, "replans_total");
+    assert_eq!(fault.message, "is 4016000000. The limit is 200800000.");
+    Ok(())
+}
