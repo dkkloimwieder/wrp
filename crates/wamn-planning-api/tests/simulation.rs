@@ -1030,3 +1030,46 @@ async fn the_tables_of_the_late_days_can_be_read(pool: PgPool) -> TestResult {
     assert_eq!((&row["late_days"], &row["steps"]), (&json!(4), &json!([])));
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn step_31_refuse_retired_priority_for_new_runs(pool: PgPool) -> TestResult {
+    let mut sim = settings();
+    sim["policies"][0]["priority_policy"] = json!("priority_due_date");
+    let response = call(&pool, "POST", RUN, &sim, 422).await?;
+    assert_eq!(
+        response["errors"][0]["field"],
+        "policies[0].priority_policy"
+    );
+    assert!(
+        response["errors"][0]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("due_date"))
+    );
+    let schedule = json!({"priority_policy":"priority_due_date"});
+    let response = call(&pool, "POST", "/api/scheduling/run", &schedule, 422).await?;
+    assert!(
+        response["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("priority_due_date"))
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn step_31_read_stored_schedule_and_simulation(pool: PgPool) -> TestResult {
+    sqlx::query("INSERT INTO sched_run
+        (id,status,engine_version,planning_timezone,capacity_mode,direction,material_mode,priority_policy,snapshot_at,horizon_end_at)
+        VALUES (uuidv7(),'running','test','UTC','finite','forward','off','priority_due_date',now(),now()+interval '1 day')")
+        .execute(&pool).await?;
+    let table = get(&pool, "/api/scheduling/table/sched_run").await?;
+    assert_eq!(table["rows"][0]["priority_policy"], "priority_due_date");
+    let mut old = new_run();
+    old.settings["policies"][0]["priority_policy"] = json!("priority_due_date");
+    let run = admit(&pool, &old).await?;
+    let detail = get(&pool, &format!("/api/simulation/{}", run.run_id())).await?;
+    assert_eq!(
+        detail["settings"]["policies"][0]["priority_policy"],
+        "priority_due_date"
+    );
+    Ok(())
+}

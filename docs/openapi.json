@@ -6590,7 +6590,6 @@
                   "description": "Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default due_date.",
                   "enum": [
                     "due_date",
-                    "priority_due_date",
                     "critical_ratio",
                     "latest_start",
                     null
@@ -33614,7 +33613,6 @@
                     "description": "Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Days that pass do not change its order. Finite capacity does not support setup_aware_due_date.",
                     "enum": [
                       "due_date",
-                      "priority_due_date",
                       "critical_ratio",
                       "latest_start",
                       "setup_aware_due_date",
@@ -37439,7 +37437,6 @@
                                 "description": "Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default due_date.",
                                 "enum": [
                                   "due_date",
-                                  "priority_due_date",
                                   "critical_ratio",
                                   "latest_start",
                                   null
@@ -38298,7 +38295,6 @@
                                 "description": "Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default due_date.",
                                 "enum": [
                                   "due_date",
-                                  "priority_due_date",
                                   "critical_ratio",
                                   "latest_start",
                                   null
@@ -47808,7 +47804,6 @@
                                 "description": "Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default due_date.",
                                 "enum": [
                                   "due_date",
-                                  "priority_due_date",
                                   "critical_ratio",
                                   "latest_start",
                                   null
@@ -48667,7 +48662,6 @@
                                 "description": "Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default due_date.",
                                 "enum": [
                                   "due_date",
-                                  "priority_due_date",
                                   "critical_ratio",
                                   "latest_start",
                                   null

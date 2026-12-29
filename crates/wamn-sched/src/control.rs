@@ -64,6 +64,12 @@ impl RunHandle {
 pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Error> {
     let simulation = options.run_type == RunType::Simulation;
     let extract = &options.extract;
+    if extract.priority_policy == PriorityPolicy::PriorityDueDate {
+        return Err(error::unknown(
+            "priority_policy for a new schedule",
+            "priority_due_date",
+        ));
+    }
     crate::extract::validate_material_scope(extract.material_scope, extract.material_mode)?;
     crate::extract::validate_max_days_early(extract.max_days_early, extract.material_mode)?;
     if !simulation && extract.capacity_mode == CapacityMode::Infinite {
