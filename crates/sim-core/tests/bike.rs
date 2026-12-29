@@ -527,3 +527,36 @@ fn step_28_sale_before_remaining_forecast() {
     assert_eq!(run.shipped(0), Some(hour(10, 0)));
     assert_eq!(made(&run, &bike), [4, 4, 0].map(units));
 }
+
+#[test]
+fn step_29_early_job_leaves_wheels_for_the_earlier_slot() {
+    let (b, [bike, wheel, frame, spoke]) = bike_builder();
+    let plant = b.build(Opening {
+        sales: vec![sale("1", &bike, 2, 1), sale("2", &bike, 1, 2)],
+        stock: vec![
+            (wheel.clone(), units(2)),
+            (frame, units(3)),
+            (spoke, units(12)),
+        ],
+        ..Opening::default()
+    });
+    let mut events = losing(&[], &Events::default());
+    events.station_failure = Some((
+        sched_core::ExtKey("press".into()),
+        sched_core::TimeInterval {
+            start_at: hour(0, 8),
+            end_at: hour(0, 10),
+        },
+    ));
+    let run = plant.run(&Options {
+        days: 3,
+        replan_days: 3,
+        max_days_early: 1,
+        events: Some(&events),
+        ..Options::default()
+    });
+    shifts(&run, &wheel, &[(0, 10, 12), (0, 12, 14)]);
+    shifts(&run, &bike, &[(0, 12, 16), (1, 8, 10)]);
+    assert_eq!(run.shipped(0), Some(hour(1, 0)));
+    assert_eq!(run.shipped(1), Some(hour(2, 0)));
+}

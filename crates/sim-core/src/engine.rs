@@ -1713,9 +1713,18 @@ impl<'a, P: Planner> Engine<'a, P> {
         if !shared || !self.unknown_sales.contains(&id) || !self.world.can_ship(id)? {
             return self.world.can_ship(id);
         }
+        self.free_for(self.world.assignments().of_sale(id), self.until.0, None)
+    }
+
+    // Protect earlier slots on the same stock, counting each open need once.
+    fn free_for(
+        &self,
+        wanted: Vec<(NeedKey, Decimal)>,
+        until: SchedTime,
+        own: Option<WorkRef>,
+    ) -> Result<bool, SimError> {
         let world = &self.world;
         let assignments = world.assignments();
-        let until = self.until.0;
         let mut takes = BTreeMap::new();
         let queues = world.stations().values().map(|station| &station.queue);
         for entry in queues.chain([world.without_station()]).flatten() {
@@ -1723,7 +1732,7 @@ impl<'a, P: Planner> Engine<'a, P> {
                 WorkRef::Job(id) => world.jobs().contains_key(&id),
                 WorkRef::Planned(id) => world.lots().contains_key(&id),
             };
-            if open && entry.start_at < until {
+            if Some(entry.work) != own && open && entry.start_at < until {
                 takes.extend(world.parts(entry.work, entry.operation, self.scope));
             }
         }
@@ -1737,8 +1746,7 @@ impl<'a, P: Planner> Engine<'a, P> {
                 takes.extend(assignments.of_sale(*id));
             }
         }
-        let sale = assignments.of_sale(id);
-        let nodes: BTreeSet<_> = sale
+        let nodes: BTreeSet<_> = wanted
             .iter()
             .filter_map(|(key, _)| assignments.need(*key).map(|need| need.node()))
             .collect();
@@ -1747,9 +1755,9 @@ impl<'a, P: Planner> Engine<'a, P> {
                 .need(*key)
                 .is_some_and(|need| nodes.contains(need.node()))
         });
-        takes.extend(sale);
+        takes.extend(wanted);
         let takes: Vec<_> = takes.into_iter().collect();
-        assignments.can_take(world.stock(), &takes)
+        assignments.covers(world.stock(), &takes)
     }
 
     fn ship_sales(&mut self, now: SchedTime) -> Result<(), SimError> {
@@ -2074,6 +2082,14 @@ impl<'a, P: Planner> Engine<'a, P> {
         if !actual && !self.has_parts(work, operation, check)? {
             return Ok(false);
         }
+        let early = now < entry.start_at && self.world.assignments().shared();
+        if early && !actual {
+            let parts = self.world.parts(work, operation, self.scope);
+            if !self.free_for(parts.clone(), entry.start_at, Some(work))? {
+                self.wait_for_units(&parts, check);
+                return Ok(false);
+            }
+        }
         let (revision, all) = match work {
             WorkRef::Job(id) => {
                 let job = &self.world.jobs()[&id];
@@ -2119,6 +2135,16 @@ impl<'a, P: Planner> Engine<'a, P> {
         let Some(units) = self.units_with_parts(id, operation, all, check)? else {
             return Ok(false);
         };
+        if early && let Some(used) = self.used(id, operation, units)? {
+            let parts: Vec<_> = used
+                .into_iter()
+                .map(|(line, qty)| (NeedKey::JobLine(id, line), qty))
+                .collect();
+            if !self.free_for(parts.clone(), entry.start_at, Some(WorkRef::Job(id)))? {
+                self.wait_for_units(&parts, check);
+                return Ok(false);
+            }
+        }
         let mut normal_s = 0;
         if let (Some(planned), Place::Station(index)) = (&run, place) {
             let mut run_s = planned.run_s;
