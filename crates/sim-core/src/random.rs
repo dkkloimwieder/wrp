@@ -44,7 +44,7 @@ pub struct Trial {
 }
 
 /// Which values of a range are common. Every type takes the same random position.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Distribution {
     /// The middle is the most common value, and the ends are rare.

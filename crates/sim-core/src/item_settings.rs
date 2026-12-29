@@ -1095,7 +1095,8 @@ fn unused(settings: &RunSettings, cases: &[CaseStart], warnings: &mut Vec<String
     // The texts of the policies for the same change, and all policies that have it.
     let mut found = BTreeMap::<_, (Vec<(usize, &str)>, usize)>::new();
     for (index, policy) in settings.policies.iter().enumerate() {
-        let of_policy = cases.iter().filter(|start| start.case.policy == index);
+        let first=cases.partition_point(|start|start.case.policy<index);
+        let of_policy = cases[first..].iter().take_while(|start| start.case.policy==index);
         // Without a row the case failed before the change.
         let of_policy = of_policy.filter(|start| !start.item_changes.is_empty());
         let rows: Vec<_> = of_policy.flat_map(|start| &start.item_changes).collect();

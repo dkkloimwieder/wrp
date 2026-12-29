@@ -846,7 +846,7 @@ type Results = BTreeMap<usize, TrialValues>;
 
 /// Reads the rows of `sim_result` that the request needs.
 ///
-/// A run can have 50,000 of them, each with the hours of many work centers.
+/// A run can have 1,000,000 of them, each with the hours of many work centers.
 async fn results(
     db: &mut PgConnection,
     run: Uuid,

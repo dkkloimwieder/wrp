@@ -1,6 +1,6 @@
 //! The list `vary`: settings that a run compares with several values.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -20,7 +20,7 @@ use crate::{Error, error};
 /// Most entries of the list.
 const MAX_ENTRIES: usize = 20;
 /// Most values of an entry. The first policy or condition is one more case.
-const MAX_VALUES: usize = 49;
+const MAX_VALUES: usize = 999;
 /// Most characters of a text value in a name.
 const MAX_TEXT: usize = 60;
 const RELEASE_DAYS: &str = "release_days";
@@ -329,9 +329,10 @@ impl Origins {
     /// Moves each fault and reports equal ones only once.
     pub(crate) fn rename_all(&self, faults: &[SettingFault]) -> Vec<SettingFault> {
         let mut moved = Vec::new();
+        let mut seen=HashSet::new();
         for fault in faults {
             let fault = self.rename(fault.clone());
-            if !moved.contains(&fault) {
+            if seen.insert(fault.clone()) {
                 moved.push(fault);
             }
         }
@@ -347,13 +348,13 @@ struct List<T> {
     /// Adds the values of a copy that depend on its other values.
     fill: fn(&mut Map<String, Value>),
     /// The entries without their name, in one form for each meaning.
-    known: Vec<T>,
+    known: HashSet<T>,
     names: BTreeSet<String>,
     origins: BTreeMap<usize, Origin>,
     left_out: u32,
 }
 
-impl<T: Serialize + DeserializeOwned + PartialEq> List<T> {
+impl<T: Serialize + DeserializeOwned + Eq + std::hash::Hash> List<T> {
     fn new(
         entries: Vec<T>,
         name: impl Fn(&T) -> &str,
@@ -398,7 +399,7 @@ impl<T: Serialize + DeserializeOwned + PartialEq> List<T> {
         }
         (self.fill)(&mut fields);
         let same = nameless(&fields)?;
-        if self.known.contains(&same) {
+        if !self.known.insert(same) {
             self.left_out += 1;
             return Ok(());
         }
@@ -408,7 +409,6 @@ impl<T: Serialize + DeserializeOwned + PartialEq> List<T> {
         self.origins
             .insert(self.entries.len(), Origin { name, values });
         self.entries.push(entry(fields)?);
-        self.known.push(same);
         Ok(())
     }
 }

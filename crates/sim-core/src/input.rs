@@ -277,7 +277,7 @@ impl Case {
     /// Returns the policy number and the condition number of the results, from one.
     #[must_use]
     pub fn numbers(self) -> (u32, u32) {
-        // Valid settings have at most 50 cases.
+        // Valid settings have at most 1,000 cases.
         let number = |position| u32::try_from(position).unwrap_or(u32::MAX - 1) + 1;
         (number(self.policy), number(self.condition))
     }

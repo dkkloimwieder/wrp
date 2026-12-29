@@ -40,11 +40,10 @@ pub use variants::{
 /// Most trials of a run.
 const MAX_TRIALS: u32 = 1_000;
 /// Most policies of a run.
-pub const MAX_POLICIES: usize = 50;
+pub const MAX_POLICIES: usize = 1_000;
+/// Keep the former maximum work of 50 cases with 1,000 trials and 4,016 schedules each.
+pub const MAX_REPLANS: u64 = 200_800_000;
 /// Most simulated days, warm-up included, without the extra days.
-///
-/// With the other limits a run has at most 200,800,000 replans, so every
-/// counter fits a 32-bit integer.
 const MAX_DAYS: u32 = 3_650;
 /// Counted days of a run that names none.
 pub const DEFAULT_DAYS: u32 = 90;
@@ -56,7 +55,7 @@ const MAX_EXTRA_DAYS: u32 = 366;
 /// Highest seed. A web page reads a JSON number exactly up to this value.
 const MAX_SEED: u64 = (1 << 53) - 1;
 /// Most cases of a run. A case is one policy in one condition.
-pub const MAX_CASES: usize = 50;
+pub const MAX_CASES: usize = 1_000;
 /// Release window of a new run that names none.
 ///
 /// A policy with more days between two plans uses that number of days.
@@ -147,7 +146,7 @@ pub struct RunSettings {
 }
 
 /// One set of planning rules.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     /// Unique name in the results.
@@ -262,7 +261,7 @@ fn default_scenario() -> String {
 }
 
 /// Finish dates and hours that MRP uses for released jobs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReleasedWorkDates {
     /// The dates and hours of the plan that released the job.
@@ -273,7 +272,7 @@ pub enum ReleasedWorkDates {
 }
 
 /// Priority rules that the finite scheduler supports.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PriorityRule {
     /// Earliest due date first.
@@ -312,7 +311,7 @@ impl From<PriorityRule> for PriorityPolicy {
 }
 
 /// Order of the purchase sources of an item at a site.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VendorChoice {
     /// The stored priority.
@@ -333,7 +332,7 @@ fn tolerance<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<u32>>, D::
 /// Grouping of needs for items that can only be made.
 ///
 /// In JSON this is a number of days or the text `"item"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CombineDays {
     /// Use the planning policy of each item.
     Item,
@@ -386,7 +385,7 @@ impl<'de> Deserialize<'de> for CombineDays {
 }
 
 /// What a fault of a setting is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FaultCode {
     /// A wrong type, a wrong value or an unknown name.
@@ -416,7 +415,7 @@ impl FaultCode {
 }
 
 /// One wrong setting.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct SettingFault {
     /// What the fault is about.
     pub code: FaultCode,
@@ -520,6 +519,12 @@ pub fn too_many_cases(
         field: field.to_owned(),
         message: format!("gives {factors} = {cases} cases. The limit is {MAX_CASES}."),
     })
+}
+
+/// Reports the work above the limit before the counters narrow to 32 bits.
+#[must_use]
+pub fn work_fault(count:u64)->Option<SettingFault>{
+    (count>MAX_REPLANS).then(||SettingFault::new("replans_total",format!("is {count}. The limit is {MAX_REPLANS}.")))
 }
 
 impl RunSettings {
@@ -657,6 +662,12 @@ impl RunSettings {
             };
             let (policies, conditions) = (self.policies.len(), self.conditions.len());
             let many = too_many_cases(policies, conditions, combinations, "conditions");
+            if many.is_none() && self.trials <= MAX_TRIALS && self.simulated_days() <= MAX_DAYS.into()
+                && self.max_extra_days <= MAX_EXTRA_DAYS
+                && let Some(count) = self.replans().and_then(|total|total.checked_mul(u64::try_from(combinations).ok()?))
+                && let Some(fault) = work_fault(count) {
+                faults.0.push(fault);
+            }
             faults.0.extend(many);
         }
         if faults.0.is_empty() {

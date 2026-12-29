@@ -146,15 +146,16 @@ pub(crate) async fn prepare(
     }
 }
 
-// Valid settings have at most 200,800,000 schedules. Admission refuses a larger number.
+// Validation checks the full schedule count before either counter narrows.
 fn new_run(settings: &CompleteSettings, document: Value) -> NewRun {
     let run = &settings.run;
-    let cases = u32::try_from(run.cases()).unwrap_or(u32::MAX);
+    let Ok(cases) = u32::try_from(run.cases()) else {unreachable!("validated case count fits u32")};
     let replans = run.replans().and_then(|count| u32::try_from(count).ok());
+    let Some(replans_total)=replans else {unreachable!("validated schedule count fits u32")};
     NewRun {
         settings: document,
-        trials_total: cases.saturating_mul(run.trials),
-        replans_total: replans.unwrap_or(u32::MAX),
+        trials_total: cases * run.trials,
+        replans_total,
     }
 }
 

@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// Selects which parts must be ready when a job starts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MaterialScope {
     /// Each operation waits for its own parts.
