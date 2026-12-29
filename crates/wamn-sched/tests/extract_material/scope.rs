@@ -643,7 +643,7 @@ async fn step_30_inactive_operation_warns_in_both_modes(pool: PgPool) -> TestRes
                 "test-part",
                 "test-raw",
                 "finish-1",
-                "finish",
+                "operation finish (20)",
                 "first step"
             ]
             .iter()
@@ -662,5 +662,52 @@ async fn step_30_finished_operation_needs_no_warning(pool: PgPool) -> TestResult
     work_step(&job, 20).await?;
     sqlx::query("UPDATE work_order_operation SET status_id=(SELECT id FROM work_order_operation_status WHERE code='closed') WHERE id=$1").bind(job.op).execute(&pool).await?;
     assert!(job.read().await?.warnings.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn step_30_phantom_uses_the_kit_operation(pool: PgPool) -> TestResult {
+    let (mut opts, assembly) = kit_schedule(&pool, false).await?;
+    opts.extract.supply_links = Some(sched_core::shared::SupplyLinks::Shared);
+    let data = extract(&pool, &opts.extract).await?;
+    assert!(
+        data.snapshot
+            .pools
+            .iter()
+            .filter(|p| p.item == "test-bolt")
+            .flat_map(|p| &p.needs)
+            .any(|(node, _)| node
+                .as_operation()
+                .is_some_and(|o| o.op_id.0 == assembly.to_string()))
+    );
+    assert!(data.warnings.is_empty(), "{:?}", data.warnings);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn step_30_deleted_bom_line_warns_in_both_modes(pool: PgPool) -> TestResult {
+    use sched_core::shared::SupplyLinks::{Fixed, Shared};
+    let (job, _, need) = planned(&pool).await?;
+    job.peg(need, "inventory", None, None, false).await?;
+    sqlx::query("DELETE FROM bom_operation_line WHERE number='finish-1'")
+        .execute(&pool)
+        .await?;
+    for mode in [Fixed, Shared] {
+        let mut opts = options(&job, Operation, 0).extract;
+        opts.supply_links = Some(mode);
+        let data = extract(&pool, &opts).await?;
+        assert!(
+            data.warnings.iter().any(|w| [
+                "test-part",
+                "test-raw",
+                "missing BOM line",
+                "first step"
+            ]
+            .iter()
+            .all(|s| w.contains(s))),
+            "{:?}",
+            data.warnings
+        );
+    }
     Ok(())
 }

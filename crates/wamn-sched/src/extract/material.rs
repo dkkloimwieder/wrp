@@ -665,17 +665,19 @@ async fn warn_missing_operations(
             FROM mrp_requirement r JOIN mrp_planned_order p
               ON p.mrp_run_id=r.mrp_run_id AND p.id=r.demand_planned_order_id
             WHERE r.mrp_run_id=$1 AND r.bom_operation_line_id IS NOT NULL
+              -- The kit operation owns all phantom children, as in material/operations.sql.
+              AND r.parent_requirement_id IS NULL
             UNION ALL
             SELECT true, f.id, f.bom_revision_id, l.bom_operation_line_id, l.item_id
             FROM mrp_firm_planned_order f JOIN mrp_firm_planned_order_line l ON l.firm_planned_order_id=f.id
             WHERE f.status='firmed' AND l.bom_operation_line_id IS NOT NULL
         )
         SELECT p.firm,p.id,i.number AS item,l.number AS line,o.number AS operation,o.line_number
-        FROM parts p JOIN bom_operation_line l ON l.id=p.bom_operation_line_id
+        FROM parts p LEFT JOIN bom_operation_line l ON l.id=p.bom_operation_line_id
         JOIN item i ON i.id=p.item_id
-        JOIN bom_operation o ON o.id=l.bom_operation_id
-        JOIN bom_operation_status s ON s.id=o.status_id
-        WHERE s.code <> 'active' OR o.bom_revision_id IS DISTINCT FROM p.bom_revision_id
+        LEFT JOIN bom_operation o ON o.id=l.bom_operation_id
+        LEFT JOIN bom_operation_status s ON s.id=o.status_id
+        WHERE s.code IS DISTINCT FROM 'active' OR o.bom_revision_id IS DISTINCT FROM p.bom_revision_id
         ORDER BY p.firm,p.id,o.line_number,l.number,i.number")
         .bind(run).fetch_all(db).await?;
     for row in rows {
@@ -687,7 +689,10 @@ async fn warn_missing_operations(
         };
         if let Some(order) = orders.get(&owner) {
             let item: &str = row.try_get("item")?;
-            let line: &str = row.try_get("line")?;
+            let Some(line) = row.try_get::<Option<&str>, _>("line")? else {
+                data.warnings.push(format!("Order {order}, part {item} has a missing BOM line. The part is planned at the first step."));
+                continue;
+            };
             let operation: &str = row.try_get("operation")?;
             let number: i32 = row.try_get("line_number")?;
             data.warnings.push(format!("Order {order}, line {line} for part {item} names unknown or inactive operation {operation} ({number}). The part is planned at the first step."));
