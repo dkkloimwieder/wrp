@@ -1065,11 +1065,27 @@ async fn step_31_read_stored_schedule_and_simulation(pool: PgPool) -> TestResult
     assert_eq!(table["rows"][0]["priority_policy"], "priority_due_date");
     let mut old = new_run();
     old.settings["policies"][0]["priority_policy"] = json!("priority_due_date");
-    let run = admit(&pool, &old).await?;
-    let detail = get(&pool, &format!("/api/simulation/{}", run.run_id())).await?;
+    let id = Uuid::now_v7();
+    sqlx::query("INSERT INTO sim_run (id, engine_version, settings, status, trials_total, replans_total, completed_at, error_message) VALUES ($1, 'test', $2::text::jsonb, 'failed', 4, 40, now(), 'old failure')")
+        .bind(id).bind(old.settings.to_string()).execute(&pool).await?;
+    let detail = get(&pool, &format!("/api/simulation/{id}")).await?;
     assert_eq!(
         detail["settings"]["policies"][0]["priority_policy"],
         "priority_due_date"
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn step_31_library_rejects_retired_priority_before_admission(pool: PgPool) -> TestResult {
+    let mut new = new_run();
+    new.settings["policies"][1]["priority_policy"] = json!("priority_due_date");
+    let error = admit(&pool, &new)
+        .await
+        .err()
+        .context("library accepted retired priority")?;
+    assert!(error.is_invalid_settings());
+    assert!(error.to_string().contains("priority_due_date"));
+    assert_eq!(runs(&pool).await?, 0);
     Ok(())
 }
