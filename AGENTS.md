@@ -293,6 +293,11 @@ The repository separates planning, database access, and migrations.
   Keep the warnings for undated sales and missing operations in extraction. Both supply modes use the same operation warning.
   Keep `priority_due_date` readable in stored runs. Reject it for new schedules and simulations.
 
+- `migrations/0037_simulation_cases.sql` removes the results when a simulation fails or ends as canceled.
+  In `sim-core/src/runner.rs`, reserve the rows when a case starts. In `wamn-sim/src/engine.rs`, queue at most two cases and write each in its own transaction.
+  The writer takes `FOR KEY SHARE` on the running row. Progress and cancel can pass it. The end and recovery take `FOR UPDATE` before cleanup.
+  Read result rows only for completed runs. Check `MAX_REPLANS` in `sim-core/src/settings.rs` before narrowing the count.
+
 ### Scheduling milestone 3
 
 `wamn-sched run` publishes a finite schedule without changing work orders or their operations.

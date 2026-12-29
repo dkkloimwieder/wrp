@@ -88,7 +88,7 @@ fn event_variants() -> Value {
     }
     let mut events = nullable(object(events, &[]));
     events["description"] = json!(
-        "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. With several variants, each combination of the variants of all events is one condition, and each policy runs in each condition. Policies multiplied by conditions is at most 50."
+        "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. With several variants, each combination of the variants of all events is one condition, and each policy runs in each condition. Policies multiplied by conditions is at most 1,000."
     );
     events
 }
@@ -283,7 +283,7 @@ fn settings(stored: bool) -> Value {
     named["name"] = json!({"type":"string","minLength":1,"maxLength":200,"description":"Different for each policy."});
     let mut policies = array(object(named, &["name"]));
     policies["minItems"] = json!(1);
-    policies["maxItems"] = json!(50);
+    policies["maxItems"] = json!(sim_core::settings::MAX_POLICIES);
     policies["description"] =
         json!("The policies to compare. The first one is the base of the comparison.");
     let mut conditions = nullable(array(object(condition(), &["name"])));
@@ -295,7 +295,7 @@ fn settings(stored: bool) -> Value {
             "place":{"type":"string","enum":["policy","item_settings","conditions"]},
             "setting":{"type":"string","description":"The key of a setting of this place."},
             "group":nullable(json!({"type":"string","enum":["purchased","assembly","finished"],"description":"Only for item_settings."})),
-            "values":{"type":"array","minItems":1,"maxItems":49,"items":{"type":["integer","boolean","string","object","null"],"additionalProperties":true},"description":"Values in the form of the setting. Null means the stored value, but not for a policy setting."}
+            "values":{"type":"array","minItems":1,"maxItems":999,"items":{"type":["integer","boolean","string","object","null"],"additionalProperties":true},"description":"Values in the form of the setting. Null means the stored value, but not for a policy setting."}
         }),
         &["place", "setting", "values"],
     )));
@@ -317,7 +317,7 @@ fn settings(stored: bool) -> Value {
             "conditions":conditions,
             "event_variants":event_variants(),
             "vary":vary,
-            "vary_combinations":nullable(json!({"type":"boolean","description":"Pair all values of two settings on the same policy or condition. Default false changes one setting at a time. Every policy runs in every condition. The limit is 50 cases including event combinations."}))
+            "vary_combinations":nullable(json!({"type":"boolean","description":"Pair all values of two settings on the same policy or condition. Default false changes one setting at a time. Every policy runs in every condition. The limit is 1,000 cases including event combinations."}))
         }),
         &["start_date", "policies"],
     );
@@ -552,7 +552,7 @@ fn summary() -> Value {
         "engine_version":{"type":"string"},
         "trials_total":count("Policies multiplied by conditions and trials."),
         "trials_done":count("Finished trials of all policies and conditions, and those that a failed result does not need."),
-        "replans_total":count("Schedules of all pairs, with and without an MRP run, if each trial uses all extra days. It never changes. Use replans_done / replans_total for a progress bar."),
+        "replans_total":count("Schedules of all pairs, with and without an MRP run, if each trial uses all extra days. The limit is 200,800,000. It never changes. Use replans_done / replans_total for a progress bar."),
         "replans_done":count("Finished schedules, those of extra days that a finished trial did not need or could not make, and those that a failed result does not make. It never falls. It jumps at the end of a trial and reaches the total with the last trial."),
         "remaining_seconds":{"type":["integer","null"],"minimum":0,"description":"Estimated rest of the calculation. Null if the run is not running or was canceled, until as many trials ended as the run has threads (or all trials, if it has fewer), and without a sign of life in the last minute. Each open trial counts with the MRP runs and schedules of its own policy until the last counted day, and with the average extra days of the ended trials of the same policy and condition. The value is never 0 while a trial is open."},
         "failed_cases":count("Results of a completed run that failed. A result is one policy in one condition."),
@@ -726,7 +726,7 @@ fn start() -> Value {
     }
     responses["409"] = response("Another simulation runs in this database.", JSON, busy);
     responses["422"] = response(
-        "Wrong settings or unsupported data. The answer lists all of them. With more than 50 policies, it covers only the first 51.",
+        "Wrong settings or unsupported data. The answer lists all of them. With more than 1,000 policies, it covers only the first 1,001.",
         JSON,
         error_schema(422, "SimulationError"),
     );
@@ -1075,7 +1075,7 @@ fn cancel() -> Value {
     let mut post = operation("Cancel a simulation.", json!({}), &[400, 404, 500]);
     post["parameters"] = json!([{"in":"path","name":"id","required":true,"schema":id}]);
     post["description"] = json!(
-        "The request needs no body. The run can belong to another process, for example the command wamn-sim. After the answer 202 the run always ends as canceled. This takes a few seconds, because each thread completes its present plan first. Read the detail until the status is canceled. A second request during this time gives 202 again. While the run stores its results, the answer waits for the end of this write. This can take more than a minute for a very large run. The run is then completed, and the answer is 409."
+        "The request needs no body. The run can belong to another process, for example the command wamn-sim. After the answer 202 the run always ends as canceled. This takes a few seconds, because each thread completes its present plan first. Read the detail until the status is canceled. A second request during this time gives 202 again. A cancel can pass a case write. The run waits for at most that write before removing its results. If the run already ended, the answer is 409."
     );
     let responses = &mut post["responses"];
     if let Some(responses) = responses.as_object_mut() {
@@ -1281,6 +1281,17 @@ pub(super) fn add(paths: &mut Value, all: &mut Value, types: &TableColumns) {
     paths["/api/simulation/{id}/cancel"]["post"] = cancel();
     paths["/api/simulation/{id}/test"] = json!({"get":test_result(),"post":test_start()});
     paths["/api/simulation/{id}/test/check"]["post"] = test_check();
+    for path in [
+        "/api/simulation/run",
+        "/api/simulation/check",
+        "/api/simulation/{id}/test",
+    ] {
+        let post = &mut paths[path]["post"];
+        post["requestBody"]["description"] = json!(
+            "The body can have up to 16 MB (16,777,216 bytes). The run can have up to 200,800,000 schedules including all trials, warm-up and extra days."
+        );
+        post["responses"]["413"] = error(413);
+    }
     paths["/api/simulation/delete"]["post"] = delete();
     paths["/api/simulation/data-set"] = json!({"get":list_data_sets(),"post":upload()});
     paths["/api/simulation/data-set/delete"]["post"] = delete_data_sets();

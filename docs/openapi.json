@@ -5151,7 +5151,7 @@
           },
           "event_variants": {
             "additionalProperties": false,
-            "description": "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. With several variants, each combination of the variants of all events is one condition, and each policy runs in each condition. Policies multiplied by conditions is at most 50.",
+            "description": "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. With several variants, each combination of the variants of all events is one condition, and each policy runs in each condition. Policies multiplied by conditions is at most 1,000.",
             "properties": {
               "assembly_scrap_pct": {
                 "description": "A job loses a part of its started units. This replaces the planned yield. One value for each job. 0 means no loss, also if the plan expects one. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
@@ -6042,7 +6042,7 @@
                       "items": {
                         "$ref": "#/components/schemas/SimulationItemChange"
                       },
-                      "maxItems": 50,
+                      "maxItems": 1000,
                       "type": [
                         "array",
                         "null"
@@ -6666,7 +6666,7 @@
               ],
               "type": "object"
             },
-            "maxItems": 50,
+            "maxItems": 1000,
             "minItems": 1,
             "type": "array"
           },
@@ -6787,7 +6787,7 @@
                       "null"
                     ]
                   },
-                  "maxItems": 49,
+                  "maxItems": 999,
                   "minItems": 1,
                   "type": "array"
                 }
@@ -6805,7 +6805,7 @@
             ]
           },
           "vary_combinations": {
-            "description": "Pair all values of two settings on the same policy or condition. Default false changes one setting at a time. Every policy runs in every condition. The limit is 50 cases including event combinations.",
+            "description": "Pair all values of two settings on the same policy or condition. Default false changes one setting at a time. Every policy runs in every condition. The limit is 1,000 cases including event combinations.",
             "type": [
               "boolean",
               "null"
@@ -7046,7 +7046,7 @@
           },
           "event_variants": {
             "additionalProperties": false,
-            "description": "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. With several variants, each combination of the variants of all events is one condition, and each policy runs in each condition. Policies multiplied by conditions is at most 50.",
+            "description": "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. With several variants, each combination of the variants of all events is one condition, and each policy runs in each condition. Policies multiplied by conditions is at most 1,000.",
             "properties": {
               "assembly_scrap_pct": {
                 "description": "A job loses a part of its started units. This replaces the planned yield. One value for each job. 0 means no loss, also if the plan expects one. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
@@ -8172,7 +8172,7 @@
                       "items": {
                         "$ref": "#/components/schemas/SimulationItemChange"
                       },
-                      "maxItems": 50,
+                      "maxItems": 1000,
                       "type": [
                         "array",
                         "null"
@@ -8797,7 +8797,7 @@
               ],
               "type": "object"
             },
-            "maxItems": 50,
+            "maxItems": 1000,
             "minItems": 1,
             "type": "array"
           },
@@ -8918,7 +8918,7 @@
                       "null"
                     ]
                   },
-                  "maxItems": 49,
+                  "maxItems": 999,
                   "minItems": 1,
                   "type": "array"
                 }
@@ -8936,7 +8936,7 @@
             ]
           },
           "vary_combinations": {
-            "description": "Pair all values of two settings on the same policy or condition. Default false changes one setting at a time. Every policy runs in every condition. The limit is 50 cases including event combinations.",
+            "description": "Pair all values of two settings on the same policy or condition. Default false changes one setting at a time. Every policy runs in every condition. The limit is 1,000 cases including event combinations.",
             "type": [
               "boolean",
               "null"
@@ -35632,7 +35632,7 @@
                             "type": "integer"
                           },
                           "replans_total": {
-                            "description": "Schedules of all pairs, with and without an MRP run, if each trial uses all extra days. It never changes. Use replans_done / replans_total for a progress bar.",
+                            "description": "Schedules of all pairs, with and without an MRP run, if each trial uses all extra days. The limit is 200,800,000. It never changes. Use replans_done / replans_total for a progress bar.",
                             "minimum": 0,
                             "type": "integer"
                           },
@@ -35805,6 +35805,7 @@
               }
             }
           },
+          "description": "The body can have up to 16 MB (16,777,216 bytes). The run can have up to 200,800,000 schedules including all trials, warm-up and extra days.",
           "required": true
         },
         "responses": {
@@ -36902,7 +36903,7 @@
                                 "items": {
                                   "$ref": "#/components/schemas/SimulationItemChange"
                                 },
-                                "maxItems": 50,
+                                "maxItems": 1000,
                                 "type": [
                                   "array",
                                   "null"
@@ -37753,7 +37754,7 @@
                                     "items": {
                                       "$ref": "#/components/schemas/SimulationItemChange"
                                     },
-                                    "maxItems": 50,
+                                    "maxItems": 1000,
                                     "type": [
                                       "array",
                                       "null"
@@ -39636,6 +39637,7 @@
               }
             }
           },
+          "description": "The body can have up to 16 MB (16,777,216 bytes). The run can have up to 200,800,000 schedules including all trials, warm-up and extra days.",
           "required": true
         },
         "responses": {
@@ -39825,7 +39827,7 @@
                 }
               }
             },
-            "description": "Wrong settings or unsupported data. The answer lists all of them. With more than 50 policies, it covers only the first 51."
+            "description": "Wrong settings or unsupported data. The answer lists all of them. With more than 1,000 policies, it covers only the first 1,001."
           },
           "500": {
             "content": {
@@ -41369,7 +41371,7 @@
                                 "items": {
                                   "$ref": "#/components/schemas/SimulationItemChange"
                                 },
-                                "maxItems": 50,
+                                "maxItems": 1000,
                                 "type": [
                                   "array",
                                   "null"
@@ -42684,7 +42686,7 @@
                                     "items": {
                                       "$ref": "#/components/schemas/SimulationItemChange"
                                     },
-                                    "maxItems": 50,
+                                    "maxItems": 1000,
                                     "type": [
                                       "array",
                                       "null"
@@ -43332,7 +43334,7 @@
                       "type": "integer"
                     },
                     "replans_total": {
-                      "description": "Schedules of all pairs, with and without an MRP run, if each trial uses all extra days. It never changes. Use replans_done / replans_total for a progress bar.",
+                      "description": "Schedules of all pairs, with and without an MRP run, if each trial uses all extra days. The limit is 200,800,000. It never changes. Use replans_done / replans_total for a progress bar.",
                       "minimum": 0,
                       "type": "integer"
                     },
@@ -43539,7 +43541,7 @@
     },
     "/api/simulation/{id}/cancel": {
       "post": {
-        "description": "The request needs no body. The run can belong to another process, for example the command wamn-sim. After the answer 202 the run always ends as canceled. This takes a few seconds, because each thread completes its present plan first. Read the detail until the status is canceled. A second request during this time gives 202 again. While the run stores its results, the answer waits for the end of this write. This can take more than a minute for a very large run. The run is then completed, and the answer is 409.",
+        "description": "The request needs no body. The run can belong to another process, for example the command wamn-sim. After the answer 202 the run always ends as canceled. This takes a few seconds, because each thread completes its present plan first. Read the detail until the status is canceled. A second request during this time gives 202 again. A cancel can pass a case write. The run waits for at most that write before removing its results. If the run already ended, the answer is 409.",
         "parameters": [
           {
             "in": "path",
@@ -45889,6 +45891,7 @@
               }
             }
           },
+          "description": "The body can have up to 16 MB (16,777,216 bytes). The run can have up to 200,800,000 schedules including all trials, warm-up and extra days.",
           "required": true
         },
         "responses": {
@@ -46092,7 +46095,7 @@
                 }
               }
             },
-            "description": "Wrong settings or unsupported data. The answer lists all of them. With more than 50 policies, it covers only the first 51."
+            "description": "Wrong settings or unsupported data. The answer lists all of them. With more than 1,000 policies, it covers only the first 1,001."
           },
           "500": {
             "content": {
@@ -47269,7 +47272,7 @@
                                 "items": {
                                   "$ref": "#/components/schemas/SimulationItemChange"
                                 },
-                                "maxItems": 50,
+                                "maxItems": 1000,
                                 "type": [
                                   "array",
                                   "null"
@@ -48120,7 +48123,7 @@
                                     "items": {
                                       "$ref": "#/components/schemas/SimulationItemChange"
                                     },
-                                    "maxItems": 50,
+                                    "maxItems": 1000,
                                     "type": [
                                       "array",
                                       "null"
