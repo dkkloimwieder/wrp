@@ -359,6 +359,7 @@ impl<T: Serialize + DeserializeOwned + Eq + std::hash::Hash> List<T> {
     fn new(
         entries: Vec<T>,
         name: impl Fn(&T) -> &str,
+        same_lists: impl Fn(&T, &T) -> bool,
         fill: fn(&mut Map<String, Value>),
     ) -> Result<Self, Error> {
         let first = entries.first().map(object).transpose()?;
@@ -367,19 +368,18 @@ impl<T: Serialize + DeserializeOwned + Eq + std::hash::Hash> List<T> {
         // Neither list can vary. Only written policies with the same lists
         // can match a generated policy. Keep them out of every comparison key.
         let compact = |fields: &mut Map<String, Value>| {
-            let hours = fields.remove("extra_hours");
-            let items = fields
-                .get_mut("item_settings")
-                .and_then(Value::as_object_mut)
-                .and_then(|items| items.remove("items"));
-            (hours, items)
+            fields.remove("extra_hours");
+            if let Some(Value::Object(items)) = fields.get_mut("item_settings") {
+                items.remove("items");
+            }
         };
         let mut first = first.unwrap_or_default();
-        let fixed = compact(&mut first);
+        compact(&mut first);
         let mut known = HashSet::new();
         for entry in &entries {
-            let mut fields = object(entry)?;
-            if compact(&mut fields) == fixed {
+            if same_lists(&entries[0], entry) {
+                let mut fields = object(entry)?;
+                compact(&mut fields);
                 known.insert(nameless(&fields)?);
             }
         }
@@ -745,13 +745,21 @@ pub(crate) fn expand(
         });
     }
     let written = (settings.policies.len(), settings.conditions.len());
-    let mut policies =
-        List::<Policy>::new(settings.policies, |policy| &policy.name, fill_release_days)?;
+    let mut policies = List::<Policy>::new(
+        settings.policies,
+        |policy| &policy.name,
+        |a, b| a.extra_hours == b.extra_hours && a.item_settings.items == b.item_settings.items,
+        fill_release_days,
+    )?;
     if release_omitted {
         policies.first.remove(RELEASE_DAYS);
     }
-    let mut conditions =
-        List::<Condition>::new(settings.conditions, |condition| &condition.name, |_| ())?;
+    let mut conditions = List::<Condition>::new(
+        settings.conditions,
+        |condition| &condition.name,
+        |_, _| true,
+        |_| (),
+    )?;
     let of_condition = |entry: usize| vary[entry].place == Place::Conditions;
     let values = |entry: usize| (0..vary[entry].values.len()).map(move |value| (entry, value));
     let events = settings.event_variants.combinations();
@@ -1042,17 +1050,40 @@ mod tests {
         let own = SettingFault::new("policies[0].name", "must not be empty");
         assert_eq!(expanded.origins.rename(own.clone()), own);
     }
-}
 
-#[test]
-fn counting_values_defers_policy_copies() {
-    let mut list = List::new(vec![Policy::new("base")], |p| &p.name, fill_release_days).unwrap();
-    let vary = [Vary {
-        place: Place::Policy,
-        setting: "replan_days".into(),
-        group: None,
-        values: vec![json!(3)],
-    }];
-    list.add(&vary, &[(0, 0)]).unwrap();
-    assert_eq!(list.entries.len(), 1);
+    #[test]
+    fn counting_values_defers_policy_copies() {
+        let mut list = List::new(
+            vec![Policy::new("base")],
+            |p| &p.name,
+            |_, _| true,
+            fill_release_days,
+        )
+        .unwrap();
+        let vary = [Vary {
+            place: Place::Policy,
+            setting: "replan_days".into(),
+            group: None,
+            values: vec![json!(3)],
+        }];
+        list.add(&vary, &[(0, 0)]).unwrap();
+        assert_eq!(list.entries.len(), 1);
+    }
+
+    #[test]
+    fn written_item_quantities_compare_by_value() {
+        let mut base =
+            run(&json!({"items":[{"item":"a","site":"b","safety_stock_qty":{"set":"1.00"}}]}));
+        let mut other = base.policies[0].clone();
+        other.name = "other".into();
+        other.item_settings.items[0].safety_stock_qty =
+            Some(sim_core::settings::Change::Set(1.into()));
+        other.replan_days = 2;
+        base.policies.push(other);
+        let values = [vary(Place::Policy, "replan_days", None, &json!([2, 3]))];
+        let expanded = expand(base, &values, false).unwrap();
+        let policies = &expanded.settings.policies;
+        assert_eq!(policies.len(), 3);
+        assert_eq!(policies[2].item_settings, policies[0].item_settings);
+    }
 }
