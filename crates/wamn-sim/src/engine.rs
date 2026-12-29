@@ -75,7 +75,10 @@ fn stream(
                 *warning = named(warning);
             }
             // Dropping the receiver releases every blocked worker.
-            if send.send(result).is_err() {
+            progress.worker_active(false);
+            let sent = send.send(result);
+            progress.worker_active(true);
+            if sent.is_err() {
                 progress.stop();
             }
         });
@@ -147,6 +150,10 @@ async fn write_cases(
 }
 
 impl RunWatch for Progress {
+    fn worker(&self, active: bool) {
+        self.worker_active(active);
+    }
+
     fn is_stopped(&self) -> bool {
         Progress::is_stopped(self)
     }

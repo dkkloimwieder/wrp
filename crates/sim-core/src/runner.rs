@@ -46,6 +46,9 @@ pub struct TrialId {
 
 /// Follows a run. All threads call it.
 pub trait RunWatch: Sync {
+    /// Counts a worker entering or leaving the calculation.
+    fn worker(&self, _active: bool) {}
+
     /// Whether the run must end, because nobody can store its result.
     ///
     /// Each thread asks before each plan.
@@ -191,7 +194,11 @@ pub fn run_cases(
     run.keep_faults()?;
     std::thread::scope(|scope| {
         for _ in 0..threads {
-            scope.spawn(|| run.work(watch));
+            scope.spawn(|| {
+                watch.worker(true);
+                run.work(watch);
+                watch.worker(false);
+            });
         }
     });
     run.finish()

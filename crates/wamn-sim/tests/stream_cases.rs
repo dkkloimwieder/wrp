@@ -181,9 +181,13 @@ async fn next_start_and_cancel_clean_abandoned_runs(pool: PgPool) -> TestResult 
 #[sqlx::test(migrations = "../../migrations")]
 async fn failed_write_releases_waiting_workers(pool: PgPool) -> TestResult {
     Factory::new(&pool, "UTC").await?;
-    sqlx::query("ALTER TABLE sim_case ADD CHECK(policy_number<>2)")
-        .execute(&pool)
-        .await?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN PERFORM pg_advisory_xact_lock(9073); RAISE EXCEPTION 'write failed'; END $$;
+    CREATE TRIGGER refuse BEFORE INSERT ON sim_case FOR EACH ROW EXECUTE FUNCTION refuse()",
+    )
+    .execute(&pool)
+    .await?;
     let mut run = settings(1, &["base"]);
     run.policies = (1..=16)
         .map(|n| Policy::new(format!("policy {n}")))
@@ -191,9 +195,31 @@ async fn failed_write_releases_waiting_workers(pool: PgPool) -> TestResult {
     run.threads = Some(4);
     let started = start_run(&pool, run.into()).await?;
     let id = started.run_id();
+    let mut gate = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(9073)")
+        .execute(&mut *gate)
+        .await?;
+    let work = tokio::spawn(started.complete(|_| {}));
+    // One case in the writer, two queued and all four workers waiting to send.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let count: i32 = sqlx::query_scalar("SELECT trials_done FROM sim_run WHERE id=$1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await?;
+            if count >= 7 {
+                assert_eq!(count, 7);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Ok::<_, sqlx::Error>(())
+    })
+    .await??;
+    gate.rollback().await?;
     assert!(
-        tokio::time::timeout(std::time::Duration::from_secs(30), started.complete(|_| {}))
-            .await?
+        tokio::time::timeout(std::time::Duration::from_secs(10), work)
+            .await??
             .is_err()
     );
     assert_eq!(read_record(&pool, id).await?.status, RunStatus::Failed);
@@ -243,4 +269,25 @@ async fn direct_failure_waits_for_case(pool: PgPool) -> TestResult {
     writer.commit().await?;
     fail.await?;
     empty(&pool, id).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn waiting_for_storage_does_not_slow_estimates(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_sleep(0.5); RETURN NEW; END $$;
+        CREATE TRIGGER slow BEFORE INSERT ON sim_case FOR EACH ROW EXECUTE FUNCTION slow()",
+    )
+    .execute(&pool)
+    .await?;
+    let mut run = settings(1, &["a", "b", "c", "d", "e", "f"]);
+    run.threads = Some(1);
+    let started = start_run(&pool, run.into()).await?;
+    started.complete(|_| {}).await?;
+    let fast: bool = sqlx::query_scalar("SELECT seconds_per_replan*replans_total < 2 FROM sim_run")
+        .fetch_one(&pool)
+        .await?;
+    assert!(fast);
+    Ok(())
 }

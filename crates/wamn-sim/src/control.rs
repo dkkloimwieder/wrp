@@ -59,6 +59,7 @@ pub struct RunHandle {
     conditions: Vec<String>,
     trials_total: u32,
     calculation_started: Option<Instant>,
+    pub(crate) storage_delay: Duration,
 }
 
 /// What a run knows about its start data before the first trial.
@@ -209,7 +210,11 @@ impl RunHandle {
 
     // The threads work at the same time, so this is not the time of one unit.
     fn seconds_per_replan(&self, done: Counters) -> Option<Decimal> {
-        let micros = self.calculation_started?.elapsed().as_micros();
+        let micros = self
+            .calculation_started?
+            .elapsed()
+            .saturating_sub(self.storage_delay)
+            .as_micros();
         let seconds = Decimal::from_i128_with_scale(i128::try_from(micros).ok()?, 6);
         let made = done.replans.saturating_sub(done.skipped_replans);
         let mrp_runs = made.saturating_sub(done.only_schedules);
@@ -416,6 +421,7 @@ pub async fn admit(pool: &PgPool, new: &NewRun) -> Result<RunHandle, Error> {
             .collect(),
         trials_total: new.trials_total,
         calculation_started: None,
+        storage_delay: Duration::ZERO,
     })
 }
 

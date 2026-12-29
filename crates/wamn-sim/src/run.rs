@@ -8,7 +8,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sim_core::result::SimulationResult;
 use sim_core::settings::RunSettings;
@@ -24,6 +24,7 @@ pub(crate) const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
 /// Counters that the threads of a simulation share with the database session.
 #[derive(Debug, Default)]
 pub struct Progress {
+    idle: Mutex<Idle>,
     trials: AtomicU32,
     replans: AtomicU32,
     skipped: AtomicU32,
@@ -36,7 +37,35 @@ pub struct Progress {
     steps: Arc<RwLock<()>>,
 }
 
+// Only time with no calculating worker counts as storage delay.
+#[derive(Debug, Default)]
+struct Idle {
+    workers: usize,
+    since: Option<Instant>,
+    total: Duration,
+}
+
 impl Progress {
+    pub(crate) fn worker_active(&self, active: bool) {
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        if active {
+            if let Some(start) = idle.since.take() {
+                idle.total += start.elapsed();
+            }
+            idle.workers += 1;
+        } else {
+            idle.workers -= 1;
+            if idle.workers == 0 {
+                idle.since = Some(Instant::now());
+            }
+        }
+    }
+
+    fn idle_time(&self) -> Duration {
+        let idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        idle.total + idle.since.map_or(Duration::ZERO, |t| t.elapsed())
+    }
+
     /// Counts one finished replan.
     pub fn add_replan(&self) {
         self.replans.fetch_add(1, Ordering::Relaxed);
@@ -286,6 +315,7 @@ where
                 *warning = run.readable(warning).await;
             }
             let done = progress.counters();
+            run.storage_delay = progress.idle_time();
             let published = match result {
                 Completion::Whole(result) => run.finish(&result, done).await,
                 Completion::Stored(mut warnings, open) => {
@@ -330,6 +360,7 @@ async fn alive<T>(
         tokio::select! {
             result = &mut work => return Ok(Some(result)),
             () = sleep(interval) => {
+                run.storage_delay=progress.idle_time();
                 if run.save_progress(progress.counters()).await? {
                     return Ok(None);
                 }
