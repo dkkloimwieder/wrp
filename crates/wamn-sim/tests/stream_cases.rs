@@ -218,3 +218,29 @@ async fn admission_reports_the_work_once_even_above_database_range(pool: PgPool)
     assert_eq!(fault.message, "is 4016000000. The limit is 200800000.");
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn direct_failure_waits_for_case(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?;
+    let started = start_run(&pool, settings(1, &["base"]).into()).await?;
+    let id = started.run_id();
+    let mut writer = pool.begin().await?;
+    sqlx::query("INSERT INTO sim_case VALUES($1,1,1,'failed','message','[]')")
+        .bind(id)
+        .execute(&mut *writer)
+        .await?;
+    let fail = sqlx::query(
+        "UPDATE sim_run SET status='failed',completed_at=now(),error_message='failed' WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&pool);
+    tokio::pin!(fail);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), &mut fail)
+            .await
+            .is_err()
+    );
+    writer.commit().await?;
+    fail.await?;
+    empty(&pool, id).await
+}

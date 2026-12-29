@@ -56,3 +56,15 @@ $$;
 CREATE TRIGGER clean_sim_results AFTER UPDATE OF status ON sim_run
     FOR EACH ROW WHEN (OLD.status = 'running' AND NEW.status IN ('failed', 'canceled'))
     EXECUTE FUNCTION clean_sim_results();
+
+-- A direct status change must also wait for case writers before cleanup.
+CREATE FUNCTION lock_sim_end() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM id FROM sim_run WHERE id = OLD.id FOR UPDATE;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER lock_sim_end BEFORE UPDATE OF status ON sim_run
+    FOR EACH ROW WHEN (OLD.status = 'running' AND NEW.status <> OLD.status)
+    EXECUTE FUNCTION lock_sim_end();
