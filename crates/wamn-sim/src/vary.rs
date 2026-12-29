@@ -343,6 +343,7 @@ impl Origins {
 /// The entries of one list of the settings.
 struct List<T> {
     entries: Vec<T>,
+    pending: Vec<Vec<(usize, usize)>>,
     /// The fields of the first entry that each copy starts with.
     first: Map<String, Value>,
     /// Adds the values of a copy that depend on its other values.
@@ -363,12 +364,31 @@ impl<T: Serialize + DeserializeOwned + Eq + std::hash::Hash> List<T> {
         let first = entries.first().map(object).transpose()?;
         let names = entries.iter().map(|entry| name(entry).to_owned());
         let names = names.collect();
-        let known = entries.iter().map(|entry| nameless(&object(entry)?));
+        // Neither list can vary. Only written policies with the same lists
+        // can match a generated policy. Keep them out of every comparison key.
+        let compact = |fields: &mut Map<String, Value>| {
+            let hours = fields.remove("extra_hours");
+            let items = fields
+                .get_mut("item_settings")
+                .and_then(Value::as_object_mut)
+                .and_then(|items| items.remove("items"));
+            (hours, items)
+        };
+        let mut first = first.unwrap_or_default();
+        let fixed = compact(&mut first);
+        let mut known = HashSet::new();
+        for entry in &entries {
+            let mut fields = object(entry)?;
+            if compact(&mut fields) == fixed {
+                known.insert(nameless(&fields)?);
+            }
+        }
         Ok(Self {
-            known: known.collect::<Result<_, _>>()?,
+            known,
+            pending: Vec::new(),
             names,
             entries,
-            first: first.unwrap_or_default(),
+            first,
             fill,
             origins: BTreeMap::new(),
             left_out: 0,
@@ -463,35 +483,60 @@ impl<T: Serialize + DeserializeOwned + Eq + std::hash::Hash> List<T> {
         Ok(count)
     }
 
-    /// Adds a copy of the first entry with these values, or leaves out an equal one.
+    /// Counts distinct choices before making any complete copies.
     fn add(&mut self, vary: &[Vary], values: &[(usize, usize)]) -> Result<(), Error> {
         if self.entries.is_empty() {
             return Ok(());
         }
         let mut fields = self.first.clone();
-        let mut texts = Vec::new();
-        let mut paths = Vec::new();
-        for (entry, value) in values {
-            let row = &vary[*entry];
-            let path = format!("vary[{entry}]");
-            let setting = setting(row, *entry)?;
-            let chosen = &row.values[*value];
-            change(&mut fields, row, setting, chosen);
-            texts.push(describe(setting, row.group, chosen));
-            paths.push((row.setting.clone(), format!("{path}.values[{value}]")));
+        for &(index, value) in values {
+            let row = &vary[index];
+            change(&mut fields, row, setting(row, index)?, &row.values[value]);
         }
         (self.fill)(&mut fields);
-        let same = nameless(&fields)?;
-        if !self.known.insert(same) {
+        if self.known.insert(nameless(&fields)?) {
+            self.pending.push(values.to_vec());
+        } else {
             self.left_out += 1;
+        }
+        Ok(())
+    }
+
+    fn count(&self) -> usize {
+        self.entries.len() + self.pending.len()
+    }
+
+    fn build(&mut self, vary: &[Vary]) -> Result<(), Error> {
+        self.known.clear();
+        if self.pending.is_empty() {
             return Ok(());
         }
-        let name = unique_name(texts.join("; "), &mut self.names);
-        fields.insert("name".to_owned(), json!(name));
-        let values = paths;
-        self.origins
-            .insert(self.entries.len(), Origin { name, values });
-        self.entries.push(entry(fields)?);
+        let mut first = object(&self.entries[0])?;
+        if !self.first.contains_key(RELEASE_DAYS) {
+            first.remove(RELEASE_DAYS);
+        }
+        for choices in self.pending.drain(..) {
+            let mut fields = first.clone();
+            let mut texts = Vec::new();
+            let mut values = Vec::new();
+            for (index, value) in choices {
+                let row = &vary[index];
+                let field = setting(row, index)?;
+                let chosen = &row.values[value];
+                change(&mut fields, row, field, chosen);
+                texts.push(describe(field, row.group, chosen));
+                values.push((
+                    row.setting.clone(),
+                    format!("vary[{index}].values[{value}]"),
+                ));
+            }
+            (self.fill)(&mut fields);
+            let name = unique_name(texts.join("; "), &mut self.names);
+            fields.insert("name".to_owned(), json!(name));
+            self.origins
+                .insert(self.entries.len(), Origin { name, values });
+            self.entries.push(entry(fields)?);
+        }
         Ok(())
     }
 }
@@ -726,10 +771,12 @@ pub(crate) fn expand(
             }
         }
     }
-    let count = (policies.entries.len(), conditions.entries.len());
+    let count = (policies.count(), conditions.count());
     if let Some(fault) = too_many_cases(count.0, count.1, events, "vary") {
         return Err(error::invalid_settings(vec![fault]));
     }
+    policies.build(vary)?;
+    conditions.build(vary)?;
     let warnings = release_warnings(&policies);
     // The made policies come after the written ones, in the order of their positions.
     from_default.extend(policies.origins.values().map(|origin| {
@@ -995,4 +1042,17 @@ mod tests {
         let own = SettingFault::new("policies[0].name", "must not be empty");
         assert_eq!(expanded.origins.rename(own.clone()), own);
     }
+}
+
+#[test]
+fn counting_values_defers_policy_copies() {
+    let mut list = List::new(vec![Policy::new("base")], |p| &p.name, fill_release_days).unwrap();
+    let vary = [Vary {
+        place: Place::Policy,
+        setting: "replan_days".into(),
+        group: None,
+        values: vec![json!(3)],
+    }];
+    list.add(&vary, &[(0, 0)]).unwrap();
+    assert_eq!(list.entries.len(), 1);
 }
