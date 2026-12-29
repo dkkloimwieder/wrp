@@ -1278,7 +1278,7 @@ async fn each_combination_of_the_event_variants_is_a_condition(pool: PgPool) -> 
 async fn a_run_with_too_many_daily_values_cannot_start(pool: PgPool) -> TestResult {
     let f = Factory::new(&pool, "UTC").await?;
     f.demand().await?;
-    let mut settings = document(90);
+    let mut settings = document(572);
     let policies =
         (1..=50).map(|n| json!({"name": n.to_string(), "display_horizon_days": DISPLAY}));
     settings["policies"] = policies.collect();
@@ -1292,10 +1292,9 @@ async fn a_run_with_too_many_daily_values_cannot_start(pool: PgPool) -> TestResu
         .fetch_one(&pool)
         .await?;
     let message = format!(
-        "gives ({places} items at sites + {centers} work centers) * 90 days * 50 cases * 1000 \
-         trials = {} daily values. The limit is 40000000. Reduce the trials, the days, the \
-         policies or the conditions.",
-        (places + centers) * 4_500_000
+        "gives ({places} items at sites + {centers} work centers) * 572 days * 5 cases * 1000 \
+         trials = 40040000 daily values. The limit is 40000000. The case count includes only \
+         cases in memory together. Reduce the threads, trials or days."
     );
     let answer = check_settings(&pool, &settings).await?;
     assert!(!answer.can_start);
@@ -1316,6 +1315,7 @@ async fn a_run_with_too_many_daily_values_cannot_start(pool: PgPool) -> TestResu
         format!("invalid simulation settings: trials {message}")
     );
 
+    settings["days"] = json!(90);
     settings["trials"] = json!(10);
     let answer = check_settings(&pool, &settings).await?;
     assert_eq!(errors(&answer), Vec::<String>::new());
