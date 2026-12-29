@@ -13,6 +13,7 @@ use mrp_core::ExtKey;
 use rust_decimal::Decimal;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
+use sim_core::charts::{MAX_DAILY_VALUES, MAX_DAY_VALUES, MAX_LINE_VALUES, MAX_SITE_VALUES};
 use sim_core::result::{TrialValues, WorkCenterHours, round_stored, work_center_hours};
 use sqlx::{PgConnection, Postgres, QueryBuilder};
 use uuid::Uuid;
@@ -474,12 +475,115 @@ pub(super) struct Prepared {
     pub(super) every: Vec<Case>,
 }
 
+/// Which results stay in memory across cases.
+#[derive(Clone, Copy)]
+pub(super) enum Retained {
+    Page,
+    AutomaticLimits,
+    FixedLimits,
+}
+
+/// Count before reading labels or values. A page needs all its groups for sorting.
+/// Automatic classes need even the policies and trials hidden by the request.
+/// Count each source separately so any run within the former whole-run limits fits.
+async fn check_values(
+    db: &mut PgConnection,
+    run: Uuid,
+    plan: &Plan,
+    every: &[Case],
+    place: Place,
+    retained: Retained,
+) -> Result<(), Error> {
+    let (cases, trials) = match retained {
+        Retained::AutomaticLimits => (every, plan.all_trials),
+        // Comparisons already stop at MAX_ROWS and fixed classes keep only group counts.
+        Retained::Page if plan.query.base.is_none() => (plan.cases.as_slice(), plan.trials.len()),
+        _ => return Ok(()),
+    };
+    if cases.is_empty() || trials == 0 {
+        return Ok(());
+    }
+    let filters = &plan.query.filters;
+    let (table, date, factor, limit) = match place {
+        // Trials alone are bounded by the case and trial limits.
+        Place::Trials => return Ok(()),
+        Place::Days => ("sim_daily", Some("day"), trials, MAX_DAY_VALUES),
+        Place::Sites => ("sim_site_daily", Some("day"), trials, MAX_SITE_VALUES),
+        Place::Lines => (
+            "sim_line_result",
+            Some("need_date"),
+            trials,
+            MAX_LINE_VALUES,
+        ),
+        Place::Vendors => ("sim_vendor_result", None, trials, MAX_DAILY_VALUES),
+        Place::Supply => ("sim_item_cost", None, 1, MAX_DAILY_VALUES),
+        Place::ItemWeeks => ("sim_item_stock", None, trials, MAX_DAILY_VALUES),
+        Place::Centers => {
+            // All trials have the same list.
+            let count: Option<i32> = sqlx::query_scalar(
+                "SELECT jsonb_array_length(work_centers) FROM sim_result WHERE sim_run_id = $1 LIMIT 1"
+            ).bind(run).fetch_optional(db).await?;
+            let mut centers = usize::try_from(count.unwrap_or_default()).unwrap_or_default();
+            if let Some(ids) = filters.ids.get(&Dimension::WorkCenter) {
+                centers = centers.min(ids.len());
+            }
+            return check_count(
+                cases.len().saturating_mul(centers),
+                trials,
+                MAX_DAILY_VALUES,
+            );
+        }
+        Place::Items | Place::CenterDays => {
+            // Daily pages have their own exact count in check_daily_rows.
+            if matches!(retained, Retained::Page) {
+                return Ok(());
+            }
+            let daily = if place == Place::Items {
+                ITEM_DAYS
+            } else {
+                CENTER_DAYS
+            };
+            let Some(cut) = Cut::read(db, run, daily, filters).await? else {
+                return Ok(());
+            };
+            (
+                daily.table,
+                None,
+                trials.saturating_mul(cut.dates.len()),
+                MAX_DAILY_VALUES,
+            )
+        }
+    };
+    let mut sql = select("count(*)", table, date, run, None, filters);
+    for (column, ids) in [
+        ("policy_number", numbers(cases, |c| c.policy)),
+        ("condition_number", numbers(cases, |c| c.condition)),
+    ] {
+        sql.push(format!(" AND {column} = ANY("))
+            .push_bind(ids)
+            .push(")");
+    }
+    let count: i64 = sql.build_query_scalar().fetch_one(db).await?;
+    check_count(usize::try_from(count).unwrap_or(usize::MAX), factor, limit)
+}
+
+fn check_count(rows: usize, factor: usize, limit: usize) -> Result<(), Error> {
+    let values = rows.saturating_mul(factor);
+    if values > limit {
+        return Err(too_many_rows(format!(
+            "The calculation needs {values} source values. The limit is {limit}. Select fewer records or dates."
+        )));
+    }
+    Ok(())
+}
+
 /// Chooses the cases, the tables and the records of a request.
 pub(super) async fn prepare(
     db: &mut PgConnection,
     run: &RunRecord,
     tables: Recorded,
     query: Query,
+    retained: Retained,
 ) -> Result<Prepared, Error> {
     let filters = query.filters.used();
     let used = query.by.iter().chain(filters.iter().map(|(_, row, _)| row));
@@ -557,6 +661,9 @@ pub(super) async fn prepare(
         })
         .collect();
 
+    for place in places.keys() {
+        check_values(db, run.id, &plan, &every, *place, retained).await?;
+    }
     // A record of the base can be absent in all shown cases.
     let bases: Vec<_> = bases
         .into_iter()
@@ -595,7 +702,7 @@ pub(super) async fn answer(
         places,
         bases,
         ..
-    } = prepare(db, run, tables, query).await?;
+    } = prepare(db, run, tables, query, Retained::Page).await?;
     let plan = Arc::new(plan);
 
     let mut tables = Vec::with_capacity(places.len());

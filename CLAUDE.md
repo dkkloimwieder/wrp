@@ -143,6 +143,7 @@ The repository separates planning, database access, and migrations.
   Each run stores the stock of every item and the hours of every work center for every counted day. `sim_item_daily` has units * seconds and `sim_center_daily` has seconds, so a reader calculates each average and each percent from sums. Do not store a week, a total or a percent.
   `MAX_DAILY_VALUES` there is the only limit of these values. A run above it cannot start.
   For all chart limits, count at most the worker threads plus two cases in the queue and one in the writer. The library function `run` keeps and counts every case.
+  Before sorting ordinary metrics or choosing distribution limits, check source counts with the limits from `charts.rs`. Automatic limits include hidden cases and trials.
   Check a complete report against the metric limit of 500,000 trial rows before loading it.
   `standard_run_s` of an `OperationRun` is its run time before the random factor. Keep it equal to `run_s` without the event, because then the efficiency must be exactly 100.
   `crates/wamn-sim/src/metric.rs` is the registry of the metrics. A new metric is one entry there. Do not add an endpoint for a chart. Rebuild `docs/openapi.json` after a change.

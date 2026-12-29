@@ -31,15 +31,15 @@ use crate::{SimError, error};
 /// Most rows of [Charts::days].
 const MAX_DAY_ROWS: usize = 50_000;
 /// Most days of cases in memory and trials.
-const MAX_DAY_VALUES: usize = 400_000;
+pub const MAX_DAY_VALUES: usize = 400_000;
 /// Most rows of [Charts::site_days].
 const MAX_SITE_ROWS: usize = 25_000;
 /// Most days of cases in memory, sites and trials.
-const MAX_SITE_VALUES: usize = 300_000;
+pub const MAX_SITE_VALUES: usize = 300_000;
 /// Most rows of [Charts::lines].
 const MAX_LINE_ROWS: usize = 100_000;
 /// Most results of a sales line in cases in memory and trials.
-const MAX_LINE_VALUES: usize = 4_000_000;
+pub const MAX_LINE_VALUES: usize = 4_000_000;
 /// Most values of [Charts::item_stock] and [Charts::centers] together.
 ///
 /// This is (items at sites + work centers) * days * cases * trials. A value of an item needs

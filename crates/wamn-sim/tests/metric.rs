@@ -1629,3 +1629,41 @@ async fn a_policy_that_is_always_on_time_is_the_best_one(pool: PgPool) -> TestRe
     change(&pool, "sim_result", none).await?;
     check("3", [largest(2, Some("0")), largest(1, None)]).await
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn metric_pages_check_chart_sizes_before_reading_values(pool: PgPool) -> TestResult {
+    let run = store(&pool, true).await?.run;
+    add_work_centers(&pool, run).await?;
+    let requests = [
+        ("stock_value", "day", 400_000),
+        ("job_cost_difference", "site", 300_000),
+        ("vendor_orders", "vendor", 40_000_000),
+        ("setup_hours", "work_center", 40_000_000),
+    ]
+    .map(|(metric, by, limit)| (first(request(metric, by, "mean")), limit));
+    for (query, _) in &requests {
+        assert!(read_metrics(&pool, run, query).await?.total > 0);
+    }
+    // Simulate larger counts with the same small tables. The center entries cannot decode.
+    sqlx::raw_sql("ALTER TABLE sim_run DISABLE TRIGGER USER;
+        UPDATE sim_run SET trials_total = 2000;
+        ALTER TABLE sim_result DISABLE TRIGGER USER;
+        UPDATE sim_result SET work_centers = to_jsonb(array_fill(1,ARRAY[40001]));
+        ALTER TABLE sim_daily RENAME TO original_days;
+        CREATE VIEW sim_daily AS SELECT d.* FROM original_days d CROSS JOIN generate_series(1,134);
+        ALTER TABLE sim_site_daily RENAME TO original_sites;
+        CREATE VIEW sim_site_daily AS SELECT s.* FROM original_sites s CROSS JOIN generate_series(1,51);
+        ALTER TABLE sim_vendor_result RENAME TO original_vendors;
+        CREATE VIEW sim_vendor_result AS SELECT v.* FROM original_vendors v CROSS JOIN generate_series(1,40001)")
+        .execute(&pool).await?;
+    for (query, limit) in requests {
+        let errors = faults(&pool, run, &query).await?;
+        assert_eq!(errors[0]["code"], "too_many_rows");
+        assert!(
+            errors[0]["message"]
+                .to_string()
+                .contains(&format!("limit is {limit}."))
+        );
+    }
+    Ok(())
+}

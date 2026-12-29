@@ -1159,6 +1159,8 @@ A request can name a base: another policy, another condition or both. Each row t
 - If all due lines of a trial shipped on time, the trial has no average of the days late. In a difference it counts as 0 days, because otherwise the best trials disappear.
 - If no line shipped late and a line did not ship, nobody knows the days late. The trial then has no difference, because 0 days make the worst trial look like the best one. The days past the need date also contain the open lines, so use them for this comparison.
 - If the base has no results, the rows keep their values and have no difference. The answer names the base.
+- Before sorting ordinary metric pages without a base, the service counts the selected source values in each table. The limits are 400,000 for days, 300,000 for site days, 4,000,000 for sales lines and 40,000,000 for vendors, work centers without dates, item costs and old weekly stock. Count each selected trial, except that item costs already combine all trials. Daily item and work center pages keep the row limit below.
+- Automatic distribution classes use the same source limits and allow 40,000,000 daily item or work center values. Count all successful cases and trials, including hidden ones. Fixed classes and limits supplied by the caller need no such count. Above a source limit the error is `too_many_rows`. A smaller page still needs the same calculation.
 - An answer with a base has at most 500,000 rows on all pages, because the service keeps all of them in memory.
   The same limit applies without a base to the daily values of items and work centers. The service counts these rows before it reads them. A larger request gets the error `too_many_rows`.
 - The costs of the supplied units have only a difference of the statistics.
