@@ -505,3 +505,171 @@ fn step_27_combined_sales_with_and_without_capacity() {
         check_empty(&run, &nodes);
     }
 }
+
+#[test]
+fn step_28_sale_before_remaining_forecast() {
+    let (mut b, [bike, _, frame, _]) = bike_builder();
+    b.catalog.forecast(&bike, 8, 10);
+    let plant = b.build(Opening {
+        sales: vec![sale("1", &bike, 4, 10)],
+        stock: vec![(bike.clone(), units(4))],
+        ..Opening::default()
+    });
+    let mut events = losing(&[], &Events::default());
+    events.late_purchase = Some((format!("number {}", frame.item_id.0), 2));
+    let run = plant.run(&Options {
+        days: 14,
+        replan_days: 14,
+        supply_links: sched_core::shared::SupplyLinks::Fixed,
+        events: Some(&events),
+        ..Options::default()
+    });
+    assert_eq!(run.shipped(0), Some(hour(10, 0)));
+    assert_eq!(made(&run, &bike), [4, 4, 0].map(units));
+    assert!(
+        run.plan_of(0)
+            .plan
+            .pegs
+            .iter()
+            .any(|peg| peg.need == NeedKey::Sale(SaleId(0), 0)
+                && peg.supply == sim_core::ids::PegSupply::Stock
+                && peg.quantity == units(4))
+    );
+    shifts(&run, &bike, &[(11, 8, 16)]);
+}
+
+#[test]
+fn step_29_early_job_leaves_wheels_for_the_earlier_slot() {
+    let (b, [bike, wheel, frame, spoke]) = bike_builder();
+    let plant = b.build(Opening {
+        sales: vec![sale("1", &bike, 2, 1), sale("2", &bike, 1, 2)],
+        stock: vec![
+            (wheel.clone(), units(2)),
+            (frame, units(3)),
+            (spoke, units(12)),
+        ],
+        ..Opening::default()
+    });
+    let mut events = losing(&[], &Events::default());
+    events.station_failure = Some((
+        sched_core::ExtKey("press".into()),
+        sched_core::TimeInterval {
+            start_at: hour(0, 8),
+            end_at: hour(0, 10),
+        },
+    ));
+    let run = plant.run(&Options {
+        days: 3,
+        replan_days: 3,
+        max_days_early: 1,
+        events: Some(&events),
+        ..Options::default()
+    });
+    shifts(&run, &wheel, &[(0, 10, 12), (0, 12, 14)]);
+    shifts(&run, &bike, &[(0, 12, 16), (1, 8, 10)]);
+    assert_eq!(run.shipped(0), Some(hour(1, 0)));
+    assert_eq!(run.shipped(1), Some(hour(2, 0)));
+}
+
+#[test]
+fn step_32_bikes_and_trikes_share_wheels_after_one_loss() {
+    let (mut b, nodes) = bike_builder();
+    let [bike, wheel, frame, spoke] = &nodes;
+    let trike = b.item("trike");
+    b.make(
+        &trike,
+        1,
+        work("bench", 2),
+        &[(wheel, units(3), 0), (frame, units(1), 0)],
+    );
+    let mut plant = b.build(Opening {
+        sales: vec![sale("1", bike, 2, 10), sale("2", &trike, 2, 11)],
+        ..Opening::default()
+    });
+    for node in nodes.iter().chain([&trike]) {
+        plant.make_whole(&node.item_id);
+    }
+    let events = losing(&[(wheel, 1, 0, 1)], &Events::default());
+    let run = run(&plant, 16, Some(&events));
+    let log = &run.log;
+    assert_eq!(log.created.len(), 5);
+    assert_eq!(log.finished.len(), 5);
+    assert_eq!(log.placed.len(), 5);
+    assert!(log.ordered.is_empty() && run.world.transfers().is_empty());
+    assert!(run.world.lots().is_empty());
+    assert!(run.world.ordered().is_empty());
+    let wheels: Vec<_> = log
+        .finished
+        .iter()
+        .filter(|r| *r.2.node == *wheel)
+        .map(|r| [r.2.start_qty, r.3, r.2.scrapped()])
+        .collect();
+    assert_eq!(
+        wheels,
+        [[4, 3, 1], [1, 1, 0], [6, 6, 0]].map(|row| row.map(units))
+    );
+    assert_eq!(made(&run, wheel), [11, 10, 1].map(units));
+    shifts(&run, wheel, &[(8, 8, 12), (9, 8, 9), (11, 8, 14)]);
+    shifts(&run, bike, &[(9, 9, 13)]);
+    shifts(&run, &trike, &[(11, 14, 16), (12, 8, 10)]);
+    for node in [bike, &trike] {
+        assert_eq!(made(&run, node), [2, 2, 0].map(units));
+    }
+    assert_eq!(run.shipped(0), Some(hour(10, 0)));
+    assert_eq!(run.shipped(1), Some(hour(12, 10)));
+    let spokes: Vec<_> = log
+        .arrived
+        .iter()
+        .filter(|r| r.3 == *spoke)
+        .map(|r| (r.2, r.4))
+        .collect();
+    assert_eq!(
+        spokes,
+        [
+            (hour(8, 0), units(12)),
+            (hour(9, 0), units(18)),
+            (hour(11, 0), units(3))
+        ]
+    );
+    assert_eq!(
+        [bought(&run, spoke), bought(&run, frame)],
+        [33, 4].map(units)
+    );
+    check_empty(&run, &nodes);
+    let stock = run.world.stock().balance(&trike);
+    assert_eq!(stock.usable() + stock.processing(), units(0));
+}
+
+#[test]
+fn step_29_retry_at_slot_without_a_stock_event() {
+    let (b, [bike, wheel, frame, spoke]) = bike_builder();
+    let plant = b.build(Opening {
+        sales: vec![sale("1", &bike, 2, 1), sale("2", &bike, 1, 2)],
+        stock: vec![(wheel, units(2)), (frame, units(3)), (spoke, units(12))],
+        ..Opening::default()
+    });
+    let mut events = losing(&[], &Events::default());
+    events.station_failure = Some((
+        sched_core::ExtKey("press".into()),
+        sched_core::TimeInterval {
+            start_at: hour(0, 8),
+            end_at: hour(1, 8),
+        },
+    ));
+    let run = plant.run(&Options {
+        days: 3,
+        replan_days: 3,
+        max_days_early: 1,
+        events: Some(&events),
+        ..Options::default()
+    });
+    let bench: Vec<_> = run.schedules[0]
+        .schedule
+        .operations
+        .iter()
+        .filter(|o| o.station.as_ref().is_some_and(|s| s.0 == "bench"))
+        .map(|o| o.start_at)
+        .collect();
+    assert_eq!(bench, [hour(0, 10), hour(0, 14)]);
+    assert_eq!(run.work(&bike)[0], (0, hour(0, 14), hour(0, 16)));
+}

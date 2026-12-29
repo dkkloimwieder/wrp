@@ -109,6 +109,7 @@ into UTC [start_at, end_at) intervals      SchedError>
 
    * **Material scope.** `ExtractOptions.material_scope` applies to the whole run. The default is `operation`.
      Each operation waits for its predecessors and its own parts when material checks are on.
+     With either supply mode, warn when a part names an unknown or inactive operation and goes to the first step. A finished operation needs no warning.
      With `order`, the first operation also waits for every later operation's parts.
      This rule applies before and after release to planned orders, firm planned orders and work orders.
      It works with any valid `max_days_early`. The value `order` requires `material_mode = 'on'`.
@@ -389,7 +390,7 @@ pub enum MaterialConstraintMode { Off, On }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PriorityPolicy {
     DueDate,
-    PriorityDueDate,
+    PriorityDueDate, // Stored schedules only.
     CriticalRatio,
     LatestStart,
     SetupAwareDueDate { lookahead_s: u64 },
@@ -858,7 +859,7 @@ Canonical output ordering:
 
      * `DueDate`: `order.due_at`.
 
-     * `PriorityDueDate`: `order.priority`, then `order.due_at`.
+     * `PriorityDueDate` in old schedules used `order.priority`, then `order.due_at`.
 
      * `CriticalRatio`: `order.due_at` divided by the work left. The work left is the setup plus run seconds of this op and of all later ops of the same order. A `Group` primary uses its first member by `durable_key` for this sum. The sum stops at `u64::MAX`. The ratio is computed once before the first pick. Two ratios are compared by exact `i128` cross-multiplication.
 
@@ -971,7 +972,7 @@ A snapshot without transfers gives the same result as before transfers existed.
 
 > **Base Schema Note:** Targets `wamn_schema_v0_101.md` + `0002_wamn_mrp.sql`. On `mrp-poc`, Milestone 3 adds a stand-in migration for `employee`, `equipment`, `production_execution`, and `production_execution_operation`. Closed engine enums use `text CHECK`. Restrictive foreign keys and a `BEFORE UPDATE` transition trigger on `sched_run` protect the results. Output guards run once per insert statement and once per row on updates and deletes. The extractor rounds `run_rate` down to 6 decimal places (§3.2).
 
-`sched_run.priority_policy` and `--priority-policy` use `due_date`, `priority_due_date`, `critical_ratio`, `latest_start` and `setup_aware_due_date`. The command and the API default to `due_date`. Only `setup_aware_due_date` accepts and requires `--lookahead-s`.
+Stored schedules can still show `priority_due_date`. New schedules and `--priority-policy` accept `due_date`, `critical_ratio`, `latest_start` and `setup_aware_due_date`. The command and the API default to `due_date`. Only `setup_aware_due_date` accepts and requires `--lookahead-s`.
 
 Migration 0001 creates the following four tables as core data.
 Work centers can share calendars. A work center is open when any of its active calendars is open.
@@ -1491,7 +1492,7 @@ CREATE INDEX sched_exception_message_transfer_idx
 | ----- | ----- | ----- |
 | Pre-expanded UTC intervals, single-round durations, unified precedence DAG (`WallSeconds` + `WorkingDays` forward & inverse), `PastDueStart`, `PredecessorUnscheduled`, `setup_interruptible` (`true`/`false`), `run_interruptible` (`true`/`false`), `MaterialConstraintMode::{Off, On}` | Infinite | **Milestone 1** |
 | `CapacityMode::Infinite` (Forward & Two-Pass Backward CRP, `latest_finish_at`, `late_s`, `Specific` & `Group` load buckets with empty capabilities, `verify_schedule` Infinite checks) | Infinite | **Milestone 1** |
-| `CapacityMode::Finite` (Forward, 1 primary requirement/op: `Specific`, or `Group` with `required_capabilities.is_empty()`, calendar-gap-only splitting, `DueDate` / `PriorityDueDate` / `CriticalRatio` / `LatestStart`, `MaterialConstraintMode::{Off, On}` in Finite, baseline root-cause attribution, `verify_schedule` Finite checks) | Infinite & Finite | **Milestone 2** |
+| `CapacityMode::Finite` (Forward, 1 primary requirement/op: `Specific`, or `Group` with `required_capabilities.is_empty()`, calendar-gap-only splitting, `DueDate` / `CriticalRatio` / `LatestStart`, `MaterialConstraintMode::{Off, On}` in Finite, baseline root-cause attribution, `verify_schedule` Finite checks) | Infinite & Finite | **Milestone 2** |
 | PostgreSQL persistence, PG `AT TIME ZONE` shift/DST extractor | Infinite & Finite | **Milestone 3** |
 | `SetupMatrix` (`SetupFrom::{Family, NoPriorSetup, Any}`), `initial_setup_families`, `SetupAwareDueDate` | Finite | **Milestone 4** |
 | Secondary requirements (`reqs.len() > 1`, `SetupOnly` / `RunOnly` / `SetupAndRun`), `Capability` + `ResourceCapabilityWindow`s (`!required_capabilities.is_empty()`), `AnyQualifiedPerSegment` | Infinite & Finite | **Milestone 5** |

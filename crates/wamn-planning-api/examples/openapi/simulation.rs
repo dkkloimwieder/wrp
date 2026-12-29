@@ -186,8 +186,8 @@ fn item_settings() -> Value {
 }
 
 /// The settings of a policy by their path, as the changes of a policy have them.
-fn policy_paths() -> Value {
-    let mut paths = policy();
+fn policy_paths(stored: bool) -> Value {
+    let mut paths = policy(stored);
     if let Some(fields) = paths.as_object_mut() {
         fields.remove("item_settings");
         if let Value::Object(items) = item_settings() {
@@ -212,7 +212,11 @@ fn extra_hours() -> Value {
     list
 }
 
-fn policy() -> Value {
+fn policy(stored: bool) -> Value {
+    let mut rules = vec!["due_date", "critical_ratio", "latest_start"];
+    if stored {
+        rules.insert(1, "priority_due_date");
+    }
     let system = "Omit or send null for the system setting.";
     json!({
         "replan_days":whole(1, i32::MAX.into(), "Calendar days from one MRP run to the next. Default 1."),
@@ -231,7 +235,7 @@ fn policy() -> Value {
         "max_days_early":whole(-1, i32::MAX.into(), "Calendar days that an order may start before the MRP release date. -1 removes the limit. Default 0."),
         "material_scope":nullable(json!({"type":"string","enum":["operation","order"],"description":"Default operation."})),
         "supply_links":json!({"type":"string","enum":["shared","fixed"],"default":"shared"}),
-        "priority_policy":nullable(json!({"type":"string","enum":["due_date","priority_due_date","critical_ratio","latest_start"],"description":format!("Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default {}.", DEFAULT_PRIORITY_RULE.name())})),
+        "priority_policy":nullable(json!({"type":"string","enum":rules,"description":format!("Which work gets its place first. latest_start: due date minus the remaining work, counted in the normal opening hours. Default {}.", DEFAULT_PRIORITY_RULE.name())})),
         "forecast_scenario":nullable(json!({"type":"string","description":"Default baseline. Every other scenario needs at least one forecast row."})),
         "item_settings":with_note(nullable(object(item_settings(), &[])), "Changes of the stored item settings that only the planner of this policy sees."),
         "vendor_choice":nullable(json!({"type":"string","enum":["stored","cheapest","fastest","most_reliable"],"description":"Which purchase source of an item and site MRP prefers. stored: the lowest priority. cheapest: the lowest price. fastest: the shortest lead time. most_reliable: the fewest days late on average. A source without a value comes last. The estimated cost keeps the stored priority. Default stored."})),
@@ -274,8 +278,8 @@ fn generator(place: Place, text: &str) -> Value {
 const GENERATED_ORDERS: &str = "Values of the generated orders. Possible only with orders_from generated. Each omitted field has the value of start_preset. The orders have either a load (load_percent) or the smallest and the largest quantity of a line (min_qty and max_qty).";
 const GENERATED_STOCK: &str = "Values of the generated opening stock. Possible only with stock_from generated. Each omitted field has the value of start_preset.";
 
-fn settings() -> Value {
-    let mut named = policy();
+fn settings(stored: bool) -> Value {
+    let mut named = policy(stored);
     named["name"] = json!({"type":"string","minLength":1,"maxLength":200,"description":"Different for each policy."});
     let mut policies = array(object(named, &["name"]));
     policies["minItems"] = json!(1);
@@ -344,7 +348,7 @@ fn settings() -> Value {
 
 /// The settings in the detail of a run. A start does not accept the fields that it adds.
 fn stored_settings() -> Value {
-    let mut settings = settings();
+    let mut settings = settings(true);
     let number = json!({"type":"string","description":"Decimal string."});
     let range = complete(json!({"low":number,"likely":number,"high":number}));
     let late = nullable(complete(json!({"percent":number,"days":range})));
@@ -498,7 +502,7 @@ fn schemas(schemas: &mut Value) {
         })),
         "Each trial is compared with the same trial of the first policy. better, equal and worse are numbers of trials. A difference is the value of this policy minus the value of the first policy. More lines on time are better. For all other values, less is better.",
     );
-    schemas["SimulationSettings"] = settings();
+    schemas["SimulationSettings"] = settings(false);
     schemas["SimulationStoredSettings"] = stored_settings();
     let field = |text: &str| json!({"type":"string","description":text});
     let codes: Vec<_> = FaultCode::ALL
@@ -638,8 +642,8 @@ fn detail() -> Value {
     let policy = complete(json!({
         "number":{"type":"integer","minimum":1},
         "name":{"type":"string"},
-        "settings":with_note(object(policy(), &[]), "The values that the run used."),
-        "changes":with_note(object(policy_paths(), &[]), "Only the settings that differ from the first policy. A key is the path of the setting."),
+        "settings":with_note(object(policy(true), &[]), "The values that the run used."),
+        "changes":with_note(object(policy_paths(true), &[]), "Only the settings that differ from the first policy. A key is the path of the setting."),
         "from_default":from_default(),
         "results":with_note(array(result), "One entry for each condition of a completed run. Otherwise empty.")
     }));
@@ -818,12 +822,12 @@ fn check() -> Value {
     );
     let entry = |changes: Value| json!({"number":{"type":"integer","minimum":1},"name":{"type":"string"},"changes":changes});
     let mut policy = entry(with_note(
-        object(policy_paths(), &[]),
+        object(policy_paths(false), &[]),
         "Only the settings that differ from the first policy.",
     ));
     policy["from_default"] = from_default();
     policy["settings"] = with_note(
-        object(self::policy(), &[]),
+        object(self::policy(false), &[]),
         "The values that the run would use.",
     );
     let policy = complete(policy);

@@ -118,7 +118,6 @@ fn each_priority_rule_of_the_list_is_read_and_only_new_input_gets_the_default() 
         .collect();
     let expected = [
         PriorityPolicy::DueDate,
-        PriorityPolicy::PriorityDueDate,
         PriorityPolicy::CriticalRatio,
         PriorityPolicy::LatestStart,
     ];

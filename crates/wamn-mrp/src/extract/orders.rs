@@ -19,6 +19,7 @@ struct ScheduleRow {
     vendor_id: Option<Uuid>,
     vendor_calendar_id: Option<Uuid>,
     order_key: String,
+    item_number: String,
     line_number: i32,
     release_number: Option<i32>,
     line_id: Uuid,
@@ -155,7 +156,7 @@ pub(super) async fn load(
          )
          SELECT coalesce(f.mrp_start_date, f.release_date) AS mrp_start,
                 coalesce(f.mrp_due_date, f.available_date) AS mrp_due,
-                l.purchase, l.order_key, l.line_number, r.release_number, l.line_id, l.item_id, l.site_location_id, l.demand_pool_id,
+                i.number AS item_number, l.purchase, l.order_key, l.line_number, r.release_number, l.line_id, l.item_id, l.site_location_id, l.demand_pool_id,
                 l.vendor_id, l.vendor_calendar_id, u.conversion_rate, l.cumulative,
                 a.line_id IS NOT NULL AS line_eligible, b.release_id IS NOT NULL AS release_eligible,
                 CASE WHEN l.ordered_quantity IS NOT NULL
@@ -265,6 +266,13 @@ fn reconcile(
             };
             index.entry(line.line_id).or_default().push(id);
         }
+    }
+    if !line.purchase && line.line_date.is_none() && residual.is_some_and(|qty| qty > Decimal::ZERO)
+    {
+        warnings.push(format!(
+            "Sales order {}, line {} for item {} has no date. MRP plans it for today.",
+            line.order_key, line.line_number, line.item_number
+        ));
     }
     // The residual line owns only receipts that no release absorbed.
     let fulfilled = if line.purchase || line.line_eligible {

@@ -1257,3 +1257,24 @@ async fn expired_firm_make_needs_no_current_shift_calendar(pool: PgPool) -> Test
     assert_eq!(result.planned_orders[0].node, node(&f, gear));
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn step_30_undated_sale_warns_and_stays_due_today(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("bike").await?;
+    f.buy(item, 1).await?;
+    f.sales_line(f.sales_order("sale").await?, 7, item, 4, 0, 0)
+        .await?;
+    let dated = extract(&pool, &options()).await?;
+    sqlx::query("UPDATE sales_order_line SET promised_at=NULL, requested_at=NULL")
+        .execute(&pool)
+        .await?;
+    let today = extract(&pool, &options()).await?;
+    assert_eq!(dated.snapshot.demands, today.snapshot.demands);
+    assert_eq!(today.warnings.len(), dated.warnings.len() + 1);
+    assert!(today.warnings.iter().any(|w| w.contains("test-sale")
+        && w.contains("line 7")
+        && w.contains("test-bike")
+        && w.contains("MRP plans it for today")));
+    Ok(())
+}

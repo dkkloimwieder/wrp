@@ -685,7 +685,6 @@ pub const SETTINGS: &[Setting] = &[
         default: DefaultValue::Text(DEFAULT_PRIORITY_RULE.name()),
         choices: Some(&[
             choice("due_date", "Due date"),
-            choice("priority_due_date", "Priority, then due date"),
             choice("critical_ratio", "Critical ratio"),
             choice("latest_start", "Latest start"),
         ]),

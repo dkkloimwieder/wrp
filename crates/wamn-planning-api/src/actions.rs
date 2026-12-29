@@ -471,7 +471,9 @@ impl Scheduling {
         }
         match policy {
             "due_date" => Ok(PriorityPolicy::DueDate),
-            "priority_due_date" => Ok(PriorityPolicy::PriorityDueDate),
+            "priority_due_date" => Err(invalid(
+                "priority_due_date is only available in stored schedules. Choose another priority_policy.",
+            )),
             "critical_ratio" => Ok(PriorityPolicy::CriticalRatio),
             "latest_start" => Ok(PriorityPolicy::LatestStart),
             _ => Err(invalid("Unknown priority_policy.")),

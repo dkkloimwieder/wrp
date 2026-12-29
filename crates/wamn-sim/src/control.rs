@@ -319,6 +319,17 @@ pub async fn admit(pool: &PgPool, new: &NewRun) -> Result<RunHandle, Error> {
     if !new.settings.is_object() {
         faults.push(SettingFault::new("settings", "is not a JSON object"));
     }
+    // Library callers can supply a complete document without parsing a request.
+    for (index, policy) in new.settings["policies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if policy["priority_policy"] == "priority_due_date" {
+            faults.push(SettingFault::new(format!("policies[{index}].priority_policy"), "priority_due_date is only available in stored runs. Choose due_date, critical_ratio or latest_start."));
+        }
+    }
     for (field, total) in [
         ("trials_total", new.trials_total),
         ("replans_total", new.replans_total),

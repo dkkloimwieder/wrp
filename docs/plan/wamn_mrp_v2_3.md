@@ -979,10 +979,11 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
    * Attribute cumulative sales fulfillment once to closed releases first, then open releases, in schedule order within each group, then to the line remainder.
    * For forecast consumption, use the release date for each release.
      For the line remainder, use `promised_at`, then `requested_at` if the promise date is missing.
-     If both dates are missing, use `snapshot_date` for the open quantity.
+     If both dates are missing, use `snapshot_date` for the open quantity and warn that MRP plans it for today. Name the order, line and item.
      Use that date for fulfilled units only if the header and line are open and the line has no releases.
      A release of any status prevents this fallback for fulfilled units.
      Closed undated lines without releases consume no forecast.
+     On each day, put the remaining forecast after all other needs when assigning supply.
    * Split open transfers into `transfer_in_transit` (`fulfilled_quantity - received_quantity`, no origin dependency) and `transfer_awaiting_dispatch` (`quantity - fulfilled_quantity`, linked to the origin dispatch requirement at `src_site` via `EnabledSupply::TransferAwaitingDispatch(tol.id)`).
    * For the leg awaiting dispatch, set `received_qty` to `transfer_order_line.fulfilled_quantity`
      in base units. This counts all units the origin has dispatched.

@@ -226,12 +226,7 @@ const POLICY: &[Field] = &[
     optional("supply_links", Shape::OneOf(&["shared", "fixed"])),
     optional(
         "priority_policy",
-        Shape::OneOf(&[
-            "due_date",
-            "priority_due_date",
-            "critical_ratio",
-            "latest_start",
-        ]),
+        Shape::OneOf(&["due_date", "critical_ratio", "latest_start"]),
     ),
     optional("forecast_scenario", Shape::Text),
     optional(

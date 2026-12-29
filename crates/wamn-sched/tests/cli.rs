@@ -60,7 +60,6 @@ async fn authority(pool: &PgPool) -> sqlx::Result<Option<Uuid>> {
 async fn priority_policy_values_match_help_and_stored_codes(pool: PgPool) -> Result<()> {
     let policies = [
         "due_date",
-        "priority_due_date",
         "critical_ratio",
         "latest_start",
         "setup_aware_due_date",
@@ -215,13 +214,7 @@ async fn invalid_options_and_unknown_mrp_run_are_refused_before_admission(
     for args in [
         &["run", "--priority-policy", "setup_aware_due_date"][..],
         &["run", "--lookahead-s", "5"],
-        &[
-            "run",
-            "--priority-policy",
-            "priority_due_date",
-            "--lookahead-s",
-            "0",
-        ],
+        &["run", "--priority-policy", "due_date", "--lookahead-s", "0"],
         &[
             "run",
             "--priority-policy",
@@ -232,6 +225,10 @@ async fn invalid_options_and_unknown_mrp_run_are_refused_before_admission(
     ] {
         assert!(failure(&pool, args)?.contains("--lookahead-s"));
     }
+    assert!(
+        failure(&pool, &["run", "--priority-policy", "priority_due_date"])?
+            .contains("--priority-policy")
+    );
     assert!(failure(&pool, &["run", "--horizon-days", "0"])?.contains("--horizon-days"));
     assert!(failure(&pool, &["run", "--max-days-early", "-2"])?.contains("max_days_early"));
     assert!(

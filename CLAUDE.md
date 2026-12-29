@@ -219,6 +219,10 @@ The repository separates planning, database access, and migrations.
   Use `mrp_core::shared::pools` for live balances after hard allocations.
   In `sched-core`, `shared.rs` tracks free units by item, site and pool.
   Use `material::resolve` for hard links and for all links in fixed mode.
+  In MRP, sort the remaining forecast last on each day. Fixed links follow the requirement IDs.
+  In the simulation, use `Engine::free_for` for early starts and sales outside the schedule.
+  Keep the warnings for undated sales and missing operations in extraction. Both supply modes use the same operation warning.
+  Keep `priority_due_date` readable in stored runs. Reject it for new schedules and simulations.
 
 ### Scheduling milestone 3
 

@@ -279,7 +279,7 @@ pub enum PriorityRule {
     /// Earliest due date first.
     #[default]
     DueDate,
-    /// Priority, then earliest due date.
+    /// Priority, then earliest due date in stored runs only.
     PriorityDueDate,
     /// Lowest critical ratio first.
     CriticalRatio,
@@ -901,6 +901,7 @@ impl Policy {
     }
 
     fn validate(&self, path: impl Fn(&str) -> String, faults: &mut Faults) {
+        faults.check(self.priority_policy != PriorityRule::PriorityDueDate, path("priority_policy"), "priority_due_date is only available in stored runs. Choose due_date, critical_ratio or latest_start.");
         faults.check(
             self.replan_days >= 1,
             path("replan_days"),
