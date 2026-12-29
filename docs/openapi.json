@@ -46177,6 +46177,7 @@
               }
             }
           },
+          "description": "The body can have up to 16 MB (16,777,216 bytes). The run can have up to 200,800,000 schedules including all trials, warm-up and extra days. A new run allows up to 200,000 entries in item_settings.items. Changes for a group or for all items do not count. For vary, count all written entries. Add the first policy’s entry count times the number of new policies. For a test, multiply the selected policy’s entry count by the number of test policies. Include the base, each separate policy and the combined policy if present. Add each requested change once, including updates and work center changes.",
           "required": true
         },
         "responses": {

@@ -53,7 +53,7 @@ The settings are one JSON document. An unknown field is an error. Null means the
 Decimal values are text, because JSON readers can round a number.
 All faults come in one answer. Each fault names its field, for example `policies[1].capacity_limit_pct`.
 If the list has more than 1,000 policies, the answer covers only the first 1,001 of them.
-The POST requests to `/api/simulation/run`, `/api/simulation/check` and `/api/simulation/{id}/test` accept up to 16 MB (16,777,216 bytes). A larger body gets HTTP 413.
+The POST requests to `/api/simulation/run`, `/api/simulation/check`, `/api/simulation/{id}/test` and `/api/simulation/{id}/test/check` accept up to 16 MB (16,777,216 bytes). A larger body gets HTTP 413.
 
 | Setting | Values | If omitted |
 | --- | --- | --- |
@@ -334,7 +334,7 @@ order quantity = average daily demand * the longer of the order period and 2 * r
 
 A test starts from a policy of a completed run. It has the same seed, trials, events, conditions and data setup. It can also have only one of the conditions.
 The selected policy must have results in each of these conditions. A policy of an old run keeps its old rules for schedules, releases and short production.
-A test needs at least one change. Count the base, each change and the combined policy for two or more changes against the limit of 1,000 cases across all conditions. Each policy allows 20 work centers with extra hours. The request limit is 16 MiB for the test and 2 MiB for `/test/check`.
+A test needs at least one change. Count the base, each change and the combined policy for two or more changes against the limit of 1,000 cases across all conditions. Each policy allows 20 work centers with extra hours. The request limit is 16 MiB for both the test and `/test/check`.
 Its first policy is the selected policy without a change. One policy follows for each change, and a last policy has all changes together. With one change there is no last policy.
 
 - `settings.test` has the ID of the first run and the changes. A delete of the first run does not delete the test.

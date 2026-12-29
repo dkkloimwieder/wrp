@@ -147,7 +147,7 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
         )
         .route(
             "/api/simulation/{id}/test/check",
-            post(simulation::check_test),
+            post(simulation::check_test).layer(DefaultBodyLimit::max(SIMULATION_BYTES)),
         )
         .route("/api/simulation/delete", post(simulation::delete))
         .route(

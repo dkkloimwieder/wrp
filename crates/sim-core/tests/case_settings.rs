@@ -293,7 +293,7 @@ fn planned_scrap_needs_a_variant_of_its_event() {
 }
 
 #[test]
-fn a_run_has_at_most_fifty_cases() {
+fn a_run_has_at_most_one_thousand_cases() {
     let run = |policies: usize, conditions: usize| {
         let names = |count: usize| (0..count).map(|n| n.to_string());
         let mut run = settings(10, &["base"]);

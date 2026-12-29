@@ -91,7 +91,7 @@ These changes supersede the earlier sales results above.
 
 | Test | Before | After | Rule |
 | --- | --- | --- | --- |
-| `a_run_has_at_most_fifty_cases` | 50 cases, 51 or 60 refused | 200 × 5, 1 × 1000 and 5 × 1 × 200 fit. 77 × 13, 1 × 1001, 7 × 11 × 13 and 1001 × 1 fail | At most 1000 cases and 1000 policies |
+| `a_run_has_at_most_one_thousand_cases` | 50 cases, 51 or 60 refused | 200 × 5, 1 × 1000 and 5 × 1 × 200 fit. 77 × 13, 1 × 1001, 7 × 11 × 13 and 1001 × 1 fail | At most 1000 cases and 1000 policies |
 | `the_matrix_of_valid_settings_is_valid` | 50 variants, 500 replans, 51 refused | 1000 variants, 10000 replans, 1001 refused | At most 1000 cases |
 | `the_size_of_a_run_has_limits` | 50 policies, 51 refused | 1000 policies, 1001 refused | At most 1000 policies |
 | `the_number_of_cases_is_exact_for_a_long_list` | 60, 240000 and 3600 cases refused | 77 × 13, 77 × 20000 and 77 × 1 × 13 give 1001, 1540000 and 1001 cases, all refused | At most 1000 cases |

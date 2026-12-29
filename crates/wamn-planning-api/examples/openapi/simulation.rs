@@ -1281,6 +1281,7 @@ pub(super) fn add(paths: &mut Value, all: &mut Value, types: &TableColumns) {
         "/api/simulation/run",
         "/api/simulation/check",
         "/api/simulation/{id}/test",
+        "/api/simulation/{id}/test/check",
     ] {
         let post = &mut paths[path]["post"];
         post["requestBody"]["description"] = json!(
