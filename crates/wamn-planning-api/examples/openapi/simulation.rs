@@ -314,7 +314,7 @@ fn settings(stored: bool) -> Value {
             "conditions":conditions,
             "event_variants":event_variants(),
             "vary":vary,
-            "vary_combinations":nullable(json!({"type":"boolean","description":"Pair all values of two settings on the same policy or condition. Default false changes one setting at a time. Every policy runs in every condition. The limit is 1,000 cases including event combinations."}))
+            "vary_combinations":nullable(json!({"type":"boolean","description":"Pair all values of two settings on the same policy or condition. Default false changes one setting at a time. Every policy runs in every condition. The limit is 1,000 cases including event combinations. The 200,000 item entry limit also includes the new policies."}))
         }),
         &["start_date", "policies"],
     );
@@ -974,7 +974,7 @@ fn test_body() -> Value {
         json!({
             "policy":{"type":"integer","minimum":1,"description":"Number of the policy of the first run that the changes start from."},
             "condition":{"type":["integer","null"],"minimum":1,"description":"Number of the only condition of the test. Omit it for all conditions of the first run."},
-            "items":with_note(items, "The changes must fit within 1000 cases including the base and, for several changes, the combined policy. An entry replaces the same settings of an old entry for this item or this work center."),
+            "items":with_note(items, "The changes must fit within 1000 cases including the base and, for several changes, the combined policy. The 200,000 item entry limit counts the selected list once per policy and each requested change once. An entry replaces the same settings of an old entry for this item or this work center."),
             "note":{"type":["string","null"]}
         }),
         &["policy", "items"],
@@ -1284,7 +1284,7 @@ pub(super) fn add(paths: &mut Value, all: &mut Value, types: &TableColumns) {
     ] {
         let post = &mut paths[path]["post"];
         post["requestBody"]["description"] = json!(
-            "The body can have up to 16 MB (16,777,216 bytes). The run can have up to 200,800,000 schedules including all trials, warm-up and extra days."
+            "The body can have up to 16 MB (16,777,216 bytes). The run can have up to 200,800,000 schedules including all trials, warm-up and extra days. A new run allows up to 200,000 entries in item_settings.items. Changes for a group or for all items do not count. For vary, count all written entries. Add the first policy’s entry count times the number of new policies. For a test, multiply the selected policy’s entry count by the number of test policies. Include the base, each separate policy and the combined policy if present. Add each requested change once, including updates and work center changes."
         );
         post["responses"]["413"] = error(413);
     }

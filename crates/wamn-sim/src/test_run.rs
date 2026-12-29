@@ -22,7 +22,7 @@ use crate::check::check_after;
 use crate::store::decode;
 use crate::{
     CheckAnswer, Error, RunRecord, RunStatus, SimulationSettings, StartedRun, error,
-    parse_settings, read_record, read_run, start_run,
+    parse_settings, read_record, read_run,
 };
 
 /// The entries of the items and of the work centers in the policy that checks a request.
@@ -201,29 +201,39 @@ fn keep_old_rules(policy: &mut Value) -> Result<(), Error> {
 }
 
 /// Returns the settings of a test. The faults name the entries as `items[0].order_early_days`.
-fn document(first: &RunRecord, request: &TestRequest) -> Result<Value, Error> {
-    let mut document = first.start_settings();
-    let policies = document["policies"].as_array();
+fn document(mut first: Value, request: &TestRequest) -> Result<Value, Error> {
+    let policies = first["policies"].as_array_mut();
     let position = usize::try_from(request.policy).ok();
     let position = position.and_then(|number| number.checked_sub(1));
     let base = policies
         .zip(position)
-        .and_then(|(all, index)| all.get(index));
-    let Some(mut base) = base.cloned() else {
+        .and_then(|(all, index)| all.get_mut(index));
+    let Some(base) = base else {
         return Err(invalid("policy", "is not a policy of the first run"));
     };
-    keep_old_rules(&mut base)?;
-    if let Some(number) = request.condition
-        && keep_condition(&mut document, &first.settings, number).is_none()
-    {
-        return Err(invalid("condition", "is not a condition of the first run"));
-    }
     let changes = request.items.len();
     if changes == 0 {
         return Err(invalid("items", "must have at least 1 entry"));
     }
     // Count the base, each change and the combined policy before copying the base.
-    let policies = 1 + changes + usize::from(changes > 1);
+    let policies = changes
+        .checked_add(if changes > 1 { 2 } else { 1 })
+        .ok_or_else(|| invalid("items", "too many changes"))?;
+    crate::settings::check_entries(
+        std::iter::empty(),
+        crate::settings::item_count(base),
+        policies,
+        changes,
+    )?;
+    let mut base = base.take();
+    first["policies"] = Value::Null;
+    let mut document = crate::settings::without_added(&first);
+    keep_old_rules(&mut base)?;
+    if let Some(number) = request.condition
+        && keep_condition(&mut document, &first, number).is_none()
+    {
+        return Err(invalid("condition", "is not a condition of the first run"));
+    }
     let conditions = document["conditions"].as_array().map_or(1, Vec::len);
     let variants: sim_core::settings::EventVariants = document
         .get("event_variants")
@@ -326,20 +336,21 @@ pub async fn check_test(
     request: &TestRequest,
 ) -> Result<CheckAnswer, Error> {
     let run = first_run(pool, first, request).await?;
-    check_after(pool, &document(&run, request)?, Some(first)).await
+    check_after(pool, &document(run.settings, request)?, Some(first)).await
 }
 
 /// Starts a test. Its settings have the ID of the first run and the changes.
 ///
 /// # Errors
 ///
-/// Returns the errors of [check_test] and of [start_run].
+/// Returns the errors of [check_test] and of [crate::start_run].
 pub async fn start_test(
     pool: &PgPool,
     first: Uuid,
     request: &TestRequest,
 ) -> Result<StartedRun, Error> {
     let run = first_run(pool, first, request).await?;
+    let counted = document(run.settings, request)?;
     let settings = SimulationSettings {
         test: Some(json!({
             "first_run_id": first.to_string(),
@@ -347,9 +358,9 @@ pub async fn start_test(
             "condition": request.condition,
             "items": request.items,
         })),
-        ..parse_settings(&document(&run, request)?)?
+        ..crate::settings::parse_counted(&counted)?
     };
-    start_run(pool, settings).await
+    crate::launch::start_counted(pool, settings).await
 }
 
 /// The change of a value in the trials: a policy of the test minus the policy without a change.
@@ -542,4 +553,25 @@ async fn matches(
     .bind(request["condition"].as_i64())
     .fetch_one(pool)
     .await
+}
+
+#[test]
+fn an_item_test_counts_each_requested_change_once() {
+    let entries: Vec<_> = (0..10_000)
+        .map(|i| json!({"item":i.to_string(),"site":"S","safety_stock_qty":{"set":"1"}}))
+        .collect();
+    let first = json!({"start_date":"2026-01-05","policies":[{"name":"base","item_settings":{"items":entries}}]});
+    let request = |n| TestRequest {
+        policy: 1,
+        condition: None,
+        note: None,
+        items: (0..n)
+            .map(|i| json!({"item":i.to_string(),"site":"S","safety_stock_qty":{"set":"2"}}))
+            .collect(),
+    };
+    let small = document(first.clone(), &request(10)).unwrap();
+    let settings = crate::settings::parse_counted(&small).unwrap();
+    assert_eq!(settings.run.policies.len(), 12);
+    let error = document(first, &request(100)).unwrap_err();
+    assert!(error.setting_faults()[0].message.contains("1020100"));
 }

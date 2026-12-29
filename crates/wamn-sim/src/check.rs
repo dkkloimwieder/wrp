@@ -20,7 +20,7 @@ use crate::start::start_data_of_check;
 use crate::start_answer::{CheckedForecasts, CheckedOrders, CheckedStock, StartAnswer};
 use crate::{
     CompleteSettings, Error, Progress, estimate, launch, message, parse_settings, problems, record,
-    start_read, store, warm_up,
+    store, warm_up,
 };
 
 /// What a start with these settings would do.
@@ -203,9 +203,12 @@ pub(crate) async fn check_after(
 ) -> Result<CheckAnswer, Error> {
     let mut answer = CheckAnswer::new(document);
     let prepare = async {
-        let mut settings = parse_settings(document)?;
-        let mut read = start_read::begin(pool, &mut settings.run).await?;
-        let prepared = launch::prepare(&mut read, settings).await?;
+        let settings = if first.is_some() {
+            crate::settings::parse_counted(document)?
+        } else {
+            parse_settings(document)?
+        };
+        let (read, prepared) = launch::prepare(pool, settings).await?;
         Ok::<_, Error>((read.tx, prepared))
     };
     let (mut tx, mut prepared) = match prepare.await {

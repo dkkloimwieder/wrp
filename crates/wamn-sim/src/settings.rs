@@ -294,6 +294,8 @@ struct Found {
     faults: Vec<SettingFault>,
     /// Paths of the values that got a placeholder.
     placeholders: Vec<String>,
+    // Decode each item directly. Never build a second JSON list for a policy.
+    items: Vec<Vec<sim_core::settings::ItemEntry>>,
 }
 
 impl Found {
@@ -302,6 +304,40 @@ impl Found {
         self.placeholders.push(path.to_owned());
         placeholder(shape)
     }
+}
+
+const MAX_ITEM_ENTRIES: usize = 200_000;
+
+/// Count written entries plus first-policy entries times new policies for vary.
+/// For a test, count selected entries times test policies plus every requested
+/// change once, even an update or a work center. This can differ from stored rows.
+pub(crate) fn check_entries(
+    mut written: impl Iterator<Item = usize>,
+    base: usize,
+    copies: usize,
+    changes: usize,
+) -> Result<(), Error> {
+    let count = base
+        .checked_mul(copies)
+        .and_then(|n| n.checked_add(changes))
+        .and_then(|n| written.try_fold(n, usize::checked_add));
+    if count.is_some_and(|n| n <= MAX_ITEM_ENTRIES) {
+        return Ok(());
+    }
+    let total = count.map_or_else(|| format!("more than {}", usize::MAX), |n| n.to_string());
+    let message = format!(
+        "gives {total} item entries. The limit is {MAX_ITEM_ENTRIES}. A change for a group or for all items does not count."
+    );
+    Err(error::invalid_settings(vec![SettingFault::new(
+        if changes == 0 { "policies" } else { "items" },
+        message,
+    )]))
+}
+
+pub(crate) fn item_count(policy: &Value) -> usize {
+    policy["item_settings"]["items"]
+        .as_array()
+        .map_or(0, Vec::len)
 }
 
 /// Reads the settings of a run and reports every fault together.
@@ -317,6 +353,17 @@ impl Found {
 /// Returns [invalid settings](Error::is_invalid_settings).
 /// [Error::setting_faults] names the field of each fault.
 pub fn parse_settings(document: &Value) -> Result<SimulationSettings, Error> {
+    let written = document["policies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(item_count);
+    check_entries(written, 0, 0, 0)?;
+    parse_counted(document)
+}
+
+// A test has already counted its changes before building its policies.
+pub(crate) fn parse_counted(document: &Value) -> Result<SimulationSettings, Error> {
     let mut found = Found::default();
     let mut fields = match document {
         Value::Object(fields) => read_object(fields, None, RUN, "", &mut found),
@@ -330,6 +377,7 @@ pub fn parse_settings(document: &Value) -> Result<SimulationSettings, Error> {
     let Found {
         mut faults,
         placeholders,
+        items,
     } = found;
     let note = match fields.remove("note") {
         Some(Value::String(note)) => Some(note),
@@ -357,10 +405,13 @@ pub fn parse_settings(document: &Value) -> Result<SimulationSettings, Error> {
     }
     .fill();
     let warm_up_omitted = !fields.contains_key("warm_up_days");
-    let run: RunSettings = serde_json::from_value(Value::Object(fields)).map_err(|source| {
+    let mut run: RunSettings = serde_json::from_value(Value::Object(fields)).map_err(|source| {
         // The description of the fields accepts only values that this reader accepts.
         error::invalid_settings(vec![SettingFault::new("settings", source.to_string())])
     })?;
+    for (policy, entries) in run.policies.iter_mut().zip(items) {
+        policy.item_settings.items = entries;
+    }
     if let Err(invalid) = run.validate(processors()) {
         // A rule must not judge a placeholder.
         let rules = invalid.setting_faults().iter();
@@ -550,14 +601,29 @@ fn read_value(value: &Value, shape: &Shape, path: &str, found: &mut Found) -> Va
         Shape::Any | Shape::Replaced(_) | Shape::Ignored => return value.clone(),
         Shape::List(shape) => match value {
             Value::Array(entries) => {
-                // Individual items do not add cases. Read every change in the request.
-                let limit = if matches!(shape, Shape::Changes(Place::ItemSettings, _)) {
-                    entries.len()
-                } else {
-                    MAX_POLICIES + 1
-                };
-                let read = entries.iter().take(limit).enumerate();
+                if matches!(shape, Shape::Changes(Place::ItemSettings, _)) {
+                    let mut items = Vec::with_capacity(entries.len());
+                    for (index, entry) in entries.iter().enumerate() {
+                        let field = format!("{path}[{index}]");
+                        let value = read_value(entry, shape, &field, found);
+                        match serde_json::from_value(value) {
+                            Ok(item) => items.push(item),
+                            Err(error) => found
+                                .faults
+                                .push(SettingFault::new(field, error.to_string())),
+                        }
+                    }
+                    let Some(list) = found.items.last_mut() else {
+                        unreachable!("item entries belong to a policy")
+                    };
+                    *list = items;
+                    return Value::Array(Vec::new());
+                }
+                let read = entries.iter().take(MAX_POLICIES + 1).enumerate();
                 let read = read.map(|(index, entry)| {
+                    if path == "policies" {
+                        found.items.push(Vec::new());
+                    }
                     read_value(entry, shape, &format!("{path}[{index}]"), found)
                 });
                 return Value::Array(read.collect());
@@ -674,9 +740,8 @@ pub async fn complete_settings(
     pool: &PgPool,
     settings: SimulationSettings,
 ) -> Result<CompleteSettings, Error> {
-    let mut settings = settings;
-    let mut read = start_read::begin(pool, &mut settings.run).await?;
-    let mut prepared = complete(&mut read.tx, settings).await?;
+    settings.check_written()?;
+    let (mut read, mut prepared) = complete(pool, settings).await?;
     prepared.fill_warm_up(&mut read.tx).await?;
     prepared.settings.data_sets = read.sets;
     Ok(prepared.settings)
@@ -725,12 +790,28 @@ impl Prepared {
     }
 }
 
+impl SimulationSettings {
+    // Public callers can construct settings directly, including the test metadata.
+    pub(crate) fn check_written(&self) -> Result<(), Error> {
+        check_entries(
+            self.run
+                .policies
+                .iter()
+                .map(|p| p.item_settings.items.len()),
+            0,
+            0,
+            0,
+        )
+    }
+}
+
 pub(crate) async fn complete(
-    db: &mut PgConnection,
+    pool: &PgPool,
     settings: SimulationSettings,
-) -> Result<Prepared, Error> {
+) -> Result<(start_read::StartRead, Prepared), Error> {
     // Not every caller gets its settings from parse_settings.
     settings.run.validate(processors())?;
+    let mut tx = start_read::open(pool, &settings.run).await?;
     let (
         timezone,
         plan_capacity,
@@ -756,7 +837,7 @@ pub(crate) async fn complete(
                 holding_cost_pct, open_order_tolerance_days, capacity_period_days, combine_start
          FROM system_setting WHERE singleton_key",
     )
-    .fetch_one(db)
+    .fetch_one(&mut *tx)
     .await?;
     let SimulationSettings {
         note,
@@ -767,9 +848,6 @@ pub(crate) async fn complete(
         start_from_default,
         test,
     } = settings;
-    // The orders and the stock of one day are the real state, so its first days count too.
-    let is_state = run.orders_from == OrdersFrom::DataSet
-        && matches!(run.stock_from, Some(StockFrom::Live | StockFrom::DataSet));
     if warm_up_omitted {
         // Only the start data gives the number.
         run.warm_up_days = 0;
@@ -777,7 +855,6 @@ pub(crate) async fn complete(
     run.threads.get_or_insert_with(processors);
     run.holding_cost_pct
         .get_or_insert(holding_cost_pct.normalize());
-    run.stock_from = Some(run.effective_stock_from());
     for policy in &mut run.policies {
         // The omitted release window depends on vary, so expand fills it.
         policy.schedule_days.get_or_insert(DEFAULT_SCHEDULE_DAYS);
@@ -818,6 +895,12 @@ pub(crate) async fn complete(
     // Equal entries are equal only with their system settings.
     let expanded = vary::expand(run, &vary, vary_combinations)?;
     let (mut run, origins) = (expanded.settings, expanded.origins);
+    let read = start_read::load(tx, &mut run).await?;
+    run.stock_from = Some(run.effective_stock_from());
+    // The orders and the stock of one day are the real state, so its first days count too.
+    let is_state = run.orders_from == OrdersFrom::DataSet
+        && matches!(run.stock_from, Some(StockFrom::Live | StockFrom::DataSet));
+
     if let Err(invalid) = run.validate(processors()) {
         return Err(error::invalid_settings(
             origins.rename_all(invalid.setting_faults()),
@@ -825,22 +908,25 @@ pub(crate) async fn complete(
     }
     let entries = run.conditions;
     run.conditions = matrix(&entries, &run.event_variants);
-    Ok(Prepared {
-        settings: CompleteSettings {
-            note,
-            entries,
-            generated_from: expanded.generated_from,
-            from_default: expanded.from_default,
-            start_from_default,
-            run,
-            data_sets: Vec::new(),
-            test,
-            timezone,
+    Ok((
+        read,
+        Prepared {
+            settings: CompleteSettings {
+                note,
+                entries,
+                generated_from: expanded.generated_from,
+                from_default: expanded.from_default,
+                start_from_default,
+                run,
+                data_sets: Vec::new(),
+                test,
+                timezone,
+            },
+            warm_up_omitted: warm_up_omitted && !is_state,
+            origins,
+            warnings: expanded.warnings,
         },
-        warm_up_omitted: warm_up_omitted && !is_state,
-        origins,
-        warnings: expanded.warnings,
-    })
+    ))
 }
 
 // These fields are results of the start. A new start does not accept them.

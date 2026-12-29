@@ -45,8 +45,25 @@ impl StartRead {
 /// Returns [invalid settings](Error::is_invalid_settings) if a data set does not exist or does
 /// not fit the catalog, and database failures.
 pub(crate) async fn begin(pool: &PgPool, run: &mut RunSettings) -> Result<StartRead, Error> {
+    load(open(pool, run).await?, run).await
+}
+
+pub(crate) async fn open(
+    pool: &PgPool,
+    run: &RunSettings,
+) -> Result<Transaction<'static, Postgres>, Error> {
+    if run.orders_data_set.is_some() || run.stock_data_set.is_some() {
+        data_set::open(pool).await
+    } else {
+        Ok(begin_read(pool).await?)
+    }
+}
+
+pub(crate) async fn load(
+    mut tx: Transaction<'static, Postgres>,
+    run: &mut RunSettings,
+) -> Result<StartRead, Error> {
     if run.orders_data_set.is_none() && run.stock_data_set.is_none() {
-        let mut tx = begin_read(pool).await?;
         let facts = problems::left_out(&mut tx, run)
             .await?
             .into_iter()
@@ -59,13 +76,15 @@ pub(crate) async fn begin(pool: &PgPool, run: &mut RunSettings) -> Result<StartR
         });
     }
     // The large future stays on the heap, because most runs do not need it.
-    Box::pin(begin_with_sets(pool, run)).await
+    Box::pin(begin_with_sets(tx, run)).await
 }
 
-async fn begin_with_sets(pool: &PgPool, run: &mut RunSettings) -> Result<StartRead, Error> {
+async fn begin_with_sets(
+    mut tx: Transaction<'static, Postgres>,
+    run: &mut RunSettings,
+) -> Result<StartRead, Error> {
     // Not every caller gets its settings from parse_settings.
     run.validate(processors())?;
-    let mut tx = data_set::open(pool).await?;
     let mut orders = None;
     if let Some(choice) = &mut run.orders_data_set {
         let found = data_set::load(&mut tx, "orders", &choice.id).await?;

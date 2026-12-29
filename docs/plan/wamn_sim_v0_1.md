@@ -322,7 +322,7 @@ order quantity = average daily demand * the longer of the order period and 2 * r
 
 **Changed items.** The check, the detail and the command show one row for each policy, condition, setting and group: the items to which the setting can apply, the changed items, and the average before and after. A setting that changes no item gives a warning.
 
-**Single items.** The list `items` of `item_settings` has no count limit. The request can contain up to 16 MiB. Each entry has the number of an `item` and of a `site`, and the settings of the table with `set` or `percent`, for example `{"item": "D10-P0001", "site": "D10-SITE", "safety_stock_qty": {"set": "10"}}`.
+**Single items.** A new run allows up to 200,000 entries in `item_settings.items`. Changes for a group or for all items do not count. For `vary`, count all written entries. Add the first policy’s entry count times the number of new policies. For a test, multiply the selected policy’s entry count by the number of test policies. Include the base, each separate policy and the combined policy if present. Add each requested change once, including updates and work center changes. The request can contain up to 16 MiB. Each entry has the number of an `item` and of a `site`, and the settings of the table with `set` or `percent`, for example `{"item": "D10-P0001", "site": "D10-SITE", "safety_stock_qty": {"set": "10"}}`.
 
 - An entry wins over the group of its item, for each setting alone. The other settings of the item still follow the group.
 - One form of the safety stock in an entry replaces the other form of the group.

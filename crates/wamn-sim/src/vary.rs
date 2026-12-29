@@ -359,7 +359,7 @@ impl<T: Serialize + DeserializeOwned + Eq + std::hash::Hash> List<T> {
     fn new(
         entries: Vec<T>,
         name: impl Fn(&T) -> &str,
-        same_lists: impl Fn(&T, &T) -> bool,
+        same_lists: impl Fn(usize, usize) -> bool,
         fill: fn(&mut Map<String, Value>),
     ) -> Result<Self, Error> {
         let first = entries.first().map(object).transpose()?;
@@ -376,8 +376,8 @@ impl<T: Serialize + DeserializeOwned + Eq + std::hash::Hash> List<T> {
         let mut first = first.unwrap_or_default();
         compact(&mut first);
         let mut known = HashSet::new();
-        for entry in &entries {
-            if same_lists(&entries[0], entry) {
+        for (index, entry) in entries.iter().enumerate() {
+            if same_lists(0, index) {
                 let mut fields = object(entry)?;
                 compact(&mut fields);
                 known.insert(nameless(&fields)?);
@@ -745,10 +745,22 @@ pub(crate) fn expand(
         });
     }
     let written = (settings.policies.len(), settings.conditions.len());
+    // Move the lists out before serializing comparison keys. Only policies
+    // with the same lists can duplicate a generated policy.
+    let items: Vec<_> = settings
+        .policies
+        .iter_mut()
+        .map(|p| std::mem::take(&mut p.item_settings.items))
+        .collect();
+    let hours: Vec<_> = settings
+        .policies
+        .iter_mut()
+        .map(|p| std::mem::take(&mut p.extra_hours))
+        .collect();
     let mut policies = List::<Policy>::new(
         settings.policies,
         |policy| &policy.name,
-        |a, b| a.extra_hours == b.extra_hours && a.item_settings.items == b.item_settings.items,
+        |a, b| hours[a] == hours[b] && items[a] == items[b],
         fill_release_days,
     )?;
     if release_omitted {
@@ -782,6 +794,16 @@ pub(crate) fn expand(
     let count = (policies.count(), conditions.count());
     if let Some(fault) = too_many_cases(count.0, count.1, events, "vary") {
         return Err(error::invalid_settings(vec![fault]));
+    }
+    crate::settings::check_entries(
+        items.iter().map(Vec::len),
+        items.first().map_or(0, Vec::len),
+        policies.pending.len(),
+        0,
+    )?;
+    for ((policy, items), hours) in policies.entries.iter_mut().zip(items).zip(hours) {
+        policy.item_settings.items = items;
+        policy.extra_hours = hours;
     }
     policies.build(vary)?;
     conditions.build(vary)?;
