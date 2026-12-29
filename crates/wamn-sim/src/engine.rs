@@ -1,21 +1,22 @@
 //! The connection of an admitted run to the planners and the factory.
 
-use crate::run::{Completion, PROGRESS_INTERVAL, drive};
-use crate::{control, error, store};
-use sim_core::input::{Case, StartData};
-use sim_core::report::case_warnings;
-use sim_core::result::{SimulationResult, validate_case};
 use std::collections::BTreeMap;
 use std::sync::{Arc, mpsc};
-use uuid::Uuid;
 
 use chrono::NaiveDate;
+use sim_core::input::{Case, StartData};
 use sim_core::planner::Stage;
+use sim_core::report::case_warnings;
+use sim_core::result::{SimulationResult, validate_case};
 use sim_core::runner::{self, RunWatch, TrialId};
-use sqlx::PgPool;
+use sqlx::{Connection, PgPool};
+use uuid::Uuid;
 
+use crate::run::{Completion, PROGRESS_INTERVAL, drive};
 use crate::start::start_data_of_run;
-use crate::{CompleteSettings, Error, Progress, RunHandle, StartFacts, message};
+use crate::{
+    CompleteSettings, Error, Progress, RunHandle, StartFacts, control, error, message, store,
+};
 
 /// Reads the start data, calculates all trials and stores the end of the run.
 ///
@@ -102,6 +103,8 @@ async fn write_cases(
     progress: &Progress,
     receive: mpsc::Receiver<SimulationResult>,
 ) -> Result<Warnings, Error> {
+    // Even a pool with one slot can lend a session to cancel during a write.
+    let mut db = pool.acquire().await?.detach();
     let mut warnings = Warnings::new();
     let mut first = None;
     for result in receive {
@@ -110,10 +113,15 @@ async fn write_cases(
         }
         let case = &result.cases[0];
         validate_case(&result, &mut first)?;
-        let mut tx = pool.begin_with(control::READ_COMMITTED).await?;
-        let cancel:Option<bool>=sqlx::query_scalar(
-            "SELECT cancel_requested_at IS NOT NULL FROM sim_run WHERE id=$1 AND status='running' FOR KEY SHARE"
-        ).bind(id).fetch_optional(&mut *tx).await?;
+        let mut tx = db.begin_with(control::READ_COMMITTED).await?;
+        // The end locks this row FOR UPDATE before deleting any cases.
+        let cancel: Option<bool> = sqlx::query_scalar(
+            "SELECT cancel_requested_at IS NOT NULL FROM sim_run
+             WHERE id=$1 AND status='running' FOR KEY SHARE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
         match cancel {
             None => return Err(error::run_ended(id)),
             Some(true) => return Err(error::run_canceled(id)),

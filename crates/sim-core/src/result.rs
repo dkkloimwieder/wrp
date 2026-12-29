@@ -462,16 +462,16 @@ pub fn validate(result: &SimulationResult) -> Result<(), ResultError> {
 /// Returns a fault for inconsistent trials, costs or chart rows.
 pub fn validate_case(
     result: &SimulationResult,
-    first: &mut Option<TrialValues>,
+    first: &mut Option<BTreeSet<ExtKey>>,
 ) -> Result<(), ResultError> {
     let [case] = result.cases.as_slice() else {
         return Err(fault("expected one case"));
     };
     if let Ok(trials) = &case.outcome {
         for (index, trial) in trials.iter().enumerate() {
-            let expected = first.get_or_insert_with(|| trial.clone());
+            let expected = first.get_or_insert_with(|| center_ids(trial));
             validate_trial(trial)
-                .and_then(|()| validate_work_centers(trial, Some(expected)))
+                .and_then(|()| validate_work_centers(trial, expected))
                 .map_err(|text| fault(format!("{}, trial {}: {text}", case.policy, index + 1)))?;
         }
     }
@@ -491,7 +491,7 @@ pub fn validate_cases(cases: &[CaseTrials]) -> Result<(), ResultError> {
     let last = cases.iter().map(|row| row.case.condition).max();
     let conditions = last.unwrap_or(0).saturating_add(1);
     let mut names = [BTreeSet::new(), BTreeSet::new()];
-    let mut first: Option<(String, &[TrialValues])> = None;
+    let mut first = None;
     for (index, row) in cases.iter().enumerate() {
         let case = Case {
             policy: index / conditions,
@@ -524,17 +524,18 @@ pub fn validate_cases(cases: &[CaseTrials]) -> Result<(), ResultError> {
         if trials.is_empty() {
             return Err(fault(format!("{place} has no trial")));
         }
-        let (other, expected) = first.get_or_insert_with(|| (place.clone(), trials));
-        if trials.len() != expected.len() {
+        let (other, count, centers) =
+            first.get_or_insert_with(|| (place.clone(), trials.len(), center_ids(&trials[0])));
+        if trials.len() != *count {
             return Err(fault(format!(
                 "{place} has {} trials and {other} has {}",
                 trials.len(),
-                expected.len()
+                count
             )));
         }
         for (index, trial) in trials.iter().enumerate() {
             validate_trial(trial)
-                .and_then(|()| validate_work_centers(trial, expected.first()))
+                .and_then(|()| validate_work_centers(trial, centers))
                 .map_err(|text| fault(format!("{place}, trial {}: {text}", index + 1)))?;
         }
     }
@@ -631,17 +632,21 @@ fn validate_trial(trial: &TrialValues) -> Result<(), String> {
     Ok(())
 }
 
+fn center_ids(trial: &TrialValues) -> BTreeSet<ExtKey> {
+    trial
+        .work_centers
+        .iter()
+        .map(|hours| hours.work_center_id.clone())
+        .collect()
+}
+
 // A work center without work has zero hours. Otherwise its mean would be too high.
-fn validate_work_centers(trial: &TrialValues, first: Option<&TrialValues>) -> Result<(), String> {
-    let ids = |trial: &TrialValues| -> BTreeSet<ExtKey> {
-        let ids = trial.work_centers.iter().map(|hours| &hours.work_center_id);
-        ids.cloned().collect()
-    };
-    let own = ids(trial);
+fn validate_work_centers(trial: &TrialValues, first: &BTreeSet<ExtKey>) -> Result<(), String> {
+    let own = center_ids(trial);
     if own.len() != trial.work_centers.len() {
         return Err("a work center occurs twice".into());
     }
-    if first.is_some_and(|first| ids(first) != own) {
+    if first != &own {
         return Err("the work centers differ from the first trial of the run".into());
     }
     Ok(())

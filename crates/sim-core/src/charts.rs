@@ -7,8 +7,8 @@
 //! run has fewer charts. But every run has the stock of every item and the hours of every
 //! work center on every day, so a run with too many of these values cannot start.
 
-use std::sync::Arc;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::sync::Arc;
 
 use chrono::NaiveDate;
 use mrp_core::ExtKey;
@@ -43,8 +43,8 @@ const MAX_LINE_VALUES: usize = 4_000_000;
 /// Most values of [Charts::item_stock] and [Charts::centers] together.
 ///
 /// This is (items at sites + work centers) * days * cases * trials. A value of an item needs
-/// 20 bytes of memory until the end of the run. So the largest run needs 800 MB, and up to the
-/// same again for the trials that run at the same time. 10,000 items at one site with 90 days,
+/// 20 bytes until its case is stored. The limit counts the whole run.
+/// For example, 10,000 items at one site with 90 days,
 /// 2 policies and 20 trials have 36 million values.
 pub const MAX_DAILY_VALUES: usize = 40_000_000;
 
@@ -455,12 +455,12 @@ impl ChartPlan {
         } else {
             plan.has_lines = true;
             let mut templates = BTreeMap::new();
-            for (slot,(case,sales)) in plan.lines.iter_mut().zip(&input.cases) {
+            for (slot, (case, sales)) in plan.lines.iter_mut().zip(&input.cases) {
                 // Slice identity only controls reuse. It never determines row order.
-                let key = (sales.as_ptr(),sales.len());
+                let key = (sales.as_ptr(), sales.len());
                 let template = match templates.entry(key) {
                     Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(Arc::new(line_rows(input,sales,*case)?)),
+                    Entry::Vacant(entry) => entry.insert(Arc::new(line_rows(input, sales, *case)?)),
                 };
                 *slot = Arc::clone(template);
             }
@@ -529,7 +529,7 @@ impl ChartPlan {
     /// Nobody knows the value of such a line. Ask before the rows leave the plan.
     #[must_use]
     pub fn lines_without_cost(&self) -> BTreeSet<&ExtKey> {
-        let rows = self.lines.iter().flat_map(|lines|lines.iter());
+        let rows = self.lines.iter().flat_map(|lines| lines.iter());
         rows.filter(|row| row.standard_cost.is_none())
             .map(|row| &row.sales_order_line_id)
             .collect()
@@ -569,7 +569,9 @@ impl ChartPlan {
         );
         let lines = lines.into_iter().zip(&self.cases).enumerate();
         lines
-            .map(|(index, (lines, case))| self.rows(basis(index), *case, Arc::unwrap_or_clone(lines)))
+            .map(|(index, (lines, case))| {
+                self.rows(basis(index), *case, Arc::unwrap_or_clone(lines))
+            })
             .collect()
     }
 

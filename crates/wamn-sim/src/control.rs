@@ -377,7 +377,7 @@ pub async fn admit(pool: &PgPool, new: &NewRun) -> Result<RunHandle, Error> {
         sleep(LOCK_PAUSE).await;
     }
 
-    let mut tx = conn.begin().await?;
+    let mut tx = conn.begin_with(READ_COMMITTED).await?;
     mark_lost_runs(&mut tx).await?;
     let run_id = Uuid::now_v7();
     sqlx::query(
@@ -436,7 +436,7 @@ pub async fn fail_lost_runs(pool: &PgPool) -> Result<Vec<Uuid>, Error> {
 
 /// Does the work of [fail_lost_runs] and returns the new status of each run too.
 pub(crate) async fn end_lost_runs(pool: &PgPool) -> Result<Vec<(Uuid, RunStatus)>, Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with(READ_COMMITTED).await?;
     let mut attempt = 1;
     while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock($1)")
         .bind(SIMULATION_LOCK)
