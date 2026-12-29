@@ -2086,6 +2086,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         if early && !actual {
             let parts = self.world.parts(work, operation, self.scope);
             if !self.free_for(parts.clone(), entry.start_at, Some(work))? {
+                self.wake(entry.start_at, check);
                 self.wait_for_units(&parts, check);
                 return Ok(false);
             }
@@ -2141,6 +2142,7 @@ impl<'a, P: Planner> Engine<'a, P> {
                 .map(|(line, qty)| (NeedKey::JobLine(id, line), qty))
                 .collect();
             if !self.free_for(parts.clone(), entry.start_at, Some(WorkRef::Job(id)))? {
+                self.wake(entry.start_at, check);
                 self.wait_for_units(&parts, check);
                 return Ok(false);
             }

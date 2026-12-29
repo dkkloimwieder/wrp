@@ -637,3 +637,37 @@ fn step_32_bikes_and_trikes_share_wheels_after_one_loss() {
     let stock = run.world.stock().balance(&trike);
     assert_eq!(stock.usable() + stock.processing(), units(0));
 }
+
+#[test]
+fn step_29_retry_at_slot_without_a_stock_event() {
+    let (b, [bike, wheel, frame, spoke]) = bike_builder();
+    let plant = b.build(Opening {
+        sales: vec![sale("1", &bike, 2, 1), sale("2", &bike, 1, 2)],
+        stock: vec![(wheel, units(2)), (frame, units(3)), (spoke, units(12))],
+        ..Opening::default()
+    });
+    let mut events = losing(&[], &Events::default());
+    events.station_failure = Some((
+        sched_core::ExtKey("press".into()),
+        sched_core::TimeInterval {
+            start_at: hour(0, 8),
+            end_at: hour(1, 8),
+        },
+    ));
+    let run = plant.run(&Options {
+        days: 3,
+        replan_days: 3,
+        max_days_early: 1,
+        events: Some(&events),
+        ..Options::default()
+    });
+    let bench: Vec<_> = run.schedules[0]
+        .schedule
+        .operations
+        .iter()
+        .filter(|o| o.station.as_ref().is_some_and(|s| s.0 == "bench"))
+        .map(|o| o.start_at)
+        .collect();
+    assert_eq!(bench, [hour(0, 10), hour(0, 14)]);
+    assert_eq!(run.work(&bike)[0], (0, hour(0, 14), hour(0, 16)));
+}
