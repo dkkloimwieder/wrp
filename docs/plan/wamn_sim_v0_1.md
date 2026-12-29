@@ -617,7 +617,7 @@ An operation starts when all these conditions are true.
 - Its assigned parts are in stock. With `material_scope` `order`, the first operation waits for all parts of the job and takes them.
 
 If the previous job on the station ended before its scheduled end, the first job in the line can start early.
-The simulation releases a job when it is scheduled, while in the database a person releases it and the firm order keeps its limit until then.
+With `release_days` 0, the simulation releases a job when it starts. Otherwise, it releases a scheduled job only when its first scheduled start falls inside the firm window. In the database a person releases the job. The firm order keeps its limit until then.
 If the first job is due and cannot start, the station takes the next job in the line that can start.
 An operation without work needs no station.
 
@@ -688,7 +688,7 @@ If the current schedule does not know a sale on its need date, the sale takes on
 | Sales | Known from the start of the run. With `sales_known_days` N, known from N days before the need date. |
 | Item settings of the policy | They replace the stored values. The factory uses the real yield and the real part use of the random events. |
 | Shipped sale | Stays in the input as a fulfilled quantity, so it still consumes its forecast |
-| Running operation | Known end. MRP counts open shift hours from the actual start to the snapshot, even outside the slot. The scheduler gets the station closed until then. |
+| Running operation | Known end. MRP counts open shift hours of the booked station from the actual start to the snapshot, even outside the slot. It uses the work center only when no station is booked. The scheduler gets the station closed until then. |
 | Later operation of a started job | Starts no earlier than the end of the previous one plus move, wait and queue time |
 | Parts of a job | Parts already taken are no longer a need. The other parts need their real quantity. |
 | Finish of an open job | With `released_work_dates` `planned`, its planned receipt. With `schedule`, the end of its last operation in the last schedule. Until the job has an end, its supply keeps the MRP due date. |

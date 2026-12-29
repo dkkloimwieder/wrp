@@ -282,7 +282,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0035_scheduled_means_firm.sql` adds MRP dates and the settings for grouping, tolerance, capacity periods and firming.
   Publication firms a job when its first operation has a slot in the firm window.
   Until the schedule gives the job an end, MRP keeps its due date.
-  Count work only during open shifts of the work center from the actual start to the snapshot.
+  Count open shifts of the booked station from the actual start to the snapshot. Use the work center only when no station is booked.
 
 - `migrations/0036_supply_links.sql` stores `supply_links` on the system and the schedule.
   Use `mrp_core::shared::pools` for live balances after hard allocations.

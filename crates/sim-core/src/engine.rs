@@ -489,6 +489,9 @@ pub struct RandomEvents {
     /// Delay the first purchase of this item in a test.
     #[cfg(feature = "test-util")]
     pub late_purchase: Option<(String, u32)>,
+    /// One station failure at a fixed time in a test without random stops.
+    #[cfg(feature = "test-util")]
+    pub station_failure: Option<(sched_core::ExtKey, TimeInterval)>,
 }
 
 /// Units that a test loses at the end of one operation of one job.
@@ -585,6 +588,8 @@ impl RandomEvents {
             early_job: None,
             #[cfg(feature = "test-util")]
             late_purchase: None,
+            #[cfg(feature = "test-util")]
+            station_failure: None,
         })
     }
 
@@ -1092,6 +1097,16 @@ impl<'a, P: Planner> Engine<'a, P> {
             unknown_sales: BTreeSet::new(),
         };
         for index in 0..engine.stations.len() {
+            #[cfg(feature = "test-util")]
+            if let Some((station, stop)) = trial.events.and_then(|e| e.station_failure.as_ref())
+                && engine.stations[index].id == station
+            {
+                engine.stations[index].stop = Some(*stop);
+                engine
+                    .events
+                    .insert((stop.start_at, Event::StationStops(index)));
+                continue;
+            }
             engine.plan_stop(index);
         }
         let open: Vec<_> = engine.world.purchases().keys().copied().collect();

@@ -60,5 +60,5 @@
 ), capacity_options AS (
     SELECT ARRAY(SELECT DISTINCT work_center_id FROM placed
                  WHERE complete AND real_start IS NOT NULL) AS centers,
-           NULL::numeric AS override_pct
+           NULL::numeric AS override_pct, true AS published
 )

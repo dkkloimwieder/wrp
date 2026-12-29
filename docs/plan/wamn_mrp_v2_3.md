@@ -1141,7 +1141,8 @@ work with a first slot. Later jobs remain a preview.
 
 For firm and open jobs, read the slots of the last published schedule.
 Use the first start, the last finish and the hours on each booked day.
-Count open shift hours of the work center from the actual start to the snapshot, even outside the slot.
+Count open shift hours of the booked station from the actual start to the snapshot, even outside the slot.
+If several stations of the center are booked, use the last station in the schedule’s booking order, as the simulation does. For a group booking or no booked station, use the work center.
 Count overlapping shifts once. Without an active calendar, no shift hours count.
 Keep open work in the remaining slot. Book the remaining open hours today if they no longer fit in the slot.
 An open job with a past slot finishes no earlier than today.

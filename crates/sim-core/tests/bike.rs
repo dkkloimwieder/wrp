@@ -31,8 +31,8 @@ fn work(station: &str, hours: i64) -> Vec<SchedOperation> {
     vec![row]
 }
 
-/// A bike has 2 wheels and 1 frame, a wheel has 3 spokes. The sale of 4 bikes is due on day 10.
-fn shop() -> (Plant, Nodes) {
+/// A bike has 2 wheels and 1 frame, a wheel has 3 spokes.
+fn bike_builder() -> (PlantBuilder, Nodes) {
     let mut b = PlantBuilder::new(200);
     let nodes = ["bike", "wheel", "frame", "spoke"].map(|name| b.item(name));
     let [bike, wheel, frame, spoke] = &nodes;
@@ -53,6 +53,12 @@ fn shop() -> (Plant, Nodes) {
     b.make(wheel, 1, work("press", 1), &[(spoke, units(3), 0)]);
     b.catalog.buy(frame, 3);
     b.catalog.buy(spoke, 2);
+    (b, nodes)
+}
+
+fn shop() -> (Plant, Nodes) {
+    let (b, nodes) = bike_builder();
+    let bike = &nodes[0];
     let mut plant = b.build(Opening {
         sales: vec![sale("1", bike, 4, 10)],
         ..Opening::default()
@@ -262,4 +268,240 @@ fn step_20_the_press_can_start_a_job_without_a_date_for_its_second_part() {
     let run = plant.run_prepared(&prepared, &options);
     assert_eq!(run.work(&a), [(0, hour(0, 8), hour(0, 12))]);
     assert_eq!(run.work(&b), [(0, hour(0, 12), hour(0, 16))]);
+}
+
+/// Check all real orders, including the sizes of individual lots.
+fn orders(run: &Run, nodes: &Nodes, wheels: &[i64], bikes: &[i64], lost: i64, transfers: usize) {
+    let [bike, wheel, frame, spoke] = nodes;
+    let log = &run.log;
+    assert_eq!(log.created.len(), wheels.len() + bikes.len());
+    assert_eq!(log.placed.len(), wheels.len() + bikes.len());
+    assert_eq!(log.ordered.len(), transfers);
+    assert!(
+        run.world.jobs().is_empty()
+            && run.world.purchases().is_empty()
+            && run.world.transfers().is_empty()
+    );
+    for (product, part, lots, per, scrap) in
+        [(wheel, spoke, wheels, 3, lost), (bike, frame, bikes, 1, 0)]
+    {
+        let starts: Vec<_> = log
+            .finished
+            .iter()
+            .filter(|row| *row.2.node == *product)
+            .map(|row| row.2.start_qty)
+            .collect();
+        assert_eq!(starts, lots.iter().copied().map(units).collect::<Vec<_>>());
+        let total = lots.iter().sum::<i64>();
+        assert_eq!(made(run, product), [total, total - scrap, scrap].map(units));
+        assert_eq!(bought(run, part), units(total * per));
+    }
+}
+
+fn shifts(run: &Run, node: &PoolNodeKey, expected: &[(u32, i64, i64)]) {
+    let segments = run
+        .log
+        .started
+        .iter()
+        .filter(|row| row.node == *node)
+        .flat_map(|row| &row.run.segments);
+    let actual: Vec<_> = segments
+        .map(|s| (s.interval.start_at, s.interval.end_at))
+        .collect();
+    let times: Vec<_> = expected
+        .iter()
+        .map(|&(day, start, end)| (hour(day, start), hour(day, end)))
+        .collect();
+    assert_eq!(actual, times, "{node:?}");
+}
+
+#[test]
+fn step_21_frames_arrive_two_days_late() {
+    let (plant, nodes) = shop();
+    let [bike, wheel, frame, _] = &nodes;
+    let mut events = losing(&[], &Events::default());
+    events.late_purchase = Some((format!("number {}", frame.item_id.0), 2));
+    let run = run(&plant, 12, Some(&events));
+    show(&run, &nodes);
+    orders(&run, &nodes, &[8], &[4], 0, 0);
+    assert!(
+        run.log
+            .arrived
+            .iter()
+            .any(|row| row.3 == *frame && row.0 == hour(11, 0) && row.4 == units(4))
+    );
+    shifts(&run, wheel, &[(8, 8, 16)]);
+    shifts(&run, bike, &[(11, 8, 16)]);
+    assert_eq!(run.shipped(0), Some(hour(11, 16)));
+    check_empty(&run, &nodes);
+}
+
+fn two_sales() -> (Plant, Nodes) {
+    let (mut plant, nodes) = shop();
+    plant.opening.sales.push(sale("2", &nodes[0], 2, 12));
+    (plant, nodes)
+}
+
+#[test]
+fn step_22_two_separate_sales() {
+    let (plant, nodes) = two_sales();
+    let run = run(&plant, 14, None);
+    show(&run, &nodes);
+    orders(&run, &nodes, &[8, 4], &[4, 2], 0, 0);
+    shifts(&run, &nodes[1], &[(8, 8, 16), (10, 8, 12)]);
+    shifts(&run, &nodes[0], &[(9, 8, 16), (11, 8, 12)]);
+    assert_eq!(run.shipped(0), Some(hour(10, 0)));
+    assert_eq!(run.shipped(1), Some(hour(12, 0)));
+    check_empty(&run, &nodes);
+}
+
+#[test]
+fn step_23_safety_stock_covers_a_scrapped_wheel() {
+    let (mut plant, nodes) = shop();
+    let [bike, wheel, ..] = &nodes;
+    plant.opening.stock.push((wheel.clone(), units(2)));
+    for policy in &mut plant.catalog.policies {
+        if policy.item_id == wheel.item_id {
+            policy.safety_stock_qty = units(2);
+        }
+    }
+    let events = losing(&[(wheel, 1, 0, 1)], &Events::default());
+    let run = run(&plant, 16, Some(&events));
+    show(&run, &nodes);
+    orders(&run, &nodes, &[8, 1], &[4], 1, 0);
+    shifts(&run, wheel, &[(8, 8, 16), (11, 8, 9)]);
+    shifts(&run, bike, &[(9, 8, 16)]);
+    assert_eq!(run.shipped(0), Some(hour(10, 0)));
+    for node in &nodes {
+        let balance = run.world.stock().balance(node);
+        assert_eq!(
+            balance.usable(),
+            if node == wheel { units(2) } else { units(0) }
+        );
+        assert_eq!(balance.processing(), units(0));
+    }
+}
+
+#[test]
+fn step_24_press_stops_at_noon() {
+    let (plant, nodes) = shop();
+    let mut events = losing(&[], &Events::default());
+    let press = sched_core::ExtKey("press".into());
+    let stop = sched_core::TimeInterval {
+        start_at: hour(8, 12),
+        end_at: hour(8, 16),
+    };
+    events.station_failure = Some((press.clone(), stop));
+    let run = run(&plant, 12, Some(&events));
+    show(&run, &nodes);
+    assert_eq!(run.log.stops, [(press, hour(8, 12), hour(8, 16))]);
+    orders(&run, &nodes, &[8], &[4], 0, 0);
+    shifts(&run, &nodes[1], &[(8, 8, 12), (9, 8, 12)]);
+    shifts(&run, &nodes[0], &[(9, 12, 16), (10, 8, 12)]);
+    assert_eq!(run.shipped(0), Some(hour(10, 12)));
+    check_empty(&run, &nodes);
+}
+
+#[test]
+fn step_25_weekly_mrp_and_daily_schedules() {
+    let (plant, nodes) = shop();
+    let run = plant.run(&Options {
+        days: 12,
+        replan_days: 7,
+        schedule_days: Some(1),
+        ..Options::default()
+    });
+    show(&run, &nodes);
+    assert_eq!(run.log.plans, [hour(0, 0), hour(7, 0)]);
+    assert_eq!(
+        run.schedules.iter().map(|s| s.at).collect::<Vec<_>>(),
+        (0..12).map(|day| hour(day, 0)).collect::<Vec<_>>()
+    );
+    orders(&run, &nodes, &[8], &[4], 0, 0);
+    shifts(&run, &nodes[1], &[(8, 8, 16)]);
+    shifts(&run, &nodes[0], &[(9, 8, 16)]);
+    assert_eq!(run.shipped(0), Some(hour(10, 0)));
+    check_empty(&run, &nodes);
+}
+
+#[test]
+fn step_26_two_days_to_the_second_site() {
+    let (mut b, nodes) = bike_builder();
+    let [bike, wheel, ..] = &nodes;
+    let site = b.site(&[], 0);
+    let destination = b.catalog.item_at("bike", &site);
+    b.catalog.transfer(&destination, &bike.site_location_id, 2);
+    let mut plant = b.build(Opening {
+        sales: vec![sale("1", &destination, 4, 10)],
+        ..Opening::default()
+    });
+    for node in &nodes {
+        plant.make_whole(&node.item_id);
+    }
+    let run = run(&plant, 12, None);
+    show(&run, &nodes);
+    orders(&run, &nodes, &[8], &[4], 0, 1);
+    shifts(&run, wheel, &[(6, 8, 16)]);
+    shifts(&run, bike, &[(7, 8, 16)]);
+    assert_eq!(run.log.sent, [(bike.clone(), units(4))]);
+    assert_eq!(run.log.dispatched.len(), 1);
+    let (at, id, trip) = &run.log.dispatched[0];
+    assert_eq!((*at, trip.arrival_at), (hour(8, 0), hour(10, 0)));
+    assert!(run.log.arrived.contains(&(
+        hour(10, 0),
+        sim_core::ids::SupplyKey::Transfer(*id),
+        hour(10, 0),
+        destination.clone(),
+        units(4)
+    )));
+    assert_eq!(run.shipped(0), Some(hour(10, 0)));
+    check_empty(&run, &nodes);
+    let stock = run.world.stock().balance(&destination);
+    assert_eq!(stock.usable() + stock.processing(), units(0));
+}
+
+#[test]
+fn step_27_combined_sales_with_and_without_capacity() {
+    use sim_core::fixture::date;
+    for capacity in [false, true] {
+        let (mut plant, nodes) = two_sales();
+        plant.catalog.combine_start = mrp_core::CombineStart::FirstNeed;
+        for policy in &mut plant.catalog.policies {
+            policy.combine_days = 7;
+        }
+        if capacity {
+            common::random_plant::with_capacity(&mut plant);
+        }
+        let run = run(&plant, 14, None);
+        show(&run, &nodes);
+        let lots = &run.plan_of(0).plan.lots;
+        let expected = if capacity {
+            [(6, 8, 10), (12, 6, 8), (6, 5, 8), (36, 4, 6)]
+        } else {
+            [(6, 9, 10), (12, 8, 9), (6, 6, 9), (36, 6, 8)]
+        };
+        assert_eq!(lots.len(), 4);
+        for (node, (qty, start, due)) in nodes.iter().zip(expected) {
+            assert!(
+                lots.iter().any(|lot| *lot.node == *node
+                    && lot.quantity == units(qty)
+                    && lot.release_date == date(start)
+                    && lot.receipt_date == date(due)),
+                "{} {qty} ({start}>{due}), capacity {capacity}",
+                node.item_id.0
+            );
+        }
+        orders(&run, &nodes, &[12], &[6], 0, 0);
+        if capacity {
+            shifts(&run, &nodes[1], &[(6, 8, 16), (7, 8, 12)]);
+            shifts(&run, &nodes[0], &[(8, 8, 16), (9, 8, 12)]);
+            assert_eq!(run.shipped(0), Some(hour(10, 0)));
+        } else {
+            shifts(&run, &nodes[1], &[(8, 8, 16), (9, 8, 12)]);
+            shifts(&run, &nodes[0], &[(9, 12, 16), (10, 8, 16)]);
+            assert_eq!(run.shipped(0), Some(hour(10, 16)));
+        }
+        assert_eq!(run.shipped(1), Some(hour(12, 0)));
+        check_empty(&run, &nodes);
+    }
 }
