@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use std::sync::Arc;
+
 use mrp_core::{ExtKey, NodeKey, PlanningSnapshot};
 use rust_decimal::{Decimal, RoundingStrategy};
 
@@ -22,9 +24,9 @@ const EXACT_SCALE: u32 = 9;
 pub struct AverageDemand {
     /// Simulated days, warm-up included.
     days: u64,
-    places: BTreeMap<NodeKey, Need>,
+    places: Arc<BTreeMap<NodeKey, Need>>,
     /// Items that somebody sells or uses in parts of a unit. An item with whole units is not one.
-    fractional: BTreeSet<ExtKey>,
+    fractional: Arc<BTreeSet<ExtKey>>,
 }
 
 /// Units that one item and site needs in some days.
@@ -368,7 +370,27 @@ pub fn average_demand(
     }
     Ok(AverageDemand {
         days: settings.simulated_days().max(1),
-        places,
-        fractional,
+        places: places.into(),
+        fractional: fractional.into(),
     })
+}
+
+#[test]
+fn repeated_demand_shares_the_item_data() {
+    let item = ExtKey("part".into());
+    let node = NodeKey {
+        item_id: item.clone(),
+        site_location_id: ExtKey("site".into()),
+    };
+    let demand = AverageDemand {
+        days: 1,
+        places: BTreeMap::from([(node.clone(), Need::default())]).into(),
+        fractional: BTreeSet::from([item.clone()]).into(),
+    };
+    let copy = demand.clone();
+    assert!(std::ptr::eq(&demand.places[&node], &copy.places[&node]));
+    assert!(std::ptr::eq(
+        demand.fractional.get(&item).unwrap(),
+        copy.fractional.get(&item).unwrap()
+    ));
 }

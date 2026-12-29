@@ -1139,9 +1139,13 @@ fn demands(
             demands.push(same.clone());
             continue;
         }
-        let mut inputs = base.clone();
-        sim_core::conditions::apply(&mut inputs, condition, settings.seed)?;
-        let demand = average_demand(&inputs, context, settings)?;
+        let demand = if condition.changes_data() {
+            let mut inputs = base.clone();
+            sim_core::conditions::apply(&mut inputs, condition, settings.seed)?;
+            average_demand(&inputs, context, settings)?
+        } else {
+            average_demand(base, context, settings)?
+        };
         done.insert(key, demand.clone());
         demands.push(demand);
     }

@@ -346,17 +346,19 @@ impl StartData {
         // A policy changes no sale, so each condition has one list.
         let base = self.bases.first().ok_or_else(missing)?;
         let mut sales = Vec::with_capacity(self.settings.conditions.len());
+        let whole = base.snapshot.whole_items();
         for condition in &self.settings.conditions {
-            let mut inputs = Arc::clone(base);
-            if condition.changes_data() {
-                conditions::apply(Arc::make_mut(&mut inputs), condition, self.settings.seed)?;
-            }
-            sales.push(inputs);
+            sales.push(conditions::chart_sales(
+                &base.opening.sales,
+                condition,
+                &whole,
+                self.settings.seed,
+            )?);
         }
         let mut cases = Vec::with_capacity(self.cases.len());
         for start in &self.cases {
             let inputs = sales.get(start.case.condition).ok_or_else(missing)?;
-            cases.push((start.case, inputs.opening.sales.as_slice()));
+            cases.push((start.case, inputs.as_ref()));
         }
         ChartPlan::new(&ChartInput {
             clock: &factory.clock,
