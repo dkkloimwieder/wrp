@@ -622,3 +622,45 @@ async fn step_20_the_first_slot_firms_work_with_an_undated_second_part(pool: PgP
     assert_eq!(supply.revised_eta_date, None);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn step_30_inactive_operation_warns_in_both_modes(pool: PgPool) -> TestResult {
+    use sched_core::shared::SupplyLinks::{Fixed, Shared};
+    let (job, _, need) = planned(&pool).await?;
+    job.peg(need, "inventory", None, None, false).await?;
+    sqlx::query("UPDATE bom_operation SET status_id=(SELECT id FROM bom_operation_status WHERE code='inactive') WHERE line_number=20").execute(&pool).await?;
+    let mut opts = options(&job, Operation, 0).extract;
+    opts.capacity_mode = sched_core::CapacityMode::Finite;
+    for mode in [Fixed, Shared] {
+        opts.supply_links = Some(mode);
+        let missing = extract(&pool, &opts).await?;
+        sqlx::query("UPDATE bom_operation_line SET bom_operation_id=(SELECT id FROM bom_operation WHERE line_number=10), line_number=2 WHERE number='finish-1'").execute(&pool).await?;
+        let first = extract(&pool, &opts).await?;
+        assert_eq!(first.snapshot, missing.snapshot);
+        assert_eq!(missing.warnings.len(), first.warnings.len() + 1);
+        assert!(
+            missing.warnings.iter().any(|w| [
+                "test-part",
+                "test-raw",
+                "finish-1",
+                "finish",
+                "first step"
+            ]
+            .iter()
+            .all(|s| w.contains(s))),
+            "{:?}",
+            missing.warnings
+        );
+        sqlx::query("UPDATE bom_operation_line SET bom_operation_id=(SELECT id FROM bom_operation WHERE line_number=20), line_number=1 WHERE number='finish-1'").execute(&pool).await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn step_30_finished_operation_needs_no_warning(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    work_step(&job, 20).await?;
+    sqlx::query("UPDATE work_order_operation SET status_id=(SELECT id FROM work_order_operation_status WHERE code='closed') WHERE id=$1").bind(job.op).execute(&pool).await?;
+    assert!(job.read().await?.warnings.is_empty());
+    Ok(())
+}

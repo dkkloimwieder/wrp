@@ -507,6 +507,7 @@ pub(super) async fn load(
             .map(|input| input.row(clock, &known, &mut items))
             .collect::<Result<Vec<_>, _>>()?
     };
+    warn_missing_operations(db, mrp_run_id, data).await?;
     let mut links = resolve(&mut data.snapshot, rows, &context);
     let cyclic = cycles::find(&data.snapshot, &links.edges);
     if fail_fast && let Some((name, fault)) = cyclic.first_key_value() {
@@ -643,4 +644,54 @@ async fn lags(
         );
     }
     Ok(result)
+}
+
+// Both supply modes fall back to the first step of an advisory order. Work order
+// lines belong to real operations, including finished steps outside the snapshot.
+async fn warn_missing_operations(
+    db: &mut PgConnection,
+    run: Uuid,
+    data: &mut Extracted,
+) -> Result<(), Error> {
+    let orders: BTreeMap<_, _> = data
+        .snapshot
+        .orders
+        .iter()
+        .map(|o| (&o.order_ref, o.durable_key.as_str()))
+        .collect();
+    let rows = sqlx::query(
+        "WITH parts AS (
+            SELECT false AS firm, p.id, p.bom_revision_id, r.bom_operation_line_id, r.item_id
+            FROM mrp_requirement r JOIN mrp_planned_order p
+              ON p.mrp_run_id=r.mrp_run_id AND p.id=r.demand_planned_order_id
+            WHERE r.mrp_run_id=$1 AND r.bom_operation_line_id IS NOT NULL
+            UNION ALL
+            SELECT true, f.id, f.bom_revision_id, l.bom_operation_line_id, l.item_id
+            FROM mrp_firm_planned_order f JOIN mrp_firm_planned_order_line l ON l.firm_planned_order_id=f.id
+            WHERE f.status='firmed' AND l.bom_operation_line_id IS NOT NULL
+        )
+        SELECT p.firm,p.id,i.number AS item,l.number AS line,o.number AS operation,o.line_number
+        FROM parts p JOIN bom_operation_line l ON l.id=p.bom_operation_line_id
+        JOIN item i ON i.id=p.item_id
+        JOIN bom_operation o ON o.id=l.bom_operation_id
+        JOIN bom_operation_status s ON s.id=o.status_id
+        WHERE s.code <> 'active' OR o.bom_revision_id IS DISTINCT FROM p.bom_revision_id
+        ORDER BY p.firm,p.id,o.line_number,l.number,i.number")
+        .bind(run).fetch_all(db).await?;
+    for row in rows {
+        let id = key(row.try_get("id")?);
+        let owner = if row.try_get("firm")? {
+            OrderRef::FirmPlannedOrder(id)
+        } else {
+            OrderRef::PlannedOrder(id)
+        };
+        if let Some(order) = orders.get(&owner) {
+            let item: &str = row.try_get("item")?;
+            let line: &str = row.try_get("line")?;
+            let operation: &str = row.try_get("operation")?;
+            let number: i32 = row.try_get("line_number")?;
+            data.warnings.push(format!("Order {order}, line {line} for part {item} names unknown or inactive operation {operation} ({number}). The part is planned at the first step."));
+        }
+    }
+    Ok(())
 }
