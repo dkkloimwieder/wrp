@@ -58,6 +58,29 @@ pub fn apply(
     Ok(())
 }
 
+/// Only sales quantities can change the rows used by the charts.
+pub(crate) fn chart_sales<'a>(
+    sales: &'a [OpenSale],
+    condition: &Condition,
+    whole: &std::collections::BTreeSet<&mrp_core::ExtKey>,
+    seed: u64,
+) -> Result<std::borrow::Cow<'a, [OpenSale]>, SimError> {
+    let Some(factor) = factor(condition.sales_qty) else {
+        return Ok(std::borrow::Cow::Borrowed(sales));
+    };
+    let mut changed = sales.to_vec();
+    for sale in &mut changed {
+        sale.quantity = sales_quantity(
+            &sale.durable_key,
+            sale.quantity,
+            whole.contains(&sale.node.item_id),
+            factor,
+            seed,
+        )?;
+    }
+    Ok(std::borrow::Cow::Owned(changed))
+}
+
 /// Returns the factory of a condition. Without a change, it is the stored one.
 ///
 /// # Errors

@@ -1048,7 +1048,12 @@ async fn answer(
     } else {
         Calendar::default()
     };
-    let prepared = prepare(db, run, tables, query).await?;
+    let retained = if is_late(metric, unit) || limits.is_some() {
+        super::read::Retained::FixedLimits
+    } else {
+        super::read::Retained::AutomaticLimits
+    };
+    let prepared = prepare(db, run, tables, query, retained).await?;
     let plan = Arc::new(prepared.plan.clone());
     let shape = Arc::new(Shape {
         metric,

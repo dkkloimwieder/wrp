@@ -13,7 +13,7 @@ pub const STORED_DATA: &str = "stored data";
 /// One set of outside conditions. Each policy runs in each of them.
 ///
 /// An absent change keeps the stored data.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Condition {
     /// Unique name in the results.
@@ -65,10 +65,17 @@ impl Condition {
     /// Returns whether two conditions have the same planning inputs and the same factory.
     #[must_use]
     pub fn has_same_data(&self, other: &Self) -> bool {
-        self.supplier_lead_time_days == other.supplier_lead_time_days
-            && self.transfer_days == other.transfer_days
-            && self.setup_time == other.setup_time
-            && self.sales_qty == other.sales_qty
+        self.data_key() == other.data_key()
+    }
+
+    /// Returns the changes shared by cases with the same planning and factory data.
+    pub fn data_key(&self) -> impl Eq + std::hash::Hash + use<> {
+        (
+            self.supplier_lead_time_days,
+            self.transfer_days,
+            self.setup_time,
+            self.sales_qty,
+        )
     }
 
     /// Returns the days before its need date on which a plan sees a sale.

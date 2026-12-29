@@ -52,7 +52,8 @@ The same settings and the same data give the same result, with every number of t
 The settings are one JSON document. An unknown field is an error. Null means the same as an omitted field.
 Decimal values are text, because JSON readers can round a number.
 All faults come in one answer. Each fault names its field, for example `policies[1].capacity_limit_pct`.
-If the list has more than 50 policies, the answer covers only the first 51 of them.
+If the list has more than 1,000 policies, the answer covers only the first 1,001 of them.
+The POST requests to `/api/simulation/run`, `/api/simulation/check`, `/api/simulation/{id}/test` and `/api/simulation/{id}/test/check` accept up to 16 MB (16,777,216 bytes). A larger body gets HTTP 413.
 
 | Setting | Values | If omitted |
 | --- | --- | --- |
@@ -71,7 +72,7 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | `stock_data_set` | object with the field `id`, only with `stock_from` `data_set` | required there |
 | `generated_orders` | object, only with `orders_from` `generated` | the values of the preset |
 | `generated_stock` | object, only with `stock_from` `generated` | the values below |
-| `policies` | 1 to 50 | required |
+| `policies` | 1 to 1,000 | required |
 | `conditions` | list of entries with a name, see below | one condition with the stored data |
 | `event_variants` | see section 8 | no events |
 | `vary` | at most 20 entries, see below | none |
@@ -222,7 +223,7 @@ A policy contains only our own decisions. A condition is the world outside of th
   The random number depends on the seed and the line, and not on the trial, the policy or the condition. So a higher percent never gives a line less.
 - **Notice of sales.** With `sales_known_days` N, a plan sees only the sales with a need date up to N days after its own date. Section 7 has the rules.
 - A policy is compared only with the first policy in the same condition.
-- Policies * conditions * combinations of the event variants is at most 50.
+- Policies * conditions * combinations of the event variants is at most 1,000.
 - If a change has no effect, the run has a warning. An example is a transfer time in a catalog without a transfer source.
 - If `sales_known_days` hides a sale and a policy has no forecast that its plans can use, the run has a warning too. MRP then orders too late for each lead time that is longer than the notice.
 - `sales_qty` and `sales_known_days` also change generated orders. Generated orders have no forecast, so a hidden generated sale always gives this warning.
@@ -240,13 +241,13 @@ A policy contains only our own decisions. A condition is the world outside of th
 
 - `place` is `policy`, `item_settings` or `conditions`.
 - For `item_settings` and `conditions`, a value is a change such as `{"set": 5}`. Null means the stored value. The optional field `group` limits a value of `item_settings` to one item group.
-- An entry has 1 to 49 values in the form of the setting.
+- An entry has 1 to 999 values in the form of the setting.
 - Each value gives one more policy, a copy of the first one with this value. The new policies follow the given ones in the order of `vary`. The example gives five more policies.
 - With the place `conditions`, each value gives one more condition in the same way, for example `{"place": "conditions", "setting": "sales_qty", "values": [{"percent": "-20"}, {"percent": "20"}]}`. Null is the stored value.
 - By default, each new policy or condition changes one setting of the first entry. With `vary_combinations` true, two settings of conditions give one condition for each pair of values. Two policy or item settings work the same way. Every policy runs in every condition, so a mixed pair already gives all combinations.
 - The name lists each changed setting and value, for example "Sales quantity: +10 %". A repeated name gets " (2)".
 - The run skips copies equal to an earlier entry and reports the number skipped. An omitted setting is equal to its system setting.
-- Multiply policies by conditions and event combinations. If the result exceeds 50 cases, the fault gives the exact count.
+- Multiply policies by conditions and event combinations. If the result exceeds 1,000 cases, the fault gives the exact count.
 - If a rule of the complete run refuses a value, the fault names the value, for example `vary[0].values[1]`.
 
 ### Item settings
@@ -321,7 +322,7 @@ order quantity = average daily demand * the longer of the order period and 2 * r
 
 **Changed items.** The check, the detail and the command show one row for each policy, condition, setting and group: the items to which the setting can apply, the changed items, and the average before and after. A setting that changes no item gives a warning.
 
-**Single items.** The list `items` of `item_settings` has at most 50 entries. Each entry has the number of an `item` and of a `site`, and the settings of the table with `set` or `percent`, for example `{"item": "D10-P0001", "site": "D10-SITE", "safety_stock_qty": {"set": "10"}}`.
+**Single items.** A new run allows up to 200,000 entries in `item_settings.items`. Changes for a group or for all items do not count. For `vary`, count all written entries. Add the first policy’s entry count times the number of new policies. For a test, multiply the selected policy’s entry count by the number of test policies. Include the base, each separate policy and the combined policy if present. Add each requested change once, including updates and work center changes. The request can contain up to 16 MiB. Each entry has the number of an `item` and of a `site`, and the settings of the table with `set` or `percent`, for example `{"item": "D10-P0001", "site": "D10-SITE", "safety_stock_qty": {"set": "10"}}`.
 
 - An entry wins over the group of its item, for each setting alone. The other settings of the item still follow the group.
 - One form of the safety stock in an entry replaces the other form of the group.
@@ -333,7 +334,8 @@ order quantity = average daily demand * the longer of the order period and 2 * r
 
 A test starts from a policy of a completed run. It has the same seed, trials, events, conditions and data setup. It can also have only one of the conditions.
 The selected policy must have results in each of these conditions. A policy of an old run keeps its old rules for schedules, releases and short production.
-Its first policy is the selected policy without a change. One policy follows for each change, at most 10, and a last policy has all changes together. With one change there is no last policy.
+A test needs at least one change. Count the base, each change and the combined policy for two or more changes against the limit of 1,000 cases across all conditions. Each policy allows 20 work centers with extra hours. The request limit is 16 MiB for both the test and `/test/check`.
+Its first policy is the selected policy without a change. One policy follows for each change, and a last policy has all changes together. With one change there is no last policy.
 
 - `settings.test` has the ID of the first run and the changes. A delete of the first run does not delete the test.
 - The result of a policy is its value minus the value of the first policy, first in each trial. The mean, the value at 10 percent and the value at 90 percent follow from these differences. The values are the late days, the lines on time, the average stock value and the holding cost.
@@ -726,7 +728,7 @@ Example: MRP runs each 7 days, and N is 3. The plan of day 0 sees the sales unti
 
 The setting `event_variants` has a list of variants for each event. An event without a variant never happens.
 One variant counts in every case. If an event has several variants, the run compares them.
-Each combination of the variants of all events is then one condition, and each policy runs in each condition. Policies * conditions is at most 50.
+Each combination of the variants of all events is then one condition, and each policy runs in each condition. Policies * conditions is at most 1,000.
 The name of a condition has the variants that differ, for example "Late purchases: 40 %, 5 to 15 days". A policy is compared only with the first policy in the same condition.
 
 ```json
@@ -1018,8 +1020,11 @@ So a reader can calculate a percentile of a day, a week, an item or a customer. 
 | Sales lines | 100,000 | 4,000,000 | no lines |
 | Stock of items and hours of work centers | no limit | 40,000,000 | no start |
 
+For all seven limits, count the smaller of the number of cases and the number of worker threads plus three. Two cases can wait in the queue while one is written. The default thread count is the number of processors. The library function `run` keeps and counts every case.
+The complete report and the results of a test of changes allow 500,000 stored trial rows. Above that, the API returns HTTP 422 with `too_many_rows` and the command cannot print the report. The stored rows remain available in pages.
+
 Above the first three limits, the run stores a warning and all other results.
-These two have (items at sites + work centers) * counted days * cases * trials values. For example, 500 items at one site and 20 work centers with 180 days, 8 policies and 20 trials have 14,976,000 values. Above its limit, the check gives the error `too_many_values` with these numbers. A start without a check fails before its first trial.
+The stock and hours together have (items at sites + work centers) * counted days * cases * trials values. For example, 500 items at one site and 20 work centers with 180 days, 8 policies, 5 threads and 20 trials have 14,976,000 values. Above its limit, the check gives the error `too_many_values` with these numbers. A start without a check fails before its first trial.
 
 ### Late days and their reasons
 
@@ -1154,6 +1159,8 @@ A request can name a base: another policy, another condition or both. Each row t
 - If all due lines of a trial shipped on time, the trial has no average of the days late. In a difference it counts as 0 days, because otherwise the best trials disappear.
 - If no line shipped late and a line did not ship, nobody knows the days late. The trial then has no difference, because 0 days make the worst trial look like the best one. The days past the need date also contain the open lines, so use them for this comparison.
 - If the base has no results, the rows keep their values and have no difference. The answer names the base.
+- Before sorting ordinary metric pages without a base, the service counts the selected source values in each table. The limits are 400,000 for days, 300,000 for site days, 4,000,000 for sales lines and 40,000,000 for vendors, work centers without dates, item costs and old weekly stock. Count each selected trial, except that item costs already combine all trials. Daily item and work center pages keep the row limit below.
+- Automatic distribution classes use the same source limits and allow 40,000,000 daily item or work center values. Count all successful cases and trials, including hidden ones. Fixed classes and limits supplied by the caller need no such count. Above a source limit the error is `too_many_rows`. A smaller page still needs the same calculation.
 - An answer with a base has at most 500,000 rows on all pages, because the service keeps all of them in memory.
   The same limit applies without a base to the daily values of items and work centers. The service counts these rows before it reads them. A larger request gets the error `too_many_rows`.
 - The costs of the supplied units have only a difference of the statistics.
@@ -1229,25 +1236,28 @@ A completed run without rows in `sim_case` is older than this table. It has one 
 
 `sim_run.start_data` has one checksum for each of five parts of the data: `catalog`, `stock`, `purchases`, `sales` and `open_orders`. An older run has no `open_orders`. Two runs with equal checksums started with the same data. Any change of a row counts, also of a name.
 If the run made its orders or its stock, these rows count in place of those of the database. With generated orders, the reservations do not count either.
-`sim_run.calculation_started_at` is the time after the read of the start data. `sim_run.seconds_per_replan` is the time from there to the end of the calculation, divided by the replans that the run made. A run in progress has its speed until now. A failed or canceled run has none. `sim_run.open_replans` is the number of plans that a run in progress probably still makes.
+`sim_run.calculation_started_at` is the time after the read of the start data. `sim_run.seconds_per_replan` is the time from there to the end of the calculation, divided by the replans that the run made. Time when all workers wait for storage and the time to finish writing after the calculation do not count. A run in progress has its speed until now. A failed or canceled run has none. `sim_run.open_replans` is the number of plans that a run in progress probably still makes.
 
 ## 11. One run in the database
 
 - One simulation runs in a database at a time. Its database session holds the advisory lock `WAMN-SIM` from the start to the end.
   A second start gets an error with the ID of the running run. The API answers HTTP 409.
-- The same session writes the counters and the time about every two seconds. If this fails, the run stops and stores nothing.
+- The same session writes the counters and the time about every two seconds, also during a case write. If this fails, the run stops.
+- The limit of `replans_total` is 200,800,000 schedules, including the warm-up and all extra days of every trial. The fault gives both the total and the limit.
 - The number of extra days is not known before the end of a trial. So `replans_total` has the schedules of all extra days, and it never changes. A schedule counts with and without a new plan.
   If a trial ends earlier, `replans_done` also gets the replans that this trial did not need.
   The quotient of both never falls, and it reaches 1 only with the last trial. It jumps at the end of a trial. An estimate of the remaining time from this quotient is too high until the first trials end.
 - A cancel also works in the extra days.
-- The session stores all results and the state `completed` in one transaction. A failed run has no results.
+- The first trial of a case reserves its result rows. The last trial sends the case to a separate database session. At most two finished cases wait in the queue. If it is full, the threads wait.
+- The session writes each case in one transaction and frees its rows. The run stays `running`. The final transaction adds the warnings in case order and sets the state to `completed`. Only then can readers see the results.
+- Failure or cancel removes every stored case and its results. After a stop, the next start or cancel does the same.
 - If the program stops, the run stays `running` without its lock. The next start marks it as `failed`. Each start of the API service does the same.
 - If only the session ends, the program marks the run as `failed` itself. The API service writes the reason of each background run with an error to its log.
 - A run cannot continue after a stop.
 - Anybody can cancel a running run, also from another process. The request is the time `sim_run.cancel_requested_at`.
   The session of the run reads it with each sign of life. Then each thread stops before its next plan, and the run ends as `canceled` without results and without an error message. Its counters stay.
   The lock stays until the last thread stops, so two runs never calculate at the same time. A run that still reads its start data gives up its queries at once and waits only for the calculation in work. The signs of life go on until the end.
-- A cancel and the end of a run lock the same row, so exactly one of them wins. A stored request always wins against later results or a later failure. If the results are already in the write, the cancel waits for its end and then gets an error with the status `completed`. The write takes a few seconds, and more than a minute for a very large run. During this time all schedules count as done.
+- A cancel and the end of a run lock the same row, so exactly one of them wins. A stored request always wins against later results or a later failure. A cancel can pass a case write. The run waits for at most that write before cleanup. If the final transaction already completed the run, cancel returns HTTP 409.
 - If no session holds the lock, the cancel ends the run at once. The next start also marks a lost run with a request as `canceled` and not as `failed`.
 - A delete removes up to 100 completed, failed or canceled runs with all their results in one transaction, or none of them. It refuses a run with the state `running`, also one with a dead program. Cancel such a run first.
 - The run stores the warnings as soon as it has read its start data. Until then `sim_run.warnings` is null. The command prints them, the API service writes them to its log and the detail of the API shows them.

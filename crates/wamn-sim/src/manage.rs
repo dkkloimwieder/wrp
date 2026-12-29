@@ -20,8 +20,7 @@ pub const MAX_DELETED_RUNS: usize = 100;
 ///
 /// The returned status is [running](RunStatus::Running) while the run still
 /// stops. A call takes a quarter of a second for a run that is alive, for the
-/// same reason as [fail_lost_runs]. While the run stores its results, the call
-/// waits for the end of this write.
+/// same reason as [fail_lost_runs]. The request can pass a case write.
 ///
 /// # Errors
 ///
@@ -31,7 +30,7 @@ pub async fn cancel_run(pool: &PgPool, id: Uuid) -> Result<RunStatus, Error> {
     let mut tx = pool.begin_with(READ_COMMITTED).await?;
     // The end of a run takes the same row lock. So the first of the two decides.
     let status: Option<RunStatus> =
-        sqlx::query_scalar("SELECT status FROM sim_run WHERE id = $1 FOR UPDATE")
+        sqlx::query_scalar("SELECT status FROM sim_run WHERE id = $1 FOR NO KEY UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;

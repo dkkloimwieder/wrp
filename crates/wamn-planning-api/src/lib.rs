@@ -32,7 +32,7 @@ use sqlx::PgPool;
 
 const EXPORT_SEND_TIMEOUT: Duration = Duration::from_secs(60);
 const IMPORT_BYTES: usize = 64 * 1024 * 1024;
-const DATA_SET_BYTES: usize = 16 * 1024 * 1024;
+const SIMULATION_BYTES: usize = 16 * 1024 * 1024;
 
 /// Builds the service for one database.
 ///
@@ -124,8 +124,14 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
                 .post(read::scheduling_export)
                 .layer(send_timeout),
         )
-        .route("/api/simulation/run", post(simulation::run))
-        .route("/api/simulation/check", post(simulation::check))
+        .route(
+            "/api/simulation/run",
+            post(simulation::run).layer(DefaultBodyLimit::max(SIMULATION_BYTES)),
+        )
+        .route(
+            "/api/simulation/check",
+            post(simulation::check).layer(DefaultBodyLimit::max(SIMULATION_BYTES)),
+        )
         .route("/api/simulation/setting", get(simulation::settings))
         .route("/api/simulation", get(simulation::list))
         .route(
@@ -135,18 +141,20 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
         .route("/api/simulation/{id}/cancel", post(simulation::cancel))
         .route(
             "/api/simulation/{id}/test",
-            get(simulation::test_result).post(simulation::test),
+            get(simulation::test_result)
+                .post(simulation::test)
+                .layer(DefaultBodyLimit::max(SIMULATION_BYTES)),
         )
         .route(
             "/api/simulation/{id}/test/check",
-            post(simulation::check_test),
+            post(simulation::check_test).layer(DefaultBodyLimit::max(SIMULATION_BYTES)),
         )
         .route("/api/simulation/delete", post(simulation::delete))
         .route(
             "/api/simulation/data-set",
             get(simulation::data_set::list)
                 .post(simulation::data_set::post)
-                .layer(DefaultBodyLimit::max(DATA_SET_BYTES)),
+                .layer(DefaultBodyLimit::max(SIMULATION_BYTES)),
         )
         .route(
             "/api/simulation/data-set/delete",

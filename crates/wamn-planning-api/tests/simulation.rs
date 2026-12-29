@@ -1089,3 +1089,42 @@ async fn step_31_library_rejects_retired_priority_before_admission(pool: PgPool)
     assert_eq!(runs(&pool).await?, 0);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn four_requests_refuse_item_entries_before_reading_start_data(pool: PgPool) -> TestResult {
+    let keys = keys(&pool).await?;
+    let mut first = new_run();
+    let items: Vec<_> = (0..201)
+        .map(|i| json!({"item":i.to_string(),"site":"S","safety_stock_qty":{"set":"1"}}))
+        .collect();
+    first.settings["policies"][0]["item_settings"] = json!({"items":items});
+    let mut run = admit(&pool, &first).await?;
+    let path = format!("/api/simulation/{}/test", run.run_id());
+    run.finish(&result(keys), Counters::default()).await?;
+
+    // An attempted read of live orders would now fail.
+    sqlx::query("ALTER TABLE sales_order_line RENAME TO unreadable_lines")
+        .execute(&pool)
+        .await?;
+    let mut body = settings();
+    body["orders_from"] = json!("generated");
+    body["policies"] = json!([first.settings["policies"][0].take()]);
+    body["vary"] = json!([{"place":"policy","setting":"max_days_early","values":(1..=999).collect::<Vec<_>>()}]);
+    let test = json!({"policy":1,"items":(0..998).map(|i|json!({"item":i.to_string(),"site":"S","safety_stock_qty":{"set":"2"}})).collect::<Vec<_>>()});
+    for (url, request, status, count) in [
+        (RUN, &body, 422, "201000"),
+        ("/api/simulation/check", &body, 200, "201000"),
+        (&path, &test, 422, "201998"),
+        (&format!("{path}/check"), &test, 422, "201998"),
+    ] {
+        let answer = call(&pool, "POST", url, request, status).await?;
+        assert!(
+            answer["errors"][0]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(count)),
+            "{answer}"
+        );
+    }
+    assert_eq!(runs(&pool).await?, 1);
+    Ok(())
+}

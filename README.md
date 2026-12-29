@@ -525,7 +525,7 @@ Only one simulation runs in a database at a time.
 Press Ctrl-C to cancel the run of the command. A canceled run keeps its progress numbers and has no results.
 `run` returns the exit code 0 for a completed run and 3 for a canceled run. An error or a failed run gives 1, and wrong arguments give 2.
 A second Ctrl-C, or one after the end of the calculation, ends the command at once with the code 130.
-If the command dies in another way, the run has no results. The next start marks it as failed, or `cancel` ends it at once.
+If the command stops before the end, the next start or `cancel` removes all results of the unfinished run.
 
 ## Planning API
 
@@ -1159,8 +1159,13 @@ curl -fsS "$api/simulation?status=completed&limit=10" | jq '.simulations'
 - Data that a simulation cannot start with also gives HTTP 422, with a code and the number of rows. The service finds other problems of the data later, because they need the complete data. The run then ends as `failed`, and `error_message` is one line of text. It names at most ten records for each type of problem and gives the number of the others. Some problems appear only after you correct the first ones, for example a station that never opens or an error of MRP or the scheduler.
 - `warnings` in the detail lists facts about the data that do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. The list is null until the run has read its data. The service also writes the warnings to its log.
 - If another simulation runs in the database, the answer is HTTP 409 with its `run_id`.
-- `replans_total` has the schedules of all extra days, with and without an MRP run. If a trial ends earlier, `replans_done` also counts the schedules that it did not need. So the quotient never falls, and it reaches 1 only with the last trial.
-- `POST /api/simulation/{id}/test` tests at most 10 changes of single items or work centers, with the settings of a completed run. `/test/check` gives the estimated time first, and `GET /api/simulation/{id}/test` has the effect of each change.
+- A run accepts up to 1,000 policies and 1,000 cases in total. Count each policy in every condition, including event combinations. The request can contain up to 16 MiB. Each of the 20 entries of `vary` can have up to 999 values.
+- A new run allows up to 200,000 entries in `item_settings.items`. Changes for a group or for all items do not count. For `vary`, count all written entries. Add the first policy’s entry count times the number of new policies. For a test, multiply the selected policy’s entry count by the number of test policies. Include the base, each separate policy and the combined policy if present. Add each requested change once, including updates and work center changes.
+- The POST requests to `/api/simulation/run`, `/api/simulation/check`, `/api/simulation/{id}/test` and `/api/simulation/{id}/test/check` accept up to 16 MB (16,777,216 bytes). A larger body gets HTTP 413.
+- The service stores each finished case in one transaction. Readers see results only after the run completes. A failure of the first policy ends the run and removes all results. A later policy can fail in one condition while the other cases keep their results.
+- The limit of `replans_total` is 200,800,000. It includes the warm-up and all trials of every case. `replans_total` has the schedules of all extra days, with and without an MRP run. If a trial ends earlier, `replans_done` also counts the schedules that it did not need. So the quotient never falls, and it reaches 1 only with the last trial.
+- A test needs at least one change. Count the base, each change and the combined policy for two or more changes against the limit of 1,000 cases across all conditions. Each policy allows 20 work centers with extra hours.
+- `POST /api/simulation/{id}/test` tests one or more changes of single items or work centers, with the settings of a completed run. `/test/check` accepts up to 16 MiB and gives the estimated time first, and `GET /api/simulation/{id}/test` has the effect of each change.
 - `vendor_choice` of a policy prefers the cheapest, the fastest or the most reliable vendor of each item. The events `vendor_performance` and `vendor_outages` give each vendor its own late orders and outages.
 - `extra_hours` of a policy lets the stations of a work center work longer after their last shift of each day. The factory, the scheduler, MRP and the open hours of the results use the longer days. The stored shifts never change, and the results have no price of these hours. Send `[{"work_center": "D10-W7", "site": "D10-SITE", "hours": "2"}]`.
 - If an event of `event_variants` has several variants, each policy runs with each of them. The detail has one condition for each combination.
@@ -1285,7 +1290,7 @@ curl -fsS --json "{\"ids\":[\"$run_id\"]}" "$api/simulation/delete" | jq
 ```
 
 - The cancel answers with HTTP 202. The run always ends as `canceled` after that. This takes a few seconds, because each thread completes its present plan first.
-- If the run already stores its results, the cancel waits for the end of this write. This can take more than a minute for a very large run. The answer is then HTTP 409 with the status `completed`.
+- A cancel can pass a case write. The run finishes at most that write before removing its results. If the run already ended, the answer is HTTP 409.
 - The run can belong to another process, for example the command `wamn-sim`. If this process is dead, the answer already has the status `canceled`.
 - A completed, failed or canceled run gives HTTP 409 with its status.
 - The delete accepts up to 100 different IDs of completed, failed and canceled runs. It deletes all of them with their results, or none.
@@ -1320,6 +1325,8 @@ curl -fsS "$api/simulation/$run_id/metric/distribution?metric=days_past_need&cou
 - For sales lines, day and week are those of the need date. For all other metrics they are calendar days. `date_basis` names the meaning.
 - The stock value and the costs of completed jobs can also have the dimension `site`. A job counts completely on the day of its end.
 - Two work centers can share a station, so `stop_hours` and `stop_open_hours` of several work centers have no sum. Then `work_center` must be in `by`. The list names such dimensions in `single_value`.
+- Before sorting ordinary metric pages without a base, the service counts the selected source values in each table. The limits are 400,000 for days, 300,000 for site days, 4,000,000 for sales lines and 40,000,000 for vendors, work centers without dates, item costs and old weekly stock. Count each selected trial, except that item costs already combine all trials. Daily item and work center pages keep the row limit below.
+- Automatic distribution classes use the same source limits and allow 40,000,000 daily item or work center values. Count all successful cases and trials, including hidden ones. Fixed classes and limits supplied by the caller need no such count. Above a source limit the error is `too_many_rows`. A smaller page still needs the same calculation.
 - An answer has at most 500,000 rows on all pages if it has a base or daily values of items or work centers. A larger request gets the error `too_many_rows`.
 - If the stored values cannot answer a combination, the answer is HTTP 422. It lists all faults and the possible choices.
 - With several conditions, for example several variants of an event, select one `condition` or put it into `by`. A run without them has only number 1 with the name `stored data`.
@@ -1328,7 +1335,9 @@ curl -fsS "$api/simulation/$run_id/metric/distribution?metric=days_past_need&cou
 - `item_stock_quantity` and `item_stock_value` have the stock of every item at every site by day and week, also of parts without sales. Select one `item` or put it into `by`. Only usable stock counts. Stock in inspection, defective, held or expired stock and stock at a location that is not nettable are not in it, as in `stock_value`. Runs from before migration 0024 have only the items with the highest sales, and only by week.
 - `load_pct`, `efficiency_pct`, `setup_hours`, `run_hours`, `standard_hours` and `stop_hours` have the dimensions day, week and `work_center`. Without `work_center`, they are those of all work centers together. A percent of a week or of several work centers comes from the sums of the hours.
 - `efficiency_pct` is the planned run time in percent of the real one. It is 100 if the run has no random run times. `load_pct` is null on a day without open hours, and `efficiency_pct` without run hours. Runs from before migration 0024 have no days for these metrics and no efficiency.
-- A run can store 40,000,000 daily values: (items at sites + work centers) * counted days * cases * trials. Above the limit, the check gives the error `too_many_values`, and the run cannot start.
+- For every chart limit, count the smaller of the case total and the number of threads plus three. Two cases can wait in the queue while one is written. Without a thread setting, use the processor count. The library function `run` keeps and counts every case.
+- The complete report, including the command line and the results of a test of changes, accepts up to 500,000 stored trial rows. Above that, the API returns HTTP 422 with `too_many_rows`. Read `sim_result` in pages or select metrics.
+- The memory limit is 40,000,000 daily values. Count (items at sites + work centers) * counted days * cases * trials. Above the limit, the check gives the error `too_many_values`, and the run cannot start.
 - The old setting `stock_items` has no effect. A start still accepts it.
 - `item_supply_cost`, `item_supply_standard_cost` and `item_supply_cost_difference` have the mean cost of every item for the whole run. A base needs `difference=of_statistics` for them.
 - You can delete sales orders after a run. The run keeps their numbers. Only a run from before migration 0026 shows the ID, if its order was already deleted at the migration.
@@ -1449,6 +1458,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0033](migrations/0033_simulation_held_hours.sql) adds the nullable `held_seconds`, `gap_seconds` and `late_days_behind` to `sim_center_week`.
 - [0034](migrations/0034_simulation_proposal_values.sql) adds the average daily demand, the late days and the days late of deliveries at 90 percent to `sim_item_check`. They are null for an older run.
 - [0035](migrations/0035_scheduled_means_firm.sql) adds MRP dates, the firm window, tolerance, capacity periods and the grouping anchor.
+- [0037](migrations/0037_simulation_cases.sql) removes the results of failed and canceled simulations.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

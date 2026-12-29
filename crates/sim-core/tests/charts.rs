@@ -775,3 +775,73 @@ fn a_sales_line_needs_its_order() {
     let error = data.chart_plan().unwrap_err();
     assert!(error.is_invalid_start(), "{error}");
 }
+
+#[test]
+fn streamed_charts_count_workers_queue_and_writer() {
+    let mut b = common::PlantBuilder::new(150);
+    for n in 0..100 {
+        let node = b.item(&n.to_string());
+        b.catalog.buy(&node, 1);
+    }
+    let plant = b.build(Opening::default());
+    let mut settings = settings(90, &["base"]);
+    settings.trials = 5;
+    settings.threads = Some(4);
+    let basis = plant.costs(&settings);
+    let mut data = with_policies(plant.start(settings, basis), 1000);
+    assert!(data.check_case_charts().unwrap().0.is_empty());
+    assert!(data.chart_plan().is_err());
+    data.settings.trials = 1000;
+    for cases in [8, 7, 6] {
+        data = with_policies(data, cases);
+        let error = data.check_case_charts().unwrap_err();
+        let message = &error.setting_faults()[0].message;
+        if cases <= 7 {
+            assert_eq!(
+                message,
+                &data.chart_plan().unwrap_err().setting_faults()[0].message
+            );
+        }
+        assert!(message.contains(&format!(
+            "* {} cases * 1000 trials = {}",
+            cases.min(7),
+            cases.min(7) * 9_000_000
+        )));
+    }
+}
+
+#[test]
+fn a_single_case_can_exceed_the_daily_value_limit() {
+    let mut b = common::PlantBuilder::new(150);
+    for n in 0..401 {
+        let node = b.item(&n.to_string());
+        b.catalog.buy(&node, 1);
+    }
+    let plant = b.build(Opening::default());
+    let mut settings = settings(100, &["base"]);
+    settings.trials = 1000;
+    let basis = plant.costs(&settings);
+    let data = plant.start(settings, basis);
+    let error = data.check_case_charts().unwrap_err();
+    assert_eq!(error.setting_faults()[0].code, FaultCode::TooManyValues);
+    assert!(
+        error.setting_faults()[0]
+            .message
+            .contains("40100000 daily values")
+    );
+}
+
+#[test]
+fn sales_line_limits_count_only_cases_held_together() {
+    let mut data = with_policies(sold_items(&[1; 600]), 1000);
+    data.settings.threads = Some(4);
+    data.settings.trials = 5;
+    assert!(data.check_case_charts().unwrap().0.is_empty());
+    data.settings.trials = 1000;
+    assert_eq!(
+        data.check_case_charts().unwrap().0,
+        [
+            "The charts have no single sales lines, because their results need 4200000 values for all trials and the limit is 4000000. For this limit, 7 cases are in memory together."
+        ]
+    );
+}

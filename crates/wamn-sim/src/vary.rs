@@ -1,6 +1,6 @@
 //! The list `vary`: settings that a run compares with several values.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -9,8 +9,8 @@ use serde_json::{Map, Value, json};
 use sim_core::matrix::unique_name;
 use sim_core::registry::{self, Mode, Place, Setting, ValueType};
 use sim_core::settings::{
-    Condition, DEFAULT_RELEASE_DAYS, FaultCode, ItemGroup, Policy, RunSettings, SettingFault,
-    too_many_cases,
+    Condition, DEFAULT_RELEASE_DAYS, FaultCode, ItemGroup, MAX_CASES, Policy, RunSettings,
+    SettingFault, too_many_cases,
 };
 
 use crate::change::{decimal, read_change};
@@ -20,7 +20,7 @@ use crate::{Error, error};
 /// Most entries of the list.
 const MAX_ENTRIES: usize = 20;
 /// Most values of an entry. The first policy or condition is one more case.
-const MAX_VALUES: usize = 49;
+const MAX_VALUES: usize = 999;
 /// Most characters of a text value in a name.
 const MAX_TEXT: usize = 60;
 const RELEASE_DAYS: &str = "release_days";
@@ -329,9 +329,10 @@ impl Origins {
     /// Moves each fault and reports equal ones only once.
     pub(crate) fn rename_all(&self, faults: &[SettingFault]) -> Vec<SettingFault> {
         let mut moved = Vec::new();
+        let mut seen = HashSet::new();
         for fault in faults {
             let fault = self.rename(fault.clone());
-            if !moved.contains(&fault) {
+            if seen.insert(fault.clone()) {
                 moved.push(fault);
             }
         }
@@ -342,75 +343,212 @@ impl Origins {
 /// The entries of one list of the settings.
 struct List<T> {
     entries: Vec<T>,
+    pending: Vec<Vec<(usize, usize)>>,
     /// The fields of the first entry that each copy starts with.
     first: Map<String, Value>,
     /// Adds the values of a copy that depend on its other values.
     fill: fn(&mut Map<String, Value>),
     /// The entries without their name, in one form for each meaning.
-    known: Vec<T>,
+    known: HashSet<T>,
     names: BTreeSet<String>,
     origins: BTreeMap<usize, Origin>,
     left_out: u32,
 }
 
-impl<T: Serialize + DeserializeOwned + PartialEq> List<T> {
+impl<T: Serialize + DeserializeOwned + Eq + std::hash::Hash> List<T> {
     fn new(
         entries: Vec<T>,
         name: impl Fn(&T) -> &str,
+        same_lists: impl Fn(usize, usize) -> bool,
         fill: fn(&mut Map<String, Value>),
     ) -> Result<Self, Error> {
         let first = entries.first().map(object).transpose()?;
         let names = entries.iter().map(|entry| name(entry).to_owned());
         let names = names.collect();
-        let known = entries.iter().map(|entry| nameless(&object(entry)?));
+        // Neither list can vary. Only written policies with the same lists
+        // can match a generated policy. Keep them out of every comparison key.
+        let compact = |fields: &mut Map<String, Value>| {
+            fields.remove("extra_hours");
+            if let Some(Value::Object(items)) = fields.get_mut("item_settings") {
+                items.remove("items");
+            }
+        };
+        let mut first = first.unwrap_or_default();
+        compact(&mut first);
+        let mut known = HashSet::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if same_lists(0, index) {
+                let mut fields = object(entry)?;
+                compact(&mut fields);
+                known.insert(nameless(&fields)?);
+            }
+        }
         Ok(Self {
-            known: known.collect::<Result<_, _>>()?,
+            known,
+            pending: Vec::new(),
             names,
             entries,
-            first: first.unwrap_or_default(),
+            first,
             fill,
             origins: BTreeMap::new(),
             left_out: 0,
         })
     }
 
-    /// Adds a copy of the first entry with these values, or leaves out an equal one.
+    // A pair of lists can describe nearly a million cases. Count distinct
+    // rows and columns before making the product. Keep their original positions
+    // so names, order and fault paths stay the same after removing duplicates.
+    fn pairs(&mut self, vary: &[Vary], other: usize, events: usize) -> Result<(), Error> {
+        let mut indices = [Vec::new(), Vec::new()];
+        let product = vary[0].values.len() * vary[1].values.len();
+        if product <= MAX_CASES {
+            for (axis, row) in vary.iter().enumerate() {
+                indices[axis].extend(0..row.values.len());
+            }
+        } else {
+            let mut axes = [HashSet::<T>::new(), HashSet::new()];
+            for axis in 0..2 {
+                for index in 0..vary[axis].values.len() {
+                    let mut fields = self.first.clone();
+                    for (n, row) in vary.iter().enumerate() {
+                        let value = if n == axis { index } else { 0 };
+                        change(&mut fields, row, setting(row, n)?, &row.values[value]);
+                    }
+                    (self.fill)(&mut fields);
+                    if axes[axis].insert(nameless(&fields)?) {
+                        indices[axis].push(index);
+                    }
+                }
+            }
+            let distinct = axes[0].len() * axes[1].len();
+            if distinct > MAX_CASES {
+                let overlap = self.overlap(vary, &axes)?;
+                let total = self.entries.len() + distinct - overlap;
+                let (policies, conditions) = if vary[0].place == Place::Conditions {
+                    (other, total)
+                } else {
+                    (total, other)
+                };
+                if let Some(fault) = too_many_cases(policies, conditions, events, "vary") {
+                    return Err(error::invalid_settings(vec![fault]));
+                }
+            }
+            self.left_out += u32::try_from(product - distinct)
+                .unwrap_or_else(|_| unreachable!("two lists have fewer than a million pairs"));
+        }
+        for &one in &indices[0] {
+            for &two in &indices[1] {
+                self.add(vary, &[(0, one), (1, two)])?;
+            }
+        }
+        Ok(())
+    }
+
+    // A written entry occurs in the product if fixing its column gives a
+    // known row and its column occurs on the first row. Keep replan_days
+    // on the row since its release window can follow it.
+    fn overlap(&self, vary: &[Vary], axes: &[HashSet<T>; 2]) -> Result<usize, Error> {
+        let column = usize::from(vary[1].setting != "replan_days");
+        let row = 1 - column;
+        let (a, b) = (&vary[row], &vary[column]);
+        let field = setting(b, column)?;
+        let mut prototype = self.first.clone();
+        change(&mut prototype, a, setting(a, row)?, &a.values[0]);
+        let mut count = 0;
+        for entry in &self.known {
+            let mut written = object(entry)?;
+            let value = if b.place == Place::ItemSettings {
+                let items = written.get(Place::ItemSettings.key());
+                let change = items
+                    .and_then(|items| items.get(&b.setting))
+                    .unwrap_or(&Value::Null);
+                if let Some(group) = b.group {
+                    by_group(change, field)
+                        .remove(group.key())
+                        .unwrap_or(Value::Null)
+                } else {
+                    change.clone()
+                }
+            } else {
+                written.get(&b.setting).cloned().unwrap_or(Value::Null)
+            };
+            change(&mut written, b, field, &b.values[0]);
+            if axes[row].contains(&nameless::<T>(&written)?) {
+                let mut first = prototype.clone();
+                change(&mut first, b, field, &value);
+                (self.fill)(&mut first);
+                count += usize::from(axes[column].contains(&nameless::<T>(&first)?));
+            }
+        }
+        Ok(count)
+    }
+
+    /// Counts distinct choices before making any complete copies.
     fn add(&mut self, vary: &[Vary], values: &[(usize, usize)]) -> Result<(), Error> {
         if self.entries.is_empty() {
             return Ok(());
         }
         let mut fields = self.first.clone();
-        let mut texts = Vec::new();
-        let mut paths = Vec::new();
-        for (entry, value) in values {
-            let row = &vary[*entry];
-            let path = format!("vary[{entry}]");
-            let Some(setting) = registry::setting(row.place, &row.setting) else {
-                let place = row.place.key();
-                let message = format!("is not a setting of {place}");
-                let fault = SettingFault::new(format!("{path}.setting"), message);
-                return Err(error::invalid_settings(vec![fault]));
-            };
-            let chosen = &row.values[*value];
-            change(&mut fields, row, setting, chosen);
-            texts.push(describe(setting, row.group, chosen));
-            paths.push((row.setting.clone(), format!("{path}.values[{value}]")));
+        for &(index, value) in values {
+            let row = &vary[index];
+            change(&mut fields, row, setting(row, index)?, &row.values[value]);
         }
         (self.fill)(&mut fields);
-        let same = nameless(&fields)?;
-        if self.known.contains(&same) {
+        if self.known.insert(nameless(&fields)?) {
+            self.pending.push(values.to_vec());
+        } else {
             self.left_out += 1;
-            return Ok(());
         }
-        let name = unique_name(texts.join("; "), &mut self.names);
-        fields.insert("name".to_owned(), json!(name));
-        let values = paths;
-        self.origins
-            .insert(self.entries.len(), Origin { name, values });
-        self.entries.push(entry(fields)?);
-        self.known.push(same);
         Ok(())
     }
+
+    fn count(&self) -> usize {
+        self.entries.len() + self.pending.len()
+    }
+
+    fn build(&mut self, vary: &[Vary]) -> Result<(), Error> {
+        self.known.clear();
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut first = object(&self.entries[0])?;
+        if !self.first.contains_key(RELEASE_DAYS) {
+            first.remove(RELEASE_DAYS);
+        }
+        for choices in self.pending.drain(..) {
+            let mut fields = first.clone();
+            let mut texts = Vec::new();
+            let mut values = Vec::new();
+            for (index, value) in choices {
+                let row = &vary[index];
+                let field = setting(row, index)?;
+                let chosen = &row.values[value];
+                change(&mut fields, row, field, chosen);
+                texts.push(describe(field, row.group, chosen));
+                values.push((
+                    row.setting.clone(),
+                    format!("vary[{index}].values[{value}]"),
+                ));
+            }
+            (self.fill)(&mut fields);
+            let name = unique_name(texts.join("; "), &mut self.names);
+            fields.insert("name".to_owned(), json!(name));
+            self.origins
+                .insert(self.entries.len(), Origin { name, values });
+            self.entries.push(entry(fields)?);
+        }
+        Ok(())
+    }
+}
+
+fn setting(row: &Vary, index: usize) -> Result<&'static Setting, Error> {
+    registry::setting(row.place, &row.setting).ok_or_else(|| {
+        let message = format!("is not a setting of {}", row.place.key());
+        error::invalid_settings(vec![SettingFault::new(
+            format!("vary[{index}].setting"),
+            message,
+        )])
+    })
 }
 
 /// Returns the release window of a policy that names none.
@@ -607,39 +745,68 @@ pub(crate) fn expand(
         });
     }
     let written = (settings.policies.len(), settings.conditions.len());
-    let mut policies =
-        List::<Policy>::new(settings.policies, |policy| &policy.name, fill_release_days)?;
+    // Move the lists out before serializing comparison keys. Only policies
+    // with the same lists can duplicate a generated policy.
+    let items: Vec<_> = settings
+        .policies
+        .iter_mut()
+        .map(|p| std::mem::take(&mut p.item_settings.items))
+        .collect();
+    let hours: Vec<_> = settings
+        .policies
+        .iter_mut()
+        .map(|p| std::mem::take(&mut p.extra_hours))
+        .collect();
+    let mut policies = List::<Policy>::new(
+        settings.policies,
+        |policy| &policy.name,
+        |a, b| hours[a] == hours[b] && items[a] == items[b],
+        fill_release_days,
+    )?;
     if release_omitted {
         policies.first.remove(RELEASE_DAYS);
     }
-    let mut conditions =
-        List::<Condition>::new(settings.conditions, |condition| &condition.name, |_| ())?;
+    let mut conditions = List::<Condition>::new(
+        settings.conditions,
+        |condition| &condition.name,
+        |_, _| true,
+        |_| (),
+    )?;
     let of_condition = |entry: usize| vary[entry].place == Place::Conditions;
     let values = |entry: usize| (0..vary[entry].values.len()).map(move |value| (entry, value));
-    let mut add = |values: &[(usize, usize)]| {
-        if of_condition(values[0].0) {
-            conditions.add(vary, values)
-        } else {
-            policies.add(vary, values)
-        }
-    };
-    // Every policy runs in every condition, so such a pair has all combinations already.
+    let events = settings.event_variants.combinations();
+    // Every policy runs in every condition, so a mixed pair has all combinations already.
     if combinations && vary.len() == 2 && of_condition(0) == of_condition(1) {
-        for one in values(0) {
-            for other in values(1) {
-                add(&[one, other])?;
-            }
+        if of_condition(0) {
+            conditions.pairs(vary, written.0, events)?;
+        } else {
+            policies.pairs(vary, written.1, events)?;
         }
     } else {
         for value in (0..vary.len()).flat_map(values) {
-            add(&[value])?;
+            if of_condition(value.0) {
+                conditions.add(vary, &[value])?;
+            } else {
+                policies.add(vary, &[value])?;
+            }
         }
     }
-    let count = (policies.entries.len(), conditions.entries.len());
-    let events = settings.event_variants.combinations();
+    let count = (policies.count(), conditions.count());
     if let Some(fault) = too_many_cases(count.0, count.1, events, "vary") {
         return Err(error::invalid_settings(vec![fault]));
     }
+    crate::settings::check_entries(
+        items.iter().map(Vec::len),
+        items.first().map_or(0, Vec::len),
+        policies.pending.len(),
+        0,
+    )?;
+    for ((policy, items), hours) in policies.entries.iter_mut().zip(items).zip(hours) {
+        policy.item_settings.items = items;
+        policy.extra_hours = hours;
+    }
+    policies.build(vary)?;
+    conditions.build(vary)?;
     let warnings = release_warnings(&policies);
     // The made policies come after the written ones, in the order of their positions.
     from_default.extend(policies.origins.values().map(|origin| {
@@ -904,5 +1071,41 @@ mod tests {
         // The path of an entry of the user stays.
         let own = SettingFault::new("policies[0].name", "must not be empty");
         assert_eq!(expanded.origins.rename(own.clone()), own);
+    }
+
+    #[test]
+    fn counting_values_defers_policy_copies() {
+        let mut list = List::new(
+            vec![Policy::new("base")],
+            |p| &p.name,
+            |_, _| true,
+            fill_release_days,
+        )
+        .unwrap();
+        let vary = [Vary {
+            place: Place::Policy,
+            setting: "replan_days".into(),
+            group: None,
+            values: vec![json!(3)],
+        }];
+        list.add(&vary, &[(0, 0)]).unwrap();
+        assert_eq!(list.entries.len(), 1);
+    }
+
+    #[test]
+    fn written_item_quantities_compare_by_value() {
+        let mut base =
+            run(&json!({"items":[{"item":"a","site":"b","safety_stock_qty":{"set":"1.00"}}]}));
+        let mut other = base.policies[0].clone();
+        other.name = "other".into();
+        other.item_settings.items[0].safety_stock_qty =
+            Some(sim_core::settings::Change::Set(1.into()));
+        other.replan_days = 2;
+        base.policies.push(other);
+        let values = [vary(Place::Policy, "replan_days", None, &json!([2, 3]))];
+        let expanded = expand(base, &values, false).unwrap();
+        let policies = &expanded.settings.policies;
+        assert_eq!(policies.len(), 3);
+        assert_eq!(policies[2].item_settings, policies[0].item_settings);
     }
 }

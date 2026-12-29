@@ -499,3 +499,43 @@ async fn an_item_without_a_line_of_the_class_is_a_unit_with_zero(pool: PgPool) -
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_page_counts_shown_cases_and_automatic_limits_count_hidden_cases(
+    pool: PgPool,
+) -> TestResult {
+    let run = store(&pool, true).await?.run;
+    let mut page = MetricRequest {
+        metrics: words("lines_due"),
+        by: words("policy,line,trial"),
+        limit: 1,
+        ..MetricRequest::default()
+    };
+    let mut distribution = of_policy("lines_due", "item", 1);
+    distribution.filters.trial = Some([1].into());
+    assert_eq!(read_metrics(&pool, run, &page).await?.total, 30);
+    let small = read(&pool, run, &distribution).await?;
+    // Six lines × 700 copies × 1,000 trials. Keep only the original five values.
+    sqlx::raw_sql("ALTER TABLE sim_run DISABLE TRIGGER USER;
+        UPDATE sim_run SET trials_total = 2000;
+        ALTER TABLE sim_line_result RENAME TO original_lines;
+        CREATE VIEW sim_line_result AS SELECT l.* FROM original_lines l CROSS JOIN generate_series(1,700)")
+        .execute(&pool).await?;
+    let metric = read_metrics(&pool, run, &page)
+        .await
+        .err()
+        .ok_or("large page")?;
+    let classes = read_distribution(&pool, run, &distribution)
+        .await
+        .err()
+        .ok_or("large pool")?;
+    for error in [metric, classes] {
+        assert_eq!(json!(error.metric_faults())[0]["code"], "too_many_rows");
+        assert!(error.metric_faults()[0].message.contains("4200000"));
+    }
+    page.filters.trial = Some([1].into());
+    assert_eq!(read_metrics(&pool, run, &page).await?.total, 6);
+    distribution.limits = limits(&small);
+    read(&pool, run, &distribution).await?;
+    Ok(())
+}

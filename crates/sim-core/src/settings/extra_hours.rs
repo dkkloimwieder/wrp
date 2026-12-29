@@ -11,7 +11,7 @@ use super::Faults;
 pub const MAX_EXTRA_HOURS: usize = 20;
 
 /// Longer working days of one work center. The stored shifts never change.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtraHours {
     /// Number of the work center.

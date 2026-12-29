@@ -277,7 +277,7 @@ impl Case {
     /// Returns the policy number and the condition number of the results, from one.
     #[must_use]
     pub fn numbers(self) -> (u32, u32) {
-        // Valid settings have at most 50 cases.
+        // Valid settings have at most 1,000 cases.
         let number = |position| u32::try_from(position).unwrap_or(u32::MAX - 1) + 1;
         (number(self.policy), number(self.condition))
     }
@@ -334,7 +334,22 @@ pub struct StartData {
 }
 
 impl StartData {
-    /// Decides what every trial records for the charts.
+    /// Checks the charts for a run that writes each finished case.
+    ///
+    /// Returns the warnings and the sales lines without a cost.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [ChartPlan::new].
+    pub fn check_case_charts(&self) -> Result<(Vec<String>, Vec<ExtKey>), SimError> {
+        let plan = self.case_chart_plan(crate::runner::threads(&self.settings))?;
+        Ok((
+            plan.warnings().to_vec(),
+            plan.lines_without_cost().into_iter().cloned().collect(),
+        ))
+    }
+
+    /// Decides what every trial records when the caller keeps all cases.
     ///
     /// # Errors
     ///
@@ -346,17 +361,19 @@ impl StartData {
         // A policy changes no sale, so each condition has one list.
         let base = self.bases.first().ok_or_else(missing)?;
         let mut sales = Vec::with_capacity(self.settings.conditions.len());
+        let whole = base.snapshot.whole_items();
         for condition in &self.settings.conditions {
-            let mut inputs = Arc::clone(base);
-            if condition.changes_data() {
-                conditions::apply(Arc::make_mut(&mut inputs), condition, self.settings.seed)?;
-            }
-            sales.push(inputs);
+            sales.push(conditions::chart_sales(
+                &base.opening.sales,
+                condition,
+                &whole,
+                self.settings.seed,
+            )?);
         }
         let mut cases = Vec::with_capacity(self.cases.len());
         for start in &self.cases {
             let inputs = sales.get(start.case.condition).ok_or_else(missing)?;
-            cases.push((start.case, inputs.opening.sales.as_slice()));
+            cases.push((start.case, inputs.as_ref()));
         }
         ChartPlan::new(&ChartInput {
             clock: &factory.clock,

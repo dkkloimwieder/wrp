@@ -12,7 +12,7 @@ use crate::registry::{self, Mode, Place};
 /// A change of a stored value.
 ///
 /// In JSON this is an object with exactly one of the keys `set` and `percent`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Change<T> {
     /// One value in place of every stored value.
     Set(T),
@@ -44,7 +44,7 @@ impl Change<u32> {
 ///
 /// In JSON the groups are the keys of an object. A group that is absent keeps
 /// its stored values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(untagged)]
 pub enum ByGroup<T> {
     /// The same value for all items.
@@ -84,7 +84,7 @@ impl<T> ByGroup<T> {
 /// The group of an item in the stock values and in the item settings.
 ///
 /// An item that arrives by transfer has the group of its origin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemGroup {
     /// The item is bought.
@@ -131,7 +131,7 @@ impl ItemGroup {
 }
 
 /// A planning method that a policy can set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanningChoice {
     /// Order from the stock level.
@@ -144,7 +144,7 @@ pub type ItemChanges<T> = Option<ByGroup<Change<T>>>;
 /// Changes of the stored item settings that only the planner of a policy sees.
 ///
 /// An absent setting keeps the stored value of each item.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ItemSettings {
     /// Safety stock in units.
@@ -185,13 +185,10 @@ pub struct ItemSettings {
     pub items: Vec<ItemEntry>,
 }
 
-/// Most entries of [ItemSettings::items] in one policy.
-pub const MAX_ITEM_ENTRIES: usize = 50;
-
 /// Changes of one item at one site.
 ///
 /// The fields are those of [ItemSettings]. An absent one follows the group of the item.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[expect(missing_docs, reason = "ItemSettings explains the same names")]
 pub struct ItemEntry {
@@ -354,11 +351,6 @@ impl ItemSettings {
     }
 
     fn check_items(&self, path: &str, faults: &mut Faults) {
-        faults.check(
-            self.items.len() <= MAX_ITEM_ENTRIES,
-            path,
-            format!("must have at most {MAX_ITEM_ENTRIES} entries"),
-        );
         let mut places = BTreeMap::new();
         for (index, entry) in self.items.iter().enumerate() {
             let path = format!("{path}[{index}]");

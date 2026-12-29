@@ -436,6 +436,7 @@ fn read() -> Value {
          A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. \
          In a difference in each trial, average_days_late, average_days_late_all and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, average_days_late and max_days_late have no difference. Then compare average_days_late_all. \
          An answer with a base, or with item_stock_quantity, item_stock_value or a value of work centers by day or week, has at most 500000 rows on all pages. Above it, the error is too_many_rows. \
+         Without a base the source limits per table are 400000 day values, 300000 site day values, 4000000 sales line values and 40000000 vendor, undated work center, item cost or old weekly stock values. Above a limit the error is too_many_rows. Daily item and work center pages keep their row limit. \
          A record that does not exist gives total 0. \
          A run that is not completed gives 409."
     );
@@ -564,6 +565,7 @@ fn distribution() -> Value {
          For an average over time, such as the stock value, a day or a week counts with its length. All other units count one time. \
          A unit without a value in a trial does not count in this trial. \
          Without limits, the service chooses round limits from the values of all policies, conditions and trials. So they do not move if a filter hides a policy. \
+         Automatic limits count all successful cases and trials. Above 400000 day values, 300000 site day values, 4000000 line values or 40000000 item, vendor or work center values per source, the error is too_many_rows. \
          If a value is 0 and none is below 0, 0 is a class of its own. For form=differences it always is one. \
          Sales lines by days late (metric=days_past_need, count_by=line) have fixed classes: the ones of late_class, or with form=differences the 12 changes from earlier_8 to neither. \
          For a sum by week, a week with fewer than 7 counted days is left out. \

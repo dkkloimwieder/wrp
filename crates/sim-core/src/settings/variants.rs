@@ -18,7 +18,7 @@ pub const LOW_ABOVE_HIGH: &str = "low must not be above high";
 pub const EQUAL_VARIANT: &str = "is equal to variant";
 
 /// Low and high end of a range with its distribution. Equal ends are a fixed value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Range {
     /// Lowest value.
@@ -91,7 +91,7 @@ impl From<Range> for Ends {
 /// Orders that arrive late.
 ///
 /// In JSON the distribution of the days is next to `percent`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "LateJson", into = "LateJson")]
 pub struct LateVariant {
     /// Percent of the orders that are late.
@@ -133,7 +133,7 @@ impl From<LateVariant> for LateJson {
 ///
 /// In JSON the distribution of the repair is next to `mean_open_hours`. The time
 /// between two stops is always exponential.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "StopJson", into = "StopJson")]
 pub struct StopVariant {
     /// Mean open hours from one repair to the next stop.
@@ -175,7 +175,7 @@ impl From<StopVariant> for StopJson {
 ///
 /// In JSON the distribution of the days is next to `mean_days_between`. The time between two
 /// outages is always exponential.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "OutageJson", into = "OutageJson")]
 pub struct OutageVariant {
     /// Mean calendar days from the end of an outage to the next one.
@@ -294,7 +294,7 @@ impl EventKey {
 }
 
 /// The number of the variant of each event that is on, from 1.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct EventChoice(pub BTreeMap<EventKey, u32>);
 
@@ -407,7 +407,7 @@ fn pick<T: Copy>(variants: &[T], number: Option<u32>) -> Option<T> {
 }
 
 /// A variant as a list of paths and numbers for the rules.
-trait Variant: Copy + PartialEq {
+trait Variant: Copy + Eq + std::hash::Hash {
     /// The variant without a distribution that has no effect.
     fn effective(self) -> Self;
     /// The path of the range, empty for the variant itself, and the range.
@@ -483,6 +483,7 @@ impl Variant for OutageVariant {
 
 fn check<T: Variant>(event: EventKey, variants: &[T], faults: &mut Faults) {
     let setting = registry::event(event);
+    let mut positions = std::collections::HashMap::new();
     for (index, variant) in variants.iter().enumerate() {
         let place = format!("event_variants.{}[{index}]", event.key());
         let (path, range) = variant.range();
@@ -512,8 +513,8 @@ fn check<T: Variant>(event: EventKey, variants: &[T], faults: &mut Faults) {
             format!("{place}.{path}")
         };
         faults.check(range.low <= range.high, field, LOW_ABOVE_HIGH);
-        let same = |other: &T| other.effective() == variant.effective();
-        if let Some(first) = variants[..index].iter().position(same) {
+        let first = *positions.entry(variant.effective()).or_insert(index);
+        if first != index {
             faults.check(false, place, format!("{EQUAL_VARIANT} {}", first + 1));
         }
     }

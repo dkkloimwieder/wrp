@@ -201,6 +201,8 @@ The repository separates planning, database access, and migrations.
   Add a new simulation setting to `sim-core/src/settings.rs`, to the field list in `wamn-sim/src/settings.rs` and to the OpenAPI example.
   Also add it to the list in `sim-core/src/registry.rs`. That list has the label, the limits and the modes of each setting.
   `DEFAULT_PRIORITY_RULE` in `settings.rs` is the only place for the default priority rule of a new run. `Policy::new` keeps the rule of an old run.
+  Read every item in a policy. A test needs at least one change. Count the base, each change and the combined policy for two or more changes against the limit of 1,000 cases across all conditions. Each policy allows 20 work centers with extra hours.
+  A new run allows up to 200,000 entries in `item_settings.items`. Changes for a group or for all items do not count. For `vary`, count all written entries. Add the first policy’s entry count times the number of new policies. For a test, multiply the selected policy’s entry count by the number of test policies. Include the base, each separate policy and the combined policy if present. Add each requested change once, including updates and work center changes.
   A new item setting also needs its rule in `sim-core/src/item_settings.rs`. Such a rule changes only the inputs of the planner, never the costs or the factory.
   Also add it to `ItemEntry` in `settings/items.rs`, the change of a single item. `sim-core/src/proposals.rs` has the proposed changes. `wamn-sim/src/item_check/proposals.rs` fills their values from the run and the catalog, and `wamn-sim/src/test_run.rs` starts and reads a test of changes.
   A condition changes the data in `sim-core/src/conditions.rs`: `apply` for the planner and the sales, `factory` for the shop floor. Change both if a setting is real and planned. The costs must keep the stored data.
@@ -210,6 +212,9 @@ The repository separates planning, database access, and migrations.
 - `crates/sim-core/src/charts.rs` records the values of days, sites, sales lines and items for charts, one value for each trial. Never store a statistic over trials there. Only the counted days change these values, also if the factory works on after them.
   Each run stores the stock of every item and the hours of every work center for every counted day. `sim_item_daily` has units * seconds and `sim_center_daily` has seconds, so a reader calculates each average and each percent from sums. Do not store a week, a total or a percent.
   `MAX_DAILY_VALUES` there is the only limit of these values. A run above it cannot start.
+  For all chart limits, count at most the worker threads plus two cases in the queue and one in the writer. The library function `run` keeps and counts every case.
+  Before sorting ordinary metrics or choosing distribution limits, check source counts with the limits from `charts.rs`. Automatic limits include hidden cases and trials.
+  Check a complete report against the metric limit of 500,000 trial rows before loading it.
   `standard_run_s` of an `OperationRun` is its run time before the random factor. Keep it equal to `run_s` without the event, because then the efficiency must be exactly 100.
   `crates/wamn-sim/src/metric.rs` is the registry of the metrics. A new metric is one entry there. Do not add an endpoint for a chart. Rebuild `docs/openapi.json` after a change.
   `crates/wamn-sim/src/metric/compare.rs` compares each metric with a base. If a missing group of a new metric means 0, add the metric to `Metric::is_sum`. A metric from `sim_result` is never a sum there.
@@ -292,6 +297,11 @@ The repository separates planning, database access, and migrations.
   In the simulation, use `Engine::free_for` for early starts and sales outside the schedule.
   Keep the warnings for undated sales and missing operations in extraction. Both supply modes use the same operation warning.
   Keep `priority_due_date` readable in stored runs. Reject it for new schedules and simulations.
+
+- `migrations/0037_simulation_cases.sql` removes the results when a simulation fails or ends as canceled.
+  In `sim-core/src/runner.rs`, reserve the rows when a case starts. In `wamn-sim/src/engine.rs`, queue at most two cases and write each in its own transaction.
+  The writer takes `FOR KEY SHARE` on the running row. Progress and cancel can pass it. The end and recovery take `FOR UPDATE` before cleanup.
+  Read result rows only for completed runs. Check `MAX_REPLANS` in `sim-core/src/settings.rs` before narrowing the count.
 
 ### Scheduling milestone 3
 

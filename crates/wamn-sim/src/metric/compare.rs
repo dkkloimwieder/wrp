@@ -20,7 +20,7 @@ use crate::{Error, error};
 ///
 /// The service keeps all rows in memory. A chart has a few thousand points, and even
 /// 1,000 items by day for 90 days in 5 policies have 450,000 rows.
-pub(super) const MAX_ROWS: usize = 500_000;
+pub(crate) const MAX_ROWS: usize = 500_000;
 
 /// The value of a metric in one group and trial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,7 +370,7 @@ pub(super) fn check_rows(query: &Query, rows: usize) -> Result<(), Error> {
 }
 
 /// Reports an answer whose rows need too much memory.
-pub(super) fn too_many_rows(message: String) -> Error {
+pub(crate) fn too_many_rows(message: String) -> Error {
     let mut faults = Faults(Vec::new());
     faults.add(MetricFaultCode::TooManyRows, "by", None, message, None);
     error::invalid_metric_request(faults.0)

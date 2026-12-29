@@ -546,8 +546,11 @@ fn answer(
             if let Some(fields) = own.as_object_mut() {
                 fields.remove("name");
             }
-            let results = reports.into_iter().flatten();
-            let results = results.filter(|row| row.case.policy == index);
+            let reports = reports.unwrap_or_default();
+            let first = reports.partition_point(|row| row.case.policy < index);
+            let results = reports[first..]
+                .iter()
+                .take_while(|row| row.case.policy == index);
             let results: Vec<_> = results.map(|report| result(report, centers)).collect();
             json!({
                 "number":index + 1, "name":name, "settings":own, "changes":changes,

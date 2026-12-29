@@ -8,7 +8,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sim_core::result::SimulationResult;
 use sim_core::settings::RunSettings;
@@ -19,11 +19,12 @@ use tokio::time::sleep;
 use crate::remaining::Remaining;
 use crate::{Counters, Error, RunHandle, StartFacts, error};
 
-const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Counters that the threads of a simulation share with the database session.
 #[derive(Debug, Default)]
 pub struct Progress {
+    idle: Mutex<Idle>,
     trials: AtomicU32,
     replans: AtomicU32,
     skipped: AtomicU32,
@@ -36,7 +37,35 @@ pub struct Progress {
     steps: Arc<RwLock<()>>,
 }
 
+// Only time with no calculating worker counts as storage delay.
+#[derive(Debug, Default)]
+struct Idle {
+    workers: usize,
+    since: Option<Instant>,
+    total: Duration,
+}
+
 impl Progress {
+    pub(crate) fn worker_active(&self, active: bool) {
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        if active {
+            if let Some(start) = idle.since.take() {
+                idle.total += start.elapsed();
+            }
+            idle.workers += 1;
+        } else {
+            idle.workers -= 1;
+            if idle.workers == 0 {
+                idle.since = Some(Instant::now());
+            }
+        }
+    }
+
+    fn idle_time(&self) -> Duration {
+        let idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        idle.total + idle.since.map_or(Duration::ZERO, |t| t.elapsed())
+    }
+
     /// Counts one finished replan.
     pub fn add_replan(&self) {
         self.replans.fetch_add(1, Ordering::Relaxed);
@@ -83,7 +112,7 @@ impl Progress {
         self.skipped.fetch_add(replans, Ordering::Relaxed);
     }
 
-    fn stop(&self) {
+    pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
     }
 
@@ -203,9 +232,32 @@ where
 /// Returns the errors of [execute].
 pub async fn execute_every<T, F, E, S>(
     interval: Duration,
-    mut run: RunHandle,
+    run: RunHandle,
     start: impl FnOnce(Arc<Progress>) -> S,
     calculate: impl FnOnce(T, &Progress) -> Result<SimulationResult, E> + Send + 'static,
+) -> Result<(), Error>
+where
+    T: Send + 'static,
+    E: Display + Send + 'static,
+    F: Into<StartFacts>,
+    S: Future<Output = Result<(T, F), E>>,
+{
+    drive(interval, run, start, move |data, progress| {
+        calculate(data, progress).map(|result| Completion::Whole(Box::new(result)))
+    })
+    .await
+}
+
+pub(crate) enum Completion {
+    Whole(Box<SimulationResult>),
+    Stored(Vec<String>, Vec<String>),
+}
+
+pub(crate) async fn drive<T, F, E, S>(
+    interval: Duration,
+    mut run: RunHandle,
+    start: impl FnOnce(Arc<Progress>) -> S,
+    calculate: impl FnOnce(T, &Progress) -> Result<Completion, E> + Send + 'static,
 ) -> Result<(), Error>
 where
     T: Send + 'static,
@@ -255,10 +307,23 @@ where
 
     let (message, error) = match result {
         Ok(mut result) => {
-            for warning in &mut result.warnings {
+            let warnings = match &mut result {
+                Completion::Whole(result) => &mut result.warnings,
+                Completion::Stored(warnings, _) => warnings,
+            };
+            for warning in warnings {
                 *warning = run.readable(warning).await;
             }
-            match run.finish(&result, progress.counters()).await {
+            let done = progress.counters();
+            run.storage_delay = progress.idle_time();
+            let published = match result {
+                Completion::Whole(result) => run.finish(&result, done).await,
+                Completion::Stored(mut warnings, open) => {
+                    warnings.extend(open);
+                    run.publish(&warnings, done).await
+                }
+            };
+            match published {
                 Ok(()) => return Ok(()),
                 Err(error) if error.is_run_canceled() => return Err(error),
                 Err(error) => (run.readable(&error.to_string()).await, error),
@@ -295,6 +360,7 @@ async fn alive<T>(
         tokio::select! {
             result = &mut work => return Ok(Some(result)),
             () = sleep(interval) => {
+                run.storage_delay=progress.idle_time();
                 if run.save_progress(progress.counters()).await? {
                     return Ok(None);
                 }

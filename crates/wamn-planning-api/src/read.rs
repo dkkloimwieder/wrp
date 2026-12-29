@@ -305,7 +305,10 @@ impl Tables {
     }
 
     fn run_filter(&self, table: &str) -> String {
-        if table == "sched_capacity_load_capability" {
+        if tables::SIMULATION_RESULTS.contains(&table) {
+            "sim_run_id=$1 AND EXISTS (SELECT FROM sim_run WHERE id=$1 AND status='completed')"
+                .into()
+        } else if table == "sched_capacity_load_capability" {
             "capacity_load_id IN (SELECT id FROM sched_capacity_load WHERE sched_run_id=$1)".into()
         } else {
             format!("{}_run_id=$1", self.prefix)

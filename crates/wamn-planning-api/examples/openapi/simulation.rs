@@ -6,10 +6,8 @@ use sim_core::registry::{
     self, DISTRIBUTIONS, EVENTS, Mode, Place, SETTINGS, Setting, ValueType as SettingType,
 };
 use sim_core::result::{TRIAL_VALUES, Unit, ValueInfo, ValueType, WORK_CENTER_VALUES};
-use sim_core::settings::{
-    DEFAULT_PRIORITY_RULE, FaultCode, MAX_EXTRA_HOURS, MAX_ITEM_ENTRIES, StartPreset,
-};
-use wamn_sim::{DataProblemCode, MAX_CHANGES, MAX_DELETED_RUNS};
+use sim_core::settings::{DEFAULT_PRIORITY_RULE, FaultCode, MAX_EXTRA_HOURS, StartPreset};
+use wamn_sim::{DataProblemCode, MAX_DELETED_RUNS};
 
 use super::calls::{JSON, error, error_schema, operation, response, table_read, write};
 use super::{TableColumns, array, complete, nullable, object, reference, tables};
@@ -88,7 +86,7 @@ fn event_variants() -> Value {
     }
     let mut events = nullable(object(events, &[]));
     events["description"] = json!(
-        "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. With several variants, each combination of the variants of all events is one condition, and each policy runs in each condition. Policies multiplied by conditions is at most 50."
+        "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. With several variants, each combination of the variants of all events is one condition, and each policy runs in each condition. Policies multiplied by conditions is at most 1,000."
     );
     events
 }
@@ -177,7 +175,6 @@ fn item_entry() -> Value {
 fn item_settings() -> Value {
     let mut fields = changes(Place::ItemSettings);
     let mut items = nullable(array(reference("SimulationItemChange")));
-    items["maxItems"] = json!(MAX_ITEM_ENTRIES);
     items["description"] = json!(
         "Own changes of single items. An entry wins over the group of its item, for each setting alone. Its order_period_days also wins over combine_days of the policy. An unknown item and a setting without an effect on the item are an error of the case."
     );
@@ -283,7 +280,7 @@ fn settings(stored: bool) -> Value {
     named["name"] = json!({"type":"string","minLength":1,"maxLength":200,"description":"Different for each policy."});
     let mut policies = array(object(named, &["name"]));
     policies["minItems"] = json!(1);
-    policies["maxItems"] = json!(50);
+    policies["maxItems"] = json!(sim_core::settings::MAX_POLICIES);
     policies["description"] =
         json!("The policies to compare. The first one is the base of the comparison.");
     let mut conditions = nullable(array(object(condition(), &["name"])));
@@ -295,7 +292,7 @@ fn settings(stored: bool) -> Value {
             "place":{"type":"string","enum":["policy","item_settings","conditions"]},
             "setting":{"type":"string","description":"The key of a setting of this place."},
             "group":nullable(json!({"type":"string","enum":["purchased","assembly","finished"],"description":"Only for item_settings."})),
-            "values":{"type":"array","minItems":1,"maxItems":49,"items":{"type":["integer","boolean","string","object","null"],"additionalProperties":true},"description":"Values in the form of the setting. Null means the stored value, but not for a policy setting."}
+            "values":{"type":"array","minItems":1,"maxItems":999,"items":{"type":["integer","boolean","string","object","null"],"additionalProperties":true},"description":"Values in the form of the setting. Null means the stored value, but not for a policy setting."}
         }),
         &["place", "setting", "values"],
     )));
@@ -317,7 +314,7 @@ fn settings(stored: bool) -> Value {
             "conditions":conditions,
             "event_variants":event_variants(),
             "vary":vary,
-            "vary_combinations":nullable(json!({"type":"boolean","description":"Pair all values of two settings on the same policy or condition. Default false changes one setting at a time. Every policy runs in every condition. The limit is 50 cases including event combinations."}))
+            "vary_combinations":nullable(json!({"type":"boolean","description":"Pair all values of two settings on the same policy or condition. Default false changes one setting at a time. Every policy runs in every condition. The limit is 1,000 cases including event combinations. The 200,000 item entry limit also includes the new policies."}))
         }),
         &["start_date", "policies"],
     );
@@ -512,7 +509,7 @@ fn schemas(schemas: &mut Value) {
         .collect();
     schemas["SimulationError"] = object(
         json!({
-            "code":{"type":"string","enum":codes,"description":"The first six codes name a wrong setting: invalid_setting for a wrong type, value or name, unsupported_mode, conflicting_settings, missing_event, too_many_cases and too_many_values. too_many_values means that the daily values of all items and work centers are too many to store. Every other code names data that a simulation cannot start with."},
+            "code":{"type":"string","enum":codes,"description":"The first six codes name a wrong setting: invalid_setting for a wrong type, value or name, unsupported_mode, conflicting_settings, missing_event, too_many_cases and too_many_values. too_many_values means that the daily values of items and work centers exceed the memory limit. Chart limits count at most the number of threads plus three cases. Every other code names data that a simulation cannot start with."},
             "field":field("Only for a wrong setting. Place of the value, for example policies[1].capacity_limit_pct or event_variants.late_purchases[0].days.high."),
             "message":field("For a wrong setting, the text continues a sentence that starts with the field."),
             "count":{"type":"integer","minimum":1,"description":"Number of rows with this data. Absent for a wrong setting."}
@@ -552,7 +549,7 @@ fn summary() -> Value {
         "engine_version":{"type":"string"},
         "trials_total":count("Policies multiplied by conditions and trials."),
         "trials_done":count("Finished trials of all policies and conditions, and those that a failed result does not need."),
-        "replans_total":count("Schedules of all pairs, with and without an MRP run, if each trial uses all extra days. It never changes. Use replans_done / replans_total for a progress bar."),
+        "replans_total":count("Schedules of all pairs, with and without an MRP run, if each trial uses all extra days. The limit is 200,800,000. It never changes. Use replans_done / replans_total for a progress bar."),
         "replans_done":count("Finished schedules, those of extra days that a finished trial did not need or could not make, and those that a failed result does not make. It never falls. It jumps at the end of a trial and reaches the total with the last trial."),
         "remaining_seconds":{"type":["integer","null"],"minimum":0,"description":"Estimated rest of the calculation. Null if the run is not running or was canceled, until as many trials ended as the run has threads (or all trials, if it has fewer), and without a sign of life in the last minute. Each open trial counts with the MRP runs and schedules of its own policy until the last counted day, and with the average extra days of the ended trials of the same policy and condition. The value is never 0 while a trial is open."},
         "failed_cases":count("Results of a completed run that failed. A result is one policy in one condition."),
@@ -681,11 +678,11 @@ fn detail() -> Value {
     let mut get = operation(
         "Read one simulation with its report.",
         complete(fields),
-        &[400, 404, 500],
+        &[400, 404, 422, 500],
     );
     get["parameters"] = json!([{"in":"path","name":"id","required":true,"schema":{"type":"string","format":"uuid"}}]);
     get["description"] = json!(
-        "results is empty until the status is completed. A failed result has a message and no values. compared_with_first compares with the first policy in the same condition. It is null for the first policy and for a run with one trial. The answer has no single trials. Read them from the table sim_result. The results of a completed run never change, so stop reading it."
+        "results is empty until the status is completed. A failed result has a message and no values. compared_with_first compares with the first policy in the same condition. It is null for the first policy and for a run with one trial. The answer has no single trials. Read them from the table sim_result. Above 500000 stored trial rows the report returns 422 with too_many_rows. The results of a completed run never change, so stop reading it."
     );
     get
 }
@@ -726,7 +723,7 @@ fn start() -> Value {
     }
     responses["409"] = response("Another simulation runs in this database.", JSON, busy);
     responses["422"] = response(
-        "Wrong settings or unsupported data. The answer lists all of them. With more than 50 policies, it covers only the first 51.",
+        "Wrong settings or unsupported data. The answer lists all of them. With more than 1,000 policies, it covers only the first 1,001.",
         JSON,
         error_schema(422, "SimulationError"),
     );
@@ -973,12 +970,11 @@ fn test_body() -> Value {
         reference("SimulationItemChange"),reference("SimulationCenterChange")
     ]}));
     items["minItems"] = json!(1);
-    items["maxItems"] = json!(MAX_CHANGES);
     object(
         json!({
             "policy":{"type":"integer","minimum":1,"description":"Number of the policy of the first run that the changes start from."},
             "condition":{"type":["integer","null"],"minimum":1,"description":"Number of the only condition of the test. Omit it for all conditions of the first run."},
-            "items":with_note(items, "The changes. An entry replaces the same settings of an old entry for this item or this work center."),
+            "items":with_note(items, "The changes must fit within 1000 cases including the base and, for several changes, the combined policy. The 200,000 item entry limit counts the selected list once per policy and each requested change once. An entry replaces the same settings of an old entry for this item or this work center."),
             "note":{"type":["string","null"]}
         }),
         &["policy", "items"],
@@ -1065,7 +1061,7 @@ fn test_result() -> Value {
     );
     get["parameters"] = test_parameter();
     get["description"] = json!(
-        "Each value is a policy of the test minus policy 1, first in each trial and then over the trials. 409 means that the test has no results yet. 422 means that the run is no test."
+        "Each value is a policy of the test minus policy 1, first in each trial and then over the trials. 409 means that the test has no results yet. 422 means that the run is no test or that it has more than 500000 stored trial rows (too_many_rows)."
     );
     get
 }
@@ -1075,7 +1071,7 @@ fn cancel() -> Value {
     let mut post = operation("Cancel a simulation.", json!({}), &[400, 404, 500]);
     post["parameters"] = json!([{"in":"path","name":"id","required":true,"schema":id}]);
     post["description"] = json!(
-        "The request needs no body. The run can belong to another process, for example the command wamn-sim. After the answer 202 the run always ends as canceled. This takes a few seconds, because each thread completes its present plan first. Read the detail until the status is canceled. A second request during this time gives 202 again. While the run stores its results, the answer waits for the end of this write. This can take more than a minute for a very large run. The run is then completed, and the answer is 409."
+        "The request needs no body. The run can belong to another process, for example the command wamn-sim. After the answer 202 the run always ends as canceled. This takes a few seconds, because each thread completes its present plan first. Read the detail until the status is canceled. A second request during this time gives 202 again. A cancel can pass a case write. The run waits for at most that write before removing its results. If the run already ended, the answer is 409."
     );
     let responses = &mut post["responses"];
     if let Some(responses) = responses.as_object_mut() {
@@ -1281,6 +1277,18 @@ pub(super) fn add(paths: &mut Value, all: &mut Value, types: &TableColumns) {
     paths["/api/simulation/{id}/cancel"]["post"] = cancel();
     paths["/api/simulation/{id}/test"] = json!({"get":test_result(),"post":test_start()});
     paths["/api/simulation/{id}/test/check"]["post"] = test_check();
+    for path in [
+        "/api/simulation/run",
+        "/api/simulation/check",
+        "/api/simulation/{id}/test",
+        "/api/simulation/{id}/test/check",
+    ] {
+        let post = &mut paths[path]["post"];
+        post["requestBody"]["description"] = json!(
+            "The body can have up to 16 MB (16,777,216 bytes). The run can have up to 200,800,000 schedules including all trials, warm-up and extra days. A new run allows up to 200,000 entries in item_settings.items. Changes for a group or for all items do not count. For vary, count all written entries. Add the first policy’s entry count times the number of new policies. For a test, multiply the selected policy’s entry count by the number of test policies. Include the base, each separate policy and the combined policy if present. Add each requested change once, including updates and work center changes."
+        );
+        post["responses"]["413"] = error(413);
+    }
     paths["/api/simulation/delete"]["post"] = delete();
     paths["/api/simulation/data-set"] = json!({"get":list_data_sets(),"post":upload()});
     paths["/api/simulation/data-set/delete"]["post"] = delete_data_sets();

@@ -1,7 +1,7 @@
 //! Admission, progress and end of a simulation run.
 //!
-//! One database session owns the run. It holds the lock, writes the progress
-//! and writes the results. No other connection writes a result.
+//! One database session owns the run. It holds the lock and writes progress
+//! while another session stores cases.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -59,6 +59,7 @@ pub struct RunHandle {
     conditions: Vec<String>,
     trials_total: u32,
     calculation_started: Option<Instant>,
+    pub(crate) storage_delay: Duration,
 }
 
 /// What a run knows about its start data before the first trial.
@@ -82,6 +83,7 @@ impl From<Vec<String>> for StartFacts {
 /// The end of a run that its own session stores.
 enum End<'a> {
     Completed(&'a store::Rows<'a>, Option<Decimal>),
+    Stored(&'a [String], Option<Decimal>),
     Failed(&'a str),
     Canceled,
 }
@@ -197,9 +199,22 @@ impl RunHandle {
         self.end(End::Completed(&rows, seconds), done).await
     }
 
+    pub(crate) async fn publish(
+        &mut self,
+        warnings: &[String],
+        done: Counters,
+    ) -> Result<(), Error> {
+        self.end(End::Stored(warnings, self.seconds_per_replan(done)), done)
+            .await
+    }
+
     // The threads work at the same time, so this is not the time of one unit.
     fn seconds_per_replan(&self, done: Counters) -> Option<Decimal> {
-        let micros = self.calculation_started?.elapsed().as_micros();
+        let micros = self
+            .calculation_started?
+            .elapsed()
+            .saturating_sub(self.storage_delay)
+            .as_micros();
         let seconds = Decimal::from_i128_with_scale(i128::try_from(micros).ok()?, 6);
         let made = done.replans.saturating_sub(done.skipped_replans);
         let mrp_runs = made.saturating_sub(done.only_schedules);
@@ -245,6 +260,12 @@ impl RunHandle {
         let (status, message, seconds) = match end {
             End::Completed(rows, seconds) => {
                 rows.insert(&mut tx).await.map_err(write_failed)?;
+                (RunStatus::Completed, None, seconds)
+            }
+            End::Stored(warnings, seconds) => {
+                store::add_warnings(&mut tx, run_id, warnings)
+                    .await
+                    .map_err(write_failed)?;
                 (RunStatus::Completed, None, seconds)
             }
             End::Failed(message) => (RunStatus::Failed, Some(message), None),
@@ -330,14 +351,16 @@ pub async fn admit(pool: &PgPool, new: &NewRun) -> Result<RunHandle, Error> {
             faults.push(SettingFault::new(format!("policies[{index}].priority_policy"), "priority_due_date is only available in stored runs. Choose due_date, critical_ratio or latest_start."));
         }
     }
-    for (field, total) in [
-        ("trials_total", new.trials_total),
-        ("replans_total", new.replans_total),
-    ] {
-        if total == 0 || i32::try_from(total).is_err() {
-            faults.push(SettingFault::new(field, "must be from 1 to 2147483647"));
-        }
+    if new.trials_total == 0 || i32::try_from(new.trials_total).is_err() {
+        faults.push(SettingFault::new(
+            "trials_total",
+            "must be from 1 to 2147483647",
+        ));
     }
+    if new.replans_total == 0 {
+        faults.push(SettingFault::new("replans_total", "must be at least 1"));
+    }
+    faults.extend(sim_core::settings::work_fault(new.replans_total.into()));
     if !faults.is_empty() {
         return Err(error::invalid_settings(faults));
     }
@@ -360,7 +383,7 @@ pub async fn admit(pool: &PgPool, new: &NewRun) -> Result<RunHandle, Error> {
         sleep(LOCK_PAUSE).await;
     }
 
-    let mut tx = conn.begin().await?;
+    let mut tx = conn.begin_with(READ_COMMITTED).await?;
     mark_lost_runs(&mut tx).await?;
     let run_id = Uuid::now_v7();
     sqlx::query(
@@ -398,6 +421,7 @@ pub async fn admit(pool: &PgPool, new: &NewRun) -> Result<RunHandle, Error> {
             .collect(),
         trials_total: new.trials_total,
         calculation_started: None,
+        storage_delay: Duration::ZERO,
     })
 }
 
@@ -419,7 +443,7 @@ pub async fn fail_lost_runs(pool: &PgPool) -> Result<Vec<Uuid>, Error> {
 
 /// Does the work of [fail_lost_runs] and returns the new status of each run too.
 pub(crate) async fn end_lost_runs(pool: &PgPool) -> Result<Vec<(Uuid, RunStatus)>, Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with(READ_COMMITTED).await?;
     let mut attempt = 1;
     while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock($1)")
         .bind(SIMULATION_LOCK)
@@ -437,7 +461,7 @@ pub(crate) async fn end_lost_runs(pool: &PgPool) -> Result<Vec<(Uuid, RunStatus)
     Ok(lost)
 }
 
-fn without_null(text: &str) -> String {
+pub(crate) fn without_null(text: &str) -> String {
     text.replace('\0', "\u{fffd}")
 }
 
@@ -451,6 +475,10 @@ async fn try_lock(session: &mut PgConnection) -> Result<bool, Error> {
 
 // Only the session that owns the lock may call this. No other run is then alive.
 async fn mark_lost_runs(db: &mut PgConnection) -> Result<Vec<(Uuid, RunStatus)>, Error> {
+    // Wait for an in-flight case before the cleanup statement takes its snapshot.
+    sqlx::query("SELECT id FROM sim_run WHERE status='running' ORDER BY id FOR UPDATE")
+        .fetch_all(&mut *db)
+        .await?;
     let lost = sqlx::query_as(
         "UPDATE sim_run SET completed_at = now(),
                 seconds_per_replan = NULL, open_replans = NULL,

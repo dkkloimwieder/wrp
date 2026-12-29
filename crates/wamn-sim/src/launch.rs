@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::control::end_lost_runs;
 use crate::settings::{Prepared, complete, document};
-use crate::start_read::{self, StartRead};
+use crate::start_read::StartRead;
 use crate::{
     CompleteSettings, Error, NewRun, RunHandle, RunStatus, SimulationSettings, admit, engine,
     error, given, problems, read_record,
@@ -90,12 +90,16 @@ impl StartedRun {
 /// scenario without a forecast and for generated orders that the
 /// catalog cannot give, [unsupported data](Error::is_unsupported_data)
 /// and [a run in progress](Error::is_run_in_progress). None of them stores a run.
-pub async fn start_run(
+pub async fn start_run(pool: &PgPool, settings: SimulationSettings) -> Result<StartedRun, Error> {
+    settings.check_written()?;
+    start_counted(pool, settings).await
+}
+
+pub(crate) async fn start_counted(
     pool: &PgPool,
-    mut settings: SimulationSettings,
+    settings: SimulationSettings,
 ) -> Result<StartedRun, Error> {
-    let mut read = start_read::begin(pool, &mut settings.run).await?;
-    let mut prepared = prepare(&mut read, settings).await?;
+    let (read, mut prepared) = prepare(pool, settings).await?;
     let mut tx = read.tx;
     let timezone = prepared.settings.timezone.clone();
     let problems = problems::counted(&mut tx, &prepared.settings.run, &timezone).await?;
@@ -128,17 +132,17 @@ pub async fn start_run(
 ///
 /// The warm-up can still be open.
 pub(crate) async fn prepare(
-    read: &mut StartRead,
+    pool: &PgPool,
     settings: SimulationSettings,
-) -> Result<Prepared, Error> {
+) -> Result<(StartRead, Prepared), Error> {
+    let (mut read, mut prepared) = complete(pool, settings).await?;
     let db = &mut *read.tx;
-    let mut prepared = complete(db, settings).await?;
     prepared.settings.data_sets.clone_from(&read.sets);
     let mut faults = unknown_scenarios(db, &prepared.settings.run).await?;
     faults.extend(unknown_centers(db, &prepared.settings.run).await?);
     faults.extend(given::site_fault(db, &prepared.settings.run).await?);
     if faults.is_empty() {
-        Ok(prepared)
+        Ok((read, prepared))
     } else {
         Err(error::invalid_settings(
             prepared.origins.rename_all(&faults),
@@ -146,15 +150,20 @@ pub(crate) async fn prepare(
     }
 }
 
-// Valid settings have at most 200,800,000 schedules. Admission refuses a larger number.
+// Validation checks the full schedule count before either counter narrows.
 fn new_run(settings: &CompleteSettings, document: Value) -> NewRun {
     let run = &settings.run;
-    let cases = u32::try_from(run.cases()).unwrap_or(u32::MAX);
+    let Ok(cases) = u32::try_from(run.cases()) else {
+        unreachable!("validated case count fits u32")
+    };
     let replans = run.replans().and_then(|count| u32::try_from(count).ok());
+    let Some(replans_total) = replans else {
+        unreachable!("validated schedule count fits u32")
+    };
     NewRun {
         settings: document,
-        trials_total: cases.saturating_mul(run.trials),
-        replans_total: replans.unwrap_or(u32::MAX),
+        trials_total: cases * run.trials,
+        replans_total,
     }
 }
 

@@ -7,7 +7,7 @@
 //! Data that is wrong only in the extra days does not prevent a run. The run then has
 //! fewer extra days and a warning.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -200,7 +200,7 @@ fn fewer_days(days: u32, reason: &str) -> String {
 }
 
 /// Planning settings that change the extraction.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PlanningSettings {
     display_horizon_days: u32,
     combine_days: Option<CombineDays>,
@@ -342,13 +342,13 @@ async fn read(
         stock: Vec::new(),
     };
 
+    let mut positions = HashMap::new();
     let mut groups: Vec<Group> = Vec::new();
     let mut group_of = Vec::with_capacity(settings.policies.len());
     for policy in &settings.policies {
         let planning = PlanningSettings::new(policy);
-        let found = groups.iter().position(|group| group.settings == planning);
-        let index = found.unwrap_or(groups.len());
-        if found.is_none() {
+        let index = *positions.entry(planning.clone()).or_insert(groups.len());
+        if index == groups.len() {
             groups.push(Group {
                 settings: planning,
                 days: BTreeSet::new(),
@@ -660,9 +660,8 @@ async fn read(
             data.add_extra_hours(&centers, &shifts, limit_pct)?;
         }
         // The run makes the same plan again. The user learns now what it leaves out.
-        let charts = data.chart_plan()?;
-        data.warnings.extend_from_slice(charts.warnings());
-        let lines = charts.lines_without_cost().into_iter().cloned().collect();
+        let (warnings, lines) = data.check_case_charts()?;
+        data.warnings.extend(warnings);
         Ok(Ok((data, chain, lines)))
     };
     let (mut data, chain, lines) = match progress.blocking(complete).await?? {
@@ -1086,8 +1085,7 @@ fn change_cases(
     }
     let end_date = settings.end_date().unwrap_or(settings.start_date);
     let last_date = settings.last_date().unwrap_or(end_date);
-    type Done<'a> = (usize, &'a Policy, &'a Condition, Changed);
-    let mut done: Vec<Done<'_>> = Vec::new();
+    let mut done = HashMap::<_, Changed>::new();
     for (group, policy) in group_of.iter().zip(&settings.policies) {
         for (condition, demand) in conditions.iter().zip(&changes.demands) {
             // Nobody uses the result of a stopped run.
@@ -1096,14 +1094,14 @@ fn change_cases(
                 continue;
             }
             // The entries of the matrix differ only in their events.
-            let same = done.iter().find(|(other, known, data, _)| {
-                other == group
-                    && known.item_settings == policy.item_settings
-                    && known.replan_days == policy.replan_days
-                    && known.vendor_choice == policy.vendor_choice
-                    && data.has_same_data(condition)
-            });
-            if let Some((.., same)) = same {
+            let key = (
+                *group,
+                &policy.item_settings,
+                policy.replan_days,
+                policy.vendor_choice,
+                condition.data_key(),
+            );
+            if let Some(same) = done.get(&key) {
                 changes.cases.push(Some(same.clone()));
                 continue;
             }
@@ -1119,7 +1117,7 @@ fn change_cases(
                 }
                 Err(error) => Changed::refused(long, Vec::new(), &error),
             };
-            done.push((*group, policy, condition, case.clone()));
+            done.insert(key, case.clone());
             changes.cases.push(Some(case));
         }
     }
@@ -1132,21 +1130,25 @@ fn demands(
     settings: &RunSettings,
     context: &ItemContext,
 ) -> Result<Vec<AverageDemand>, SimError> {
-    let mut done: Vec<(&Condition, AverageDemand)> = Vec::new();
+    let mut done = HashMap::<_, AverageDemand>::new();
+    let mut demands = Vec::with_capacity(settings.conditions.len());
     for condition in &settings.conditions {
-        let same = done
-            .iter()
-            .find(|(known, _)| known.has_same_data(condition));
-        let demand = if let Some((_, demand)) = same {
-            demand.clone()
-        } else {
+        let key = condition.data_key();
+        if let Some(same) = done.get(&key) {
+            demands.push(same.clone());
+            continue;
+        }
+        let demand = if condition.changes_data() {
             let mut inputs = base.clone();
             sim_core::conditions::apply(&mut inputs, condition, settings.seed)?;
             average_demand(&inputs, context, settings)?
+        } else {
+            average_demand(base, context, settings)?
         };
-        done.push((condition, demand));
+        done.insert(key, demand.clone());
+        demands.push(demand);
     }
-    Ok(done.into_iter().map(|(_, demand)| demand).collect())
+    Ok(demands)
 }
 
 impl Changed {

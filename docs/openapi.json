@@ -2890,7 +2890,7 @@
         "additionalProperties": false,
         "properties": {
           "code": {
-            "description": "The first six codes name a wrong setting: invalid_setting for a wrong type, value or name, unsupported_mode, conflicting_settings, missing_event, too_many_cases and too_many_values. too_many_values means that the daily values of all items and work centers are too many to store. Every other code names data that a simulation cannot start with.",
+            "description": "The first six codes name a wrong setting: invalid_setting for a wrong type, value or name, unsupported_mode, conflicting_settings, missing_event, too_many_cases and too_many_values. too_many_values means that the daily values of items and work centers exceed the memory limit. Chart limits count at most the number of threads plus three cases. Every other code names data that a simulation cannot start with.",
             "enum": [
               "invalid_setting",
               "unsupported_mode",
@@ -5151,7 +5151,7 @@
           },
           "event_variants": {
             "additionalProperties": false,
-            "description": "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. With several variants, each combination of the variants of all events is one condition, and each policy runs in each condition. Policies multiplied by conditions is at most 50.",
+            "description": "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. With several variants, each combination of the variants of all events is one condition, and each policy runs in each condition. Policies multiplied by conditions is at most 1,000.",
             "properties": {
               "assembly_scrap_pct": {
                 "description": "A job loses a part of its started units. This replaces the planned yield. One value for each job. 0 means no loss, also if the plan expects one. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
@@ -6042,7 +6042,6 @@
                       "items": {
                         "$ref": "#/components/schemas/SimulationItemChange"
                       },
-                      "maxItems": 50,
                       "type": [
                         "array",
                         "null"
@@ -6666,7 +6665,7 @@
               ],
               "type": "object"
             },
-            "maxItems": 50,
+            "maxItems": 1000,
             "minItems": 1,
             "type": "array"
           },
@@ -6787,7 +6786,7 @@
                       "null"
                     ]
                   },
-                  "maxItems": 49,
+                  "maxItems": 999,
                   "minItems": 1,
                   "type": "array"
                 }
@@ -6805,7 +6804,7 @@
             ]
           },
           "vary_combinations": {
-            "description": "Pair all values of two settings on the same policy or condition. Default false changes one setting at a time. Every policy runs in every condition. The limit is 50 cases including event combinations.",
+            "description": "Pair all values of two settings on the same policy or condition. Default false changes one setting at a time. Every policy runs in every condition. The limit is 1,000 cases including event combinations. The 200,000 item entry limit also includes the new policies.",
             "type": [
               "boolean",
               "null"
@@ -7046,7 +7045,7 @@
           },
           "event_variants": {
             "additionalProperties": false,
-            "description": "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. With several variants, each combination of the variants of all events is one condition, and each policy runs in each condition. Policies multiplied by conditions is at most 50.",
+            "description": "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. With several variants, each combination of the variants of all events is one condition, and each policy runs in each condition. Policies multiplied by conditions is at most 1,000.",
             "properties": {
               "assembly_scrap_pct": {
                 "description": "A job loses a part of its started units. This replaces the planned yield. One value for each job. 0 means no loss, also if the plan expects one. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
@@ -8172,7 +8171,6 @@
                       "items": {
                         "$ref": "#/components/schemas/SimulationItemChange"
                       },
-                      "maxItems": 50,
                       "type": [
                         "array",
                         "null"
@@ -8797,7 +8795,7 @@
               ],
               "type": "object"
             },
-            "maxItems": 50,
+            "maxItems": 1000,
             "minItems": 1,
             "type": "array"
           },
@@ -8918,7 +8916,7 @@
                       "null"
                     ]
                   },
-                  "maxItems": 49,
+                  "maxItems": 999,
                   "minItems": 1,
                   "type": "array"
                 }
@@ -8936,7 +8934,7 @@
             ]
           },
           "vary_combinations": {
-            "description": "Pair all values of two settings on the same policy or condition. Default false changes one setting at a time. Every policy runs in every condition. The limit is 50 cases including event combinations.",
+            "description": "Pair all values of two settings on the same policy or condition. Default false changes one setting at a time. Every policy runs in every condition. The limit is 1,000 cases including event combinations. The 200,000 item entry limit also includes the new policies.",
             "type": [
               "boolean",
               "null"
@@ -35632,7 +35630,7 @@
                             "type": "integer"
                           },
                           "replans_total": {
-                            "description": "Schedules of all pairs, with and without an MRP run, if each trial uses all extra days. It never changes. Use replans_done / replans_total for a progress bar.",
+                            "description": "Schedules of all pairs, with and without an MRP run, if each trial uses all extra days. The limit is 200,800,000. It never changes. Use replans_done / replans_total for a progress bar.",
                             "minimum": 0,
                             "type": "integer"
                           },
@@ -35805,6 +35803,7 @@
               }
             }
           },
+          "description": "The body can have up to 16 MB (16,777,216 bytes). The run can have up to 200,800,000 schedules including all trials, warm-up and extra days. A new run allows up to 200,000 entries in item_settings.items. Changes for a group or for all items do not count. For vary, count all written entries. Add the first policy’s entry count times the number of new policies. For a test, multiply the selected policy’s entry count by the number of test policies. Include the base, each separate policy and the combined policy if present. Add each requested change once, including updates and work center changes.",
           "required": true
         },
         "responses": {
@@ -36902,7 +36901,6 @@
                                 "items": {
                                   "$ref": "#/components/schemas/SimulationItemChange"
                                 },
-                                "maxItems": 50,
                                 "type": [
                                   "array",
                                   "null"
@@ -37753,7 +37751,6 @@
                                     "items": {
                                       "$ref": "#/components/schemas/SimulationItemChange"
                                     },
-                                    "maxItems": 50,
                                     "type": [
                                       "array",
                                       "null"
@@ -39636,6 +39633,7 @@
               }
             }
           },
+          "description": "The body can have up to 16 MB (16,777,216 bytes). The run can have up to 200,800,000 schedules including all trials, warm-up and extra days. A new run allows up to 200,000 entries in item_settings.items. Changes for a group or for all items do not count. For vary, count all written entries. Add the first policy’s entry count times the number of new policies. For a test, multiply the selected policy’s entry count by the number of test policies. Include the base, each separate policy and the combined policy if present. Add each requested change once, including updates and work center changes.",
           "required": true
         },
         "responses": {
@@ -39825,7 +39823,7 @@
                 }
               }
             },
-            "description": "Wrong settings or unsupported data. The answer lists all of them. With more than 50 policies, it covers only the first 51."
+            "description": "Wrong settings or unsupported data. The answer lists all of them. With more than 1,000 policies, it covers only the first 1,001."
           },
           "500": {
             "content": {
@@ -40739,7 +40737,7 @@
     },
     "/api/simulation/{id}": {
       "get": {
-        "description": "results is empty until the status is completed. A failed result has a message and no values. compared_with_first compares with the first policy in the same condition. It is null for the first policy and for a run with one trial. The answer has no single trials. Read them from the table sim_result. The results of a completed run never change, so stop reading it.",
+        "description": "results is empty until the status is completed. A failed result has a message and no values. compared_with_first compares with the first policy in the same condition. It is null for the first policy and for a run with one trial. The answer has no single trials. Read them from the table sim_result. Above 500000 stored trial rows the report returns 422 with too_many_rows. The results of a completed run never change, so stop reading it.",
         "parameters": [
           {
             "in": "path",
@@ -41369,7 +41367,6 @@
                                 "items": {
                                   "$ref": "#/components/schemas/SimulationItemChange"
                                 },
-                                "maxItems": 50,
                                 "type": [
                                   "array",
                                   "null"
@@ -42684,7 +42681,6 @@
                                     "items": {
                                       "$ref": "#/components/schemas/SimulationItemChange"
                                     },
-                                    "maxItems": 50,
                                     "type": [
                                       "array",
                                       "null"
@@ -43332,7 +43328,7 @@
                       "type": "integer"
                     },
                     "replans_total": {
-                      "description": "Schedules of all pairs, with and without an MRP run, if each trial uses all extra days. It never changes. Use replans_done / replans_total for a progress bar.",
+                      "description": "Schedules of all pairs, with and without an MRP run, if each trial uses all extra days. The limit is 200,800,000. It never changes. Use replans_done / replans_total for a progress bar.",
                       "minimum": 0,
                       "type": "integer"
                     },
@@ -43523,6 +43519,16 @@
             },
             "description": "Request failed."
           },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
           "500": {
             "content": {
               "application/json": {
@@ -43539,7 +43545,7 @@
     },
     "/api/simulation/{id}/cancel": {
       "post": {
-        "description": "The request needs no body. The run can belong to another process, for example the command wamn-sim. After the answer 202 the run always ends as canceled. This takes a few seconds, because each thread completes its present plan first. Read the detail until the status is canceled. A second request during this time gives 202 again. While the run stores its results, the answer waits for the end of this write. This can take more than a minute for a very large run. The run is then completed, and the answer is 409.",
+        "description": "The request needs no body. The run can belong to another process, for example the command wamn-sim. After the answer 202 the run always ends as canceled. This takes a few seconds, because each thread completes its present plan first. Read the detail until the status is canceled. A second request during this time gives 202 again. A cancel can pass a case write. The run waits for at most that write before removing its results. If the run already ended, the answer is 409.",
         "parameters": [
           {
             "in": "path",
@@ -44481,7 +44487,7 @@
     },
     "/api/simulation/{id}/metric": {
       "get": {
-        "description": "For each group, the service first calculates one value for each trial and then the statistics over these values. It never calculates a statistic from another statistic. Only distance_to_best compares the means of the policies. The best value of each trial contains luck, so the distance does not use it. A group without any fact has no row. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. With base_policy or base_condition, each row also has the values of its base and the differences. The filters policy and condition select only the shown rows, and all others apply to both sides. A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. In a difference in each trial, average_days_late, average_days_late_all and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, average_days_late and max_days_late have no difference. Then compare average_days_late_all. An answer with a base, or with item_stock_quantity, item_stock_value or a value of work centers by day or week, has at most 500000 rows on all pages. Above it, the error is too_many_rows. A record that does not exist gives total 0. A run that is not completed gives 409.",
+        "description": "For each group, the service first calculates one value for each trial and then the statistics over these values. It never calculates a statistic from another statistic. Only distance_to_best compares the means of the policies. The best value of each trial contains luck, so the distance does not use it. A group without any fact has no row. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. With base_policy or base_condition, each row also has the values of its base and the differences. The filters policy and condition select only the shown rows, and all others apply to both sides. A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. In a difference in each trial, average_days_late, average_days_late_all and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, average_days_late and max_days_late have no difference. Then compare average_days_late_all. An answer with a base, or with item_stock_quantity, item_stock_value or a value of work centers by day or week, has at most 500000 rows on all pages. Above it, the error is too_many_rows. Without a base the source limits per table are 400000 day values, 300000 site day values, 4000000 sales line values and 40000000 vendor, undated work center, item cost or old weekly stock values. Above a limit the error is too_many_rows. Daily item and work center pages keep their row limit. A record that does not exist gives total 0. A run that is not completed gives 409.",
         "parameters": [
           {
             "in": "path",
@@ -45007,7 +45013,7 @@
     },
     "/api/simulation/{id}/metric/distribution": {
       "get": {
-        "description": "First each counted unit has one value in each trial. Then each trial has the percent of its units in each class. Then come the statistics over the trials. For an average over time, such as the stock value, a day or a week counts with its length. All other units count one time. A unit without a value in a trial does not count in this trial. Without limits, the service chooses round limits from the values of all policies, conditions and trials. So they do not move if a filter hides a policy. If a value is 0 and none is below 0, 0 is a class of its own. For form=differences it always is one. Sales lines by days late (metric=days_past_need, count_by=line) have fixed classes: the ones of late_class, or with form=differences the 12 changes from earlier_8 to neither. For a sum by week, a week with fewer than 7 counted days is left out. If by has nothing except policy and condition, a missing row always means a case in failed. An answer has at most 500 rows. A run that is not completed gives 409.",
+        "description": "First each counted unit has one value in each trial. Then each trial has the percent of its units in each class. Then come the statistics over the trials. For an average over time, such as the stock value, a day or a week counts with its length. All other units count one time. A unit without a value in a trial does not count in this trial. Without limits, the service chooses round limits from the values of all policies, conditions and trials. So they do not move if a filter hides a policy. Automatic limits count all successful cases and trials. Above 400000 day values, 300000 site day values, 4000000 line values or 40000000 item, vendor or work center values per source, the error is too_many_rows. If a value is 0 and none is below 0, 0 is a class of its own. For form=differences it always is one. Sales lines by days late (metric=days_past_need, count_by=line) have fixed classes: the ones of late_class, or with form=differences the 12 changes from earlier_8 to neither. For a sum by week, a week with fewer than 7 counted days is left out. If by has nothing except policy and condition, a missing row always means a case in failed. An answer has at most 500 rows. A run that is not completed gives 409.",
         "parameters": [
           {
             "in": "path",
@@ -45531,7 +45537,7 @@
     },
     "/api/simulation/{id}/test": {
       "get": {
-        "description": "Each value is a policy of the test minus policy 1, first in each trial and then over the trials. 409 means that the test has no results yet. 422 means that the run is no test.",
+        "description": "Each value is a policy of the test minus policy 1, first in each trial and then over the trials. 409 means that the test has no results yet. 422 means that the run is no test or that it has more than 500000 stored trial rows (too_many_rows).",
         "parameters": [
           {
             "in": "path",
@@ -45854,7 +45860,7 @@
                     ]
                   },
                   "items": {
-                    "description": "The changes. An entry replaces the same settings of an old entry for this item or this work center.",
+                    "description": "The changes must fit within 1000 cases including the base and, for several changes, the combined policy. The 200,000 item entry limit counts the selected list once per policy and each requested change once. An entry replaces the same settings of an old entry for this item or this work center.",
                     "items": {
                       "oneOf": [
                         {
@@ -45865,7 +45871,6 @@
                         }
                       ]
                     },
-                    "maxItems": 10,
                     "minItems": 1,
                     "type": "array"
                   },
@@ -45889,6 +45894,7 @@
               }
             }
           },
+          "description": "The body can have up to 16 MB (16,777,216 bytes). The run can have up to 200,800,000 schedules including all trials, warm-up and extra days. A new run allows up to 200,000 entries in item_settings.items. Changes for a group or for all items do not count. For vary, count all written entries. Add the first policy’s entry count times the number of new policies. For a test, multiply the selected policy’s entry count by the number of test policies. Include the base, each separate policy and the combined policy if present. Add each requested change once, including updates and work center changes.",
           "required": true
         },
         "responses": {
@@ -46092,7 +46098,7 @@
                 }
               }
             },
-            "description": "Wrong settings or unsupported data. The answer lists all of them. With more than 50 policies, it covers only the first 51."
+            "description": "Wrong settings or unsupported data. The answer lists all of them. With more than 1,000 policies, it covers only the first 1,001."
           },
           "500": {
             "content": {
@@ -46137,7 +46143,7 @@
                     ]
                   },
                   "items": {
-                    "description": "The changes. An entry replaces the same settings of an old entry for this item or this work center.",
+                    "description": "The changes must fit within 1000 cases including the base and, for several changes, the combined policy. The 200,000 item entry limit counts the selected list once per policy and each requested change once. An entry replaces the same settings of an old entry for this item or this work center.",
                     "items": {
                       "oneOf": [
                         {
@@ -46148,7 +46154,6 @@
                         }
                       ]
                     },
-                    "maxItems": 10,
                     "minItems": 1,
                     "type": "array"
                   },
@@ -46172,6 +46177,7 @@
               }
             }
           },
+          "description": "The body can have up to 16 MB (16,777,216 bytes). The run can have up to 200,800,000 schedules including all trials, warm-up and extra days. A new run allows up to 200,000 entries in item_settings.items. Changes for a group or for all items do not count. For vary, count all written entries. Add the first policy’s entry count times the number of new policies. For a test, multiply the selected policy’s entry count by the number of test policies. Include the base, each separate policy and the combined policy if present. Add each requested change once, including updates and work center changes.",
           "required": true
         },
         "responses": {
@@ -47269,7 +47275,6 @@
                                 "items": {
                                   "$ref": "#/components/schemas/SimulationItemChange"
                                 },
-                                "maxItems": 50,
                                 "type": [
                                   "array",
                                   "null"
@@ -48120,7 +48125,6 @@
                                     "items": {
                                       "$ref": "#/components/schemas/SimulationItemChange"
                                     },
-                                    "maxItems": 50,
                                     "type": [
                                       "array",
                                       "null"
