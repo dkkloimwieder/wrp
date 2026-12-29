@@ -102,6 +102,8 @@ The command reads `DATABASE_URL` or accepts `--database-url`. A snapshot capture
   return the order without repeating these notices.
 
 Both planning commands accept `--snapshot-at` for the planning instant and `--horizon-days` for the display period (default 180 days).
+MRP plans an open sale without a date for today and warns with the order, line and item numbers. On each day, other needs use stock before the remaining forecast.
+
 The instant sets the planning date and reservation expiry boundary. Extraction reads current database rows and selects the `baseline` forecast scenario by default.
 Use `--snapshot-file` with a new local path to save the inputs.
 If the metadata update fails before commit, the command removes the new file.
@@ -294,6 +296,8 @@ This is the default scope, `--material-scope operation`.
 Use `wamn-sched run --mrp-run ID --material-scope order` to wait for all parts before the first operation starts.
 For example, a job starts with cutting and ends with assembly.
 If the motor for assembly arrives on Thursday, cutting must wait until Thursday too.
+If a part names an unknown or inactive operation, the scheduler plans it at the first step and warns in both supply modes. A finished operation needs no warning.
+
 This rule applies before and after the release date. You can use either scope with any valid early start limit.
 Once a work order has started, the scheduler uses `operation` for that order.
 The scheduler checks lot expiry at the operation that uses the lot.
@@ -350,9 +354,12 @@ Use `--fail-fast` to stop at the first error in an order or a transfer. Configur
 | Rule | First |
 | --- | --- |
 | `due_date` | The earliest due time |
-| `priority_due_date` | The lowest priority number, then the earliest due time |
 | `critical_ratio` | The lowest ratio of the time until the due time to the work left |
 | `latest_start` | The earliest latest start: the due time minus the remaining work, counted in the normal opening hours |
+
+Old schedules and simulations can still show `priority_due_date`. To copy or repeat a run, choose a current rule or omit the field for `due_date`.
+
+With shared supply, a simulated job that starts early leaves enough stock for operations, transfers and sales scheduled before its slot. It excludes its own needs from that count.
 
 With `latest_start`, a job with much work left can go before a small job with an earlier due time. Days that pass do not change the order of waiting jobs. With `critical_ratio` they can.
 A work order without `required_completion_at` comes after all dated work with `latest_start`.

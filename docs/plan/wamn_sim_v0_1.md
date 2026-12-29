@@ -96,7 +96,7 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | `capacity_buffer_days` | from 0 | system setting |
 | `max_days_early` | from -1. -1 means no limit. | 0 |
 | `material_scope` | `operation`, `order` | `operation` |
-| `priority_policy` | `due_date`, `priority_due_date`, `critical_ratio`, `latest_start` | `due_date` |
+| `priority_policy` | `due_date`, `critical_ratio`, `latest_start` | `due_date` |
 | `forecast_scenario` | text | `baseline` |
 | `item_settings` | see below | the stored value of each item |
 | `vendor_choice` | `stored`, `cheapest`, `fastest`, `most_reliable`. See below. | `stored` |
@@ -110,7 +110,7 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 - `allow_short_production` is not a system setting. In the real app, a person decides to start a job with fewer units.
 - `max_days_early` applies to planned and firm planned orders.
 - `latest_start` puts the work with the earliest latest start first. This is the due time minus the remaining work of the job, counted in the normal opening hours of the stations. See section 4.4 of the scheduling document. Days that pass and repairs do not change the order of two waiting jobs. With `critical_ratio`, days alone can change it.
-- A run stores its `priority_policy`. Another default changes only new settings that name no rule.
+- A run stores its `priority_policy`. Only stored runs can have `priority_due_date`. Choose another rule or omit it when copying the run. Another default changes only new settings that name no rule.
 - The first policy is the base of the comparison.
 - The old setting `stock_items` has no effect. A start accepts it, so old clients and copies of old runs still work.
 - `forecast_scenario` must name a scenario with at least one forecast row. Only `baseline` can have none.
@@ -596,7 +596,7 @@ A late lot books no hours before and after its release. Its due time comes from 
 - The simulation keeps quantities by item, site and demand pool. It keeps cost by item and site.
 - The pegs of the current plan assign stock and coming supply to needs.
 - A job, a transfer or a sale takes only units that are assigned to it, or units that are assigned to nobody.
-- With fixed links, a forecast keeps its assigned units until the next plan. With shared links, a forecast has no scheduled take.
+- On the same day, all other needs come before the remaining forecast. With fixed links, a forecast keeps its assigned units until the next plan. With shared links, a forecast has no scheduled take.
 - If an order loses units, it serves its needs by need date, then priority, then ID. The last needs lose their units first. What they do then is in section 6.
 - If supply brings more units than its needs, the rest is free.
 - Each replan makes all assignments again. Parts that a job already took stay with the job.
@@ -617,6 +617,7 @@ An operation starts when all these conditions are true.
 - Its assigned parts are in stock. With `material_scope` `order`, the first operation waits for all parts of the job and takes them.
 
 If the previous job on the station ended before its scheduled end, the first job in the line can start early.
+With shared supply, any early start may use only the stock left after the open needs of other operations, transfers and sales scheduled strictly before its slot. Leave out the job’s own needs.
 With `release_days` 0, the simulation releases a job when it starts. Otherwise, it releases a scheduled job only when its first scheduled start falls inside the firm window. In the database a person releases the job. The firm order keeps its limit until then.
 If the first job is due and cannot start, the station takes the next job in the line that can start.
 An operation without work needs no station.
