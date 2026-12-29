@@ -19,7 +19,7 @@
         JOIN stations s USING (work_center_id)
         JOIN intervals i ON i.station = s.station
         WHERE p.complete AND p.real_start IS NOT NULL
-          AND (b.slot IS NULL OR s.resource_id = b.resource_id)
+          AND (s.resource_id = b.resource_id OR (b.slot IS NULL AND s.available))
         GROUP BY slot
     ) open_work
     GROUP BY slot

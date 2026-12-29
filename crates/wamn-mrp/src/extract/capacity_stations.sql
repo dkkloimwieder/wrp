@@ -3,8 +3,10 @@
 , stations AS (
     SELECT w.id AS work_center_id, w.number, NOT w.plan_capacity AS unlimited,
            coalesce(w.capacity_limit_pct, opt.override_pct, s.capacity_limit_pct) AS limit_pct,
-           CASE WHEN r.active THEN r.id END AS resource_id,
-           CASE WHEN r.active THEN ARRAY[r.shift_calendar_id]
+           -- Only published work can still use a station that is now inactive.
+           r.active IS NOT FALSE AS available,
+           CASE WHEN r.active OR opt.published AND r.id IS NOT NULL THEN r.id END AS resource_id,
+           CASE WHEN r.active OR opt.published AND r.id IS NOT NULL THEN ARRAY[r.shift_calendar_id]
                 WHEN g.id IS NULL AND r.id IS NULL THEN ARRAY(
                     SELECT shift_calendar_id FROM work_center_shift_calendar
                     WHERE work_center_id = w.id ORDER BY shift_calendar_id

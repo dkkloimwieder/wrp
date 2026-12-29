@@ -826,6 +826,15 @@ async fn step_19_an_early_start_uses_the_open_shift_before_the_slot(pool: PgPool
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn booked_station_hours(pool: PgPool) -> TestResult {
+    check_station_hours(pool, false).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn inactive_booked_station_hours(pool: PgPool) -> TestResult {
+    check_station_hours(pool, true).await
+}
+
+async fn check_station_hours(pool: PgPool, deactivate: bool) -> TestResult {
     let mut spec = PlantSpec::new("split shifts", 8);
     spec.shift = (8, 12);
     spec.station("A", "main");
@@ -850,11 +859,31 @@ async fn booked_station_hours(pool: PgPool) -> TestResult {
         .fetch_one(&pool).await?;
     assert_eq!(start, at(start.date_naive()) + TimeDelta::hours(8));
     shop.start(job, line, start).await?;
+    if deactivate {
+        sqlx::raw_sql(
+            "UPDATE sched_resource SET active=false WHERE code='A';
+            UPDATE shift_calendar_window SET start_time='08:00' WHERE shift_calendar_id IN
+            (SELECT id FROM shift_calendar WHERE code='B')",
+        )
+        .execute(&pool)
+        .await?;
+    }
     let mut options = shop
         .mrp_options(start.date_naive(), wamn_mrp::RunType::Authoritative)
         .extract;
     options.snapshot_at = start + TimeDelta::hours(8);
     let input = wamn_mrp::extract(&pool, &options).await?.snapshot;
+    // A and B together offer eight hours. After deactivation only B offers eight.
+    let capacity = input.capacity.as_ref().ok_or("missing capacity")?;
+    let center = capacity
+        .work_centers
+        .values()
+        .next()
+        .ok_or("missing center")?;
+    assert_eq!(
+        center.on(start.date_naive() + TimeDelta::days(1)).bucket_s,
+        8 * 3600
+    );
     let loads = mrp_core::plan(&input)?.capacity_loads;
     assert_eq!(loads.iter().map(|row| row.existing_s).sum::<i64>(), 14400);
     Ok(())

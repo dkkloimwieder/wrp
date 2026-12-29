@@ -1066,3 +1066,65 @@ fn a_long_slot_reserves_more_than_the_nominal_hours() {
     });
     assert_eq!(booked(&run, 1)[&("M1".into(), date(7))], 6 * HOUR);
 }
+
+#[test]
+fn booked_station_hours() {
+    let mut b = PlantBuilder::new(60);
+    let pump = b.item("pump");
+    for (name, start) in [("A", 8), ("B", 12)] {
+        b.station(
+            name,
+            &pump.site_location_id,
+            &[(start * HOUR, (start + 4) * HOUR)],
+            &[],
+        );
+    }
+    let center = sched_core::ExtKey("press".into());
+    let mut op = step(10, "A", 0, 8 * 3600);
+    op.requirements[0].selector = ResourceSelector::Group {
+        group_id: center.clone(),
+        required_capabilities: vec![],
+    };
+    b.make(&pump, 2, vec![op], &[]);
+    let mut plant = b.build(Opening {
+        sales: vec![sale("1", &pump, 8, 2)],
+        ..Opening::default()
+    });
+    plant.schedule.resource_groups.push(ResourceGroup {
+        id: center,
+        durable_key: "press".into(),
+        site_location_id: sched_core::ExtKey(pump.site_location_id.0.clone()),
+        member_resource_ids: plant
+            .schedule
+            .resources
+            .iter()
+            .map(|r| r.id.clone())
+            .collect(),
+    });
+    with_capacity(&mut plant, &[("press", 0, 1)]);
+    let capacity = plant.catalog.capacity.as_mut().unwrap();
+    let press = capacity
+        .work_centers
+        .get_mut(&ExtKey("press".into()))
+        .unwrap();
+    press.weekly = [CapacityDay {
+        station_s: 4 * HOUR,
+        bucket_s: 8 * HOUR,
+    }; 7];
+    let run = plant.run(&Options {
+        days: 4,
+        release_days: 1,
+        work_dates: ReleasedWorkDates::Schedule,
+        ..Options::default()
+    });
+    assert_eq!(run.log.started.len(), 1);
+    let start = &run.log.started[0];
+    assert_eq!(start.run.station, Some(sched_core::ExtKey("A".into())));
+    assert_eq!(start.at, hour(0, 8));
+    // The daily plan runs at midnight. A has no more open hours after noon.
+    assert_eq!(run.plan_of(1).at, hour(1, 0));
+    assert_eq!(
+        booked(&run, 1),
+        BTreeMap::from([(("press".into(), date(1)), 4 * HOUR)])
+    );
+}

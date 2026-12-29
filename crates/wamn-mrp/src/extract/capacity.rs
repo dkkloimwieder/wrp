@@ -34,7 +34,7 @@ async fn days(
 ) -> Result<Vec<Day>, Error> {
     Ok(sqlx::query_as(concat!(
         "WITH capacity_options AS (
-            SELECT $5::uuid[] AS centers, $6::numeric AS override_pct
+            SELECT $5::uuid[] AS centers, $6::numeric AS override_pct, false AS published
          )",
         include_str!("capacity_stations.sql"),
         include_str!("shift_bounds.sql"),

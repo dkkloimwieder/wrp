@@ -940,42 +940,4 @@ mod tests {
         let days = scheduled_days(&clock(3, &[]), &op, hour(9), 7200).unwrap();
         assert_eq!(days, BTreeMap::from([(date(0), 7200)]));
     }
-
-    #[test]
-    fn booked_station_hours() {
-        use sched_core::{ResourceSelector, RunDuration, fixture::operation};
-        let hour = |h: i64| SchedTime(h * 3600);
-        let shifts = |start| {
-            [start, start + 24].map(|h| TimeInterval {
-                start_at: hour(h),
-                end_at: hour(h + 4),
-            })
-        };
-        let calendars = BTreeMap::from([("A", shifts(8)), ("B", shifts(12))]);
-        let station = sched_core::ExtKey("A".into());
-        let step = operation(
-            "pump",
-            1,
-            ResourceSelector::Specific(station.clone()),
-            RunDuration::FixedSeconds(28800),
-        );
-        let work = crate::stations::begin(
-            &station,
-            &calendars[station.0.as_str()],
-            &step,
-            28800,
-            hour(8),
-        )
-        .unwrap();
-        assert_eq!(work.start_at, hour(8));
-        let op = JobOperation {
-            scheduled: BTreeMap::from([(date(0), 14400), (date(1), 14400)]),
-            scheduled_start_at: Some(hour(8)),
-            scheduled_end_at: Some(hour(36)),
-            status: OperationStatus::Running(work),
-            ..JobOperation::default()
-        };
-        let days = scheduled_days(&clock(3, &[]), &op, hour(16), 28800).unwrap();
-        assert_eq!(days, BTreeMap::from([(date(1), 14400)]));
-    }
 }
