@@ -5,6 +5,7 @@
 //! compared with a description of its fields. Each value of a wrong type gets a
 //! placeholder, and the rules of `sim_core` then check all other values.
 
+use std::collections::BTreeSet;
 use std::num::NonZero;
 use std::thread::available_parallelism;
 
@@ -363,7 +364,9 @@ pub fn parse_settings(document: &Value) -> Result<SimulationSettings, Error> {
     if let Err(invalid) = run.validate(processors()) {
         // A rule must not judge a placeholder.
         let rules = invalid.setting_faults().iter();
-        let real = rules.filter(|rule| !placeholders.iter().any(|path| depends(rule, path)));
+        let replaced: BTreeSet<_> = placeholders.iter().map(String::as_str).collect();
+        let parents: BTreeSet<_> = replaced.iter().flat_map(|path| prefixes(path)).collect();
+        let real = rules.filter(|rule| !depends(rule, &replaced, &parents));
         // The lists of the run end after the first entry too many.
         let count = |list: &Value| list.as_array().map_or(1, Vec::len).max(1);
         let events = EventKey::ALL.into_iter();
@@ -418,46 +421,45 @@ pub fn processors() -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-// Whether a rule judged a placeholder and not a value of the user.
-fn depends(rule: &SettingFault, placeholder: &str) -> bool {
-    let inside = |inner: &str, outer: &str| {
-        inner
-            .strip_prefix(outer)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
-    };
+// The full path and its enclosing lists and objects.
+fn prefixes(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices(['.', '['])
+        .map(|(end, _)| &path[..end])
+        .chain(std::iter::once(path))
+}
+
+// Check only the dependencies of this fault, even in a long list of wrong entries.
+fn depends(rule: &SettingFault, replaced: &BTreeSet<&str>, parents: &BTreeSet<&str>) -> bool {
+    let missing = |path: &str| prefixes(path).any(|part| replaced.contains(part));
     let field = rule.field.as_str();
-    // Nobody knows whether a wrong list, or a list with a wrong value, has a variant.
     if rule.code == FaultCode::MissingEvent {
         let key = field.rsplit('.').next().unwrap_or(field);
         let setting = registry::setting(Place::ItemSettings, key);
         let event = setting.and_then(|setting| setting.needs_event);
         return event.is_some_and(|event| {
             let list = format!("event_variants.{}", event.key());
-            inside(&list, placeholder) || inside(placeholder, &list)
+            missing(&list) || parents.contains(list.as_str())
         });
     }
     // The rules compare the values of one object with each other.
-    let object = |path: &str| {
-        let places = [Place::GeneratedOrders, Place::GeneratedStock];
-        places.into_iter().find(|place| inside(path, place.key()))
-    };
-    if object(field).is_some() && object(field) == object(placeholder) {
+    for place in [Place::GeneratedOrders, Place::GeneratedStock] {
+        if prefixes(field).any(|part| part == place.key()) && parents.contains(place.key()) {
+            return true;
+        }
+    }
+    if field == "generated_orders.peak_day" && replaced.contains("days") {
         return true;
     }
-    if placeholder == "days" && field == "generated_orders.peak_day" {
-        return true;
-    }
-    // The distribution does not change the order of the two ends.
     if rule.message == LOW_ABOVE_HIGH {
-        let ends = ["low", "high"].map(|end| format!("{field}.{end}"));
-        return ends.iter().any(|end| inside(end, placeholder));
+        return ["low", "high"]
+            .iter()
+            .any(|end| missing(&format!("{field}.{end}")));
     }
-    // A variant can be equal to a placeholder in the same list.
     if rule.message.starts_with(EQUAL_VARIANT) {
         let list = field.split('[').next().unwrap_or(field);
-        return inside(field, placeholder) || inside(placeholder, list);
+        return missing(field) || parents.contains(list);
     }
-    inside(field, placeholder)
+    missing(field)
 }
 
 // Returns the present known fields, with a placeholder for each value of a wrong type.

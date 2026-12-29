@@ -149,9 +149,13 @@ pub(crate) async fn prepare(
 // Validation checks the full schedule count before either counter narrows.
 fn new_run(settings: &CompleteSettings, document: Value) -> NewRun {
     let run = &settings.run;
-    let Ok(cases) = u32::try_from(run.cases()) else {unreachable!("validated case count fits u32")};
+    let Ok(cases) = u32::try_from(run.cases()) else {
+        unreachable!("validated case count fits u32")
+    };
     let replans = run.replans().and_then(|count| u32::try_from(count).ok());
-    let Some(replans_total)=replans else {unreachable!("validated schedule count fits u32")};
+    let Some(replans_total) = replans else {
+        unreachable!("validated schedule count fits u32")
+    };
     NewRun {
         settings: document,
         trials_total: cases * run.trials,

@@ -170,3 +170,29 @@ async fn check_one_thousand_cases_and_refuse_excess_work(pool: PgPool) -> TestRe
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn paired_lists_count_distinct_cases_before_expansion(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?;
+    let values = (0..999).collect::<Vec<_>>();
+    let mut run = json!({"start_date":"2026-01-05","warm_up_days":0,"days":1,"max_extra_days":0,
+    "policies":[{"name":"base","display_horizon_days":40}],
+    "vary_combinations":true,"vary":[
+        {"place":"policy","setting":"max_days_early","values":values},
+        {"place":"policy","setting":"replan_days","values":(1..=999).collect::<Vec<_>>()}
+    ]});
+    let error = call(&pool, RUN, &serde_json::to_vec(&run)?, 422).await?;
+    assert!(
+        error
+            .to_string()
+            .contains("998001 cases. The limit is 1000."),
+        "{error}"
+    );
+    run["vary"][0]["values"] = json!(vec![0; 999]);
+    run["vary"][1]["values"] = json!([1, 2]);
+    let checked = call(&pool, CHECK, &serde_json::to_vec(&run)?, 200).await?;
+    assert_eq!(checked["can_start"], true, "{}", checked["errors"]);
+    assert_eq!(checked["left_out"], 1997);
+    assert_eq!(checked["cases"].as_array().map(Vec::len), Some(2));
+    Ok(())
+}

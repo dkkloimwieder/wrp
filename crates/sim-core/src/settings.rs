@@ -523,8 +523,13 @@ pub fn too_many_cases(
 
 /// Reports the work above the limit before the counters narrow to 32 bits.
 #[must_use]
-pub fn work_fault(count:u64)->Option<SettingFault>{
-    (count>MAX_REPLANS).then(||SettingFault::new("replans_total",format!("is {count}. The limit is {MAX_REPLANS}.")))
+pub fn work_fault(count: u64) -> Option<SettingFault> {
+    (count > MAX_REPLANS).then(|| {
+        SettingFault::new(
+            "replans_total",
+            format!("is {count}. The limit is {MAX_REPLANS}."),
+        )
+    })
 }
 
 impl RunSettings {
@@ -662,10 +667,15 @@ impl RunSettings {
             };
             let (policies, conditions) = (self.policies.len(), self.conditions.len());
             let many = too_many_cases(policies, conditions, combinations, "conditions");
-            if many.is_none() && self.trials <= MAX_TRIALS && self.simulated_days() <= MAX_DAYS.into()
+            if many.is_none()
+                && self.trials <= MAX_TRIALS
+                && self.simulated_days() <= MAX_DAYS.into()
                 && self.max_extra_days <= MAX_EXTRA_DAYS
-                && let Some(count) = self.replans().and_then(|total|total.checked_mul(u64::try_from(combinations).ok()?))
-                && let Some(fault) = work_fault(count) {
+                && let Some(count) = self
+                    .replans()
+                    .and_then(|total| total.checked_mul(u64::try_from(combinations).ok()?))
+                && let Some(fault) = work_fault(count)
+            {
                 faults.0.push(fault);
             }
             faults.0.extend(many);

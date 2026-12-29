@@ -483,7 +483,7 @@ impl Variant for OutageVariant {
 
 fn check<T: Variant>(event: EventKey, variants: &[T], faults: &mut Faults) {
     let setting = registry::event(event);
-    let mut positions=std::collections::HashMap::new();
+    let mut positions = std::collections::HashMap::new();
     for (index, variant) in variants.iter().enumerate() {
         let place = format!("event_variants.{}[{index}]", event.key());
         let (path, range) = variant.range();
@@ -513,7 +513,7 @@ fn check<T: Variant>(event: EventKey, variants: &[T], faults: &mut Faults) {
             format!("{place}.{path}")
         };
         faults.check(range.low <= range.high, field, LOW_ABOVE_HIGH);
-        let first=*positions.entry(variant.effective()).or_insert(index);
+        let first = *positions.entry(variant.effective()).or_insert(index);
         if first != index {
             faults.check(false, place, format!("{EQUAL_VARIANT} {}", first + 1));
         }

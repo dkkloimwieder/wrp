@@ -342,13 +342,13 @@ async fn read(
         stock: Vec::new(),
     };
 
-    let mut positions=HashMap::new();
+    let mut positions = HashMap::new();
     let mut groups: Vec<Group> = Vec::new();
     let mut group_of = Vec::with_capacity(settings.policies.len());
     for policy in &settings.policies {
         let planning = PlanningSettings::new(policy);
-        let index=*positions.entry(planning.clone()).or_insert(groups.len());
-        if index==groups.len() {
+        let index = *positions.entry(planning.clone()).or_insert(groups.len());
+        if index == groups.len() {
             groups.push(Group {
                 settings: planning,
                 days: BTreeSet::new(),
@@ -1086,7 +1086,7 @@ fn change_cases(
     }
     let end_date = settings.end_date().unwrap_or(settings.start_date);
     let last_date = settings.last_date().unwrap_or(end_date);
-    let mut done=HashMap::<_,Changed>::new();
+    let mut done = HashMap::<_, Changed>::new();
     for (group, policy) in group_of.iter().zip(&settings.policies) {
         for (condition, demand) in conditions.iter().zip(&changes.demands) {
             // Nobody uses the result of a stopped run.
@@ -1095,7 +1095,13 @@ fn change_cases(
                 continue;
             }
             // The entries of the matrix differ only in their events.
-            let key=(*group,&policy.item_settings,policy.replan_days,policy.vendor_choice,condition.data_key());
+            let key = (
+                *group,
+                &policy.item_settings,
+                policy.replan_days,
+                policy.vendor_choice,
+                condition.data_key(),
+            );
             if let Some(same) = done.get(&key) {
                 changes.cases.push(Some(same.clone()));
                 continue;
@@ -1112,7 +1118,7 @@ fn change_cases(
                 }
                 Err(error) => Changed::refused(long, Vec::new(), &error),
             };
-            done.insert(key,case.clone());
+            done.insert(key, case.clone());
             changes.cases.push(Some(case));
         }
     }
@@ -1125,15 +1131,18 @@ fn demands(
     settings: &RunSettings,
     context: &ItemContext,
 ) -> Result<Vec<AverageDemand>, SimError> {
-    let mut done=HashMap::<_,AverageDemand>::new();
-    let mut demands=Vec::with_capacity(settings.conditions.len());
+    let mut done = HashMap::<_, AverageDemand>::new();
+    let mut demands = Vec::with_capacity(settings.conditions.len());
     for condition in &settings.conditions {
-        let key=condition.data_key();
-        if let Some(same)=done.get(&key){demands.push(same.clone());continue;}
-        let mut inputs=base.clone();
-        sim_core::conditions::apply(&mut inputs,condition,settings.seed)?;
-        let demand=average_demand(&inputs,context,settings)?;
-        done.insert(key,demand.clone());
+        let key = condition.data_key();
+        if let Some(same) = done.get(&key) {
+            demands.push(same.clone());
+            continue;
+        }
+        let mut inputs = base.clone();
+        sim_core::conditions::apply(&mut inputs, condition, settings.seed)?;
+        let demand = average_demand(&inputs, context, settings)?;
+        done.insert(key, demand.clone());
         demands.push(demand);
     }
     Ok(demands)

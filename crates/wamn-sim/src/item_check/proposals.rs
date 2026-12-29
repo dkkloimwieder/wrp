@@ -94,8 +94,14 @@ impl Settings {
             .fetch_all(db)
             .await?;
         let rows = rows.into_iter();
+        let mut policy: Policy = policy.map_err(decode)?;
+        // This private copy is only used for lookups.
+        policy
+            .item_settings
+            .items
+            .sort_by(|a, b| (&a.item, &a.site).cmp(&(&b.item, &b.site)));
         Ok(Self {
-            policy: policy.map_err(decode)?,
+            policy,
             rows: rows
                 .map(|row| ((row.item_id, row.site_location_id), row))
                 .collect(),
@@ -134,9 +140,16 @@ impl Settings {
         let row = self.rows.get(&(item.item_id, item.site_location_id));
         let row = row.ok_or(NoProposal::Unknown)?;
         let settings = &self.policy.item_settings;
-        let entry = settings.items.iter();
-        let mut entry = entry.filter(|entry| entry.item == item.item && entry.site == item.site);
-        let entry = entry.next().cloned().unwrap_or_default();
+        let key = (&item.item, &item.site);
+        let index = settings
+            .items
+            .partition_point(|entry| (&entry.item, &entry.site) < key);
+        let entry = settings
+            .items
+            .get(index)
+            .filter(|entry| (&entry.item, &entry.site) == key)
+            .cloned()
+            .unwrap_or_default();
         let supply = match row.source_type.as_deref() {
             Some("make") => SupplyType::Made,
             Some("transfer") => SupplyType::Transferred,

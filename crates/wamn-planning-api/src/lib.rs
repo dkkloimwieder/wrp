@@ -124,8 +124,14 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
                 .post(read::scheduling_export)
                 .layer(send_timeout),
         )
-        .route("/api/simulation/run", post(simulation::run).layer(DefaultBodyLimit::max(SIMULATION_BYTES)))
-        .route("/api/simulation/check", post(simulation::check).layer(DefaultBodyLimit::max(SIMULATION_BYTES)))
+        .route(
+            "/api/simulation/run",
+            post(simulation::run).layer(DefaultBodyLimit::max(SIMULATION_BYTES)),
+        )
+        .route(
+            "/api/simulation/check",
+            post(simulation::check).layer(DefaultBodyLimit::max(SIMULATION_BYTES)),
+        )
         .route("/api/simulation/setting", get(simulation::settings))
         .route("/api/simulation", get(simulation::list))
         .route(
@@ -135,7 +141,9 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
         .route("/api/simulation/{id}/cancel", post(simulation::cancel))
         .route(
             "/api/simulation/{id}/test",
-            get(simulation::test_result).post(simulation::test).layer(DefaultBodyLimit::max(SIMULATION_BYTES)),
+            get(simulation::test_result)
+                .post(simulation::test)
+                .layer(DefaultBodyLimit::max(SIMULATION_BYTES)),
         )
         .route(
             "/api/simulation/{id}/test/check",

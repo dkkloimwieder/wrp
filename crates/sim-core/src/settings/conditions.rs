@@ -65,12 +65,17 @@ impl Condition {
     /// Returns whether two conditions have the same planning inputs and the same factory.
     #[must_use]
     pub fn has_same_data(&self, other: &Self) -> bool {
-        self.data_key()==other.data_key()
+        self.data_key() == other.data_key()
     }
 
     /// Returns the changes shared by cases with the same planning and factory data.
-    pub fn data_key(&self)->impl Eq + std::hash::Hash + use<> {
-        (self.supplier_lead_time_days,self.transfer_days,self.setup_time,self.sales_qty)
+    pub fn data_key(&self) -> impl Eq + std::hash::Hash + use<> {
+        (
+            self.supplier_lead_time_days,
+            self.transfer_days,
+            self.setup_time,
+            self.sales_qty,
+        )
     }
 
     /// Returns the days before its need date on which a plan sees a sale.

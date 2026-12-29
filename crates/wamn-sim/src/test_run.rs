@@ -474,19 +474,19 @@ pub async fn read_test(pool: &PgPool, id: Uuid) -> Result<TestResult, Error> {
                 conditions: Vec::new(),
             });
         }
-        let mut bases = results.iter();
-        let base =
-            bases.find(|base| base.case.policy == 0 && base.case.condition == case.case.condition);
+        // The first policy has all conditions in number order.
+        let base = results.get(case.case.condition);
         if let Some(policy) = policies.last_mut() {
             let holding = (holding_cost_pct, days);
             policy.conditions.push(compare(case, base, holding));
         }
     }
-    let engine: Option<String> =
-        sqlx::query_scalar("SELECT engine_version FROM sim_run WHERE id = $1 AND status = 'completed'")
-            .bind(first)
-            .fetch_optional(pool)
-            .await?;
+    let engine: Option<String> = sqlx::query_scalar(
+        "SELECT engine_version FROM sim_run WHERE id = $1 AND status = 'completed'",
+    )
+    .bind(first)
+    .fetch_optional(pool)
+    .await?;
     let base_matches_first_run = if engine.as_ref() == Some(&record.engine_version) {
         Some(matches(pool, (first, id), test).await?)
     } else {

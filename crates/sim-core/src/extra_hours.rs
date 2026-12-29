@@ -151,19 +151,21 @@ impl StartData {
             let capacity = capacity(&basis, &longer, limit_of, &first.factory)?;
             let capacity = Arc::new(capacity);
             // Conditions with the same factory share the longer one too.
-            let mut factories: Vec<(*const FactoryData, Arc<FactoryData>)> = Vec::new();
-            for start in self
+            let mut factories = BTreeMap::new();
+            let offset = self
                 .cases
+                .partition_point(|start| start.case.policy < index);
+            for start in self.cases[offset..]
                 .iter_mut()
-                .filter(|start| start.case.policy == index)
+                .take_while(|start| start.case.policy == index)
             {
                 let stored = &self.conditions[start.case.condition].factory;
-                let known = factories.iter().find(|row| row.0 == Arc::as_ptr(stored));
-                let factory = if let Some((_, factory)) = known {
+                let key = Arc::as_ptr(stored);
+                let factory = if let Some(factory) = factories.get(&key) {
                     Arc::clone(factory)
                 } else {
                     let factory = Arc::new(longer_factory(stored, &longer)?);
-                    factories.push((Arc::as_ptr(stored), Arc::clone(&factory)));
+                    factories.insert(key, Arc::clone(&factory));
                     factory
                 };
                 start.longer = Some(LongerHours {
