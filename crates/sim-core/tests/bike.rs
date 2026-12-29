@@ -560,3 +560,70 @@ fn step_29_early_job_leaves_wheels_for_the_earlier_slot() {
     assert_eq!(run.shipped(0), Some(hour(1, 0)));
     assert_eq!(run.shipped(1), Some(hour(2, 0)));
 }
+
+#[test]
+fn step_32_bikes_and_trikes_share_wheels_after_one_loss() {
+    let (mut b, nodes) = bike_builder();
+    let [bike, wheel, frame, spoke] = &nodes;
+    let trike = b.item("trike");
+    b.make(
+        &trike,
+        1,
+        work("bench", 2),
+        &[(wheel, units(3), 0), (frame, units(1), 0)],
+    );
+    let mut plant = b.build(Opening {
+        sales: vec![sale("1", bike, 2, 10), sale("2", &trike, 2, 11)],
+        ..Opening::default()
+    });
+    for node in nodes.iter().chain([&trike]) {
+        plant.make_whole(&node.item_id);
+    }
+    let events = losing(&[(wheel, 1, 0, 1)], &Events::default());
+    let run = run(&plant, 16, Some(&events));
+    let log = &run.log;
+    assert_eq!(log.created.len(), 5);
+    assert_eq!(log.finished.len(), 5);
+    assert_eq!(log.placed.len(), 5);
+    assert!(log.ordered.is_empty() && run.world.transfers().is_empty());
+    let wheels: Vec<_> = log
+        .finished
+        .iter()
+        .filter(|r| *r.2.node == *wheel)
+        .map(|r| [r.2.start_qty, r.3, r.2.scrapped()])
+        .collect();
+    assert_eq!(
+        wheels,
+        [[4, 3, 1], [1, 1, 0], [6, 6, 0]].map(|row| row.map(units))
+    );
+    assert_eq!(made(&run, wheel), [11, 10, 1].map(units));
+    shifts(&run, wheel, &[(8, 8, 12), (9, 8, 9), (11, 8, 14)]);
+    shifts(&run, bike, &[(9, 9, 13)]);
+    shifts(&run, &trike, &[(11, 14, 16), (12, 8, 10)]);
+    for node in [bike, &trike] {
+        assert_eq!(made(&run, node), [2, 2, 0].map(units));
+    }
+    assert_eq!(run.shipped(0), Some(hour(10, 0)));
+    assert_eq!(run.shipped(1), Some(hour(12, 10)));
+    let spokes: Vec<_> = log
+        .arrived
+        .iter()
+        .filter(|r| r.3 == *spoke)
+        .map(|r| (r.2, r.4))
+        .collect();
+    assert_eq!(
+        spokes,
+        [
+            (hour(8, 0), units(12)),
+            (hour(9, 0), units(18)),
+            (hour(11, 0), units(3))
+        ]
+    );
+    assert_eq!(
+        [bought(&run, spoke), bought(&run, frame)],
+        [33, 4].map(units)
+    );
+    check_empty(&run, &nodes);
+    let stock = run.world.stock().balance(&trike);
+    assert_eq!(stock.usable() + stock.processing(), units(0));
+}
