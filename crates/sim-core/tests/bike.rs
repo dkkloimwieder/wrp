@@ -596,6 +596,8 @@ fn step_32_bikes_and_trikes_share_wheels_after_one_loss() {
     assert_eq!(log.finished.len(), 5);
     assert_eq!(log.placed.len(), 5);
     assert!(log.ordered.is_empty() && run.world.transfers().is_empty());
+    assert!(run.world.lots().is_empty());
+    assert!(run.world.ordered().is_empty());
     let wheels: Vec<_> = log
         .finished
         .iter()
