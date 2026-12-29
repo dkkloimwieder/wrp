@@ -505,3 +505,25 @@ fn step_27_combined_sales_with_and_without_capacity() {
         check_empty(&run, &nodes);
     }
 }
+
+#[test]
+fn step_28_sale_before_remaining_forecast() {
+    let (mut b, [bike, _, frame, _]) = bike_builder();
+    b.catalog.forecast(&bike, 8, 10);
+    let plant = b.build(Opening {
+        sales: vec![sale("1", &bike, 4, 10)],
+        stock: vec![(bike.clone(), units(4))],
+        ..Opening::default()
+    });
+    let mut events = losing(&[], &Events::default());
+    events.late_purchase = Some((format!("number {}", frame.item_id.0), 2));
+    let run = plant.run(&Options {
+        days: 14,
+        replan_days: 14,
+        supply_links: sched_core::shared::SupplyLinks::Fixed,
+        events: Some(&events),
+        ..Options::default()
+    });
+    assert_eq!(run.shipped(0), Some(hour(10, 0)));
+    assert_eq!(made(&run, &bike), [4, 4, 0].map(units));
+}

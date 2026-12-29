@@ -50,18 +50,17 @@ pub(super) fn sort(pool: &mut PoolState<'_>, parents: &Parents) {
         }
     }
     pool.demands.sort_unstable_by(|a, b| {
-        // Snapshot fixtures can omit the text prefix. Keep the same order
-        // as forecast:, order: and sale: even for an empty key.
+        // Requirement IDs carry this order into fixed supply links.
         let key = |row: &PendingDemand<'_>| {
             let prefix = match row.details.as_ref().map(|d| &d.demand) {
-                Some(crate::DemandRef::Forecast(_)) => 0,
+                Some(crate::DemandRef::Forecast(_)) => 3,
                 Some(
                     crate::DemandRef::SalesOrderLine(_)
                     | crate::DemandRef::SalesOrderLineRelease(_),
                 ) => 2,
                 _ => 1,
             };
-            (row.need_date, row.priority.1, prefix)
+            (row.need_date, prefix == 3, row.priority.1, prefix)
         };
         key(a)
             .cmp(&key(b))
