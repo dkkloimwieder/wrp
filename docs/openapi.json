@@ -2518,6 +2518,7 @@
                 "trial",
                 "day",
                 "week",
+                "month",
                 "item",
                 "site",
                 "customer",
@@ -2615,6 +2616,10 @@
                     },
                     "line": {
                       "format": "uuid",
+                      "type": "string"
+                    },
+                    "month": {
+                      "format": "date",
                       "type": "string"
                     },
                     "order": {
@@ -2737,6 +2742,11 @@
                     "type": "object"
                   },
                   "type": "array"
+                },
+                "left_out_months": {
+                  "description": "Incomplete months omitted from counts of monthly sums. Only on extended reads.",
+                  "minimum": 0,
+                  "type": "integer"
                 },
                 "left_out_weeks": {
                   "description": "Weeks with fewer than 7 counted days. A sum or a number of lines leaves them out.",
@@ -3200,13 +3210,22 @@
             "description": "Possible values of count_by for GET /api/simulation/{id}/metric/distribution. With run, only those that this run can answer.",
             "items": {
               "enum": [
+                "condition",
+                "customer",
                 "day",
                 "item",
+                "late_class",
                 "line",
+                "month",
+                "order",
+                "policy",
+                "site",
                 "trial",
                 "vendor",
                 "week",
                 "work_center",
+                "work_center,day",
+                "work_center,month",
                 "work_center,week"
               ],
               "type": "string"
@@ -3214,7 +3233,7 @@
             "type": "array"
           },
           "date_basis": {
-            "description": "Meaning of day and week. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Null if the metric has neither.",
+            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Null if the metric has neither.",
             "enum": [
               "calendar_day",
               "need_date",
@@ -3254,6 +3273,7 @@
                 "trial",
                 "day",
                 "week",
+                "month",
                 "item",
                 "site",
                 "customer",
@@ -3363,6 +3383,7 @@
                 "trial",
                 "day",
                 "week",
+                "month",
                 "item",
                 "site",
                 "customer",
@@ -3385,6 +3406,7 @@
                 "trial",
                 "day",
                 "week",
+                "month",
                 "item",
                 "site",
                 "customer",
@@ -3515,7 +3537,7 @@
             "type": "array"
           },
           "metrics": {
-            "description": "The requested metrics in their order. One answer can mix both meanings of day and week.",
+            "description": "The requested metrics in their order. One answer can mix both meanings of day, week and month.",
             "items": {
               "$ref": "#/components/schemas/SimulationMetricHead"
             },
@@ -3768,6 +3790,10 @@
                     },
                     "line": {
                       "format": "uuid",
+                      "type": "string"
+                    },
+                    "month": {
+                      "format": "date",
                       "type": "string"
                     },
                     "order": {
@@ -4540,6 +4566,7 @@
               "trial",
               "day",
               "week",
+              "month",
               "item",
               "site",
               "customer",
@@ -4555,7 +4582,7 @@
             "type": "string"
           },
           "members": {
-            "description": "The text of each value on this page. Null for day, week and trial, because the value is the text. late_class always has all classes from early to late.",
+            "description": "The text of each value on this page. Extended date members include partial. Trial and original date dimensions have null members. late_class always has all classes from early to late.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -4578,6 +4605,10 @@
                     "null"
                   ]
                 },
+                "partial": {
+                  "description": "True if the selected dates leave out days of this calendar period.",
+                  "type": "boolean"
+                },
                 "value": {
                   "description": "The value in the rows.",
                   "type": [
@@ -4587,10 +4618,10 @@
                 }
               },
               "required": [
-                "details",
+                "value",
                 "label",
                 "name",
-                "value"
+                "details"
               ],
               "type": "object"
             },
@@ -4743,7 +4774,7 @@
             ]
           },
           "date_basis": {
-            "description": "Meaning of day and week. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Null if the metric has neither.",
+            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Null if the metric has neither.",
             "enum": [
               "calendar_day",
               "need_date",
@@ -4935,6 +4966,7 @@
                     "trial",
                     "day",
                     "week",
+                    "month",
                     "item",
                     "site",
                     "customer",
@@ -5095,13 +5127,22 @@
             "description": "Possible values of count_by for GET /api/simulation/{id}/metric/distribution. With run, only those that this run can answer.",
             "items": {
               "enum": [
+                "condition",
+                "customer",
                 "day",
                 "item",
+                "late_class",
                 "line",
+                "month",
+                "order",
+                "policy",
+                "site",
                 "trial",
                 "vendor",
                 "week",
                 "work_center",
+                "work_center,day",
+                "work_center,month",
                 "work_center,week"
               ],
               "type": "string"
@@ -5109,7 +5150,7 @@
             "type": "array"
           },
           "date_basis": {
-            "description": "Meaning of day and week. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Null if the metric has neither.",
+            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Null if the metric has neither.",
             "enum": [
               "calendar_day",
               "need_date",
@@ -5149,6 +5190,7 @@
                 "trial",
                 "day",
                 "week",
+                "month",
                 "item",
                 "site",
                 "customer",
@@ -5198,6 +5240,7 @@
                 "trial",
                 "day",
                 "week",
+                "month",
                 "item",
                 "site",
                 "customer",
@@ -5223,6 +5266,7 @@
                 "trial",
                 "day",
                 "week",
+                "month",
                 "item",
                 "site",
                 "customer",
@@ -40001,7 +40045,7 @@
     },
     "/api/simulation/metric": {
       "get": {
-        "description": "A request for GET /api/simulation/{id}/metric is possible if it follows six rules. It has from 1 to 4 metrics. It has from 1 to 3 dimensions in by, and each metric has all of them and all dimensions of the filters. Each required dimension of a metric is in by or has a filter with exactly one value. A dimension of single_value whose filter has several values is in by. With trial in by, there is no stat. Otherwise each metric has every statistic of stat. The statistics of total_statistics need by without any dimension except policy and condition.",
+        "description": "A request for GET /api/simulation/{id}/metric is possible if it follows six rules. It has from 1 to 4 metrics. It has from 1 to 7 dimensions in by, and each metric has all of them and all dimensions of the filters. Each required dimension must be grouped, counted or fixed to one value. A dimension of single_value whose filter has several values is in by. With trial in by, there is no stat. Otherwise each metric has every statistic of stat. The statistics of total_statistics need by without any dimension except policy and condition.",
         "parameters": [
           {
             "description": "Include all measures and the choices for each unit.",
@@ -44932,7 +44976,7 @@
     },
     "/api/simulation/{id}/metric": {
       "get": {
-        "description": "For each group, the service first calculates one value for each trial and then the statistics over these values. It never calculates a statistic from another statistic. Only distance_to_best compares the means of the policies. The best value of each trial contains luck, so the distance does not use it. A group without any fact has no row. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. With base_policy or base_condition, each row also has the values of its base and the differences. The filters policy and condition select only the shown rows, and all others apply to both sides. A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. In a difference in each trial, average_days_late, average_days_late_all and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, average_days_late and max_days_late have no difference. Then compare average_days_late_all. An answer with a base, or with item_stock_quantity, item_stock_value or a value of work centers by day or week, has at most 500000 rows on all pages. Above it, the error is too_many_rows. Without a base the source limits per table are 400000 day values, 300000 site day values, 4000000 sales line values and 40000000 vendor, undated work center, item cost or old weekly stock values. Above a limit the error is too_many_rows. Daily item and work center pages keep their row limit. A record that does not exist gives total 0. A run that is not completed gives 409.",
+        "description": "For each group, the service first calculates one value for each trial and then the statistics over these values. It never calculates a statistic from another statistic. Only distance_to_best compares the means of the policies. The best value of each trial contains luck, so the distance does not use it. Extended reads use calendar months in the planning timezone. Filters select dates before grouping. Week and month together give the exact intersection. A weekly total cannot give a month. A monthly sum includes zero for a period without events. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. With base_policy or base_condition, each row also has the values of its base and the differences. The filters policy and condition select only the shown rows, and all others apply to both sides. A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. In a difference in each trial, average_days_late, average_days_late_all and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, average_days_late and max_days_late have no difference. Then compare average_days_late_all. New groupings, comparisons and daily item or work center reads allow at most 500000 rows before pagination. Above it, the error is too_many_rows. Without a base the source limits per table are 400000 day values, 300000 site day values, 4000000 sales line values and 40000000 vendor, undated work center, item cost or old weekly stock values. Above a limit the error is too_many_rows. Daily item and work center pages keep their row limit. A record that does not exist gives total 0. A run that is not completed gives 409.",
         "parameters": [
           {
             "in": "path",
@@ -45053,6 +45097,7 @@
                   "trial",
                   "day",
                   "week",
+                  "month",
                   "item",
                   "site",
                   "customer",
@@ -45198,6 +45243,38 @@
             "description": "Last date, included.",
             "in": "query",
             "name": "week_to",
+            "schema": {
+              "format": "date",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the first day of each calendar month.",
+            "explode": false,
+            "in": "query",
+            "name": "month",
+            "schema": {
+              "items": {
+                "format": "date",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Inclusive limit. Use the first day of a calendar month.",
+            "in": "query",
+            "name": "month_from",
+            "schema": {
+              "format": "date",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inclusive limit. Use the first day of a calendar month.",
+            "in": "query",
+            "name": "month_to",
             "schema": {
               "format": "date",
               "type": "string"
@@ -45479,7 +45556,7 @@
     },
     "/api/simulation/{id}/metric/distribution": {
       "get": {
-        "description": "First each counted unit has one value in each trial. Then each trial has the percent of its units in each class. Then come the statistics over the trials. For an average over time, such as the stock value, a day or a week counts with its length. All other units count one time. A unit without a value in a trial does not count in this trial. Without limits, the service chooses round limits from the values of all policies, conditions and trials. So they do not move if a filter hides a policy. Automatic limits count all successful cases and trials. Above 400000 day values, 300000 site day values, 4000000 line values or 40000000 item, vendor or work center values per source, the error is too_many_rows. If a value is 0 and none is below 0, 0 is a class of its own. For form=differences it always is one. Sales lines by days late (metric=days_past_need, count_by=line) have fixed classes: the ones of late_class, or with form=differences the 12 changes from earlier_8 to neither. For a sum by week, a week with fewer than 7 counted days is left out. If by has nothing except policy and condition, a missing row always means a case in failed. An answer has at most 500 rows. A run that is not completed gives 409.",
+        "description": "First each counted unit has one value in each trial. Then each trial has the percent of its units in each class. Then come the statistics over the trials. For an average over time, such as the stock value, a day, week or month counts with its elapsed seconds. All other units count one time. A unit without a value in a trial does not count in this trial. Without limits, the service chooses round limits from the values of all policies, conditions and trials. So they do not move if a filter hides a policy. Automatic limits count all successful cases and trials. Above 400000 day values, 300000 site day values, 4000000 line values or 40000000 item, vendor or work center values per source, the error is too_many_rows. If a value is 0 and none is below 0, 0 is a class of its own. For form=differences it always is one. Sales lines by days late (metric=days_past_need, count_by=line) have fixed classes: the ones of late_class, or with form=differences the 12 changes from earlier_8 to neither. For sums, leave out incomplete counted weeks and months. Include periods with no events. Count policy within one condition and condition within one policy. A counted dimension cannot also be in by or be a fixed base. If by has nothing except policy and condition, a missing row always means a case in failed. An answer has at most 500 rows. A run that is not completed gives 409.",
         "parameters": [
           {
             "in": "path",
@@ -45578,7 +45655,7 @@
             }
           },
           {
-            "description": "The counted unit, one entry of count_by of the metric in the list. For example, day counts days and trial counts trials.",
+            "description": "Count any dimension of the selected unit with trial data. Count trial alone. A work center can also pair with a day, week or month. A counted period must fit inside its group.",
             "explode": false,
             "in": "query",
             "name": "count_by",
@@ -45591,6 +45668,7 @@
                   "trial",
                   "day",
                   "week",
+                  "month",
                   "item",
                   "site",
                   "customer",
@@ -45607,7 +45685,7 @@
             "style": "form"
           },
           {
-            "description": "Up to 2 dimensions that separate the rows, with commas. With count_by=work_center,week it is only one. trial is not possible.",
+            "description": "Up to 6 dimensions that separate the rows, with commas. With a work center and a period in count_by, use up to five. Leave trial out of by.",
             "explode": false,
             "in": "query",
             "name": "by",
@@ -45620,6 +45698,7 @@
                   "trial",
                   "day",
                   "week",
+                  "month",
                   "item",
                   "site",
                   "customer",
@@ -45736,6 +45815,38 @@
             "description": "Last date, included.",
             "in": "query",
             "name": "week_to",
+            "schema": {
+              "format": "date",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the first day of each calendar month.",
+            "explode": false,
+            "in": "query",
+            "name": "month",
+            "schema": {
+              "items": {
+                "format": "date",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Inclusive limit. Use the first day of a calendar month.",
+            "in": "query",
+            "name": "month_from",
+            "schema": {
+              "format": "date",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inclusive limit. Use the first day of a calendar month.",
+            "in": "query",
+            "name": "month_to",
             "schema": {
               "format": "date",
               "type": "string"

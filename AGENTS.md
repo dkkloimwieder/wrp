@@ -217,6 +217,9 @@ The repository separates planning, database access, and migrations.
   Check a complete report against the metric limit of 500,000 trial rows before loading it.
   `standard_run_s` of an `OperationRun` is its run time before the random factor. Keep it equal to `run_s` without the event, because then the efficiency must be exactly 100.
   `crates/wamn-sim/src/metric.rs` keeps the original metric list. Add measures and unit choices in `metric/units.rs`. Both reads use the same choices.
+  Use the local day or the event date for a month. Never split a weekly total. Use elapsed seconds for time averages.
+  A distribution can count each dimension with trial data. When counting policies or conditions, combine the class counts for each trial before calculating shares.
+  Keep the original list and its limits separate from the extended list. The tests in `metric_periods.rs` cover the calendar and distribution rules.
   Combine the stored amounts of each trial before division. Never use current catalog data to decide whether historical quantities can be added.
   Old weekly item rows cover only some items. Use daily factory or site totals for stock shares without an item filter.
   Keep the original responses byte for byte. Do not add an endpoint for a chart. Rebuild `docs/openapi.json` after a change.

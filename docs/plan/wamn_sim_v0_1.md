@@ -1120,12 +1120,17 @@ A metric is one value that a chart can show, for example the stock value or the 
 Each metric has its dimensions, for example policy, trial, week and item. For each group, the reader first calculates one value for each trial. Then it calculates the statistics over these values.
 A station of two work centers stops only once. So stop hours of several work centers, also those in open hours, have no sum, and a request must separate them.
 The costs of completed jobs are sums over the days, so a day without a completed job has zero. The stock value and these costs also have the dimension site.
-The load, the efficiency and the setup, run, planned run and stop hours have the dimensions day, week and work center. Without the work center in the request, they are those of all work centers together. The stop hours in open hours have no days in any run. A run from before `sim_center_daily` has only the load and the setup, run and stop hours of the complete run. A request by day is then an error with this reason.
-The quantity and the value of the stock of an item have the dimensions day, week, item and site. The original read requires one item or separate rows by item. A run from before `sim_item_daily` has them only for some items and by week. A request by day is then an error with this reason.
+The load, the efficiency and the setup, run, planned run and stop hours have the dimensions day, week, month and work center. Without the work center in the request, they are those of all work centers together. The stop hours in open hours have no days in any run. A run from before `sim_center_daily` has only the load and the setup, run and stop hours of the complete run. A request by day is then an error with this reason.
+The quantity and the value of the stock of an item have the dimensions day, week, month, item and site. The original read requires one item or separate rows by item. A run from before `sim_item_daily` has them only for some items and by week. A request by day is then an error with this reason.
 The costs of the supplied units of an item come from `sim_item_cost`, for all items and for the whole run. This table has only sums over all trials, so these metrics have only the mean. They leave out the difference of the parts, because it repeats those of lower levels. The differences of all items together are those of the jobs and of the received goods.
 Only by policy and trial, a value comes from `sim_result`, so it is equal to the report. With another dimension it comes from the tables for charts.
 The values of the vendors have only the dimensions policy, condition, trial and vendor. Percent and averages come from the sums of the purchases. Two vendors can share a sold item, so a request for the sold items must name one vendor or separate the rows by vendor. A run from before `sim_vendor_result` does not have these metrics.
-For sales lines, day and week are those of the need date. For all other values they are calendar days.
+For sales lines, day, week and month follow the need date. Other dated values use the local calendar of the run.
+An extended read allows one to seven dimensions in `by`. The original list keeps its limit of three.
+A week starts on Monday. A month starts on its first day. Use that date for `month`, `month_from` and `month_to`. Both limits are inclusive. Another day gives `invalid_period`.
+Apply all date filters before grouping. Grouping by week and month gives their intersection. Only daily facts or dated events can give months. Never split a weekly total. A request for a month from weekly data gives `not_recorded`.
+Keep partial periods on ordinary reads. On extended date members, `partial` is true if the run or the filters leave out a calendar day of the period.
+Add events, hours and costs. Count a distinct member once per group. Weight stock and overdue balances by elapsed seconds, including clock changes. Divide component sums for ratios and averages.
 A request that the stored values cannot answer is an error that names the possible choices.
 With several conditions, a request must choose one of them or separate the rows by them.
 Each answer lists the selected policies and conditions without results. They have no rows. A missing row of a count means zero only for the others.
@@ -1191,7 +1196,7 @@ A request can name a base: another policy, another condition or both. Each row t
 - Before sorting ordinary metric pages without a base, the service counts the selected source values in each table. The limits are 400,000 for days, 300,000 for site days, 4,000,000 for sales lines and 40,000,000 for vendors, work centers without dates, item costs and old weekly stock. Count each selected trial, except that item costs already combine all trials. Daily item and work center pages keep the row limit below.
 - Automatic distribution classes use the same source limits and allow 40,000,000 daily item or work center values. Count all successful cases and trials, including hidden ones. Fixed classes and limits supplied by the caller need no such count. Above a source limit the error is `too_many_rows`. A smaller page still needs the same calculation.
 - An answer with a base has at most 500,000 rows on all pages, because the service keeps all of them in memory.
-  The same limit applies without a base to the daily values of items and work centers. The service counts these rows before it reads them. A larger request gets the error `too_many_rows`.
+  The same limit applies to new groupings and to daily values of items and work centers. The service counts these rows before it reads them. A larger request gets the error `too_many_rows`.
 - The costs of the supplied units have only a difference of the statistics.
 
 Example with 5 trials. Shown: 410, 420, 430, 440, 450. Base: 430, 410, 420, 420, 440. The means differ by 6 in both types. The value at 10 percent is -20 for the differences in each trial, and 0 for the difference of the two values.
@@ -1200,10 +1205,14 @@ Example with 5 trials. Shown: 410, 420, 430, 440, 450. Base: 430, 410, 420, 420,
 
 A distribution answers how often a value is high or low, for example on how many days the stock value was above a limit.
 
-- First, each counted unit has one value in each trial. The unit is a day, a week, an item, a sales line, a work center, a vendor or a trial. Each metric has its possible units.
+- First, each counted unit has one value in each trial. Each unit with trial data can count any of its dimensions. The pooled costs of supplied units have no distribution.
+- A work center can pair with a day, week or month. Count a trial alone. Keep trial and all counted dimensions out of `by`. Use at most six dimensions in `by`, seven in all and 500 groups.
+- Count policies within one condition and conditions within one policy. Add counts at the same trial number. Skip failed cases and list them in `failed`. A counted dimension cannot be a fixed base.
+- A counted period must fit inside the period of the group. A week and a month can cross each other. Neither can count the other.
+- Include periods without events for flows. A count of sales lines by line keeps both zero and one.
 - Then each trial has the percent of its units in each class. The statistics over the trials come last. The units of all trials are never put together, because the trials are the independent results.
-- For an average over time, a day or a week counts with its length. All other units count one time.
-- For a sum by week, a week with fewer than 7 counted days is left out. The answer has the number of these weeks.
+- For an average over time, a day, week or month counts with its elapsed seconds. All other units count one time.
+- For sums, omit incomplete counted weeks and months. Report their numbers in `left_out_weeks` and, on extended reads, `left_out_months`.
 - With a filter for classes of days late, an item with due lines counts as a unit with 0 if none of its lines is in the classes. So the number of units does not depend on the results.
 - A class contains its lower limit and not its upper limit. A number can also have its own class, and the next class starts above it.
 - The service chooses the limits from the values at 1 and 99 percent of all policies, conditions and trials. For trials, it uses the lowest and the highest value. The step is 1, 2 or 5 times a power of ten. It is the smallest step with at most the requested number of classes. Values outside get an open class.

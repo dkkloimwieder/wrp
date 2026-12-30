@@ -51,7 +51,7 @@ fn total_statistic_keys() -> Vec<&'static str> {
 
 fn unit_keys() -> Vec<String> {
     let units = measures().flat_map(|metric| metric.count_by());
-    let key = |unit: &&[Dimension]| {
+    let key = |unit: &[Dimension]| {
         let keys: Vec<_> = unit.iter().map(|row| row.key()).collect();
         keys.join(",")
     };
@@ -72,7 +72,7 @@ fn better() -> Value {
 fn date_basis() -> Value {
     nullable(
         json!({"type":"string","enum":["calendar_day","need_date","shipment_date","completion_date"],
-           "description":"Meaning of day and week. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Null if the metric has neither."}),
+           "description":"Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Null if the metric has neither."}),
     )
 }
 
@@ -141,17 +141,21 @@ fn schemas(schemas: &mut Value) {
         "max_dimensions":{"type":"integer"}
     }));
 
-    let member = complete(json!({
-        "value":{"type":["integer","string"],"description":"The value in the rows."},
-        "label":text("Number or name to show. A deleted record has its ID."),
-        "name":{"type":["string","null"],"description":"Name of the record, if it has one apart from its number."},
-        "details":{"type":["object","null"],"additionalProperties":true,"description":"More facts. A policy and a condition have their settings with the names and types of the start request, but without name. An item has unit, and a work center has site. A sales line has order, item, item_name, site, customer, customer_name, need_date, quantity and unit. Its quantity is null if the shown conditions have different quantities. Extended reads leave the unit of an item or line null when the historical symbol is unknown."}
-    }));
+    let member = object(
+        json!({
+            "partial":{"type":"boolean","description":"True if the selected dates leave out days of this calendar period."},
+            "value":{"type":["integer","string"],"description":"The value in the rows."},
+            "label":text("Number or name to show. A deleted record has its ID."),
+            "name":{"type":["string","null"],"description":"Name of the record, if it has one apart from its number."},
+            "details":{"type":["object","null"],"additionalProperties":true,"description":"More facts. A policy and a condition have their settings with the names and types of the start request, but without name. An item has unit, and a work center has site. A sales line has order, item, item_name, site, customer, customer_name, need_date, quantity and unit. Its quantity is null if the shown conditions have different quantities. Extended reads leave the unit of an item or line null when the historical symbol is unknown."}
+        }),
+        &["value", "label", "name", "details"],
+    );
     schemas["SimulationMetricDimension"] = complete(json!({
         "key":{"type":"string","enum":dimension_keys()},
         "label":{"type":"string"},
         "type":value_type(),
-        "members":{"type":["array","null"],"items":member,"description":"The text of each value on this page. Null for day, week and trial, because the value is the text. late_class always has all classes from early to late."}
+        "members":{"type":["array","null"],"items":member,"description":"The text of each value on this page. Extended date members include partial. Trial and original date dimensions have null members. late_class always has all classes from early to late."}
     }));
     let number = |note: &str| json!({"type":["string","null"],"description":note});
     schemas["SimulationMetricValues"] = with_note(
@@ -256,7 +260,7 @@ fn schemas(schemas: &mut Value) {
     distribution_schemas(schemas, &base, &without_cost, &by);
     schemas["SimulationMetricAnswer"] = object(
         json!({
-            "metrics":with_note(array(reference("SimulationMetricHead")), "The requested metrics in their order. One answer can mix both meanings of day and week."),
+            "metrics":with_note(array(reference("SimulationMetricHead")), "The requested metrics in their order. One answer can mix both meanings of day, week and month."),
             "statistics":with_note(array(json!({"type":"string"})), "Names of the values in each row. With trial in by, only value."),
             "dimensions":with_note(array(reference("SimulationMetricDimension")), "The dimensions of by in their order."),
             "filters":with_note(array(reference("SimulationMetricDimension")), "Each other dimension with a filter, for a title."),
@@ -340,6 +344,7 @@ fn distribution_schemas(schemas: &mut Value, base: &Value, without_cost: &Value,
             "by":by,
             "trials":{"type":"integer","minimum":0,"description":"Trials with a value. If it is 0, all shares are null."},
             "units":text("Mean number of units with a value in such a trial."),
+            "left_out_months":{"type":"integer","minimum":0,"description":"Incomplete months omitted from counts of monthly sums. Only on extended reads."},
             "left_out_weeks":{"type":"integer","minimum":0,"description":"Weeks with fewer than 7 counted days. A sum or a number of lines leaves them out."},
             "units_without_base":text("Mean number of units for each trial that only one side has. Only with form differences."),
             "classes":array(class),
@@ -402,7 +407,7 @@ fn list() -> Value {
         "A request for GET /api/simulation/{{id}}/metric is possible if it follows six rules. \
          It has from 1 to {MAX_METRICS} metrics. \
          It has from 1 to {MAX_DIMENSIONS} dimensions in by, and each metric has all of them and all dimensions of the filters. \
-         Each required dimension of a metric is in by or has a filter with exactly one value. \
+         Each required dimension must be grouped, counted or fixed to one value. \
          A dimension of single_value whose filter has several values is in by. \
          With trial in by, there is no stat. \
          Otherwise each metric has every statistic of stat. \
@@ -458,13 +463,13 @@ fn read() -> Value {
     get["description"] = json!(
         "For each group, the service first calculates one value for each trial and then the statistics over these values. \
          It never calculates a statistic from another statistic. Only distance_to_best compares the means of the policies. The best value of each trial contains luck, so the distance does not use it. \
-         A group without any fact has no row. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. \
+         Extended reads use calendar months in the planning timezone. Filters select dates before grouping. Week and month together give the exact intersection. A weekly total cannot give a month. A monthly sum includes zero for a period without events. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. \
          With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. \
          With base_policy or base_condition, each row also has the values of its base and the differences. \
          The filters policy and condition select only the shown rows, and all others apply to both sides. \
          A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. \
          In a difference in each trial, average_days_late, average_days_late_all and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, average_days_late and max_days_late have no difference. Then compare average_days_late_all. \
-         An answer with a base, or with item_stock_quantity, item_stock_value or a value of work centers by day or week, has at most 500000 rows on all pages. Above it, the error is too_many_rows. \
+         New groupings, comparisons and daily item or work center reads allow at most 500000 rows before pagination. Above it, the error is too_many_rows. \
          Without a base the source limits per table are 400000 day values, 300000 site day values, 4000000 sales line values and 40000000 vendor, undated work center, item cost or old weekly stock values. Above a limit the error is too_many_rows. Daily item and work center pages keep their row limit. \
          A record that does not exist gives total 0. \
          A run that is not completed gives 409."
@@ -507,12 +512,15 @@ fn filters() -> Vec<Value> {
                 parameter["schema"] = array(item.clone());
                 parameter["description"] = json!(match dimension {
                     Dimension::Trial => "Calculates the statistics only over these trials.",
+                    Dimension::Month => "Use the first day of each calendar month.",
                     Dimension::Week => "Only these weeks. The date of a week is its Monday.",
                     _ => "Only these values, with commas.",
                 });
             } else {
                 parameter["schema"] = item.clone();
-                parameter["description"] = json!(if place == 1 {
+                parameter["description"] = json!(if dimension == Dimension::Month {
+                    "Inclusive limit. Use the first day of a calendar month."
+                } else if place == 1 {
                     "First date, included."
                 } else {
                     "Last date, included."
@@ -554,14 +562,14 @@ fn distribution() -> Value {
             "count_by",
             true,
             dimension(),
-            "The counted unit, one entry of count_by of the metric in the list. For example, day counts days and trial counts trials.",
+            "Count any dimension of the selected unit with trial data. Count trial alone. A work center can also pair with a day, week or month. A counted period must fit inside its group.",
         ),
         list(
             "by",
             false,
             dimension(),
             &format!(
-                "Up to {MAX_GROUP_DIMENSIONS} dimensions that separate the rows, with commas. With count_by=work_center,week it is only one. trial is not possible."
+                "Up to {MAX_GROUP_DIMENSIONS} dimensions that separate the rows, with commas. With a work center and a period in count_by, use up to five. Leave trial out of by."
             ),
         ),
     ];
@@ -597,13 +605,13 @@ fn distribution() -> Value {
     get["parameters"] = json!(parameters);
     get["description"] = json!(format!(
         "First each counted unit has one value in each trial. Then each trial has the percent of its units in each class. Then come the statistics over the trials. \
-         For an average over time, such as the stock value, a day or a week counts with its length. All other units count one time. \
+         For an average over time, such as the stock value, a day, week or month counts with its elapsed seconds. All other units count one time. \
          A unit without a value in a trial does not count in this trial. \
          Without limits, the service chooses round limits from the values of all policies, conditions and trials. So they do not move if a filter hides a policy. \
          Automatic limits count all successful cases and trials. Above 400000 day values, 300000 site day values, 4000000 line values or 40000000 item, vendor or work center values per source, the error is too_many_rows. \
          If a value is 0 and none is below 0, 0 is a class of its own. For form=differences it always is one. \
          Sales lines by days late (metric=days_past_need, count_by=line) have fixed classes: the ones of late_class, or with form=differences the 12 changes from earlier_8 to neither. \
-         For a sum by week, a week with fewer than 7 counted days is left out. \
+         For sums, leave out incomplete counted weeks and months. Include periods with no events. Count policy within one condition and condition within one policy. A counted dimension cannot also be in by or be a fixed base. \
          If by has nothing except policy and condition, a missing row always means a case in failed. \
          An answer has at most {MAX_GROUPS} rows. \
          A run that is not completed gives 409."
