@@ -1346,6 +1346,7 @@ For purchases, use the order date for orders and the arrival date for value and 
 Use the first promised receipt date for deliveries, on time and late counts, shares and delays.
 For example, `metric=vendor_average_days_late&unit=highest_days&by=policy,vendor,month` gives the longest delay.
 A missing delivery counts until the first day after the counted days. Without late deliveries the maximum is null.
+With a complete purchase recording and no vendors, each factory period has zero orders. Percentages and average delays are null.
 Vendor stock and sold items have no dates.
 
 Use `site` and any calendar period for the five job cost differences, `scrapped_value` and `loss_value`.

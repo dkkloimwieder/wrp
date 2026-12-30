@@ -3003,6 +3003,7 @@ fn statistic_names(statistics: Option<&[MetricStatistic]>) -> Vec<&'static str> 
 /// Reads metrics of a completed run.
 ///
 /// Dated purchases use the order, first receipt or arrival date of the measure.
+/// A complete recording with no vendors gives zero orders in each factory period.
 /// Job reasons use completion days. Lost parts and work use the day of the loss.
 /// Undated totals retain the original rounding. Only complete daily recordings
 /// can supply a month, even if a weekly total is available.

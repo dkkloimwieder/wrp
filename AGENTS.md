@@ -330,6 +330,7 @@ The repository separates planning, database access, and migrations.
   Use the original weeks for older runs. Never split a week across months.
 - `migrations/0041_simulation_purchase_cost_days.sql` records `purchase_days` in `sim_purchase_day`.
   Count orders on issue, performance on first receipt and money on arrival.
+  Check the vendor population even when there are no purchases. Keep factory periods with zero orders.
   Keep `job_reasons` and `scrap_days` independent in `sim_site_cost_day`. Test each key before reading its arrays.
   Use operation end for lost units and job completion for loss value. Keep the original undated totals.
 
