@@ -353,6 +353,13 @@ The repository separates planning, database access, and migrations.
   Apply the row limit to trial statistics that pooled reads cannot return.
   Keep the original pooled reads on `sim_item_cost`. Check saved base units for quantities and unit prices.
 
+- `migrations/0045_simulation_recording_checks.sql` rejects negative counts, durations and quantities.
+  A null maximum delay still means no late deliveries.
+  Mark shared facts at the end of the first case transaction so that progress and cancellation can pass.
+  Reserve shared stops only for duplicate weeks. Charge temporary order events to their own recording before allocation.
+  Keep weekly station checks on the later midnight and daily charts on the first.
+  Check saved units across policies for `distance_to_best`. Hidden trials set class limits but do not add answer groups.
+
 ### Scheduling milestone 3
 
 `wamn-sched run` publishes a finite schedule without changing work orders or their operations.

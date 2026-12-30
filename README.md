@@ -1331,11 +1331,20 @@ For example, `month=2026-03-01` selects all of March. A week starts on Monday. G
 Extended date members have `partial` when the run or the filters leave out days. A read keeps these periods.
 Stock and overdue lines use elapsed seconds in the planning timezone. Percentages use the sums of both parts.
 
+For `load_pct`, divide setup and production hours by open hours, also without a date.
+A late class filter can give zero percent when lines were due but none matched.
+A complete purchase recording gives zero factory deliveries even without vendors.
+To compare quantities with `distance_to_best`, select policies with the same saved base unit.
+On older runs, `stock_value` and `item_stock_value` can both show the value of a recorded item by week.
+
 For a distribution, choose any dimension of a unit with trial data. For example, use `metric=lines_late&count_by=line&by=policy,customer` to count zeros and ones per customer.
 Use `metric=stock_value&count_by=item&policy=1` to count items by their average stock value across sites.
 You can pair `work_center` with `day`, `week` or `month` in `count_by`.
 Use at most six dimensions in `by` and seven in all. Keep the counted dimensions out of `by`. Count `trial` alone.
 Count policies within one condition and conditions within one policy. A counted dimension cannot be a fixed base.
+
+Hidden trials help set automatic class limits. Only selected trials contribute order and supply groups to the answer.
+Each day has one vote in a distribution of overdue percentages. Distinct line counts by late reason keep partial periods.
 
 The extended list includes `shipped_goods`, `items_without_stock`, `open_hours`, `free_hours`, `waiting_hours`, `vendor_deliveries` and `vendor_late`.
 Use `day`, `week` or `month` for free hours, waiting hours and stops in open hours.
