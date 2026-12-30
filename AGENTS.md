@@ -319,6 +319,11 @@ The repository separates planning, database access, and migrations.
   Check stock units only for selected days. Use the same group for the days of supply calculation and its `coverage_basis`.
   The new rows cascade through `sim_case`. Shared rows belong to case (1, 1). Keep the original result rows unchanged.
 
+- `migrations/0039_simulation_sales_release.sql` saves `sales_releases` per case. Read the owner from `sim_line_result` or `sim_sales_release_owner`.
+  Keep the shipment day separate from the exclusive end of overdue time. A midnight shipment belongs to the new day and can close the previous day.
+  Use the open sales at book close and `stats::shipped_late_on`. Extra days change neither array.
+  In `metric/read/releases.rs`, use start and end events for overdue balances. Keep earlier due releases in the base after a date filter.
+
 ### Scheduling milestone 3
 
 `wamn-sched run` publishes a finite schedule without changing work orders or their operations.

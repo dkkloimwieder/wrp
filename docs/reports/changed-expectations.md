@@ -112,4 +112,4 @@ These changes supersede the earlier sales results above.
 | `an_impossible_distribution_names_the_reason` | Late lines by line gave `unsupported_count` | On average, two lines have value 0 and one has value 1. Vendor still fails. | Count each late shipment as one and each other line as zero. |
 | `an_impossible_distribution_names_the_reason` | Counting items by policy, site and customer gave `too_many` | Each policy has two items. Seven grouping dimensions fail. | Distributions allow six grouping dimensions and seven dimensions in all. |
 | `a_distribution_has_the_documented_form` | Stock by item gave HTTP 422 and `unsupported_count` | HTTP 200 with one item. Customer still gives HTTP 422. | Stock value can count items with recorded trial data. |
-| `all_tables_and_values` | Count both release tables as general reads | Exclude both from general reads | Release rows belong to simulation metrics only. |
+| `all_tables_and_values` | Include `sim_sales_release` and `sim_sales_release_owner` in general reads (136) | Exclude both (134) | Release rows belong to simulation metrics only. |

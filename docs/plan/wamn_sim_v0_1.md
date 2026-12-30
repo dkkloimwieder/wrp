@@ -1161,8 +1161,8 @@ An explicit default keeps the row limits of the same original request.
 | Measure | Units and facts of one trial |
 |---|---|
 | `lines_due`, `lines_on_time`, `lines_late`, `lines_not_shipped`, `missed_lines` | Count lines or distinct orders in `sim_line_result`, sum quantity or value, or give each as a percent of all due in that group. A class uses all due classes as its base. An order counts once per group. Exclude missing estimates on both sides of a value share. |
-| `open_late_lines` | For the factory, divide overdue line seconds from `sim_daily` by cumulative due line seconds. Include first need dates before the selected days. |
-| `shipped_goods` | Sum `sim_site_daily.shipped_value` by shipment date and site. |
+| `open_late_lines` | Use `lines`, `quantity`, `value`, `orders` or each with `_pct`. Count distinct lines and orders with an open due release at day end. Sum the quantity and estimated value of open due releases. Use only counted need dates. Weight by elapsed seconds. For shares divide by all amounts due through each day with the same weights. Keep earlier due releases when filtering dates. The factory can still use `sim_daily` and first due dates from `sim_line_result`. |
+| `shipped_goods` | Use `value`, `quantity` or distinct `lines` by shipment date. Include shipments of warm-up sales. Count midnight in the new day. Use `sim_site_daily.shipped_value` for existing totals. Both release measures support customer, item, site, order, line, day, week and month. |
 | Sales delays | Use average, highest or total days. Count only shipped late lines for `average_days_late`. Include open ages for `average_days_late_all`. Include zeros for `days_past_need`. |
 | Usable stock | Divide unit seconds from `sim_item_daily` by elapsed seconds counted once per day. For value, multiply by each estimate first. For `stock_pct`, keep sites and filters in the base and drop item grouping. For finished, assembly and purchased shares use the daily values over total stock value. |
 | `items_without_stock` | Divide empty seconds by all selected item and site seconds for `empty_pct`. For `items`, count each item with empty time once across sites. Old weekly rows cover only some items. |
@@ -1269,6 +1269,8 @@ Example: 95 lines on time and 5 late is better than 90 on time and 10 not shippe
 | `sim_item_fact` | Item type and base unit ID, code and symbol per item and site. A sale can lack a type. |
 | `sim_center_fact` | Hourly rate per work center |
 | `sim_item_demand` | Positive demand over the input days per condition, item and site |
+| `sim_sales_release` | One row per case, line and `release_number` for a counted need or a counted shipment. Store `need_date`, `quantity` and two arrays in trial order. `shipment_days` gives offsets from the first counted day or null outside counted time. `overdue_until_days` gives exclusive ends. A sale open at close keeps the offset after the last counted day through all extra days. |
+| `sim_sales_release_owner` | Order, customer, item, site and optional standard cost for a release line without a `sim_line_result`. The case key `sales_releases` covers both tables. Allow 4,000,000 release and trial pairs and 256 MiB across active cases. Read up to 4,000,000 pairs. |
 | `sim_shared_stop` | Adjusted open stop seconds by trial for each case, center and week where a station would count twice |
 | `sim_result` | One for each policy, condition and trial |
 | `sim_item_cost` | One for each policy, condition, item and site over all trials: units, standard cost, run cost for one unit and the six differences |

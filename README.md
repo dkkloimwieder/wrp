@@ -1341,6 +1341,19 @@ The extended list includes `shipped_goods`, `items_without_stock`, `open_hours`,
 Free and waiting hours use whole recorded weeks. The average queue is waiting hours per open station hour.
 An order with two late lines counts once in the same group. A missing class has a zero share if that side has a positive base. A percentage with a zero base is null.
 The response gives the selected `unit_key`, `unit_text`, `digits`, `percent` and `aggregation`. Display digits do not round the answer.
+
+Use `metric=open_late_lines&unit=quantity_pct&by=policy,customer,month` for the share of units still overdue.
+Choose `lines`, `quantity`, `value` or `orders`. Add `_pct` for a share of all releases due through each day.
+A date filter keeps earlier due releases in this calculation.
+Count each open line and order once at day end. Only the open releases contribute units and estimated value.
+Over a period, weight each day by its elapsed seconds. For a share, weight both amounts before division.
+
+Use `metric=shipped_goods&unit=lines&by=policy,item,week` for distinct lines shipped each week.
+The other units are `quantity` and `value`. A shipment at midnight belongs to the new day.
+A sale due in the warm-up can ship in the counted days. A shipment in extra days leaves all counted results unchanged.
+Both measures support customer, item, site, order, line and all calendar periods.
+Without saved releases, use the original factory counts and site shipment values where available.
+
 For `stock_value`, combine any of `item`, `site` and `item_type` in `by`, or leave out all three.
 Choose `quantity`, `value`, `stock_pct` or `days_of_supply`. For example, use `metric=stock_value&unit=days_of_supply&by=site,item_type&item_type=assembly`.
 The other types are `finished` and `purchased`. The filter `base_unit` takes a saved unit ID.
