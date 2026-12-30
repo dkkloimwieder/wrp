@@ -1347,9 +1347,12 @@ Choose `lines`, `quantity`, `value` or `orders`. Add `_pct` for a share of all r
 A date filter keeps earlier due releases in this calculation.
 Count each open line and order once at day end. Only the open releases contribute units and estimated value.
 Over a period, weight each day by its elapsed seconds. For a share, weight both amounts before division.
+In a distribution of `lines_pct`, each counted period has one vote.
+If the run has releases but no factory days, omitting the unit still selects `lines`.
 
 Use `metric=shipped_goods&unit=lines&by=policy,item,week` for distinct lines shipped each week.
 The other units are `quantity` and `value`. A shipment at midnight belongs to the new day.
+Sum shipment values within each site and day. Round each subtotal to six decimal places before adding them.
 A sale due in the warm-up can ship in the counted days. A shipment in extra days leaves all counted results unchanged.
 Both measures support customer, item, site, order, line and all calendar periods.
 Without saved releases, use the original factory counts and site shipment values where available.

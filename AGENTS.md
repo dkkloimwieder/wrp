@@ -322,6 +322,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0039_simulation_sales_release.sql` saves `sales_releases` per case. Read the owner from `sim_line_result` or `sim_sales_release_owner`.
   Keep the shipment day separate from the exclusive end of overdue time. A midnight shipment belongs to the new day and can close the previous day.
   Use the open sales at book close and `stats::shipped_late_on`. Extra days change neither array.
+  Round shipped value once per site and day before adding periods. Count hidden cases in the distribution limit for every release unit.
   In `metric/read/releases.rs`, use start and end events for overdue balances. Keep earlier due releases in the base after a date filter.
 
 ### Scheduling milestone 3
