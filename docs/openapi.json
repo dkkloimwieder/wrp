@@ -2434,6 +2434,7 @@
               "vendor_price_difference",
               "vendor_stock_value",
               "vendor_sold_items",
+              "plan_changes",
               "late_reasons",
               "item_orders",
               "shipped_goods",
@@ -3296,7 +3297,7 @@
             "type": "array"
           },
           "date_basis": {
-            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Orders use order_date for placement. Setup uses the calendar day of operation start. Reduced orders use the calendar day of the first reduction. Jobs use completion_date and scrapped value uses loss_date. Null means no date.",
+            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Orders use order_date for placement. Setup uses the calendar day of operation start. Reduced orders use the calendar day of the first reduction. Jobs use completion_date and scrapped value uses loss_date. plan_date is the date of the new plan. supply_date is the completion date of a job or the arrival date of a purchase or transfer. Null means no date.",
             "enum": [
               "calendar_day",
               "need_date",
@@ -3306,6 +3307,8 @@
               "receipt_date",
               "arrival_date",
               "loss_date",
+              "plan_date",
+              "supply_date",
               null
             ],
             "type": [
@@ -3424,6 +3427,7 @@
               "vendor_price_difference",
               "vendor_stock_value",
               "vendor_sold_items",
+              "plan_changes",
               "late_reasons",
               "item_orders",
               "shipped_goods",
@@ -3533,9 +3537,10 @@
             "type": "array"
           },
           "unit": {
-            "description": "money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, with the symbol saved by the run when available.",
+            "description": "money is the one currency of the catalog. money_per_unit is catalog currency per base unit. money_days is money times calendar days. item_unit is the base unit of the item, with the symbol saved by the run when available.",
             "enum": [
               "money",
+              "money_per_unit",
               "money_days",
               "days",
               "hours",
@@ -3744,6 +3749,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "output_standard_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "plan_changes": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "processing_value": {
@@ -4081,6 +4089,9 @@
                     "output_standard_cost": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "plan_changes": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "processing_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -4296,6 +4307,9 @@
                     "output_standard_cost": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "plan_changes": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "processing_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -4508,6 +4522,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "output_standard_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "plan_changes": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "processing_value": {
@@ -4928,7 +4945,7 @@
             ]
           },
           "date_basis": {
-            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Orders use order_date for placement. Setup uses the calendar day of operation start. Reduced orders use the calendar day of the first reduction. Jobs use completion_date and scrapped value uses loss_date. Null means no date.",
+            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Orders use order_date for placement. Setup uses the calendar day of operation start. Reduced orders use the calendar day of the first reduction. Jobs use completion_date and scrapped value uses loss_date. plan_date is the date of the new plan. supply_date is the completion date of a job or the arrival date of a purchase or transfer. Null means no date.",
             "enum": [
               "calendar_day",
               "need_date",
@@ -4938,6 +4955,8 @@
               "receipt_date",
               "arrival_date",
               "loss_date",
+              "plan_date",
+              "supply_date",
               null
             ],
             "type": [
@@ -4949,6 +4968,7 @@
             "description": "Unit of rows[].difference. From 80 to 90 percent are 10 points and not 10 percent. Null without a base.",
             "enum": [
               "money",
+              "money_per_unit",
               "money_days",
               "days",
               "hours",
@@ -5028,6 +5048,7 @@
               "vendor_price_difference",
               "vendor_stock_value",
               "vendor_sold_items",
+              "plan_changes",
               "late_reasons",
               "item_orders",
               "shipped_goods",
@@ -5047,9 +5068,10 @@
             "type": "boolean"
           },
           "unit": {
-            "description": "money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, with the symbol saved by the run when available.",
+            "description": "money is the one currency of the catalog. money_per_unit is catalog currency per base unit. money_days is money times calendar days. item_unit is the base unit of the item, with the symbol saved by the run when available.",
             "enum": [
               "money",
+              "money_per_unit",
               "money_days",
               "days",
               "hours",
@@ -5317,7 +5339,7 @@
             "type": "array"
           },
           "date_basis": {
-            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Orders use order_date for placement. Setup uses the calendar day of operation start. Reduced orders use the calendar day of the first reduction. Jobs use completion_date and scrapped value uses loss_date. Null means no date.",
+            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Orders use order_date for placement. Setup uses the calendar day of operation start. Reduced orders use the calendar day of the first reduction. Jobs use completion_date and scrapped value uses loss_date. plan_date is the date of the new plan. supply_date is the completion date of a job or the arrival date of a purchase or transfer. Null means no date.",
             "enum": [
               "calendar_day",
               "need_date",
@@ -5327,6 +5349,8 @@
               "receipt_date",
               "arrival_date",
               "loss_date",
+              "plan_date",
+              "supply_date",
               null
             ],
             "type": [
@@ -5526,9 +5550,10 @@
             "type": "object"
           },
           "unit": {
-            "description": "money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, with the symbol saved by the run when available.",
+            "description": "money is the one currency of the catalog. money_per_unit is catalog currency per base unit. money_days is money times calendar days. item_unit is the base unit of the item, with the symbol saved by the run when available.",
             "enum": [
               "money",
+              "money_per_unit",
               "money_days",
               "days",
               "hours",
@@ -45181,7 +45206,7 @@
     },
     "/api/simulation/{id}/metric": {
       "get": {
-        "description": "For each group, the service first calculates one value for each trial and then the statistics over these values. It never calculates a statistic from another statistic. Only distance_to_best compares the means of the policies. The best value of each trial contains luck, so the distance does not use it. With sales releases, open_late_lines supports lines, quantity, value, orders and each with _pct. Weight daily balances and cumulative due amounts by elapsed seconds before division. Each counted period has one vote in a lines_pct distribution. The measure shipped_goods uses value, quantity or distinct lines by shipment day. Round each site and day subtotal of shipped value to six places before adding them. Both support customer, item, site, order, line and all calendar periods. late_reasons gives days, days_pct and distinct lines by first need date. All reasons remain in the base. item_orders gives orders, quantity, average_size, setup_hours and setup_cost. reduced_orders gives orders and orders_pct of distinct eligible jobs and transfers. The share needs both order recordings in one completed case. Each recording has a separate limit. Allow 4000000 line bookings and 8000000 each for order values and intervals. Stock supports value, quantity, stock_pct and days_of_supply with any grouping by item, site and item_type. Coverage uses demand from all pools including warm-up. Mixed units use estimated values for coverage. Quantities need one saved base unit per group and one per distribution axis. Time cost uses the saved labor and overhead rates. Daily station records give free hours, waiting hours and stops in open hours as hours, open_pct or cost. For waiting hours use average_queue for waits per open station hour. Older records keep weeks. For vendor_average_days_late, highest_days includes missing deliveries through the first day after close. All five job cost differences, scrapped value and loss value support site and calendar periods. Extended reads use calendar months in the planning timezone. Filters select dates before grouping. Week and month together give the exact intersection. A weekly total cannot give a month. A monthly sum includes zero for a period without events. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. With base_policy or base_condition, each row also has the values of its base and the differences. The filters policy and condition select only the shown rows, and all others apply to both sides. A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. In a difference in each trial, average_days_late, average_days_late_all and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, average_days_late and max_days_late have no difference. Then compare average_days_late_all. New groupings, comparisons and daily item or work center reads allow at most 500000 rows before pagination. Above it, the error is too_many_rows. Without a base the source limits per table are 400000 day values, 300000 site day values, 4000000 sales line values and 40000000 vendor, undated work center, item cost or old weekly stock values. Above a limit the error is too_many_rows. Daily item and work center pages keep their row limit. A record that does not exist gives total 0. A run that is not completed gives 409.",
+        "description": "For each group, the service first calculates one value for each trial and then the statistics over these values. It never calculates a statistic from another statistic. Only distance_to_best compares the means of the policies. The best value of each trial contains luck, so the distance does not use it. With sales releases, open_late_lines supports lines, quantity, value, orders and each with _pct. Weight daily balances and cumulative due amounts by elapsed seconds before division. Each counted period has one vote in a lines_pct distribution. The measure shipped_goods uses value, quantity or distinct lines by shipment day. Round each site and day subtotal of shipped value to six places before adding them. Both support customer, item, site, order, line and all calendar periods. late_reasons gives days, days_pct and distinct lines by first need date. All reasons remain in the base. item_orders gives orders, quantity, average_size, setup_hours and setup_cost. reduced_orders gives orders and orders_pct of distinct eligible jobs and transfers. The share needs both order recordings in one completed case. Each recording has a separate limit. Allow 4000000 line bookings and 8000000 each for order values and intervals. plan_changes uses quantity or planned_pct of previously visible receipts. Select a unit for trial item supply costs. The original undated requests keep pooled answers. Use value, estimate_pct or per_unit for all three supply measures. item_supply_standard_cost also has quantity. item_supply_cost also has actual_value and actual_per_unit with parts at actual cost. cause_source_received uses estimated receipts for estimate_pct. Unit prices need a common base unit. Read at most 40000000 plan entries and 8000000 active supplies. Stock supports value, quantity, stock_pct and days_of_supply with any grouping by item, site and item_type. Coverage uses demand from all pools including warm-up. Mixed units use estimated values for coverage. Quantities need one saved base unit per group and one per distribution axis. Time cost uses the saved labor and overhead rates. Daily station records give free hours, waiting hours and stops in open hours as hours, open_pct or cost. For waiting hours use average_queue for waits per open station hour. Older records keep weeks. For vendor_average_days_late, highest_days includes missing deliveries through the first day after close. All five job cost differences, scrapped value and loss value support site and calendar periods. Extended reads use calendar months in the planning timezone. Filters select dates before grouping. Week and month together give the exact intersection. A weekly total cannot give a month. A monthly sum includes zero for a period without events. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. With base_policy or base_condition, each row also has the values of its base and the differences. The filters policy and condition select only the shown rows, and all others apply to both sides. A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. In a difference in each trial, average_days_late, average_days_late_all and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, average_days_late and max_days_late have no difference. Then compare average_days_late_all. New groupings, comparisons and daily item or work center reads allow at most 500000 rows before pagination. Above it, the error is too_many_rows. Without a base the source limits per table are 400000 day values, 300000 site day values, 4000000 sales line values and 40000000 vendor, undated work center, item cost or old weekly stock values. Above a limit the error is too_many_rows. Daily item and work center pages keep their row limit. A record that does not exist gives total 0. A run that is not completed gives 409.",
         "parameters": [
           {
             "in": "path",
@@ -45274,6 +45299,7 @@
                   "vendor_price_difference",
                   "vendor_stock_value",
                   "vendor_sold_items",
+                  "plan_changes",
                   "late_reasons",
                   "item_orders",
                   "shipped_goods",
@@ -45925,6 +45951,7 @@
                 "vendor_price_difference",
                 "vendor_stock_value",
                 "vendor_sold_items",
+                "plan_changes",
                 "late_reasons",
                 "item_orders",
                 "shipped_goods",

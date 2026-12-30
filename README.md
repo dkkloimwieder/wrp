@@ -1352,6 +1352,18 @@ Choose `orders` or `quantity` for totals. Quantities and average sizes need a co
 Use `setup_hours` or `setup_cost` for setup on the day each operation starts.
 Order types are `make`, `buy` and `transfer`. You can also group or filter by site, item type and calendar period.
 
+Use `metric=plan_changes&unit=planned_pct&by=policy,item,month` for changes as a percent of the previous plan.
+Each new plan compares receipts over the next 28 days that the previous plan could see.
+Use `quantity` for the sum of absolute changes. A change can exceed 100 percent.
+
+Use `metric=item_supply_cost&unit=actual_per_unit&by=policy,item,trial` for the carried cost per good unit.
+Choose `value`, `estimate_pct` or `per_unit` with `item_supply_standard_cost`, `item_supply_cost` or `item_supply_cost_difference`.
+The estimate also offers `quantity`. Supply cost uses estimated part prices. Use `actual_value` or `actual_per_unit` to include actual part costs.
+A job with zero good units still adds its costs. A unit price with no units is null.
+Group by item, site, item type, order type or calendar period. Quantities and unit prices require a common base unit.
+For `cause_source_received`, use `estimate_pct` to divide the source difference by the estimated value of purchases and transfers received.
+For a whole run, select `unit=value` to get trial statistics. Omit the unit and all new options to keep the original pooled answers.
+
 Use `metric=reduced_orders&unit=orders_pct&by=policy,week` for first reductions as a share of eligible orders.
 Each job or transfer open on any selected day counts once, including an opening order.
 Purchases are excluded. Without eligible orders the share is null.
@@ -1417,7 +1429,7 @@ Check the unit list for unavailable recordings and the cases they affect.
 - Use `date_basis` to find which local date each metric uses.
 - The stock value and the costs of completed jobs can also have the dimension `site`. A job counts completely on the day of its end.
 - Two work centers can share a station, so `stop_hours` and `stop_open_hours` of several work centers have no sum. Then `work_center` must be in `by`. The list names such dimensions in `single_value`.
-- Before sorting ordinary metric pages without a base, the service counts the selected source values in each table. The limits are 400,000 for days, 300,000 for site days, 4,000,000 for sales lines and 40,000,000 for vendors, work centers without dates, item costs and old weekly stock. Count each selected trial, except that item costs already combine all trials. Daily item and work center pages keep the row limit below.
+- Before sorting ordinary metric pages without a base, the service counts the selected source values in each table. The limits are 400,000 for days, 300,000 for site days, 4,000,000 for sales lines and 40,000,000 for vendors, work centers without dates, item costs and old weekly stock. Count each selected trial, except that pooled item costs already combine all trials. The separate read limits are 40,000,000 plan entries and 8,000,000 active supplies. Daily item and work center pages keep the row limit below.
 - Monthly sales counts keep trials with zero matches. An empty month counts each selected late class with zero lines. Distinct order counts keep incomplete weeks and months.
 - The limit of 4,000,000 sales line values includes calendar groups filled with zeros. Count each trial separately. Automatic limits also count hidden cases.
 - Automatic distribution classes use the same source limits and allow 40,000,000 daily item or work center values. Count all successful cases and trials, including hidden ones. Fixed classes and limits supplied by the caller need no such count. Above a source limit the error is `too_many_rows`. A smaller page still needs the same calculation.
@@ -1433,7 +1445,7 @@ Check the unit list for unavailable recordings and the cases they affect.
 - The complete report, including the command line and the results of a test of changes, accepts up to 500,000 stored trial rows. Above that, the API returns HTTP 422 with `too_many_rows`. Read `sim_result` in pages or select metrics.
 - The memory limit is 40,000,000 daily values. Count (items at sites + work centers) * counted days * cases * trials. Above the limit, the check gives the error `too_many_values`, and the run cannot start.
 - The old setting `stock_items` has no effect. A start still accepts it.
-- `item_supply_cost`, `item_supply_standard_cost` and `item_supply_cost_difference` have the mean cost of every item for the whole run. A base needs `difference=of_statistics` for them.
+- In the original pooled reads, `item_supply_cost`, `item_supply_standard_cost` and `item_supply_cost_difference` have the mean cost of every item for the whole run. A base needs `difference=of_statistics` for them.
 - You can delete sales orders after a run. The run keeps their numbers. Only a run from before migration 0026 shows the ID, if its order was already deleted at the migration.
 - `stop_hours` counts the elapsed time of the repairs. `stop_open_hours` has only the part in the open hours of the stations. Daily station details also support calendar periods. A run from before migration 0029 has no value for it.
 - `average_days_late` leaves out the lines that did not ship. To compare policies, use `average_days_late_all`. It counts them with their age at the end of the run.

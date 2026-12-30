@@ -39,8 +39,8 @@ fn statistic_keys() -> Vec<&'static str> {
 }
 
 fn unit() -> Value {
-    json!({"type":"string","enum":["money","money_days","days","hours","percent","count","item_unit","jobs"],
-           "description":"money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, with the symbol saved by the run when available."})
+    json!({"type":"string","enum":["money","money_per_unit","money_days","days","hours","percent","count","item_unit","jobs"],
+           "description":"money is the one currency of the catalog. money_per_unit is catalog currency per base unit. money_days is money times calendar days. item_unit is the base unit of the item, with the symbol saved by the run when available."})
 }
 
 fn difference_keys() -> Vec<&'static str> {
@@ -78,8 +78,8 @@ fn better() -> Value {
 
 fn date_basis() -> Value {
     nullable(
-        json!({"type":"string","enum":["calendar_day","need_date","shipment_date","completion_date","order_date","receipt_date","arrival_date","loss_date"],
-           "description":"Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Orders use order_date for placement. Setup uses the calendar day of operation start. Reduced orders use the calendar day of the first reduction. Jobs use completion_date and scrapped value uses loss_date. Null means no date."}),
+        json!({"type":"string","enum":["calendar_day","need_date","shipment_date","completion_date","order_date","receipt_date","arrival_date","loss_date","plan_date","supply_date"],
+           "description":"Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Orders use order_date for placement. Setup uses the calendar day of operation start. Reduced orders use the calendar day of the first reduction. Jobs use completion_date and scrapped value uses loss_date. plan_date is the date of the new plan. supply_date is the completion date of a job or the arrival date of a purchase or transfer. Null means no date."}),
     )
 }
 
@@ -231,7 +231,7 @@ fn schemas(schemas: &mut Value) {
             "unit":unit(),
             "better":better(),
             "date_basis":date_basis(),
-            "difference_unit":nullable(json!({"type":"string","enum":["money","money_days","days","hours","percent_points","count","item_unit","jobs"],"description":"Unit of rows[].difference. From 80 to 90 percent are 10 points and not 10 percent. Null without a base."}))
+            "difference_unit":nullable(json!({"type":"string","enum":["money","money_per_unit","money_days","days","hours","percent_points","count","item_unit","jobs"],"description":"Unit of rows[].difference. From 80 to 90 percent are 10 points and not 10 percent. Null without a base."}))
     }));
     let head = &mut schemas["SimulationMetricHead"]["properties"];
     head["unit_key"] = text("Selected unit key for an extended read.");
@@ -491,6 +491,7 @@ fn read() -> Value {
          It never calculates a statistic from another statistic. Only distance_to_best compares the means of the policies. The best value of each trial contains luck, so the distance does not use it. \
          With sales releases, open_late_lines supports lines, quantity, value, orders and each with _pct. Weight daily balances and cumulative due amounts by elapsed seconds before division. Each counted period has one vote in a lines_pct distribution. The measure shipped_goods uses value, quantity or distinct lines by shipment day. Round each site and day subtotal of shipped value to six places before adding them. Both support customer, item, site, order, line and all calendar periods. \
          late_reasons gives days, days_pct and distinct lines by first need date. All reasons remain in the base. item_orders gives orders, quantity, average_size, setup_hours and setup_cost. reduced_orders gives orders and orders_pct of distinct eligible jobs and transfers. The share needs both order recordings in one completed case. Each recording has a separate limit. Allow 4000000 line bookings and 8000000 each for order values and intervals. \
+         plan_changes uses quantity or planned_pct of previously visible receipts. Select a unit for trial item supply costs. The original undated requests keep pooled answers. Use value, estimate_pct or per_unit for all three supply measures. item_supply_standard_cost also has quantity. item_supply_cost also has actual_value and actual_per_unit with parts at actual cost. cause_source_received uses estimated receipts for estimate_pct. Unit prices need a common base unit. Read at most 40000000 plan entries and 8000000 active supplies. \
          Stock supports value, quantity, stock_pct and days_of_supply with any grouping by item, site and item_type. Coverage uses demand from all pools including warm-up. Mixed units use estimated values for coverage. Quantities need one saved base unit per group and one per distribution axis. Time cost uses the saved labor and overhead rates. \
          Daily station records give free hours, waiting hours and stops in open hours as hours, open_pct or cost. For waiting hours use average_queue for waits per open station hour. Older records keep weeks. For vendor_average_days_late, highest_days includes missing deliveries through the first day after close. All five job cost differences, scrapped value and loss value support site and calendar periods. \
          Extended reads use calendar months in the planning timezone. Filters select dates before grouping. Week and month together give the exact intersection. A weekly total cannot give a month. A monthly sum includes zero for a period without events. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. \

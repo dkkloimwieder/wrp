@@ -276,6 +276,12 @@ The repository separates planning, database access, and migrations.
   Sort line bookings by trial, line and reason before returning a case.
   Count eligible orders once per period. Keep plan changes and item supplies in separate recordings with their own limits.
 
+- `migrations/0044_simulation_item_supply.sql` stores `plan_changes` and `item_supplies` independently.
+  Use the comparisons in `OrderBook::planned` before combining pools. In `sim_plan_change`, store trials within days.
+  Use the arrival date for purchases and transfers in `sim_item_supply_day`. Use the completion date for jobs.
+  Keep zero-output costs. Sum unrounded amounts before division. Only actual cost includes the carried cost of parts.
+  Keep the original pooled reads on `sim_item_cost`. Check saved base units for quantities and unit prices.
+
 ### Scheduling milestone 3
 
 `wamn-sched run` publishes a finite schedule without changing work orders or their operations.
