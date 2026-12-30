@@ -2510,12 +2510,17 @@ fn check(
     if !faults.0.is_empty() {
         return Err(faults.0);
     }
+    // A class absent on one side can still have a nonzero denominator there.
+    let keeps_empty = base.is_some()
+        && metrics
+            .iter()
+            .any(|m| m.key == LINES_DUE && m.unit == MetricUnit::Percent);
     Ok(Query {
         metrics,
         by,
         statistics,
         filters: request.filters.clone(),
-        keeps_empty: false,
+        keeps_empty,
         base,
         sort,
         limit: usize::try_from(request.limit).unwrap_or(usize::MAX),

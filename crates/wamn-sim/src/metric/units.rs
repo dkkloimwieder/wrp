@@ -467,7 +467,9 @@ impl Metric {
                 "Total days late of late and missing purchases."
             }
             ("average_days_late", "total_days") => "Total days late of lines shipped late.",
-            ("average_days_late", "highest_days") => "Longest delay of a line shipped late.",
+            ("average_days_late" | "max_days_late", "highest_days") => {
+                "Longest delay of a line shipped late."
+            }
             (_, "highest_days") => "Longest delay including the age of lines still open.",
             (_, "total_days") => "Total days late including the age of lines still open.",
             _ => self.description,

@@ -797,6 +797,13 @@ pub(super) async fn prepare(
     for place in places.keys() {
         check_values(db, run.id, &plan, &every, *place, retained).await?;
     }
+    if places
+        .get(&Place::ItemWeeks)
+        .is_some_and(|ms| ms.iter().any(|m| m.choice == Some("stock_pct")))
+        && let Some(source) = stock_base(&plan)
+    {
+        check_values(db, run.id, &plan, &every, source, retained).await?;
+    }
     if plan
         .query
         .metrics
@@ -1066,11 +1073,24 @@ async fn load(
         Place::Items => {
             let empty = table.metrics.iter().any(|m| m.key == "items_without_stock");
             let rows = stock_rows(db, run, case, filters, empty).await?;
-            calculate(table, case, rows, add_stock).await
+            calculate(table, case, rows, |table, case, rows| {
+                add_stock(table, case, rows, None)
+            })
+            .await
         }
         Place::ItemWeeks => {
             let rows = weekly_stock_rows(db, run, case, filters).await?;
-            calculate(table, case, rows, add_stock).await
+            let mut totals = None;
+            if table.metrics.iter().any(|m| m.choice == Some("stock_pct"))
+                && let Some(source) = stock_base(&plan)
+            {
+                totals = Some(stock_totals(db, run, case, &plan, source).await?);
+            }
+            blocking(move || {
+                add_stock(&mut table, case, &rows, totals);
+                table
+            })
+            .await
         }
         Place::Supply => {
             let rows = supply_rows(db, run, case, filters).await?;
@@ -1224,16 +1244,19 @@ fn add_centers(table: &mut Table, case: Case, trials: &Results) {
             };
             let hours: Vec<_> = ids.iter().filter_map(|id| hours.get(id).copied()).collect();
             if metric.choice == Some("open_pct") {
+                // Each duration came from whole seconds. Six decimal places of
+                // hours lose at most 0.0018 seconds. Recover before adding centers.
+                let seconds = |h: Decimal| h.checked_mul(SECONDS_PER_HOUR).map(|s| s.round());
                 let open = hours
                     .iter()
-                    .try_fold(Decimal::ZERO, |s, h| s.checked_add(h.open_hours));
+                    .try_fold(Decimal::ZERO, |s, h| s.checked_add(seconds(h.open_hours)?));
                 let stop = if selected.is_none() && !plan.query.by.contains(&Dimension::WorkCenter)
                 {
-                    trials.get(&trial).and_then(|v| v.stop_open_hours)
+                    trials.get(&trial).and_then(|v| seconds(v.stop_open_hours?))
                 } else {
-                    hours
-                        .iter()
-                        .try_fold(Decimal::ZERO, |s, h| s.checked_add(h.stop_open_hours?))
+                    hours.iter().try_fold(Decimal::ZERO, |s, h| {
+                        s.checked_add(seconds(h.stop_open_hours?)?)
+                    })
                 };
                 return stop
                     .zip(open)
@@ -1928,7 +1951,63 @@ fn empty_stock(places: &StockGroup<'_>, trial: usize, count: bool) -> Option<Dec
     }
 }
 
-fn add_stock(table: &mut Table, case: Case, rows: &[StockRow]) {
+type StockTotals = BTreeMap<(Group, usize), Option<Decimal>>;
+
+// Old weekly rows cover only the leading items. With an explicit item
+// filter the denominator is restricted to those selected records.
+fn stock_base(plan: &Plan) -> Option<Place> {
+    let q = &plan.query;
+    if q.filters.ids.contains_key(&Dimension::Item) {
+        None
+    } else if q.by.contains(&Dimension::Site) || q.filters.ids.contains_key(&Dimension::Site) {
+        Some(Place::Sites)
+    } else {
+        Some(Place::Days)
+    }
+}
+
+async fn stock_totals(
+    db: &mut PgConnection,
+    run: Uuid,
+    case: Case,
+    plan: &Plan,
+    source: Place,
+) -> sqlx::Result<StockTotals> {
+    let (table, site) = if source == Place::Sites {
+        ("sim_site_daily", "site_location_id")
+    } else {
+        ("sim_daily", "NULL::uuid")
+    };
+    let columns = format!("day,seconds,stock_value,{site}");
+    let mut sql = select(
+        &columns,
+        table,
+        Some("day"),
+        run,
+        Some(case),
+        &plan.query.filters,
+    );
+    let rows: Vec<(NaiveDate, i32, Vec<Decimal>, Option<Uuid>)> =
+        sql.build_query_as().fetch_all(db).await?;
+    let mut totals = StockTotals::new();
+    for (day, seconds, stock, site) in rows {
+        let group = plan.group(|d| match d {
+            Dimension::Policy => case.policy,
+            Dimension::Condition => case.condition,
+            Dimension::Week => date_number(week(day)),
+            Dimension::Site => site.map_or(0, |id| plan.record(d, id)),
+            _ => 0,
+        });
+        for &trial in &plan.trials {
+            let total = totals.entry((group, trial)).or_insert(Some(Decimal::ZERO));
+            *total = total
+                .and_then(|sum| sum.checked_add(stock.get(trial)?.checked_mul(seconds.into())?));
+        }
+    }
+    Ok(totals)
+}
+
+fn add_stock(table: &mut Table, case: Case, rows: &[StockRow], base: Option<StockTotals>) {
     let plan = Arc::clone(&table.plan);
     // The average of each item and site comes first, then the sum.
     let groups = by_days(
@@ -1948,8 +2027,9 @@ fn add_stock(table: &mut Table, case: Case, rows: &[StockRow]) {
         }
         group
     };
-    let mut totals = BTreeMap::new();
-    if table.metrics.iter().any(|m| m.choice == Some("stock_pct")) {
+    let from_items = base.is_none();
+    let mut totals = base.unwrap_or_default();
+    if from_items && table.metrics.iter().any(|m| m.choice == Some("stock_pct")) {
         for (group, places) in &groups {
             for &trial in &plan.trials {
                 let total = totals
@@ -1968,7 +2048,7 @@ fn add_stock(table: &mut Table, case: Case, rows: &[StockRow]) {
             }
             if metric.choice == Some("stock_pct") {
                 let value = stock_area(&places, trial, true)
-                    .and_then(|a| percent(a, totals[&(base_group(group), trial)]?));
+                    .and_then(|a| percent(a, (*totals.get(&(base_group(group), trial))?)?));
                 return value.map(round_stored).into();
             }
             if metric.choice.is_some()
@@ -3030,8 +3110,11 @@ pub(super) async fn describe(
         filters.push(described(dimension, members));
     }
     // A live symbol cannot describe the unit at the start of an old run.
-    if query.metrics.iter().any(|m| m.quantity()) {
+    if query.metrics.iter().any(|m| m.choice.is_some()) {
         for dimension in dimensions.iter_mut().chain(&mut filters) {
+            if !matches!(dimension.key, "item" | "line") {
+                continue;
+            }
             for member in dimension.members.iter_mut().flatten() {
                 if let Some(unit) = member.details.as_mut().and_then(|d| d.get_mut("unit")) {
                     *unit = Value::Null;
