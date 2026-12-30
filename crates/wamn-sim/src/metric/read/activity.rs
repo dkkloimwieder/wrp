@@ -412,6 +412,70 @@ impl Sum {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct OrderGroup {
+    member: i32,
+    #[sqlx(flatten)]
+    key: Key,
+}
+
+impl Plan {
+    /// Share the groups of a sum across the counted policies or conditions.
+    /// Hidden cases may add groups only when choosing automatic limits.
+    pub(in crate::metric) async fn order_groups(
+        &mut self,
+        db: &mut PgConnection,
+        run: Uuid,
+    ) -> Result<(), Error> {
+        self.order_groups.clear();
+        let metric = self.query.metrics[0];
+        if !metric.order_activity()
+            || !metric.is_sum()
+            || self
+                .query
+                .by
+                .iter()
+                .all(|d| TRIALS.contains(d) || d.value_type() == DimensionType::Date)
+        {
+            return Ok(());
+        }
+        let column = match self.query.count_by {
+            Some([Dimension::Policy]) => "condition_number",
+            Some([Dimension::Condition]) => "policy_number",
+            _ => return Ok(()),
+        };
+        let mut sql = select(
+            &format!("DISTINCT {column} AS member,item_id,site_location_id,order_type"),
+            "sim_item_order_day",
+            Some("day"),
+            run,
+            None,
+            &self.query.filters,
+        );
+        let mut cases = self.cases.clone();
+        cases.extend(self.cases.iter().filter_map(|c| self.base_of(*c)));
+        releases::restrict(&mut sql, &cases);
+        if metric.key == "reduced_orders" {
+            sql.push(" AND order_type <> 'buy'");
+        }
+        let empty = Case {
+            policy: 0,
+            condition: 0,
+        };
+        for row in sql.build_query_as::<OrderGroup>().fetch_all(db).await? {
+            let key = row
+                .key
+                .group(self, &self.history, empty, NaiveDate::default());
+            let key = dated(self, key, Group::default());
+            self.order_groups
+                .entry(row.member.try_into().unwrap_or_default())
+                .or_default()
+                .insert(key);
+        }
+        Ok(())
+    }
+}
+
 fn activity(
     table: &mut Table,
     case: Case,
@@ -424,6 +488,24 @@ fn activity(
     let reductions_only = table.metrics.iter().all(|m| m.key == "reduced_orders");
     let mut keys = BTreeSet::new();
     let mut changes = BTreeMap::<_, i64>::new();
+    let member = if matches!(plan.query.count_by, Some([Dimension::Policy])) {
+        case.condition
+    } else {
+        case.policy
+    };
+    if let Some(groups) = plan.order_groups.get(&member) {
+        for mut key in groups.iter().copied() {
+            for (place, d) in key.iter_mut().zip(&plan.query.by) {
+                match d {
+                    Dimension::Policy => *place = case.policy,
+                    Dimension::Condition => *place = case.condition,
+                    _ => {}
+                }
+            }
+            keys.insert(key);
+        }
+        expand(&plan, &keys, &calendar)?;
+    }
     if plan
         .query
         .by

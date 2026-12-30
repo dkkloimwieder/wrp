@@ -282,6 +282,7 @@ pub(super) struct Plan {
     weekly_cases: Vec<Case>,
     release_values: Vec<&'static str>,
     history: Arc<History>,
+    order_groups: BTreeMap<u32, BTreeSet<Group>>,
     pub(super) query: Query,
     pub(super) calendar: super::distribution::Calendar,
     /// Positions of the selected trials.
@@ -772,6 +773,7 @@ pub(super) async fn prepare(
             .map(|m| m.key)
             .collect(),
         history: Arc::default(),
+        order_groups: BTreeMap::new(),
         calendar: super::distribution::Calendar::default(),
         query,
         trials,

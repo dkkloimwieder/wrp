@@ -1236,7 +1236,9 @@ async fn answer(
         super::read::Retained::AutomaticLimits
     };
     let prepared = prepare(db, run, tables, query, retained).await?;
-    let plan = Arc::new(prepared.plan.clone());
+    let mut plan = prepared.plan.clone();
+    plan.order_groups(db, run.id).await?;
+    let plan = Arc::new(plan);
     let shape = Arc::new(Shape {
         metric,
         unit,
@@ -1275,6 +1277,7 @@ async fn answer(
         let bases = wide.cases.iter().filter_map(|case| wide.base_of(*case));
         let missing = bases.filter(|base| !wide.cases.contains(base)).collect();
         wide.without_results = missing;
+        wide.order_groups(db, run.id).await?;
         let wide = Arc::new(wide);
         let mut sides = sides(&wide);
         let mut pool = Vec::new();

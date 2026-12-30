@@ -301,3 +301,35 @@ async fn percentage_needs_both_keys_in_one_case(pool: PgPool) -> TestResult {
     assert_eq!(pct["unavailable_cases"].as_array().ok_or("cases")?.len(), 2);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn zero_order_policy_counts(pool: PgPool) -> TestResult {
+    let id = two_policies(&pool).await?;
+    sqlx::raw_sql(
+        "ALTER TABLE sim_item_order_day DISABLE TRIGGER USER;
+        DELETE FROM sim_item_order_day;
+        INSERT INTO sim_item_order_day
+        SELECT sim_run_id,policy_number,condition_number,item_id,site_location_id,first_day,'make',
+        ARRAY[2],ARRAY[5],ARRAY[0],ARRAY[0],ARRAY[0]
+        FROM sim_item_daily WHERE policy_number=1 LIMIT 1",
+    )
+    .execute(&pool)
+    .await?;
+    let mut d = DistributionRequest {
+        metric: "item_orders".into(),
+        count_by: vec!["policy".into()],
+        by: vec!["item".into()],
+        ..Default::default()
+    };
+    for fixed in [false, true] {
+        if fixed {
+            d.limits = wamn_sim::metric::ClassLimits::new(vec![1.into()], true, true);
+        }
+        let a = json!(read_distribution(&pool, id, &d).await?);
+        let row = &a["rows"][0];
+        assert_eq!(row["units"], "2");
+        assert_eq!(row["classes"][0]["units"], "1");
+        assert_eq!(row["classes"][0]["share"]["mean"], "50");
+    }
+    Ok(())
+}
