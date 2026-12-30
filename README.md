@@ -1315,6 +1315,24 @@ curl -fsS "$api/simulation/$run_id/metric/distribution?metric=stock_value&count_
 curl -fsS "$api/simulation/$run_id/metric/distribution?metric=days_past_need&count_by=line&policy=2&base_policy=1&form=differences" | jq '{classes,rows}'
 ```
 
+Add `units=true` to the list to see all measures. Each unit lists its filters, dimensions, statistics and choices for `count_by`.
+Add `run` to check which facts the run saved. The first unit is the default.
+A read accepts one `unit` for all metrics or one per metric in the same order. Use `default` to keep one default in a list.
+In a distribution, `unit` sets the horizontal scale and `count_by` says what to count.
+
+```bash
+curl -fsS "$api/simulation/metric?run=$run_id&units=true" | jq '.metrics[] | {key,default_unit,units}'
+curl -fsS "$api/simulation/$run_id/metric?metric=lines_due,lines_late&unit=default,orders_pct&by=policy,week"
+curl -fsS "$api/simulation/$run_id/metric/distribution?metric=vendor_late&unit=deliveries_pct&count_by=trial&by=policy"
+```
+
+The extended list includes `shipped_goods`, `items_without_stock`, `open_hours`, `free_hours`, `waiting_hours`, `vendor_deliveries` and `vendor_late`.
+Free and waiting hours use whole recorded weeks. The average queue is waiting hours per open station hour.
+An order with two late lines counts once in the same group. A percentage with a zero base is null.
+The response gives the selected `unit_key`, `unit_text`, `digits`, `percent` and `aggregation`. Display digits do not round the answer.
+For historical quantities, select one item or group by item. A distribution needs one item across its axis.
+The historical unit symbol is unknown. A request that needs the units of several items returns `unknown_base_unit`.
+
 - `metric` takes up to four metrics and `by` up to three dimensions. With `trial` in `by`, each row has the single value of its trial.
 - Every statistic comes from the values of the trials. The service never calculates a percentile from other percentiles.
 - `base_policy` and `base_condition` compare each row with another policy or condition. The row then also has `base`, `difference` and `percent`. `difference=by_trial` first compares the same trial of both sides, and this is the default. `difference=of_statistics` compares the two statistics.
@@ -1332,7 +1350,7 @@ curl -fsS "$api/simulation/$run_id/metric/distribution?metric=days_past_need&cou
 - With several conditions, for example several variants of an event, select one `condition` or put it into `by`. A run without them has only number 1 with the name `stored data`.
 - `failed` lists the selected policies and conditions without results. A missing row of a count means 0 only for the others.
 - A run that is not completed gives HTTP 409. Runs from before migration 0017 answer only by policy, condition, trial and work center, and the costs of supplied units also by item and site.
-- `item_stock_quantity` and `item_stock_value` have the stock of every item at every site by day and week, also of parts without sales. Select one `item` or put it into `by`. Only usable stock counts. Stock in inspection, defective, held or expired stock and stock at a location that is not nettable are not in it, as in `stock_value`. Runs from before migration 0024 have only the items with the highest sales, and only by week.
+- `item_stock_quantity` and `item_stock_value` have the stock of every item at every site by day and week, also of parts without sales. Without the unit option, select one `item` or put it into `by`. Only usable stock counts. Stock in inspection, defective, held or expired stock and stock at a location that is not nettable are not in it, as in `stock_value`. Runs from before migration 0024 have only the items with the highest sales, and only by week.
 - `load_pct`, `efficiency_pct`, `setup_hours`, `run_hours`, `standard_hours` and `stop_hours` have the dimensions day, week and `work_center`. Without `work_center`, they are those of all work centers together. A percent of a week or of several work centers comes from the sums of the hours.
 - `efficiency_pct` is the planned run time in percent of the real one. It is 100 if the run has no random run times. `load_pct` is null on a day without open hours, and `efficiency_pct` without run hours. Runs from before migration 0024 have no days for these metrics and no efficiency.
 - For every chart limit, count the smaller of the case total and the number of threads plus three. Two cases can wait in the queue while one is written. Without a thread setting, use the processor count. The library function `run` keeps and counts every case.

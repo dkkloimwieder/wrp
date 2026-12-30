@@ -2409,7 +2409,14 @@
               "vendor_purchase_value",
               "vendor_price_difference",
               "vendor_stock_value",
-              "vendor_sold_items"
+              "vendor_sold_items",
+              "shipped_goods",
+              "items_without_stock",
+              "open_hours",
+              "free_hours",
+              "waiting_hours",
+              "vendor_deliveries",
+              "vendor_late"
             ],
             "type": "string"
           },
@@ -3211,12 +3218,18 @@
             "enum": [
               "calendar_day",
               "need_date",
+              "shipment_date",
+              "completion_date",
               null
             ],
             "type": [
               "string",
               "null"
             ]
+          },
+          "default_unit": {
+            "description": "Default unit key. Returned with units=true.",
+            "type": "string"
           },
           "description": {
             "type": "string"
@@ -3250,6 +3263,12 @@
                 "late_class",
                 "vendor"
               ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "filters": {
+            "items": {
               "type": "string"
             },
             "type": "array"
@@ -3314,7 +3333,14 @@
               "vendor_purchase_value",
               "vendor_price_difference",
               "vendor_stock_value",
-              "vendor_sold_items"
+              "vendor_sold_items",
+              "shipped_goods",
+              "items_without_stock",
+              "open_hours",
+              "free_hours",
+              "waiting_hours",
+              "vendor_deliveries",
+              "vendor_late"
             ],
             "type": "string"
           },
@@ -3407,7 +3433,7 @@
             "type": "array"
           },
           "unit": {
-            "description": "money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, see details.unit of its member.",
+            "description": "money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, with an unknown symbol for historical quantities.",
             "enum": [
               "money",
               "money_days",
@@ -3415,9 +3441,16 @@
               "hours",
               "percent",
               "count",
-              "item_unit"
+              "item_unit",
+              "jobs"
             ],
             "type": "string"
+          },
+          "units": {
+            "items": {
+              "$ref": "#/components/schemas/SimulationMetricUnit"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -3538,6 +3571,9 @@
                     "finished_value_peak": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "free_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "inventory_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3554,6 +3590,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "item_supply_standard_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "items_without_stock": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "job_cost_at_standard": {
@@ -3592,6 +3631,9 @@
                     "not_shipped_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "open_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "open_late_lines": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3622,6 +3664,9 @@
                     "setup_hours": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "shipped_goods": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "standard_hours": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3649,6 +3694,12 @@
                     "vendor_average_days_late": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "vendor_deliveries": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "vendor_on_time_pct": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3665,6 +3716,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "vendor_stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "waiting_hours": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "wip_value": {
@@ -3794,6 +3848,9 @@
                     "finished_value_peak": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "free_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "inventory_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3810,6 +3867,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "item_supply_standard_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "items_without_stock": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "job_cost_at_standard": {
@@ -3848,6 +3908,9 @@
                     "not_shipped_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "open_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "open_late_lines": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3878,6 +3941,9 @@
                     "setup_hours": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "shipped_goods": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "standard_hours": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3905,6 +3971,12 @@
                     "vendor_average_days_late": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "vendor_deliveries": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "vendor_on_time_pct": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3921,6 +3993,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "vendor_stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "waiting_hours": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "wip_value": {
@@ -3982,6 +4057,9 @@
                     "finished_value_peak": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "free_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "inventory_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3998,6 +4076,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "item_supply_standard_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "items_without_stock": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "job_cost_at_standard": {
@@ -4036,6 +4117,9 @@
                     "not_shipped_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "open_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "open_late_lines": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -4066,6 +4150,9 @@
                     "setup_hours": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "shipped_goods": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "standard_hours": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -4093,6 +4180,12 @@
                     "vendor_average_days_late": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "vendor_deliveries": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "vendor_on_time_pct": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -4109,6 +4202,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "vendor_stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "waiting_hours": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "wip_value": {
@@ -4169,6 +4265,9 @@
                     "finished_value_peak": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "free_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "inventory_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -4185,6 +4284,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "item_supply_standard_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "items_without_stock": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "job_cost_at_standard": {
@@ -4223,6 +4325,9 @@
                     "not_shipped_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "open_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "open_late_lines": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -4253,6 +4358,9 @@
                     "setup_hours": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "shipped_goods": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "standard_hours": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -4280,6 +4388,12 @@
                     "vendor_average_days_late": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "vendor_deliveries": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "vendor_on_time_pct": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -4296,6 +4410,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "vendor_stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "waiting_hours": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "wip_value": {
@@ -4514,6 +4631,13 @@
           },
           "code": {
             "enum": [
+              "unknown_unit",
+              "unsupported_unit",
+              "unit_count",
+              "mixed_units",
+              "unknown_base_unit",
+              "incompatible_dimensions",
+              "invalid_period",
               "missing_parameter",
               "unknown_metric",
               "unknown_dimension",
@@ -4595,6 +4719,17 @@
       "SimulationMetricHead": {
         "additionalProperties": false,
         "properties": {
+          "aggregation": {
+            "enum": [
+              "sum",
+              "time_average",
+              "ratio",
+              "maximum",
+              "distinct",
+              "constant"
+            ],
+            "type": "string"
+          },
           "better": {
             "description": "The better direction. Null if it depends on the view.",
             "enum": [
@@ -4612,6 +4747,8 @@
             "enum": [
               "calendar_day",
               "need_date",
+              "shipment_date",
+              "completion_date",
               null
             ],
             "type": [
@@ -4629,12 +4766,17 @@
               "percent_points",
               "count",
               "item_unit",
+              "jobs",
               null
             ],
             "type": [
               "string",
               "null"
             ]
+          },
+          "digits": {
+            "minimum": 0,
+            "type": "integer"
           },
           "key": {
             "enum": [
@@ -4696,15 +4838,25 @@
               "vendor_purchase_value",
               "vendor_price_difference",
               "vendor_stock_value",
-              "vendor_sold_items"
+              "vendor_sold_items",
+              "shipped_goods",
+              "items_without_stock",
+              "open_hours",
+              "free_hours",
+              "waiting_hours",
+              "vendor_deliveries",
+              "vendor_late"
             ],
             "type": "string"
           },
           "label": {
             "type": "string"
           },
+          "percent": {
+            "type": "boolean"
+          },
           "unit": {
-            "description": "money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, see details.unit of its member.",
+            "description": "money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, with an unknown symbol for historical quantities.",
             "enum": [
               "money",
               "money_days",
@@ -4712,9 +4864,20 @@
               "hours",
               "percent",
               "count",
-              "item_unit"
+              "item_unit",
+              "jobs"
             ],
             "type": "string"
+          },
+          "unit_key": {
+            "description": "Selected unit key for an extended read.",
+            "type": "string"
+          },
+          "unit_text": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -4885,6 +5048,279 @@
           "max_metrics",
           "metrics",
           "statistics"
+        ],
+        "type": "object"
+      },
+      "SimulationMetricUnit": {
+        "additionalProperties": false,
+        "properties": {
+          "aggregation": {
+            "enum": [
+              "sum",
+              "time_average",
+              "ratio",
+              "maximum",
+              "distinct",
+              "constant"
+            ],
+            "type": "string"
+          },
+          "available": {
+            "description": "Whether the run can answer the metric. Null without run.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "base": {
+            "description": "Divisor for a ratio.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "better": {
+            "description": "The better direction. Null if it depends on the view.",
+            "enum": [
+              "lower",
+              "higher",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "count_by": {
+            "description": "Possible values of count_by for GET /api/simulation/{id}/metric/distribution. With run, only those that this run can answer.",
+            "items": {
+              "enum": [
+                "day",
+                "item",
+                "line",
+                "trial",
+                "vendor",
+                "week",
+                "work_center",
+                "work_center,week"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "date_basis": {
+            "description": "Meaning of day and week. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Null if the metric has neither.",
+            "enum": [
+              "calendar_day",
+              "need_date",
+              "shipment_date",
+              "completion_date",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "differences": {
+            "description": "Possible types of a difference to a base.",
+            "items": {
+              "enum": [
+                "by_trial",
+                "of_statistics"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "digits": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dimensions": {
+            "description": "Possible dimensions for by and for filters. With run, only those that this run can answer.",
+            "items": {
+              "enum": [
+                "policy",
+                "condition",
+                "trial",
+                "day",
+                "week",
+                "item",
+                "site",
+                "customer",
+                "order",
+                "line",
+                "work_center",
+                "late_class",
+                "vendor"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "filters": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "key": {
+            "description": "Unit key within this measure.",
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "numerator": {
+            "description": "Amount used for the value.",
+            "type": "string"
+          },
+          "percent": {
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "What the run did not store. Present if at least one dimension is missing.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "required": {
+            "description": "Each of them must be in by, or must have a filter with exactly one value. With run, it contains condition if the run has more than one.",
+            "items": {
+              "enum": [
+                "policy",
+                "condition",
+                "trial",
+                "day",
+                "week",
+                "item",
+                "site",
+                "customer",
+                "order",
+                "line",
+                "work_center",
+                "late_class",
+                "vendor"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "requires_same_unit": {
+            "type": "boolean"
+          },
+          "single_value": {
+            "description": "If one of them has a filter with several values, it must be in by, because their sum is not exact. For example, two work centers can share the stops of one station.",
+            "items": {
+              "enum": [
+                "policy",
+                "condition",
+                "trial",
+                "day",
+                "week",
+                "item",
+                "site",
+                "customer",
+                "order",
+                "line",
+                "work_center",
+                "late_class",
+                "vendor"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "statistics": {
+            "description": "Possible values of stat.",
+            "items": {
+              "enum": [
+                "mean",
+                "min",
+                "p10",
+                "p25",
+                "p50",
+                "p75",
+                "p90",
+                "max",
+                "sum",
+                "count",
+                "mean_low",
+                "mean_high",
+                "distance_to_best"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "total_statistics": {
+            "description": "More possible values of stat, only if by has nothing except policy and condition. distance_to_best also needs policy in by, and it is not possible with a base or with the filter trial.",
+            "items": {
+              "enum": [
+                "distance_to_best",
+                "mean_high",
+                "mean_low"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "unavailable_dimensions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "unit": {
+            "description": "money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, with an unknown symbol for historical quantities.",
+            "enum": [
+              "money",
+              "money_days",
+              "days",
+              "hours",
+              "percent",
+              "count",
+              "item_unit",
+              "jobs"
+            ],
+            "type": "string"
+          },
+          "unit_text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "aggregation",
+          "available",
+          "base",
+          "better",
+          "count_by",
+          "date_basis",
+          "description",
+          "differences",
+          "digits",
+          "dimensions",
+          "filters",
+          "key",
+          "label",
+          "numerator",
+          "percent",
+          "reason",
+          "required",
+          "requires_same_unit",
+          "single_value",
+          "statistics",
+          "total_statistics",
+          "unit",
+          "unit_text"
         ],
         "type": "object"
       },
@@ -39568,6 +40004,15 @@
         "description": "A request for GET /api/simulation/{id}/metric is possible if it follows six rules. It has from 1 to 4 metrics. It has from 1 to 3 dimensions in by, and each metric has all of them and all dimensions of the filters. Each required dimension of a metric is in by or has a filter with exactly one value. A dimension of single_value whose filter has several values is in by. With trial in by, there is no stat. Otherwise each metric has every statistic of stat. The statistics of total_statistics need by without any dimension except policy and condition.",
         "parameters": [
           {
+            "description": "Include all measures and the choices for each unit.",
+            "in": "query",
+            "name": "units",
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          {
             "description": "ID of a simulation run. The list then has only what this run can answer. A run that is not completed has available false for every metric.",
             "in": "query",
             "name": "run",
@@ -44499,6 +44944,20 @@
             }
           },
           {
+            "description": "One unit for all measures or one per measure in metric order. Use default for the usual unit.",
+            "explode": false,
+            "in": "query",
+            "name": "unit",
+            "schema": {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
             "description": "Keys of the metrics with commas.",
             "explode": false,
             "in": "query",
@@ -44565,7 +45024,14 @@
                   "vendor_purchase_value",
                   "vendor_price_difference",
                   "vendor_stock_value",
-                  "vendor_sold_items"
+                  "vendor_sold_items",
+                  "shipped_goods",
+                  "items_without_stock",
+                  "open_hours",
+                  "free_hours",
+                  "waiting_hours",
+                  "vendor_deliveries",
+                  "vendor_late"
                 ],
                 "type": "string"
               },
@@ -45025,6 +45491,16 @@
             }
           },
           {
+            "description": "Unit key for the horizontal axis. See the list with units=true.",
+            "in": "query",
+            "name": "unit",
+            "required": false,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
             "description": "Key of the metric.",
             "in": "query",
             "name": "metric",
@@ -45089,7 +45565,14 @@
                 "vendor_purchase_value",
                 "vendor_price_difference",
                 "vendor_stock_value",
-                "vendor_sold_items"
+                "vendor_sold_items",
+                "shipped_goods",
+                "items_without_stock",
+                "open_hours",
+                "free_hours",
+                "waiting_hours",
+                "vendor_deliveries",
+                "vendor_late"
               ],
               "type": "string"
             }

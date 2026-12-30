@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use wamn_sim::metric::{
     DEFAULT_CLASSES, DEFAULT_METRIC_LIMIT, DEFAULT_TRIAL_CLASSES, DifferenceType, Dimension,
     DimensionType, DistributionForm, LateClass, MAX_CLASSES, MAX_DIMENSIONS, MAX_GROUP_DIMENSIONS,
-    MAX_GROUPS, MAX_METRIC_LIMIT, MAX_METRICS, METRICS, MIN_CLASSES, MetricFaultCode,
-    MetricStatistic,
+    MAX_GROUPS, MAX_METRIC_LIMIT, MAX_METRICS, MIN_CLASSES, MetricFaultCode, MetricStatistic,
+    measures,
 };
 
 use super::calls::{JSON, error_schema, operation, response};
@@ -23,7 +23,7 @@ fn text(note: &str) -> Value {
 }
 
 fn metric_keys() -> Vec<&'static str> {
-    METRICS.iter().map(|metric| metric.key).collect()
+    measures().map(|metric| metric.key).collect()
 }
 
 fn dimension_keys() -> Vec<&'static str> {
@@ -35,8 +35,8 @@ fn statistic_keys() -> Vec<&'static str> {
 }
 
 fn unit() -> Value {
-    json!({"type":"string","enum":["money","money_days","days","hours","percent","count","item_unit"],
-           "description":"money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, see details.unit of its member."})
+    json!({"type":"string","enum":["money","money_days","days","hours","percent","count","item_unit","jobs"],
+           "description":"money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, with an unknown symbol for historical quantities."})
 }
 
 fn difference_keys() -> Vec<&'static str> {
@@ -44,13 +44,13 @@ fn difference_keys() -> Vec<&'static str> {
 }
 
 fn total_statistic_keys() -> Vec<&'static str> {
-    let keys = METRICS.iter().flat_map(|metric| metric.total_statistics());
+    let keys = measures().flat_map(|metric| metric.total_statistics());
     let keys: BTreeSet<_> = keys.map(|row| row.key()).collect();
     keys.into_iter().collect()
 }
 
 fn unit_keys() -> Vec<String> {
-    let units = METRICS.iter().flat_map(|metric| metric.count_by());
+    let units = measures().flat_map(|metric| metric.count_by());
     let key = |unit: &&[Dimension]| {
         let keys: Vec<_> = unit.iter().map(|row| row.key()).collect();
         keys.join(",")
@@ -70,8 +70,10 @@ fn better() -> Value {
 }
 
 fn date_basis() -> Value {
-    nullable(json!({"type":"string","enum":["calendar_day","need_date"],
-           "description":"Meaning of day and week. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Null if the metric has neither."}))
+    nullable(
+        json!({"type":"string","enum":["calendar_day","need_date","shipment_date","completion_date"],
+           "description":"Meaning of day and week. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Null if the metric has neither."}),
+    )
 }
 
 fn value_type() -> Value {
@@ -99,6 +101,28 @@ fn schemas(schemas: &mut Value) {
         "available":{"type":["boolean","null"],"description":"Whether the run can answer the metric. Null without run."},
         "reason":{"type":["string","null"],"description":"What the run did not store. Present if at least one dimension is missing."}
     }));
+    let mut choice = schemas["SimulationMetric"]["properties"].clone();
+    choice["key"] = text("Unit key within this measure.");
+    let display = json!({
+        "unit_text":{"type":["string","null"]},
+        "digits":{"type":"integer","minimum":0},
+        "percent":{"type":"boolean"},
+        "aggregation":{"type":"string","enum":["sum","time_average","ratio","maximum","distinct","constant"]}
+    });
+    for (key, value) in display.as_object().into_iter().flatten() {
+        choice[key] = value.clone();
+    }
+    choice["filters"] = array(json!({"type":"string"}));
+    choice["numerator"] = text("Amount used for the value.");
+    choice["base"] = nullable(text("Divisor for a ratio."));
+    choice["requires_same_unit"] = json!({"type":"boolean"});
+    schemas["SimulationMetricUnit"] = complete(choice);
+    schemas["SimulationMetricUnit"]["properties"]["unavailable_dimensions"] =
+        json!({"type":"object","additionalProperties":{"type":"string"}});
+    let metric = &mut schemas["SimulationMetric"]["properties"];
+    metric["default_unit"] = text("Default unit key. Returned with units=true.");
+    metric["units"] = array(reference("SimulationMetricUnit"));
+    metric["filters"] = array(json!({"type":"string"}));
     let label = |key: Vec<&str>| {
         complete(json!({"key":{"type":"string","enum":key},"label":{"type":"string"}}))
     };
@@ -164,9 +188,8 @@ fn schemas(schemas: &mut Value) {
         (row.key().to_owned(), schema)
     });
     let by = object(Value::Object(by.into_iter().collect()), &[]);
-    let values = METRICS
-        .iter()
-        .map(|metric| (metric.key.to_owned(), reference("SimulationMetricValues")));
+    let values =
+        measures().map(|metric| (metric.key.to_owned(), reference("SimulationMetricValues")));
     let values = object(Value::Object(values.collect()), &[]);
     let part = |note: &str| {
         let note = format!("{note} Only with a base. Null if the base has no results.");
@@ -182,8 +205,13 @@ fn schemas(schemas: &mut Value) {
             "unit":unit(),
             "better":better(),
             "date_basis":date_basis(),
-            "difference_unit":nullable(json!({"type":"string","enum":["money","money_days","days","hours","percent_points","count","item_unit"],"description":"Unit of rows[].difference. From 80 to 90 percent are 10 points and not 10 percent. Null without a base."}))
+            "difference_unit":nullable(json!({"type":"string","enum":["money","money_days","days","hours","percent_points","count","item_unit","jobs"],"description":"Unit of rows[].difference. From 80 to 90 percent are 10 points and not 10 percent. Null without a base."}))
     }));
+    let head = &mut schemas["SimulationMetricHead"]["properties"];
+    head["unit_key"] = text("Selected unit key for an extended read.");
+    for (key, value) in display.as_object().into_iter().flatten() {
+        head[key] = value.clone();
+    }
     schemas["SimulationMetricBase"] = complete(json!({
         "policy":nullable(numbered.clone()),
         "condition":nullable(numbered),
@@ -368,7 +396,7 @@ fn list() -> Value {
         reference("SimulationMetricList"),
         &[400, 404, 500],
     );
-    get["parameters"] = json!([{"in":"query","name":"run","schema":{"type":"string","format":"uuid"},
+    get["parameters"] = json!([{"in":"query","name":"units","schema":{"type":"boolean","default":false},"description":"Include all measures and the choices for each unit."},{"in":"query","name":"run","schema":{"type":"string","format":"uuid"},
         "description":"ID of a simulation run. The list then has only what this run can answer. A run that is not completed has available false for every metric."}]);
     get["description"] = json!(format!(
         "A request for GET /api/simulation/{{id}}/metric is possible if it follows six rules. \
@@ -395,6 +423,7 @@ fn read() -> Value {
     };
     let mut parameters = vec![
         json!({"in":"path","name":"id","required":true,"schema":{"type":"string","format":"uuid"}}),
+        json!({"in":"query","name":"unit","style":"form","explode":false,"schema":array(json!({"type":"string","minLength":1})),"description":"One unit for all measures or one per measure in metric order. Use default for the usual unit."}),
         keys(
             "metric",
             true,
@@ -509,6 +538,12 @@ fn distribution() -> Value {
     let dimension = || json!({"type":"string","enum":dimension_keys()});
     let mut parameters = vec![
         json!({"in":"path","name":"id","required":true,"schema":{"type":"string","format":"uuid"}}),
+        one(
+            "unit",
+            false,
+            json!({"type":"string","minLength":1}),
+            "Unit key for the horizontal axis. See the list with units=true.",
+        ),
         one(
             "metric",
             true,

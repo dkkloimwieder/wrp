@@ -147,7 +147,9 @@ The repository separates planning, database access, and migrations.
   Before sorting ordinary metrics or choosing distribution limits, check source counts with the limits from `charts.rs`. Automatic limits include hidden cases and trials.
   Check a complete report against the metric limit of 500,000 trial rows before loading it.
   `standard_run_s` of an `OperationRun` is its run time before the random factor. Keep it equal to `run_s` without the event, because then the efficiency must be exactly 100.
-  `crates/wamn-sim/src/metric.rs` is the registry of the metrics. A new metric is one entry there. Do not add an endpoint for a chart. Rebuild `docs/openapi.json` after a change.
+  `crates/wamn-sim/src/metric.rs` keeps the original metric list. Add measures and unit choices in `metric/units.rs`. Both reads use the same choices.
+  Combine the stored amounts of each trial before division. Never use current catalog data to decide whether historical quantities can be added.
+  Keep the original responses byte for byte. Do not add an endpoint for a chart. Rebuild `docs/openapi.json` after a change.
   `crates/wamn-sim/src/metric/compare.rs` compares each metric with a base. If a missing group of a new metric means 0, add the metric to `Metric::is_sum`. A metric from `sim_result` is never a sum there.
   A new result that old runs do not have is an `Option` in `TrialValues` and a column that can be null. Never read it as 0.
 - After the counted days, a trial of the simulation works on in extra days until each due line is shipped. `Ledger::close` ends the books at the last counted day.

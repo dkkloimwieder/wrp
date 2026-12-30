@@ -1121,7 +1121,7 @@ Each metric has its dimensions, for example policy, trial, week and item. For ea
 A station of two work centers stops only once. So stop hours of several work centers, also those in open hours, have no sum, and a request must separate them.
 The costs of completed jobs are sums over the days, so a day without a completed job has zero. The stock value and these costs also have the dimension site.
 The load, the efficiency and the setup, run, planned run and stop hours have the dimensions day, week and work center. Without the work center in the request, they are those of all work centers together. The stop hours in open hours have no days in any run. A run from before `sim_center_daily` has only the load and the setup, run and stop hours of the complete run. A request by day is then an error with this reason.
-The quantity and the value of the stock of an item have the dimensions day, week, item and site. A request for them must name one item or separate the rows by item. A run from before `sim_item_daily` has them only for some items and by week. A request by day is then an error with this reason.
+The quantity and the value of the stock of an item have the dimensions day, week, item and site. The original read requires one item or separate rows by item. A run from before `sim_item_daily` has them only for some items and by week. A request by day is then an error with this reason.
 The costs of the supplied units of an item come from `sim_item_cost`, for all items and for the whole run. This table has only sums over all trials, so these metrics have only the mean. They leave out the difference of the parts, because it repeats those of lower levels. The differences of all items together are those of the jobs and of the received goods.
 Only by policy and trial, a value comes from `sim_result`, so it is equal to the report. With another dimension it comes from the tables for charts.
 The values of the vendors have only the dimensions policy, condition, trial and vendor. Percent and averages come from the sums of the purchases. Two vendors can share a sold item, so a request for the sold items must name one vendor or separate the rows by vendor. A run from before `sim_vendor_result` does not have these metrics.
@@ -1130,7 +1130,7 @@ A request that the stored values cannot answer is an error that names the possib
 With several conditions, a request must choose one of them or separate the rows by them.
 Each answer lists the selected policies and conditions without results. They have no rows. A missing row of a count means zero only for the others.
 
-Three metrics use the value of a sales line. This value is the quantity of the line times the estimated cost of one unit. The estimated cost comes from the start of the run and is equal in all policies.
+Three original metrics use the value of a sales line. This value is the quantity of the line times the estimated cost of one unit. The estimated cost comes from the start of the run and is equal in all policies.
 
 | Metric | Value of one trial |
 |---|---|
@@ -1140,6 +1140,31 @@ Three metrics use the value of a sales line. This value is the quantity of the l
 
 Example: three lines have the values 100, 100 and 800. Only the last one is late, by 5 days. The value on time is 20 percent, and the late value days are 4,000.
 A line without an estimated cost is not in these values, and the answer has the number of such lines. If no line of a group has an estimated cost, the value is unknown and not zero.
+
+#### Units from stored results
+
+The list with `units=true` gives the default first and the rules of each unit. A run limits the list to the dimensions it can answer.
+The read and the distribution accept `unit`. One unit can apply to several measures. A list follows the order of the measures.
+The original list and reads keep their original fields. An extended answer gives the unit key, text, display digits, percent flag and aggregation.
+For each trial, filter and group first. Divide the sums and round only the final value to six decimal places. A zero divisor gives null.
+A difference of percentages has percentage points.
+
+| Measure | Units and facts of one trial |
+|---|---|
+| `lines_due`, `lines_on_time`, `lines_late`, `lines_not_shipped`, `missed_lines` | Count lines or distinct orders in `sim_line_result`, sum quantity or value, or give each as a percent of all due in that group. A class uses all due classes as its base. An order counts once per group. Exclude missing estimates on both sides of a value share. |
+| `open_late_lines` | For the factory, divide overdue line seconds from `sim_daily` by cumulative due line seconds. Include first need dates before the selected days. |
+| `shipped_goods` | Sum `sim_site_daily.shipped_value` by shipment date and site. |
+| Sales delays | Use average, highest or total days. Count only shipped late lines for `average_days_late`. Include open ages for `average_days_late_all`. Include zeros for `days_past_need`. |
+| Usable stock | Divide unit seconds from `sim_item_daily` by elapsed seconds counted once per day. For value, multiply by each estimate first. For `stock_pct`, keep sites and filters in the base and drop item grouping. For finished, assembly and purchased shares use the daily values over total stock value. |
+| `items_without_stock` | Divide empty seconds by all selected item and site seconds for `empty_pct`. For `items`, count each item with empty time once across sites. Old weekly rows cover only some items. |
+| Work in progress, transit and processing | For `inventory_pct`, divide value seconds by those of usable stock plus work in progress, transit and processing. |
+| `open_hours`, setup, production, planned run and stops | Sum seconds from `sim_center_daily` and divide by 3,600. For `open_pct`, divide by open seconds instead. Factory stops count a shared station once. Load hours add setup and production. Lost hours subtract planned production from actual production. |
+| `free_hours`, `waiting_hours` | Use gaps and waits in `sim_center_week`. Divide by open station time for percent free or for the average queue in jobs. Weekly stops during open time need a single center or separate rows per center. |
+| `vendor_deliveries`, `vendor_late`, vendor performance | Use `sim_vendor_result`. Late deliveries are deliveries due less those on time. Give both outcomes as counts or percentages. Sum late days or divide by the late count. Divide the price difference by purchase value less the difference for `cheapest_pct`. |
+| Job costs, differences, losses and scrap | Divide by estimated good output for `estimate_pct`. Use `sim_result` for totals and `sim_site_daily` for dated output, job cost, difference and scrap difference. The source difference on received goods has no saved receipt estimate. |
+
+The stored rows have no historical base units. A quantity or quantity share needs one item per group and one per distribution axis.
+The unit text is null. A live catalog edit cannot make two historical quantities compatible.
 
 Two statistics exist only for the total of a policy in a condition:
 
