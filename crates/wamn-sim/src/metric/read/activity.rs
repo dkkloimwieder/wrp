@@ -488,6 +488,15 @@ impl Plan {
         if metric.key == "reduced_orders" {
             sql.push(" AND order_type <> 'buy'");
         }
+        // The plan for automatic limits includes all trials. The answer only uses selected trials.
+        if !metric.order_activity() {
+            let trials: Vec<_> = self
+                .trials
+                .iter()
+                .map(|t| i64::try_from(t + 1).unwrap_or_default())
+                .collect();
+            sql.push(" AND trial=ANY(").push_bind(trials).push(")");
+        }
         if metric.received() {
             sql.push(" AND order_type <> 'make'");
         }

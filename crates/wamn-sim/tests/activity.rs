@@ -508,3 +508,35 @@ async fn supply_prices_and_plan_shares(pool: PgPool) -> TestResult {
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn hidden_supplies(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut r = settings(10, &["one", "two"]);
+    r.trials = 2;
+    let run = wamn_sim::start_run(&pool, r.into()).await?;
+    let id = run.run_id();
+    run.complete(|_| {}).await?;
+    sqlx::raw_sql("ALTER TABLE sim_item_supply_day DISABLE TRIGGER USER;
+        DELETE FROM sim_item_supply_day;
+        INSERT INTO sim_item_supply_day SELECT sim_run_id,policy_number,condition_number,item_id,site_location_id,first_day,'buy',2,2,5,0,10
+        FROM sim_item_daily WHERE item_id=(SELECT min(item_id::text)::uuid FROM sim_item_daily)").execute(&pool).await?;
+    let mut d = DistributionRequest {
+        metric: "item_supply_cost".into(),
+        unit: Some("value".into()),
+        count_by: vec!["policy".into()],
+        by: vec!["item".into()],
+        ..Default::default()
+    };
+    for fixed in [true, false] {
+        d.limits = fixed
+            .then(|| wamn_sim::metric::ClassLimits::new(vec![1.into()], true, true))
+            .flatten();
+        d.filters.trial = Some([2].into());
+        assert_eq!(read_distribution(&pool, id, &d).await?.rows.len(), 1);
+        d.filters.trial = Some([1].into());
+        assert!(read_distribution(&pool, id, &d).await?.rows.is_empty());
+    }
+    Ok(())
+}
