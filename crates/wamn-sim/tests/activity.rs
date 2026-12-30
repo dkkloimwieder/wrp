@@ -540,3 +540,26 @@ async fn hidden_supplies(pool: PgPool) -> TestResult {
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn zero_plan_unit(pool: PgPool) -> TestResult {
+    let id = two_policies(&pool).await?;
+    sqlx::raw_sql("ALTER TABLE sim_plan_change DISABLE TRIGGER USER;
+        UPDATE sim_plan_change SET changed_qty=array_fill(0,ARRAY[10]),planned_qty=array_fill(0,ARRAY[10]);").execute(&pool).await?;
+    let (item, unit): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT item_id,base_unit_id FROM sim_item_fact WHERE item_type IS NOT NULL LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let mut q = request("plan_changes", "quantity", "item,day,trial");
+    q.filters
+        .ids
+        .insert(wamn_sim::metric::Dimension::Item, [item].into());
+    let a = json!(read_metrics(&pool, id, &q).await?);
+    assert_eq!(a["total"], 10);
+    for row in a["rows"].as_array().ok_or("rows")? {
+        assert_eq!(row["values"]["plan_changes"]["value"], "0");
+        assert_eq!(row["base_unit"]["id"], unit.to_string());
+    }
+    Ok(())
+}

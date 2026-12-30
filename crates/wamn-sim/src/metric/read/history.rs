@@ -59,14 +59,16 @@ fn key(q: &Query, m: &Metric, mut group: Group) -> Group {
     if q.count_by.is_some() {
         return Group::default();
     }
+    // Dense stock and plan rows cover the same items in every trial and day.
+    let dense = m.stock() || m.key == "plan_changes";
     for (d, v) in q.by.iter().zip(&mut group) {
         let ignore = match d {
             Dimension::Policy => q.base.is_some_and(|b| b.policy.is_some()),
             Dimension::Condition => q.base.is_some_and(|b| b.condition.is_some()),
             Dimension::Trial | Dimension::LateClass => {
-                m.stock() || m.choice == Some("quantity_pct") && !m.release_metric()
+                dense || m.choice == Some("quantity_pct") && !m.release_metric()
             }
-            Dimension::Day | Dimension::Week | Dimension::Month => m.stock(),
+            Dimension::Day | Dimension::Week | Dimension::Month => dense,
             _ => false,
         };
         if ignore {
@@ -308,7 +310,7 @@ pub(super) async fn read(
         }
         let mut invalid = BTreeMap::new();
         for &case in cases {
-            if matches!(place, Place::Plans | Place::Supplies) {
+            if *place == Place::Supplies {
                 let rows = activity::items(db, run.id, case, &q.filters, *place).await?;
                 rows.visit(plan, &trials, |key, day, trial, _| {
                     let mut g = key.group(plan, &h, case, day);
@@ -400,7 +402,9 @@ pub(super) async fn read(
                     }
                 }
             } else {
-                let (table, date) = if *place == Place::ItemWeeks {
+                let (table, date) = if *place == Place::Plans {
+                    ("sim_plan_change", None)
+                } else if *place == Place::ItemWeeks {
                     ("sim_item_stock", Some("week"))
                 } else {
                     ("sim_item_daily", None)

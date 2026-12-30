@@ -725,7 +725,7 @@ impl Amounts {
     }
 }
 impl Items {
-    // The unit check and the sums must see the same trials and local dates.
+    // Sparse supply unit checks follow these events. Dense plan units cover zero days too.
     pub(super) fn visit(
         self,
         plan: &Plan,
