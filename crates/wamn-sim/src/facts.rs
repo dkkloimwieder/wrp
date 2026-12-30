@@ -10,6 +10,7 @@ use sqlx::{PgConnection, QueryBuilder};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+pub(crate) const RELEASES: &str = "This run did not save sales releases. Overdue quantity, value, orders and their percentages, shipped quantity and lines, and sales breakdowns of overdue lines and shipped value are unavailable.";
 pub(crate) const ITEMS: &str = "This run did not save item types and base units. Stock by item type, days of supply and quantities across items are unavailable.";
 pub(crate) const RATES: &str = "This run did not save hourly rates. Costs of open, setup, run, standard, stop, free, waiting and loaded hours and lost cost are unavailable.";
 pub(crate) const DEMAND: &str =
@@ -224,6 +225,10 @@ impl Facts {
         }
         let (p, c) = (i64::from(p), i64::from(c));
         let mut keys = Vec::new();
+        if let Some(rows) = recorded.sales_releases {
+            write_releases(db, id, p, c, rows).await?;
+            keys.push("sales_releases");
+        }
         if let Some(rows) = recorded.shared_stops {
             let trials = rows.first().map_or(1, |r| r.2.len().max(1));
             for batch in rows.chunks((100_000 / trials).clamp(1, 1000)) {
@@ -253,4 +258,62 @@ impl Facts {
             .await?;
         Ok(())
     }
+}
+
+async fn write_releases(
+    db: &mut PgConnection,
+    id: Uuid,
+    p: i64,
+    c: i64,
+    rows: sim_core::recording::Releases,
+) -> Result<(), Error> {
+    let mut owners = rows.owners.into_iter().peekable();
+    while owners.peek().is_some() {
+        QueryBuilder::new("INSERT INTO sim_sales_release_owner ")
+            .push_values(owners.by_ref().take(1000), |mut b, (line, o)| {
+                b.push_bind(id).push_bind(p).push_bind(c);
+                for key in [line, o.order, o.customer, o.item, o.site] {
+                    b.push_bind(key.0).push_unseparated("::text::uuid");
+                }
+                b.push_bind(o.cost);
+            })
+            .build()
+            .execute(&mut *db)
+            .await?;
+    }
+    let trials = rows
+        .rows
+        .values()
+        .next()
+        .map_or(1, |r| r.shipment_days.len());
+    let mut releases = rows.rows.into_iter().peekable();
+    let mut previous = None;
+    let mut number = 0;
+    while releases.peek().is_some() {
+        QueryBuilder::new("INSERT INTO sim_sales_release ")
+            .push_values(
+                releases.by_ref().take((100_000 / trials).clamp(1, 1000)),
+                |mut b, ((line, _), r)| {
+                    if previous.as_ref() != Some(&line) {
+                        number = 0;
+                    }
+                    number += 1;
+                    b.push_bind(id)
+                        .push_bind(p)
+                        .push_bind(c)
+                        .push_bind(line.0.clone())
+                        .push_unseparated("::text::uuid")
+                        .push_bind(number)
+                        .push_bind(r.need_date)
+                        .push_bind(r.quantity)
+                        .push_bind(r.shipment_days)
+                        .push_bind(r.overdue_until_days);
+                    previous = Some(line);
+                },
+            )
+            .build()
+            .execute(&mut *db)
+            .await?;
+    }
+    Ok(())
 }

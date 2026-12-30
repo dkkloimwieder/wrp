@@ -120,6 +120,7 @@ async fn write_cases(
     let mut warnings = Warnings::new();
     let mut first = None;
     let mut missing = 0;
+    let mut missing_releases = 0;
     for (result, recorded) in receive {
         if progress.is_stopped() {
             break;
@@ -149,6 +150,9 @@ async fn write_cases(
         }
         let rows = store::documents_of(id, &result, &messages, Vec::new())?;
         rows.insert(&mut tx).await?;
+        if case.outcome.is_ok() && recorded.sales_releases.is_none() {
+            missing_releases += 1;
+        }
         if case.outcome.is_ok() && recorded.shared_stops.is_none() {
             missing += 1;
         }
@@ -156,6 +160,14 @@ async fn write_cases(
         tx.commit().await?;
         let open = case_warnings(&result.cases, data.settings.conditions.len() > 1);
         warnings.insert(case.case, (result.warnings, open));
+    }
+    if missing_releases > 0
+        && let Some((early, _)) = warnings.values_mut().next()
+    {
+        early.push(crate::facts::warning(
+            crate::facts::RELEASES,
+            missing_releases,
+        ));
     }
     if missing > 0
         && let Some((early, _)) = warnings.values_mut().next()

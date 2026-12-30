@@ -233,6 +233,9 @@ pub struct Ledger<'a> {
 }
 
 impl<'a> Ledger<'a> {
+    pub(crate) fn open_at_end(&self) -> &BTreeSet<usize> {
+        &self.open_sales
+    }
     /// Opens the books at time zero, with the stock at standard cost.
     ///
     /// # Errors

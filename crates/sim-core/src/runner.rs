@@ -246,6 +246,7 @@ struct Results {
     waiting: BTreeMap<usize, (ItemSums, TrialCheck)>,
     // Has a place for each trial from the start.
     charts: Charts,
+    releases: Option<crate::recording::Releases>,
     late: LateSums,
     checks: CheckSums,
     // Number of trials with an early end, and the earliest one.
@@ -436,6 +437,8 @@ impl Run<'_> {
                     let mut state = lock(&self.cases[index].state);
                     if !state.started {
                         state.results.charts = self.charts.case_rows(index, self.data, start)?;
+                        state.results.releases =
+                            Some(crate::recording::Releases::new(self.allowances.releases));
                         state.started = true;
                     }
                 }
@@ -605,6 +608,7 @@ impl Run<'_> {
                 let mut charts = state.results.charts;
                 (charts.late_reasons, charts.late_lines) = state.results.late.rows(case);
                 let checks = state.results.checks;
+                facts.sales_releases = state.results.releases;
                 facts.record(&checks, self.allowances);
                 (charts.item_checks, charts.center_weeks) =
                     checks.rows(self.data, case, self.trials)?;
@@ -775,6 +779,25 @@ fn run_trial(
     )?;
     if let Some(end) = &ended.ended_early {
         ledger.end_early(end.date);
+    }
+    {
+        let mut state = lock(&watch.run.cases[watch.index].state);
+        let results = &mut state.results;
+        if let Some(rows) = &mut results.releases
+            && rows
+                .add(
+                    data,
+                    basis,
+                    &factory.clock,
+                    ended.world.sales(),
+                    ledger.open_at_end(),
+                    watch.trial,
+                    &results.charts.lines,
+                )
+                .is_none()
+        {
+            results.releases = None;
+        }
     }
     let result = ledger.finish(&ended.world, &factory.clock)?;
     let charts = &result.charts;
