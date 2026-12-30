@@ -1338,7 +1338,20 @@ Use at most six dimensions in `by` and seven in all. Keep the counted dimensions
 Count policies within one condition and conditions within one policy. A counted dimension cannot be a fixed base.
 
 The extended list includes `shipped_goods`, `items_without_stock`, `open_hours`, `free_hours`, `waiting_hours`, `vendor_deliveries` and `vendor_late`.
-Free and waiting hours use whole recorded weeks. The average queue is waiting hours per open station hour.
+Use `day`, `week` or `month` for free hours, waiting hours and stops in open hours.
+Choose `hours`, `open_pct` or `cost`. For waiting hours, `average_queue` divides the sum of waits by open station hours.
+An older run can still show whole recorded weeks.
+
+For purchases, use the order date for orders and the arrival date for value and price difference.
+Use the first promised receipt date for deliveries, on time and late counts, shares and delays.
+For example, `metric=vendor_average_days_late&unit=highest_days&by=policy,vendor,month` gives the longest delay.
+A missing delivery counts until the first day after the counted days. Without late deliveries the maximum is null.
+Vendor stock and sold items have no dates.
+
+Use `site` and any calendar period for the five job cost differences, `scrapped_value` and `loss_value`.
+Choose `value` or `estimate_pct`. Divide by the estimated good output of the same group.
+Count lost parts and work when the operation ends, even on an open job. Count a job without good output when it ends.
+Undated factory totals keep the stored rounding. A sum of rounded daily values can differ slightly.
 An order with two late lines counts once in the same group. A missing class has a zero share if that side has a positive base. A percentage with a zero base is null.
 The response gives the selected `unit_key`, `unit_text`, `digits`, `percent` and `aggregation`. Display digits do not round the answer.
 
@@ -1382,7 +1395,7 @@ Check the unit list for unavailable recordings and the cases they affect.
 - `distance_to_best` is the distance of the mean to the best mean of the selected policies in the same condition. `best` in the answer has the best policy of each condition and the largest distance of each policy. If a policy has no mean in one condition, its largest distance is null. For the three metrics of the days late (`average_days_late`, `max_days_late` and `average_days_late_all`), the distance counts a trial with all lines on time as 0 days. So a policy that is always on time is the best one, but its `mean` stays null.
 - These three statistics need rows only by `policy` and `condition`. In a ranking of many items, some differences look real by chance.
 - `value_on_time_pct`, `late_value_days` and `not_shipped_value` use the value of each sales line: its quantity at estimated cost. `late_value_days` is the value times the days late. For a line that did not ship, this is a minimum, so show `not_shipped_value` next to it. A line without an estimated cost is not in these values, and `without_cost` has the number of such lines.
-- For sales lines, day, week and month follow the need date. For all other metrics they are calendar days. `date_basis` names the meaning.
+- Use `date_basis` to find which local date each metric uses.
 - The stock value and the costs of completed jobs can also have the dimension `site`. A job counts completely on the day of its end.
 - Two work centers can share a station, so `stop_hours` and `stop_open_hours` of several work centers have no sum. Then `work_center` must be in `by`. The list names such dimensions in `single_value`.
 - Before sorting ordinary metric pages without a base, the service counts the selected source values in each table. The limits are 400,000 for days, 300,000 for site days, 4,000,000 for sales lines and 40,000,000 for vendors, work centers without dates, item costs and old weekly stock. Count each selected trial, except that item costs already combine all trials. Daily item and work center pages keep the row limit below.
@@ -1403,7 +1416,7 @@ Check the unit list for unavailable recordings and the cases they affect.
 - The old setting `stock_items` has no effect. A start still accepts it.
 - `item_supply_cost`, `item_supply_standard_cost` and `item_supply_cost_difference` have the mean cost of every item for the whole run. A base needs `difference=of_statistics` for them.
 - You can delete sales orders after a run. The run keeps their numbers. Only a run from before migration 0026 shows the ID, if its order was already deleted at the migration.
-- `stop_hours` counts the elapsed time of the repairs. `stop_open_hours` has only the part in the open hours of the stations. It answers by policy, condition, trial and `work_center`, not by day. A run from before migration 0029 has no value for it.
+- `stop_hours` counts the elapsed time of the repairs. `stop_open_hours` has only the part in the open hours of the stations. Daily station details also support calendar periods. A run from before migration 0029 has no value for it.
 - `average_days_late` leaves out the lines that did not ship. To compare policies, use `average_days_late_all`. It counts them with their age at the end of the run.
 - `metric/distribution` answers how often a value is high or low, for example on how many days the stock was above a limit. `count_by` is the counted unit, for example `day`, `line` or `trial`. The list has the possible units of each metric.
 - Each trial has the percent of its units in each class. Then come the mean, p10 and p90 of these percents over the trials. For a time average, each counted period has the weight of its elapsed seconds. For sums, `left_out_weeks` and `left_out_months` count incomplete periods left out of the distribution. Only extended answers have `left_out_months`.
@@ -1522,6 +1535,8 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0035](migrations/0035_scheduled_means_firm.sql) adds MRP dates, the firm window, tolerance, capacity periods and the grouping anchor.
 - [0037](migrations/0037_simulation_cases.sql) removes the results of failed and canceled simulations.
 - [0038](migrations/0038_simulation_metric_facts.sql) saves historical units, types, demand, rates, shared stops and recording keys.
+- [0040](migrations/0040_simulation_center_details.sql) saves daily gaps, waits and stops in open time.
+- [0041](migrations/0041_simulation_purchase_cost_days.sql) saves daily purchases, job differences and losses.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

@@ -256,6 +256,14 @@ The repository separates planning, database access, and migrations.
   Round shipped value once per site and day before adding periods. Count hidden cases in the distribution limit for every release unit.
   In `metric/read/releases.rs`, use start and end events for overdue balances. Keep earlier due releases in the base after a date filter.
 
+- `migrations/0040_simulation_center_details.sql` records `center_details` in `sim_center_detail`.
+  Use the same order as `sim_center_daily`. Count open stops once per station for the factory.
+  Use the original weeks for older runs. Never split a week across months.
+- `migrations/0041_simulation_purchase_cost_days.sql` records `purchase_days` in `sim_purchase_day`.
+  Count orders on issue, performance on first receipt and money on arrival.
+  Keep `job_reasons` and `scrap_days` independent in `sim_site_cost_day`. Test each key before reading its arrays.
+  Use operation end for lost units and job completion for loss value. Keep the original undated totals.
+
 ### Scheduling milestone 3
 
 `wamn-sched run` publishes a finite schedule without changing work orders or their operations.

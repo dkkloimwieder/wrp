@@ -78,8 +78,8 @@ fn better() -> Value {
 
 fn date_basis() -> Value {
     nullable(
-        json!({"type":"string","enum":["calendar_day","need_date","shipment_date","completion_date"],
-           "description":"Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Null if the metric has neither."}),
+        json!({"type":"string","enum":["calendar_day","need_date","shipment_date","completion_date","order_date","receipt_date","arrival_date","loss_date"],
+           "description":"Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Jobs use completion_date and scrapped value uses loss_date. Null means no date."}),
     )
 }
 
@@ -279,7 +279,7 @@ fn schemas(schemas: &mut Value) {
     distribution_schemas(schemas, &base, &without_cost, &by);
     schemas["SimulationMetricAnswer"] = object(
         json!({
-            "metrics":with_note(array(reference("SimulationMetricHead")), "The requested metrics in their order. One answer can mix both meanings of day, week and month."),
+            "metrics":with_note(array(reference("SimulationMetricHead")), "The requested metrics in their order. One answer can mix several date bases."),
             "statistics":with_note(array(json!({"type":"string"})), "Names of the values in each row. With trial in by, only value."),
             "dimensions":with_note(array(reference("SimulationMetricDimension")), "The dimensions of by in their order."),
             "filters":with_note(array(reference("SimulationMetricDimension")), "Each other dimension with a filter, for a title."),
@@ -488,6 +488,7 @@ fn read() -> Value {
          It never calculates a statistic from another statistic. Only distance_to_best compares the means of the policies. The best value of each trial contains luck, so the distance does not use it. \
          With sales releases, open_late_lines supports lines, quantity, value, orders and each with _pct. Weight daily balances and cumulative due amounts by elapsed seconds before division. Each counted period has one vote in a lines_pct distribution. The measure shipped_goods uses value, quantity or distinct lines by shipment day. Round each site and day subtotal of shipped value to six places before adding them. Both support customer, item, site, order, line and all calendar periods. \
          Stock supports value, quantity, stock_pct and days_of_supply with any grouping by item, site and item_type. Coverage uses demand from all pools including warm-up. Mixed units use estimated values for coverage. Quantities need one saved base unit per group and one per distribution axis. Time cost uses the saved labor and overhead rates. \
+         Daily station records give free hours, waiting hours and stops in open hours as hours, open_pct or cost. For waiting hours use average_queue for waits per open station hour. Older records keep weeks. For vendor_average_days_late, highest_days includes missing deliveries through the first day after close. All five job cost differences, scrapped value and loss value support site and calendar periods. \
          Extended reads use calendar months in the planning timezone. Filters select dates before grouping. Week and month together give the exact intersection. A weekly total cannot give a month. A monthly sum includes zero for a period without events. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. \
          With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. \
          With base_policy or base_condition, each row also has the values of its base and the differences. \
