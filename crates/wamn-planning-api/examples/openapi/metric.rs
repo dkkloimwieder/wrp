@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use wamn_sim::metric::{
     DEFAULT_CLASSES, DEFAULT_METRIC_LIMIT, DEFAULT_TRIAL_CLASSES, DifferenceType, Dimension,
     DimensionType, DistributionForm, LateClass, MAX_CLASSES, MAX_DIMENSIONS, MAX_GROUP_DIMENSIONS,
-    MAX_GROUPS, MAX_METRIC_LIMIT, MAX_METRICS, METRICS, MIN_CLASSES, MetricFaultCode,
-    MetricStatistic,
+    MAX_GROUPS, MAX_METRIC_LIMIT, MAX_METRICS, MIN_CLASSES, MetricFaultCode, MetricStatistic,
+    measures,
 };
 
 use super::calls::{JSON, error_schema, operation, response};
@@ -23,11 +23,15 @@ fn text(note: &str) -> Value {
 }
 
 fn metric_keys() -> Vec<&'static str> {
-    METRICS.iter().map(|metric| metric.key).collect()
+    measures().map(|metric| metric.key).collect()
 }
 
 fn dimension_keys() -> Vec<&'static str> {
-    Dimension::ALL.map(Dimension::key).to_vec()
+    Dimension::ALL
+        .into_iter()
+        .filter(|d| *d != Dimension::BaseUnit)
+        .map(Dimension::key)
+        .collect()
 }
 
 fn statistic_keys() -> Vec<&'static str> {
@@ -35,8 +39,8 @@ fn statistic_keys() -> Vec<&'static str> {
 }
 
 fn unit() -> Value {
-    json!({"type":"string","enum":["money","money_days","days","hours","percent","count","item_unit"],
-           "description":"money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, see details.unit of its member."})
+    json!({"type":"string","enum":["money","money_per_unit","money_days","days","hours","percent","count","item_unit","jobs"],
+           "description":"money is the one currency of the catalog. money_per_unit is catalog currency per base unit. money_days is money times calendar days. item_unit is the base unit of the item, with the symbol saved by the run when available."})
 }
 
 fn difference_keys() -> Vec<&'static str> {
@@ -44,18 +48,21 @@ fn difference_keys() -> Vec<&'static str> {
 }
 
 fn total_statistic_keys() -> Vec<&'static str> {
-    let keys = METRICS.iter().flat_map(|metric| metric.total_statistics());
+    let keys = measures().flat_map(|metric| metric.total_statistics());
     let keys: BTreeSet<_> = keys.map(|row| row.key()).collect();
     keys.into_iter().collect()
 }
 
 fn unit_keys() -> Vec<String> {
-    let units = METRICS.iter().flat_map(|metric| metric.count_by());
-    let key = |unit: &&[Dimension]| {
+    let units = measures().flat_map(|metric| metric.count_by());
+    let key = |unit: &[Dimension]| {
         let keys: Vec<_> = unit.iter().map(|row| row.key()).collect();
         keys.join(",")
     };
-    let keys: BTreeSet<_> = units.map(key).collect();
+    let keys: BTreeSet<_> = units
+        .map(key)
+        .chain([Dimension::ItemType.key().to_owned()])
+        .collect();
     keys.into_iter().collect()
 }
 
@@ -70,8 +77,10 @@ fn better() -> Value {
 }
 
 fn date_basis() -> Value {
-    nullable(json!({"type":"string","enum":["calendar_day","need_date"],
-           "description":"Meaning of day and week. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Null if the metric has neither."}))
+    nullable(
+        json!({"type":"string","enum":["calendar_day","need_date","shipment_date","completion_date","order_date","receipt_date","arrival_date","loss_date","plan_date","supply_date"],
+           "description":"Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Orders use order_date for placement. Setup uses the calendar day of operation start. Reduced orders use the calendar day of the first reduction. Jobs use completion_date and scrapped value uses loss_date. plan_date is the date of the new plan. supply_date is the completion date of a job or the arrival date of a purchase or transfer. Null means no date."}),
+    )
 }
 
 fn value_type() -> Value {
@@ -99,10 +108,38 @@ fn schemas(schemas: &mut Value) {
         "available":{"type":["boolean","null"],"description":"Whether the run can answer the metric. Null without run."},
         "reason":{"type":["string","null"],"description":"What the run did not store. Present if at least one dimension is missing."}
     }));
+    let mut choice = schemas["SimulationMetric"]["properties"].clone();
+    choice["key"] = text("Unit key within this measure.");
+    let display = json!({
+        "unit_text":{"type":["string","null"]},
+        "digits":{"type":"integer","minimum":0},
+        "percent":{"type":"boolean"},
+        "aggregation":{"type":"string","enum":["sum","time_average","ratio","maximum","distinct","constant"]}
+    });
+    for (key, value) in display.as_object().into_iter().flatten() {
+        choice[key] = value.clone();
+    }
+    choice["filters"] = array(json!({"type":"string"}));
+    choice["numerator"] = text("Amount used for the value.");
+    choice["base"] = nullable(text("Divisor for a ratio."));
+    choice["requires_same_unit"] = json!({"type":"boolean"});
+    schemas["SimulationMetricUnit"] = complete(choice);
+    schemas["SimulationMetricUnit"]["properties"]["unavailable_cases"] = array(complete(json!({
+        "policy":{"type":"integer","minimum":1},"condition":{"type":"integer","minimum":1},"reason":{"type":"string"}
+    })));
+    schemas["SimulationBaseUnit"] = complete(
+        json!({"id":{"type":"string","format":"uuid"},"code":{"type":"string"},"symbol":{"type":["string","null"]}}),
+    );
+    schemas["SimulationMetricUnit"]["properties"]["unavailable_dimensions"] =
+        json!({"type":"object","additionalProperties":{"type":"string"}});
+    let metric = &mut schemas["SimulationMetric"]["properties"];
+    metric["default_unit"] = text("Default unit key. Returned with units=true.");
+    metric["units"] = array(reference("SimulationMetricUnit"));
+    metric["filters"] = array(json!({"type":"string"}));
     let label = |key: Vec<&str>| {
         complete(json!({"key":{"type":"string","enum":key},"label":{"type":"string"}}))
     };
-    let mut dimension = label(dimension_keys());
+    let mut dimension = label(Dimension::ALL.map(Dimension::key).to_vec());
     dimension["properties"]["type"] = value_type();
     dimension["properties"]["filters"] =
         with_note(array(json!({"type":"string"})), "Names of the parameters.");
@@ -117,17 +154,21 @@ fn schemas(schemas: &mut Value) {
         "max_dimensions":{"type":"integer"}
     }));
 
-    let member = complete(json!({
-        "value":{"type":["integer","string"],"description":"The value in the rows."},
-        "label":text("Number or name to show. A deleted record has its ID."),
-        "name":{"type":["string","null"],"description":"Name of the record, if it has one apart from its number."},
-        "details":{"type":["object","null"],"additionalProperties":true,"description":"More facts. A policy and a condition have their settings with the names and types of the start request, but without name. An item has unit, and a work center has site. A sales line has order, item, item_name, site, customer, customer_name, need_date, quantity and unit. Its quantity is null if the shown conditions have different quantities."}
-    }));
+    let member = object(
+        json!({
+            "partial":{"type":"boolean","description":"True if the selected dates leave out days of this calendar period."},
+            "value":{"type":["integer","string"],"description":"The value in the rows."},
+            "label":text("Number or name to show. A deleted record has its ID."),
+            "name":{"type":["string","null"],"description":"Name of the record, if it has one apart from its number."},
+            "details":{"type":["object","null"],"additionalProperties":true,"description":"More facts. A policy and a condition have their settings with the names and types of the start request, but without name. An item has unit, and a work center has site. A sales line has order, item, item_name, site, customer, customer_name, need_date, quantity and unit. Its quantity is null if the shown conditions have different quantities. Extended reads leave the unit of an item or line null when the historical symbol is unknown."}
+        }),
+        &["value", "label", "name", "details"],
+    );
     schemas["SimulationMetricDimension"] = complete(json!({
-        "key":{"type":"string","enum":dimension_keys()},
+        "key":{"type":"string","enum":Dimension::ALL.map(Dimension::key)},
         "label":{"type":"string"},
         "type":value_type(),
-        "members":{"type":["array","null"],"items":member,"description":"The text of each value on this page. Null for day, week and trial, because the value is the text. late_class always has all classes from early to late."}
+        "members":{"type":["array","null"],"items":member,"description":"The text of each value on this page. Extended date members include partial. Trial and original date dimensions have null members. late_class always has all classes from early to late."}
     }));
     let number = |note: &str| json!({"type":["string","null"],"description":note});
     schemas["SimulationMetricValues"] = with_note(
@@ -152,21 +193,29 @@ fn schemas(schemas: &mut Value) {
         ),
         "The requested statistics. Numbers are decimal strings, also counts of records. Only trials with a value count. If no trial has one, the numbers are null.",
     );
-    let by = Dimension::ALL.map(|row| {
-        let schema = match row.value_type() {
-            DimensionType::Number => json!({"type":"integer","minimum":1}),
-            DimensionType::Date => json!({"type":"string","format":"date"}),
-            DimensionType::Id => json!({"type":"string","format":"uuid"}),
-            DimensionType::Class => {
-                json!({"type":"string","enum":LateClass::ALL.map(LateClass::key)})
-            }
-        };
-        (row.key().to_owned(), schema)
-    });
-    let by = object(Value::Object(by.into_iter().collect()), &[]);
-    let values = METRICS
-        .iter()
-        .map(|metric| (metric.key.to_owned(), reference("SimulationMetricValues")));
+    let by = Dimension::ALL
+        .into_iter()
+        .filter(|d| *d != Dimension::BaseUnit)
+        .map(|row| {
+            let schema = match row.value_type() {
+                DimensionType::Number => json!({"type":"integer","minimum":1}),
+                DimensionType::Date => json!({"type":"string","format":"date"}),
+                DimensionType::Id => json!({"type":"string","format":"uuid"}),
+                DimensionType::Class if !row.activity_classes().is_empty() => {
+                    json!({"type":"string","enum":row.activity_classes()})
+                }
+                DimensionType::Class if row == Dimension::ItemType => {
+                    json!({"type":"string","enum":["finished","assembly","purchased"]})
+                }
+                DimensionType::Class => {
+                    json!({"type":"string","enum":LateClass::ALL.map(LateClass::key)})
+                }
+            };
+            (row.key().to_owned(), schema)
+        });
+    let by = object(Value::Object(by.collect()), &[]);
+    let values =
+        measures().map(|metric| (metric.key.to_owned(), reference("SimulationMetricValues")));
     let values = object(Value::Object(values.collect()), &[]);
     let part = |note: &str| {
         let note = format!("{note} Only with a base. Null if the base has no results.");
@@ -182,8 +231,13 @@ fn schemas(schemas: &mut Value) {
             "unit":unit(),
             "better":better(),
             "date_basis":date_basis(),
-            "difference_unit":nullable(json!({"type":"string","enum":["money","money_days","days","hours","percent_points","count","item_unit"],"description":"Unit of rows[].difference. From 80 to 90 percent are 10 points and not 10 percent. Null without a base."}))
+            "difference_unit":nullable(json!({"type":"string","enum":["money","money_per_unit","money_days","days","hours","percent_points","count","item_unit","jobs"],"description":"Unit of rows[].difference. From 80 to 90 percent are 10 points and not 10 percent. Null without a base."}))
     }));
+    let head = &mut schemas["SimulationMetricHead"]["properties"];
+    head["unit_key"] = text("Selected unit key for an extended read.");
+    for (key, value) in display.as_object().into_iter().flatten() {
+        head[key] = value.clone();
+    }
     schemas["SimulationMetricBase"] = complete(json!({
         "policy":nullable(numbered.clone()),
         "condition":nullable(numbered),
@@ -228,7 +282,7 @@ fn schemas(schemas: &mut Value) {
     distribution_schemas(schemas, &base, &without_cost, &by);
     schemas["SimulationMetricAnswer"] = object(
         json!({
-            "metrics":with_note(array(reference("SimulationMetricHead")), "The requested metrics in their order. One answer can mix both meanings of day and week."),
+            "metrics":with_note(array(reference("SimulationMetricHead")), "The requested metrics in their order. One answer can mix several date bases."),
             "statistics":with_note(array(json!({"type":"string"})), "Names of the values in each row. With trial in by, only value."),
             "dimensions":with_note(array(reference("SimulationMetricDimension")), "The dimensions of by in their order."),
             "filters":with_note(array(reference("SimulationMetricDimension")), "Each other dimension with a filter, for a title."),
@@ -236,6 +290,9 @@ fn schemas(schemas: &mut Value) {
             "failed":with_note(array(reference("SimulationMetricFailedCase")), "The selected policies and conditions without results, and bases without results. The selected ones have no rows. A missing row of a count means 0 only for the others."),
             "rows":array(object(json!({
                 "by":by,
+                "base_unit":reference("SimulationBaseUnit"),
+                "coverage_basis":{"type":"object","description":"Basis of days of supply by measure. Value uses estimated costs on both sides.","additionalProperties":{"type":"string","enum":["quantity","value"]}},
+                "base_units":{"type":"object","additionalProperties":reference("SimulationBaseUnit")},
                 "values":values.clone(),
                 "base":part("The same values of the base."),
                 "difference":part("The shown values minus those of the base. If better is lower, a value below zero is good. count is the number of trials with a difference, and only with by_trial."),
@@ -312,6 +369,7 @@ fn distribution_schemas(schemas: &mut Value, base: &Value, without_cost: &Value,
             "by":by,
             "trials":{"type":"integer","minimum":0,"description":"Trials with a value. If it is 0, all shares are null."},
             "units":text("Mean number of units with a value in such a trial."),
+            "left_out_months":{"type":"integer","minimum":0,"description":"Incomplete months omitted from counts of monthly sums. Only on extended reads."},
             "left_out_weeks":{"type":"integer","minimum":0,"description":"Weeks with fewer than 7 counted days. A sum or a number of lines leaves them out."},
             "units_without_base":text("Mean number of units for each trial that only one side has. Only with form differences."),
             "classes":array(class),
@@ -329,6 +387,7 @@ fn distribution_schemas(schemas: &mut Value, base: &Value, without_cost: &Value,
     schemas["SimulationDistribution"] = object(
         json!({
             "metric":reference("SimulationMetricHead"),
+            "base_unit":reference("SimulationBaseUnit"),
             "count_by":with_note(array(json!({"type":"string","enum":dimension_keys()})), "The counted unit."),
             "form":{"type":["string","null"],"enum":[form_keys()[0], form_keys()[1], null],"description":"How the answer uses the base. Null without one."},
             "base":base,
@@ -368,13 +427,13 @@ fn list() -> Value {
         reference("SimulationMetricList"),
         &[400, 404, 500],
     );
-    get["parameters"] = json!([{"in":"query","name":"run","schema":{"type":"string","format":"uuid"},
+    get["parameters"] = json!([{"in":"query","name":"units","schema":{"type":"boolean","default":false},"description":"Include all measures and the choices for each unit."},{"in":"query","name":"run","schema":{"type":"string","format":"uuid"},
         "description":"ID of a simulation run. The list then has only what this run can answer. A run that is not completed has available false for every metric."}]);
     get["description"] = json!(format!(
         "A request for GET /api/simulation/{{id}}/metric is possible if it follows six rules. \
          It has from 1 to {MAX_METRICS} metrics. \
          It has from 1 to {MAX_DIMENSIONS} dimensions in by, and each metric has all of them and all dimensions of the filters. \
-         Each required dimension of a metric is in by or has a filter with exactly one value. \
+         Each required dimension must be grouped, counted or fixed to one value. \
          A dimension of single_value whose filter has several values is in by. \
          With trial in by, there is no stat. \
          Otherwise each metric has every statistic of stat. \
@@ -395,6 +454,7 @@ fn read() -> Value {
     };
     let mut parameters = vec![
         json!({"in":"path","name":"id","required":true,"schema":{"type":"string","format":"uuid"}}),
+        json!({"in":"query","name":"unit","style":"form","explode":false,"schema":array(json!({"type":"string","minLength":1})),"description":"One unit for all measures or one per measure in metric order. Use default for the usual unit."}),
         keys(
             "metric",
             true,
@@ -429,13 +489,18 @@ fn read() -> Value {
     get["description"] = json!(
         "For each group, the service first calculates one value for each trial and then the statistics over these values. \
          It never calculates a statistic from another statistic. Only distance_to_best compares the means of the policies. The best value of each trial contains luck, so the distance does not use it. \
-         A group without any fact has no row. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. \
+         With sales releases, open_late_lines supports lines, quantity, value, orders and each with _pct. Weight daily balances and cumulative due amounts by elapsed seconds before division. Each period has one vote in a distribution of overdue percentages. The measure shipped_goods uses value, quantity or distinct lines by shipment day. Round each site and day subtotal of shipped value to six places before adding them. Both support customer, item, site, order, line and all calendar periods. \
+         late_reasons gives days, days_pct and distinct lines by first need date. All reasons remain in the base. Distinct lines keep partial periods. item_orders gives orders, quantity, average_size, setup_hours and setup_cost. reduced_orders gives orders and orders_pct of distinct eligible jobs and transfers. The share needs both order recordings in one completed case. Each recording has a separate limit. Allow 4000000 line bookings and 8000000 each for order values and intervals. \
+         plan_changes uses quantity or planned_pct of previously visible receipts. Zero plan quantities keep their saved base unit. Select a unit for trial item supply costs. New trial statistics allow 500000 rows before pagination. Only selected trials supply order and supply groups when counting policies or conditions. Hidden trials still set automatic class limits. The original undated requests keep pooled answers. Use value, estimate_pct or per_unit for all three supply measures. item_supply_standard_cost also has quantity. item_supply_cost also has actual_value and actual_per_unit with parts at actual cost. cause_source_received uses estimated receipts for estimate_pct. Unit prices need a common base unit. Read at most 40000000 plan entries and 8000000 active supplies. \
+         Stock supports value, quantity, stock_pct and days_of_supply with any grouping by item, site and item_type. Coverage uses demand from all pools including warm-up. Mixed units use estimated values for coverage. Quantities need one saved base unit per group and one per distribution axis. For distance_to_best, policies in each condition need the same unit. Older runs can give stock_value by item for recorded weeks. Time cost uses the saved labor and overhead rates. \
+         Daily station records give free hours, waiting hours and stops in open hours as hours, open_pct or cost. For waiting hours use average_queue for waits per open station hour. Older records keep weeks. For vendor_average_days_late, highest_days includes missing deliveries through the first day after close. All five job cost differences, scrapped value and loss value support site and calendar periods. \
+         Extended reads use calendar months in the planning timezone. Filters select dates before grouping. Week and month together give the exact intersection. A weekly total cannot give a month. A monthly sum includes zero for a period without events. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. \
          With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. \
          With base_policy or base_condition, each row also has the values of its base and the differences. \
          The filters policy and condition select only the shown rows, and all others apply to both sides. \
          A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. \
          In a difference in each trial, average_days_late, average_days_late_all and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, average_days_late and max_days_late have no difference. Then compare average_days_late_all. \
-         An answer with a base, or with item_stock_quantity, item_stock_value or a value of work centers by day or week, has at most 500000 rows on all pages. Above it, the error is too_many_rows. \
+         New groupings, comparisons and daily item or work center reads allow at most 500000 rows before pagination. Above it, the error is too_many_rows. \
          Without a base the source limits per table are 400000 day values, 300000 site day values, 4000000 sales line values and 40000000 vendor, undated work center, item cost or old weekly stock values. Above a limit the error is too_many_rows. Daily item and work center pages keep their row limit. \
          A record that does not exist gives total 0. \
          A run that is not completed gives 409."
@@ -462,10 +527,17 @@ fn base_condition() -> Value {
 fn filters() -> Vec<Value> {
     let mut parameters = Vec::new();
     for dimension in Dimension::ALL {
+        let row = dimension;
         let item = match dimension.value_type() {
             DimensionType::Number => json!({"type":"integer","minimum":1}),
             DimensionType::Date => json!({"type":"string","format":"date"}),
             DimensionType::Id => json!({"type":"string","format":"uuid"}),
+            DimensionType::Class if !row.activity_classes().is_empty() => {
+                json!({"type":"string","enum":row.activity_classes()})
+            }
+            DimensionType::Class if row == Dimension::ItemType => {
+                json!({"type":"string","enum":["finished","assembly","purchased"]})
+            }
             DimensionType::Class => {
                 json!({"type":"string","enum":LateClass::ALL.map(LateClass::key)})
             }
@@ -477,13 +549,20 @@ fn filters() -> Vec<Value> {
                 parameter["explode"] = json!(false);
                 parameter["schema"] = array(item.clone());
                 parameter["description"] = json!(match dimension {
+                    Dimension::BaseUnit =>
+                        "Filter by the historical base unit UUID. This filter cannot group rows.",
+                    Dimension::ItemType =>
+                        "Type of the item at the selected site. A transfer follows the origin.",
                     Dimension::Trial => "Calculates the statistics only over these trials.",
+                    Dimension::Month => "Use the first day of each calendar month.",
                     Dimension::Week => "Only these weeks. The date of a week is its Monday.",
                     _ => "Only these values, with commas.",
                 });
             } else {
                 parameter["schema"] = item.clone();
-                parameter["description"] = json!(if place == 1 {
+                parameter["description"] = json!(if dimension == Dimension::Month {
+                    "Inclusive limit. Use the first day of a calendar month."
+                } else if place == 1 {
                     "First date, included."
                 } else {
                     "Last date, included."
@@ -510,6 +589,12 @@ fn distribution() -> Value {
     let mut parameters = vec![
         json!({"in":"path","name":"id","required":true,"schema":{"type":"string","format":"uuid"}}),
         one(
+            "unit",
+            false,
+            json!({"type":"string","minLength":1}),
+            "Unit key for the horizontal axis. See the list with units=true.",
+        ),
+        one(
             "metric",
             true,
             json!({"type":"string","enum":metric_keys()}),
@@ -519,14 +604,14 @@ fn distribution() -> Value {
             "count_by",
             true,
             dimension(),
-            "The counted unit, one entry of count_by of the metric in the list. For example, day counts days and trial counts trials.",
+            "Count any dimension of the selected unit with trial data. Count trial alone. A work center can also pair with a day, week or month. A counted period must fit inside its group.",
         ),
         list(
             "by",
             false,
             dimension(),
             &format!(
-                "Up to {MAX_GROUP_DIMENSIONS} dimensions that separate the rows, with commas. With count_by=work_center,week it is only one. trial is not possible."
+                "Up to {MAX_GROUP_DIMENSIONS} dimensions that separate the rows, with commas. With a work center and a period in count_by, use up to five. Leave trial out of by."
             ),
         ),
     ];
@@ -562,13 +647,13 @@ fn distribution() -> Value {
     get["parameters"] = json!(parameters);
     get["description"] = json!(format!(
         "First each counted unit has one value in each trial. Then each trial has the percent of its units in each class. Then come the statistics over the trials. \
-         For an average over time, such as the stock value, a day or a week counts with its length. All other units count one time. \
+         For an average over time, such as the stock value, a day, week or month counts with its elapsed seconds. All other units count one time. \
          A unit without a value in a trial does not count in this trial. \
          Without limits, the service chooses round limits from the values of all policies, conditions and trials. So they do not move if a filter hides a policy. \
-         Automatic limits count all successful cases and trials. Above 400000 day values, 300000 site day values, 4000000 line values or 40000000 item, vendor or work center values per source, the error is too_many_rows. \
+         Automatic limits count all successful cases and trials. The line limit includes generated calendar values for each trial. Above 400000 day values, 300000 site day values, 4000000 line values or 40000000 item, vendor or work center values per source, the error is too_many_rows. \
          If a value is 0 and none is below 0, 0 is a class of its own. For form=differences it always is one. \
          Sales lines by days late (metric=days_past_need, count_by=line) have fixed classes: the ones of late_class, or with form=differences the 12 changes from earlier_8 to neither. \
-         For a sum by week, a week with fewer than 7 counted days is left out. \
+         For sums, leave out incomplete counted weeks and months. Keep incomplete periods for distinct orders. Monthly counts include trials without matches. An empty month has zero lines in each selected late class. Count policy within one condition and condition within one policy. A counted dimension cannot also be in by or be a fixed base. \
          If by has nothing except policy and condition, a missing row always means a case in failed. \
          An answer has at most {MAX_GROUPS} rows. \
          A run that is not completed gives 409."

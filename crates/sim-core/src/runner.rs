@@ -109,7 +109,7 @@ impl RunWatch for NoRunWatch {}
 /// panic.
 pub fn run(data: &StartData, watch: &impl RunWatch) -> Result<SimulationResult, SimError> {
     let rows = Mutex::new(BTreeMap::new());
-    execute(data, watch, true, |result| {
+    execute(data, watch, true, |result, _| {
         lock(&rows).insert(result.cases[0].case, result);
     })?;
     let mut all = empty_result();
@@ -151,6 +151,18 @@ pub fn run_cases(
     watch: &impl RunWatch,
     send: impl Fn(SimulationResult) + Sync,
 ) -> Result<(), SimError> {
+    execute(data, watch, false, |r, _| send(r))
+}
+
+/// Streams a case and its complete optional recordings together.
+///
+/// # Errors
+/// Returns the same failures as [run_cases].
+pub fn recorded_cases(
+    data: &StartData,
+    watch: &impl RunWatch,
+    send: impl Fn(SimulationResult, crate::recording::Recordings) + Sync,
+) -> Result<(), SimError> {
     execute(data, watch, false, send)
 }
 
@@ -166,7 +178,7 @@ fn execute(
     data: &StartData,
     watch: &impl RunWatch,
     collect_all: bool,
-    send: impl Fn(SimulationResult) + Sync,
+    send: impl Fn(SimulationResult, crate::recording::Recordings) + Sync,
 ) -> Result<(), SimError> {
     let settings = &data.settings;
     let conditions = 0..settings.conditions.len();
@@ -201,6 +213,11 @@ fn execute(
         trials,
         cases: cases.collect(),
         charts: &charts,
+        allowances: crate::recording::Allowances::new(if collect_all {
+            data.cases.len()
+        } else {
+            data.cases.len().min(threads.saturating_add(3))
+        }),
         send: &send,
         next: AtomicUsize::new(0),
         end: AtomicUsize::new(pairs),
@@ -229,6 +246,8 @@ struct Results {
     waiting: BTreeMap<usize, (ItemSums, TrialCheck)>,
     // Has a place for each trial from the start.
     charts: Charts,
+    facts: crate::recording::Recordings,
+    releases: Option<crate::recording::Releases>,
     late: LateSums,
     checks: CheckSums,
     // Number of trials with an early end, and the earliest one.
@@ -270,6 +289,11 @@ impl Results {
         late: Vec<LateLine>,
         (check, trials): (TrialCheck, usize),
     ) -> Result<(), (usize, SimError)> {
+        if let Some(rows) = &mut self.facts.line_reasons
+            && rows.add(number(trial), &self.charts.lines, &late).is_none()
+        {
+            self.facts.line_reasons = None;
+        }
         self.late
             .add(number(trial), late, !self.charts.lines.is_empty());
         self.charts.record(trial, result.charts);
@@ -344,7 +368,8 @@ impl CaseRun {
 struct Run<'a> {
     data: &'a StartData,
     charts: &'a ChartPlan,
-    send: &'a (dyn Fn(SimulationResult) + Sync),
+    allowances: crate::recording::Allowances,
+    send: &'a (dyn Fn(SimulationResult, crate::recording::Recordings) + Sync),
     trials: usize,
     next: AtomicUsize,
     /// Pairs from this position on have no use. It is lower than the number of all
@@ -418,6 +443,32 @@ impl Run<'_> {
                     let mut state = lock(&self.cases[index].state);
                     if !state.started {
                         state.results.charts = self.charts.case_rows(index, self.data, start)?;
+                        state.results.releases =
+                            Some(crate::recording::Releases::new(self.allowances.releases));
+                        let centers = self
+                            .charts
+                            .center_values(state.results.charts.centers.len());
+                        // An empty factory has a complete recording. A chart limit can
+                        // also leave no rows when the factory has costed items.
+                        let count = state.results.charts.site_days.len();
+                        let sites = (count > 0 || self.data.basis_of(start).places().is_empty())
+                            .then_some(count);
+                        state
+                            .results
+                            .facts
+                            .start(self.allowances, self.trials, centers, sites);
+                        let rows = &mut state.results;
+                        rows.checks
+                            .start_stops(self.allowances.shared_stops, self.trials);
+                        rows.facts.start_items(
+                            self.allowances,
+                            self.trials,
+                            rows.charts.item_stock.len(),
+                            self.charts.counted_days(),
+                        );
+                        if !self.charts.has_lines {
+                            state.results.facts.line_reasons = None;
+                        }
                         state.started = true;
                     }
                 }
@@ -534,7 +585,7 @@ impl Run<'_> {
         let finished = std::mem::take(&mut *state);
         drop(state);
         match self.result(index, finished) {
-            Ok(result) => (self.send)(result),
+            Ok((result, facts)) => (self.send)(result, facts),
             Err(error) => *lock(&case.error) = Some(error),
         }
     }
@@ -558,7 +609,12 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn result(&self, index: usize, state: CaseState) -> Result<SimulationResult, SimError> {
+    fn result(
+        &self,
+        index: usize,
+        state: CaseState,
+    ) -> Result<(SimulationResult, crate::recording::Recordings), SimError> {
+        let mut facts = crate::recording::Recordings::default();
         let settings = &self.data.settings;
         let start = &self.data.cases[index];
         let mut result = empty_result();
@@ -581,7 +637,10 @@ impl Run<'_> {
                 result.item_costs.extend(costs);
                 let mut charts = state.results.charts;
                 (charts.late_reasons, charts.late_lines) = state.results.late.rows(case);
-                let checks = state.results.checks;
+                let mut checks = state.results.checks;
+                facts = state.results.facts;
+                facts.sales_releases = state.results.releases;
+                facts.record(&mut checks);
                 (charts.item_checks, charts.center_weeks) =
                     checks.rows(self.data, case, self.trials)?;
                 let inputs = self.data.inputs(start)?;
@@ -613,7 +672,7 @@ impl Run<'_> {
             item_changes: start.item_changes.clone(),
         });
 
-        Ok(result)
+        Ok((result, facts))
     }
 }
 
@@ -704,6 +763,47 @@ fn run_trial(
     let inputs = &data.inputs(start)?;
     let world = World::new(inputs.opening.clone())?;
     let mut ledger = Ledger::recording(basis, &world, charts)?;
+    let mut center_days = Vec::new();
+    let event_limits;
+    {
+        let mut state = lock(&watch.run.cases[watch.index].state);
+        let rows = &mut state.results;
+        let limits = watch.run.allowances;
+        event_limits = (
+            rows.facts
+                .orders
+                .as_ref()
+                .map_or(0, |_| limits.orders.event_limit(watch.run.trials)),
+            rows.facts
+                .periods
+                .as_ref()
+                .map_or(0, |_| limits.periods.event_limit(watch.run.trials)),
+        );
+        if rows.facts.plans.is_some() {
+            ledger.plans = Some(vec![
+                Default::default();
+                rows.charts.item_stock.len() * charts.counted_days()
+            ]);
+        }
+        if let Some(rows) = &mut rows.facts.supplies {
+            ledger.supplies = Some(std::mem::take(&mut rows[watch.trial]));
+        }
+        if rows.facts.center_days.is_some() {
+            center_days.resize(
+                charts.center_values(rows.charts.centers.len()),
+                Default::default(),
+            );
+        }
+        if rows.facts.scrap_days.is_some() {
+            ledger.scrap_days = Some(vec![Default::default(); rows.charts.site_days.len()]);
+        }
+        if rows.facts.cost_days.is_some() {
+            ledger.costs = Some(vec![Default::default(); rows.charts.site_days.len()]);
+        }
+        if let Some(book) = &mut ledger.vendors {
+            book.days = Some(watch.run.allowances.purchase_trial(watch.run.trials));
+        }
+    }
     if policy.vendor_choice != VendorChoice::Stored {
         ledger.choose_vendors(&inputs.snapshot);
     }
@@ -736,8 +836,9 @@ fn run_trial(
         world,
         &mut planner,
         &mut ledger,
+        event_limits,
         |waits, orders, sales, late_lines, end_at| {
-            TrialRecords {
+            let records = TrialRecords {
                 basis,
                 clock: &factory.clock,
                 waits,
@@ -745,12 +846,71 @@ fn run_trial(
                 sales,
                 late_lines,
                 end_at,
-            }
-            .check()
+            };
+            let check = records.check(&mut center_days, |center, week, seconds| {
+                lock(&watch.run.cases[watch.index].state)
+                    .results
+                    .checks
+                    .duplicate(center, week, watch.trial, seconds);
+            })?;
+            let mut state = lock(&watch.run.cases[watch.index].state);
+            records.activity(&mut state.results.facts, watch.trial);
+            Ok(check)
         },
     )?;
     if let Some(end) = &ended.ended_early {
         ledger.end_early(end.date);
+    }
+    {
+        let mut state = lock(&watch.run.cases[watch.index].state);
+        let results = &mut state.results;
+        let facts = &mut results.facts;
+        if let (Some(rows), Some(plan)) = (&mut facts.plans, ledger.plans.take()) {
+            rows[watch.trial] = plan;
+        } else {
+            facts.plans = None;
+        }
+        if let (Some(rows), Some(supply)) = (&mut facts.supplies, ledger.supplies.take()) {
+            rows[watch.trial] = supply;
+        } else {
+            facts.supplies = None;
+        }
+        if let Some(rows) = &mut facts.center_days {
+            rows[watch.trial] = center_days;
+        }
+        if let Some(rows) = &mut facts.cost_days {
+            if let Some(costs) = ledger.costs.take() {
+                rows[watch.trial] = costs;
+            } else {
+                facts.cost_days = None;
+            }
+        }
+        if let Some(rows) = &mut facts.scrap_days {
+            if let Some(days) = ledger.scrap_days.take() {
+                rows[watch.trial] = days;
+            } else {
+                facts.scrap_days = None;
+            }
+        }
+        facts.add_purchases(
+            watch.trial,
+            watch.run.trials,
+            ledger.vendors.as_mut().and_then(|book| book.days.take()),
+        );
+        if let Some(rows) = &mut results.releases
+            && rows
+                .add(
+                    data,
+                    start,
+                    ended.world.sales(),
+                    ledger.open_at_end(),
+                    watch.trial,
+                    &results.charts.lines,
+                )
+                .is_none()
+        {
+            results.releases = None;
+        }
     }
     let result = ledger.finish(&ended.world, &factory.clock)?;
     let charts = &result.charts;

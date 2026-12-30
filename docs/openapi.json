@@ -2283,6 +2283,30 @@
         ],
         "type": "object"
       },
+      "SimulationBaseUnit": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "symbol": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "id",
+          "symbol"
+        ],
+        "type": "object"
+      },
       "SimulationBestPolicies": {
         "additionalProperties": false,
         "properties": {
@@ -2409,7 +2433,17 @@
               "vendor_purchase_value",
               "vendor_price_difference",
               "vendor_stock_value",
-              "vendor_sold_items"
+              "vendor_sold_items",
+              "plan_changes",
+              "late_reasons",
+              "item_orders",
+              "shipped_goods",
+              "items_without_stock",
+              "open_hours",
+              "free_hours",
+              "waiting_hours",
+              "vendor_deliveries",
+              "vendor_late"
             ],
             "type": "string"
           },
@@ -2464,6 +2498,9 @@
             ],
             "description": "What the differences compare the rows with. A null policy or condition means that each row has the base in its own policy or condition. Null without a base."
           },
+          "base_unit": {
+            "$ref": "#/components/schemas/SimulationBaseUnit"
+          },
           "classes": {
             "description": "The classes from low to high. Empty if no policy has a value.",
             "items": {
@@ -2511,13 +2548,17 @@
                 "trial",
                 "day",
                 "week",
+                "month",
                 "item",
+                "item_type",
                 "site",
                 "customer",
                 "order",
                 "line",
                 "work_center",
                 "late_class",
+                "reason",
+                "order_type",
                 "vendor"
               ],
               "type": "string"
@@ -2593,6 +2634,14 @@
                       "format": "uuid",
                       "type": "string"
                     },
+                    "item_type": {
+                      "enum": [
+                        "finished",
+                        "assembly",
+                        "purchased"
+                      ],
+                      "type": "string"
+                    },
                     "late_class": {
                       "enum": [
                         "0",
@@ -2610,13 +2659,37 @@
                       "format": "uuid",
                       "type": "string"
                     },
+                    "month": {
+                      "format": "date",
+                      "type": "string"
+                    },
                     "order": {
                       "format": "uuid",
+                      "type": "string"
+                    },
+                    "order_type": {
+                      "enum": [
+                        "make",
+                        "buy",
+                        "transfer"
+                      ],
                       "type": "string"
                     },
                     "policy": {
                       "minimum": 1,
                       "type": "integer"
+                    },
+                    "reason": {
+                      "enum": [
+                        "late_delivery",
+                        "late_transfer",
+                        "station_wait",
+                        "stop",
+                        "slow_work",
+                        "no_free_hours",
+                        "started_too_late"
+                      ],
+                      "type": "string"
                     },
                     "site": {
                       "format": "uuid",
@@ -2730,6 +2803,11 @@
                     "type": "object"
                   },
                   "type": "array"
+                },
+                "left_out_months": {
+                  "description": "Incomplete months omitted from counts of monthly sums. Only on extended reads.",
+                  "minimum": 0,
+                  "type": "integer"
                 },
                 "left_out_weeks": {
                   "description": "Weeks with fewer than 7 counted days. A sum or a number of lines leaves them out.",
@@ -3193,13 +3271,25 @@
             "description": "Possible values of count_by for GET /api/simulation/{id}/metric/distribution. With run, only those that this run can answer.",
             "items": {
               "enum": [
+                "condition",
+                "customer",
                 "day",
                 "item",
+                "item_type",
+                "late_class",
                 "line",
+                "month",
+                "order",
+                "order_type",
+                "policy",
+                "reason",
+                "site",
                 "trial",
                 "vendor",
                 "week",
                 "work_center",
+                "work_center,day",
+                "work_center,month",
                 "work_center,week"
               ],
               "type": "string"
@@ -3207,16 +3297,28 @@
             "type": "array"
           },
           "date_basis": {
-            "description": "Meaning of day and week. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Null if the metric has neither.",
+            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Orders use order_date for placement. Setup uses the calendar day of operation start. Reduced orders use the calendar day of the first reduction. Jobs use completion_date and scrapped value uses loss_date. plan_date is the date of the new plan. supply_date is the completion date of a job or the arrival date of a purchase or transfer. Null means no date.",
             "enum": [
               "calendar_day",
               "need_date",
+              "shipment_date",
+              "completion_date",
+              "order_date",
+              "receipt_date",
+              "arrival_date",
+              "loss_date",
+              "plan_date",
+              "supply_date",
               null
             ],
             "type": [
               "string",
               "null"
             ]
+          },
+          "default_unit": {
+            "description": "Default unit key. Returned with units=true.",
+            "type": "string"
           },
           "description": {
             "type": "string"
@@ -3241,15 +3343,25 @@
                 "trial",
                 "day",
                 "week",
+                "month",
                 "item",
+                "item_type",
                 "site",
                 "customer",
                 "order",
                 "line",
                 "work_center",
                 "late_class",
+                "reason",
+                "order_type",
                 "vendor"
               ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "filters": {
+            "items": {
               "type": "string"
             },
             "type": "array"
@@ -3314,7 +3426,17 @@
               "vendor_purchase_value",
               "vendor_price_difference",
               "vendor_stock_value",
-              "vendor_sold_items"
+              "vendor_sold_items",
+              "plan_changes",
+              "late_reasons",
+              "item_orders",
+              "shipped_goods",
+              "items_without_stock",
+              "open_hours",
+              "free_hours",
+              "waiting_hours",
+              "vendor_deliveries",
+              "vendor_late"
             ],
             "type": "string"
           },
@@ -3337,13 +3459,17 @@
                 "trial",
                 "day",
                 "week",
+                "month",
                 "item",
+                "item_type",
                 "site",
                 "customer",
                 "order",
                 "line",
                 "work_center",
                 "late_class",
+                "reason",
+                "order_type",
                 "vendor"
               ],
               "type": "string"
@@ -3359,13 +3485,17 @@
                 "trial",
                 "day",
                 "week",
+                "month",
                 "item",
+                "item_type",
                 "site",
                 "customer",
                 "order",
                 "line",
                 "work_center",
                 "late_class",
+                "reason",
+                "order_type",
                 "vendor"
               ],
               "type": "string"
@@ -3407,17 +3537,25 @@
             "type": "array"
           },
           "unit": {
-            "description": "money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, see details.unit of its member.",
+            "description": "money is the one currency of the catalog. money_per_unit is catalog currency per base unit. money_days is money times calendar days. item_unit is the base unit of the item, with the symbol saved by the run when available.",
             "enum": [
               "money",
+              "money_per_unit",
               "money_days",
               "days",
               "hours",
               "percent",
               "count",
-              "item_unit"
+              "item_unit",
+              "jobs"
             ],
             "type": "string"
+          },
+          "units": {
+            "items": {
+              "$ref": "#/components/schemas/SimulationMetricUnit"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -3482,7 +3620,7 @@
             "type": "array"
           },
           "metrics": {
-            "description": "The requested metrics in their order. One answer can mix both meanings of day and week.",
+            "description": "The requested metrics in their order. One answer can mix several date bases.",
             "items": {
               "$ref": "#/components/schemas/SimulationMetricHead"
             },
@@ -3538,7 +3676,13 @@
                     "finished_value_peak": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "free_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "inventory_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_orders": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "item_stock_quantity": {
@@ -3556,10 +3700,16 @@
                     "item_supply_standard_cost": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "items_without_stock": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "job_cost_at_standard": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "job_cost_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "late_reasons": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "late_value_days": {
@@ -3592,10 +3742,16 @@
                     "not_shipped_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "open_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "open_late_lines": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "output_standard_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "plan_changes": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "processing_value": {
@@ -3620,6 +3776,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "setup_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "shipped_goods": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "standard_hours": {
@@ -3649,6 +3808,12 @@
                     "vendor_average_days_late": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "vendor_deliveries": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "vendor_on_time_pct": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3667,6 +3832,9 @@
                     "vendor_stock_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "waiting_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "wip_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3679,6 +3847,15 @@
                     "object",
                     "null"
                   ]
+                },
+                "base_unit": {
+                  "$ref": "#/components/schemas/SimulationBaseUnit"
+                },
+                "base_units": {
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/SimulationBaseUnit"
+                  },
+                  "type": "object"
                 },
                 "by": {
                   "additionalProperties": false,
@@ -3699,6 +3876,14 @@
                       "format": "uuid",
                       "type": "string"
                     },
+                    "item_type": {
+                      "enum": [
+                        "finished",
+                        "assembly",
+                        "purchased"
+                      ],
+                      "type": "string"
+                    },
                     "late_class": {
                       "enum": [
                         "0",
@@ -3716,13 +3901,37 @@
                       "format": "uuid",
                       "type": "string"
                     },
+                    "month": {
+                      "format": "date",
+                      "type": "string"
+                    },
                     "order": {
                       "format": "uuid",
+                      "type": "string"
+                    },
+                    "order_type": {
+                      "enum": [
+                        "make",
+                        "buy",
+                        "transfer"
+                      ],
                       "type": "string"
                     },
                     "policy": {
                       "minimum": 1,
                       "type": "integer"
+                    },
+                    "reason": {
+                      "enum": [
+                        "late_delivery",
+                        "late_transfer",
+                        "station_wait",
+                        "stop",
+                        "slow_work",
+                        "no_free_hours",
+                        "started_too_late"
+                      ],
+                      "type": "string"
                     },
                     "site": {
                       "format": "uuid",
@@ -3746,6 +3955,17 @@
                     }
                   },
                   "required": [],
+                  "type": "object"
+                },
+                "coverage_basis": {
+                  "additionalProperties": {
+                    "enum": [
+                      "quantity",
+                      "value"
+                    ],
+                    "type": "string"
+                  },
+                  "description": "Basis of days of supply by measure. Value uses estimated costs on both sides.",
                   "type": "object"
                 },
                 "difference": {
@@ -3794,7 +4014,13 @@
                     "finished_value_peak": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "free_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "inventory_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_orders": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "item_stock_quantity": {
@@ -3812,10 +4038,16 @@
                     "item_supply_standard_cost": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "items_without_stock": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "job_cost_at_standard": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "job_cost_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "late_reasons": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "late_value_days": {
@@ -3848,10 +4080,16 @@
                     "not_shipped_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "open_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "open_late_lines": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "output_standard_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "plan_changes": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "processing_value": {
@@ -3876,6 +4114,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "setup_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "shipped_goods": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "standard_hours": {
@@ -3905,6 +4146,12 @@
                     "vendor_average_days_late": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "vendor_deliveries": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "vendor_on_time_pct": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3921,6 +4168,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "vendor_stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "waiting_hours": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "wip_value": {
@@ -3982,7 +4232,13 @@
                     "finished_value_peak": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "free_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "inventory_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_orders": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "item_stock_quantity": {
@@ -4000,10 +4256,16 @@
                     "item_supply_standard_cost": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "items_without_stock": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "job_cost_at_standard": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "job_cost_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "late_reasons": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "late_value_days": {
@@ -4036,10 +4298,16 @@
                     "not_shipped_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "open_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "open_late_lines": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "output_standard_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "plan_changes": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "processing_value": {
@@ -4064,6 +4332,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "setup_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "shipped_goods": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "standard_hours": {
@@ -4093,6 +4364,12 @@
                     "vendor_average_days_late": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "vendor_deliveries": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "vendor_on_time_pct": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -4109,6 +4386,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "vendor_stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "waiting_hours": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "wip_value": {
@@ -4169,7 +4449,13 @@
                     "finished_value_peak": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "free_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "inventory_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_orders": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "item_stock_quantity": {
@@ -4187,10 +4473,16 @@
                     "item_supply_standard_cost": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "items_without_stock": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "job_cost_at_standard": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "job_cost_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "late_reasons": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "late_value_days": {
@@ -4223,10 +4515,16 @@
                     "not_shipped_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "open_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "open_late_lines": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "output_standard_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "plan_changes": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "processing_value": {
@@ -4251,6 +4549,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "setup_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "shipped_goods": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "standard_hours": {
@@ -4280,6 +4581,12 @@
                     "vendor_average_days_late": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "vendor_deliveries": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "vendor_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "vendor_on_time_pct": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -4296,6 +4603,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "vendor_stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "waiting_hours": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "wip_value": {
@@ -4423,13 +4733,18 @@
               "trial",
               "day",
               "week",
+              "month",
               "item",
+              "item_type",
+              "base_unit",
               "site",
               "customer",
               "order",
               "line",
               "work_center",
               "late_class",
+              "reason",
+              "order_type",
               "vendor"
             ],
             "type": "string"
@@ -4438,13 +4753,13 @@
             "type": "string"
           },
           "members": {
-            "description": "The text of each value on this page. Null for day, week and trial, because the value is the text. late_class always has all classes from early to late.",
+            "description": "The text of each value on this page. Extended date members include partial. Trial and original date dimensions have null members. late_class always has all classes from early to late.",
             "items": {
               "additionalProperties": false,
               "properties": {
                 "details": {
                   "additionalProperties": true,
-                  "description": "More facts. A policy and a condition have their settings with the names and types of the start request, but without name. An item has unit, and a work center has site. A sales line has order, item, item_name, site, customer, customer_name, need_date, quantity and unit. Its quantity is null if the shown conditions have different quantities.",
+                  "description": "More facts. A policy and a condition have their settings with the names and types of the start request, but without name. An item has unit, and a work center has site. A sales line has order, item, item_name, site, customer, customer_name, need_date, quantity and unit. Its quantity is null if the shown conditions have different quantities. Extended reads leave the unit of an item or line null when the historical symbol is unknown.",
                   "type": [
                     "object",
                     "null"
@@ -4461,6 +4776,10 @@
                     "null"
                   ]
                 },
+                "partial": {
+                  "description": "True if the selected dates leave out days of this calendar period.",
+                  "type": "boolean"
+                },
                 "value": {
                   "description": "The value in the rows.",
                   "type": [
@@ -4470,10 +4789,10 @@
                 }
               },
               "required": [
-                "details",
+                "value",
                 "label",
                 "name",
-                "value"
+                "details"
               ],
               "type": "object"
             },
@@ -4514,6 +4833,13 @@
           },
           "code": {
             "enum": [
+              "unknown_unit",
+              "unsupported_unit",
+              "unit_count",
+              "mixed_units",
+              "unknown_base_unit",
+              "incompatible_dimensions",
+              "invalid_period",
               "missing_parameter",
               "unknown_metric",
               "unknown_dimension",
@@ -4595,6 +4921,17 @@
       "SimulationMetricHead": {
         "additionalProperties": false,
         "properties": {
+          "aggregation": {
+            "enum": [
+              "sum",
+              "time_average",
+              "ratio",
+              "maximum",
+              "distinct",
+              "constant"
+            ],
+            "type": "string"
+          },
           "better": {
             "description": "The better direction. Null if it depends on the view.",
             "enum": [
@@ -4608,10 +4945,18 @@
             ]
           },
           "date_basis": {
-            "description": "Meaning of day and week. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Null if the metric has neither.",
+            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Orders use order_date for placement. Setup uses the calendar day of operation start. Reduced orders use the calendar day of the first reduction. Jobs use completion_date and scrapped value uses loss_date. plan_date is the date of the new plan. supply_date is the completion date of a job or the arrival date of a purchase or transfer. Null means no date.",
             "enum": [
               "calendar_day",
               "need_date",
+              "shipment_date",
+              "completion_date",
+              "order_date",
+              "receipt_date",
+              "arrival_date",
+              "loss_date",
+              "plan_date",
+              "supply_date",
               null
             ],
             "type": [
@@ -4623,18 +4968,24 @@
             "description": "Unit of rows[].difference. From 80 to 90 percent are 10 points and not 10 percent. Null without a base.",
             "enum": [
               "money",
+              "money_per_unit",
               "money_days",
               "days",
               "hours",
               "percent_points",
               "count",
               "item_unit",
+              "jobs",
               null
             ],
             "type": [
               "string",
               "null"
             ]
+          },
+          "digits": {
+            "minimum": 0,
+            "type": "integer"
           },
           "key": {
             "enum": [
@@ -4696,25 +5047,50 @@
               "vendor_purchase_value",
               "vendor_price_difference",
               "vendor_stock_value",
-              "vendor_sold_items"
+              "vendor_sold_items",
+              "plan_changes",
+              "late_reasons",
+              "item_orders",
+              "shipped_goods",
+              "items_without_stock",
+              "open_hours",
+              "free_hours",
+              "waiting_hours",
+              "vendor_deliveries",
+              "vendor_late"
             ],
             "type": "string"
           },
           "label": {
             "type": "string"
           },
+          "percent": {
+            "type": "boolean"
+          },
           "unit": {
-            "description": "money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, see details.unit of its member.",
+            "description": "money is the one currency of the catalog. money_per_unit is catalog currency per base unit. money_days is money times calendar days. item_unit is the base unit of the item, with the symbol saved by the run when available.",
             "enum": [
               "money",
+              "money_per_unit",
               "money_days",
               "days",
               "hours",
               "percent",
               "count",
-              "item_unit"
+              "item_unit",
+              "jobs"
             ],
             "type": "string"
+          },
+          "unit_key": {
+            "description": "Selected unit key for an extended read.",
+            "type": "string"
+          },
+          "unit_text": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -4772,13 +5148,18 @@
                     "trial",
                     "day",
                     "week",
+                    "month",
                     "item",
+                    "item_type",
+                    "base_unit",
                     "site",
                     "customer",
                     "order",
                     "line",
                     "work_center",
                     "late_class",
+                    "reason",
+                    "order_type",
                     "vendor"
                   ],
                   "type": "string"
@@ -4885,6 +5266,335 @@
           "max_metrics",
           "metrics",
           "statistics"
+        ],
+        "type": "object"
+      },
+      "SimulationMetricUnit": {
+        "additionalProperties": false,
+        "properties": {
+          "aggregation": {
+            "enum": [
+              "sum",
+              "time_average",
+              "ratio",
+              "maximum",
+              "distinct",
+              "constant"
+            ],
+            "type": "string"
+          },
+          "available": {
+            "description": "Whether the run can answer the metric. Null without run.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "base": {
+            "description": "Divisor for a ratio.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "better": {
+            "description": "The better direction. Null if it depends on the view.",
+            "enum": [
+              "lower",
+              "higher",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "count_by": {
+            "description": "Possible values of count_by for GET /api/simulation/{id}/metric/distribution. With run, only those that this run can answer.",
+            "items": {
+              "enum": [
+                "condition",
+                "customer",
+                "day",
+                "item",
+                "item_type",
+                "late_class",
+                "line",
+                "month",
+                "order",
+                "order_type",
+                "policy",
+                "reason",
+                "site",
+                "trial",
+                "vendor",
+                "week",
+                "work_center",
+                "work_center,day",
+                "work_center,month",
+                "work_center,week"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "date_basis": {
+            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Orders use order_date for placement. Setup uses the calendar day of operation start. Reduced orders use the calendar day of the first reduction. Jobs use completion_date and scrapped value uses loss_date. plan_date is the date of the new plan. supply_date is the completion date of a job or the arrival date of a purchase or transfer. Null means no date.",
+            "enum": [
+              "calendar_day",
+              "need_date",
+              "shipment_date",
+              "completion_date",
+              "order_date",
+              "receipt_date",
+              "arrival_date",
+              "loss_date",
+              "plan_date",
+              "supply_date",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "differences": {
+            "description": "Possible types of a difference to a base.",
+            "items": {
+              "enum": [
+                "by_trial",
+                "of_statistics"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "digits": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dimensions": {
+            "description": "Possible dimensions for by and for filters. With run, only those that this run can answer.",
+            "items": {
+              "enum": [
+                "policy",
+                "condition",
+                "trial",
+                "day",
+                "week",
+                "month",
+                "item",
+                "item_type",
+                "site",
+                "customer",
+                "order",
+                "line",
+                "work_center",
+                "late_class",
+                "reason",
+                "order_type",
+                "vendor"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "filters": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "key": {
+            "description": "Unit key within this measure.",
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "numerator": {
+            "description": "Amount used for the value.",
+            "type": "string"
+          },
+          "percent": {
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "What the run did not store. Present if at least one dimension is missing.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "required": {
+            "description": "Each of them must be in by, or must have a filter with exactly one value. With run, it contains condition if the run has more than one.",
+            "items": {
+              "enum": [
+                "policy",
+                "condition",
+                "trial",
+                "day",
+                "week",
+                "month",
+                "item",
+                "item_type",
+                "site",
+                "customer",
+                "order",
+                "line",
+                "work_center",
+                "late_class",
+                "reason",
+                "order_type",
+                "vendor"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "requires_same_unit": {
+            "type": "boolean"
+          },
+          "single_value": {
+            "description": "If one of them has a filter with several values, it must be in by, because their sum is not exact. For example, two work centers can share the stops of one station.",
+            "items": {
+              "enum": [
+                "policy",
+                "condition",
+                "trial",
+                "day",
+                "week",
+                "month",
+                "item",
+                "item_type",
+                "site",
+                "customer",
+                "order",
+                "line",
+                "work_center",
+                "late_class",
+                "reason",
+                "order_type",
+                "vendor"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "statistics": {
+            "description": "Possible values of stat.",
+            "items": {
+              "enum": [
+                "mean",
+                "min",
+                "p10",
+                "p25",
+                "p50",
+                "p75",
+                "p90",
+                "max",
+                "sum",
+                "count",
+                "mean_low",
+                "mean_high",
+                "distance_to_best"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "total_statistics": {
+            "description": "More possible values of stat, only if by has nothing except policy and condition. distance_to_best also needs policy in by, and it is not possible with a base or with the filter trial.",
+            "items": {
+              "enum": [
+                "distance_to_best",
+                "mean_high",
+                "mean_low"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "unavailable_cases": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "condition": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "policy": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "condition",
+                "policy",
+                "reason"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "unavailable_dimensions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "unit": {
+            "description": "money is the one currency of the catalog. money_per_unit is catalog currency per base unit. money_days is money times calendar days. item_unit is the base unit of the item, with the symbol saved by the run when available.",
+            "enum": [
+              "money",
+              "money_per_unit",
+              "money_days",
+              "days",
+              "hours",
+              "percent",
+              "count",
+              "item_unit",
+              "jobs"
+            ],
+            "type": "string"
+          },
+          "unit_text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "aggregation",
+          "available",
+          "base",
+          "better",
+          "count_by",
+          "date_basis",
+          "description",
+          "differences",
+          "digits",
+          "dimensions",
+          "filters",
+          "key",
+          "label",
+          "numerator",
+          "percent",
+          "reason",
+          "required",
+          "requires_same_unit",
+          "single_value",
+          "statistics",
+          "total_statistics",
+          "unit",
+          "unit_text"
         ],
         "type": "object"
       },
@@ -39565,8 +40275,17 @@
     },
     "/api/simulation/metric": {
       "get": {
-        "description": "A request for GET /api/simulation/{id}/metric is possible if it follows six rules. It has from 1 to 4 metrics. It has from 1 to 3 dimensions in by, and each metric has all of them and all dimensions of the filters. Each required dimension of a metric is in by or has a filter with exactly one value. A dimension of single_value whose filter has several values is in by. With trial in by, there is no stat. Otherwise each metric has every statistic of stat. The statistics of total_statistics need by without any dimension except policy and condition.",
+        "description": "A request for GET /api/simulation/{id}/metric is possible if it follows six rules. It has from 1 to 4 metrics. It has from 1 to 7 dimensions in by, and each metric has all of them and all dimensions of the filters. Each required dimension must be grouped, counted or fixed to one value. A dimension of single_value whose filter has several values is in by. With trial in by, there is no stat. Otherwise each metric has every statistic of stat. The statistics of total_statistics need by without any dimension except policy and condition.",
         "parameters": [
+          {
+            "description": "Include all measures and the choices for each unit.",
+            "in": "query",
+            "name": "units",
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
           {
             "description": "ID of a simulation run. The list then has only what this run can answer. A run that is not completed has available false for every metric.",
             "in": "query",
@@ -44487,7 +45206,7 @@
     },
     "/api/simulation/{id}/metric": {
       "get": {
-        "description": "For each group, the service first calculates one value for each trial and then the statistics over these values. It never calculates a statistic from another statistic. Only distance_to_best compares the means of the policies. The best value of each trial contains luck, so the distance does not use it. A group without any fact has no row. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. With base_policy or base_condition, each row also has the values of its base and the differences. The filters policy and condition select only the shown rows, and all others apply to both sides. A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. In a difference in each trial, average_days_late, average_days_late_all and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, average_days_late and max_days_late have no difference. Then compare average_days_late_all. An answer with a base, or with item_stock_quantity, item_stock_value or a value of work centers by day or week, has at most 500000 rows on all pages. Above it, the error is too_many_rows. Without a base the source limits per table are 400000 day values, 300000 site day values, 4000000 sales line values and 40000000 vendor, undated work center, item cost or old weekly stock values. Above a limit the error is too_many_rows. Daily item and work center pages keep their row limit. A record that does not exist gives total 0. A run that is not completed gives 409.",
+        "description": "For each group, the service first calculates one value for each trial and then the statistics over these values. It never calculates a statistic from another statistic. Only distance_to_best compares the means of the policies. The best value of each trial contains luck, so the distance does not use it. With sales releases, open_late_lines supports lines, quantity, value, orders and each with _pct. Weight daily balances and cumulative due amounts by elapsed seconds before division. Each period has one vote in a distribution of overdue percentages. The measure shipped_goods uses value, quantity or distinct lines by shipment day. Round each site and day subtotal of shipped value to six places before adding them. Both support customer, item, site, order, line and all calendar periods. late_reasons gives days, days_pct and distinct lines by first need date. All reasons remain in the base. Distinct lines keep partial periods. item_orders gives orders, quantity, average_size, setup_hours and setup_cost. reduced_orders gives orders and orders_pct of distinct eligible jobs and transfers. The share needs both order recordings in one completed case. Each recording has a separate limit. Allow 4000000 line bookings and 8000000 each for order values and intervals. plan_changes uses quantity or planned_pct of previously visible receipts. Zero plan quantities keep their saved base unit. Select a unit for trial item supply costs. New trial statistics allow 500000 rows before pagination. Only selected trials supply order and supply groups when counting policies or conditions. Hidden trials still set automatic class limits. The original undated requests keep pooled answers. Use value, estimate_pct or per_unit for all three supply measures. item_supply_standard_cost also has quantity. item_supply_cost also has actual_value and actual_per_unit with parts at actual cost. cause_source_received uses estimated receipts for estimate_pct. Unit prices need a common base unit. Read at most 40000000 plan entries and 8000000 active supplies. Stock supports value, quantity, stock_pct and days_of_supply with any grouping by item, site and item_type. Coverage uses demand from all pools including warm-up. Mixed units use estimated values for coverage. Quantities need one saved base unit per group and one per distribution axis. For distance_to_best, policies in each condition need the same unit. Older runs can give stock_value by item for recorded weeks. Time cost uses the saved labor and overhead rates. Daily station records give free hours, waiting hours and stops in open hours as hours, open_pct or cost. For waiting hours use average_queue for waits per open station hour. Older records keep weeks. For vendor_average_days_late, highest_days includes missing deliveries through the first day after close. All five job cost differences, scrapped value and loss value support site and calendar periods. Extended reads use calendar months in the planning timezone. Filters select dates before grouping. Week and month together give the exact intersection. A weekly total cannot give a month. A monthly sum includes zero for a period without events. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. With base_policy or base_condition, each row also has the values of its base and the differences. The filters policy and condition select only the shown rows, and all others apply to both sides. A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. In a difference in each trial, average_days_late, average_days_late_all and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, average_days_late and max_days_late have no difference. Then compare average_days_late_all. New groupings, comparisons and daily item or work center reads allow at most 500000 rows before pagination. Above it, the error is too_many_rows. Without a base the source limits per table are 400000 day values, 300000 site day values, 4000000 sales line values and 40000000 vendor, undated work center, item cost or old weekly stock values. Above a limit the error is too_many_rows. Daily item and work center pages keep their row limit. A record that does not exist gives total 0. A run that is not completed gives 409.",
         "parameters": [
           {
             "in": "path",
@@ -44497,6 +45216,20 @@
               "format": "uuid",
               "type": "string"
             }
+          },
+          {
+            "description": "One unit for all measures or one per measure in metric order. Use default for the usual unit.",
+            "explode": false,
+            "in": "query",
+            "name": "unit",
+            "schema": {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
           },
           {
             "description": "Keys of the metrics with commas.",
@@ -44565,7 +45298,17 @@
                   "vendor_purchase_value",
                   "vendor_price_difference",
                   "vendor_stock_value",
-                  "vendor_sold_items"
+                  "vendor_sold_items",
+                  "plan_changes",
+                  "late_reasons",
+                  "item_orders",
+                  "shipped_goods",
+                  "items_without_stock",
+                  "open_hours",
+                  "free_hours",
+                  "waiting_hours",
+                  "vendor_deliveries",
+                  "vendor_late"
                 ],
                 "type": "string"
               },
@@ -44587,13 +45330,17 @@
                   "trial",
                   "day",
                   "week",
+                  "month",
                   "item",
+                  "item_type",
                   "site",
                   "customer",
                   "order",
                   "line",
                   "work_center",
                   "late_class",
+                  "reason",
+                  "order_type",
                   "vendor"
                 ],
                 "type": "string"
@@ -44738,10 +45485,74 @@
             }
           },
           {
+            "description": "Use the first day of each calendar month.",
+            "explode": false,
+            "in": "query",
+            "name": "month",
+            "schema": {
+              "items": {
+                "format": "date",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Inclusive limit. Use the first day of a calendar month.",
+            "in": "query",
+            "name": "month_from",
+            "schema": {
+              "format": "date",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inclusive limit. Use the first day of a calendar month.",
+            "in": "query",
+            "name": "month_to",
+            "schema": {
+              "format": "date",
+              "type": "string"
+            }
+          },
+          {
             "description": "Only these values, with commas.",
             "explode": false,
             "in": "query",
             "name": "item",
+            "schema": {
+              "items": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Type of the item at the selected site. A transfer follows the origin.",
+            "explode": false,
+            "in": "query",
+            "name": "item_type",
+            "schema": {
+              "items": {
+                "enum": [
+                  "finished",
+                  "assembly",
+                  "purchased"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Filter by the historical base unit UUID. This filter cannot group rows.",
+            "explode": false,
+            "in": "query",
+            "name": "base_unit",
             "schema": {
               "items": {
                 "format": "uuid",
@@ -44837,6 +45648,46 @@
                   "15-30",
                   "over_30",
                   "not_shipped"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "reason",
+            "schema": {
+              "items": {
+                "enum": [
+                  "late_delivery",
+                  "late_transfer",
+                  "station_wait",
+                  "stop",
+                  "slow_work",
+                  "no_free_hours",
+                  "started_too_late"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "order_type",
+            "schema": {
+              "items": {
+                "enum": [
+                  "make",
+                  "buy",
+                  "transfer"
                 ],
                 "type": "string"
               },
@@ -45013,7 +45864,7 @@
     },
     "/api/simulation/{id}/metric/distribution": {
       "get": {
-        "description": "First each counted unit has one value in each trial. Then each trial has the percent of its units in each class. Then come the statistics over the trials. For an average over time, such as the stock value, a day or a week counts with its length. All other units count one time. A unit without a value in a trial does not count in this trial. Without limits, the service chooses round limits from the values of all policies, conditions and trials. So they do not move if a filter hides a policy. Automatic limits count all successful cases and trials. Above 400000 day values, 300000 site day values, 4000000 line values or 40000000 item, vendor or work center values per source, the error is too_many_rows. If a value is 0 and none is below 0, 0 is a class of its own. For form=differences it always is one. Sales lines by days late (metric=days_past_need, count_by=line) have fixed classes: the ones of late_class, or with form=differences the 12 changes from earlier_8 to neither. For a sum by week, a week with fewer than 7 counted days is left out. If by has nothing except policy and condition, a missing row always means a case in failed. An answer has at most 500 rows. A run that is not completed gives 409.",
+        "description": "First each counted unit has one value in each trial. Then each trial has the percent of its units in each class. Then come the statistics over the trials. For an average over time, such as the stock value, a day, week or month counts with its elapsed seconds. All other units count one time. A unit without a value in a trial does not count in this trial. Without limits, the service chooses round limits from the values of all policies, conditions and trials. So they do not move if a filter hides a policy. Automatic limits count all successful cases and trials. The line limit includes generated calendar values for each trial. Above 400000 day values, 300000 site day values, 4000000 line values or 40000000 item, vendor or work center values per source, the error is too_many_rows. If a value is 0 and none is below 0, 0 is a class of its own. For form=differences it always is one. Sales lines by days late (metric=days_past_need, count_by=line) have fixed classes: the ones of late_class, or with form=differences the 12 changes from earlier_8 to neither. For sums, leave out incomplete counted weeks and months. Keep incomplete periods for distinct orders. Monthly counts include trials without matches. An empty month has zero lines in each selected late class. Count policy within one condition and condition within one policy. A counted dimension cannot also be in by or be a fixed base. If by has nothing except policy and condition, a missing row always means a case in failed. An answer has at most 500 rows. A run that is not completed gives 409.",
         "parameters": [
           {
             "in": "path",
@@ -45021,6 +45872,16 @@
             "required": true,
             "schema": {
               "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unit key for the horizontal axis. See the list with units=true.",
+            "in": "query",
+            "name": "unit",
+            "required": false,
+            "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -45089,13 +45950,23 @@
                 "vendor_purchase_value",
                 "vendor_price_difference",
                 "vendor_stock_value",
-                "vendor_sold_items"
+                "vendor_sold_items",
+                "plan_changes",
+                "late_reasons",
+                "item_orders",
+                "shipped_goods",
+                "items_without_stock",
+                "open_hours",
+                "free_hours",
+                "waiting_hours",
+                "vendor_deliveries",
+                "vendor_late"
               ],
               "type": "string"
             }
           },
           {
-            "description": "The counted unit, one entry of count_by of the metric in the list. For example, day counts days and trial counts trials.",
+            "description": "Count any dimension of the selected unit with trial data. Count trial alone. A work center can also pair with a day, week or month. A counted period must fit inside its group.",
             "explode": false,
             "in": "query",
             "name": "count_by",
@@ -45108,13 +45979,17 @@
                   "trial",
                   "day",
                   "week",
+                  "month",
                   "item",
+                  "item_type",
                   "site",
                   "customer",
                   "order",
                   "line",
                   "work_center",
                   "late_class",
+                  "reason",
+                  "order_type",
                   "vendor"
                 ],
                 "type": "string"
@@ -45124,7 +45999,7 @@
             "style": "form"
           },
           {
-            "description": "Up to 2 dimensions that separate the rows, with commas. With count_by=work_center,week it is only one. trial is not possible.",
+            "description": "Up to 6 dimensions that separate the rows, with commas. With a work center and a period in count_by, use up to five. Leave trial out of by.",
             "explode": false,
             "in": "query",
             "name": "by",
@@ -45137,13 +46012,17 @@
                   "trial",
                   "day",
                   "week",
+                  "month",
                   "item",
+                  "item_type",
                   "site",
                   "customer",
                   "order",
                   "line",
                   "work_center",
                   "late_class",
+                  "reason",
+                  "order_type",
                   "vendor"
                 ],
                 "type": "string"
@@ -45259,10 +46138,74 @@
             }
           },
           {
+            "description": "Use the first day of each calendar month.",
+            "explode": false,
+            "in": "query",
+            "name": "month",
+            "schema": {
+              "items": {
+                "format": "date",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Inclusive limit. Use the first day of a calendar month.",
+            "in": "query",
+            "name": "month_from",
+            "schema": {
+              "format": "date",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inclusive limit. Use the first day of a calendar month.",
+            "in": "query",
+            "name": "month_to",
+            "schema": {
+              "format": "date",
+              "type": "string"
+            }
+          },
+          {
             "description": "Only these values, with commas.",
             "explode": false,
             "in": "query",
             "name": "item",
+            "schema": {
+              "items": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Type of the item at the selected site. A transfer follows the origin.",
+            "explode": false,
+            "in": "query",
+            "name": "item_type",
+            "schema": {
+              "items": {
+                "enum": [
+                  "finished",
+                  "assembly",
+                  "purchased"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Filter by the historical base unit UUID. This filter cannot group rows.",
+            "explode": false,
+            "in": "query",
+            "name": "base_unit",
             "schema": {
               "items": {
                 "format": "uuid",
@@ -45358,6 +46301,46 @@
                   "15-30",
                   "over_30",
                   "not_shipped"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "reason",
+            "schema": {
+              "items": {
+                "enum": [
+                  "late_delivery",
+                  "late_transfer",
+                  "station_wait",
+                  "stop",
+                  "slow_work",
+                  "no_free_hours",
+                  "started_too_late"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "order_type",
+            "schema": {
+              "items": {
+                "enum": [
+                  "make",
+                  "buy",
+                  "transfer"
                 ],
                 "type": "string"
               },

@@ -11,6 +11,7 @@ mod data_set;
 mod engine;
 mod error;
 mod estimate;
+mod facts;
 mod fingerprint;
 pub mod generate;
 mod given;
@@ -74,6 +75,7 @@ pub use vary::Vary;
 /// A run with a short time between two progress updates, for integration tests.
 #[cfg(feature = "test-util")]
 pub mod test_util {
+    pub use crate::facts::with_demand_limit;
     pub use crate::fingerprint::tables as fingerprint_tables;
     pub use crate::run::execute_every;
 }

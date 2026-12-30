@@ -107,12 +107,32 @@ fn read_filter(filters: &mut MetricFilters, name: &str, text: &str) -> Result<()
         Dimension::Policy => filters.policy = Some(numbers()?),
         Dimension::Condition => filters.condition = Some(numbers()?),
         Dimension::Trial => filters.trial = Some(numbers()?),
+        Dimension::Reason | Dimension::OrderType => {
+            let set = Some(values(name, text, |word| {
+                dimension
+                    .activity_classes()
+                    .contains(&word)
+                    .then(|| word.to_owned())
+            })?);
+            if dimension == Dimension::Reason {
+                filters.reason = set;
+            } else {
+                filters.order_type = set;
+            }
+        }
+        Dimension::ItemType => {
+            filters.item_type = Some(values(name, text, |word| {
+                matches!(word, "finished" | "assembly" | "purchased").then(|| word.to_owned())
+            })?)
+        }
         Dimension::LateClass => {
             filters.late_class = Some(values(name, text, LateClass::from_key)?);
         }
-        Dimension::Day | Dimension::Week => {
+        Dimension::Day | Dimension::Week | Dimension::Month => {
             let dates = if dimension == Dimension::Day {
                 &mut filters.day
+            } else if dimension == Dimension::Month {
+                &mut filters.month
             } else {
                 &mut filters.week
             };
@@ -141,6 +161,7 @@ fn request(uri: &Uri) -> Result<MetricRequest, Error> {
     };
     for (name, text) in parameters(uri)? {
         match name.as_str() {
+            "unit" => request.units = words(&name, &text)?,
             "metric" => request.metrics = words(&name, &text)?,
             "by" => request.by = words(&name, &text)?,
             "stat" => request.statistics = Some(words(&name, &text)?),
@@ -167,6 +188,7 @@ fn distribution_request(uri: &Uri) -> Result<DistributionRequest, Error> {
     for (name, text) in parameters(uri)? {
         let wrong = || invalid(&name);
         match name.as_str() {
+            "unit" if !text.is_empty() && !text.contains(',') => request.unit = Some(text),
             "metric" => request.metric.clone_from(&text),
             "count_by" => request.count_by = words(&name, &text)?,
             "by" => request.by = words(&name, &text)?,
@@ -189,11 +211,19 @@ fn distribution_request(uri: &Uri) -> Result<DistributionRequest, Error> {
 
 pub(crate) async fn list(State(pool): State<PgPool>, uri: Uri) -> Result<Json<MetricList>, Error> {
     let mut run = None;
+    let mut units = false;
     for (name, text) in parameters(&uri)? {
+        if name == "units" {
+            units = text.parse().map_err(|_| invalid(&name))?;
+            continue;
+        }
         if name != "run" {
             return Err(invalid(&name));
         }
         run = Some(Uuid::try_parse(&text).map_err(|_| invalid(&name))?);
+    }
+    if units {
+        return Ok(Json(wamn_sim::metric::list_units(&pool, run).await?));
     }
     Ok(Json(wamn_sim::metric::list_metrics(&pool, run).await?))
 }

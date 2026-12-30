@@ -736,6 +736,7 @@ fn a_run_above_a_limit_keeps_the_other_charts() {
           420000 values for all trials and the limit is 400000."
         ]
     );
+    assert_eq!(plan.center_values(1), 7);
     let policies = plan.take_rows(&data.basis);
     assert_eq!(policies.len(), 60);
     for (rows, number) in policies.iter().zip(1..) {

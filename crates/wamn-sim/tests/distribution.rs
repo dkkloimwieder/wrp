@@ -1,4 +1,5 @@
 //! The distribution of a metric of a stored run: classes, shares, weeks, a base and faults.
+//! The late line counts include lines that ship on time or stay open.
 
 #[path = "common/chart_run.rs"]
 #[expect(dead_code, reason = "tests/metric.rs also uses the other records")]
@@ -370,6 +371,32 @@ async fn a_sum_leaves_out_a_week_that_is_not_complete(pool: PgPool) -> TestResul
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn late_lines_count_zeros_and_ones_by_line_and_item(pool: PgPool) -> TestResult {
+    let chart = store(&pool, true).await?;
+    let lines = read(&pool, chart.run, &of_policy("lines_late", "line", 1)).await?;
+    // In five trials the first gear line ships late three times and the axle twice.
+    assert_eq!(labels(&lines), ["0", "1"]);
+    assert_eq!(classes(&lines, 0, "units"), ["2", "1"]);
+
+    let groups = request("lines_late", "item", "policy,site,customer");
+    let items = read(&pool, chart.run, &groups).await?;
+    assert_eq!(labels(&items), ["0", "1"]);
+    assert_eq!(items["rows"].as_array().map(Vec::len), Some(2));
+    for (row, policy) in [1, 2].into_iter().enumerate() {
+        assert_eq!(
+            items["rows"][row]["by"],
+            json!({
+                "policy": policy, "site": chart.sites[0].to_string(), "customer": chart.customer.to_string()
+            })
+        );
+    }
+    // Only one gear line can be late. Policy 2 ships both items on time.
+    assert_eq!(classes(&items, 0, "units"), ["1", "1"]);
+    assert_eq!(classes(&items, 1, "units"), ["2", "0"]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn an_impossible_distribution_names_the_reason(pool: PgPool) -> TestResult {
     let run = store(&pool, true).await?.run;
     let mut both = of_policy("lines_late", "item", 1);
@@ -390,10 +417,10 @@ async fn an_impossible_distribution_names_the_reason(pool: PgPool) -> TestResult
         ),
         (
             of_policy("item_supply_cost", "trial", 1),
-            vec![("unsupported_count", "metric")],
+            vec![("not_recorded", "count_by")],
         ),
         (
-            of_policy("lines_late", "line", 1),
+            of_policy("lines_late", "vendor", 1),
             vec![("unsupported_count", "count_by")],
         ),
         (
@@ -409,7 +436,11 @@ async fn an_impossible_distribution_names_the_reason(pool: PgPool) -> TestResult
             vec![("unsupported_dimension", "by")],
         ),
         (
-            request("lines_late", "item", "policy,site,customer"),
+            request(
+                "lines_late",
+                "item",
+                "policy,condition,site,customer,order,line,day",
+            ),
             vec![("too_many", "by")],
         ),
         (

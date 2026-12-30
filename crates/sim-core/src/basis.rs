@@ -515,6 +515,11 @@ impl CostBasis {
         self.period
     }
 
+    /// Returns the historical item type at each costed site, following transfers.
+    pub fn item_types(&self) -> impl Iterator<Item = (&NodeKey, ItemGroup)> {
+        self.places.iter().map(|p| (&p.node, p.group))
+    }
+
     pub(crate) fn places(&self) -> &[Place] {
         &self.places
     }
@@ -599,6 +604,11 @@ impl CostBasis {
 
     pub(crate) fn vendors(&self) -> &VendorBasis {
         &self.vendors
+    }
+
+    /// Returns the centers whose hours the run records.
+    pub fn center_ids(&self) -> impl Iterator<Item = &ExtKey> {
+        self.work_centers.iter().map(|c| &c.id)
     }
 
     pub(crate) fn work_centers(&self) -> &[WorkCenter] {

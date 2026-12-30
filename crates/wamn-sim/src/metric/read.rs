@@ -3,7 +3,7 @@
 //! Each source gives one table of groups. A group has one value for each
 //! trial, and only its statistics stay in memory. The rows of one policy are
 //! read and calculated before the next ones. Every record has a number in the
-//! order of its label, so a group is three small numbers.
+//! order of its label, so a group is up to seven small numbers.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
@@ -22,6 +22,7 @@ use super::best::{BestPolicies, distances};
 use super::compare::{
     Found, MAX_ROWS, Part, Side, Values, blank, cell, cells, check_rows, too_many_rows, width,
 };
+use super::units::percent;
 use super::{
     Better, DateBasis, DateFilter, DayColumn, DifferenceType, Dimension, DimensionType, JobCosts,
     LateClass, MAX_DIMENSIONS, Metric, MetricFilters, MetricStatistic, MetricUnit, Purchases,
@@ -99,6 +100,9 @@ pub enum CaseSide {
 /// A metric of an answer.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AnswerMetric {
+    /// Unit details for an extended request.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub measurement: Option<super::UnitHeader>,
     /// The key of the metric.
     pub key: &'static str,
     /// The text for a user.
@@ -107,7 +111,7 @@ pub struct AnswerMetric {
     pub unit: MetricUnit,
     /// The better direction, or null if it depends on the view.
     pub better: Option<Better>,
-    /// The meaning of day and week, or null without these dimensions.
+    /// The date used for calendar groups, or null for an undated measure.
     pub date_basis: Option<DateBasis>,
     /// The unit of the difference to the base, or null without a base.
     pub difference_unit: Option<MetricUnit>,
@@ -152,6 +156,9 @@ pub struct AnswerDimension {
 /// One value of a dimension.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Member {
+    /// Whether a date filter or the run leaves out days of this period.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial: Option<bool>,
     /// The value in the rows.
     pub value: KeyValue,
     /// The number or the name of the record. A deleted record has its ID.
@@ -165,6 +172,15 @@ pub struct Member {
 /// One row of an answer.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MetricRow {
+    /// Historical unit shared by all quantities of this row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_unit: Option<BaseUnit>,
+    /// Historical units by metric when quantities differ.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub base_units: BTreeMap<&'static str, BaseUnit>,
+    /// Days of supply uses quantity or estimated value for each named metric.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub coverage_basis: BTreeMap<&'static str, &'static str>,
     /// The value of each dimension.
     pub by: BTreeMap<&'static str, KeyValue>,
     /// The values of each metric by their names.
@@ -194,7 +210,7 @@ pub struct RowComparison {
 pub enum KeyValue {
     /// The number of a policy or a trial.
     Number(u32),
-    /// A day, or the Monday of a week.
+    /// A day, the Monday of a week or the first day of a month.
     Date(NaiveDate),
     /// The ID of a record.
     #[serde(serialize_with = "id_text")]
@@ -262,7 +278,13 @@ impl Records {
 /// What every step of the calculation reads.
 #[derive(Debug, Clone)]
 pub(super) struct Plan {
+    center_days: bool,
+    weekly_cases: Vec<Case>,
+    release_values: Vec<&'static str>,
+    history: Arc<History>,
+    order_groups: BTreeMap<u32, BTreeSet<Group>>,
     pub(super) query: Query,
+    pub(super) calendar: super::distribution::Calendar,
     /// Positions of the selected trials.
     pub(super) trials: Vec<usize>,
     /// Number of all trials of a case.
@@ -277,6 +299,17 @@ pub(super) struct Plan {
     records: BTreeMap<Dimension, Records>,
 }
 
+pub(super) fn month(date: NaiveDate) -> NaiveDate {
+    date.with_day(1)
+        .unwrap_or_else(|| unreachable!("Every month has a first day"))
+}
+
+impl MetricFilters {
+    pub(super) fn includes(&self, day: NaiveDate) -> bool {
+        self.day.contains(day) && self.week.contains(week(day)) && self.month.contains(month(day))
+    }
+}
+
 pub(super) fn week(date: NaiveDate) -> NaiveDate {
     date.week(chrono::Weekday::Mon).first_day()
 }
@@ -286,7 +319,7 @@ pub(super) fn date_number(date: NaiveDate) -> u32 {
     u32::try_from(date.num_days_from_ce()).unwrap_or_default()
 }
 
-fn date_of(number: u32) -> NaiveDate {
+pub(super) fn date_of(number: u32) -> NaiveDate {
     i32::try_from(number)
         .ok()
         .and_then(NaiveDate::from_num_days_from_ce_opt)
@@ -313,7 +346,11 @@ impl Plan {
     pub(super) fn value(&self, dimension: Dimension, number: u32) -> KeyValue {
         match dimension {
             Dimension::Policy | Dimension::Condition | Dimension::Trial => KeyValue::Number(number),
-            Dimension::Day | Dimension::Week => KeyValue::Date(date_of(number)),
+            Dimension::Day | Dimension::Week | Dimension::Month => KeyValue::Date(date_of(number)),
+            Dimension::Reason | Dimension::OrderType => {
+                KeyValue::Class(activity::class(dimension, number))
+            }
+            Dimension::ItemType => KeyValue::Class(item_type(number)),
             Dimension::LateClass => KeyValue::Class(late_class(number).key()),
             _ => {
                 let row = usize::try_from(number).unwrap_or(usize::MAX);
@@ -425,6 +462,11 @@ impl Table {
 /// Where the values of some metrics come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Place {
+    Plans,
+    Supplies,
+    Reasons,
+    Orders,
+    Releases,
     Trials,
     Days,
     Sites,
@@ -436,14 +478,105 @@ enum Place {
     ItemWeeks,
     Supply,
     Vendors,
+    PurchaseDays,
 }
 
 /// Chooses the table for a request with these dimensions in its rows and filters.
 fn place(metric: &Metric, tables: Recorded, used: &BTreeSet<Dimension>) -> Place {
+    if metric.release_metric()
+        && match (metric.key, metric.choice) {
+            ("shipped_goods", Some("value")) if tables.sites => {
+                used.iter().any(|d| !super::SITE_DAYS.contains(d))
+            }
+            (super::OPEN_LATE_LINES, Some("lines")) if tables.days => {
+                used.iter().any(|d| !super::DAYS.contains(d))
+            }
+            (super::OPEN_LATE_LINES, Some("lines_pct")) if tables.days && tables.lines => {
+                used.iter().any(|d| !super::DAYS.contains(d))
+            }
+            _ => true,
+        }
+    {
+        return Place::Releases;
+    }
+    if metric.cost() {
+        return Place::CenterDays;
+    }
+    if metric.stock()
+        && tables.items
+        && (metric.stock_type().is_some()
+            && !tables.days
+            && tables.facts
+            && used.iter().any(|d| !TRIALS.contains(d))
+            || used.contains(&Dimension::ItemType)
+            || used.contains(&Dimension::BaseUnit)
+            || metric.stock_type().is_some()
+                && (used.contains(&Dimension::Item) || used.contains(&Dimension::Site)))
+    {
+        return Place::Items;
+    }
     // Without another dimension, sim_result has the value.
     let detailed = used.iter().any(|row| !TRIALS.contains(row));
-    let dated = used.contains(&Dimension::Day) || used.contains(&Dimension::Week);
+    let dated = used.contains(&Dimension::Day)
+        || used.contains(&Dimension::Week)
+        || used.contains(&Dimension::Month);
+    if metric.key == "plan_changes" {
+        return Place::Plans;
+    }
+    if metric.trial_supply()
+        || metric.received() && (detailed || metric.choice == Some("estimate_pct"))
+    {
+        return Place::Supplies;
+    }
+    if metric.order_activity()
+        && (metric.key == "item_orders" || detailed || metric.choice == Some("orders_pct"))
+    {
+        return Place::Orders;
+    }
+    if metric.purchase_detail() && (dated || metric.choice == Some("highest_days")) {
+        return Place::PurchaseDays;
+    }
+    if metric.cost_detail() && detailed {
+        return Place::Sites;
+    }
+    if metric.station_detail() && tables.center_days && dated {
+        return Place::CenterDays;
+    }
     match metric.source {
+        Source::Centers(..) if metric.key == super::STOP_OPEN_HOURS && dated => Place::CenterDays,
+        Source::Items { .. }
+            if metric.choice == Some("stock_pct")
+                && metric.key == super::STOCK_VALUE
+                && !tables.items =>
+        {
+            if used.contains(&Dimension::Site) {
+                Place::Sites
+            } else if tables.days {
+                Place::Days
+            } else {
+                Place::Trials
+            }
+        }
+        Source::Days(..)
+            if metric.key == super::STOCK_VALUE
+                && metric.choice.is_some()
+                && tables.items
+                && detailed
+                && (!tables.days || used.contains(&Dimension::Site) && !tables.sites) =>
+        {
+            Place::Items
+        }
+        Source::Weekly => Place::CenterDays,
+        Source::Shipments => Place::Sites,
+        Source::Activity => Place::Reasons,
+        Source::Sales => Place::Lines,
+        Source::Days(..) if metric.key == super::STOCK_VALUE && used.contains(&Dimension::Item) => {
+            if tables.item_weeks {
+                Place::ItemWeeks
+            } else {
+                Place::Items
+            }
+        }
         Source::Trial(_) => Place::Trials,
         Source::Days(Some(_), _) | Source::Lines(Some(_), _) | Source::Centers(Some(_), _)
             if !detailed =>
@@ -506,7 +639,15 @@ async fn check_values(
     let filters = &plan.query.filters;
     let (table, date, factor, limit) = match place {
         // Trials alone are bounded by the case and trial limits.
-        Place::Trials => return Ok(()),
+        Place::Plans
+        | Place::Supplies
+        | Place::Reasons
+        | Place::Orders
+        | Place::Trials
+        | Place::Releases
+        | Place::PurchaseDays => {
+            return Ok(());
+        }
         Place::Days => ("sim_daily", Some("day"), trials, MAX_DAY_VALUES),
         Place::Sites => ("sim_site_daily", Some("day"), trials, MAX_SITE_VALUES),
         Place::Lines => (
@@ -567,7 +708,7 @@ async fn check_values(
     check_count(usize::try_from(count).unwrap_or(usize::MAX), factor, limit)
 }
 
-fn check_count(rows: usize, factor: usize, limit: usize) -> Result<(), Error> {
+pub(super) fn check_count(rows: usize, factor: usize, limit: usize) -> Result<(), Error> {
     let values = rows.saturating_mul(factor);
     if values > limit {
         return Err(too_many_rows(format!(
@@ -577,6 +718,11 @@ fn check_count(rows: usize, factor: usize, limit: usize) -> Result<(), Error> {
     Ok(())
 }
 
+mod activity;
+pub(super) mod history;
+mod releases;
+pub use history::BaseUnit;
+use history::{History, item_member, item_type};
 /// Chooses the cases, the tables and the records of a request.
 pub(super) async fn prepare(
     db: &mut PgConnection,
@@ -633,6 +779,18 @@ pub(super) async fn prepare(
     // A failed case has no rows. It must not look like a case with zero lines.
     let (without, cases): (Vec<_>, Vec<_>) = cases.partition(|case| failed.contains_key(case));
     let mut plan = Plan {
+        center_days: tables.center_days,
+        weekly_cases: Vec::new(),
+        release_values: places
+            .get(&Place::Releases)
+            .into_iter()
+            .flatten()
+            .filter(|m| matches!(m.choice, Some("value" | "value_pct")))
+            .map(|m| m.key)
+            .collect(),
+        history: Arc::default(),
+        order_groups: BTreeMap::new(),
+        calendar: super::distribution::Calendar::default(),
         query,
         trials,
         all_trials,
@@ -664,16 +822,141 @@ pub(super) async fn prepare(
     for place in places.keys() {
         check_values(db, run.id, &plan, &every, *place, retained).await?;
     }
+    if places
+        .get(&Place::ItemWeeks)
+        .is_some_and(|ms| ms.iter().any(|m| m.choice == Some("stock_pct")))
+        && let Some(source) = stock_base(&plan)
+    {
+        check_values(db, run.id, &plan, &every, source, retained).await?;
+    }
+    if places
+        .get(&Place::Days)
+        .into_iter()
+        .flatten()
+        .any(|m| m.key == super::OPEN_LATE_LINES && m.choice == Some("lines_pct"))
+    {
+        let mut all_dates = plan.clone();
+        all_dates.query.filters.day = DateFilter::default();
+        all_dates.query.filters.week = DateFilter::default();
+        all_dates.query.filters.month = DateFilter::default();
+        check_values(db, run.id, &all_dates, &every, Place::Lines, retained).await?;
+    }
     // A record of the base can be absent in all shown cases.
     let bases: Vec<_> = bases
         .into_iter()
         .filter(|case| !plan.cases.contains(case))
         .collect();
     let known = [plan.cases.as_slice(), &bases].concat();
+    let checked = if matches!(retained, Retained::AutomaticLimits) {
+        every.as_slice()
+    } else {
+        known.as_slice()
+    };
+    if places.contains_key(&Place::Plans)
+        || places.contains_key(&Place::Supplies)
+        || places.contains_key(&Place::Orders)
+        || places.contains_key(&Place::Reasons)
+        || places.contains_key(&Place::Releases)
+        || places.contains_key(&Place::PurchaseDays)
+        || used.iter().any(|d| d.value_type() == DimensionType::Date)
+            && (!matches!(retained, Retained::Page)
+                || plan.query.metrics.iter().any(|m| m.choice.is_some()))
+    {
+        plan.calendar = super::distribution::calendar(db, run.id, &plan.query.filters).await?;
+    }
+    activity::check(db, run.id, &plan, checked, &places).await?;
+    if let Some(metrics) = places.get(&Place::Releases) {
+        releases::check(db, run.id, &plan, checked, metrics).await?;
+    }
+    for (place, key, table, column, limit) in [
+        (
+            Place::CenterDays,
+            "center_details",
+            "sim_center_detail",
+            "gap_s",
+            MAX_DAILY_VALUES,
+        ),
+        (
+            Place::Sites,
+            "scrap_days",
+            "sim_site_cost_day",
+            "scrapped_value",
+            300_000,
+        ),
+        (
+            Place::Sites,
+            "job_reasons",
+            "sim_site_cost_day",
+            "reason_lot_size",
+            300_000,
+        ),
+        (
+            Place::PurchaseDays,
+            "purchase_days",
+            "sim_purchase_day",
+            "orders",
+            4_000_000,
+        ),
+    ] {
+        let Some(metric) = places
+            .get(&place)
+            .into_iter()
+            .flatten()
+            .find(|m| m.detail().is_some_and(|d| d.0 == key))
+        else {
+            continue;
+        };
+        if place == Place::CenterDays && !tables.center_days {
+            continue;
+        }
+        let missing = history::missing_cases(db, run.id, key).await?;
+        let factory_stop = places[&place]
+            .iter()
+            .any(|m| m.key == super::STOP_OPEN_HOURS && !m.cost())
+            && !used.contains(&Dimension::WorkCenter);
+        if place == Place::CenterDays
+            && !factory_stop
+            && !used.contains(&Dimension::Day)
+            && !used.contains(&Dimension::Month)
+        {
+            plan.weekly_cases = missing;
+        } else if checked.iter().any(|c| missing.contains(c)) {
+            let mut faults = super::Faults(Vec::new());
+            faults.add(
+                super::MetricFaultCode::NotRecorded,
+                "unit",
+                Some(metric),
+                metric.reason(tables).into(),
+                None,
+            );
+            return Err(error::invalid_metric_request(faults.0));
+        }
+        if key == "job_reasons" && plan.query.metrics.iter().any(|m| m.key == "scrapped_value") {
+            continue;
+        }
+        check_detail(
+            db,
+            run.id,
+            &plan.query.filters,
+            checked,
+            place,
+            (table, column, limit),
+            MAX_DAILY_VALUES,
+        )
+        .await?;
+    }
+    history::check_sources(db, run.id, &plan, checked).await?;
     for dimension in plan.query.by.clone() {
         if dimension.value_type() == DimensionType::Id {
             let filters = &plan.query.filters;
-            let ids = present_ids(db, run.id, filters, &places, dimension, &known).await?;
+            // Hidden cases need distinct keys for the automatic limits. Only
+            // the selected cases and bases can supply labels for the answer.
+            let cases = if plan.query.metrics.iter().any(|m| m.choice.is_some()) {
+                checked
+            } else {
+                &known
+            };
+            let ids = present_ids(db, run.id, filters, &places, dimension, cases).await?;
             let rows = read_records(db, run.id, [&plan.cases, &bases], dimension, ids).await?;
             plan.records.insert(dimension, Records::new(rows));
         }
@@ -683,12 +966,60 @@ pub(super) async fn prepare(
             check_daily_rows(db, run.id, &plan, daily).await?;
         }
     }
+    plan.history =
+        Arc::new(history::read(db, run, tables, &plan, &places, checked, retained).await?);
     Ok(Prepared {
         plan,
         places,
         bases,
         every,
     })
+}
+
+async fn check_detail(
+    db: &mut PgConnection,
+    run: Uuid,
+    filters: &MetricFilters,
+    checked: &[Case],
+    place: Place,
+    (table, column, limit): (&str, &str, usize),
+    daily_limit: usize,
+) -> Result<(), Error> {
+    // Vendor IDs and their trial population exist even without purchase events.
+    if place == Place::PurchaseDays {
+        let mut sql = select(
+            "coalesce(sum(cardinality(orders)),0)",
+            "sim_vendor_result",
+            None,
+            run,
+            None,
+            filters,
+        );
+        releases::restrict(&mut sql, checked);
+        let n: i64 = sql.build_query_scalar().fetch_one(&mut *db).await?;
+        check_count(usize::try_from(n).unwrap_or(usize::MAX), 1, daily_limit)?;
+    }
+    let (columns, date, factor) = if place == Place::CenterDays {
+        let Some(cut) = Cut::read(db, run, CENTER_DAYS, filters).await? else {
+            return Ok(());
+        };
+        // Cut::values reads a contiguous slice, including gaps in a date list.
+        (
+            "count(*)".to_owned(),
+            None,
+            (cut.until - cut.from).saturating_mul(cut.trials),
+        )
+    } else {
+        (
+            format!("coalesce(sum(cardinality({column})),0)"),
+            Some("day"),
+            1,
+        )
+    };
+    let mut sql = select(&columns, table, date, run, None, filters);
+    releases::restrict(&mut sql, checked);
+    let n: i64 = sql.build_query_scalar().fetch_one(db).await?;
+    check_count(usize::try_from(n).unwrap_or(usize::MAX), factor, limit)
 }
 
 pub(super) async fn answer(
@@ -714,6 +1045,7 @@ pub(super) async fn answer(
             let mut table = table;
             for case in &plan.cases {
                 table = load(db, run.id, place, table, *case).await?;
+                check_rows(&plan.query, table.groups.len())?;
             }
             table
         };
@@ -733,6 +1065,9 @@ pub(super) async fn lines_without_cost(
     run: Uuid,
     plan: &Plan,
 ) -> sqlx::Result<Option<Vec<LinesWithoutCost>>> {
+    if !plan.release_values.is_empty() {
+        return releases::without_cost(db, run, plan).await.map(Some);
+    }
     if !plan.query.metrics.iter().any(|row| row.is_line_value()) {
         return Ok(None);
     }
@@ -861,6 +1196,17 @@ async fn load(
     let plan = Arc::clone(&table.plan);
     let filters = &plan.query.filters;
     match place {
+        Place::Plans | Place::Supplies | Place::Reasons | Place::Orders => {
+            activity::load(db, run, case, table, place).await
+        }
+        Place::Releases => {
+            let rows = releases::rows(db, run, case, filters).await?;
+            blocking(move || {
+                releases::add(&mut table, case, &rows)?;
+                Ok(table)
+            })
+            .await?
+        }
         Place::Trials => {
             let trials = results(db, run, case, &plan.trials, false).await?;
             add_trials(&mut table, case, &trials);
@@ -881,32 +1227,142 @@ async fn load(
         }
         Place::Lines => {
             let rows = line_rows(db, run, case, filters).await?;
-            calculate(table, case, rows, add_lines).await
+            blocking(move || {
+                add_lines(&mut table, case, &rows)?;
+                Ok(table)
+            })
+            .await?
         }
         Place::CenterDays => {
             let selected = filters.ids.contains_key(&Dimension::WorkCenter);
             let by_center = selected || plan.query.by.contains(&Dimension::WorkCenter);
-            let rows = center_rows(db, run, case, filters, by_center).await?;
-            calculate(table, case, rows, add_center_days).await
+            let daily = plan.center_days
+                && !plan.weekly_cases.contains(&case)
+                && table.metrics.iter().any(|m| m.station_detail());
+            let rows = center_rows(db, run, case, filters, by_center, daily).await?;
+            let mut weeks = BTreeMap::new();
+            if !daily
+                && table
+                    .metrics
+                    .iter()
+                    .any(|m| m.weekly() || m.key == super::STOP_OPEN_HOURS)
+            {
+                let columns = if !by_center
+                    && table
+                        .metrics
+                        .iter()
+                        .any(|m| m.cost() && m.key == super::STOP_OPEN_HOURS)
+                {
+                    "work_center_id,week,waiting_seconds,gap_seconds,coalesce((SELECT open_once_seconds FROM sim_shared_stop s WHERE (s.sim_run_id,s.policy_number,s.condition_number,s.work_center_id,s.week)=(sim_center_week.sim_run_id,sim_center_week.policy_number,sim_center_week.condition_number,sim_center_week.work_center_id,sim_center_week.week)),stop_open_seconds) AS stop_open_seconds"
+                } else {
+                    "work_center_id,week,waiting_seconds,gap_seconds,stop_open_seconds"
+                };
+                let mut query = select(
+                    columns,
+                    "sim_center_week",
+                    Some("week"),
+                    run,
+                    Some(case),
+                    filters,
+                );
+                for row in query.build_query_as::<CenterWeek>().fetch_all(db).await? {
+                    weeks.insert((row.work_center_id, row.week), row);
+                }
+            }
+            blocking(move || {
+                add_center_days(&mut table, case, &rows, &weeks);
+                table
+            })
+            .await
         }
         Place::Items => {
-            let rows = stock_rows(db, run, case, filters).await?;
-            calculate(table, case, rows, add_stock).await
+            let empty = table.metrics.iter().any(|m| m.key == "items_without_stock");
+            let coverage = table
+                .metrics
+                .iter()
+                .any(|m| m.choice == Some("days_of_supply"));
+            let rows = stock_rows(db, run, case, filters, empty, coverage).await?;
+            calculate(table, case, rows, |table, case, rows| {
+                add_stock(table, case, rows, None)
+            })
+            .await
         }
         Place::ItemWeeks => {
             let rows = weekly_stock_rows(db, run, case, filters).await?;
-            calculate(table, case, rows, add_stock).await
+            let mut totals = None;
+            if table.metrics.iter().any(|m| m.choice == Some("stock_pct"))
+                && let Some(source) = stock_base(&plan)
+            {
+                totals = Some(stock_totals(db, run, case, &plan, source).await?);
+            }
+            blocking(move || {
+                add_stock(&mut table, case, &rows, totals);
+                table
+            })
+            .await
         }
         Place::Supply => {
             let rows = supply_rows(db, run, case, filters).await?;
             calculate(table, case, rows, add_supply).await
         }
+        Place::PurchaseDays => {
+            let vendors = select(
+                "vendor_id",
+                "sim_vendor_result",
+                None,
+                run,
+                Some(case),
+                filters,
+            )
+            .build_query_scalar::<Uuid>()
+            .fetch_all(&mut *db)
+            .await?;
+            let rows = select(
+                "*",
+                "sim_purchase_day",
+                Some("day"),
+                run,
+                Some(case),
+                filters,
+            )
+            .build_query_as::<VendorRow>()
+            .fetch_all(db)
+            .await?;
+            blocking(move || {
+                add_purchase_days(&mut table, case, &vendors, &rows)?;
+                Ok(table)
+            })
+            .await?
+        }
         Place::Vendors => {
             let table_name = "sim_vendor_result";
             let rows = select("*", table_name, None, run, Some(case), filters)
                 .build_query_as()
-                .fetch_all(db)
+                .fetch_all(&mut *db)
                 .await?;
+            if rows.is_empty()
+                && table.metrics.iter().all(|m| m.purchase_detail())
+                && !table.plan.query.by.contains(&Dimension::Vendor)
+                && !filters.ids.contains_key(&Dimension::Vendor)
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT FROM sim_case_recording
+                     WHERE sim_run_id=$1 AND policy_number=$2 AND condition_number=$3
+                     AND 'purchase_days'=ANY(recorded_metrics))",
+                )
+                .bind(run)
+                .bind(i64::from(case.policy))
+                .bind(i64::from(case.condition))
+                .fetch_one(db)
+                .await?
+            {
+                let group = table.plan.group(|d| match d {
+                    Dimension::Policy => case.policy,
+                    Dimension::Condition => case.condition,
+                    _ => 0,
+                });
+                vendor_groups(&mut table, BTreeMap::from([(group, Vec::new())]));
+                return Ok(table);
+            }
             calculate(table, case, rows, add_vendors).await
         }
     }
@@ -982,14 +1438,22 @@ fn add_trials(table: &mut Table, case: Case, trials: &Results) {
         let read = match metric.source {
             Source::Trial(read) | Source::Jobs(read, _) => Some(read),
             Source::Days(read, _) | Source::Lines(read, _) | Source::Centers(read, _) => read,
-            Source::RunTimes(_) | Source::Items { .. } | Source::Supply(_) | Source::Vendors(_) => {
-                None
-            }
+            _ => None,
         };
         let Some(values) = trials.get(&trial) else {
             return Found::Missing;
         };
-        match read.and_then(|read| read(values)) {
+        if metric.choice == Some("stock_pct") {
+            return percent(values.stock_value_avg, values.stock_value_avg).into();
+        }
+        let amount = read.and_then(|read| read(values));
+        if metric.choice == Some("estimate_pct") {
+            return amount
+                .and_then(|x| percent(x, values.output_standard_cost))
+                .map(round_stored)
+                .into();
+        }
+        match amount {
             None if values.lines_due > 0
                 && values.lines_on_time == values.lines_due
                 && matches!(metric.source, Source::Lines(..)) =>
@@ -1008,7 +1472,8 @@ fn center_id(hours: &WorkCenterHours) -> Uuid {
 }
 
 fn add_centers(table: &mut Table, case: Case, trials: &Results) {
-    let selected = table.plan.query.filters.ids.get(&Dimension::WorkCenter);
+    let plan = Arc::clone(&table.plan);
+    let selected = plan.query.filters.ids.get(&Dimension::WorkCenter);
     let mut centers = BTreeMap::<Group, BTreeSet<Uuid>>::new();
     // Every trial has the same work centers.
     let first = trials.values().next();
@@ -1039,6 +1504,27 @@ fn add_centers(table: &mut Table, case: Case, trials: &Results) {
                 return Found::Missing;
             };
             let hours: Vec<_> = ids.iter().filter_map(|id| hours.get(id).copied()).collect();
+            if metric.key == super::STOP_OPEN_HOURS && metric.choice == Some("open_pct") {
+                // Each duration came from whole seconds. Six decimal places of
+                // hours lose at most 0.0018 seconds. Recover before adding centers.
+                let seconds = |h: Decimal| h.checked_mul(SECONDS_PER_HOUR).map(|s| s.round());
+                let open = hours
+                    .iter()
+                    .try_fold(Decimal::ZERO, |s, h| s.checked_add(seconds(h.open_hours)?));
+                let stop = if selected.is_none() && !plan.query.by.contains(&Dimension::WorkCenter)
+                {
+                    trials.get(&trial).and_then(|v| seconds(v.stop_open_hours?))
+                } else {
+                    hours.iter().try_fold(Decimal::ZERO, |s, h| {
+                        s.checked_add(seconds(h.stop_open_hours?)?)
+                    })
+                };
+                return stop
+                    .zip(open)
+                    .and_then(|(x, b)| percent(x, b))
+                    .map(round_stored)
+                    .into();
+            }
             let value = match hours[..] {
                 [] => None,
                 [only] => read(only),
@@ -1072,6 +1558,12 @@ struct CenterRow {
     run_seconds: Vec<i64>,
     standard_seconds: Vec<Decimal>,
     stop_seconds: Vec<i64>,
+    #[sqlx(default)]
+    gap_s: Vec<i64>,
+    #[sqlx(default)]
+    waiting_s: Vec<i64>,
+    #[sqlx(default)]
+    stop_open_s: Vec<i64>,
 }
 
 /// Seconds of some work centers on some days in one trial.
@@ -1114,7 +1606,21 @@ impl CenterRow {
     }
 }
 
-fn add_center_days(table: &mut Table, case: Case, rows: &[CenterRow]) {
+#[derive(sqlx::FromRow)]
+struct CenterWeek {
+    work_center_id: Uuid,
+    week: NaiveDate,
+    waiting_seconds: Vec<i64>,
+    gap_seconds: Option<Vec<i64>>,
+    stop_open_seconds: Vec<i64>,
+}
+
+fn add_center_days(
+    table: &mut Table,
+    case: Case,
+    rows: &[CenterRow],
+    weeks: &BTreeMap<(Uuid, NaiveDate), CenterWeek>,
+) {
     let plan = Arc::clone(&table.plan);
     let groups = by_days(
         &plan,
@@ -1127,6 +1633,56 @@ fn add_center_days(table: &mut Table, case: Case, rows: &[CenterRow]) {
         },
     );
     for (group, centers) in groups {
+        // A sparse week without a row has zero waits and stops.
+        let mut selected = BTreeSet::new();
+        if !weeks.is_empty() {
+            for (row, days) in &centers {
+                for &day in days {
+                    selected.insert((row.work_center_id, week(row.days[day])));
+                }
+            }
+        }
+        let station_value = |m: &Metric, trial: usize, open: Decimal| {
+            let seconds = if plan.center_days && !plan.weekly_cases.contains(&case) {
+                centers.iter().try_fold(Decimal::ZERO, |sum, (row, days)| {
+                    let values = match m.key {
+                        "free_hours" => &row.gap_s,
+                        "waiting_hours" => &row.waiting_s,
+                        _ => &row.stop_open_s,
+                    };
+                    let seconds = days.iter().try_fold(Decimal::ZERO, |s, d| {
+                        s.checked_add(Decimal::from(*values.get(d * plan.all_trials + trial)?))
+                    })?;
+                    sum.checked_add(if m.cost() {
+                        seconds.checked_mul(*plan.history.rates.get(&row.work_center_id)?)?
+                    } else {
+                        seconds
+                    })
+                })?
+            } else {
+                selected.iter().filter_map(|id| weeks.get(id)).try_fold(
+                    Decimal::ZERO,
+                    |s, row| {
+                        let values = match m.key {
+                            "free_hours" => row.gap_seconds.as_ref()?,
+                            "waiting_hours" => &row.waiting_seconds,
+                            _ => &row.stop_open_seconds,
+                        };
+                        let seconds = Decimal::from(*values.get(trial)?);
+                        s.checked_add(if m.cost() {
+                            seconds.checked_mul(*plan.history.rates.get(&row.work_center_id)?)?
+                        } else {
+                            seconds
+                        })
+                    },
+                )?
+            };
+            match m.choice {
+                Some("average_queue") => seconds.checked_div(open),
+                Some("open_pct") => percent(seconds, open),
+                _ => seconds.checked_div(SECONDS_PER_HOUR),
+            }
+        };
         // Every percent comes from the sums of the seconds.
         let time = |trial: usize| {
             let mut times = centers
@@ -1136,6 +1692,30 @@ fn add_center_days(table: &mut Table, case: Case, rows: &[CenterRow]) {
         };
         let value = |metric: &Metric, trial: usize| {
             let value = time(trial).and_then(|time| match metric.source {
+                Source::Weekly => station_value(metric, trial, time.open),
+                _ if metric.cost() => centers
+                    .iter()
+                    .try_fold(Decimal::ZERO, |sum, (row, days)| {
+                        let rate = *plan.history.rates.get(&row.work_center_id)?;
+                        let seconds = days.iter().try_fold(Decimal::ZERO, |s, d| {
+                            let t = row.time(*d, trial)?;
+                            s.checked_add(match metric.key {
+                                "open_hours" => t.open,
+                                "setup_hours" => t.setup,
+                                "run_hours" => t.run,
+                                "standard_hours" => t.standard,
+                                super::STOP_HOURS => t.stop,
+                                "efficiency_pct" => t.run.checked_sub(t.standard)?,
+                                "load_pct" => t.setup.checked_add(t.run)?,
+                                _ => return None,
+                            })
+                        })?;
+                        sum.checked_add(seconds.checked_mul(rate)?)
+                    })?
+                    .checked_div(SECONDS_PER_HOUR),
+                Source::Centers(..) if metric.key == super::STOP_OPEN_HOURS => {
+                    station_value(metric, trial, time.open)
+                }
                 Source::Centers(_, read) => read(&work_center_hours(
                     // The row belongs to the group and not to one work center.
                     ExtKey(String::new()),
@@ -1145,6 +1725,9 @@ fn add_center_days(table: &mut Table, case: Case, rows: &[CenterRow]) {
                     time.open / SECONDS_PER_HOUR,
                 )),
                 Source::RunTimes(read) => read(&RunTime {
+                    open: time.open,
+                    setup: time.setup,
+                    stop: time.stop,
                     standard: time.standard,
                     real: time.run,
                 }),
@@ -1172,7 +1755,7 @@ fn by_days<'a, R>(
         let mut of_row = BTreeMap::<Group, Vec<usize>>::new();
         for (index, day) in days(row).iter().copied().enumerate() {
             let monday = week(day);
-            if !filters.day.contains(day) || !filters.week.contains(monday) {
+            if !filters.includes(day) {
                 continue;
             }
             let group = plan.group(|dimension| match dimension {
@@ -1180,6 +1763,7 @@ fn by_days<'a, R>(
                 Dimension::Condition => case.condition,
                 Dimension::Day => date_number(day),
                 Dimension::Week => date_number(monday),
+                Dimension::Month => date_number(month(day)),
                 other => number(row, other),
             });
             of_row.entry(group).or_default().push(index);
@@ -1203,6 +1787,7 @@ struct DayRow {
     transit_value: Vec<Decimal>,
     processing_value: Vec<Decimal>,
     open_late_lines: Vec<i32>,
+    due: i64,
 }
 
 impl DayRow {
@@ -1242,12 +1827,20 @@ fn add_days(table: &mut Table, case: Case, rows: &[DayRow]) {
             Dimension::Condition => case.condition,
             Dimension::Day => date_number(row.day),
             Dimension::Week => date_number(week(row.day)),
+            Dimension::Month => date_number(month(row.day)),
             _ => 0,
         });
         groups.entry(group).or_default().push(row);
     }
     for (group, days) in groups {
         let value = |metric: &Metric, trial: usize| {
+            if metric.key == super::STOCK_VALUE && metric.choice == Some("stock_pct") {
+                let stock = weighted(
+                    days.iter()
+                        .map(|d| (d.stock_value.get(trial).copied(), d.seconds)),
+                );
+                return stock.and_then(|s| percent(s, s)).into();
+            }
             let Source::Days(_, columns) = metric.source else {
                 return Found::Missing;
             };
@@ -1256,6 +1849,33 @@ fn add_days(table: &mut Table, case: Case, rows: &[DayRow]) {
                 let total = values.try_fold(Decimal::ZERO, |sum, value| sum.checked_add(value?));
                 (total, day.seconds)
             };
+            if metric.unit == MetricUnit::Percent {
+                let areas = days
+                    .iter()
+                    .try_fold((Decimal::ZERO, Decimal::ZERO), |(a, b), d| {
+                        let length = Decimal::from(d.seconds);
+                        let base = match metric.choice {
+                            Some("lines_pct") => Decimal::from(d.due),
+                            Some("stock_pct") => *d.stock_value.get(trial)?,
+                            _ => [
+                                &d.stock_value,
+                                &d.wip_value,
+                                &d.transit_value,
+                                &d.processing_value,
+                            ]
+                            .into_iter()
+                            .try_fold(Decimal::ZERO, |s, x| s.checked_add(*x.get(trial)?))?,
+                        };
+                        Some((
+                            a.checked_add(of_day(d).0?.checked_mul(length)?)?,
+                            b.checked_add(base.checked_mul(length)?)?,
+                        ))
+                    });
+                return areas
+                    .and_then(|(a, b)| percent(a, b))
+                    .map(round_stored)
+                    .into();
+            }
             weighted(days.iter().map(of_day)).map(round_stored).into()
         };
         table.add(group, |_| true, value);
@@ -1271,6 +1891,19 @@ struct SiteRow {
     output_standard_cost: Vec<Decimal>,
     job_cost_at_standard: Vec<Decimal>,
     cause_scrap: Vec<Decimal>,
+    shipped_value: Vec<Decimal>,
+    #[sqlx(default)]
+    reason_lot_size: Vec<Decimal>,
+    #[sqlx(default)]
+    reason_run_time: Vec<Decimal>,
+    #[sqlx(default)]
+    reason_material: Vec<Decimal>,
+    #[sqlx(default)]
+    reason_source: Vec<Decimal>,
+    #[sqlx(default)]
+    scrapped_value: Vec<Decimal>,
+    #[sqlx(default)]
+    loss_value: Vec<Decimal>,
 }
 
 /// Adds the completed jobs of one trial.
@@ -1294,6 +1927,7 @@ fn add_sites(table: &mut Table, case: Case, rows: &[SiteRow]) {
             Dimension::Condition => case.condition,
             Dimension::Day => date_number(row.day),
             Dimension::Week => date_number(week(row.day)),
+            Dimension::Month => date_number(month(row.day)),
             Dimension::Site => table.plan.record(dimension, row.site_location_id),
             _ => 0,
         });
@@ -1314,7 +1948,36 @@ fn add_sites(table: &mut Table, case: Case, rows: &[SiteRow]) {
         };
         let value = |metric: &Metric, trial: usize| {
             let value = match metric.source {
-                Source::Jobs(_, read) => job_costs(&rows, trial).and_then(|costs| read(&costs)),
+                Source::Items { .. } => stock(trial).and_then(|s| percent(s, s)),
+                Source::Shipments => rows.iter().try_fold(Decimal::ZERO, |s, row| {
+                    s.checked_add(*row.shipped_value.get(trial)?)
+                }),
+                Source::Trial(_) if metric.cost_detail() => {
+                    let amount = rows.iter().try_fold(Decimal::ZERO, |s, row| {
+                        let list = match metric.key {
+                            "cause_lot_size" => &row.reason_lot_size,
+                            "cause_run_time" => &row.reason_run_time,
+                            "cause_source" => &row.reason_source,
+                            "cause_material" => &row.reason_material,
+                            "scrapped_value" => &row.scrapped_value,
+                            "loss_value" => &row.loss_value,
+                            _ => return None,
+                        };
+                        s.checked_add(*list.get(trial)?)
+                    });
+                    if metric.choice == Some("estimate_pct") {
+                        amount.and_then(|a| percent(a, job_costs(&rows, trial)?.output))
+                    } else {
+                        amount
+                    }
+                }
+                Source::Jobs(_, read) => job_costs(&rows, trial).and_then(|costs| {
+                    if metric.choice == Some("estimate_pct") {
+                        percent(read(&costs)?, costs.output)
+                    } else {
+                        read(&costs)
+                    }
+                }),
                 _ => stock(trial),
             };
             value.map(round_stored).into()
@@ -1338,6 +2001,22 @@ struct LineRow {
 }
 
 impl LineRow {
+    fn group(&self, plan: &Plan, case: Case) -> Group {
+        plan.group(|dimension| match dimension {
+            Dimension::Policy => case.policy,
+            Dimension::Condition => case.condition,
+            Dimension::Day => date_number(self.need_date),
+            Dimension::Week => date_number(week(self.need_date)),
+            Dimension::Month => date_number(month(self.need_date)),
+            Dimension::Item => plan.record(dimension, self.item_id),
+            Dimension::Site => plan.record(dimension, self.site_location_id),
+            Dimension::Customer => plan.record(dimension, self.customer_id),
+            Dimension::Order => plan.record(dimension, self.sales_order_id),
+            Dimension::Line => plan.record(dimension, self.sales_order_line_id),
+            _ => 0,
+        })
+    }
+
     /// Returns the days past the need date and whether the line shipped.
     fn result(&self, trial: usize) -> Option<(u32, bool)> {
         let days = |list: &[Option<i16>]| {
@@ -1353,6 +2032,7 @@ impl Tally {
     fn count(&mut self, days: u32, shipped: bool) {
         self.due += 1;
         self.past_days += days;
+        self.most_past = self.most_past.max(days);
         if shipped && days == 0 {
             self.on_time += 1;
         } else if shipped {
@@ -1371,14 +2051,223 @@ impl Tally {
     }
 }
 
-fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) {
+fn matches_sale(metric: &Metric, days: u32, shipped: bool) -> bool {
+    match metric.key {
+        "lines_on_time" => shipped && days == 0,
+        "lines_late" => shipped && days > 0,
+        super::NOT_SHIPPED => !shipped,
+        "missed_lines" => !shipped || days > 0,
+        _ => true,
+    }
+}
+
+// The denominator keeps the selected dates and records, including all late classes.
+fn sale(
+    metric: &Metric,
+    rows: &[&LineRow],
+    trial: usize,
+    class: Option<u32>,
+    classes: Option<&BTreeSet<LateClass>>,
+) -> Option<Decimal> {
+    let orders = matches!(metric.choice, Some("orders" | "orders_pct"));
+    let mut all = BTreeSet::new();
+    let mut matching = BTreeSet::new();
+    let (mut part, mut base) = (Decimal::ZERO, Decimal::ZERO);
+    let mut valued = false;
+    for row in rows {
+        let (days, shipped) = row.result(trial)?;
+        let actual = if shipped {
+            LateClass::of_days(days)
+        } else {
+            LateClass::NotShipped
+        };
+        let selected = class.is_none_or(|n| n == class_number(actual))
+            && classes.is_none_or(|set| set.contains(&actual))
+            && matches_sale(metric, days, shipped);
+        if orders {
+            all.insert(row.sales_order_id);
+            if selected {
+                matching.insert(row.sales_order_id);
+            }
+            continue;
+        }
+        let amount = if metric.quantity() {
+            row.quantity
+        } else if metric.is_line_value() {
+            let Some(cost) = row.standard_cost else {
+                continue;
+            };
+            valued = true;
+            row.quantity.checked_mul(cost)?
+        } else {
+            Decimal::ONE
+        };
+        if metric.unit == MetricUnit::Percent {
+            base = base.checked_add(amount)?;
+        }
+        if selected {
+            part = part.checked_add(amount)?
+        }
+    }
+    if orders {
+        part = Decimal::from(matching.len());
+        base = Decimal::from(all.len());
+    }
+    if metric.is_line_value() && !valued {
+        return None;
+    }
+    if metric.unit == MetricUnit::Percent {
+        percent(part, base)
+    } else {
+        Some(part)
+    }
+}
+
+fn check_expansion(q: &Query, groups: usize, trials: usize) -> Result<(), Error> {
+    // Each generated group holds one value for every selected trial,
+    // even when the trials do not appear as separate answer rows.
+    check_count(groups, trials, MAX_LINE_VALUES)?;
+    let mut size = groups;
+    if q.by.contains(&Dimension::Trial) {
+        size = size.saturating_mul(trials);
+    }
+    check_rows(q, size)
+}
+
+// A sales table has no row on a day without an event. Build the
+// selected periods once, including exact intersections of weeks and months.
+fn empty_periods(
+    table: &mut Table,
+    case: Case,
+    present: impl Iterator<Item = Group>,
+) -> Result<(), Error> {
     let plan = Arc::clone(&table.plan);
+    let q = &plan.query;
+    let dated = |d: &Dimension| d.value_type() == DimensionType::Date;
+    let count_time = q.count_by.is_some_and(|dims| dims.iter().any(dated));
+    let count_classes = q.count_by == Some(&[Dimension::LateClass][..]);
+    let calendar_only =
+        q.by.iter()
+            .all(|d| TRIALS.contains(d) || dated(d) || count_classes && *d == Dimension::LateClass);
+    let monthly_page = q.count_by.is_none()
+        && q.by.contains(&Dimension::Month)
+        && !q.by.contains(&Dimension::Line);
+    let needs_zeros = count_time
+        || monthly_page
+        || calendar_only && (q.count_by.is_some() || !q.by.iter().any(dated));
+    if !needs_zeros
+        || !table
+            .metrics
+            .iter()
+            .any(|m| m.choice.is_some() && m.is_sum())
+    {
+        return Ok(());
+    }
+    let periods: BTreeSet<_> = plan
+        .calendar
+        .days
+        .keys()
+        .map(|&n| {
+            let day = date_of(n);
+            plan.group(|d| match d {
+                Dimension::Day => n,
+                Dimension::Week => date_number(week(day)),
+                Dimension::Month => date_number(month(day)),
+                _ => 0,
+            })
+        })
+        .collect();
+    let present: BTreeSet<_> = present.collect();
+    let mut records = BTreeSet::new();
+    if calendar_only {
+        let key = plan.group(|d| match d {
+            Dimension::Policy => case.policy,
+            Dimension::Condition => case.condition,
+            _ => 0,
+        });
+        if let Some(i) = q.by.iter().position(|d| *d == Dimension::LateClass) {
+            for class in LateClass::ALL {
+                if q.filters
+                    .late_class
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&class))
+                {
+                    let mut member = key;
+                    member[i] = class_number(class);
+                    records.insert(member);
+                }
+            }
+        } else {
+            records.insert(key);
+        }
+    } else {
+        for mut key in present.iter().copied() {
+            for (n, d) in key.iter_mut().zip(&q.by) {
+                if dated(d) {
+                    *n = 0;
+                }
+            }
+            records.insert(key);
+        }
+    }
+    let no_date = !q.by.iter().any(dated);
+    let periods = if no_date {
+        BTreeSet::from([Group::default()])
+    } else {
+        periods
+    };
+    check_expansion(
+        q,
+        records.len().saturating_mul(periods.len()),
+        plan.trials.len(),
+    )?;
+    if count_time && records.len() > super::MAX_GROUPS {
+        return Err(too_many_rows(format!(
+            "The answer has more than {} groups. Select fewer records.",
+            super::MAX_GROUPS
+        )));
+    }
+    for record in records {
+        for period in &periods {
+            let mut key = record;
+            for (i, d) in q.by.iter().enumerate() {
+                if dated(d) {
+                    key[i] = period[i];
+                }
+            }
+            if !present.contains(&key) {
+                table.add(
+                    key,
+                    |_| true,
+                    |m, _| m.is_sum().then_some(Decimal::ZERO).into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) -> Result<(), Error> {
+    let plan = Arc::clone(&table.plan);
+    let monthly_sum = plan.query.count_by.is_none()
+        && plan.query.by.contains(&Dimension::Month)
+        && table.metrics.iter().any(|m| m.is_sum());
     let by_class = plan.query.by.contains(&Dimension::LateClass);
     let classes = plan.query.filters.late_class.as_ref();
+    let filtered_share = classes.is_some()
+        && table
+            .metrics
+            .iter()
+            .any(|m| matches!(m.source, Source::Sales) && m.unit == MetricUnit::Percent);
     let last = plan.trials.last().map_or(0, |trial| trial + 1);
     let mut groups = BTreeMap::<Group, Vec<Tally>>::new();
     // Most groups with a class have only a few trials.
     let mut of_class = BTreeMap::<Group, BTreeMap<usize, Tally>>::new();
+    let sales = table
+        .metrics
+        .iter()
+        .any(|m| matches!(m.source, Source::Sales));
+    let mut members = BTreeMap::<Group, Vec<&LineRow>>::new();
     let by_value = table.metrics.iter().any(|metric| metric.is_line_value());
     for row in rows {
         let cost = row.standard_cost.filter(|_| by_value);
@@ -1389,18 +2278,10 @@ fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) {
                 tally.add_value(value, days, shipped);
             }
         };
-        let group = plan.group(|dimension| match dimension {
-            Dimension::Policy => case.policy,
-            Dimension::Condition => case.condition,
-            Dimension::Day => date_number(row.need_date),
-            Dimension::Week => date_number(week(row.need_date)),
-            Dimension::Item => plan.record(dimension, row.item_id),
-            Dimension::Site => plan.record(dimension, row.site_location_id),
-            Dimension::Customer => plan.record(dimension, row.customer_id),
-            Dimension::Order => plan.record(dimension, row.sales_order_id),
-            Dimension::Line => plan.record(dimension, row.sales_order_line_id),
-            _ => 0,
-        });
+        let group = row.group(&plan, case);
+        if sales {
+            members.entry(group).or_default().push(row);
+        }
         let results = plan
             .trials
             .iter()
@@ -1415,7 +2296,7 @@ fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) {
             continue;
         }
         let mut of_row = BTreeMap::<LateClass, Vec<(usize, u32, bool)>>::new();
-        if plan.query.keeps_empty {
+        if plan.query.keeps_empty || monthly_sum || filtered_share {
             // Without these zeros, the number of units depends on the results of other trials.
             let selected = |class: &LateClass| classes.is_none_or(|rows| rows.contains(class));
             let selected = LateClass::ALL.into_iter().filter(selected);
@@ -1447,7 +2328,18 @@ fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) {
             }
         }
     }
-    let read = |metric: &Metric, tally: &Tally| {
+    let read = |metric: &Metric, tally: &Tally, mut group: Group, trial: usize| {
+        if matches!(metric.source, Source::Sales) {
+            let class = plan
+                .query
+                .by
+                .iter()
+                .position(|d| *d == Dimension::LateClass)
+                .map(|i| std::mem::take(&mut group[i]));
+            return sale(metric, &members[&group], trial, class, classes)
+                .map(round_stored)
+                .into();
+        }
         let Source::Lines(_, read) = metric.source else {
             return Found::Missing;
         };
@@ -1462,26 +2354,30 @@ fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) {
             value => value.map(round_stored).into(),
         }
     };
+    empty_periods(table, case, groups.keys().chain(of_class.keys()).copied())?;
     for (group, tallies) in groups {
         table.add(
             group,
             |trial| tallies[trial].due > 0,
-            |metric, trial| read(metric, &tallies[trial]),
+            |metric, trial| read(metric, &tallies[trial], group, trial),
         );
     }
     let none = Tally::default();
     for (group, tallies) in of_class {
         table.add(
             group,
-            |trial| tallies.contains_key(&trial),
-            |metric, trial| read(metric, tallies.get(&trial).unwrap_or(&none)),
+            |trial| monthly_sum || filtered_share || tallies.contains_key(&trial),
+            |metric, trial| read(metric, tallies.get(&trial).unwrap_or(&none), group, trial),
         );
     }
+    Ok(())
 }
 
 /// The stock of an item at a site.
 #[derive(Debug, sqlx::FromRow)]
 struct StockRow {
+    #[sqlx(default)]
+    demand: Decimal,
     item_id: Uuid,
     site_location_id: Uuid,
     standard_cost: Decimal,
@@ -1490,6 +2386,7 @@ struct StockRow {
     seconds: Vec<i32>,
     /// The trials of one day after those of the day before.
     unit_seconds: Vec<Decimal>,
+    empty_seconds: Vec<i32>,
 }
 
 impl StockRow {
@@ -1508,9 +2405,102 @@ impl StockRow {
     }
 }
 
-fn add_stock(table: &mut Table, case: Case, rows: &[StockRow]) {
+type StockGroup<'a> = [(&'a StockRow, Vec<usize>)];
+
+fn stock_area(places: &StockGroup<'_>, trial: usize, value: bool) -> Option<Decimal> {
+    places.iter().try_fold(Decimal::ZERO, |sum, (row, days)| {
+        let trials = row.unit_seconds.len().checked_div(row.seconds.len())?;
+        let area = days.iter().try_fold(Decimal::ZERO, |a, d| {
+            a.checked_add(*row.unit_seconds.get(d * trials + trial)?)
+        })?;
+        sum.checked_add(if value {
+            area.checked_mul(row.standard_cost)?
+        } else {
+            area
+        })
+    })
+}
+
+fn empty_stock(places: &StockGroup<'_>, trial: usize, count: bool) -> Option<Decimal> {
+    let mut items = BTreeSet::new();
+    let (mut empty, mut elapsed) = (Decimal::ZERO, Decimal::ZERO);
+    for (row, days) in places {
+        let trials = row.empty_seconds.len().checked_div(row.seconds.len())?;
+        for &d in days {
+            let seconds = *row.empty_seconds.get(d * trials + trial)?;
+            if seconds > 0 {
+                items.insert(row.item_id);
+            }
+            empty = empty.checked_add(seconds.into())?;
+            elapsed = elapsed.checked_add(row.seconds[d].into())?;
+        }
+    }
+    if count {
+        Some(Decimal::from(items.len()))
+    } else {
+        percent(empty, elapsed)
+    }
+}
+
+type StockTotals = BTreeMap<(Group, usize), Option<Decimal>>;
+
+// Old weekly rows cover only the leading items. With an explicit item
+// filter the denominator is restricted to those selected records.
+fn stock_base(plan: &Plan) -> Option<Place> {
+    let q = &plan.query;
+    if q.filters.ids.contains_key(&Dimension::Item) {
+        None
+    } else if q.by.contains(&Dimension::Site) || q.filters.ids.contains_key(&Dimension::Site) {
+        Some(Place::Sites)
+    } else {
+        Some(Place::Days)
+    }
+}
+
+async fn stock_totals(
+    db: &mut PgConnection,
+    run: Uuid,
+    case: Case,
+    plan: &Plan,
+    source: Place,
+) -> sqlx::Result<StockTotals> {
+    let (table, site) = if source == Place::Sites {
+        ("sim_site_daily", "site_location_id")
+    } else {
+        ("sim_daily", "NULL::uuid")
+    };
+    let columns = format!("day,seconds,stock_value,{site}");
+    let mut sql = select(
+        &columns,
+        table,
+        Some("day"),
+        run,
+        Some(case),
+        &plan.query.filters,
+    );
+    let rows: Vec<(NaiveDate, i32, Vec<Decimal>, Option<Uuid>)> =
+        sql.build_query_as().fetch_all(db).await?;
+    let mut totals = StockTotals::new();
+    for (day, seconds, stock, site) in rows {
+        let group = plan.group(|d| match d {
+            Dimension::Policy => case.policy,
+            Dimension::Condition => case.condition,
+            Dimension::Week => date_number(week(day)),
+            Dimension::Site => site.map_or(0, |id| plan.record(d, id)),
+            _ => 0,
+        });
+        for &trial in &plan.trials {
+            let total = totals.entry((group, trial)).or_insert(Some(Decimal::ZERO));
+            *total = total
+                .and_then(|sum| sum.checked_add(stock.get(trial)?.checked_mul(seconds.into())?));
+        }
+    }
+    Ok(totals)
+}
+
+fn add_stock(table: &mut Table, case: Case, rows: &[StockRow], base: Option<StockTotals>) {
     let plan = Arc::clone(&table.plan);
-    // The average of each item and site comes first, then the sum.
+    // Group each day once. Shares retain the site and explicit filters.
     let groups = by_days(
         &plan,
         case,
@@ -1519,11 +2509,100 @@ fn add_stock(table: &mut Table, case: Case, rows: &[StockRow]) {
         |row, dimension| match dimension {
             Dimension::Item => plan.record(dimension, row.item_id),
             Dimension::Site => plan.record(dimension, row.site_location_id),
+            Dimension::ItemType => plan.history.items[&(row.item_id, row.site_location_id)]
+                .0
+                .unwrap_or_default(),
             _ => 0,
         },
     );
+    let base_group = |mut group: Group| {
+        for (i, d) in plan.query.by.iter().enumerate() {
+            if matches!(d, Dimension::Item | Dimension::ItemType) {
+                group[i] = 0;
+            }
+        }
+        group
+    };
+    let from_items = base.is_none();
+    let mut totals = base.unwrap_or_default();
+    if from_items && table.metrics.iter().any(|m| m.choice == Some("stock_pct")) {
+        for (group, places) in &groups {
+            for &trial in &plan.trials {
+                let total = totals
+                    .entry((base_group(*group), trial))
+                    .or_insert(Some(Decimal::ZERO));
+                *total = total.and_then(|sum| sum.checked_add(stock_area(places, trial, true)?));
+            }
+        }
+    }
     for (group, places) in groups {
+        let mut by_type = BTreeMap::<_, Vec<_>>::new();
+        for t in table.metrics.iter().filter_map(|m| m.stock_type()) {
+            let selected = places.iter().filter(|(r, _)| {
+                plan.history
+                    .items
+                    .get(&(r.item_id, r.site_location_id))
+                    .and_then(|v| v.0)
+                    .map(item_type)
+                    == Some(t)
+            });
+            by_type.insert(t, selected.cloned().collect());
+        }
         let value = |metric: &Metric, trial: usize| {
+            let places = metric.stock_type().map_or(&places, |t| &by_type[t]);
+            if places.is_empty() && metric.choice != Some("stock_pct") {
+                return if metric.choice == Some("days_of_supply") {
+                    Found::Missing
+                } else {
+                    Some(Decimal::ZERO).into()
+                };
+            }
+            if metric.key == "items_without_stock" {
+                return empty_stock(places, trial, metric.unit == MetricUnit::Count)
+                    .map(round_stored)
+                    .into();
+            }
+            if metric.choice == Some("stock_pct") {
+                let value = stock_area(places, trial, true)
+                    .and_then(|a| percent(a, (*totals.get(&(base_group(group), trial))?)?));
+                return value.map(round_stored).into();
+            }
+            if metric.choice.is_some() {
+                let coverage = metric.choice == Some("days_of_supply");
+                let valued = if coverage {
+                    plan.history.at_cost(&plan.query, metric, group)
+                } else {
+                    !metric.quantity()
+                };
+                let amount = stock_area(places, trial, valued);
+                let mut seconds = BTreeMap::new();
+                for (row, days) in places {
+                    for &day in days {
+                        seconds.insert(row.days[day], row.seconds[day]);
+                    }
+                }
+                let elapsed = seconds.values().map(|s| Decimal::from(*s)).sum();
+                if coverage {
+                    let demand = places.iter().try_fold(Decimal::ZERO, |sum, (r, _)| {
+                        sum.checked_add(if valued {
+                            r.demand.checked_mul(r.standard_cost)?
+                        } else {
+                            r.demand
+                        })
+                    });
+                    return amount
+                        .and_then(|a| {
+                            a.checked_mul(plan.history.days)?
+                                .checked_div(demand?.checked_mul(elapsed)?)
+                        })
+                        .map(round_stored)
+                        .into();
+                }
+                return amount
+                    .and_then(|v| v.checked_div(elapsed))
+                    .map(round_stored)
+                    .into();
+            }
             let Source::Items { value } = metric.source else {
                 return Found::Missing;
             };
@@ -1584,7 +2663,12 @@ fn add_supply(table: &mut Table, case: Case, rows: &[SupplyRow]) {
 /// The purchases from a vendor, with one element for each trial.
 #[derive(Debug, sqlx::FromRow)]
 struct VendorRow {
+    #[sqlx(default)]
+    day: Option<NaiveDate>,
+    #[sqlx(default)]
+    highest_late_days: Vec<Option<i16>>,
     vendor_id: Uuid,
+    #[sqlx(default)]
     sold_items: i32,
     orders: Vec<i32>,
     deliveries: Vec<i32>,
@@ -1592,6 +2676,7 @@ struct VendorRow {
     late_days: Vec<i32>,
     purchase_value: Vec<Decimal>,
     price_difference: Vec<Decimal>,
+    #[sqlx(default)]
     stock_value: Vec<Decimal>,
 }
 
@@ -1599,6 +2684,13 @@ impl VendorRow {
     fn add_to(&self, sum: Purchases, trial: usize) -> Option<Purchases> {
         let count = |list: &[i32]| list.get(trial).copied().map(Decimal::from);
         Some(Purchases {
+            highest: sum.highest.max(
+                self.highest_late_days
+                    .get(trial)
+                    .copied()
+                    .flatten()
+                    .map(Decimal::from),
+            ),
             orders: sum.orders + count(&self.orders)?,
             deliveries: sum.deliveries + count(&self.deliveries)?,
             on_time: sum.on_time + count(&self.on_time)?,
@@ -1607,10 +2699,82 @@ impl VendorRow {
             price_difference: sum
                 .price_difference
                 .checked_add(*self.price_difference.get(trial)?)?,
-            stock_value: sum.stock_value.checked_add(*self.stock_value.get(trial)?)?,
+            stock_value: if self.day.is_some() {
+                sum.stock_value
+            } else {
+                sum.stock_value.checked_add(*self.stock_value.get(trial)?)?
+            },
             sold_items: sum.sold_items + Decimal::from(self.sold_items),
         })
     }
+}
+
+// A sparse recording still has every vendor and counted period in its population.
+fn add_purchase_days(
+    table: &mut Table,
+    case: Case,
+    vendors: &[Uuid],
+    rows: &[VendorRow],
+) -> Result<(), Error> {
+    let plan = Arc::clone(&table.plan);
+    let group = |vendor: u32, day: NaiveDate| {
+        plan.group(|dimension| match dimension {
+            Dimension::Policy => case.policy,
+            Dimension::Condition => case.condition,
+            Dimension::Vendor => vendor,
+            Dimension::Day => date_number(day),
+            Dimension::Week => date_number(week(day)),
+            Dimension::Month => date_number(month(day)),
+            _ => 0,
+        })
+    };
+    let mut groups = BTreeMap::<Group, Vec<&VendorRow>>::new();
+    if !vendors.is_empty() || !plan.query.filters.ids.contains_key(&Dimension::Vendor) {
+        let dates = plan.calendar.days.keys().map(|&d| date_of(d));
+        let periods: BTreeMap<_, _> = dates.map(|d| (group(0, d), d)).collect();
+        let n = if plan.query.by.contains(&Dimension::Vendor) {
+            vendors.len()
+        } else {
+            1
+        };
+        check_rows(
+            &plan.query,
+            n.saturating_mul(periods.len()).saturating_mul(
+                if plan.query.by.contains(&Dimension::Trial) {
+                    plan.trials.len()
+                } else {
+                    1
+                },
+            ),
+        )?;
+        check_count(
+            n.saturating_mul(periods.len()),
+            plan.trials.len(),
+            4_000_000,
+        )?;
+        if plan.query.by.contains(&Dimension::Vendor) {
+            for &vendor in vendors {
+                let number = plan.record(Dimension::Vendor, vendor);
+                for &day in periods.values() {
+                    groups.entry(group(number, day)).or_default();
+                }
+            }
+        } else {
+            for period in periods.into_keys() {
+                groups.entry(period).or_default();
+            }
+        }
+    }
+    for row in rows {
+        if let Some(day) = row.day {
+            groups
+                .entry(group(plan.record(Dimension::Vendor, row.vendor_id), day))
+                .or_default()
+                .push(row);
+        }
+    }
+    vendor_groups(table, groups);
+    Ok(())
 }
 
 fn add_vendors(table: &mut Table, case: Case, rows: &[VendorRow]) {
@@ -1624,6 +2788,10 @@ fn add_vendors(table: &mut Table, case: Case, rows: &[VendorRow]) {
         });
         groups.entry(group).or_default().push(row);
     }
+    vendor_groups(table, groups);
+}
+
+fn vendor_groups(table: &mut Table, groups: BTreeMap<Group, Vec<&VendorRow>>) {
     for (group, rows) in groups {
         let value = |metric: &Metric, trial: usize| {
             let Source::Vendors(read) = metric.source else {
@@ -1677,6 +2845,11 @@ fn select(
         // Monday is day 1 of the week.
         let week = format!("({date} - extract(isodow FROM {date})::integer + 1)");
         dates(&mut sql, &week, &filters.week);
+        dates(
+            &mut sql,
+            &format!("date_trunc('month',{date}::timestamp)::date"),
+            &filters.month,
+        );
     }
     for (dimension, column) in [
         (Dimension::Item, "item_id"),
@@ -1692,6 +2865,32 @@ fn select(
             sql.push(format!(" AND {column} = ANY(")).push_bind(ids);
             sql.push(")");
         }
+    }
+    if let Some(types) = &filters.order_type {
+        sql.push(" AND order_type=ANY(")
+            .push_bind(types.iter().cloned().collect::<Vec<_>>())
+            .push(")");
+    }
+    if filters.item_type.is_some() || filters.ids.contains_key(&Dimension::BaseUnit) {
+        let table = if table == activity::BOOKINGS {
+            "bookings"
+        } else if table == releases::SOURCE {
+            "release_rows"
+        } else {
+            table
+        };
+        sql.push(format!(" AND EXISTS(SELECT FROM sim_item_fact f WHERE f.sim_run_id={table}.sim_run_id AND f.item_id={table}.item_id AND f.site_location_id={table}.site_location_id"));
+        if let Some(types) = &filters.item_type {
+            sql.push(" AND f.item_type=ANY(")
+                .push_bind(types.iter().cloned().collect::<Vec<_>>())
+                .push(")");
+        }
+        if let Some(ids) = filters.ids.get(&Dimension::BaseUnit) {
+            sql.push(" AND f.base_unit_id=ANY(")
+                .push_bind(ids.iter().copied().collect::<Vec<_>>())
+                .push(")");
+        }
+        sql.push(")");
     }
     sql
 }
@@ -1709,7 +2908,8 @@ async fn day_rows(
             |metric| matches!(metric.source, Source::Days(_, columns) if columns.contains(&column)),
         )
     };
-    let mut columns = "day, seconds".to_owned();
+    let cumulative = metrics.iter().any(|m| m.choice == Some("lines_pct"));
+    let mut columns = "day, seconds, 0::bigint AS due".to_owned();
     for (column, name, value_type) in [
         (DayColumn::Purchased, "purchased_value", "numeric"),
         (DayColumn::Assembly, "assembly_value", "numeric"),
@@ -1720,16 +2920,48 @@ async fn day_rows(
         (DayColumn::Processing, "processing_value", "numeric"),
         (DayColumn::OpenLateLines, "open_late_lines", "integer"),
     ] {
-        columns += &if used(column) {
+        let base = metrics.iter().any(|m| match m.choice {
+            Some("stock_pct") => column == DayColumn::Stock,
+            Some("inventory_pct") => matches!(
+                column,
+                DayColumn::Stock | DayColumn::Wip | DayColumn::Transit | DayColumn::Processing
+            ),
+            _ => false,
+        });
+        columns += &if used(column) || base {
             format!(", {name}")
         } else {
             format!(", '{{}}'::{value_type}[] AS {name}")
         };
     }
-    select(&columns, "sim_daily", Some("day"), run, Some(case), filters)
-        .build_query_as()
+    let mut rows: Vec<DayRow> =
+        select(&columns, "sim_daily", Some("day"), run, Some(case), filters)
+            .build_query_as()
+            .fetch_all(&mut *db)
+            .await?;
+    if cumulative {
+        // Include lines due before the date filter. Read the line history once.
+        let due: Vec<(NaiveDate, i64)> = sqlx::query_as(
+            "SELECT need_date, count(*) FROM sim_line_result
+             WHERE sim_run_id=$1 AND policy_number=$2 AND condition_number=$3
+             GROUP BY need_date ORDER BY need_date",
+        )
+        .bind(run)
+        .bind(i64::from(case.policy))
+        .bind(i64::from(case.condition))
         .fetch_all(db)
-        .await
+        .await?;
+        rows.sort_by_key(|r| r.day);
+        let mut due = due.into_iter().peekable();
+        let mut count = 0;
+        for row in &mut rows {
+            while let Some((_, n)) = due.next_if(|(day, _)| *day <= row.day) {
+                count += n;
+            }
+            row.due = count;
+        }
+    }
+    Ok(rows)
 }
 
 async fn site_rows(
@@ -1740,12 +2972,19 @@ async fn site_rows(
     metrics: &[&Metric],
 ) -> sqlx::Result<Vec<SiteRow>> {
     // The arrays that no metric needs stay in the database.
-    let is_job = |metric: &&Metric| matches!(metric.source, Source::Jobs(..));
+    let is_job =
+        |metric: &&Metric| metric.cost_detail() || matches!(metric.source, Source::Jobs(..));
     let jobs = metrics.iter().any(is_job);
     let stock = !metrics.iter().all(is_job);
     let mut columns = "site_location_id, day, seconds".to_owned();
     for (used, name) in [
         (stock, "stock_value"),
+        (
+            metrics
+                .iter()
+                .any(|m| matches!(m.source, Source::Shipments)),
+            "shipped_value",
+        ),
         (jobs, "output_standard_cost"),
         (jobs, "job_cost_at_standard"),
         (jobs, "cause_scrap"),
@@ -1756,17 +2995,19 @@ async fn site_rows(
             format!(", '{{}}'::numeric[] AS {name}")
         };
     }
-    select(
-        &columns,
-        "sim_site_daily",
-        Some("day"),
-        run,
-        Some(case),
-        filters,
-    )
-    .build_query_as()
-    .fetch_all(db)
-    .await
+    let source = if metrics.iter().any(|m| m.cost_detail()) {
+        for m in metrics.iter().filter(|m| m.cost_detail()) {
+            columns.push(',');
+            columns.push_str(&m.key.replace("cause_", "reason_"));
+        }
+        "sim_site_daily JOIN sim_site_cost_day USING(sim_run_id,policy_number,condition_number,site_location_id,day)"
+    } else {
+        "sim_site_daily"
+    };
+    select(&columns, source, Some("day"), run, Some(case), filters)
+        .build_query_as()
+        .fetch_all(db)
+        .await
 }
 
 async fn line_rows(
@@ -1843,8 +3084,7 @@ impl Cut {
         };
         let size = |count: i32| usize::try_from(count).unwrap_or_default();
         let dates = first_day.iter_days().take(size(days)).enumerate();
-        let selected = dates
-            .filter(|(_, day)| filters.day.contains(*day) && filters.week.contains(week(*day)));
+        let selected = dates.filter(|(_, day)| filters.includes(*day));
         let (places, dates): (Vec<_>, Vec<_>) = selected.unzip();
         let ends = places.first().zip(places.last());
         Ok(ends.map(|(first, last)| Self {
@@ -1892,6 +3132,10 @@ async fn check_daily_rows(
     };
     let columns = [
         (Dimension::Item, "item_id"),
+        (
+            Dimension::ItemType,
+            "(SELECT f.item_type FROM sim_item_fact f WHERE f.sim_run_id=sim_item_daily.sim_run_id AND f.item_id=sim_item_daily.item_id AND f.site_location_id=sim_item_daily.site_location_id)",
+        ),
         (Dimension::Site, "site_location_id"),
         (Dimension::WorkCenter, "work_center_id"),
     ];
@@ -1910,11 +3154,16 @@ async fn check_daily_rows(
     };
     let dates = if has(Dimension::Day) {
         cut.dates.len()
-    } else if has(Dimension::Week) {
+    } else if has(Dimension::Week) || has(Dimension::Month) {
         cut.dates
             .iter()
             .copied()
-            .map(week)
+            .map(|d| {
+                (
+                    has(Dimension::Week).then(|| week(d)),
+                    has(Dimension::Month).then(|| month(d)),
+                )
+            })
             .collect::<BTreeSet<_>>()
             .len()
     } else {
@@ -1941,6 +3190,7 @@ async fn center_rows(
     case: Case,
     filters: &MetricFilters,
     by_center: bool,
+    daily: bool,
 ) -> sqlx::Result<Vec<CenterRow>> {
     let Some(cut) = Cut::read(db, run, CENTER_DAYS, filters).await? else {
         return Ok(Vec::new());
@@ -1962,7 +3212,24 @@ async fn center_rows(
         cut.values("standard_seconds"),
         cut.values(stops),
     );
-    let table = CENTER_DAYS.table;
+    let (columns, table) = if daily {
+        let stop = if by_center {
+            "stop_open_s"
+        } else {
+            "stop_open_once_s"
+        };
+        (
+            format!(
+                "{columns}, {} AS gap_s, {} AS waiting_s, {} AS stop_open_s",
+                cut.values("gap_s"),
+                cut.values("waiting_s"),
+                cut.values(stop)
+            ),
+            "sim_center_daily JOIN sim_center_detail USING(sim_run_id,policy_number,condition_number,work_center_id)",
+        )
+    } else {
+        (columns, CENTER_DAYS.table)
+    };
     select(&columns, table, None, run, Some(case), filters)
         .build_query_as()
         .fetch_all(db)
@@ -1974,16 +3241,30 @@ async fn stock_rows(
     run: Uuid,
     case: Case,
     filters: &MetricFilters,
+    empty: bool,
+    coverage: bool,
 ) -> sqlx::Result<Vec<StockRow>> {
     let Some(cut) = Cut::read(db, run, ITEM_DAYS, filters).await? else {
         return Ok(Vec::new());
     };
     let columns = format!(
-        "item_id, site_location_id, standard_cost, {}, {} AS seconds, {} AS unit_seconds",
+        "item_id, site_location_id, standard_cost, {}, {} AS seconds, {} AS unit_seconds, {} AS empty_seconds",
         cut.dates(),
         cut.days("seconds"),
         cut.values("unit_seconds"),
+        if empty {
+            cut.values("empty_seconds")
+        } else {
+            "'{}'::integer[]".to_owned()
+        },
     );
+    let columns = if coverage {
+        format!(
+            "{columns},coalesce((SELECT demand_qty FROM sim_item_demand d WHERE d.sim_run_id=sim_item_daily.sim_run_id AND d.condition_number=sim_item_daily.condition_number AND d.item_id=sim_item_daily.item_id AND d.site_location_id=sim_item_daily.site_location_id),0) AS demand"
+        )
+    } else {
+        columns
+    };
     // The cut can contain days between two selected ones. add_stock leaves them out.
     select(&columns, ITEM_DAYS.table, None, run, Some(case), filters)
         .build_query_as()
@@ -1999,7 +3280,7 @@ async fn weekly_stock_rows(
     filters: &MetricFilters,
 ) -> sqlx::Result<Vec<StockRow>> {
     let columns = "item_id, site_location_id, standard_cost, ARRAY[week] AS days,
-                   ARRAY[seconds] AS seconds,
+                   ARRAY[seconds] AS seconds,empty_seconds,
                    ARRAY(SELECT units * seconds FROM unnest(quantity) WITH ORDINALITY u(units, n)
                          ORDER BY n) AS unit_seconds";
     let mut sql = select(columns, "sim_item_stock", None, run, Some(case), filters);
@@ -2014,6 +3295,7 @@ async fn weekly_stock_rows(
                 row.days.extend(week.days);
                 row.seconds.extend(week.seconds);
                 row.unit_seconds.extend(week.unit_seconds);
+                row.empty_seconds.extend(week.empty_seconds);
             }
             _ => rows.push(week),
         }
@@ -2063,6 +3345,21 @@ async fn present_ids(
         _ => "work_center_id",
     };
     let mut ids = BTreeSet::new();
+    if places
+        .get(&Place::Orders)
+        .is_some_and(|ms| ms.iter().any(|m| m.choice == Some("orders_pct")))
+    {
+        let mut sql = select(
+            &format!("DISTINCT {column}"),
+            "sim_order_period",
+            None,
+            run,
+            None,
+            filters,
+        );
+        releases::restrict(&mut sql, cases);
+        ids.extend(sql.build_query_scalar::<Uuid>().fetch_all(&mut *db).await?);
+    }
     if places.contains_key(&Place::Centers) {
         // Every trial has the same work centers, so one row is enough.
         let centers: Vec<Uuid> = sqlx::query_scalar(
@@ -2081,18 +3378,30 @@ async fn present_ids(
         ids.extend(centers);
     }
     for (place, table, date) in [
+        (Place::Plans, "sim_plan_change", None),
+        (Place::Supplies, "sim_item_supply_day", Some("day")),
+        (Place::Orders, "sim_item_order_day", Some("day")),
+        (Place::Reasons, "sim_line_result", Some("need_date")),
         (Place::Sites, "sim_site_daily", Some("day")),
         (Place::Lines, "sim_line_result", Some("need_date")),
+        (Place::Releases, releases::SOURCE, None),
         // An answer names only the records of its rows, so records of other days do no harm.
         (Place::Items, "sim_item_daily", None),
         (Place::CenterDays, "sim_center_daily", None),
         (Place::ItemWeeks, "sim_item_stock", None),
         (Place::Supply, "sim_item_cost", None),
+        (Place::PurchaseDays, "sim_vendor_result", None),
         (Place::Vendors, "sim_vendor_result", None),
     ] {
         if places.contains_key(&place) {
             let columns = format!("DISTINCT {column}");
             let mut sql = select(&columns, table, date, run, None, filters);
+            if matches!(
+                place,
+                Place::Plans | Place::Supplies | Place::Releases | Place::Reasons | Place::Orders
+            ) {
+                releases::restrict(&mut sql, cases);
+            }
             ids.extend(sql.build_query_scalar::<Uuid>().fetch_all(&mut *db).await?);
         }
     }
@@ -2391,7 +3700,20 @@ async fn page(
         let by = query.by.iter().zip(group);
         let cells = &sorted.cells[row * sorted.stride..][..sorted.stride];
         let part = |part: Part| metric_values(query, &names, cells, part);
+        let (base_unit, base_units) = plan.history.labels(query, group);
+        let coverage_basis = query
+            .metrics
+            .iter()
+            .filter(|m| m.choice == Some("days_of_supply"))
+            .map(|m| {
+                let valued = plan.history.at_cost(query, m, group);
+                (m.key, if valued { "value" } else { "quantity" })
+            })
+            .collect();
         MetricRow {
+            coverage_basis,
+            base_unit,
+            base_units,
             by: by
                 .map(|(dimension, number)| (dimension.key(), plan.value(*dimension, number)))
                 .collect(),
@@ -2457,11 +3779,20 @@ pub(super) async fn describe(
         let entry = place.and_then(|place| entries.get(place)).cloned();
         let (name, details) = entry.unzip();
         Member {
+            partial: None,
             value: KeyValue::Number(number),
             label: name.unwrap_or_else(|| number.to_string()),
             name: None,
             details,
         }
+    };
+    let extended = query.metrics.iter().any(|m| m.choice.is_some());
+    let period = |d, key| Member {
+        value: KeyValue::Date(date_of(key)),
+        label: date_of(key).to_string(),
+        name: None,
+        details: None,
+        partial: Some(plan.calendar.partial(d, key)),
     };
     let mut dimensions = Vec::with_capacity(by.len());
     for (place, dimension) in by.iter().enumerate() {
@@ -2472,8 +3803,23 @@ pub(super) async fn describe(
                 let members = numbers.into_iter();
                 Some(members.map(|number| numbered(*dimension, number)).collect())
             }
-            Dimension::Trial | Dimension::Day | Dimension::Week => None,
+            d if extended && d.value_type() == DimensionType::Date => {
+                Some(numbers.into_iter().map(|n| period(*d, n)).collect())
+            }
+            Dimension::Trial | Dimension::Day | Dimension::Week | Dimension::Month => None,
             // The axis of a chart needs every class.
+            Dimension::ItemType => Some(
+                numbers
+                    .into_iter()
+                    .map(|n| item_member(item_type(n)))
+                    .collect(),
+            ),
+            Dimension::Reason | Dimension::OrderType => Some(
+                numbers
+                    .into_iter()
+                    .map(|n| activity::member(activity::class(*dimension, n)))
+                    .collect(),
+            ),
             Dimension::LateClass => Some(LateClass::ALL.map(class_member).into()),
             _ => {
                 let rows = plan.records.get(dimension).map(|records| &records.rows);
@@ -2504,7 +3850,62 @@ pub(super) async fn describe(
                 let members = numbers.iter().flatten();
                 Some(members.map(|number| numbered(dimension, *number)).collect())
             }
-            Dimension::Trial | Dimension::Day | Dimension::Week => None,
+            d if extended && d.value_type() == DimensionType::Date => {
+                let keys: BTreeSet<_> = plan
+                    .calendar
+                    .days
+                    .keys()
+                    .map(|&n| match d {
+                        Dimension::Week => date_number(week(date_of(n))),
+                        Dimension::Month => date_number(month(date_of(n))),
+                        _ => n,
+                    })
+                    .collect();
+                Some(keys.into_iter().map(|n| period(d, n)).collect())
+            }
+            Dimension::Trial | Dimension::Day | Dimension::Week | Dimension::Month => None,
+            Dimension::BaseUnit => Some(
+                plan.history
+                    .units
+                    .values()
+                    .filter(|u| query.filters.ids[&dimension].contains(&u.id))
+                    .map(|u| Member {
+                        value: KeyValue::Id(u.id),
+                        label: u.code.clone(),
+                        name: u.symbol.clone(),
+                        partial: None,
+                        details: None,
+                    })
+                    .collect(),
+            ),
+            Dimension::ItemType => Some(
+                (0..3)
+                    .map(item_type)
+                    .filter(|k| {
+                        query
+                            .filters
+                            .item_type
+                            .as_ref()
+                            .is_some_and(|v| v.contains(*k))
+                    })
+                    .map(item_member)
+                    .collect(),
+            ),
+            Dimension::Reason | Dimension::OrderType => {
+                let filter = if dimension == Dimension::Reason {
+                    &query.filters.reason
+                } else {
+                    &query.filters.order_type
+                };
+                Some(
+                    dimension
+                        .activity_classes()
+                        .iter()
+                        .filter(|k| filter.as_ref().is_some_and(|v| v.contains(**k)))
+                        .map(|k| activity::member(k))
+                        .collect(),
+                )
+            }
             Dimension::LateClass => {
                 let classes = query.filters.late_class.iter().flatten();
                 Some(classes.copied().map(class_member).collect())
@@ -2520,9 +3921,31 @@ pub(super) async fn describe(
         };
         filters.push(described(dimension, members));
     }
+    // A live symbol cannot describe the unit at the start of an old run.
+    if query.metrics.iter().any(|m| m.choice.is_some()) {
+        for dimension in dimensions.iter_mut().chain(&mut filters) {
+            if !matches!(dimension.key, "item" | "line") {
+                continue;
+            }
+            for member in dimension.members.iter_mut().flatten() {
+                if let Some(unit) = member.details.as_mut().and_then(|d| d.get_mut("unit")) {
+                    *unit = Value::Null;
+                }
+            }
+        }
+    }
     let metrics = query.metrics.iter().map(|metric| AnswerMetric {
+        measurement: metric.header(),
         key: metric.key,
-        label: metric.label,
+        label: if plan.history.valued_coverage.contains_key(metric.key)
+            && !plan.history.quantity_coverage.contains(metric.key)
+        {
+            "Days of supply at estimated cost"
+        } else if metric.choice == Some("days_of_supply") {
+            "Days of supply"
+        } else {
+            metric.label
+        },
         unit: metric.unit,
         better: metric.better,
         date_basis: metric.date_basis(),
@@ -2588,6 +4011,7 @@ fn described(dimension: Dimension, members: Option<Vec<Member>>) -> AnswerDimens
 
 fn class_member(class: LateClass) -> Member {
     Member {
+        partial: None,
         value: KeyValue::Class(class.key()),
         label: class.label().to_owned(),
         name: None,
@@ -2597,9 +4021,105 @@ fn class_member(class: LateClass) -> Member {
 
 fn record_member(record: Record) -> Member {
     Member {
+        partial: None,
         value: KeyValue::Id(record.id),
         label: record.label,
         name: record.name,
         details: record.details,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Dimension, Query, check_expansion};
+    #[sqlx::test(migrations = false)]
+    async fn center_limit_counts_the_selected_slice(
+        mut db: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    ) -> anyhow::Result<()> {
+        sqlx::raw_sql("CREATE TEMP TABLE sim_center_daily AS SELECT
+            '00000000-0000-0000-0000-000000000000'::uuid sim_run_id, date '2026-01-01' first_day, ARRAY[1,1] open_seconds,
+            ARRAY[1,2,3,4] run_seconds;
+            CREATE TEMP TABLE sim_center_detail AS SELECT sim_run_id,1 policy_number,1 condition_number,run_seconds gap_s FROM sim_center_daily;").execute(&mut *db).await?;
+        let mut filters = super::MetricFilters::default();
+        let cases = [super::Case {
+            policy: 1,
+            condition: 1,
+        }];
+        let source = ("sim_center_detail", "gap_s", 2);
+        assert!(
+            super::check_detail(
+                &mut db,
+                super::Uuid::nil(),
+                &filters,
+                &cases,
+                super::Place::CenterDays,
+                source,
+                2
+            )
+            .await
+            .is_err()
+        );
+        filters.day.from = Some("2026-01-02".parse()?);
+        super::check_detail(
+            &mut db,
+            super::Uuid::nil(),
+            &filters,
+            &cases,
+            super::Place::CenterDays,
+            source,
+            2,
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn empty_purchases_still_count_vendor_values(
+        mut db: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    ) -> anyhow::Result<()> {
+        sqlx::raw_sql("CREATE TEMP TABLE sim_vendor_result AS SELECT
+            '00000000-0000-0000-0000-000000000000'::uuid sim_run_id,1 policy_number,1 condition_number,ARRAY[0,0] orders FROM generate_series(1,2);
+            CREATE TEMP TABLE sim_purchase_day AS SELECT *,current_date AS day FROM sim_vendor_result LIMIT 0;").execute(&mut *db).await?;
+        let cases = [super::Case {
+            policy: 1,
+            condition: 1,
+        }];
+        let source = ("sim_purchase_day", "orders", 4);
+        let filters = super::MetricFilters::default();
+        super::check_detail(
+            &mut db,
+            super::Uuid::nil(),
+            &filters,
+            &cases,
+            super::Place::PurchaseDays,
+            source,
+            4,
+        )
+        .await?;
+        assert!(
+            super::check_detail(
+                &mut db,
+                super::Uuid::nil(),
+                &filters,
+                &cases,
+                super::Place::PurchaseDays,
+                source,
+                3
+            )
+            .await
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn calendar_expansion_counts_each_trial() {
+        let q = Query {
+            by: vec![Dimension::Customer, Dimension::Day],
+            count_by: Some(&[Dimension::Day]),
+            ..Query::default()
+        };
+        assert!(check_expansion(&q, 500 * 365, 1000).is_err());
+        assert!(check_expansion(&q, 500 * 365, 1).is_ok());
     }
 }

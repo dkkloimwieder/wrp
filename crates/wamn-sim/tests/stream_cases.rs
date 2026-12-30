@@ -291,3 +291,58 @@ async fn waiting_for_storage_does_not_slow_estimates(pool: PgPool) -> TestResult
     assert!(fast);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn first_case_keeps_progress_writable(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?;
+    let started = start_run(&pool, settings(1, &["base"]).into()).await?;
+    let id = started.run_id();
+    let mut gate = pool.begin().await?;
+    sqlx::query("LOCK sim_case_recording IN SHARE MODE")
+        .execute(&mut *gate)
+        .await?;
+    let work = tokio::spawn(started.complete(|_| {}));
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while !sqlx::query_scalar::<_,bool>("SELECT EXISTS (SELECT FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND relation='sim_case_recording'::regclass AND NOT granted)").fetch_one(&mut *gate).await? {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Ok::<_,sqlx::Error>(())
+    }).await??;
+    let progress = sqlx::query("SELECT id FROM sim_run WHERE id=$1 FOR NO KEY UPDATE NOWAIT")
+        .bind(id)
+        .fetch_one(&mut *gate)
+        .await;
+    gate.rollback().await?;
+    work.await??;
+    progress?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn negative_recordings_fail(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?;
+    let run = start_run(&pool, settings(1, &["base"]).into()).await?;
+    let id = run.run_id();
+    sqlx::query("INSERT INTO sim_case VALUES($1,1,1,'failed','message','[]')")
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    for sql in [
+        "INSERT INTO sim_center_detail VALUES ($1,1,1,$1,'{-3600}','{0}','{0}','{0}')",
+        "INSERT INTO sim_purchase_day VALUES ($1,1,1,$1,current_date,'{-1}','{0}','{0}','{0}','{0}','{0}','{0}')",
+        "INSERT INTO sim_item_order_day VALUES ($1,1,1,$1,$1,current_date,'make','{1}','{-1}','{0}','{0}','{0}')",
+        "INSERT INTO sim_plan_change VALUES ($1,1,1,$1,$1,current_date,'{0}','{-5}')",
+    ] {
+        let error = sqlx::query(sql)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .err()
+            .ok_or(sql)?;
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.code()).as_deref(),
+            Some("23514")
+        );
+    }
+    Ok(())
+}

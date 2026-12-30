@@ -298,5 +298,13 @@ async fn a_run_of_an_empty_factory_completes(pool: PgPool) -> TestResult {
     // The counter has also the schedules of the extra days that nobody needs.
     assert_eq!((record.trials_done, record.replans_done), (4, 556));
     assert_eq!(record.warnings, Some(vec![expected.to_owned()]));
+    let complete: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sim_case_recording
+         WHERE sim_run_id=$1 AND recorded_metrics @> ARRAY['job_reasons','scrap_days']",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(complete, 2);
     Ok(())
 }

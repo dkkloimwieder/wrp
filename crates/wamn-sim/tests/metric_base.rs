@@ -1046,14 +1046,12 @@ async fn the_cost_of_an_item_has_only_a_mean(pool: PgPool) -> TestResult {
     let found = faults(&pool, chart.run, &wrong).await;
     let codes = found.as_array().ok_or("faults")?.iter();
     let codes: Vec<_> = codes.map(|fault| &fault["code"]).collect();
-    assert_eq!(
-        codes,
-        [
-            "statistic_of_one_trial",
-            "unsupported_dimension",
-            "unsupported_dimension"
-        ]
-    );
+    assert_eq!(codes, ["statistic_of_one_trial", "not_recorded"]);
+    wrong.by = words("vendor,customer");
+    wrong.statistics = None;
+    let found = faults(&pool, chart.run, &wrong).await;
+    assert_eq!(found[0]["code"], "unsupported_dimension");
+    assert_eq!(found[1]["code"], "unsupported_dimension");
     let list = json!(list_metrics(&pool, Some(chart.run)).await?);
     let metrics = list["metrics"].as_array().ok_or("metrics")?;
     for metric in metrics {

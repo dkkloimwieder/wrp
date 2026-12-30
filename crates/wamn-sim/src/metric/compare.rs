@@ -331,6 +331,10 @@ impl Table {
                 }
             }
             let sides = [shown.get(key), base.and_then(|base| base.get(key))];
+            // Empty classes supply a comparison value only if the other side has facts.
+            if query.keeps_empty && !sides.iter().flatten().any(|v| v.facts.iter().any(|f| *f)) {
+                continue;
+            }
             let [one, other] = sides.map(|side| side.map_or(&none, |side| &side.found));
             // The values of a metric in some trials, by their positions.
             let mut add = |group: Group, from: usize, until: usize| {
@@ -359,13 +363,51 @@ impl Table {
     }
 }
 
-/// Refuses an answer with a base that has too many rows.
+// An explicit default keeps the original limits for an existing grouping.
+fn original_read(query: &Query, metric: &Metric) -> bool {
+    if query.by.len() > super::LEGACY_DIMENSIONS
+        || query.by.contains(&Dimension::Month)
+        || query.filters.month != super::DateFilter::default()
+    {
+        return false;
+    }
+    if metric.choice.is_none() {
+        return true;
+    }
+    let Some(original) = super::METRICS.iter().find(|m| m.key == metric.key) else {
+        return false;
+    };
+    if metric.choice != super::units::default_unit(original).choice {
+        return false;
+    }
+    if query.statistics.iter().flatten().any(|stat| {
+        !original.statistics().contains(stat) && !original.total_statistics().contains(stat)
+    }) {
+        return false;
+    }
+    let filters = query.filters.used();
+    let supported = original.dimensions();
+    query.by.iter().all(|d| supported.contains(d))
+        && filters.iter().all(|(_, d, _)| supported.contains(d))
+        && original.required(false).iter().all(|d| {
+            query.by.contains(d) || filters.iter().any(|(_, f, n)| f == d && *n == Some(1))
+        })
+}
+
+/// Guards comparisons and newly supported reads before pagination.
 pub(super) fn check_rows(query: &Query, rows: usize) -> Result<(), Error> {
-    if query.base.is_none() || rows <= MAX_ROWS {
+    if rows <= MAX_ROWS
+        || query.base.is_none() && query.metrics.iter().all(|m| original_read(query, m))
+    {
         return Ok(());
     }
+    let detail = if query.base.is_some() {
+        "With a base this is the limit."
+    } else {
+        "The row limit applies before pagination."
+    };
     Err(too_many_rows(format!(
-        "The answer has more than {MAX_ROWS} rows. With a base this is the limit. Select one policy or fewer dimensions."
+        "The answer has more than {MAX_ROWS} rows. {detail} Select one policy or fewer dimensions."
     )))
 }
 
@@ -374,4 +416,53 @@ pub(crate) fn too_many_rows(message: String) -> Error {
     let mut faults = Faults(Vec::new());
     faults.add(MetricFaultCode::TooManyRows, "by", None, message, None);
     error::invalid_metric_request(faults.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Query, check_rows};
+    use crate::metric::{METRICS, units};
+
+    #[test]
+    fn explicit_default_keeps_legacy_page_limit() {
+        let Some(metric) = METRICS.iter().find(|m| m.key == "lines_late") else {
+            unreachable!("Missing sales metric")
+        };
+        let mut query = Query {
+            metrics: vec![metric],
+            by: vec![
+                super::Dimension::Policy,
+                super::Dimension::Line,
+                super::Dimension::Trial,
+            ],
+            ..Query::default()
+        };
+        assert!(check_rows(&query, 600_000).is_ok());
+        query.metrics[0] = units::default_unit(metric);
+        assert!(check_rows(&query, 600_000).is_ok());
+    }
+
+    #[test]
+    fn supply_trial_limit() -> Result<(), &'static str> {
+        use super::{Dimension, MetricStatistic};
+        let metric = METRICS
+            .iter()
+            .find(|m| m.key == "item_supply_cost")
+            .ok_or("supply")?;
+        let mut query = Query {
+            metrics: vec![units::default_unit(metric)],
+            by: vec![Dimension::Policy, Dimension::Item],
+            statistics: Some(vec![MetricStatistic::P90]),
+            ..Default::default()
+        };
+        assert!(check_rows(&query, 500_000).is_ok());
+        let err = check_rows(&query, 501_000).err().ok_or("missing limit")?;
+        assert_eq!(
+            err.metric_faults()[0].code,
+            super::MetricFaultCode::TooManyRows
+        );
+        query.statistics = Some(vec![MetricStatistic::Mean]);
+        assert!(check_rows(&query, 501_000).is_ok());
+        Ok(())
+    }
 }

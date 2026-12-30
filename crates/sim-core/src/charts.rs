@@ -398,7 +398,7 @@ pub struct ChartPlan {
     sites: Vec<ExtKey>,
     site_of: Vec<usize>,
     // Whether the trials record the sales lines. False above the limits.
-    has_lines: bool,
+    pub(crate) has_lines: bool,
     // Policies with the same sales share a template without trial values.
     lines: Vec<Arc<Vec<LineRow>>>,
     warnings: Vec<String>,
@@ -450,6 +450,15 @@ impl StartData {
 }
 
 impl ChartPlan {
+    pub(crate) fn counted_days(&self) -> usize {
+        self.days.len()
+    }
+
+    /// Number of work center entries in one trial, including days without work.
+    pub fn center_values(&self, centers: usize) -> usize {
+        centers.saturating_mul(self.days.len())
+    }
+
     /// Chooses the days, sites and sales lines within the limits, every item and every work
     /// center.
     ///
@@ -1166,6 +1175,33 @@ impl<'a> Recorder<'a> {
             day.cause_scrap = plus(day.cause_scrap, scrap)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn supply_date(&self, now: SchedTime, made: bool) -> NaiveDate {
+        let day = self
+            .plan
+            .day_ends
+            .partition_point(|end| *end < now || (!made && *end == now));
+        self.plan.days[day].date
+    }
+
+    pub(crate) fn cost<const N: usize>(
+        &self,
+        rows: &mut Option<Vec<[Decimal; N]>>,
+        place: usize,
+        now: SchedTime,
+        values: [Decimal; N],
+    ) {
+        let Some(days) = rows else { return };
+        let day = self.plan.day_ends.partition_point(|end| *end < now);
+        let index = self.plan.site_of[place] * self.plan.days.len() + day;
+        for (sum, value) in days[index].iter_mut().zip(values) {
+            let Some(next) = sum.checked_add(value) else {
+                *rows = None;
+                return;
+            };
+            *sum = next;
+        }
     }
 
     /// Adds the value of a shipment at standard cost to the date of its time.

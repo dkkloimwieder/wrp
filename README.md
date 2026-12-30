@@ -1315,36 +1315,154 @@ curl -fsS "$api/simulation/$run_id/metric/distribution?metric=stock_value&count_
 curl -fsS "$api/simulation/$run_id/metric/distribution?metric=days_past_need&count_by=line&policy=2&base_policy=1&form=differences" | jq '{classes,rows}'
 ```
 
-- `metric` takes up to four metrics and `by` up to three dimensions. With `trial` in `by`, each row has the single value of its trial.
+Add `units=true` to the list to see all measures. Each unit lists its filters, dimensions, statistics and choices for `count_by`.
+Add `run` to check which facts the run saved. The first unit is the default.
+A read accepts one `unit` for all metrics or one per metric in the same order. Use `default` to keep one default in a list.
+In a distribution, `unit` sets the horizontal scale and `count_by` says what to count.
+
+```bash
+curl -fsS "$api/simulation/metric?run=$run_id&units=true" | jq '.metrics[] | {key,default_unit,units}'
+curl -fsS "$api/simulation/$run_id/metric?metric=lines_due,lines_late&unit=default,orders_pct&by=policy,week"
+curl -fsS "$api/simulation/$run_id/metric/distribution?metric=vendor_late&unit=deliveries_pct&count_by=trial&by=policy"
+```
+
+Use `by=policy,month` for calendar months. Use the first day of the month for `month`, `month_from` and `month_to`. Both limits are inclusive.
+For example, `month=2026-03-01` selects all of March. A week starts on Monday. Grouping by both week and month splits the week at the month boundary using daily facts. Weekly totals cannot give months.
+Extended date members have `partial` when the run or the filters leave out days. A read keeps these periods.
+Stock and overdue lines use elapsed seconds in the planning timezone. Percentages use the sums of both parts.
+
+For `load_pct`, divide setup and production hours by open hours, also without a date.
+A late class filter can give zero percent when lines were due but none matched.
+A complete purchase recording gives zero factory deliveries even without vendors.
+To compare quantities with `distance_to_best`, select policies with the same saved base unit.
+On older runs, `stock_value` and `item_stock_value` can both show the value of a recorded item by week.
+
+For a distribution, choose any dimension of a unit with trial data. For example, use `metric=lines_late&count_by=line&by=policy,customer` to count zeros and ones per customer.
+Use `metric=stock_value&count_by=item&policy=1` to count items by their average stock value across sites.
+You can pair `work_center` with `day`, `week` or `month` in `count_by`.
+Use at most six dimensions in `by` and seven in all. Keep the counted dimensions out of `by`. Count `trial` alone.
+Count policies within one condition and conditions within one policy. A counted dimension cannot be a fixed base.
+
+Hidden trials help set automatic class limits. Only selected trials contribute order and supply groups to the answer.
+Each day has one vote in a distribution of overdue percentages. Distinct line counts by late reason keep partial periods.
+
+The extended list includes `shipped_goods`, `items_without_stock`, `open_hours`, `free_hours`, `waiting_hours`, `vendor_deliveries` and `vendor_late`.
+Use `day`, `week` or `month` for free hours, waiting hours and stops in open hours.
+Choose `hours`, `open_pct` or `cost`. For waiting hours, `average_queue` divides the sum of waits by open station hours.
+An older run can still show whole recorded weeks.
+
+Use `metric=late_reasons&unit=days_pct&by=policy,reason,month` for the share of late days by reason.
+The base keeps all booked days, even with a filter such as `reason=stop`.
+Choose `days` for booked days or `lines` for distinct affected lines.
+Each sales line belongs to its first counted need date. Open lines count too.
+
+Use `metric=item_orders&unit=average_size&by=policy,item,order_type` for the original quantity per order.
+Choose `orders` or `quantity` for totals. Quantities and average sizes need a common base unit per group.
+Use `setup_hours` or `setup_cost` for setup on the day each operation starts.
+Order types are `make`, `buy` and `transfer`. You can also group or filter by site, item type and calendar period.
+
+Use `metric=plan_changes&unit=planned_pct&by=policy,item,month` for changes as a percent of the previous plan.
+A zero quantity keeps the saved base unit of the item.
+Each new plan compares receipts over the next 28 days that the previous plan could see.
+Use `quantity` for the sum of absolute changes. A change can exceed 100 percent.
+
+Use `metric=item_supply_cost&unit=actual_per_unit&by=policy,item,trial` for the carried cost per good unit.
+Choose `value`, `estimate_pct` or `per_unit` with `item_supply_standard_cost`, `item_supply_cost` or `item_supply_cost_difference`.
+The estimate also offers `quantity`. Supply cost uses estimated part prices. Use `actual_value` or `actual_per_unit` to include actual part costs.
+A job with zero good units still adds its costs. A unit price with no units is null.
+Group by item, site, item type, order type or calendar period. Quantities and unit prices require a common base unit.
+For `cause_source_received`, use `estimate_pct` to divide the source difference by the estimated value of purchases and transfers received.
+A distribution by policy or condition includes supply groups from the selected trials. Hidden trials can still set automatic class limits.
+Trial statistics such as `p90` have a limit of 500,000 rows before pagination.
+For a whole run, select `unit=value` to get trial statistics. Omit the unit and all new options to keep the original pooled answers.
+
+Use `metric=reduced_orders&unit=orders_pct&by=policy,week` for first reductions as a share of eligible orders.
+Each job or transfer open on any selected day counts once, including an opening order.
+Purchases are excluded. Without eligible orders the share is null.
+A midnight reduction belongs to the previous day unless that would put it before placement.
+The share needs both order recordings in the same completed case.
+When a distribution counts policies or conditions, a missing order count in a selected group is zero.
+The original total of reduced orders stays available on runs that saved it.
+
+For purchases, use the order date for orders and the arrival date for value and price difference.
+Use the first promised receipt date for deliveries, on time and late counts, shares and delays.
+For example, `metric=vendor_average_days_late&unit=highest_days&by=policy,vendor,month` gives the longest delay.
+A missing delivery counts until the first day after the counted days. Without late deliveries the maximum is null.
+With a complete purchase recording and no vendors, each factory period has zero orders. Percentages and average delays are null.
+Vendor stock and sold items have no dates.
+
+Use `site` and any calendar period for the five job cost differences, `scrapped_value` and `loss_value`.
+Choose `value` or `estimate_pct`. Divide by the estimated good output of the same group.
+Count lost parts and work when the operation ends, even on an open job. Count a job without good output when it ends.
+Undated factory totals keep the stored rounding. A sum of rounded daily values can differ slightly.
+An order with two late lines counts once in the same group. A missing class has a zero share if that side has a positive base. A percentage with a zero base is null.
+The response gives the selected `unit_key`, `unit_text`, `digits`, `percent` and `aggregation`. Display digits do not round the answer.
+
+Use `metric=open_late_lines&unit=quantity_pct&by=policy,customer,month` for the share of units still overdue.
+Choose `lines`, `quantity`, `value` or `orders`. Add `_pct` for a share of all releases due through each day.
+A date filter keeps earlier due releases in this calculation.
+Count each open line and order once at day end. Only the open releases contribute units and estimated value.
+Over a period, weight each day by its elapsed seconds. For a share, weight both amounts before division.
+In a distribution of `lines_pct`, each counted period has one vote.
+If the run has releases but no factory days, omitting the unit still selects `lines`.
+
+Use `metric=shipped_goods&unit=lines&by=policy,item,week` for distinct lines shipped each week.
+The other units are `quantity` and `value`. A shipment at midnight belongs to the new day.
+Sum shipment values within each site and day. Round each subtotal to six decimal places before adding them.
+A sale due in the warm-up can ship in the counted days. A shipment in extra days leaves all counted results unchanged.
+Both measures support customer, item, site, order, line and all calendar periods.
+Without saved releases, use the original factory counts and site shipment values where available.
+
+For `stock_value`, combine any of `item`, `site` and `item_type` in `by`, or leave out all three.
+Choose `quantity`, `value`, `stock_pct` or `days_of_supply`. For example, use `metric=stock_value&unit=days_of_supply&by=site,item_type&item_type=assembly`.
+The other types are `finished` and `purchased`. The filter `base_unit` takes a saved unit ID.
+Days of supply divides average stock by daily demand from all pools. Zero demand gives null.
+When a group mixes base units, both amounts use estimated costs.
+Each row gives `coverage_basis` by measure. It is `quantity` for one base unit and `value` for mixed units.
+Only an answer that uses value throughout has the label Days of supply at estimated cost.
+For stock totals, add the unit seconds before dividing by elapsed seconds.
+
+For a quantity, all items in a group must have the same saved base unit ID. This includes sales lines and both sides of a quantity share.
+A distribution uses one unit across its axis. Different IDs give `mixed_units`. Missing IDs across items give `unknown_base_unit`.
+Extended answers give `base_unit` when known or `base_units` by measure when units differ.
+An older run can still show a single item with an unknown unit. The service never checks the current catalog for historical units.
+
+Use `cost` for hours and `lost_cost` for the cost of actual run time less standard run time.
+Each center uses its saved labor and overhead rate. Extra shifts add open time at the same rate.
+Check the unit list for unavailable recordings and the cases they affect.
+
+- `metric` takes up to four metrics and `by` up to seven dimensions. With `trial` in `by`, each row has the single value of its trial.
 - Every statistic comes from the values of the trials. The service never calculates a percentile from other percentiles.
 - `base_policy` and `base_condition` compare each row with another policy or condition. The row then also has `base`, `difference` and `percent`. `difference=by_trial` first compares the same trial of both sides, and this is the default. `difference=of_statistics` compares the two statistics.
 - `mean_low` and `mean_high` are the ends of the 95 percent range of the mean. They say how exact the mean is, and not where a single trial lies. They are null below 5 trials with a value.
 - `distance_to_best` is the distance of the mean to the best mean of the selected policies in the same condition. `best` in the answer has the best policy of each condition and the largest distance of each policy. If a policy has no mean in one condition, its largest distance is null. For the three metrics of the days late (`average_days_late`, `max_days_late` and `average_days_late_all`), the distance counts a trial with all lines on time as 0 days. So a policy that is always on time is the best one, but its `mean` stays null.
 - These three statistics need rows only by `policy` and `condition`. In a ranking of many items, some differences look real by chance.
 - `value_on_time_pct`, `late_value_days` and `not_shipped_value` use the value of each sales line: its quantity at estimated cost. `late_value_days` is the value times the days late. For a line that did not ship, this is a minimum, so show `not_shipped_value` next to it. A line without an estimated cost is not in these values, and `without_cost` has the number of such lines.
-- For sales lines, day and week are those of the need date. For all other metrics they are calendar days. `date_basis` names the meaning.
+- Use `date_basis` to find which local date each metric uses.
 - The stock value and the costs of completed jobs can also have the dimension `site`. A job counts completely on the day of its end.
 - Two work centers can share a station, so `stop_hours` and `stop_open_hours` of several work centers have no sum. Then `work_center` must be in `by`. The list names such dimensions in `single_value`.
-- Before sorting ordinary metric pages without a base, the service counts the selected source values in each table. The limits are 400,000 for days, 300,000 for site days, 4,000,000 for sales lines and 40,000,000 for vendors, work centers without dates, item costs and old weekly stock. Count each selected trial, except that item costs already combine all trials. Daily item and work center pages keep the row limit below.
+- Before sorting ordinary metric pages without a base, the service counts the selected source values in each table. The limits are 400,000 for days, 300,000 for site days, 4,000,000 for sales lines and 40,000,000 for vendors, work centers without dates, item costs and old weekly stock. Count each selected trial, except that pooled item costs already combine all trials. The separate read limits are 40,000,000 plan entries and 8,000,000 active supplies. Daily item and work center pages keep the row limit below.
+- Monthly sales counts keep trials with zero matches. An empty month counts each selected late class with zero lines. Distinct order counts keep incomplete weeks and months.
+- The limit of 4,000,000 sales line values includes calendar groups filled with zeros. Count each trial separately. Automatic limits also count hidden cases.
 - Automatic distribution classes use the same source limits and allow 40,000,000 daily item or work center values. Count all successful cases and trials, including hidden ones. Fixed classes and limits supplied by the caller need no such count. Above a source limit the error is `too_many_rows`. A smaller page still needs the same calculation.
-- An answer has at most 500,000 rows on all pages if it has a base or daily values of items or work centers. A larger request gets the error `too_many_rows`.
+- New groupings, comparisons and daily item or work center reads have a limit of 500,000 rows before pagination. A larger request gets the error `too_many_rows`.
 - If the stored values cannot answer a combination, the answer is HTTP 422. It lists all faults and the possible choices.
 - With several conditions, for example several variants of an event, select one `condition` or put it into `by`. A run without them has only number 1 with the name `stored data`.
 - `failed` lists the selected policies and conditions without results. A missing row of a count means 0 only for the others.
 - A run that is not completed gives HTTP 409. Runs from before migration 0017 answer only by policy, condition, trial and work center, and the costs of supplied units also by item and site.
-- `item_stock_quantity` and `item_stock_value` have the stock of every item at every site by day and week, also of parts without sales. Select one `item` or put it into `by`. Only usable stock counts. Stock in inspection, defective, held or expired stock and stock at a location that is not nettable are not in it, as in `stock_value`. Runs from before migration 0024 have only the items with the highest sales, and only by week.
-- `load_pct`, `efficiency_pct`, `setup_hours`, `run_hours`, `standard_hours` and `stop_hours` have the dimensions day, week and `work_center`. Without `work_center`, they are those of all work centers together. A percent of a week or of several work centers comes from the sums of the hours.
+- `item_stock_quantity` and `item_stock_value` have the stock of every item at every site by day, week and month, also of parts without sales. Without the unit option, select one `item` or put it into `by`. Only usable stock counts. Stock in inspection, defective, held or expired stock and stock at a location that is not nettable are not in it, as in `stock_value`. Runs from before migration 0024 have only the items with the highest sales, and only by week.
+- `load_pct`, `efficiency_pct`, `setup_hours`, `run_hours`, `standard_hours` and `stop_hours` have the dimensions day, week, month and `work_center`. Without `work_center`, they are those of all work centers together. A percent of a week or of several work centers comes from the sums of the hours.
 - `efficiency_pct` is the planned run time in percent of the real one. It is 100 if the run has no random run times. `load_pct` is null on a day without open hours, and `efficiency_pct` without run hours. Runs from before migration 0024 have no days for these metrics and no efficiency.
 - For every chart limit, count the smaller of the case total and the number of threads plus three. Two cases can wait in the queue while one is written. Without a thread setting, use the processor count. The library function `run` keeps and counts every case.
 - The complete report, including the command line and the results of a test of changes, accepts up to 500,000 stored trial rows. Above that, the API returns HTTP 422 with `too_many_rows`. Read `sim_result` in pages or select metrics.
 - The memory limit is 40,000,000 daily values. Count (items at sites + work centers) * counted days * cases * trials. Above the limit, the check gives the error `too_many_values`, and the run cannot start.
 - The old setting `stock_items` has no effect. A start still accepts it.
-- `item_supply_cost`, `item_supply_standard_cost` and `item_supply_cost_difference` have the mean cost of every item for the whole run. A base needs `difference=of_statistics` for them.
+- In the original pooled reads, `item_supply_cost`, `item_supply_standard_cost` and `item_supply_cost_difference` have the mean cost of every item for the whole run. A base needs `difference=of_statistics` for them.
 - You can delete sales orders after a run. The run keeps their numbers. Only a run from before migration 0026 shows the ID, if its order was already deleted at the migration.
-- `stop_hours` counts the elapsed time of the repairs. `stop_open_hours` has only the part in the open hours of the stations. It answers by policy, condition, trial and `work_center`, not by day. A run from before migration 0029 has no value for it.
+- `stop_hours` counts the elapsed time of the repairs. `stop_open_hours` has only the part in the open hours of the stations. Daily station details also support calendar periods. A run from before migration 0029 has no value for it.
 - `average_days_late` leaves out the lines that did not ship. To compare policies, use `average_days_late_all`. It counts them with their age at the end of the run.
 - `metric/distribution` answers how often a value is high or low, for example on how many days the stock was above a limit. `count_by` is the counted unit, for example `day`, `line` or `trial`. The list has the possible units of each metric.
-- Each trial has the percent of its units in each class. Then come the mean, p10 and p90 of these percents over the trials. A day or a week of an average over time counts with its length. For a sum by week, a week with fewer than 7 counted days is left out, and `left_out_weeks` has the number.
+- Each trial has the percent of its units in each class. Then come the mean, p10 and p90 of these percents over the trials. For a time average, each counted period has the weight of its elapsed seconds. For sums, `left_out_weeks` and `left_out_months` count incomplete periods left out of the distribution. Only extended answers have `left_out_months`.
 - Without `limits`, the service chooses round class limits from all policies and conditions, so they do not move if you hide a policy. Send `limits` of an answer again to get the same classes. `target` gives the percent of the units above and below a number.
 - With a base, `form=shares` compares the percent of each class. `form=differences` puts the difference of each unit to the same unit of the base into classes.
 - `scrapped_value` and `reduced_orders` answer only by policy, condition and trial. A run from before migration 0021 has no value for them, and this does not mean zero.
@@ -1459,6 +1577,9 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0034](migrations/0034_simulation_proposal_values.sql) adds the average daily demand, the late days and the days late of deliveries at 90 percent to `sim_item_check`. They are null for an older run.
 - [0035](migrations/0035_scheduled_means_firm.sql) adds MRP dates, the firm window, tolerance, capacity periods and the grouping anchor.
 - [0037](migrations/0037_simulation_cases.sql) removes the results of failed and canceled simulations.
+- [0038](migrations/0038_simulation_metric_facts.sql) saves historical units, types, demand, rates, shared stops and recording keys.
+- [0040](migrations/0040_simulation_center_details.sql) saves daily gaps, waits and stops in open time.
+- [0041](migrations/0041_simulation_purchase_cost_days.sql) saves daily purchases, job differences and losses.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

@@ -187,6 +187,16 @@ pub trait Observer {
         Ok(())
     }
 
+    /// Records a comparison for one visible pool and receipt date on the plan date.
+    fn plan_change(
+        &mut self,
+        date: NaiveDate,
+        node: &PoolNodeKey,
+        changed: Decimal,
+        planned: Decimal,
+    ) {
+    }
+
     /// Looks at the factory directly after it took a new plan, before the schedule.
     fn planned(&mut self, world: &World) {}
 
@@ -728,9 +738,15 @@ pub fn simulate(
     planner: &mut impl Planner,
     observer: &mut impl Observer,
 ) -> Result<Ended, SimError> {
-    simulate_with_records(factory, trial, world, planner, observer, |_, _, _, _, _| {
-        Ok(())
-    })
+    simulate_with_records(
+        factory,
+        trial,
+        world,
+        planner,
+        observer,
+        (0, 0),
+        |_, _, _, _, _| Ok(()),
+    )
     .map(|(ended, ())| ended)
 }
 
@@ -741,10 +757,11 @@ pub(crate) fn simulate_with_records<T>(
     world: World,
     planner: &mut impl Planner,
     observer: &mut impl Observer,
+    event_limits: (usize, usize),
     read: impl FnOnce(&Waits, &OrderBook, &[Sale], &[LateLine], SchedTime) -> Result<T, SimError>,
 ) -> Result<(Ended, T), SimError> {
     let mut nobody = NoObserver;
-    let mut engine = Engine::new(factory, trial, world, planner, observer)?;
+    let mut engine = Engine::new(factory, trial, world, planner, observer, event_limits)?;
     let counted_end = engine.counted_end;
     while let Some(now) = engine.next_time().filter(|now| *now < counted_end) {
         engine.second(now)?;
@@ -764,6 +781,7 @@ pub(crate) fn simulate_with_records<T>(
         counted_end,
     )?;
 
+    engine.orders.discard_events();
     let mut ended_early = None;
     let mut end_at = counted_end;
     let extra = engine.open_sales > 0 && counted_end < engine.end_at;
@@ -981,6 +999,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         world: World,
         planner: &'a mut P,
         observer: &'a mut dyn Observer,
+        event_limits: (usize, usize),
     ) -> Result<Self, SimError> {
         let Factory {
             clock,
@@ -1079,7 +1098,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             plan_events,
             schedules: schedules.into_iter().collect(),
             waits: Waits::new(&world),
-            orders: OrderBook::new(&world),
+            orders: OrderBook::new(&world, event_limits),
             trial_end: end_at,
             world,
             planner,
@@ -1149,8 +1168,13 @@ impl<'a, P: Planner> Engine<'a, P> {
                             let today = self.clock.date_at(now)?;
                             let id = self.observer.place_purchase(&mut self.world, lot, today)?;
                             let row = &self.world.purchases()[&id];
-                            self.orders
-                                .add(&row.node, Some(today), row.receipt_date, row.quantity);
+                            self.orders.add(
+                                SupplyKey::Purchase(id),
+                                &row.node,
+                                Some(today),
+                                row.receipt_date,
+                                row.quantity,
+                            );
                             self.expect_purchase(now, id)?;
                         }
                     }
@@ -1288,7 +1312,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         self.waits.planned();
         let shown = self.planner.shows_until(date);
         self.orders
-            .planned(date, self.world.lots(), &self.counted, shown)?;
+            .planned(date, self.world.lots(), &self.counted, shown, self.observer)?;
         self.observer.planned(&self.world);
         self.plan_events
             .retain(|(_, event)| !matches!(event, PlanEvent::PlacePurchase(_)));
@@ -1302,8 +1326,13 @@ impl<'a, P: Planner> Engine<'a, P> {
             if self.world.can_order(lot) {
                 let id = self.observer.order_transfer(&mut self.world, lot)?;
                 let row = &self.world.ordered()[&id];
-                self.orders
-                    .add(&row.node, Some(date), row.receipt_date, row.quantity);
+                self.orders.add(
+                    SupplyKey::Transfer(id),
+                    &row.node,
+                    Some(date),
+                    row.receipt_date,
+                    row.quantity,
+                );
                 let needs = self.world.assignments().of_transfer(id);
                 let keys = needs.iter().map(|(key, _)| *key);
                 self.waits.rename(keys, &self.world);
@@ -1651,6 +1680,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         let needs = self.world.assignments().of_transfer(id);
         let goods = self.waits.take(&self.world, &needs)?;
         self.observer.dispatch(&mut self.world, id, trip)?;
+        self.orders.closed(SupplyKey::Transfer(id), now);
         self.expect_transfer(now, id)?;
         if let Some(record) = self.waits.transfers.get_mut(&id) {
             record.planned_at = Some(planned_at);
@@ -1891,9 +1921,11 @@ impl<'a, P: Planner> Engine<'a, P> {
             self.observer.scrapped(&self.world, id, units)?;
         }
         for order in reduced {
+            self.orders.reduced(order, now);
             self.observer.reduced(order);
         }
         for order in canceled {
+            self.orders.closed(order, now);
             if let SupplyKey::Job(id) = order {
                 self.forget_places(id);
             }
@@ -1946,6 +1978,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         let done = self
             .observer
             .finish_job(&mut self.world, id, good, usable_at)?;
+        self.orders.closed(SupplyKey::Job(id), now);
         // Cancellation removes the job without passing through completion.
         if self.release.keep_bookings
             && let Some(bookings) = done.booked
@@ -2490,8 +2523,13 @@ impl<'a, P: Planner> Engine<'a, P> {
         self.waits.add_job(&self.world, id, released_at, delay);
         let today = self.clock.date_at(now)?;
         let row = &self.world.jobs()[&id];
-        self.orders
-            .add(&row.node, Some(today), row.receipt_date, row.quantity);
+        self.orders.add(
+            SupplyKey::Job(id),
+            &row.node,
+            Some(today),
+            row.receipt_date,
+            row.quantity,
+        );
         for operation in 0..self.world.jobs()[&id].operations.len() {
             if let Some(place) = self.places.remove(&(WorkRef::Planned(lot), operation)) {
                 self.places.insert((WorkRef::Job(id), operation), place);

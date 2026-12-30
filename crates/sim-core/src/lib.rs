@@ -26,6 +26,7 @@ mod plan_input;
 pub mod planner;
 pub mod proposals;
 mod quantile;
+pub mod recording;
 pub mod registry;
 pub mod runner;
 mod sched_input;

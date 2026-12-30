@@ -28,21 +28,25 @@ pub(crate) async fn simulate(
     warned: impl FnOnce(&[String]),
 ) -> Result<(), Error> {
     let start = async |progress: Arc<Progress>| {
-        let (data, checksums) = start_data_of_run(pool, settings, &progress)
+        let (mut data, checksums, recordings) = start_data_of_run(pool, settings, &progress)
             .await
             .map_err(|error| error.to_string())?;
+        recordings.warn(&mut data.warnings, data.cases.len());
         warned(&data.warnings);
         let facts = StartFacts {
             warnings: data.warnings.clone(),
             start_data: Some(checksums),
         };
-        Ok((data, facts))
+        Ok(((data, recordings), facts))
     };
     let id = run.run_id();
     let writer = pool.clone();
-    drive(PROGRESS_INTERVAL, run, start, move |data, progress| {
-        stream(&data, progress, &writer, id)
-    })
+    drive(
+        PROGRESS_INTERVAL,
+        run,
+        start,
+        move |(data, recordings), progress| stream(&data, &recordings, progress, &writer, id),
+    )
     .await
 }
 
@@ -50,6 +54,7 @@ pub(crate) async fn simulate(
 // off the runtime thread that sends the signs of life.
 fn stream(
     data: &StartData,
+    facts: &crate::facts::Facts,
     progress: &Progress,
     pool: &PgPool,
     id: Uuid,
@@ -59,13 +64,13 @@ fn stream(
     let named = |text: &str| message::with_lines(text, &data.owners);
     std::thread::scope(|scope| {
         let writer = scope.spawn(move || {
-            let result = runtime.block_on(write_cases(pool, id, data, progress, receive));
+            let result = runtime.block_on(write_cases(pool, id, data, facts, progress, receive));
             if result.is_err() {
                 progress.stop();
             }
             result
         });
-        let calculated = runner::run_cases(data, progress, move |mut result| {
+        let calculated = runner::recorded_cases(data, progress, move |mut result, recorded| {
             for case in &mut result.cases {
                 if let Err(message) = &mut case.outcome {
                     *message = named(message);
@@ -76,7 +81,7 @@ fn stream(
             }
             // Dropping the receiver releases every blocked worker.
             progress.worker_active(false);
-            let sent = send.send(result);
+            let sent = send.send((result, recorded));
             progress.worker_active(true);
             if sent.is_err() {
                 progress.stop();
@@ -106,14 +111,18 @@ async fn write_cases(
     pool: &PgPool,
     id: Uuid,
     data: &StartData,
+    facts: &crate::facts::Facts,
     progress: &Progress,
-    receive: mpsc::Receiver<SimulationResult>,
+    receive: mpsc::Receiver<(SimulationResult, sim_core::recording::Recordings)>,
 ) -> Result<Warnings, Error> {
     // Even a pool with one slot can lend a session to cancel during a write.
     let mut db = pool.acquire().await?.detach();
     let mut warnings = Warnings::new();
     let mut first = None;
-    for result in receive {
+    let mut missing = 0;
+    let mut missing_releases = 0;
+    let mut omitted = [0usize; 9];
+    for (result, recorded) in receive {
         if progress.is_stopped() {
             break;
         }
@@ -142,9 +151,64 @@ async fn write_cases(
         }
         let rows = store::documents_of(id, &result, &messages, Vec::new())?;
         rows.insert(&mut tx).await?;
+        if case.outcome.is_ok() && recorded.sales_releases.is_none() {
+            missing_releases += 1;
+        }
+        if case.outcome.is_ok() && recorded.shared_stops.is_none() {
+            missing += 1;
+        }
+        if case.outcome.is_ok() {
+            for (count, missing) in omitted.iter_mut().zip([
+                recorded.plans.is_none(),
+                recorded.supplies.is_none(),
+                recorded.orders.is_none(),
+                recorded.periods.is_none(),
+                recorded.line_reasons.is_none(),
+                recorded.center_days.is_none(),
+                recorded.cost_days.is_none(),
+                recorded.scrap_days.is_none(),
+                recorded.purchases.is_none(),
+            ]) {
+                *count += usize::from(missing);
+            }
+        }
+        facts.write(&mut tx, id, &result, recorded).await?;
+        if case.case.numbers() == (1, 1) {
+            facts.mark_shared(&mut tx, id).await?;
+        }
         tx.commit().await?;
         let open = case_warnings(&result.cases, data.settings.conditions.len() > 1);
         warnings.insert(case.case, (result.warnings, open));
+    }
+    if let Some((early, _)) = warnings.values_mut().next() {
+        for (count, text) in omitted.into_iter().zip([
+            crate::facts::PLANS,
+            crate::facts::SUPPLIES,
+            crate::facts::ORDERS,
+            crate::facts::PERIODS,
+            crate::facts::REASONS,
+            crate::facts::CENTERS,
+            crate::facts::COSTS,
+            crate::facts::SCRAP,
+            crate::facts::PURCHASES,
+        ]) {
+            if count > 0 {
+                early.push(crate::facts::warning(text, count));
+            }
+        }
+    }
+    if missing_releases > 0
+        && let Some((early, _)) = warnings.values_mut().next()
+    {
+        early.push(crate::facts::warning(
+            crate::facts::RELEASES,
+            missing_releases,
+        ));
+    }
+    if missing > 0
+        && let Some((early, _)) = warnings.values_mut().next()
+    {
+        early.push(crate::facts::warning(crate::facts::SHARED, missing));
     }
     Ok(warnings)
 }

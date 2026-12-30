@@ -94,6 +94,7 @@ pub async fn start_data(pool: &PgPool, settings: &CompleteSettings) -> Result<St
 
 /// The start data with facts about its orders and its stock.
 pub(crate) struct ReadStart {
+    rates: BTreeMap<ExtKey, cost_core::Rate>,
     pub(crate) data: StartData,
     /// The longest chain of lead times in calendar days.
     pub(crate) chain: u32,
@@ -147,13 +148,19 @@ pub(crate) async fn start_data_of_run(
     pool: &PgPool,
     settings: &CompleteSettings,
     progress: &Arc<Progress>,
-) -> Result<(StartData, Value), Error> {
+) -> Result<(StartData, Value, crate::facts::Facts), Error> {
     let mut start = begin(pool, settings).await?;
     let known = start.known();
     let read = read_shorter(&mut start.tx, settings, &known, progress, false).await?;
     let mut tx = start.tx;
-    let ReadStart { data, orders, .. } = read;
+    let ReadStart {
+        data,
+        orders,
+        rates,
+        ..
+    } = read;
     let checksums = fingerprint::fingerprint(&mut tx, &data, orders.as_ref()).await?;
+    let facts = crate::facts::read(&mut tx, &data, &rates).await?;
     tx.commit().await?;
     // The total of the run has the plans of all extra days.
     let impossible = settings.run.policies.iter().map(|policy| {
@@ -161,7 +168,7 @@ pub(crate) async fn start_data_of_run(
         settings.run.plans(policy).saturating_sub(possible)
     });
     progress.set_extent(&data.settings, impossible.collect());
-    Ok((data, checksums))
+    Ok((data, checksums, facts))
 }
 
 /// Reads the data, and reads it again without the extra days if they are the reason of an error.
@@ -684,6 +691,7 @@ async fn read(
         }
     }
     Ok(ReadStart {
+        rates: costs.rates,
         data,
         chain,
         orders,

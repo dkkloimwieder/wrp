@@ -216,7 +216,15 @@ The repository separates planning, database access, and migrations.
   Before sorting ordinary metrics or choosing distribution limits, check source counts with the limits from `charts.rs`. Automatic limits include hidden cases and trials.
   Check a complete report against the metric limit of 500,000 trial rows before loading it.
   `standard_run_s` of an `OperationRun` is its run time before the random factor. Keep it equal to `run_s` without the event, because then the efficiency must be exactly 100.
-  `crates/wamn-sim/src/metric.rs` is the registry of the metrics. A new metric is one entry there. Do not add an endpoint for a chart. Rebuild `docs/openapi.json` after a change.
+  `crates/wamn-sim/src/metric.rs` keeps the original metric list. Add measures and unit choices in `metric/units.rs`. Both reads use the same choices.
+  Use the local day or the event date for a month. Never split a weekly total. Use elapsed seconds for time averages.
+  A distribution can count each dimension with trial data. When counting policies or conditions, combine the class counts for each trial before calculating shares.
+  Count generated sales periods across trials before filling zeros. Keep distinct orders in incomplete periods.
+  Keep the original list and its limits separate from the extended list. The tests in `metric_periods.rs` cover the calendar and distribution rules.
+  When a metric request becomes valid, check its values against the stored rows. Keep the fault check with another request that still fails.
+  Combine the stored amounts of each trial before division. Never use current catalog data to decide whether historical quantities can be added.
+  Old weekly item rows cover only some items. Use daily factory or site totals for stock shares without an item filter.
+  Keep the original responses byte for byte. Do not add an endpoint for a chart. Rebuild `docs/openapi.json` after a change.
   `crates/wamn-sim/src/metric/compare.rs` compares each metric with a base. If a missing group of a new metric means 0, add the metric to `Metric::is_sum`. A metric from `sim_result` is never a sum there.
   A new result that old runs do not have is an `Option` in `TrialValues` and a column that can be null. Never read it as 0.
 - After the counted days, a trial of the simulation works on in extra days until each due line is shipped. `Ledger::close` ends the books at the last counted day.
@@ -302,6 +310,56 @@ The repository separates planning, database access, and migrations.
   In `sim-core/src/runner.rs`, reserve the rows when a case starts. In `wamn-sim/src/engine.rs`, queue at most two cases and write each in its own transaction.
   The writer takes `FOR KEY SHARE` on the running row. Progress and cancel can pass it. The end and recovery take `FOR UPDATE` before cleanup.
   Read result rows only for completed runs. Check `MAX_REPLANS` in `sim-core/src/settings.rs` before narrowing the count.
+
+- `migrations/0038_simulation_metric_facts.sql` saves optional facts. Read historical units, types, demand and rates only from the run.
+  `wamn-sim/src/facts.rs` writes shared keys in `sim_run.recorded_metric_facts` and case keys in `sim_case_recording.recorded_metrics`.
+  A missing key means that the recording is unavailable. Only a complete recording can give zero for an absent row.
+  Give each recording its own `Budget` in `sim-core/src/recording.rs`. Divide case limits once before starting workers.
+  Pass case rows through `recorded_cases`. Save them with the case and warn once per missing recording with the number of affected cases.
+  Check stock units only for selected days. Use the same group for the days of supply calculation and its `coverage_basis`.
+  The new rows cascade through `sim_case`. Shared rows belong to case (1, 1). Keep the original result rows unchanged.
+
+- `migrations/0039_simulation_sales_release.sql` saves `sales_releases` per case. Read the owner from `sim_line_result` or `sim_sales_release_owner`.
+  Keep the shipment day separate from the exclusive end of overdue time. A midnight shipment belongs to the new day and can close the previous day.
+  Use the open sales at book close and `stats::shipped_late_on`. Extra days change neither array.
+  Round shipped value once per site and day before adding periods. Count hidden cases in the distribution limit for every release unit.
+  In `metric/read/releases.rs`, use start and end events for overdue balances. Keep earlier due releases in the base after a date filter.
+
+- `migrations/0040_simulation_center_details.sql` records `center_details` in `sim_center_detail`.
+  Use the same order as `sim_center_daily`. Count open stops once per station for the factory.
+  Use the original weeks for older runs. Never split a week across months.
+- `migrations/0041_simulation_purchase_cost_days.sql` records `purchase_days` in `sim_purchase_day`.
+  Count orders on issue, performance on first receipt and money on arrival.
+  Check the vendor population even when there are no purchases. Keep factory periods with zero orders.
+  Keep `job_reasons` and `scrap_days` independent in `sim_site_cost_day`. Test each key before reading its arrays.
+  Use operation end for lost units and job completion for loss value. Keep the original undated totals.
+
+- `migrations/0042_simulation_line_reasons.sql` records `line_reasons` in `sim_line_reason`.
+  Combine the positive bookings of each line, reason and trial. Keep all reasons in the base of `days_pct`.
+  Use the first need date and sales dimensions from `sim_line_result`.
+- `migrations/0043_simulation_item_activity.sql` records `item_orders` and `order_periods` separately.
+  Use the original quantity when the order becomes real. Use the operation start for setup.
+  Record before extra days. Include open jobs and transfers until completion, dispatch or cancellation.
+  Keep a midnight reduction on or after the placement date. Require both recordings in one completed case for the share.
+  Count zero orders for a policy or condition with no row in a selected group.
+  Sort line bookings by trial, line and reason before returning a case.
+  Count eligible orders once per period. Keep plan changes and item supplies in separate recordings with their own limits.
+
+- `migrations/0044_simulation_item_supply.sql` stores `plan_changes` and `item_supplies` independently.
+  Use the comparisons in `OrderBook::planned` before combining pools. In `sim_plan_change`, store trials within days.
+  Use the arrival date for purchases and transfers in `sim_item_supply_day`. Use the completion date for jobs.
+  Keep zero-output costs. Sum unrounded amounts before division. Only actual cost includes the carried cost of parts.
+  Register plan units even for zero days. Share supply groups only across selected trials.
+  Apply the row limit to trial statistics that pooled reads cannot return.
+  Keep the original pooled reads on `sim_item_cost`. Check saved base units for quantities and unit prices.
+
+- `migrations/0045_simulation_recording_checks.sql` rejects negative counts, durations and quantities.
+  A null maximum delay still means no late deliveries.
+  An empty factory has complete job and scrap recordings. A chart limit can omit site rows in a factory with items.
+  Mark shared facts at the end of the first case transaction so that progress and cancellation can pass.
+  Reserve shared stops only for duplicate weeks. Charge temporary order events to their own recording before allocation.
+  Keep weekly station checks on the later midnight and daily charts on the first.
+  Check saved units across policies for `distance_to_best`. Hidden trials set class limits but do not add answer groups.
 
 ### Scheduling milestone 3
 

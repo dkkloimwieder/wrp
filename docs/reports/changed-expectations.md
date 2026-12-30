@@ -101,3 +101,23 @@ These changes supersede the earlier sales results above.
 | `vary_conditions_counts_single_changes_and_pairs` | 2 × 25 plus the base gives 51 | 2 × 500 plus the base gives 1001 | At most 1000 cases |
 | `a_wrong_type_never_hides_the_number_of_policies` | 51 wrong names, 52 faults | 1001 wrong names, 1002 faults | Count fault at index 1001 |
 | `a_very_long_list_of_policies_gives_a_short_answer` | 20000 policies, 52 faults | 20000 policies, 1002 faults | Last missing name at index 1000 and count fault at 1001 |
+| `all_tables_and_values` | 139 tables after 0038 | 134 tables | General reads exclude the five new simulation result tables. |
+
+## Simulation metric dimensions
+
+| Test | Before | After | Rule |
+| --- | --- | --- | --- |
+| `all_faults_of_a_request_are_in_one_answer` | Monthly stock gave `unknown_dimension` | January gives 17.2. Quarter still fails. | Weight daily stock by elapsed seconds. |
+| `all_faults_of_a_request_are_in_one_answer` | Four sales dimensions gave `too_many` | Item, site, order and line give three rows of one. Eight dimensions fail. | Extended reads allow seven dimensions. |
+| `an_impossible_distribution_names_the_reason` | Late lines by line gave `unsupported_count` | On average, two lines have value 0 and one has value 1. Vendor still fails. | Count each late shipment as one and each other line as zero. |
+| `an_impossible_distribution_names_the_reason` | Counting items by policy, site and customer gave `too_many` | Each policy has two items. Seven grouping dimensions fail. | Distributions allow six grouping dimensions and seven dimensions in all. |
+| `a_distribution_has_the_documented_form` | Stock by item gave HTTP 422 and `unsupported_count` | HTTP 200 with one item. Customer still gives HTTP 422. | Stock value can count items with recorded trial data. |
+| `all_tables_and_values` | Include `sim_sales_release` and `sim_sales_release_owner` in general reads (136) | Exclude both (134) | Release rows belong to simulation metrics only. |
+| `all_tables_and_values` | Include all three tables of 0040 and 0041 in general reads (137) | Exclude them (134) | Daily station, purchase and job records belong to simulation metrics only. |
+| `all_tables_and_values` | Include `sim_line_reason` in general reads (135) | Exclude it (134) | Booking rows belong to simulation metrics only. |
+| `all_tables_and_values` | Include the two tables of 0043 in general reads (136) | Exclude both (134) | Orders and eligibility dates belong to simulation metrics only. |
+| `discovery_selection_and_faults` | 66 extended measures | 68 extended measures | Add `late_reasons` and `item_orders`. Both are unavailable on a run without their bookings. |
+| `all_tables_and_values` | Include both tables of 0044 in general reads (136) | Exclude both (134) | Plan and supply rows belong to simulation metrics only. |
+| `discovery_selection_and_faults` | 68 extended measures | 69 extended measures | Add plan changes. |
+| `an_impossible_distribution_names_the_reason` | `unsupported_count` on metric | `not_recorded` on count_by | A supply distribution by trial needs the new rows. The fixture has only pooled costs. The vendor count on late lines still checks unsupported counts. |
+| `the_cost_of_an_item_has_only_a_mean` | Two `unsupported_dimension` faults for trial and week | `not_recorded` for the old run | Trial and week need daily supplies. Vendor and customer remain unsupported. The statistic fault stays. |

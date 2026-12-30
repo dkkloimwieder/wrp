@@ -61,10 +61,57 @@ impl LastPlan {
     }
 }
 
+/// One independent event list per recording, aligned with the original orders.
+#[derive(Debug, Clone)]
+struct Events {
+    rows: Vec<(SupplyKey, Option<SchedTime>)>,
+    limit: usize,
+}
+
+impl Events {
+    fn new(bytes: usize) -> Self {
+        Self {
+            rows: Vec::new(),
+            limit: bytes / size_of::<(SupplyKey, Option<SchedTime>)>(),
+        }
+    }
+
+    fn push(slot: &mut Option<Self>, id: SupplyKey) {
+        let Some(events) = slot else { return };
+        let n = events.rows.len();
+        if n == events.limit {
+            *slot = None;
+            return;
+        }
+        if n == events.rows.capacity() {
+            events.rows.reserve_exact(n.max(4).min(events.limit - n));
+        }
+        events.rows.push((id, None));
+    }
+
+    // Real IDs share a growing sequence. Transfers already in transit at opening
+    // leave gaps in it. They cannot be reduced.
+    fn mark(&mut self, id: SupplyKey, now: SchedTime) {
+        let number = |key| match key {
+            SupplyKey::Job(j) => j.0,
+            SupplyKey::Transfer(t) => t.0,
+            SupplyKey::Purchase(p) => p.0,
+            SupplyKey::Planned(_) => unreachable!("only real orders can close"),
+        };
+        let i = self
+            .rows
+            .binary_search_by_key(&number(id), |row| number(row.0))
+            .unwrap_or_else(|_| unreachable!("the real order was recorded"));
+        self.rows[i].1 = Some(now);
+    }
+}
+
 /// The real orders of a trial and the changes between its plans.
 #[derive(Debug, Clone, Default)]
 pub struct OrderBook {
     real: Vec<RealOrder>,
+    reductions: Option<Events>,
+    closures: Option<Events>,
     /// Units of the last plan by receipt date, with the real orders.
     last: Option<LastPlan>,
     /// Changed and planned units.
@@ -73,28 +120,72 @@ pub struct OrderBook {
 
 impl OrderBook {
     /// Starts with the open orders.
-    pub(crate) fn new(world: &World) -> Self {
-        let purchases = world.purchases().values();
-        let purchases = purchases.map(|row| (&row.node, row.receipt_date, row.quantity));
-        let ordered = world.ordered().values();
-        let ordered = ordered.map(|row| (&row.node, row.receipt_date, row.quantity));
-        let jobs = world.jobs().values();
-        let jobs = jobs.map(|row| (&row.node, row.receipt_date, row.quantity));
-        let mut book = Self::default();
-        for (node, receipt_date, units) in purchases.chain(ordered).chain(jobs) {
-            book.add(node, None, receipt_date, units);
+    pub(crate) fn new(world: &World, limits: (usize, usize)) -> Self {
+        let purchases = world.purchases().iter();
+        let purchases = purchases.map(|(id, row)| {
+            (
+                SupplyKey::Purchase(*id),
+                &row.node,
+                row.receipt_date,
+                row.quantity,
+            )
+        });
+        let ordered = world.ordered().iter();
+        let ordered = ordered.map(|(id, row)| {
+            (
+                SupplyKey::Transfer(*id),
+                &row.node,
+                row.receipt_date,
+                row.quantity,
+            )
+        });
+        let jobs = world.jobs().iter();
+        let jobs = jobs.map(|(id, row)| {
+            (
+                SupplyKey::Job(*id),
+                &row.node,
+                row.receipt_date,
+                row.quantity,
+            )
+        });
+        let mut book = Self {
+            reductions: Some(Events::new(limits.0)),
+            closures: Some(Events::new(limits.1)),
+            ..Self::default()
+        };
+        for (id, node, receipt_date, units) in purchases.chain(ordered).chain(jobs) {
+            book.add(id, node, None, receipt_date, units);
         }
         book
+    }
+
+    pub(crate) fn discard_events(&mut self) {
+        self.reductions = None;
+        self.closures = None;
+    }
+
+    pub(crate) fn reduced(&mut self, id: SupplyKey, now: SchedTime) {
+        if let Some(events) = &mut self.reductions {
+            events.mark(id, now);
+        }
+    }
+    pub(crate) fn closed(&mut self, id: SupplyKey, now: SchedTime) {
+        if let Some(events) = &mut self.closures {
+            events.mark(id, now);
+        }
     }
 
     /// Adds an order with the values of its plan.
     pub(crate) fn add(
         &mut self,
+        id: SupplyKey,
         node: &Arc<PoolNodeKey>,
         placed_on: Option<NaiveDate>,
         receipt_date: NaiveDate,
         units: Decimal,
     ) {
+        Events::push(&mut self.reductions, id);
+        Events::push(&mut self.closures, id);
         self.real.push(RealOrder {
             node: node.clone(),
             placed_on,
@@ -112,6 +203,7 @@ impl OrderBook {
         lots: &BTreeMap<PlannedOrderId, PlannedLot>,
         counted: &Range<NaiveDate>,
         until: Option<NaiveDate>,
+        observer: &mut dyn crate::engine::Observer,
     ) -> Result<(), SimError> {
         let mut next = Receipts::new();
         let planned = lots.values();
@@ -134,13 +226,16 @@ impl OrderBook {
             for (key, units) in old.filter(|(key, _)| shown(key)) {
                 let now = next.get(key).copied().unwrap_or_default();
                 let row = self.changes.entry(key.0.clone()).or_default();
-                row.0 = add(row.0, subtract(now, *units)?.abs())?;
+                let changed = subtract(now, *units)?.abs();
+                row.0 = add(row.0, changed)?;
+                observer.plan_change(date, &key.0, changed, *units);
                 row.1 = add(row.1, *units)?;
             }
             let new = next.iter().filter(|(key, _)| shown(key));
             for (key, units) in new.filter(|(key, _)| !last.receipts.contains_key(*key)) {
                 let row = self.changes.entry(key.0.clone()).or_default();
                 row.0 = add(row.0, *units)?;
+                observer.plan_change(date, &key.0, *units, Decimal::ZERO);
             }
         }
         let mut last_receipts = HashMap::new();
@@ -154,6 +249,121 @@ impl OrderBook {
             last_receipts,
         });
         Ok(())
+    }
+}
+
+impl TrialRecords<'_> {
+    pub(crate) fn activity(&self, facts: &mut crate::recording::Recordings, trial: usize) {
+        if let Some(rows) = &mut facts.orders
+            && self.order_days(rows, trial).is_none()
+        {
+            facts.orders = None;
+        }
+        if let Some(rows) = &mut facts.periods
+            && self.periods(rows, trial).is_none()
+        {
+            facts.periods = None;
+        }
+    }
+
+    // A reduction follows Ledger::reduced. A midnight end closes the preceding day.
+    fn end_day(&self, at: SchedTime) -> Option<NaiveDate> {
+        self.clock.date_at(SchedTime((at.0 - 1).max(0))).ok()
+    }
+
+    fn periods(&self, out: &mut crate::recording::OrderPeriods, trial: usize) -> Option<()> {
+        let period = self.basis.period();
+        for (row, &(id, closed)) in self
+            .orders
+            .real
+            .iter()
+            .zip(&self.orders.closures.as_ref()?.rows)
+        {
+            if matches!(id, SupplyKey::Purchase(_)) {
+                continue;
+            }
+            let first = row
+                .placed_on
+                .unwrap_or(period.first_date())
+                .max(period.first_date());
+            let last = match closed {
+                Some(at) if period.contains_end(at) => self
+                    .end_day(at)?
+                    .max(row.placed_on.unwrap_or(NaiveDate::MIN)),
+                Some(_) => continue,
+                None => period.end_date().pred_opt()?,
+            };
+            if first <= last {
+                out.budget.reserve(1, 64)?;
+                let rows = &mut out.rows[trial];
+                // The 64 bytes cover two slots per interval, even for the first one.
+                if rows.len() == rows.capacity() {
+                    rows.reserve_exact(rows.len().max(1));
+                }
+                rows.push((
+                    self.basis.costed_position(&row.node)?,
+                    order_type(id),
+                    first,
+                    last,
+                ));
+            }
+        }
+        Some(())
+    }
+
+    fn order_days(&self, out: &mut crate::recording::OrderDays, trial: usize) -> Option<()> {
+        let period = self.basis.period();
+        for (row, &(id, reduced)) in self
+            .orders
+            .real
+            .iter()
+            .zip(&self.orders.reductions.as_ref()?.rows)
+        {
+            if let Some(date) = row.placed_on.filter(|d| period.contains_date(*d)) {
+                let value = out.day(
+                    trial,
+                    self.basis.costed_position(&row.node)?,
+                    date,
+                    order_type(id),
+                )?;
+                value.orders = value.orders.checked_add(1)?;
+                value.quantity = value.quantity.checked_add(row.units)?;
+            }
+            if let Some(at) = reduced.filter(|t| period.contains_end(*t)) {
+                let value = out.day(
+                    trial,
+                    self.basis.costed_position(&row.node)?,
+                    // A replan can create and reduce an order at the same midnight.
+                    self.end_day(at)?
+                        .max(row.placed_on.unwrap_or(NaiveDate::MIN)),
+                    order_type(id),
+                )?;
+                value.reduced = value.reduced.checked_add(1)?;
+            }
+        }
+        for job in self.waits.jobs.values() {
+            for op in &job.operations {
+                let date = self.clock.date_at(op.started_at).ok()?;
+                if op.setup_s == 0 || !period.contains_date(date) {
+                    continue;
+                }
+                let value = out.day(trial, self.basis.costed_position(&job.node)?, date, "make")?;
+                let rate = self.basis.rate_of(&job.item_source_id, op.operation);
+                let cost = per(times(rate, op.setup_s.into()).ok()?, 3600.into()).ok()?;
+                value.setup_s = value.setup_s.checked_add(i64::try_from(op.setup_s).ok()?)?;
+                value.setup_cost = value.setup_cost.checked_add(cost)?;
+            }
+        }
+        Some(())
+    }
+}
+
+fn order_type(id: SupplyKey) -> &'static str {
+    match id {
+        SupplyKey::Job(_) => "make",
+        SupplyKey::Transfer(_) => "transfer",
+        SupplyKey::Purchase(_) => "buy",
+        SupplyKey::Planned(_) => unreachable!("only real orders have activity"),
     }
 }
 
@@ -315,7 +525,11 @@ impl TrialRecords<'_> {
     ///
     /// Returns an error if an order has no cost, if a time is outside the clock or if a sum is
     /// too large.
-    pub(crate) fn check(&self) -> Result<TrialCheck, SimError> {
+    pub(crate) fn check(
+        &self,
+        days: &mut [crate::recording::CenterDay],
+        duplicate: impl FnMut(usize, NaiveDate, u64),
+    ) -> Result<TrialCheck, SimError> {
         let mut found = TrialCheck {
             places: vec![PlaceValues::default(); self.basis.places().len()],
             stock: Vec::new(),
@@ -327,7 +541,7 @@ impl TrialRecords<'_> {
         self.count_deliveries(&mut found)?;
         self.count_line_days(&mut found)?;
         self.count_waiting_days(&mut found)?;
-        self.count_station_waits(&mut found)?;
+        self.count_station_waits(&mut found, days, duplicate)?;
         for row in &mut found.places {
             row.setup_cost = round_stored(row.setup_cost);
         }
@@ -499,27 +713,63 @@ impl TrialRecords<'_> {
 
     // Open seconds in which ready work waited while other work or a stop held its station, and
     // the open seconds of the stations without both.
-    fn count_station_waits(&self, found: &mut TrialCheck) -> Result<(), SimError> {
+    fn count_station_waits(
+        &self,
+        found: &mut TrialCheck,
+        days: &mut [crate::recording::CenterDay],
+        mut duplicate: impl FnMut(usize, NaiveDate, u64),
+    ) -> Result<(), SimError> {
         let times = self.station_times();
+        let first = self.basis.period().first_date();
+        let count = days.len() / self.basis.work_centers().len().max(1);
+        let index = |center: usize, date: NaiveDate| {
+            center * count
+                + usize::try_from((date - first).num_days())
+                    .unwrap_or_else(|_| unreachable!("a counted day follows the start"))
+        };
         for station in self.basis.stations() {
+            let mut weekly = BTreeMap::<_, u64>::new();
             let mut gaps = BTreeMap::<_, u64>::new();
             for row in self.basis.open_of(station) {
                 self.by_week(*row, |week, seconds| {
-                    *gaps.entry(week).or_default() += seconds
+                    *weekly.entry(week).or_default() += seconds
+                })?;
+                self.by_day(*row, |day, seconds| {
+                    *gaps.entry(day).or_default() += seconds
                 })?;
             }
             for row in times.blocked.get(station).into_iter().flatten() {
                 self.by_week(*row, |week, seconds| {
-                    *gaps.entry(week).or_default() -= seconds
+                    *weekly.entry(week).or_default() -= seconds
+                })?;
+                self.by_day(*row, |day, seconds| {
+                    *gaps.entry(day).or_default() -= seconds
                 })?;
             }
             for center in self.basis.centers_of(station) {
-                for (week, gap) in &gaps {
+                for (week, gap) in &weekly {
                     found.weeks.entry((*center, *week)).or_default().gap += gap;
                 }
+                for (day, gap) in &gaps {
+                    if let Some(d) = days.get_mut(index(*center, *day)) {
+                        d.gap += gap;
+                    }
+                }
+                let first_center = Some(center) == self.basis.centers_of(station).iter().min();
                 for row in times.stopped.get(station).into_iter().flatten() {
+                    self.by_day(*row, |day, seconds| {
+                        if let Some(d) = days.get_mut(index(*center, day)) {
+                            d.stopped += seconds;
+                            if first_center {
+                                d.stopped_once += seconds;
+                            }
+                        }
+                    })?;
                     self.by_week(*row, |week, seconds| {
                         found.weeks.entry((*center, week)).or_default().stopped += seconds;
+                        if !first_center {
+                            duplicate(*center, week, seconds);
+                        }
                     })?;
                 }
             }
@@ -550,6 +800,11 @@ impl TrialRecords<'_> {
                 continue;
             };
             for row in within(times.blocked.get(station), from, until) {
+                self.by_day(row, |day, seconds| {
+                    if let Some(d) = days.get_mut(index(center, day)) {
+                        d.waiting += seconds;
+                    }
+                })?;
                 self.by_week(row, |week, seconds| {
                     let row = found.weeks.entry((center, week)).or_default();
                     row.waiting += seconds;
@@ -682,7 +937,7 @@ impl TrialRecords<'_> {
         }
     }
 
-    /// Cuts the counted part of an interval at the end of each week.
+    // Weekly checks have always used the later midnight. Daily charts use the first.
     fn by_week(
         &self,
         row: TimeInterval,
@@ -700,6 +955,27 @@ impl TrialRecords<'_> {
             // Never stands still, also not at a repeated midnight.
             let end = if end > from { end } else { until };
             count(week, end.0.abs_diff(from.0));
+            from = end;
+        }
+        Ok(())
+    }
+
+    /// Cuts the counted part of an interval at the end of each day.
+    fn by_day(
+        &self,
+        row: TimeInterval,
+        mut count: impl FnMut(NaiveDate, u64),
+    ) -> Result<(), SimError> {
+        let period = self.basis.period();
+        let mut from = row.start_at.max(period.counted_from());
+        let until = row.end_at.min(period.end_at());
+        while from < until {
+            let day = self.clock.date_at(from)?;
+            let next = day.checked_add_days(Days::new(1)).unwrap_or(NaiveDate::MAX);
+            let end = self.clock.day(next)?.first_midnight_at.min(until);
+            // Never stands still, also not at a repeated midnight.
+            let end = if end > from { end } else { until };
+            count(day, end.0.abs_diff(from.0));
             from = end;
         }
         Ok(())
@@ -812,14 +1088,65 @@ impl DayCounts {
     }
 }
 
+#[derive(Debug)]
+struct DuplicateStops {
+    budget: crate::recording::Budget,
+    trials: usize,
+    rows: BTreeMap<(usize, NaiveDate), Vec<i64>>,
+}
+
 /// Sums of one case. The order of the trials does not change them.
 #[derive(Debug, Default)]
 pub(crate) struct CheckSums {
+    duplicates: Option<DuplicateStops>,
     places: Vec<PlaceSum>,
     weeks: BTreeMap<(usize, NaiveDate), Vec<WeekValues>>,
 }
 
 impl CheckSums {
+    pub(crate) fn start_stops(&mut self, budget: crate::recording::Budget, trials: usize) {
+        self.duplicates = Some(DuplicateStops {
+            budget,
+            trials,
+            rows: BTreeMap::new(),
+        });
+    }
+
+    pub(crate) fn duplicate(&mut self, center: usize, week: NaiveDate, trial: usize, seconds: u64) {
+        let Some(stops) = &mut self.duplicates else {
+            return;
+        };
+        let row = match stops.rows.entry((center, week)) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                // Reserve the tree entry, output tuple and all trials before allocating.
+                if stops
+                    .budget
+                    .reserve(stops.trials, 512 + 8 * stops.trials)
+                    .is_none()
+                {
+                    self.duplicates = None;
+                    return;
+                }
+                e.insert(vec![0; stops.trials])
+            }
+        };
+        row[trial] +=
+            i64::try_from(seconds).unwrap_or_else(|_| unreachable!("a stop fits in the run"));
+    }
+
+    pub(crate) fn shared_stops(&mut self) -> Option<Vec<(usize, NaiveDate, Vec<i64>)>> {
+        let stops = self.duplicates.take()?;
+        let mut rows = Vec::with_capacity(stops.rows.len());
+        for (key, mut duplicates) in stops.rows {
+            for (value, week) in duplicates.iter_mut().zip(&self.weeks[&key]) {
+                *value = i64::try_from(week.stopped).ok()?.checked_sub(*value)?;
+            }
+            rows.push((key.0, key.1, duplicates));
+        }
+        Some(rows)
+    }
+
     /// Adds a trial by its position.
     pub(crate) fn add(
         &mut self,
@@ -914,5 +1241,266 @@ impl CheckSums {
             }
         });
         Ok((items, weeks.collect()))
+    }
+}
+
+#[cfg(test)]
+mod daily_tests {
+    use super::*;
+    use crate::basis::{Period, StationCalendar};
+    use crate::fixture::{clock, midnight, settings};
+    use crate::recording::CenterDay;
+
+    #[test]
+    fn a_new_receipt_counts_only_within_previous_visibility() -> Result<(), SimError> {
+        use crate::fixture::{date, node};
+        #[derive(Default)]
+        struct Changes(Vec<(NaiveDate, Decimal, Decimal)>);
+        impl crate::engine::Observer for Changes {
+            fn plan_change(
+                &mut self,
+                date: NaiveDate,
+                _: &PoolNodeKey,
+                changed: Decimal,
+                planned: Decimal,
+            ) {
+                self.0.push((date, changed, planned));
+            }
+        }
+        let mut changes = Changes::default();
+        let mut book = OrderBook::default();
+        let item = Arc::new(node("wheel", "east"));
+        let days = date(1)..date(9);
+        let lots = BTreeMap::new();
+        book.add(SupplyKey::Job(JobId(1)), &item, None, date(3), 7.into());
+        book.planned(date(0), &lots, &days, Some(date(5)), &mut changes)?;
+        book.real[0].units = 4.into();
+        book.add(SupplyKey::Job(JobId(2)), &item, None, date(4), 6.into());
+        book.add(SupplyKey::Job(JobId(3)), &item, None, date(6), 8.into());
+        book.planned(date(1), &lots, &days, Some(date(6)), &mut changes)?;
+        assert_eq!(
+            changes.0,
+            vec![(date(1), 3.into(), 7.into()), (date(1), 6.into(), 0.into())]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn opening_transfer_reduced_at_midnight() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::fixture::date;
+        use crate::recording::{Allowances, Budget, Recordings};
+        use crate::world::{Opening, OrderedTransfer};
+        let clock = clock(8, &[]);
+        let mut run = settings(4, &["base"]);
+        run.warm_up_days = 1;
+        let period = Period::new(&clock, &run)?;
+        let mut b = mrp_core::fixture::SnapshotBuilder::default();
+        let node = Arc::new(b.item("gear"));
+        let source = b.buy(&node, 1);
+        let snapshot = b.build();
+        let mut input = cost_core::CostInput::default();
+        input.unit_costs.insert(node.item_id.clone(), Decimal::ONE);
+        let costs = cost_core::standard_costs(&snapshot, &input)?;
+        let basis = CostBasis::new(&snapshot, &input.unit_costs, &costs, &[], period)?;
+        let world = World::new(Opening {
+            ordered: vec![(
+                "open".into(),
+                OrderedTransfer {
+                    node,
+                    quantity: 10.into(),
+                    count: 0,
+                    reduced: false,
+                    item_source_id: source,
+                    origin_site_location_id: ExtKey("west".into()),
+                    mrp_dates: None,
+                    release_date: date(0),
+                    receipt_date: date(4),
+                },
+            )],
+            ..Opening::default()
+        })?;
+        let mut orders = OrderBook::new(&world, (1024, 1024));
+        let id = SupplyKey::Transfer(crate::ids::TransferId(1));
+        orders.reduced(id, midnight(3));
+        orders.closed(id, midnight(4));
+        let job = SupplyKey::Job(JobId(2));
+        orders.add(
+            job,
+            &orders.real[0].node.clone(),
+            Some(date(3)),
+            date(4),
+            10.into(),
+        );
+        orders.reduced(job, midnight(3));
+        orders.closed(job, midnight(3));
+        let records = TrialRecords {
+            basis: &basis,
+            clock: &clock,
+            waits: &Waits::default(),
+            orders: &orders,
+            sales: &[],
+            late_lines: &[],
+            end_at: midnight(5),
+        };
+        for (orders_fit, periods_fit) in [(true, true), (false, true), (true, false)] {
+            let mut facts = Recordings::default();
+            let mut limits = Allowances::new(1);
+            if !orders_fit {
+                limits.orders = Budget::new(0, 1024, 1);
+            }
+            if !periods_fit {
+                limits.periods = Budget::new(1, 0, 1);
+            }
+            facts.start(limits, 1, 0, None);
+            records.activity(&mut facts, 0);
+            assert_eq!(facts.orders.is_some(), orders_fit);
+            assert_eq!(facts.periods.is_some(), periods_fit);
+            if let Some(days) = facts.orders {
+                assert_eq!(days.rows.len(), 2);
+                let new = days
+                    .rows
+                    .get(&(0, date(3), "make"))
+                    .ok_or("midnight reduction preceded placement")?[0];
+                assert_eq!((new.orders, new.reduced, new.quantity), (1, 1, 10.into()));
+                let day = days.rows[&(0, date(2), "transfer")][0];
+                assert_eq!((day.orders, day.reduced), (0, 1));
+            }
+            if let Some(periods) = facts.periods {
+                assert_eq!(
+                    periods.rows[0],
+                    [
+                        (0, "transfer", date(1), date(3)),
+                        (0, "make", date(3), date(3))
+                    ]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_repair_crosses_midnight_and_closed_shifts() -> Result<(), SimError> {
+        let clock = clock(5, &[]);
+        let period = Period::new(&clock, &settings(3, &["base"]))?;
+        let span = |a: i64, b: i64| TimeInterval {
+            start_at: SchedTime(a * 3600),
+            end_at: SchedTime(b * 3600),
+        };
+        let station = sched_core::ExtKey("press".into());
+        let mut stations = ["a", "b"]
+            .map(|name| StationCalendar {
+                station: station.clone(),
+                work_center_id: ExtKey(name.into()),
+                open: vec![span(16, 26), span(54, 62)],
+            })
+            .to_vec();
+        stations.push(StationCalendar {
+            station: sched_core::ExtKey("closed".into()),
+            work_center_id: ExtKey("c".into()),
+            open: vec![],
+        });
+        let basis = CostBasis::new(
+            &mrp_core::fixture::SnapshotBuilder::default().build(),
+            &BTreeMap::new(),
+            &cost_core::StandardCosts::default(),
+            &stations,
+            period,
+        )?;
+        let mut waits = Waits::default();
+        waits.stops.push((station, span(22, 57)));
+        let mut days = [CenterDay::default(); 9];
+        let check = TrialRecords {
+            basis: &basis,
+            clock: &clock,
+            waits: &waits,
+            orders: &OrderBook::default(),
+            sales: &[],
+            late_lines: &[],
+            end_at: midnight(3),
+        }
+        .check(&mut days, |_, _, _| {})?;
+        for center in 0..2 {
+            let rows = &days[center * 3..center * 3 + 3];
+            assert_eq!(
+                rows.iter().map(|d| d.stopped).collect::<Vec<_>>(),
+                [7200, 7200, 10800]
+            );
+            assert_eq!(
+                rows.iter().map(|d| d.gap).collect::<Vec<_>>(),
+                [21600, 0, 18000]
+            );
+            assert_eq!(check.weeks[&(center, period.first_date())].stopped, 25200);
+        }
+        assert_eq!(days.iter().map(|d| d.stopped_once).sum::<u64>(), 25200);
+        assert!(days[6..].iter().all(|d| d.stopped + d.gap + d.waiting == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn weekly_storage_excludes_optional_stops() {
+        let mut sums = CheckSums::default();
+        sums.start_stops(crate::recording::Budget::new(2, 1024, 1), 2);
+        sums.duplicate(1, crate::fixture::date(0), 0, 3600);
+        assert!(sums.duplicates.is_some());
+        sums.duplicate(2, crate::fixture::date(0), 1, 3600);
+        assert!(sums.duplicates.is_none());
+        assert_eq!(size_of::<WeekValues>(), 5 * size_of::<u64>());
+    }
+
+    #[test]
+    fn real_orders_exclude_optional_events() {
+        let mut events = Some(Events::new(size_of::<(SupplyKey, Option<SchedTime>)>()));
+        Events::push(&mut events, SupplyKey::Job(JobId(1)));
+        assert_eq!(events.as_ref().map(|e| e.rows.capacity()), Some(1));
+        Events::push(&mut events, SupplyKey::Job(JobId(2)));
+        assert!(events.is_none());
+        assert_eq!(
+            size_of::<RealOrder>(),
+            size_of::<(Arc<PoolNodeKey>, Option<NaiveDate>, NaiveDate, Decimal)>()
+        );
+    }
+
+    #[test]
+    fn repeated_monday_preserves_weekly_gap() -> Result<(), SimError> {
+        use crate::fixture::date;
+        let mut dates = clock(10, &[]).days().to_vec();
+        dates[7].first_midnight_at.0 -= 3600;
+        let clock = SimClock::new(date(0), dates, BTreeMap::new())?;
+        let period = Period::new(&clock, &settings(9, &["base"]))?;
+        let station = StationCalendar {
+            station: sched_core::ExtKey("press".into()),
+            work_center_id: ExtKey("a".into()),
+            open: vec![TimeInterval {
+                start_at: SchedTime(midnight(7).0 - 7200),
+                end_at: SchedTime(midnight(7).0 + 3600),
+            }],
+        };
+        let basis = CostBasis::new(
+            &mrp_core::fixture::SnapshotBuilder::default().build(),
+            &BTreeMap::new(),
+            &cost_core::StandardCosts::default(),
+            &[station],
+            period,
+        )?;
+        let mut days = [CenterDay::default(); 9];
+        let check = TrialRecords {
+            basis: &basis,
+            clock: &clock,
+            waits: &Waits::default(),
+            orders: &OrderBook::default(),
+            sales: &[],
+            late_lines: &[],
+            end_at: midnight(9),
+        }
+        .check(&mut days, |_, _, _| {})?;
+        assert_eq!((days[6].gap, days[7].gap), (3600, 7200));
+        assert_eq!(
+            (
+                check.weeks[&(0, date(0))].gap,
+                check.weeks[&(0, date(7))].gap
+            ),
+            (7200, 3600)
+        );
+        Ok(())
     }
 }
