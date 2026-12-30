@@ -31,6 +31,9 @@ const CHANGE_DAYS: u64 = 28;
 /// A real order with the receipt date and the units of its plan, which never change.
 #[derive(Debug, Clone)]
 struct RealOrder {
+    id: SupplyKey,
+    reduced: Option<SchedTime>,
+    closed: Option<SchedTime>,
     node: Arc<PoolNodeKey>,
     /// Absent for an order from before the start.
     placed_on: Option<NaiveDate>,
@@ -74,28 +77,75 @@ pub struct OrderBook {
 impl OrderBook {
     /// Starts with the open orders.
     pub(crate) fn new(world: &World) -> Self {
-        let purchases = world.purchases().values();
-        let purchases = purchases.map(|row| (&row.node, row.receipt_date, row.quantity));
-        let ordered = world.ordered().values();
-        let ordered = ordered.map(|row| (&row.node, row.receipt_date, row.quantity));
-        let jobs = world.jobs().values();
-        let jobs = jobs.map(|row| (&row.node, row.receipt_date, row.quantity));
+        let purchases = world.purchases().iter();
+        let purchases = purchases.map(|(id, row)| {
+            (
+                SupplyKey::Purchase(*id),
+                &row.node,
+                row.receipt_date,
+                row.quantity,
+            )
+        });
+        let ordered = world.ordered().iter();
+        let ordered = ordered.map(|(id, row)| {
+            (
+                SupplyKey::Transfer(*id),
+                &row.node,
+                row.receipt_date,
+                row.quantity,
+            )
+        });
+        let jobs = world.jobs().iter();
+        let jobs = jobs.map(|(id, row)| {
+            (
+                SupplyKey::Job(*id),
+                &row.node,
+                row.receipt_date,
+                row.quantity,
+            )
+        });
         let mut book = Self::default();
-        for (node, receipt_date, units) in purchases.chain(ordered).chain(jobs) {
-            book.add(node, None, receipt_date, units);
+        for (id, node, receipt_date, units) in purchases.chain(ordered).chain(jobs) {
+            book.add(id, node, None, receipt_date, units);
         }
         book
+    }
+
+    // Real IDs share a growing sequence. Transfers already in transit at opening
+    // leave gaps in it. They cannot be reduced.
+    fn find(&mut self, id: SupplyKey) -> &mut RealOrder {
+        let number = |key| match key {
+            SupplyKey::Job(j) => j.0,
+            SupplyKey::Transfer(t) => t.0,
+            SupplyKey::Purchase(p) => p.0,
+            SupplyKey::Planned(_) => unreachable!("only real orders can close"),
+        };
+        let i = self
+            .real
+            .binary_search_by_key(&number(id), |row| number(row.id))
+            .unwrap_or_else(|_| unreachable!("the real order was recorded"));
+        &mut self.real[i]
+    }
+    pub(crate) fn reduced(&mut self, id: SupplyKey, now: SchedTime) {
+        self.find(id).reduced = Some(now);
+    }
+    pub(crate) fn closed(&mut self, id: SupplyKey, now: SchedTime) {
+        self.find(id).closed = Some(now);
     }
 
     /// Adds an order with the values of its plan.
     pub(crate) fn add(
         &mut self,
+        id: SupplyKey,
         node: &Arc<PoolNodeKey>,
         placed_on: Option<NaiveDate>,
         receipt_date: NaiveDate,
         units: Decimal,
     ) {
         self.real.push(RealOrder {
+            id,
+            reduced: None,
+            closed: None,
             node: node.clone(),
             placed_on,
             receipt_date,
@@ -154,6 +204,106 @@ impl OrderBook {
             last_receipts,
         });
         Ok(())
+    }
+}
+
+impl TrialRecords<'_> {
+    pub(crate) fn activity(&self, facts: &mut crate::recording::Recordings, trial: usize) {
+        if let Some(rows) = &mut facts.orders
+            && self.order_days(rows, trial).is_none()
+        {
+            facts.orders = None;
+        }
+        if let Some(rows) = &mut facts.periods
+            && self.periods(rows, trial).is_none()
+        {
+            facts.periods = None;
+        }
+    }
+
+    // A reduction follows Ledger::reduced. A midnight end closes the preceding day.
+    fn end_day(&self, at: SchedTime) -> Option<NaiveDate> {
+        self.clock.date_at(SchedTime((at.0 - 1).max(0))).ok()
+    }
+
+    fn periods(&self, out: &mut crate::recording::OrderPeriods, trial: usize) -> Option<()> {
+        let period = self.basis.period();
+        for row in &self.orders.real {
+            if matches!(row.id, SupplyKey::Purchase(_)) {
+                continue;
+            }
+            let first = row
+                .placed_on
+                .unwrap_or(period.first_date())
+                .max(period.first_date());
+            let last = match row.closed {
+                Some(at) if period.contains_end(at) => self
+                    .end_day(at)?
+                    .max(row.placed_on.unwrap_or(NaiveDate::MIN)),
+                Some(_) => continue,
+                None => period.end_date().pred_opt()?,
+            };
+            if first <= last {
+                out.budget.reserve(1, 64)?;
+                out.rows[trial].push((
+                    self.basis.costed_position(&row.node)?,
+                    row.order_type(),
+                    first,
+                    last,
+                ));
+            }
+        }
+        Some(())
+    }
+
+    fn order_days(&self, out: &mut crate::recording::OrderDays, trial: usize) -> Option<()> {
+        let period = self.basis.period();
+        for row in &self.orders.real {
+            if let Some(date) = row.placed_on.filter(|d| period.contains_date(*d)) {
+                let value = out.day(
+                    trial,
+                    self.basis.costed_position(&row.node)?,
+                    date,
+                    row.order_type(),
+                )?;
+                value.orders = value.orders.checked_add(1)?;
+                value.quantity = value.quantity.checked_add(row.units)?;
+            }
+            if let Some(at) = row.reduced.filter(|t| period.contains_end(*t)) {
+                let value = out.day(
+                    trial,
+                    self.basis.costed_position(&row.node)?,
+                    self.end_day(at)?,
+                    row.order_type(),
+                )?;
+                value.reduced = value.reduced.checked_add(1)?;
+            }
+        }
+        for job in self.waits.jobs.values() {
+            for op in &job.operations {
+                let date = self.clock.date_at(op.started_at).ok()?;
+                if op.setup_s == 0 || !period.contains_date(date) {
+                    continue;
+                }
+                let value = out.day(trial, self.basis.costed_position(&job.node)?, date, "make")?;
+                let rate = self.basis.rate_of(&job.item_source_id, op.operation);
+                let cost = per(times(rate, op.setup_s.into()).ok()?, 3600.into()).ok()?;
+                value.setup_s = value.setup_s.checked_add(i64::try_from(op.setup_s).ok()?)?;
+                value.setup_cost = value.setup_cost.checked_add(cost)?;
+            }
+        }
+        Some(())
+    }
+}
+
+impl RealOrder {
+    fn order_type(&self) -> &'static str {
+        match self.id {
+            SupplyKey::Job(_) => "make",
+            SupplyKey::Transfer(_) => "transfer",
+            SupplyKey::Purchase(_) => "buy",
+            SupplyKey::Planned(_) => unreachable!("only real orders have activity"),
+        }
     }
 }
 

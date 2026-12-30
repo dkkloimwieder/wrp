@@ -35,6 +35,8 @@ impl Budget {
 /// Each case starts with the same independent allowances.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Allowances {
+    orders: Budget,
+    periods: Budget,
     reasons: Budget,
     pub(crate) centers: Budget,
     pub(crate) costs: Budget,
@@ -47,6 +49,8 @@ pub(crate) struct Allowances {
 impl Allowances {
     pub(crate) fn new(slots: usize) -> Self {
         Self {
+            orders: Budget::new(8_000_000, 2048 << 20, slots),
+            periods: Budget::new(8_000_000, 512 << 20, slots),
             reasons: Budget::new(4_000_000, 256 << 20, slots),
             centers: Budget::new(40_000_000, 1280 << 20, slots),
             costs: Budget::new(300_000, 32 << 20, slots),
@@ -61,6 +65,10 @@ impl Allowances {
 /// Optional rows of a finished case. None means that the recording was omitted.
 #[derive(Debug, Default)]
 pub struct Recordings {
+    /// Order activity by item, date and type.
+    pub orders: Option<OrderDays>,
+    /// Inclusive eligibility dates by trial.
+    pub periods: Option<OrderPeriods>,
     /// Bookings by sales line, reason and trial.
     pub line_reasons: Option<LineReasons>,
     /// One vector per trial, then center and day.
@@ -81,6 +89,60 @@ impl Recordings {
     pub(crate) fn record(&mut self, checks: &CheckSums, allowances: Allowances) {
         self.shared_stops = shared_stops(checks, allowances.shared_stops);
     }
+}
+
+/// Activity of one trial on an active day.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OrderDay {
+    /// Orders made real.
+    pub orders: i32,
+    /// Original units.
+    pub quantity: Decimal,
+    /// Setup at operation start.
+    pub setup_s: i64,
+    /// Setup at the operation rate.
+    pub setup_cost: Decimal,
+    /// First reductions.
+    pub reduced: i32,
+}
+
+/// Sparse activity with dense trial arrays.
+#[derive(Debug)]
+pub struct OrderDays {
+    budget: Budget,
+    trials: usize,
+    /// Position in item stock, date and order type.
+    pub rows: BTreeMap<(usize, NaiveDate, &'static str), Vec<OrderDay>>,
+}
+impl OrderDays {
+    pub(crate) fn day(
+        &mut self,
+        trial: usize,
+        place: usize,
+        date: NaiveDate,
+        ty: &'static str,
+    ) -> Option<&mut OrderDay> {
+        use std::collections::btree_map::Entry;
+        let row = match self.rows.entry((place, date, ty)) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                self.budget.reserve(
+                    self.trials,
+                    192usize.checked_add(self.trials.checked_mul(64)?)?,
+                )?;
+                e.insert(vec![OrderDay::default(); self.trials])
+            }
+        };
+        Some(&mut row[trial])
+    }
+}
+
+/// One entry for each eligible job or transfer.
+#[derive(Debug)]
+pub struct OrderPeriods {
+    pub(crate) budget: Budget,
+    /// Trials in order, then item stock position, type and inclusive dates.
+    pub rows: Vec<Vec<(usize, &'static str, NaiveDate, NaiveDate)>>,
 }
 
 /// Positive contributions in millionths of a day.
@@ -426,6 +488,15 @@ impl Recordings {
             self.cost_days =
                 fits(limits.costs, trials, sites, 80).map(|()| vec![Vec::new(); trials]);
         }
+        self.orders = Some(OrderDays {
+            budget: limits.orders,
+            rows: BTreeMap::new(),
+            trials,
+        });
+        self.periods = Some(OrderPeriods {
+            budget: limits.periods,
+            rows: vec![Vec::new(); trials],
+        });
         self.line_reasons = Some(LineReasons {
             budget: limits.reasons,
             rows: Vec::new(),

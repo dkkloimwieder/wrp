@@ -1149,8 +1149,13 @@ impl<'a, P: Planner> Engine<'a, P> {
                             let today = self.clock.date_at(now)?;
                             let id = self.observer.place_purchase(&mut self.world, lot, today)?;
                             let row = &self.world.purchases()[&id];
-                            self.orders
-                                .add(&row.node, Some(today), row.receipt_date, row.quantity);
+                            self.orders.add(
+                                SupplyKey::Purchase(id),
+                                &row.node,
+                                Some(today),
+                                row.receipt_date,
+                                row.quantity,
+                            );
                             self.expect_purchase(now, id)?;
                         }
                     }
@@ -1302,8 +1307,13 @@ impl<'a, P: Planner> Engine<'a, P> {
             if self.world.can_order(lot) {
                 let id = self.observer.order_transfer(&mut self.world, lot)?;
                 let row = &self.world.ordered()[&id];
-                self.orders
-                    .add(&row.node, Some(date), row.receipt_date, row.quantity);
+                self.orders.add(
+                    SupplyKey::Transfer(id),
+                    &row.node,
+                    Some(date),
+                    row.receipt_date,
+                    row.quantity,
+                );
                 let needs = self.world.assignments().of_transfer(id);
                 let keys = needs.iter().map(|(key, _)| *key);
                 self.waits.rename(keys, &self.world);
@@ -1651,6 +1661,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         let needs = self.world.assignments().of_transfer(id);
         let goods = self.waits.take(&self.world, &needs)?;
         self.observer.dispatch(&mut self.world, id, trip)?;
+        self.orders.closed(SupplyKey::Transfer(id), now);
         self.expect_transfer(now, id)?;
         if let Some(record) = self.waits.transfers.get_mut(&id) {
             record.planned_at = Some(planned_at);
@@ -1891,9 +1902,11 @@ impl<'a, P: Planner> Engine<'a, P> {
             self.observer.scrapped(&self.world, id, units)?;
         }
         for order in reduced {
+            self.orders.reduced(order, now);
             self.observer.reduced(order);
         }
         for order in canceled {
+            self.orders.closed(order, now);
             if let SupplyKey::Job(id) = order {
                 self.forget_places(id);
             }
@@ -1946,6 +1959,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         let done = self
             .observer
             .finish_job(&mut self.world, id, good, usable_at)?;
+        self.orders.closed(SupplyKey::Job(id), now);
         // Cancellation removes the job without passing through completion.
         if self.release.keep_bookings
             && let Some(bookings) = done.booked
@@ -2490,8 +2504,13 @@ impl<'a, P: Planner> Engine<'a, P> {
         self.waits.add_job(&self.world, id, released_at, delay);
         let today = self.clock.date_at(now)?;
         let row = &self.world.jobs()[&id];
-        self.orders
-            .add(&row.node, Some(today), row.receipt_date, row.quantity);
+        self.orders.add(
+            SupplyKey::Job(id),
+            &row.node,
+            Some(today),
+            row.receipt_date,
+            row.quantity,
+        );
         for operation in 0..self.world.jobs()[&id].operations.len() {
             if let Some(place) = self.places.remove(&(WorkRef::Planned(lot), operation)) {
                 self.places.insert((WorkRef::Job(id), operation), place);

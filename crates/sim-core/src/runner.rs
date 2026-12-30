@@ -800,7 +800,7 @@ fn run_trial(
         &mut planner,
         &mut ledger,
         |waits, orders, sales, late_lines, end_at| {
-            TrialRecords {
+            let records = TrialRecords {
                 basis,
                 clock: &factory.clock,
                 waits,
@@ -808,8 +808,11 @@ fn run_trial(
                 sales,
                 late_lines,
                 end_at,
-            }
-            .check(&mut center_days)
+            };
+            let check = records.check(&mut center_days)?;
+            let mut state = lock(&watch.run.cases[watch.index].state);
+            records.activity(&mut state.results.facts, watch.trial);
+            Ok(check)
         },
     )?;
     if let Some(end) = &ended.ended_early {

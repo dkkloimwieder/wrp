@@ -10,6 +10,9 @@ use sqlx::{PgConnection, QueryBuilder};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+pub(crate) const ORDERS: &str = "This run did not save daily orders. Order counts, quantity, average size, setup hours, setup cost and reduced orders by date or item and their percentage are unavailable.";
+pub(crate) const PERIODS: &str =
+    "This run did not save eligible order periods. The percent of reduced orders is unavailable.";
 pub(crate) const REASONS: &str = "This run did not save late reasons by trial. Late days, percent of late days and affected lines by reason are unavailable.";
 pub(crate) const CENTERS: &str = "This run did not save daily station details. Daily and monthly free hours, waiting hours, stops in open hours, open percentages, costs and average queue are unavailable.";
 pub(crate) const PURCHASES: &str = "This run did not save daily purchases. Dated orders, deliveries, on time and late counts and percentages, purchase value, price difference and percent, average and total days late and the highest days late are unavailable.";
@@ -231,6 +234,67 @@ impl Facts {
         let (p, c) = (i64::from(p), i64::from(c));
         let mut keys = Vec::new();
         let charts = &result.charts;
+        if let Some(rows) = recorded.orders {
+            let mut iter = rows.rows.into_iter().peekable();
+            while let Some((_, values)) = iter.peek() {
+                let size = (50_000 / values.len()).clamp(1, 500);
+                QueryBuilder::new("INSERT INTO sim_item_order_day ")
+                    .push_values(
+                        iter.by_ref().take(size),
+                        |mut b, ((i, date, ty), values)| {
+                            let row = &charts.item_stock[i];
+                            b.push_bind(id)
+                                .push_bind(p)
+                                .push_bind(c)
+                                .push_bind(&row.item_id.0)
+                                .push_unseparated("::text::uuid")
+                                .push_bind(&row.site_location_id.0)
+                                .push_unseparated("::text::uuid")
+                                .push_bind(date)
+                                .push_bind(ty)
+                                .push_bind(values.iter().map(|v| v.orders).collect::<Vec<_>>())
+                                .push_bind(values.iter().map(|v| v.quantity).collect::<Vec<_>>())
+                                .push_bind(values.iter().map(|v| v.setup_s).collect::<Vec<_>>())
+                                .push_bind(values.iter().map(|v| v.setup_cost).collect::<Vec<_>>())
+                                .push_bind(values.iter().map(|v| v.reduced).collect::<Vec<_>>());
+                        },
+                    )
+                    .build()
+                    .execute(&mut *db)
+                    .await?;
+            }
+            keys.push("item_orders");
+        }
+        if let Some(rows) = recorded.periods {
+            for (trial, orders) in (1i32..).zip(rows.rows) {
+                let mut iter = (1i32..).zip(orders).peekable();
+                while iter.peek().is_some() {
+                    QueryBuilder::new("INSERT INTO sim_order_period ")
+                        .push_values(
+                            iter.by_ref().take(1000),
+                            |mut b, (number, (i, ty, first, last))| {
+                                let row = &charts.item_stock[i];
+                                b.push_bind(id)
+                                    .push_bind(p)
+                                    .push_bind(c)
+                                    .push_bind(trial)
+                                    .push_bind(number)
+                                    .push_bind(&row.item_id.0)
+                                    .push_unseparated("::text::uuid")
+                                    .push_bind(&row.site_location_id.0)
+                                    .push_unseparated("::text::uuid")
+                                    .push_bind(ty)
+                                    .push_bind(first)
+                                    .push_bind(last);
+                            },
+                        )
+                        .build()
+                        .execute(&mut *db)
+                        .await?;
+                }
+            }
+            keys.push("order_periods");
+        }
         if let Some(rows) = recorded.line_reasons {
             for batch in rows.rows.chunks(1000) {
                 QueryBuilder::new("INSERT INTO sim_line_reason ")
@@ -243,9 +307,9 @@ impl Facts {
                             .push_bind(sqlx::types::Json(reason))
                             .push_unseparated("::jsonb #>> '{}'")
                             .push_bind(i64::from(trial))
-                            .push_bind(
-                                i64::try_from(days).expect("the counted days fit in bigint"),
-                            );
+                            .push_bind(i64::try_from(days).unwrap_or_else(|_| {
+                                unreachable!("the counted days fit in bigint")
+                            }));
                     })
                     .build()
                     .execute(&mut *db)

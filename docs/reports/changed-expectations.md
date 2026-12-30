@@ -115,3 +115,4 @@ These changes supersede the earlier sales results above.
 | `all_tables_and_values` | Include `sim_sales_release` and `sim_sales_release_owner` in general reads (136) | Exclude both (134) | Release rows belong to simulation metrics only. |
 | `all_tables_and_values` | Include all three tables of 0040 and 0041 in general reads (137) | Exclude them (134) | Daily station, purchase and job records belong to simulation metrics only. |
 | `all_tables_and_values` | Include `sim_line_reason` in general reads (135) | Exclude it (134) | Booking rows belong to simulation metrics only. |
+| `all_tables_and_values` | Include the two tables of 0043 in general reads (136) | Exclude both (134) | Orders and eligibility dates belong to simulation metrics only. |
