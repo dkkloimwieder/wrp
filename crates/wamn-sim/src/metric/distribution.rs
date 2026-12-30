@@ -111,6 +111,9 @@ pub struct DistributionRequest {
 /// The answer of a [DistributionRequest].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DistributionAnswer {
+    /// Historical base unit of the shared quantity axis.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_unit: Option<super::BaseUnit>,
     /// The metric.
     pub metric: AnswerMetric,
     /// The dimensions whose values are counted.
@@ -366,6 +369,17 @@ fn check_request(
             .into_iter()
             .any(matches_count);
     let extended = request.unit.is_some()
+        || request.filters.item_type.is_some()
+        || request.filters.ids.contains_key(&Dimension::BaseUnit)
+        || request.by.iter().any(|k| k == "item_type")
+        || ((metric.stock_type().is_some() || metric.key == super::STOCK_VALUE)
+            && (request
+                .by
+                .iter()
+                .any(|k| k == "item" || metric.stock_type().is_some() && k == "site")
+                || request.filters.ids.contains_key(&Dimension::Item)
+                || metric.stock_type().is_some()
+                    && request.filters.ids.contains_key(&Dimension::Site)))
         || new_count
         || request.count_by.iter().any(|d| d == "month")
         || request.by.len() + request.count_by.len() > super::LEGACY_DIMENSIONS
@@ -1383,6 +1397,7 @@ async fn answer(
     });
     let rows = rows.collect();
     Ok(DistributionAnswer {
+        base_unit: plan.axis_unit(),
         metric: AnswerMetric::clone(&texts.metrics[0]),
         count_by: keys(unit),
         form,

@@ -107,6 +107,11 @@ fn read_filter(filters: &mut MetricFilters, name: &str, text: &str) -> Result<()
         Dimension::Policy => filters.policy = Some(numbers()?),
         Dimension::Condition => filters.condition = Some(numbers()?),
         Dimension::Trial => filters.trial = Some(numbers()?),
+        Dimension::ItemType => {
+            filters.item_type = Some(values(name, text, |word| {
+                matches!(word, "finished" | "assembly" | "purchased").then(|| word.to_owned())
+            })?)
+        }
         Dimension::LateClass => {
             filters.late_class = Some(values(name, text, LateClass::from_key)?);
         }

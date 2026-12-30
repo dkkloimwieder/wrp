@@ -93,17 +93,19 @@ fn choices(m: &Metric) -> &'static [&'static str] {
         "max_days_late" => &["highest_days"],
         LATE_VALUE_DAYS => &["value_days"],
         VALUE_ON_TIME => &["value_pct"],
-        STOCK_VALUE | "item_stock_value" => &["value", "quantity", "stock_pct"],
-        "item_stock_quantity" => &["quantity", "value", "stock_pct"],
-        "finished_value" | "assembly_value" | "purchased_value" => &["value", "stock_pct"],
+        STOCK_VALUE | "item_stock_value" => &["value", "quantity", "stock_pct", "days_of_supply"],
+        "item_stock_quantity" => &["quantity", "value", "stock_pct", "days_of_supply"],
+        "finished_value" | "assembly_value" | "purchased_value" => {
+            &["value", "quantity", "stock_pct", "days_of_supply"]
+        }
         "items_without_stock" => &["empty_pct", "items"],
         "wip_value" | "processing_value" | "transit_value" => &["value", "inventory_pct"],
-        "open_hours" => &["hours"],
+        "open_hours" => &["hours", "cost"],
         "setup_hours" | "run_hours" | "standard_hours" | STOP_HOURS | STOP_OPEN_HOURS
-        | "free_hours" => &["hours", "open_pct"],
-        "waiting_hours" => &["hours", "average_queue"],
-        "load_pct" => &["open_pct", "hours"],
-        "efficiency_pct" => &["efficiency_pct", "lost_hours"],
+        | "free_hours" => &["hours", "open_pct", "cost"],
+        "waiting_hours" => &["hours", "average_queue", "cost"],
+        "load_pct" => &["open_pct", "hours", "cost"],
+        "efficiency_pct" => &["efficiency_pct", "lost_hours", "lost_cost"],
         "reduced_orders" | "vendor_orders" => &["orders"],
         "vendor_deliveries" => &["deliveries"],
         "vendor_on_time_pct" => &["deliveries_pct", "deliveries"],
@@ -130,7 +132,8 @@ fn selection(mut m: Metric, key: &'static str) -> Metric {
     }
     use MetricUnit::*;
     m.unit = match key {
-        "value" => Money,
+        "value" | "cost" | "lost_cost" => Money,
+        "days_of_supply" => Days,
         "quantity" => ItemUnit,
         "orders" | "items" | "deliveries" => Count,
         "highest_days" | "total_days" => Days,
@@ -139,6 +142,16 @@ fn selection(mut m: Metric, key: &'static str) -> Metric {
         _ => Percent,
     };
     m.source = match (m.key, key, m.source) {
+        ("efficiency_pct", "lost_cost", _) => {
+            m.better = LOWER;
+            Source::RunTimes(|_| None)
+        }
+        (STOP_OPEN_HOURS, "cost", _) => Source::Weekly,
+        (_, "cost", Source::Weekly) => Source::Weekly,
+        (_, "cost", _) => Source::RunTimes(|_| None),
+        (_, "quantity" | "days_of_supply", _) if m.stock_type().is_some() => {
+            Source::Items { value: false }
+        }
         (OPEN_LATE_LINES, _, _) => Source::Days(None, &[DayColumn::OpenLateLines]),
         (_, "highest_days" | "total_days", Source::Lines(..)) => Source::Lines(
             None,
@@ -221,6 +234,23 @@ pub(super) fn select(m: &'static Metric, key: &str, faults: &mut Faults) -> &'st
 }
 
 impl Metric {
+    pub(super) fn stock_type(&self) -> Option<&'static str> {
+        match self.key {
+            "assembly_value" => Some("assembly"),
+            "finished_value" => Some("finished"),
+            "purchased_value" => Some("purchased"),
+            _ => None,
+        }
+    }
+    pub(super) fn stock(&self) -> bool {
+        self.choice.is_some()
+            && (self.stock_type().is_some()
+                || self.key == STOCK_VALUE
+                || matches!(self.source, Source::Items { .. }))
+    }
+    pub(super) fn cost(&self) -> bool {
+        matches!(self.choice, Some("cost" | "lost_cost"))
+    }
     pub(super) fn weekly(&self) -> bool {
         matches!(self.source, Source::Weekly)
     }
@@ -231,7 +261,7 @@ impl Metric {
     pub(super) fn aggregation(&self) -> &'static str {
         match self.choice {
             Some("highest_days") => "maximum",
-            Some("average_days" | "average_queue") => "ratio",
+            Some("average_days" | "average_queue" | "days_of_supply") => "ratio",
             _ if self.unit == MetricUnit::Percent => "ratio",
             _ if self.key.ends_with("_peak") => "maximum",
             _ if self.is_average_over_time() || self.key == "vendor_stock_value" => "time_average",
@@ -248,7 +278,24 @@ impl Metric {
 
 impl MetricRequest {
     pub(super) fn new_combination(&self) -> bool {
-        if self.by.len() > LEGACY_DIMENSIONS
+        if self.filters.item_type.is_some()
+            || self.filters.ids.contains_key(&Dimension::BaseUnit)
+            || self.by.iter().any(|d| d == "item_type")
+            || self.metrics.iter().any(|m| {
+                matches!(
+                    m.as_str(),
+                    "finished_value" | "purchased_value" | "assembly_value"
+                )
+            }) && (self
+                .by
+                .iter()
+                .any(|d| matches!(d.as_str(), "site" | "item"))
+                || self
+                    .filters
+                    .ids
+                    .keys()
+                    .any(|d| matches!(d, Dimension::Site | Dimension::Item)))
+            || self.by.len() > LEGACY_DIMENSIONS
             || self.by.iter().any(|d| d == "month")
             || self.filters.month != DateFilter::default()
         {
@@ -273,7 +320,7 @@ impl MetricRequest {
 pub struct UnitHeader {
     /// The requested unit after resolving defaults.
     pub unit_key: &'static str,
-    /// Display text. Historical quantities have no saved symbol.
+    /// Display text. A quantity takes its symbol from the result row.
     pub unit_text: Option<&'static str>,
     /// Suggested decimal places.
     pub digits: u8,
@@ -281,6 +328,17 @@ pub struct UnitHeader {
     pub percent: bool,
     /// How a trial combines the source values.
     pub aggregation: &'static str,
+}
+
+/// One successful case missing an optional recording.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UnavailableCase {
+    /// Policy number from one.
+    pub policy: u32,
+    /// Condition number from one.
+    pub condition: u32,
+    /// Affected measurements.
+    pub reason: &'static str,
 }
 
 /// The filters, limits and definition of a unit in the registry.
@@ -303,6 +361,9 @@ pub struct ListedUnit {
     pub base: Option<&'static str>,
     /// Whether the items must share a base unit.
     pub requires_same_unit: bool,
+    /// Cases with missing optional measurements.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_cases: Vec<UnavailableCase>,
     /// Reasons for restrictions of an older run.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub unavailable_dimensions: BTreeMap<&'static str, String>,
@@ -310,6 +371,15 @@ pub struct ListedUnit {
 
 impl Metric {
     pub(super) fn has_facts(&self, t: Recorded) -> bool {
+        if self.cost() && !t.rates {
+            return false;
+        }
+        if self.choice == Some("days_of_supply") && !(t.facts && t.demand && t.items) {
+            return false;
+        }
+        if self.stock_type().is_some() && self.quantity() && !t.facts {
+            return false;
+        }
         match self.key {
             "items_without_stock" => t.items,
             "free_hours" => t.gaps,
@@ -382,6 +452,12 @@ impl Metric {
             ),
             "orders_pct" => ("Percent of orders", Some("Distinct orders due")),
             "quantity" => ("Quantity", None),
+            "days_of_supply" => (
+                "Days of supply",
+                Some("Average daily demand from all pools"),
+            ),
+            "cost" => ("Cost", None),
+            "lost_cost" => ("Lost cost", None),
             "orders" => ("Orders", None),
             "value" => ("Value", None),
             "items" => ("Items", None),
@@ -417,6 +493,15 @@ impl Metric {
         options.key = key;
         options.label = label;
         options.description = match (self.key, key) {
+            (_, "days_of_supply") => {
+                "Average usable stock divided by average daily demand over all demand pools, using estimated value when the items have different base units."
+            }
+            (_, "cost") => {
+                "Hours at the saved labor and overhead rates. Each center uses its own hourly rate, and a shared stop in the factory total uses the rate of the first center that counts it."
+            }
+            (_, "lost_cost") => {
+                "Actual production cost minus planned production cost at the saved hourly rates."
+            }
             (_, "orders_pct") => {
                 "Sales orders with at least one matching line as a percent of the orders due in the same group, with an order counted once in each group where it has a line."
             }
@@ -443,7 +528,7 @@ impl Metric {
                 "Estimated value of matching lines as a percent of the value due. Both amounts exclude lines without a cost."
             }
             (_, "quantity") if matches!(self.source, Source::Sales) => {
-                "Total quantity of matching sales lines for one item."
+                "Total quantity of matching sales lines in one base unit."
             }
             (_, "orders") if matches!(self.source, Source::Sales) => {
                 "Distinct sales orders with at least one matching line in this group."
@@ -452,7 +537,7 @@ impl Metric {
                 "Total quantity times the estimate of each line. Lines without an estimate are left out."
             }
             (_, "quantity") if matches!(self.source, Source::Items { .. }) => {
-                "Average usable quantity of one item over the selected time."
+                "Average usable quantity in one base unit over the selected time."
             }
             (_, "value") if matches!(self.source, Source::Items { .. }) => {
                 "Average usable stock at estimated cost over the selected time."
@@ -505,6 +590,7 @@ impl Metric {
             },
             base,
             requires_same_unit: self.quantity(),
+            unavailable_cases: Vec::new(),
             unavailable_dimensions,
         }
     }
