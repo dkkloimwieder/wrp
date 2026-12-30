@@ -380,6 +380,11 @@ fn original_read(query: &Query, metric: &Metric) -> bool {
     if metric.choice != super::units::default_unit(original).choice {
         return false;
     }
+    if query.statistics.iter().flatten().any(|stat| {
+        !original.statistics().contains(stat) && !original.total_statistics().contains(stat)
+    }) {
+        return false;
+    }
     let filters = query.filters.used();
     let supported = original.dimensions();
     query.by.iter().all(|d| supported.contains(d))
@@ -435,5 +440,29 @@ mod tests {
         assert!(check_rows(&query, 600_000).is_ok());
         query.metrics[0] = units::default_unit(metric);
         assert!(check_rows(&query, 600_000).is_ok());
+    }
+
+    #[test]
+    fn supply_trial_limit() -> Result<(), &'static str> {
+        use super::{Dimension, MetricStatistic};
+        let metric = METRICS
+            .iter()
+            .find(|m| m.key == "item_supply_cost")
+            .ok_or("supply")?;
+        let mut query = Query {
+            metrics: vec![units::default_unit(metric)],
+            by: vec![Dimension::Policy, Dimension::Item],
+            statistics: Some(vec![MetricStatistic::P90]),
+            ..Default::default()
+        };
+        assert!(check_rows(&query, 500_000).is_ok());
+        let err = check_rows(&query, 501_000).err().ok_or("missing limit")?;
+        assert_eq!(
+            err.metric_faults()[0].code,
+            super::MetricFaultCode::TooManyRows
+        );
+        query.statistics = Some(vec![MetricStatistic::Mean]);
+        assert!(check_rows(&query, 501_000).is_ok());
+        Ok(())
     }
 }
