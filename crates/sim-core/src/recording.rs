@@ -1,4 +1,9 @@
 //! Independent, deterministic limits for optional simulation recordings.
+use crate::{basis::Period, calendar::SimClock, input::StartData, stats, world::Sale};
+use mrp_core::ExtKey;
+use rust_decimal::Decimal;
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::item_check::CheckSums;
 use chrono::NaiveDate;
 
@@ -75,11 +80,6 @@ fn shared_stops(
     Some(rows)
 }
 
-use crate::{basis::CostBasis, calendar::SimClock, input::StartData, stats, world::Sale};
-use mrp_core::ExtKey;
-use rust_decimal::Decimal;
-use std::collections::{BTreeMap, BTreeSet};
-
 /// A release and its two local day offsets for each trial.
 #[derive(Debug)]
 pub struct Release {
@@ -130,34 +130,22 @@ impl Releases {
     pub(crate) fn add(
         &mut self,
         data: &StartData,
-        basis: &CostBasis,
-        clock: &SimClock,
+        start: &crate::input::CaseStart,
         sales: &[Sale],
         open: &BTreeSet<usize>,
         trial: usize,
         lines: &[crate::charts::LineRow],
     ) -> Option<()> {
+        let basis = data.basis_of(start);
+        let clock = &data.factory_of(start).clock;
         let trials = usize::try_from(data.settings.trials).ok()?;
         let period = basis.period();
-        let offset = |date: NaiveDate| i16::try_from((date - period.first_date()).num_days()).ok();
         for (position, sale) in sales.iter().enumerate() {
             let s = &sale.order;
-            let due = period.contains_date(s.need_date);
-            let shipment = match sale.shipped_at.filter(|at| period.contains_arrival(*at)) {
-                Some(at) => Some(offset(clock.date_at(at).ok()?)?),
-                None if due => None,
-                None => continue,
-            };
-            let end = if !due {
-                0
-            } else if open.contains(&position) {
-                offset(period.end_date())?
-            } else {
-                let date = stats::shipped_late_on(clock, s.need_date, sale.shipped_at?)
-                    .ok()?
-                    .unwrap_or(s.need_date);
-                offset(date.max(s.need_date))?
-            };
+            let (shipment, end) = offsets(period, clock, sale, open.contains(&position))?;
+            if shipment.is_none() && !period.contains_date(s.need_date) {
+                continue;
+            }
             // Reserve the full trial arrays when the first worker sees the release.
             let row = match self.rows.entry((s.line.clone(), position)) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
@@ -211,5 +199,61 @@ impl Releases {
             row.overdue_until_days[trial] = end;
         }
         Some(())
+    }
+}
+
+// The shipment belongs to its local date. The closing balance uses the last
+// second before shipment, unless the books had already closed.
+fn offsets(
+    period: Period,
+    clock: &SimClock,
+    sale: &Sale,
+    open_at_end: bool,
+) -> Option<(Option<i16>, i16)> {
+    let offset = |date: NaiveDate| i16::try_from((date - period.first_date()).num_days()).ok();
+    let shipment = match sale.shipped_at.filter(|at| period.contains_arrival(*at)) {
+        Some(at) => Some(offset(clock.date_at(at).ok()?)?),
+        None => None,
+    };
+    let need = sale.order.need_date;
+    let end = if !period.contains_date(need) {
+        0
+    } else if open_at_end {
+        offset(period.end_date())?
+    } else {
+        let date = stats::shipped_late_on(clock, need, sale.shipped_at?)
+            .ok()?
+            .unwrap_or(need);
+        offset(date.max(need))?
+    };
+    Some((shipment, end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::{clock, midnight, node, sale, settings};
+
+    #[test]
+    fn midnight_has_two_dates_and_extra_days_keep_the_close() -> Result<(), crate::SimError> {
+        let clock = clock(8, &[]);
+        let mut run = settings(4, &["base"]);
+        run.warm_up_days = 1;
+        let period = Period::new(&clock, &run)?;
+        let mut row = Sale {
+            order: sale("one", &node("gear", "west"), 1, 1),
+            shipped_at: Some(midnight(3)),
+        };
+        assert_eq!(offsets(period, &clock, &row, false), Some((Some(2), 1)));
+        row.shipped_at = Some(midnight(2));
+        assert_eq!(offsets(period, &clock, &row, false), Some((Some(1), 0)));
+        for day in [5, 6] {
+            row.shipped_at = Some(midnight(day));
+            assert_eq!(offsets(period, &clock, &row, true), Some((None, 4)));
+        }
+        row.order.need_date = crate::fixture::date(0);
+        row.shipped_at = Some(midnight(1));
+        assert_eq!(offsets(period, &clock, &row, false), Some((Some(0), 0)));
+        Ok(())
     }
 }

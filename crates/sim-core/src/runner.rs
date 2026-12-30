@@ -787,8 +787,7 @@ fn run_trial(
             && rows
                 .add(
                     data,
-                    basis,
-                    &factory.clock,
+                    start,
                     ended.world.sales(),
                     ledger.open_at_end(),
                     watch.trial,
