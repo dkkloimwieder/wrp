@@ -369,7 +369,8 @@ fn check_request(
             .into_iter()
             .any(matches_count);
     let extended = metric.key == OPEN_LATE_LINES
-        && super::units::sales_dimensions(&request.by, &request.filters)
+        && (super::units::sales_dimensions(&request.by, &request.filters)
+            || tables.releases && !tables.days)
         || request.unit.is_some()
         || request.filters.item_type.is_some()
         || request.filters.ids.contains_key(&Dimension::BaseUnit)
@@ -1298,16 +1299,7 @@ async fn answer(
                 if groups.len() > MAX_GROUPS {
                     return Ok::<_, Error>((pool, groups));
                 }
-                // Automatic limits keep earlier cases, including hidden ones.
-                if metric.choice.is_some()
-                    && metric.is_sum()
-                    && metric.dimensions().contains(&Dimension::Line)
-                {
-                    let total = pool
-                        .len()
-                        .saturating_add(units.len().saturating_mul(trials));
-                    super::read::check_count(total, 1, sim_core::charts::MAX_LINE_VALUES)?;
-                }
+                check_pool(metric, pool.len(), units.len(), trials)?;
                 for unit in units {
                     let trials_of_unit = 0..unit.weight.map_or(0, |_| trials);
                     pool.extend(trials_of_unit.filter_map(|trial| {
@@ -1415,4 +1407,35 @@ async fn answer(
         without_cost: lines_without_cost(db, run.id, &plan).await?,
         rows,
     })
+}
+
+fn check_pool(
+    metric: &Metric,
+    retained: usize,
+    members: usize,
+    trials: usize,
+) -> Result<(), Error> {
+    // Automatic limits keep earlier cases, including hidden ones.
+    if metric.release_metric()
+        || metric.choice.is_some()
+            && metric.is_sum()
+            && metric.dimensions().contains(&Dimension::Line)
+    {
+        let total = retained.saturating_add(members.saturating_mul(trials));
+        super::read::check_count(total, 1, sim_core::charts::MAX_LINE_VALUES)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn automatic_limits_count_hidden_overdue_percentages() -> Result<(), &'static str> {
+    let metric = super::measures()
+        .find(|m| m.key == OPEN_LATE_LINES)
+        .ok_or("metric")?;
+    let pct = super::units::options(metric)
+        .find(|m| m.choice == Some("orders_pct"))
+        .ok_or("unit")?;
+    assert!(check_pool(pct, 2_000_000, 400_000, 5).is_ok());
+    assert!(check_pool(pct, 4_000_000, 400_000, 5).is_err());
+    Ok(())
 }

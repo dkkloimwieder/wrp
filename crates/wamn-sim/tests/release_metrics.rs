@@ -131,10 +131,27 @@ async fn shipment_date_and_distinct_members(pool: PgPool) -> TestResult {
             unit: Some("lines".into()),
             by: vec!["policy".into()],
             count_by: vec!["line".into()],
+            limits: wamn_sim::metric::ClassLimits::new(vec![1.into()], true, true),
             ..Default::default()
         };
         let a = json!(read_distribution(&pool, c.run, &d).await?);
-        assert_eq!(a["rows"].as_array().ok_or("rows")?.len(), 2);
+        let rows = a["rows"].as_array().ok_or("rows")?;
+        assert_eq!(rows.len(), 2);
+        // Each line shipped. The overdue averages are 0.8, 0.6 and 1.
+        let expected = if metric == SHIP {
+            [("0", "0"), ("3", "100")]
+        } else {
+            [("2", "66.666667"), ("1", "33.333333")]
+        };
+        for row in rows {
+            assert_eq!(row["units"], "3");
+            assert_eq!(row["classes"].as_array().ok_or("classes")?.len(), 2);
+            for (i, (units, share)) in expected.into_iter().enumerate() {
+                let class = &row["classes"][i];
+                assert_eq!(class["units"], units, "{metric} class {i}");
+                assert_eq!(class["share"]["mean"], share);
+            }
+        }
     }
     Ok(())
 }
@@ -234,5 +251,48 @@ async fn units_apply_to_due_releases_and_selected_shipments(pool: PgPool) -> Tes
     q.filters.day.from = None;
     q.filters.day.to = Some(day(1));
     assert_eq!(values(&pool, &c, &q).await?, ["4"]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn percentages_give_each_counted_day_one_vote(pool: PgPool) -> TestResult {
+    let c = store(&pool, true).await?;
+    let mut d = DistributionRequest {
+        metric: OPEN.into(),
+        unit: Some("lines_pct".into()),
+        by: vec!["policy".into()],
+        count_by: vec!["day".into()],
+        limits: wamn_sim::metric::ClassLimits::new(vec![40.into()], false, false),
+        ..Default::default()
+    };
+    d.filters.trial = Some([2].into());
+    d.filters.policy = Some([1].into());
+    d.filters.day.from = Some(day(1));
+    // One of two lines on the short day, one of three on the full day.
+    let a = json!(read_distribution(&pool, c.run, &d).await?);
+    for i in 0..2 {
+        assert_eq!(a["rows"][0]["classes"][i]["share"]["mean"], "50");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn omitted_unit_uses_releases_without_daily_rows(pool: PgPool) -> TestResult {
+    let c = sample(&pool).await?;
+    sqlx::raw_sql(
+        "ALTER TABLE sim_run DISABLE TRIGGER USER;
+        UPDATE sim_run SET settings=settings || '{\"start_date\":\"2026-01-05\",\"days\":2}';
+        ALTER TABLE sim_run ENABLE TRIGGER USER;
+        ALTER TABLE sim_daily DISABLE TRIGGER USER;
+        DELETE FROM sim_daily;
+        ALTER TABLE sim_daily ENABLE TRIGGER USER",
+    )
+    .execute(&pool)
+    .await?;
+    let mut q = request(&c, OPEN, "lines", "policy,trial,day");
+    q.filters.ids.clear();
+    assert_eq!(values(&pool, &c, &q).await?, ["3", "2"]);
+    q.units.clear();
+    assert_eq!(values(&pool, &c, &q).await?, ["3", "2"]);
     Ok(())
 }

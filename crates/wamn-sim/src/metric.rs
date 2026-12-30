@@ -907,7 +907,7 @@ impl Metric {
         self.unit != MetricUnit::Percent
             && self.unit != MetricUnit::Count
             && matches!(self.source, Source::Days(..) | Source::Items { .. })
-            || self.key == OPEN_LATE_LINES
+            || self.key == OPEN_LATE_LINES && self.choice != Some("lines_pct")
     }
 
     /// Whether to omit incomplete periods when counting weeks or months.
@@ -2449,12 +2449,14 @@ fn check(
 ) -> Result<Query, Vec<MetricFault>> {
     let mut faults = Faults(Vec::new());
     let registry: Vec<_> = measures().collect();
-    let extended = !request.units.is_empty()
-        || request
-            .metrics
-            .iter()
-            .any(|key| registry[METRICS.len()..].iter().any(|m| m.key == key))
-        || request.new_combination();
+    let extended =
+        tables.releases && !tables.days && request.metrics.iter().any(|k| k == OPEN_LATE_LINES)
+            || !request.units.is_empty()
+            || request
+                .metrics
+                .iter()
+                .any(|key| registry[METRICS.len()..].iter().any(|m| m.key == key))
+            || request.new_combination();
     let all_metrics: Vec<_> = registry
         .iter()
         .take(if extended {
