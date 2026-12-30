@@ -87,6 +87,11 @@ pub struct Recordings {
 }
 impl Recordings {
     pub(crate) fn record(&mut self, checks: &CheckSums, allowances: Allowances) {
+        if let Some(reasons) = &mut self.line_reasons {
+            reasons
+                .rows
+                .sort_unstable_by_key(|&(line, reason, trial, _)| (trial, line, reason));
+        }
         self.shared_stops = shared_stops(checks, allowances.shared_stops);
     }
 }
@@ -149,7 +154,7 @@ pub struct OrderPeriods {
 #[derive(Debug)]
 pub struct LineReasons {
     budget: Budget,
-    /// Line position, reason, one-based trial and booked amount.
+    /// Line position, reason, one-based trial and booked amount. Finished cases sort by trial, line and reason.
     pub rows: Vec<(usize, crate::late_days::LateReason, u32, u64)>,
 }
 
@@ -399,6 +404,24 @@ mod tests {
                 },
             ],
         };
+        let finish = |trials: [u32; 2]| {
+            let mut result = Recordings::default();
+            let limits = Allowances::new(1);
+            result.start(limits, 2, 0, 0);
+            for trial in trials {
+                let added = result.line_reasons.as_mut().and_then(|r| {
+                    r.add(
+                        trial,
+                        std::slice::from_ref(&row),
+                        std::slice::from_ref(&line),
+                    )
+                });
+                assert_eq!(added, Some(()));
+            }
+            result.record(&CheckSums::default(), limits);
+            result.line_reasons.map(|r| r.rows)
+        };
+        assert_eq!(finish([2, 1]), finish([1, 2]));
         let mut facts = LineReasons {
             budget: Budget::new(2, 128, 1),
             rows: Vec::new(),
