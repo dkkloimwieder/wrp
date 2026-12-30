@@ -166,16 +166,6 @@ impl Facts {
         }
     }
     async fn shared(&self, db: &mut PgConnection, id: Uuid) -> Result<(), Error> {
-        let keys: Vec<_> = self
-            .sources()
-            .into_iter()
-            .filter_map(|(k, s, _)| s.then_some(k))
-            .collect();
-        sqlx::query("UPDATE sim_run SET recorded_metric_facts=$2 WHERE id=$1 AND status='running'")
-            .bind(id)
-            .bind(keys)
-            .execute(&mut *db)
-            .await?;
         // Bounded binary batches. A label pair has at most 192 bytes.
         for batch in self.items.as_deref().unwrap_or_default().chunks(1000) {
             QueryBuilder::new(
@@ -217,6 +207,20 @@ impl Facts {
             .execute(&mut *db)
             .await?;
         }
+        Ok(())
+    }
+    // Update the run only at commit. Progress and cancellation can pass the case writes.
+    pub(crate) async fn mark_shared(&self, db: &mut PgConnection, id: Uuid) -> Result<(), Error> {
+        let keys: Vec<_> = self
+            .sources()
+            .into_iter()
+            .filter_map(|(k, s, _)| s.then_some(k))
+            .collect();
+        sqlx::query("UPDATE sim_run SET recorded_metric_facts=$2 WHERE id=$1 AND status='running'")
+            .bind(id)
+            .bind(keys)
+            .execute(&mut *db)
+            .await?;
         Ok(())
     }
     pub(crate) async fn write(

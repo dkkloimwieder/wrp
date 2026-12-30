@@ -173,6 +173,9 @@ async fn write_cases(
             }
         }
         facts.write(&mut tx, id, &result, recorded).await?;
+        if case.case.numbers() == (1, 1) {
+            facts.mark_shared(&mut tx, id).await?;
+        }
         tx.commit().await?;
         let open = case_warnings(&result.cases, data.settings.conditions.len() > 1);
         warnings.insert(case.case, (result.warnings, open));
