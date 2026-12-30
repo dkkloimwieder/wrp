@@ -296,3 +296,38 @@ async fn omitted_unit_uses_releases_without_daily_rows(pool: PgPool) -> TestResu
     assert_eq!(values(&pool, &c, &q).await?, ["3", "2"]);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn shipped_value_keeps_site_day_rounding(pool: PgPool) -> TestResult {
+    let c = sample(&pool).await?;
+    sqlx::raw_sql("ALTER TABLE sim_sales_release DISABLE TRIGGER USER;
+        ALTER TABLE sim_line_result DISABLE TRIGGER USER;
+        ALTER TABLE sim_site_daily DISABLE TRIGGER USER;
+        DELETE FROM sim_sales_release WHERE shipment_days[1] IS NULL OR release_number<>1;
+        UPDATE sim_sales_release SET quantity=0.1;
+        UPDATE sim_line_result SET standard_cost=1.000004;
+        UPDATE sim_site_daily SET shipped_value=array_fill(0::numeric,ARRAY[5]);
+        UPDATE sim_site_daily SET shipped_value=array_fill(0.1,ARRAY[5])
+        WHERE day>(SELECT min(day) FROM sim_daily) AND site_location_id IN(SELECT site_location_id FROM sim_line_result);
+        ALTER TABLE sim_site_daily ENABLE TRIGGER USER;
+        ALTER TABLE sim_line_result ENABLE TRIGGER USER;
+        DELETE FROM sim_sales_release WHERE sales_order_line_id IN(SELECT sales_order_line_id FROM sim_line_result WHERE need_date>(SELECT min(day) FROM sim_daily));
+        ALTER TABLE sim_sales_release ENABLE TRIGGER USER").execute(&pool).await?;
+    let mut q = request(&c, SHIP, "value", "trial");
+    q.filters.ids.clear();
+    assert_eq!(values(&pool, &c, &q).await?, ["0.2"]);
+    q.filters
+        .ids
+        .insert(Dimension::Customer, [c.customer].into());
+    assert_eq!(values(&pool, &c, &q).await?, ["0.2"]);
+    // On the same day the two amounts reach 0.2000008 before rounding.
+    sqlx::raw_sql(
+        "ALTER TABLE sim_sales_release DISABLE TRIGGER USER;
+        UPDATE sim_sales_release SET shipment_days=array_fill(7::smallint,ARRAY[5]);
+        ALTER TABLE sim_sales_release ENABLE TRIGGER USER",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(values(&pool, &c, &q).await?, ["0.200001"]);
+    Ok(())
+}

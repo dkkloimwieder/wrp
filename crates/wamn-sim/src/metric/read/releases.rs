@@ -1,4 +1,5 @@
 //! Shipment flows and balances of due releases at local day end.
+//! Round estimated shipment values per site and day before adding them across a period.
 use super::*;
 use crate::metric::{Faults, MetricFaultCode, OPEN_LATE_LINES};
 
@@ -291,6 +292,7 @@ fn calculate(
     let shipments = metrics.iter().find(|m| m.key == "shipped_goods");
     let mut events = BTreeMap::<NaiveDate, Vec<(bool, &Row)>>::new();
     let mut shipped = BTreeMap::<Group, Balance>::new();
+    let mut site_days = BTreeMap::<(NaiveDate, Uuid), Balance>::new();
     for &r in rows {
         if overdue.is_some() && r.need_date >= first {
             events.entry(r.need_date).or_default().push((true, r));
@@ -303,11 +305,21 @@ fn calculate(
             && let Some(date) = r.shipment(trial, first)
             && plan.calendar.days.contains_key(&date_number(date))
         {
-            shipped
-                .entry(dated(plan, group, date))
-                .or_default()
-                .change(m, r, true)?;
+            let subtotal = if m.choice == Some("value") {
+                site_days.entry((date, r.site_location_id)).or_default()
+            } else {
+                shipped.entry(dated(plan, group, date)).or_default()
+            };
+            subtotal.change(m, r, true)?;
         }
+    }
+    // Match the precision of sim_site_daily even when a filter selects
+    // release rows. Keep full precision until all shipments of a site and day are in.
+    for ((date, _), day) in site_days {
+        let total = shipped.entry(dated(plan, group, date)).or_default();
+        total.amount = total.amount.checked_add(round_stored(day.amount))?;
+        total.priced = total.priced.checked_add(day.priced)?;
+        total.unpriced = total.unpriced.checked_add(day.unpriced)?;
     }
     let (mut due, mut open) = (Balance::default(), Balance::default());
     let mut events = events.into_iter().peekable();
