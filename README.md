@@ -1342,6 +1342,21 @@ Use `day`, `week` or `month` for free hours, waiting hours and stops in open hou
 Choose `hours`, `open_pct` or `cost`. For waiting hours, `average_queue` divides the sum of waits by open station hours.
 An older run can still show whole recorded weeks.
 
+Use `metric=late_reasons&unit=days_pct&by=policy,reason,month` for the share of late days by reason.
+The base keeps all booked days, even with a filter such as `reason=stop`.
+Choose `days` for booked days or `lines` for distinct affected lines.
+Each sales line belongs to its first counted need date. Open lines count too.
+
+Use `metric=item_orders&unit=average_size&by=policy,item,order_type` for the original quantity per order.
+Choose `orders` or `quantity` for totals. Quantities and average sizes need a common base unit per group.
+Use `setup_hours` or `setup_cost` for setup on the day each operation starts.
+Order types are `make`, `buy` and `transfer`. You can also group or filter by site, item type and calendar period.
+
+Use `metric=reduced_orders&unit=orders_pct&by=policy,week` for first reductions as a share of eligible orders.
+Each job or transfer open on any selected day counts once, including an opening order.
+Purchases are excluded. Without eligible orders the share is null.
+The original total of reduced orders stays available on runs that saved it.
+
 For purchases, use the order date for orders and the arrival date for value and price difference.
 Use the first promised receipt date for deliveries, on time and late counts, shares and delays.
 For example, `metric=vendor_average_days_late&unit=highest_days&by=policy,vendor,month` gives the longest delay.

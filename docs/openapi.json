@@ -2434,6 +2434,8 @@
               "vendor_price_difference",
               "vendor_stock_value",
               "vendor_sold_items",
+              "late_reasons",
+              "item_orders",
               "shipped_goods",
               "items_without_stock",
               "open_hours",
@@ -2554,6 +2556,8 @@
                 "line",
                 "work_center",
                 "late_class",
+                "reason",
+                "order_type",
                 "vendor"
               ],
               "type": "string"
@@ -2662,9 +2666,29 @@
                       "format": "uuid",
                       "type": "string"
                     },
+                    "order_type": {
+                      "enum": [
+                        "make",
+                        "buy",
+                        "transfer"
+                      ],
+                      "type": "string"
+                    },
                     "policy": {
                       "minimum": 1,
                       "type": "integer"
+                    },
+                    "reason": {
+                      "enum": [
+                        "late_delivery",
+                        "late_transfer",
+                        "station_wait",
+                        "stop",
+                        "slow_work",
+                        "no_free_hours",
+                        "started_too_late"
+                      ],
+                      "type": "string"
                     },
                     "site": {
                       "format": "uuid",
@@ -3255,7 +3279,9 @@
                 "line",
                 "month",
                 "order",
+                "order_type",
                 "policy",
+                "reason",
                 "site",
                 "trial",
                 "vendor",
@@ -3270,7 +3296,7 @@
             "type": "array"
           },
           "date_basis": {
-            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Jobs use completion_date and scrapped value uses loss_date. Null means no date.",
+            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Orders use order_date for placement. Setup uses the calendar day of operation start. Reduced orders use the calendar day of the first reduction. Jobs use completion_date and scrapped value uses loss_date. Null means no date.",
             "enum": [
               "calendar_day",
               "need_date",
@@ -3323,6 +3349,8 @@
                 "line",
                 "work_center",
                 "late_class",
+                "reason",
+                "order_type",
                 "vendor"
               ],
               "type": "string"
@@ -3396,6 +3424,8 @@
               "vendor_price_difference",
               "vendor_stock_value",
               "vendor_sold_items",
+              "late_reasons",
+              "item_orders",
               "shipped_goods",
               "items_without_stock",
               "open_hours",
@@ -3434,6 +3464,8 @@
                 "line",
                 "work_center",
                 "late_class",
+                "reason",
+                "order_type",
                 "vendor"
               ],
               "type": "string"
@@ -3458,6 +3490,8 @@
                 "line",
                 "work_center",
                 "late_class",
+                "reason",
+                "order_type",
                 "vendor"
               ],
               "type": "string"
@@ -3643,6 +3677,9 @@
                     "inventory_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "item_orders": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "item_stock_quantity": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3665,6 +3702,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "job_cost_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "late_reasons": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "late_value_days": {
@@ -3861,9 +3901,29 @@
                       "format": "uuid",
                       "type": "string"
                     },
+                    "order_type": {
+                      "enum": [
+                        "make",
+                        "buy",
+                        "transfer"
+                      ],
+                      "type": "string"
+                    },
                     "policy": {
                       "minimum": 1,
                       "type": "integer"
+                    },
+                    "reason": {
+                      "enum": [
+                        "late_delivery",
+                        "late_transfer",
+                        "station_wait",
+                        "stop",
+                        "slow_work",
+                        "no_free_hours",
+                        "started_too_late"
+                      ],
+                      "type": "string"
                     },
                     "site": {
                       "format": "uuid",
@@ -3952,6 +4012,9 @@
                     "inventory_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "item_orders": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "item_stock_quantity": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3974,6 +4037,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "job_cost_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "late_reasons": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "late_value_days": {
@@ -4161,6 +4227,9 @@
                     "inventory_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "item_orders": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "item_stock_quantity": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -4183,6 +4252,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "job_cost_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "late_reasons": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "late_value_days": {
@@ -4369,6 +4441,9 @@
                     "inventory_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "item_orders": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "item_stock_quantity": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -4391,6 +4466,9 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "job_cost_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "late_reasons": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "late_value_days": {
@@ -4648,6 +4726,8 @@
               "line",
               "work_center",
               "late_class",
+              "reason",
+              "order_type",
               "vendor"
             ],
             "type": "string"
@@ -4848,7 +4928,7 @@
             ]
           },
           "date_basis": {
-            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Jobs use completion_date and scrapped value uses loss_date. Null means no date.",
+            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Orders use order_date for placement. Setup uses the calendar day of operation start. Reduced orders use the calendar day of the first reduction. Jobs use completion_date and scrapped value uses loss_date. Null means no date.",
             "enum": [
               "calendar_day",
               "need_date",
@@ -4948,6 +5028,8 @@
               "vendor_price_difference",
               "vendor_stock_value",
               "vendor_sold_items",
+              "late_reasons",
+              "item_orders",
               "shipped_goods",
               "items_without_stock",
               "open_hours",
@@ -5054,6 +5136,8 @@
                     "line",
                     "work_center",
                     "late_class",
+                    "reason",
+                    "order_type",
                     "vendor"
                   ],
                   "type": "string"
@@ -5216,7 +5300,9 @@
                 "line",
                 "month",
                 "order",
+                "order_type",
                 "policy",
+                "reason",
                 "site",
                 "trial",
                 "vendor",
@@ -5231,7 +5317,7 @@
             "type": "array"
           },
           "date_basis": {
-            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Jobs use completion_date and scrapped value uses loss_date. Null means no date.",
+            "description": "Meaning of day, week and month. calendar_day is the day of the simulation. need_date is the date on which the customer needs the goods. Purchases use order_date for placement, receipt_date for the first promise and arrival_date for money. Orders use order_date for placement. Setup uses the calendar day of operation start. Reduced orders use the calendar day of the first reduction. Jobs use completion_date and scrapped value uses loss_date. Null means no date.",
             "enum": [
               "calendar_day",
               "need_date",
@@ -5284,6 +5370,8 @@
                 "line",
                 "work_center",
                 "late_class",
+                "reason",
+                "order_type",
                 "vendor"
               ],
               "type": "string"
@@ -5335,6 +5423,8 @@
                 "line",
                 "work_center",
                 "late_class",
+                "reason",
+                "order_type",
                 "vendor"
               ],
               "type": "string"
@@ -5362,6 +5452,8 @@
                 "line",
                 "work_center",
                 "late_class",
+                "reason",
+                "order_type",
                 "vendor"
               ],
               "type": "string"
@@ -45089,7 +45181,7 @@
     },
     "/api/simulation/{id}/metric": {
       "get": {
-        "description": "For each group, the service first calculates one value for each trial and then the statistics over these values. It never calculates a statistic from another statistic. Only distance_to_best compares the means of the policies. The best value of each trial contains luck, so the distance does not use it. With sales releases, open_late_lines supports lines, quantity, value, orders and each with _pct. Weight daily balances and cumulative due amounts by elapsed seconds before division. Each counted period has one vote in a lines_pct distribution. The measure shipped_goods uses value, quantity or distinct lines by shipment day. Round each site and day subtotal of shipped value to six places before adding them. Both support customer, item, site, order, line and all calendar periods. Stock supports value, quantity, stock_pct and days_of_supply with any grouping by item, site and item_type. Coverage uses demand from all pools including warm-up. Mixed units use estimated values for coverage. Quantities need one saved base unit per group and one per distribution axis. Time cost uses the saved labor and overhead rates. Daily station records give free hours, waiting hours and stops in open hours as hours, open_pct or cost. For waiting hours use average_queue for waits per open station hour. Older records keep weeks. For vendor_average_days_late, highest_days includes missing deliveries through the first day after close. All five job cost differences, scrapped value and loss value support site and calendar periods. Extended reads use calendar months in the planning timezone. Filters select dates before grouping. Week and month together give the exact intersection. A weekly total cannot give a month. A monthly sum includes zero for a period without events. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. With base_policy or base_condition, each row also has the values of its base and the differences. The filters policy and condition select only the shown rows, and all others apply to both sides. A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. In a difference in each trial, average_days_late, average_days_late_all and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, average_days_late and max_days_late have no difference. Then compare average_days_late_all. New groupings, comparisons and daily item or work center reads allow at most 500000 rows before pagination. Above it, the error is too_many_rows. Without a base the source limits per table are 400000 day values, 300000 site day values, 4000000 sales line values and 40000000 vendor, undated work center, item cost or old weekly stock values. Above a limit the error is too_many_rows. Daily item and work center pages keep their row limit. A record that does not exist gives total 0. A run that is not completed gives 409.",
+        "description": "For each group, the service first calculates one value for each trial and then the statistics over these values. It never calculates a statistic from another statistic. Only distance_to_best compares the means of the policies. The best value of each trial contains luck, so the distance does not use it. With sales releases, open_late_lines supports lines, quantity, value, orders and each with _pct. Weight daily balances and cumulative due amounts by elapsed seconds before division. Each counted period has one vote in a lines_pct distribution. The measure shipped_goods uses value, quantity or distinct lines by shipment day. Round each site and day subtotal of shipped value to six places before adding them. Both support customer, item, site, order, line and all calendar periods. late_reasons gives days, days_pct and distinct lines by first need date. All reasons remain in the base. item_orders gives orders, quantity, average_size, setup_hours and setup_cost. reduced_orders gives orders and orders_pct of distinct eligible jobs and transfers. Each recording has a separate limit. Allow 4000000 line bookings and 8000000 each for order values and intervals. Stock supports value, quantity, stock_pct and days_of_supply with any grouping by item, site and item_type. Coverage uses demand from all pools including warm-up. Mixed units use estimated values for coverage. Quantities need one saved base unit per group and one per distribution axis. Time cost uses the saved labor and overhead rates. Daily station records give free hours, waiting hours and stops in open hours as hours, open_pct or cost. For waiting hours use average_queue for waits per open station hour. Older records keep weeks. For vendor_average_days_late, highest_days includes missing deliveries through the first day after close. All five job cost differences, scrapped value and loss value support site and calendar periods. Extended reads use calendar months in the planning timezone. Filters select dates before grouping. Week and month together give the exact intersection. A weekly total cannot give a month. A monthly sum includes zero for a period without events. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. With base_policy or base_condition, each row also has the values of its base and the differences. The filters policy and condition select only the shown rows, and all others apply to both sides. A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. In a difference in each trial, average_days_late, average_days_late_all and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, average_days_late and max_days_late have no difference. Then compare average_days_late_all. New groupings, comparisons and daily item or work center reads allow at most 500000 rows before pagination. Above it, the error is too_many_rows. Without a base the source limits per table are 400000 day values, 300000 site day values, 4000000 sales line values and 40000000 vendor, undated work center, item cost or old weekly stock values. Above a limit the error is too_many_rows. Daily item and work center pages keep their row limit. A record that does not exist gives total 0. A run that is not completed gives 409.",
         "parameters": [
           {
             "in": "path",
@@ -45182,6 +45274,8 @@
                   "vendor_price_difference",
                   "vendor_stock_value",
                   "vendor_sold_items",
+                  "late_reasons",
+                  "item_orders",
                   "shipped_goods",
                   "items_without_stock",
                   "open_hours",
@@ -45219,6 +45313,8 @@
                   "line",
                   "work_center",
                   "late_class",
+                  "reason",
+                  "order_type",
                   "vendor"
                 ],
                 "type": "string"
@@ -45537,6 +45633,46 @@
             "description": "Only these values, with commas.",
             "explode": false,
             "in": "query",
+            "name": "reason",
+            "schema": {
+              "items": {
+                "enum": [
+                  "late_delivery",
+                  "late_transfer",
+                  "station_wait",
+                  "stop",
+                  "slow_work",
+                  "no_free_hours",
+                  "started_too_late"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "order_type",
+            "schema": {
+              "items": {
+                "enum": [
+                  "make",
+                  "buy",
+                  "transfer"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
             "name": "vendor",
             "schema": {
               "items": {
@@ -45789,6 +45925,8 @@
                 "vendor_price_difference",
                 "vendor_stock_value",
                 "vendor_sold_items",
+                "late_reasons",
+                "item_orders",
                 "shipped_goods",
                 "items_without_stock",
                 "open_hours",
@@ -45823,6 +45961,8 @@
                   "line",
                   "work_center",
                   "late_class",
+                  "reason",
+                  "order_type",
                   "vendor"
                 ],
                 "type": "string"
@@ -45854,6 +45994,8 @@
                   "line",
                   "work_center",
                   "late_class",
+                  "reason",
+                  "order_type",
                   "vendor"
                 ],
                 "type": "string"
@@ -46132,6 +46274,46 @@
                   "15-30",
                   "over_30",
                   "not_shipped"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "reason",
+            "schema": {
+              "items": {
+                "enum": [
+                  "late_delivery",
+                  "late_transfer",
+                  "station_wait",
+                  "stop",
+                  "slow_work",
+                  "no_free_hours",
+                  "started_too_late"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only these values, with commas.",
+            "explode": false,
+            "in": "query",
+            "name": "order_type",
+            "schema": {
+              "items": {
+                "enum": [
+                  "make",
+                  "buy",
+                  "transfer"
                 ],
                 "type": "string"
               },

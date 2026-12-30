@@ -334,6 +334,14 @@ The repository separates planning, database access, and migrations.
   Keep `job_reasons` and `scrap_days` independent in `sim_site_cost_day`. Test each key before reading its arrays.
   Use operation end for lost units and job completion for loss value. Keep the original undated totals.
 
+- `migrations/0042_simulation_line_reasons.sql` records `line_reasons` in `sim_line_reason`.
+  Combine the positive bookings of each line, reason and trial. Keep all reasons in the base of `days_pct`.
+  Use the first need date and sales dimensions from `sim_line_result`.
+- `migrations/0043_simulation_item_activity.sql` records `item_orders` and `order_periods` separately.
+  Use the original quantity when the order becomes real. Use the operation start for setup.
+  Record before extra days. Include open jobs and transfers until completion, dispatch or cancellation.
+  Count eligible orders once per period. Keep plan changes and item supplies in separate recordings with their own limits.
+
 ### Scheduling milestone 3
 
 `wamn-sched run` publishes a finite schedule without changing work orders or their operations.
