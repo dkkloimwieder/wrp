@@ -897,17 +897,16 @@ pub(super) async fn prepare(
         if key == "job_reasons" && plan.query.metrics.iter().any(|m| m.key == "scrapped_value") {
             continue;
         }
-        let mut sql = select(
-            &format!("coalesce(sum(cardinality({column})),0)"),
-            table,
-            (place != Place::CenterDays).then_some("day"),
+        check_detail(
+            db,
             run.id,
-            None,
             &plan.query.filters,
-        );
-        releases::restrict(&mut sql, checked);
-        let n: i64 = sql.build_query_scalar().fetch_one(&mut *db).await?;
-        check_count(usize::try_from(n).unwrap_or(usize::MAX), 1, limit)?;
+            checked,
+            place,
+            (table, column, limit),
+            MAX_DAILY_VALUES,
+        )
+        .await?;
     }
     history::check_sources(db, run.id, &plan, checked).await?;
     for dimension in plan.query.by.clone() {
@@ -938,6 +937,52 @@ pub(super) async fn prepare(
         bases,
         every,
     })
+}
+
+async fn check_detail(
+    db: &mut PgConnection,
+    run: Uuid,
+    filters: &MetricFilters,
+    checked: &[Case],
+    place: Place,
+    (table, column, limit): (&str, &str, usize),
+    daily_limit: usize,
+) -> Result<(), Error> {
+    // Vendor IDs and their trial population exist even without purchase events.
+    if place == Place::PurchaseDays {
+        let mut sql = select(
+            "coalesce(sum(cardinality(orders)),0)",
+            "sim_vendor_result",
+            None,
+            run,
+            None,
+            filters,
+        );
+        releases::restrict(&mut sql, checked);
+        let n: i64 = sql.build_query_scalar().fetch_one(&mut *db).await?;
+        check_count(usize::try_from(n).unwrap_or(usize::MAX), 1, daily_limit)?;
+    }
+    let (columns, date, factor) = if place == Place::CenterDays {
+        let Some(cut) = Cut::read(db, run, CENTER_DAYS, filters).await? else {
+            return Ok(());
+        };
+        // Cut::values reads a contiguous slice, including gaps in a date list.
+        (
+            "count(*)".to_owned(),
+            None,
+            (cut.until - cut.from).saturating_mul(cut.trials),
+        )
+    } else {
+        (
+            format!("coalesce(sum(cardinality({column})),0)"),
+            Some("day"),
+            1,
+        )
+    };
+    let mut sql = select(&columns, table, date, run, None, filters);
+    releases::restrict(&mut sql, checked);
+    let n: i64 = sql.build_query_scalar().fetch_one(db).await?;
+    check_count(usize::try_from(n).unwrap_or(usize::MAX), factor, limit)
 }
 
 pub(super) async fn answer(
@@ -3869,6 +3914,86 @@ fn record_member(record: Record) -> Member {
 #[cfg(test)]
 mod tests {
     use super::{Dimension, Query, check_expansion};
+    #[sqlx::test(migrations = false)]
+    async fn center_limit_counts_the_selected_slice(
+        mut db: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    ) -> anyhow::Result<()> {
+        sqlx::raw_sql("CREATE TEMP TABLE sim_center_daily AS SELECT
+            '00000000-0000-0000-0000-000000000000'::uuid sim_run_id, date '2026-01-01' first_day, ARRAY[1,1] open_seconds,
+            ARRAY[1,2,3,4] run_seconds;
+            CREATE TEMP TABLE sim_center_detail AS SELECT sim_run_id,1 policy_number,1 condition_number,run_seconds gap_s FROM sim_center_daily;").execute(&mut *db).await?;
+        let mut filters = super::MetricFilters::default();
+        let cases = [super::Case {
+            policy: 1,
+            condition: 1,
+        }];
+        let source = ("sim_center_detail", "gap_s", 2);
+        assert!(
+            super::check_detail(
+                &mut db,
+                super::Uuid::nil(),
+                &filters,
+                &cases,
+                super::Place::CenterDays,
+                source,
+                2
+            )
+            .await
+            .is_err()
+        );
+        filters.day.from = Some("2026-01-02".parse()?);
+        super::check_detail(
+            &mut db,
+            super::Uuid::nil(),
+            &filters,
+            &cases,
+            super::Place::CenterDays,
+            source,
+            2,
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn empty_purchases_still_count_vendor_values(
+        mut db: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    ) -> anyhow::Result<()> {
+        sqlx::raw_sql("CREATE TEMP TABLE sim_vendor_result AS SELECT
+            '00000000-0000-0000-0000-000000000000'::uuid sim_run_id,1 policy_number,1 condition_number,ARRAY[0,0] orders FROM generate_series(1,2);
+            CREATE TEMP TABLE sim_purchase_day AS SELECT *,current_date AS day FROM sim_vendor_result LIMIT 0;").execute(&mut *db).await?;
+        let cases = [super::Case {
+            policy: 1,
+            condition: 1,
+        }];
+        let source = ("sim_purchase_day", "orders", 4);
+        let filters = super::MetricFilters::default();
+        super::check_detail(
+            &mut db,
+            super::Uuid::nil(),
+            &filters,
+            &cases,
+            super::Place::PurchaseDays,
+            source,
+            4,
+        )
+        .await?;
+        assert!(
+            super::check_detail(
+                &mut db,
+                super::Uuid::nil(),
+                &filters,
+                &cases,
+                super::Place::PurchaseDays,
+                source,
+                3
+            )
+            .await
+            .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn calendar_expansion_counts_each_trial() {
         let q = Query {
