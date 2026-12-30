@@ -368,7 +368,9 @@ fn check_request(
             .count_by()
             .into_iter()
             .any(matches_count);
-    let extended = request.unit.is_some()
+    let extended = metric.key == OPEN_LATE_LINES
+        && super::units::sales_dimensions(&request.by, &request.filters)
+        || request.unit.is_some()
         || request.filters.item_type.is_some()
         || request.filters.ids.contains_key(&Dimension::BaseUnit)
         || request.by.iter().any(|k| k == "item_type")
@@ -611,6 +613,7 @@ fn check_groups(request: &DistributionRequest, unit: &[Dimension], faults: &mut 
 /// A large run has no values by day. Then the days come from its settings.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Calendar {
+    pub(super) first: Option<chrono::NaiveDate>,
     /// The counted seconds of each day.
     pub(super) days: BTreeMap<u32, u64>,
     months: BTreeMap<u32, (u32, u64)>,
@@ -661,6 +664,7 @@ pub(super) async fn calendar(
     .await?;
     let mut calendar = Calendar::default();
     for (day, seconds) in days {
+        calendar.first = Some(calendar.first.map_or(day, |d| d.min(day)));
         let monday = week(day);
         if filters.includes(day) {
             let seconds = u64::try_from(seconds).unwrap_or_default();

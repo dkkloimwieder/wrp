@@ -814,6 +814,9 @@ impl Metric {
     /// Returns every dimension that a complete run can answer.
     #[must_use]
     pub fn dimensions(&self) -> &'static [Dimension] {
+        if self.release_metric() {
+            return LINES;
+        }
         if self.stock() {
             return STOCK;
         }
@@ -881,6 +884,7 @@ impl Metric {
         match self.source {
             // An old run does not have every column, and nobody knows its value.
             Source::Trial(_) | Source::Vendors(_) => false,
+            _ if self.release_metric() => true,
             Source::Jobs(..) | Source::Supply(_) | Source::Shipments | Source::Sales => true,
             Source::Lines(..) => {
                 self.choice == Some("total_days")
@@ -903,14 +907,15 @@ impl Metric {
         self.unit != MetricUnit::Percent
             && self.unit != MetricUnit::Count
             && matches!(self.source, Source::Days(..) | Source::Items { .. })
-            || self.key == OPEN_LATE_LINES && self.unit == MetricUnit::Count
+            || self.key == OPEN_LATE_LINES
     }
 
     /// Whether to omit incomplete periods when counting weeks or months.
     fn is_sum_over_days(&self) -> bool {
         match self.source {
             Source::Sales => self.aggregation() == "sum",
-            Source::Jobs(..) | Source::Shipments => self.is_sum(),
+            Source::Shipments => self.aggregation() == "sum",
+            Source::Jobs(..) => self.is_sum(),
             Source::Lines(..) => self.is_sum(),
             Source::Centers(..) | Source::RunTimes(_) | Source::Weekly => {
                 self.unit == MetricUnit::Hours || self.cost()
@@ -979,6 +984,17 @@ impl Metric {
 
     /// Returns the dimensions that a run with these tables can answer.
     fn recorded(&self, tables: Recorded) -> &'static [Dimension] {
+        if self.release_metric() {
+            if tables.releases {
+                return LINES;
+            }
+            return match (self.key, self.choice) {
+                (OPEN_LATE_LINES, Some("lines")) if tables.days => DAYS,
+                (OPEN_LATE_LINES, Some("lines_pct")) if tables.days && tables.lines => DAYS,
+                ("shipped_goods", Some("value")) if tables.sites => SITE_DAYS,
+                _ => &[],
+            };
+        }
         if self.choice.is_some() && !self.has_facts(tables) {
             return &[];
         }
@@ -1059,6 +1075,9 @@ impl Metric {
 
     /// Returns why a run without the table of this metric answers less.
     fn reason(&self, tables: Recorded) -> &'static str {
+        if self.release_metric() && !tables.releases {
+            return crate::facts::RELEASES;
+        }
         if self.cost() && !tables.rates {
             return crate::facts::RATES;
         }
@@ -1068,7 +1087,8 @@ impl Metric {
         if !tables.facts
             && (self.stock() && tables.items
                 || self.quantity()
-                    && (tables.lines && matches!(self.source, Source::Sales)
+                    && (self.release_metric()
+                        || tables.lines && matches!(self.source, Source::Sales)
                         || self.stock_type().is_some()))
         {
             return crate::facts::ITEMS;
@@ -1727,6 +1747,7 @@ fn named(settings: &Map<String, Value>) -> (String, Map<String, Value>) {
 /// The tables for charts that have rows of a run.
 #[derive(Debug, Clone, Copy)]
 struct Recorded {
+    releases: bool,
     facts: bool,
     rates: bool,
     demand: bool,
@@ -1774,8 +1795,10 @@ async fn recorded(db: &mut PgConnection, run: Uuid) -> sqlx::Result<Recorded> {
     EXISTS(SELECT FROM sim_result WHERE sim_run_id=$1 AND stop_open_hours IS NOT NULL),
     EXISTS(SELECT FROM sim_result WHERE sim_run_id=$1 AND scrapped_value IS NOT NULL),
     EXISTS(SELECT FROM sim_result WHERE sim_run_id=$1 AND reduced_orders IS NOT NULL)",
-    ).bind(run).fetch_one(db).await?;
+    ).bind(run).fetch_one(&mut *db).await?;
+    let releases=sqlx::query_scalar("SELECT EXISTS(SELECT FROM sim_case_recording WHERE sim_run_id=$1 AND 'sales_releases'=ANY(recorded_metrics))").bind(run).fetch_one(&mut *db).await?;
     Ok(Recorded {
+        releases,
         facts: has("item_facts"),
         rates: has("center_rates"),
         demand: has("demand"),
@@ -1905,6 +1928,7 @@ async fn registry(pool: &PgPool, run: Option<Uuid>, extended: bool) -> Result<Me
     // The tables of the run, or its state if it has no results.
     let mut state = None;
     let mut missing = Vec::new();
+    let mut missing_releases = Vec::new();
     let mut several = false;
     if let Some(id) = run {
         let mut tx = pool.begin_with(READ_ONLY).await?;
@@ -1913,6 +1937,10 @@ async fn registry(pool: &PgPool, run: Option<Uuid>, extended: bool) -> Result<Me
         several = conditions(&record.settings).len() > 1;
         state = Some(if status == RunStatus::Completed {
             let tables = recorded(&mut tx, id).await?;
+            if extended && tables.releases {
+                missing_releases =
+                    read::history::missing_cases(&mut tx, id, "sales_releases").await?;
+            }
             if extended && tables.rates {
                 missing = read::history::missing_cases(&mut tx, id, "shared_stops").await?;
             }
@@ -1994,6 +2022,17 @@ async fn registry(pool: &PgPool, run: Option<Uuid>, extended: bool) -> Result<Me
                     units::options(m)
                         .map(|unit| {
                             let mut listed = unit.listed(describe(unit));
+                            if unit.release_metric() && !missing_releases.is_empty() {
+                                listed.options.reason = Some(crate::facts::RELEASES.into());
+                                listed.unavailable_cases = missing_releases
+                                    .iter()
+                                    .map(|c| UnavailableCase {
+                                        policy: c.policy,
+                                        condition: c.condition,
+                                        reason: crate::facts::RELEASES,
+                                    })
+                                    .collect();
+                            }
                             if unit.key == STOP_OPEN_HOURS && unit.cost() && !missing.is_empty() {
                                 listed.options.reason = Some(crate::facts::SHARED.into());
                                 listed.unavailable_cases = missing

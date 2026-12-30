@@ -278,6 +278,7 @@ impl Records {
 /// What every step of the calculation reads.
 #[derive(Debug, Clone)]
 pub(super) struct Plan {
+    release_values: Vec<&'static str>,
     history: Arc<History>,
     pub(super) query: Query,
     pub(super) calendar: super::distribution::Calendar,
@@ -455,6 +456,7 @@ impl Table {
 /// Where the values of some metrics come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Place {
+    Releases,
     Trials,
     Days,
     Sites,
@@ -470,6 +472,22 @@ enum Place {
 
 /// Chooses the table for a request with these dimensions in its rows and filters.
 fn place(metric: &Metric, tables: Recorded, used: &BTreeSet<Dimension>) -> Place {
+    if metric.release_metric()
+        && match (metric.key, metric.choice) {
+            ("shipped_goods", Some("value")) if tables.sites => {
+                used.iter().any(|d| !super::SITE_DAYS.contains(d))
+            }
+            (super::OPEN_LATE_LINES, Some("lines")) if tables.days => {
+                used.iter().any(|d| !super::DAYS.contains(d))
+            }
+            (super::OPEN_LATE_LINES, Some("lines_pct")) if tables.days && tables.lines => {
+                used.iter().any(|d| !super::DAYS.contains(d))
+            }
+            _ => true,
+        }
+    {
+        return Place::Releases;
+    }
     if metric.cost() {
         return Place::CenterDays;
     }
@@ -587,7 +605,7 @@ async fn check_values(
     let filters = &plan.query.filters;
     let (table, date, factor, limit) = match place {
         // Trials alone are bounded by the case and trial limits.
-        Place::Trials => return Ok(()),
+        Place::Trials | Place::Releases => return Ok(()),
         Place::Days => ("sim_daily", Some("day"), trials, MAX_DAY_VALUES),
         Place::Sites => ("sim_site_daily", Some("day"), trials, MAX_SITE_VALUES),
         Place::Lines => (
@@ -659,6 +677,7 @@ pub(super) fn check_count(rows: usize, factor: usize, limit: usize) -> Result<()
 }
 
 pub(super) mod history;
+mod releases;
 pub use history::BaseUnit;
 use history::{History, item_member, item_type};
 /// Chooses the cases, the tables and the records of a request.
@@ -717,6 +736,13 @@ pub(super) async fn prepare(
     // A failed case has no rows. It must not look like a case with zero lines.
     let (without, cases): (Vec<_>, Vec<_>) = cases.partition(|case| failed.contains_key(case));
     let mut plan = Plan {
+        release_values: places
+            .get(&Place::Releases)
+            .into_iter()
+            .flatten()
+            .filter(|m| matches!(m.choice, Some("value" | "value_pct")))
+            .map(|m| m.key)
+            .collect(),
         history: Arc::default(),
         calendar: super::distribution::Calendar::default(),
         query,
@@ -757,10 +783,10 @@ pub(super) async fn prepare(
     {
         check_values(db, run.id, &plan, &every, source, retained).await?;
     }
-    if plan
-        .query
-        .metrics
-        .iter()
+    if places
+        .get(&Place::Days)
+        .into_iter()
+        .flatten()
         .any(|m| m.key == super::OPEN_LATE_LINES && m.choice == Some("lines_pct"))
     {
         let mut all_dates = plan.clone();
@@ -780,11 +806,15 @@ pub(super) async fn prepare(
     } else {
         known.as_slice()
     };
-    if used.iter().any(|d| d.value_type() == DimensionType::Date)
-        && (!matches!(retained, Retained::Page)
-            || plan.query.metrics.iter().any(|m| m.choice.is_some()))
+    if places.contains_key(&Place::Releases)
+        || used.iter().any(|d| d.value_type() == DimensionType::Date)
+            && (!matches!(retained, Retained::Page)
+                || plan.query.metrics.iter().any(|m| m.choice.is_some()))
     {
         plan.calendar = super::distribution::calendar(db, run.id, &plan.query.filters).await?;
+    }
+    if let Some(metrics) = places.get(&Place::Releases) {
+        releases::check(db, run.id, &plan, checked, metrics).await?;
     }
     history::check_sources(db, run.id, &plan, checked).await?;
     for dimension in plan.query.by.clone() {
@@ -860,6 +890,9 @@ pub(super) async fn lines_without_cost(
     run: Uuid,
     plan: &Plan,
 ) -> sqlx::Result<Option<Vec<LinesWithoutCost>>> {
+    if !plan.release_values.is_empty() {
+        return releases::without_cost(db, run, plan).await.map(Some);
+    }
     if !plan.query.metrics.iter().any(|row| row.is_line_value()) {
         return Ok(None);
     }
@@ -988,6 +1021,14 @@ async fn load(
     let plan = Arc::clone(&table.plan);
     let filters = &plan.query.filters;
     match place {
+        Place::Releases => {
+            let rows = releases::rows(db, run, case, filters).await?;
+            blocking(move || {
+                releases::add(&mut table, case, &rows)?;
+                Ok(table)
+            })
+            .await?
+        }
         Place::Trials => {
             let trials = results(db, run, case, &plan.trials, false).await?;
             add_trials(&mut table, case, &trials);
@@ -2443,6 +2484,11 @@ fn select(
         }
     }
     if filters.item_type.is_some() || filters.ids.contains_key(&Dimension::BaseUnit) {
+        let table = if table == releases::SOURCE {
+            "release_rows"
+        } else {
+            table
+        };
         sql.push(format!(" AND EXISTS(SELECT FROM sim_item_fact f WHERE f.sim_run_id={table}.sim_run_id AND f.item_id={table}.item_id AND f.site_location_id={table}.site_location_id"));
         if let Some(types) = &filters.item_type {
             sql.push(" AND f.item_type=ANY(")
@@ -2908,6 +2954,7 @@ async fn present_ids(
     for (place, table, date) in [
         (Place::Sites, "sim_site_daily", Some("day")),
         (Place::Lines, "sim_line_result", Some("need_date")),
+        (Place::Releases, releases::SOURCE, None),
         // An answer names only the records of its rows, so records of other days do no harm.
         (Place::Items, "sim_item_daily", None),
         (Place::CenterDays, "sim_center_daily", None),
@@ -2918,6 +2965,9 @@ async fn present_ids(
         if places.contains_key(&place) {
             let columns = format!("DISTINCT {column}");
             let mut sql = select(&columns, table, date, run, None, filters);
+            if place == Place::Releases {
+                releases::restrict(&mut sql, cases);
+            }
             ids.extend(sql.build_query_scalar::<Uuid>().fetch_all(&mut *db).await?);
         }
     }

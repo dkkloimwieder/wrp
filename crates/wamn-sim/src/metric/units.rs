@@ -76,7 +76,8 @@ pub fn measures() -> impl Iterator<Item = &'static Metric> {
 
 fn choices(m: &Metric) -> &'static [&'static str] {
     match m.key {
-        LINES_DUE | "lines_on_time" | "lines_late" | NOT_SHIPPED | "missed_lines" => &[
+        OPEN_LATE_LINES | LINES_DUE | "lines_on_time" | "lines_late" | NOT_SHIPPED
+        | "missed_lines" => &[
             "lines",
             "lines_pct",
             "quantity",
@@ -86,7 +87,7 @@ fn choices(m: &Metric) -> &'static [&'static str] {
             "orders",
             "orders_pct",
         ],
-        OPEN_LATE_LINES => &["lines", "lines_pct"],
+        "shipped_goods" => &["value", "quantity", "lines"],
         "average_days_late" | "average_days_late_all" | DAYS_PAST_NEED => {
             &["average_days", "highest_days", "total_days"]
         }
@@ -135,7 +136,7 @@ fn selection(mut m: Metric, key: &'static str) -> Metric {
         "value" | "cost" | "lost_cost" => Money,
         "days_of_supply" => Days,
         "quantity" => ItemUnit,
-        "orders" | "items" | "deliveries" => Count,
+        "lines" | "orders" | "items" | "deliveries" => Count,
         "highest_days" | "total_days" => Days,
         "hours" | "lost_hours" => Hours,
         "average_queue" => Jobs,
@@ -234,6 +235,9 @@ pub(super) fn select(m: &'static Metric, key: &str, faults: &mut Faults) -> &'st
 }
 
 impl Metric {
+    pub(super) fn release_metric(&self) -> bool {
+        self.choice.is_some() && matches!(self.key, OPEN_LATE_LINES | "shipped_goods")
+    }
     pub(super) fn stock_type(&self) -> Option<&'static str> {
         match self.key {
             "assembly_value" => Some("assembly"),
@@ -260,6 +264,7 @@ impl Metric {
     }
     pub(super) fn aggregation(&self) -> &'static str {
         match self.choice {
+            Some("lines") if self.key == "shipped_goods" => "distinct",
             Some("highest_days") => "maximum",
             Some("average_days" | "average_queue" | "days_of_supply") => "ratio",
             _ if self.unit == MetricUnit::Percent => "ratio",
@@ -276,9 +281,17 @@ impl Metric {
     }
 }
 
+pub(super) fn sales_dimensions(by: &[String], filters: &MetricFilters) -> bool {
+    LINES.iter().any(|d| {
+        !DAYS.contains(d) && (by.iter().any(|k| k == d.key()) || filters.ids.contains_key(d))
+    })
+}
+
 impl MetricRequest {
     pub(super) fn new_combination(&self) -> bool {
-        if self.filters.item_type.is_some()
+        if self.metrics.iter().any(|k| k == OPEN_LATE_LINES)
+            && sales_dimensions(&self.by, &self.filters)
+            || self.filters.item_type.is_some()
             || self.filters.ids.contains_key(&Dimension::BaseUnit)
             || self.by.iter().any(|d| d == "item_type")
             || self.metrics.iter().any(|m| {
@@ -387,7 +400,6 @@ impl Metric {
             STOP_OPEN_HOURS => t.stops,
             "scrapped_value" => t.scrap,
             "reduced_orders" => t.reduced,
-            OPEN_LATE_LINES if self.choice == Some("lines_pct") => t.lines,
             _ => true,
         }
     }
@@ -440,6 +452,18 @@ impl Metric {
         }
         let key = h.unit_key;
         let (label, base) = match key {
+            "quantity_pct" if self.key == OPEN_LATE_LINES => (
+                "Percent of overdue quantity",
+                Some("Quantity due through each day"),
+            ),
+            "orders_pct" if self.key == OPEN_LATE_LINES => (
+                "Percent of overdue orders",
+                Some("Distinct orders due through each day"),
+            ),
+            "value_pct" if self.key == OPEN_LATE_LINES => (
+                "Percent of overdue value",
+                Some("Estimated value due through each day with a cost"),
+            ),
             "lines_pct" if self.key == OPEN_LATE_LINES => (
                 "Percent of overdue lines",
                 Some("All lines due through each day"),
@@ -458,6 +482,7 @@ impl Metric {
             ),
             "cost" => ("Cost", None),
             "lost_cost" => ("Lost cost", None),
+            "lines" if self.key == "shipped_goods" => ("Lines", None),
             "orders" => ("Orders", None),
             "value" => ("Value", None),
             "items" => ("Items", None),
@@ -501,6 +526,30 @@ impl Metric {
             }
             (_, "lost_cost") => {
                 "Actual production cost minus planned production cost at the saved hourly rates."
+            }
+            ("shipped_goods", "lines") => {
+                "Distinct lines with a shipment in the selected period, including sales due before it."
+            }
+            ("shipped_goods", "quantity") => {
+                "Units shipped on the selected days, including sales due before them."
+            }
+            (OPEN_LATE_LINES, "orders_pct") => {
+                "Orders with an open due release as a percent of all orders due through each day."
+            }
+            (OPEN_LATE_LINES, "quantity_pct") => {
+                "Open due units as a percent of all units due through each day."
+            }
+            (OPEN_LATE_LINES, "value_pct") => {
+                "Estimated open value as a percent of all value due through each day. Both amounts exclude releases without a cost."
+            }
+            (OPEN_LATE_LINES, "quantity") => {
+                "Units of due releases still open at day end, averaged by elapsed time."
+            }
+            (OPEN_LATE_LINES, "orders") => {
+                "Distinct orders with an open due release at day end, averaged by elapsed time."
+            }
+            (OPEN_LATE_LINES, "value") => {
+                "Estimated value of due releases still open at day end, averaged by elapsed time."
             }
             (_, "orders_pct") => {
                 "Sales orders with at least one matching line as a percent of the orders due in the same group, with an order counted once in each group where it has a line."
@@ -578,6 +627,13 @@ impl Metric {
             percent: h.percent,
             aggregation: h.aggregation,
             numerator: match key {
+                "quantity_pct" if self.key == OPEN_LATE_LINES => "Open due quantity at day end",
+                "orders_pct" if self.key == OPEN_LATE_LINES => {
+                    "Orders with an open due release at day end"
+                }
+                "value_pct" if self.key == OPEN_LATE_LINES => {
+                    "Estimated value of open due releases at day end"
+                }
                 "quantity_pct" => "Quantity of matching lines",
                 "orders_pct" => "Distinct orders with matching lines",
                 "value_pct" => "Estimated value of matching lines",

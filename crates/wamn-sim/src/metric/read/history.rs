@@ -64,7 +64,7 @@ fn key(q: &Query, m: &Metric, mut group: Group) -> Group {
             Dimension::Policy => q.base.is_some_and(|b| b.policy.is_some()),
             Dimension::Condition => q.base.is_some_and(|b| b.condition.is_some()),
             Dimension::Trial | Dimension::LateClass => {
-                m.stock() || m.choice == Some("quantity_pct")
+                m.stock() || m.choice == Some("quantity_pct") && !m.release_metric()
             }
             Dimension::Day | Dimension::Week | Dimension::Month => m.stock(),
             _ => false,
@@ -304,7 +304,16 @@ pub(super) async fn read(
         }
         let mut invalid = BTreeMap::new();
         for &case in cases {
-            if *place == Place::Lines {
+            if *place == Place::Releases {
+                let rows = releases::rows(db, run.id, case, &q.filters).await?;
+                for &m in &quantities {
+                    releases::population(plan, case, &rows, &trials, m, |group, row| {
+                        if let Err(e) = h.include(q, m, group, row.item_id, row.site_location_id) {
+                            invalid.insert(m.key, e);
+                        }
+                    })?;
+                }
+            } else if *place == Place::Lines {
                 let rows = line_rows(db, run.id, case, &q.filters).await?;
                 for row in rows {
                     let group = row.group(plan, case);
