@@ -246,6 +246,7 @@ The repository separates planning, database access, and migrations.
   A missing key means that the recording is unavailable. Only a complete recording can give zero for an absent row.
   Give each recording its own `Budget` in `sim-core/src/recording.rs`. Divide case limits once before starting workers.
   Pass case rows through `recorded_cases`. Save them with the case and warn once per missing recording with the number of affected cases.
+  Check stock units only for selected days. Use the same group for the days of supply calculation and its `coverage_basis`.
   The new rows cascade through `sim_case`. Shared rows belong to case (1, 1). Keep the original result rows unchanged.
 
 ### Scheduling milestone 3

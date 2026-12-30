@@ -1177,6 +1177,9 @@ Choose `quantity`, `value`, `stock_pct` or `days_of_supply`. For example, use `m
 The other types are `finished` and `purchased`. The filter `base_unit` takes a saved unit ID.
 Days of supply divides average stock by daily demand from all pools. Zero demand gives null.
 When a group mixes base units, both amounts use estimated costs.
+Each row gives `coverage_basis` by measure. It is `quantity` for one base unit and `value` for mixed units.
+Only an answer that uses value throughout has the label Days of supply at estimated cost.
+For stock totals, add the unit seconds before dividing by elapsed seconds.
 
 For a quantity, all items in a group must have the same saved base unit ID. This includes sales lines and both sides of a quantity share.
 A distribution uses one unit across its axis. Different IDs give `mixed_units`. Missing IDs across items give `unknown_base_unit`.

@@ -3885,6 +3885,17 @@
                   "required": [],
                   "type": "object"
                 },
+                "coverage_basis": {
+                  "additionalProperties": {
+                    "enum": [
+                      "quantity",
+                      "value"
+                    ],
+                    "type": "string"
+                  },
+                  "description": "Basis of days of supply by measure. Value uses estimated costs on both sides.",
+                  "type": "object"
+                },
                 "difference": {
                   "additionalProperties": false,
                   "description": "The shown values minus those of the base. If better is lower, a value below zero is good. count is the number of trials with a difference, and only with by_trial. Only with a base. Null if the base has no results.",

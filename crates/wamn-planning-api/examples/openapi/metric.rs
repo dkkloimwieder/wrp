@@ -288,6 +288,7 @@ fn schemas(schemas: &mut Value) {
             "rows":array(object(json!({
                 "by":by,
                 "base_unit":reference("SimulationBaseUnit"),
+                "coverage_basis":{"type":"object","description":"Basis of days of supply by measure. Value uses estimated costs on both sides.","additionalProperties":{"type":"string","enum":["quantity","value"]}},
                 "base_units":{"type":"object","additionalProperties":reference("SimulationBaseUnit")},
                 "values":values.clone(),
                 "base":part("The same values of the base."),
