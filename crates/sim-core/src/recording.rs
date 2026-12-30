@@ -27,6 +27,20 @@ impl Budget {
     }
 }
 
+/// Each case starts with the same independent allowances.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Allowances {
+    shared_stops: Budget,
+}
+
+impl Allowances {
+    pub(crate) fn new(slots: usize) -> Self {
+        Self {
+            shared_stops: Budget::new(1_000_000, 128 << 20, slots),
+        }
+    }
+}
+
 /// Optional rows of a finished case. None means that the recording was omitted.
 #[derive(Debug, Default)]
 pub struct Recordings {
@@ -35,8 +49,8 @@ pub struct Recordings {
     pub shared_stops: Option<Vec<(usize, NaiveDate, Vec<i64>)>>,
 }
 impl Recordings {
-    pub(crate) fn record(&mut self, checks: &CheckSums, slots: usize) {
-        self.shared_stops = shared_stops(checks, Budget::new(1_000_000, 128 << 20, slots));
+    pub(crate) fn record(&mut self, checks: &CheckSums, allowances: Allowances) {
+        self.shared_stops = shared_stops(checks, allowances.shared_stops);
     }
 }
 

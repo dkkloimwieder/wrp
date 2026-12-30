@@ -19,7 +19,7 @@ pub(crate) const SHARED: &str =
 pub(crate) const LIMIT: usize = 1_000_000;
 
 pub(crate) fn warning(text: &str, cases: usize) -> String {
-    format!("{text} The recording limit was exceeded for {cases} cases.")
+    format!("{text} The recording was incomplete for {cases} cases.")
 }
 
 type Item = (
@@ -100,11 +100,13 @@ pub(crate) async fn read(
                 break;
             }
             let ids: Vec<_> = batch.iter().map(|((id, _), _)| *id).collect();
-            let units:Vec<(Uuid,String,Option<String>)>=sqlx::query_as(
+            let units: Vec<(Uuid,String,Option<String>)> = sqlx::query_as(
                 "SELECT u.id,u.code,u.symbol FROM unnest($1::uuid[]) WITH ORDINALITY x(id,n)
                  JOIN item i ON i.id=x.id JOIN unit_of_measure u ON u.uom_type_id=i.uom_type_id AND u.base
                  WHERE octet_length(u.code)+coalesce(octet_length(u.symbol),0)<=192 ORDER BY x.n")
-                .bind(ids).fetch_all(&mut *db).await?;
+                .bind(ids)
+                .fetch_all(&mut *db)
+                .await?;
             if units.len() != batch.len() {
                 break;
             }
@@ -165,8 +167,22 @@ impl Facts {
             .await?;
         // Bounded binary batches. A label pair has at most 192 bytes.
         for batch in self.items.as_deref().unwrap_or_default().chunks(1000) {
-            QueryBuilder::new("INSERT INTO sim_item_fact(sim_run_id,item_id,site_location_id,item_type,base_unit_id,base_unit_code,base_unit_symbol) ")
-            .push_values(batch,|mut b,(i,s,t,u,c,l)|{b.push_bind(id).push_bind(i).push_bind(s).push_bind(t).push_bind(u).push_bind(c).push_bind(l);}).build().execute(&mut *db).await?;
+            QueryBuilder::new(
+                "INSERT INTO sim_item_fact(sim_run_id,item_id,site_location_id,item_type,
+                    base_unit_id,base_unit_code,base_unit_symbol) ",
+            )
+            .push_values(batch, |mut b, (i, s, t, u, c, l)| {
+                b.push_bind(id)
+                    .push_bind(i)
+                    .push_bind(s)
+                    .push_bind(t)
+                    .push_bind(u)
+                    .push_bind(c)
+                    .push_bind(l);
+            })
+            .build()
+            .execute(&mut *db)
+            .await?;
         }
         for batch in self.rates.as_deref().unwrap_or_default().chunks(1000) {
             QueryBuilder::new(
@@ -180,8 +196,15 @@ impl Facts {
             .await?;
         }
         for batch in self.demand.as_deref().unwrap_or_default().chunks(1000) {
-            QueryBuilder::new("INSERT INTO sim_item_demand(sim_run_id,condition_number,item_id,site_location_id,demand_qty) ")
-            .push_values(batch,|mut b,(n,i,s,q)|{b.push_bind(id).push_bind(n).push_bind(i).push_bind(s).push_bind(q);}).build().execute(&mut *db).await?;
+            QueryBuilder::new(
+                "INSERT INTO sim_item_demand(sim_run_id,condition_number,item_id,site_location_id,demand_qty) ",
+            )
+            .push_values(batch, |mut b, (n, i, s, q)| {
+                b.push_bind(id).push_bind(n).push_bind(i).push_bind(s).push_bind(q);
+            })
+            .build()
+            .execute(&mut *db)
+            .await?;
         }
         Ok(())
     }
@@ -196,17 +219,26 @@ impl Facts {
         if (p, c) == (1, 1) {
             self.shared(db, id).await?;
         }
+        if result.cases[0].outcome.is_err() {
+            return Ok(());
+        }
         let (p, c) = (i64::from(p), i64::from(c));
         let mut keys = Vec::new();
         if let Some(rows) = recorded.shared_stops {
-            for (center, week, seconds) in rows {
-                sqlx::query("INSERT INTO sim_shared_stop VALUES($1,$2,$3,$4::text::uuid,$5,$6)")
-                    .bind(id)
-                    .bind(p)
-                    .bind(c)
-                    .bind(&result.charts.centers[center].work_center_id.0)
-                    .bind(week)
-                    .bind(seconds)
+            let trials = rows.first().map_or(1, |r| r.2.len().max(1));
+            for batch in rows.chunks((100_000 / trials).clamp(1, 1000)) {
+                QueryBuilder::new("INSERT INTO sim_shared_stop ")
+                    .push_values(batch, |mut b, (center, week, seconds)| {
+                        let key = &result.charts.centers[*center].work_center_id.0;
+                        b.push_bind(id)
+                            .push_bind(p)
+                            .push_bind(c)
+                            .push_bind(key)
+                            .push_unseparated("::text::uuid")
+                            .push_bind(week)
+                            .push_bind(seconds);
+                    })
+                    .build()
                     .execute(&mut *db)
                     .await?;
             }

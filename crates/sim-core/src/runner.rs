@@ -213,11 +213,11 @@ fn execute(
         trials,
         cases: cases.collect(),
         charts: &charts,
-        concurrent: if collect_all {
+        allowances: crate::recording::Allowances::new(if collect_all {
             data.cases.len()
         } else {
             data.cases.len().min(threads.saturating_add(3))
-        },
+        }),
         send: &send,
         next: AtomicUsize::new(0),
         end: AtomicUsize::new(pairs),
@@ -361,7 +361,7 @@ impl CaseRun {
 struct Run<'a> {
     data: &'a StartData,
     charts: &'a ChartPlan,
-    concurrent: usize,
+    allowances: crate::recording::Allowances,
     send: &'a (dyn Fn(SimulationResult, crate::recording::Recordings) + Sync),
     trials: usize,
     next: AtomicUsize,
@@ -605,7 +605,7 @@ impl Run<'_> {
                 let mut charts = state.results.charts;
                 (charts.late_reasons, charts.late_lines) = state.results.late.rows(case);
                 let checks = state.results.checks;
-                facts.record(&checks, self.concurrent);
+                facts.record(&checks, self.allowances);
                 (charts.item_checks, charts.center_weeks) =
                     checks.rows(self.data, case, self.trials)?;
                 let inputs = self.data.inputs(start)?;

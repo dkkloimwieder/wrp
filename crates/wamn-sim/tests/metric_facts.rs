@@ -92,3 +92,53 @@ async fn cancel_removes_shared_and_case_recordings(pool: PgPool) -> TestResult {
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn extra_shifts_use_the_original_rate_after_edits(pool: PgPool) -> TestResult {
+    use wamn_sim::metric::{MetricRequest, read_metrics};
+    let f = Factory::new(&pool, "UTC").await?;
+    let mut r = settings(7, &["base", "longer"]);
+    r.policies[1].extra_hours = vec![sim_core::settings::ExtraHours {
+        site: "test-site".into(),
+        work_center: "test-press".into(),
+        hours: 2.into(),
+    }];
+    let started = start_run(&pool, r.into()).await?;
+    let id = started.run_id();
+    started.complete(|_| {}).await?;
+    sqlx::query("UPDATE work_center SET labor_rate=1,overhead_rate=1")
+        .execute(&pool)
+        .await?;
+    let expected:Vec<i64>=sqlx::query_scalar("SELECT (sum(s)*80/3600)::bigint FROM sim_center_daily CROSS JOIN LATERAL unnest(open_seconds) s GROUP BY policy_number ORDER BY policy_number").fetch_all(&pool).await?;
+    assert!(expected[1] > expected[0]);
+    let request = MetricRequest {
+        metrics: vec!["open_hours".into()],
+        units: vec!["cost".into()],
+        by: vec!["policy".into()],
+        limit: 10,
+        ..Default::default()
+    };
+    let answer = serde_json::to_value(read_metrics(&pool, id, &request).await?)?;
+    for (i, cost) in expected.iter().enumerate() {
+        assert_eq!(
+            answer["rows"][i]["values"]["open_hours"]["mean"],
+            cost.to_string()
+        );
+    }
+    let unused:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM sim_item_fact WHERE item_id=$1) AND NOT EXISTS(SELECT FROM sim_item_demand WHERE item_id=$1)").bind(f.slow).fetch_one(&pool).await?;
+    assert!(unused);
+    Ok(())
+}
+
+#[test]
+fn each_case_has_separate_value_and_memory_limits() {
+    use sim_core::recording::Budget;
+    // Four workers, two queued cases and one case in the writer.
+    let mut first = Budget::new(70, 700, 7);
+    let mut second = first;
+    assert_eq!(first.reserve(10, 101), None);
+    assert_eq!(first.reserve(11, 1), None);
+    assert_eq!(first.reserve(10, 100), Some(()));
+    assert_eq!(first.reserve(1, 1), None);
+    assert_eq!(second.reserve(10, 100), Some(()));
+}
