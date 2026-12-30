@@ -1129,7 +1129,10 @@ impl Metric {
             Source::Jobs(total, _) => (tables.sites, Some(total)),
             Source::Lines(total, _) => (tables.lines, total),
             Source::Items { .. } => (tables.items, None),
-            Source::Vendors(_) => (tables.vendors, None),
+            Source::Vendors(_) => (
+                tables.vendors || self.purchase_detail() && tables.purchase_days,
+                None,
+            ),
         };
         match (stored, total) {
             (true, _) => self.dimensions(),

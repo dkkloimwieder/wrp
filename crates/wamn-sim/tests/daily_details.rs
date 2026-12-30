@@ -270,3 +270,38 @@ async fn one_week_in_two_months(pool: PgPool) -> TestResult {
     values(&pool, id, "cause_material", "value", "trial").await?;
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn recorded_week_without_vendors(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?;
+    let mut r = settings(7, &["base"]);
+    r.trials = 1;
+    let run = wamn_sim::start_run(&pool, r.into()).await?;
+    let id = run.run_id();
+    run.complete(|_| {}).await?;
+    // Keep the complete recording key and model an empty purchase catalog.
+    sqlx::raw_sql(
+        "ALTER TABLE sim_purchase_day DISABLE TRIGGER USER;
+        DELETE FROM sim_purchase_day;
+        ALTER TABLE sim_purchase_day ENABLE TRIGGER USER;
+        ALTER TABLE sim_vendor_result DISABLE TRIGGER USER;
+        DELETE FROM sim_vendor_result;
+        ALTER TABLE sim_vendor_result ENABLE TRIGGER USER;",
+    )
+    .execute(&pool)
+    .await?;
+    for (key, unit, expected) in [
+        ("vendor_orders", "orders", json!("0")),
+        ("vendor_on_time_pct", "", Value::Null),
+        ("vendor_average_days_late", "highest_days", Value::Null),
+    ] {
+        let a = values(&pool, id, key, unit, "trial,day").await?;
+        assert_eq!(a["total"], 7);
+        for row in a["rows"].as_array().ok_or("rows")? {
+            assert_eq!(row["values"][key]["value"], expected);
+        }
+    }
+    let a = values(&pool, id, "vendor_orders", "orders", "vendor,day").await?;
+    assert_eq!(a["total"], 0);
+    Ok(())
+}

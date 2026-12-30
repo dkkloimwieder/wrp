@@ -2604,11 +2604,11 @@ fn add_purchase_days(
     rows: &[VendorRow],
 ) -> Result<(), Error> {
     let plan = Arc::clone(&table.plan);
-    let group = |vendor: Uuid, day: NaiveDate| {
+    let group = |vendor: u32, day: NaiveDate| {
         plan.group(|dimension| match dimension {
             Dimension::Policy => case.policy,
             Dimension::Condition => case.condition,
-            Dimension::Vendor => plan.record(dimension, vendor),
+            Dimension::Vendor => vendor,
             Dimension::Day => date_number(day),
             Dimension::Week => date_number(week(day)),
             Dimension::Month => date_number(month(day)),
@@ -2616,9 +2616,9 @@ fn add_purchase_days(
         })
     };
     let mut groups = BTreeMap::<Group, Vec<&VendorRow>>::new();
-    if let Some(&first) = vendors.first() {
+    if !vendors.is_empty() || !plan.query.filters.ids.contains_key(&Dimension::Vendor) {
         let dates = plan.calendar.days.keys().map(|&d| date_of(d));
-        let periods: BTreeMap<_, _> = dates.map(|d| (group(first, d), d)).collect();
+        let periods: BTreeMap<_, _> = dates.map(|d| (group(0, d), d)).collect();
         let n = if plan.query.by.contains(&Dimension::Vendor) {
             vendors.len()
         } else {
@@ -2639,16 +2639,23 @@ fn add_purchase_days(
             plan.trials.len(),
             4_000_000,
         )?;
-        for &vendor in &vendors[..n] {
-            for &day in periods.values() {
-                groups.entry(group(vendor, day)).or_default();
+        if plan.query.by.contains(&Dimension::Vendor) {
+            for &vendor in vendors {
+                let number = plan.record(Dimension::Vendor, vendor);
+                for &day in periods.values() {
+                    groups.entry(group(number, day)).or_default();
+                }
+            }
+        } else {
+            for period in periods.into_keys() {
+                groups.entry(period).or_default();
             }
         }
     }
     for row in rows {
         if let Some(day) = row.day {
             groups
-                .entry(group(row.vendor_id, day))
+                .entry(group(plan.record(Dimension::Vendor, row.vendor_id), day))
                 .or_default()
                 .push(row);
         }
