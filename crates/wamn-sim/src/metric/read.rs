@@ -621,7 +621,7 @@ async fn check_values(
     check_count(usize::try_from(count).unwrap_or(usize::MAX), factor, limit)
 }
 
-fn check_count(rows: usize, factor: usize, limit: usize) -> Result<(), Error> {
+pub(super) fn check_count(rows: usize, factor: usize, limit: usize) -> Result<(), Error> {
     let values = rows.saturating_mul(factor);
     if values > limit {
         return Err(too_many_rows(format!(
@@ -1799,6 +1799,17 @@ fn sale(
     }
 }
 
+fn check_expansion(q: &Query, groups: usize, trials: usize) -> Result<(), Error> {
+    // Each generated group holds one value for every selected trial,
+    // even when the trials do not appear as separate answer rows.
+    check_count(groups, trials, MAX_LINE_VALUES)?;
+    let mut size = groups;
+    if q.by.contains(&Dimension::Trial) {
+        size = size.saturating_mul(trials);
+    }
+    check_rows(q, size)
+}
+
 // A sales table has no row on a day without an event. Build the
 // selected periods once, including exact intersections of weeks and months.
 fn empty_periods(
@@ -1810,7 +1821,10 @@ fn empty_periods(
     let q = &plan.query;
     let dated = |d: &Dimension| d.value_type() == DimensionType::Date;
     let count_time = q.count_by.is_some_and(|dims| dims.iter().any(dated));
-    let calendar_only = q.by.iter().all(|d| TRIALS.contains(d) || dated(d));
+    let count_classes = q.count_by == Some(&[Dimension::LateClass][..]);
+    let calendar_only =
+        q.by.iter()
+            .all(|d| TRIALS.contains(d) || dated(d) || count_classes && *d == Dimension::LateClass);
     let monthly_page = q.count_by.is_none()
         && q.by.contains(&Dimension::Month)
         && !q.by.contains(&Dimension::Line);
@@ -1842,11 +1856,26 @@ fn empty_periods(
     let present: BTreeSet<_> = present.collect();
     let mut records = BTreeSet::new();
     if calendar_only {
-        records.insert(plan.group(|d| match d {
+        let key = plan.group(|d| match d {
             Dimension::Policy => case.policy,
             Dimension::Condition => case.condition,
             _ => 0,
-        }));
+        });
+        if let Some(i) = q.by.iter().position(|d| *d == Dimension::LateClass) {
+            for class in LateClass::ALL {
+                if q.filters
+                    .late_class
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&class))
+                {
+                    let mut member = key;
+                    member[i] = class_number(class);
+                    records.insert(member);
+                }
+            }
+        } else {
+            records.insert(key);
+        }
     } else {
         for mut key in present.iter().copied() {
             for (n, d) in key.iter_mut().zip(&q.by) {
@@ -1863,11 +1892,11 @@ fn empty_periods(
     } else {
         periods
     };
-    let mut size = records.len().saturating_mul(periods.len());
-    if q.by.contains(&Dimension::Trial) {
-        size = size.saturating_mul(plan.trials.len());
-    }
-    check_rows(q, size)?;
+    check_expansion(
+        q,
+        records.len().saturating_mul(periods.len()),
+        plan.trials.len(),
+    )?;
     if count_time && records.len() > super::MAX_GROUPS {
         return Err(too_many_rows(format!(
             "The answer has more than {} groups. Select fewer records.",
@@ -1896,6 +1925,9 @@ fn empty_periods(
 
 fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) -> Result<(), Error> {
     let plan = Arc::clone(&table.plan);
+    let monthly_sum = plan.query.count_by.is_none()
+        && plan.query.by.contains(&Dimension::Month)
+        && table.metrics.iter().any(|m| m.is_sum());
     let by_class = plan.query.by.contains(&Dimension::LateClass);
     let classes = plan.query.filters.late_class.as_ref();
     let last = plan.trials.last().map_or(0, |trial| trial + 1);
@@ -1947,7 +1979,7 @@ fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) -> Result<(), Erro
             continue;
         }
         let mut of_row = BTreeMap::<LateClass, Vec<(usize, u32, bool)>>::new();
-        if plan.query.keeps_empty {
+        if plan.query.keeps_empty || monthly_sum {
             // Without these zeros, the number of units depends on the results of other trials.
             let selected = |class: &LateClass| classes.is_none_or(|rows| rows.contains(class));
             let selected = LateClass::ALL.into_iter().filter(selected);
@@ -2017,7 +2049,7 @@ fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) -> Result<(), Erro
     for (group, tallies) in of_class {
         table.add(
             group,
-            |trial| tallies.contains_key(&trial),
+            |trial| monthly_sum || tallies.contains_key(&trial),
             |metric, trial| read(metric, tallies.get(&trial).unwrap_or(&none), group, trial),
         );
     }
@@ -3380,5 +3412,20 @@ fn record_member(record: Record) -> Member {
         label: record.label,
         name: record.name,
         details: record.details,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Dimension, Query, check_expansion};
+    #[test]
+    fn calendar_expansion_counts_each_trial() {
+        let q = Query {
+            by: vec![Dimension::Customer, Dimension::Day],
+            count_by: Some(&[Dimension::Day]),
+            ..Query::default()
+        };
+        assert!(check_expansion(&q, 500 * 365, 1000).is_err());
+        assert!(check_expansion(&q, 500 * 365, 1).is_ok());
     }
 }

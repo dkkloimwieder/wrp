@@ -884,7 +884,8 @@ impl Metric {
     /// Whether to omit incomplete periods when counting weeks or months.
     fn is_sum_over_days(&self) -> bool {
         match self.source {
-            Source::Jobs(..) | Source::Shipments | Source::Sales => self.is_sum(),
+            Source::Sales => self.aggregation() == "sum",
+            Source::Jobs(..) | Source::Shipments => self.is_sum(),
             Source::Lines(..) => self.is_sum(),
             Source::Centers(..) | Source::RunTimes(_) | Source::Weekly => {
                 self.unit == MetricUnit::Hours

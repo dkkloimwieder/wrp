@@ -147,7 +147,7 @@ pub struct DistributionRow {
     pub trials: usize,
     /// Mean number of units with a value in such a trial.
     pub units: Cell,
-    /// Number of weeks that are not complete, so their sums are left out.
+    /// Incomplete weeks omitted from sums. Distinct orders keep these weeks.
     pub left_out_weeks: usize,
     /// Incomplete calendar months omitted from a distribution of sums.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -349,14 +349,25 @@ fn check_request(
     let Some(metric) = metric.first().map(|place| registry[*place]) else {
         return Err(faults.0);
     };
-    let old_count = metric.legacy_counts().iter().any(|dims| {
+    // Missing and unknown keys still get the original choices. Only a
+    // supported new count opts into the extended list on its own.
+    let matches_count = |dims: &[Dimension]| {
         dims.len() == request.count_by.len()
             && dims
                 .iter()
                 .all(|d| request.count_by.iter().any(|key| key == d.key()))
-    });
+    };
+    let new_count = !metric
+        .legacy_counts()
+        .iter()
+        .any(|dims| matches_count(dims))
+        && super::units::default_unit(metric)
+            .count_by()
+            .into_iter()
+            .any(matches_count);
     let extended = request.unit.is_some()
-        || !old_count
+        || new_count
+        || request.count_by.iter().any(|d| d == "month")
         || request.by.len() + request.count_by.len() > super::LEGACY_DIMENSIONS
         || request.by.iter().any(|key| key == "month")
         || request.filters.month != super::DateFilter::default()
@@ -459,7 +470,11 @@ fn check_unit(
     tables: Recorded,
     faults: &mut Faults,
 ) -> Option<&'static [Dimension]> {
-    let units = metric.count_by();
+    let units = if metric.choice.is_some() {
+        metric.count_by()
+    } else {
+        metric.legacy_counts().to_vec()
+    };
     let names = |units: &[&[Dimension]]| -> Vec<String> {
         units.iter().map(|unit| unit_key(unit)).collect()
     };
@@ -1263,7 +1278,17 @@ async fn answer(
                     }
                 }
                 if groups.len() > MAX_GROUPS {
-                    return (pool, groups);
+                    return Ok::<_, Error>((pool, groups));
+                }
+                // Automatic limits keep earlier cases, including hidden ones.
+                if metric.choice.is_some()
+                    && metric.is_sum()
+                    && metric.dimensions().contains(&Dimension::Line)
+                {
+                    let total = pool
+                        .len()
+                        .saturating_add(units.len().saturating_mul(trials));
+                    super::read::check_count(total, 1, sim_core::charts::MAX_LINE_VALUES)?;
                 }
                 for unit in units {
                     let trials_of_unit = 0..unit.weight.map_or(0, |_| trials);
@@ -1279,9 +1304,9 @@ async fn answer(
                         }
                     }));
                 }
-                (pool, groups)
+                Ok((pool, groups))
             })
-            .await?;
+            .await??;
             check_group_count(groups.len())?;
         }
         Classes::Limits(blocking(move || ClassLimits::choose(pool, rule)).await?)
