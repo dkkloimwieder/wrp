@@ -101,3 +101,4 @@ These changes supersede the earlier sales results above.
 | `vary_conditions_counts_single_changes_and_pairs` | 2 × 25 plus the base gives 51 | 2 × 500 plus the base gives 1001 | At most 1000 cases |
 | `a_wrong_type_never_hides_the_number_of_policies` | 51 wrong names, 52 faults | 1001 wrong names, 1002 faults | Count fault at index 1001 |
 | `a_very_long_list_of_policies_gives_a_short_answer` | 20000 policies, 52 faults | 20000 policies, 1002 faults | Last missing name at index 1000 and count fault at 1001 |
+| `all_tables_and_values` | 139 tables after 0038 | 134 tables | General reads exclude the five new simulation result tables. |
