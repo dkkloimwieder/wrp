@@ -42,7 +42,8 @@ pub(super) struct History {
     pub units: BTreeMap<Uuid, BaseUnit>,
     pub rates: BTreeMap<Uuid, Decimal>,
     pub days: Decimal,
-    pub valued_coverage: BTreeSet<&'static str>,
+    pub valued_coverage: BTreeMap<&'static str, BTreeSet<Group>>,
+    pub quantity_coverage: BTreeSet<&'static str>,
     // The first item and its base unit. Old runs can still show one item.
     groups: BTreeMap<(&'static str, Group), (Uuid, Option<Uuid>)>,
 }
@@ -76,6 +77,21 @@ fn key(q: &Query, m: &Metric, mut group: Group) -> Group {
 }
 
 impl History {
+    // Every selected day and trial uses the same item and site population.
+    pub(super) fn at_cost(&self, query: &Query, metric: &Metric, mut group: Group) -> bool {
+        for (dimension, number) in query.by.iter().zip(&mut group) {
+            if matches!(
+                dimension,
+                Dimension::Day | Dimension::Week | Dimension::Month | Dimension::Trial
+            ) {
+                *number = 0;
+            }
+        }
+        self.valued_coverage
+            .get(metric.key)
+            .is_some_and(|groups| groups.contains(&group))
+    }
+
     pub(super) fn labels(
         &self,
         q: &Query,
@@ -279,6 +295,13 @@ pub(super) async fn read(
         if quantities.is_empty() && coverage.is_empty() {
             continue;
         }
+        if *place == Place::Items
+            && Cut::read(db, run.id, ITEM_DAYS, &q.filters)
+                .await?
+                .is_none()
+        {
+            continue;
+        }
         let mut invalid = BTreeMap::new();
         for &case in cases {
             if *place == Place::Lines {
@@ -366,7 +389,7 @@ pub(super) async fn read(
                             .insert((m.key, group), unit)
                             .is_some_and(|u| u != unit)
                         {
-                            h.valued_coverage.insert(m.key);
+                            h.valued_coverage.entry(m.key).or_default().insert(group);
                         }
                     }
                     for &m in &quantities {
@@ -378,6 +401,15 @@ pub(super) async fn read(
                         if let Err(e) = h.include(q, m, group, item, site) {
                             invalid.insert(m.key, e);
                         }
+                    }
+                }
+                for (metric, group) in first_unit.into_keys() {
+                    if !h
+                        .valued_coverage
+                        .get(metric)
+                        .is_some_and(|groups| groups.contains(&group))
+                    {
+                        h.quantity_coverage.insert(metric);
                     }
                 }
             }
@@ -399,7 +431,7 @@ pub(super) async fn read(
                     text.into(),
                     Some(
                         units::options(m)
-                            .filter(|m| !m.quantity())
+                            .filter(|m| !m.quantity() && !m.recorded(tables).is_empty())
                             .filter_map(|m| m.choice)
                             .collect(),
                     ),

@@ -178,6 +178,9 @@ pub struct MetricRow {
     /// Historical units by metric when quantities differ.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub base_units: BTreeMap<&'static str, BaseUnit>,
+    /// Days of supply uses quantity or estimated value for each named metric.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub coverage_basis: BTreeMap<&'static str, &'static str>,
     /// The value of each dimension.
     pub by: BTreeMap<&'static str, KeyValue>,
     /// The values of each metric by their names.
@@ -2229,17 +2232,10 @@ fn add_stock(table: &mut Table, case: Case, rows: &[StockRow], base: Option<Stoc
                     .and_then(|a| percent(a, (*totals.get(&(base_group(group), trial))?)?));
                 return value.map(round_stored).into();
             }
-            if metric.choice.is_some()
-                && (metric.choice == Some("days_of_supply")
-                    || !matches!(metric.key, "item_stock_quantity" | "item_stock_value"))
-            {
+            if metric.choice.is_some() {
                 let coverage = metric.choice == Some("days_of_supply");
                 let valued = if coverage {
-                    let mut units = places
-                        .iter()
-                        .map(|(r, _)| plan.history.items[&(r.item_id, r.site_location_id)].1);
-                    let first = units.next();
-                    units.any(|u| Some(u) != first)
+                    plan.history.at_cost(&plan.query, metric, group)
                 } else {
                     !metric.quantity()
                 };
@@ -3221,7 +3217,17 @@ async fn page(
         let cells = &sorted.cells[row * sorted.stride..][..sorted.stride];
         let part = |part: Part| metric_values(query, &names, cells, part);
         let (base_unit, base_units) = plan.history.labels(query, group);
+        let coverage_basis = query
+            .metrics
+            .iter()
+            .filter(|m| m.choice == Some("days_of_supply"))
+            .map(|m| {
+                let valued = plan.history.at_cost(query, m, group);
+                (m.key, if valued { "value" } else { "quantity" })
+            })
+            .collect();
         MetricRow {
+            coverage_basis,
             base_unit,
             base_units,
             by: by
@@ -3426,7 +3432,9 @@ pub(super) async fn describe(
     let metrics = query.metrics.iter().map(|metric| AnswerMetric {
         measurement: metric.header(),
         key: metric.key,
-        label: if plan.history.valued_coverage.contains(metric.key) {
+        label: if plan.history.valued_coverage.contains_key(metric.key)
+            && !plan.history.quantity_coverage.contains(metric.key)
+        {
             "Days of supply at estimated cost"
         } else if metric.choice == Some("days_of_supply") {
             "Days of supply"

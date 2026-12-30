@@ -217,3 +217,101 @@ async fn opening_stops_and_missing_case(pool: PgPool) -> TestResult {
     assert_eq!(metric["units"][2]["unavailable_cases"][0]["policy"], 2);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn stock_rounds_after_adding_unit_seconds(pool: PgPool) -> TestResult {
+    let c = snapshot(&pool).await?;
+    sqlx::raw_sql(
+        "ALTER TABLE sim_item_daily DISABLE TRIGGER USER;
+        DELETE FROM sim_item_daily WHERE ctid=(SELECT ctid FROM sim_item_daily LIMIT 1);
+        UPDATE sim_item_daily SET seconds=array_fill(86400,ARRAY[8]),
+          unit_seconds=array_fill(0.072::numeric,ARRAY[40]);
+        ALTER TABLE sim_item_daily ENABLE TRIGGER USER",
+    )
+    .execute(&pool)
+    .await?;
+    // Three contributions of 0.072 / 86400 give exactly 0.0000025.
+    let r=get(&pool,&format!("/api/simulation/{}/metric?metric=item_stock_quantity,stock_value&unit=quantity,quantity&by=policy&policy=1",c.run),200).await?;
+    for key in ["item_stock_quantity", "stock_value"] {
+        assert_eq!(r["rows"][0]["values"][key]["mean"], "0.000003");
+    }
+    Ok(())
+}
+
+async fn different_units_at_one_site(pool: &PgPool) -> TestResult<chart_run::ChartRun> {
+    let c = snapshot(pool).await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE sim_item_fact DISABLE TRIGGER USER;
+        UPDATE sim_item_fact SET base_unit_id=uuidv7(),base_unit_code='KG',base_unit_symbol='kg'
+        WHERE item_type='purchased' AND site_location_id='{}';
+        ALTER TABLE sim_item_fact ENABLE TRIGGER USER",
+        c.sites[0]
+    )))
+    .execute(pool)
+    .await?;
+    Ok(c)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn empty_month_has_no_quantity_population(pool: PgPool) -> TestResult {
+    let c = different_units_at_one_site(&pool).await?;
+    let r = get(
+        &pool,
+        &format!(
+            "/api/simulation/{}/metric?metric=stock_value&unit=quantity&by=policy&month=2030-02-01",
+            c.run
+        ),
+        200,
+    )
+    .await?;
+    assert_eq!(r["total"], 0);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn coverage_identifies_the_basis_at_each_site(pool: PgPool) -> TestResult {
+    let c = different_units_at_one_site(&pool).await?;
+    let r=get(&pool,&format!("/api/simulation/{}/metric?metric=stock_value&unit=days_of_supply&by=policy,site&policy=1",c.run),200).await?;
+    assert_eq!(r["metrics"][0]["label"], "Days of supply");
+    assert_eq!(r["total"], 2);
+    for row in r["rows"].as_array().ok_or("rows")? {
+        let mixed = row["by"]["site"] == c.sites[0].to_string();
+        // One gear per day. Stock is five units or sixteen at cost.
+        assert_eq!(
+            row["values"]["stock_value"]["mean"],
+            if mixed { "8" } else { "5" }
+        );
+        assert_eq!(
+            row["coverage_basis"]["stock_value"],
+            if mixed { "value" } else { "quantity" }
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn alternatives_require_recorded_facts(pool: PgPool) -> TestResult {
+    let c = snapshot(&pool).await?;
+    sqlx::raw_sql(
+        "ALTER TABLE sim_run DISABLE TRIGGER USER;
+        UPDATE sim_run SET recorded_metric_facts=NULL;
+        ALTER TABLE sim_run ENABLE TRIGGER USER",
+    )
+    .execute(&pool)
+    .await?;
+    let e = get(
+        &pool,
+        &format!(
+            "/api/simulation/{}/metric?metric=stock_value&unit=quantity&by=policy&policy=1",
+            c.run
+        ),
+        422,
+    )
+    .await?;
+    assert_eq!(e["errors"][0]["code"], "unknown_base_unit");
+    assert_eq!(
+        e["errors"][0]["allowed"],
+        serde_json::json!(["value", "stock_pct"])
+    );
+    Ok(())
+}
