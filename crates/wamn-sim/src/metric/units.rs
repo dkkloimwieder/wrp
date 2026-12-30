@@ -248,6 +248,12 @@ impl Metric {
 
 impl MetricRequest {
     pub(super) fn new_combination(&self) -> bool {
+        if self.by.len() > LEGACY_DIMENSIONS
+            || self.by.iter().any(|d| d == "month")
+            || self.filters.month != DateFilter::default()
+        {
+            return true;
+        }
         if self.metrics.iter().any(|m| m == STOP_OPEN_HOURS)
             && (self.by.iter().any(|d| d == "week") || self.filters.week != DateFilter::default())
         {
@@ -348,7 +354,7 @@ impl Metric {
         let Some(h) = self.header() else {
             unreachable!("A listed unit has a display header")
         };
-        let unavailable_dimensions = self
+        let mut unavailable_dimensions: BTreeMap<_, _> = self
             .dimensions()
             .iter()
             .filter_map(|d| {
@@ -356,6 +362,12 @@ impl Metric {
                 (!options.dimensions.contains(&d.key())).then(|| (d.key(), reason.clone()))
             })
             .collect();
+        if options.available.is_some()
+            && options.dimensions.contains(&"week")
+            && !options.dimensions.contains(&"day")
+        {
+            unavailable_dimensions.insert("month", WEEKS_ONLY.to_owned());
+        }
         let key = h.unit_key;
         let (label, base) = match key {
             "lines_pct" if self.key == OPEN_LATE_LINES => (

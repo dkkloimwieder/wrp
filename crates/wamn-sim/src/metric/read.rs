@@ -3,7 +3,7 @@
 //! Each source gives one table of groups. A group has one value for each
 //! trial, and only its statistics stay in memory. The rows of one policy are
 //! read and calculated before the next ones. Every record has a number in the
-//! order of its label, so a group is three small numbers.
+//! order of its label, so a group is up to seven small numbers.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
@@ -111,7 +111,7 @@ pub struct AnswerMetric {
     pub unit: MetricUnit,
     /// The better direction, or null if it depends on the view.
     pub better: Option<Better>,
-    /// The meaning of day and week, or null without these dimensions.
+    /// The date used for calendar groups, or null for an undated measure.
     pub date_basis: Option<DateBasis>,
     /// The unit of the difference to the base, or null without a base.
     pub difference_unit: Option<MetricUnit>,
@@ -156,6 +156,9 @@ pub struct AnswerDimension {
 /// One value of a dimension.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Member {
+    /// Whether a date filter or the run leaves out days of this period.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial: Option<bool>,
     /// The value in the rows.
     pub value: KeyValue,
     /// The number or the name of the record. A deleted record has its ID.
@@ -198,7 +201,7 @@ pub struct RowComparison {
 pub enum KeyValue {
     /// The number of a policy or a trial.
     Number(u32),
-    /// A day, or the Monday of a week.
+    /// A day, the Monday of a week or the first day of a month.
     Date(NaiveDate),
     /// The ID of a record.
     #[serde(serialize_with = "id_text")]
@@ -267,6 +270,7 @@ impl Records {
 #[derive(Debug, Clone)]
 pub(super) struct Plan {
     pub(super) query: Query,
+    pub(super) calendar: super::distribution::Calendar,
     /// Positions of the selected trials.
     pub(super) trials: Vec<usize>,
     /// Number of all trials of a case.
@@ -281,6 +285,17 @@ pub(super) struct Plan {
     records: BTreeMap<Dimension, Records>,
 }
 
+pub(super) fn month(date: NaiveDate) -> NaiveDate {
+    date.with_day(1)
+        .unwrap_or_else(|| unreachable!("Every month has a first day"))
+}
+
+impl MetricFilters {
+    pub(super) fn includes(&self, day: NaiveDate) -> bool {
+        self.day.contains(day) && self.week.contains(week(day)) && self.month.contains(month(day))
+    }
+}
+
 pub(super) fn week(date: NaiveDate) -> NaiveDate {
     date.week(chrono::Weekday::Mon).first_day()
 }
@@ -290,7 +305,7 @@ pub(super) fn date_number(date: NaiveDate) -> u32 {
     u32::try_from(date.num_days_from_ce()).unwrap_or_default()
 }
 
-fn date_of(number: u32) -> NaiveDate {
+pub(super) fn date_of(number: u32) -> NaiveDate {
     i32::try_from(number)
         .ok()
         .and_then(NaiveDate::from_num_days_from_ce_opt)
@@ -317,7 +332,7 @@ impl Plan {
     pub(super) fn value(&self, dimension: Dimension, number: u32) -> KeyValue {
         match dimension {
             Dimension::Policy | Dimension::Condition | Dimension::Trial => KeyValue::Number(number),
-            Dimension::Day | Dimension::Week => KeyValue::Date(date_of(number)),
+            Dimension::Day | Dimension::Week | Dimension::Month => KeyValue::Date(date_of(number)),
             Dimension::LateClass => KeyValue::Class(late_class(number).key()),
             _ => {
                 let row = usize::try_from(number).unwrap_or(usize::MAX);
@@ -446,7 +461,9 @@ enum Place {
 fn place(metric: &Metric, tables: Recorded, used: &BTreeSet<Dimension>) -> Place {
     // Without another dimension, sim_result has the value.
     let detailed = used.iter().any(|row| !TRIALS.contains(row));
-    let dated = used.contains(&Dimension::Day) || used.contains(&Dimension::Week);
+    let dated = used.contains(&Dimension::Day)
+        || used.contains(&Dimension::Week)
+        || used.contains(&Dimension::Month);
     match metric.source {
         Source::Centers(..) if metric.key == super::STOP_OPEN_HOURS && dated => Place::CenterDays,
         Source::Items { .. }
@@ -676,6 +693,9 @@ async fn validate_quantities(
                     Dimension::Order => "sales_order_id",
                     Dimension::Line => "sales_order_line_id",
                     Dimension::Day if *place == Place::Lines => "need_date",
+                    Dimension::Month if *place == Place::Lines => {
+                        "date_trunc('month',need_date::timestamp)"
+                    }
                     Dimension::Week if *place == Place::Lines => "date_trunc('week',need_date)",
                     Dimension::Week if *place == Place::ItemWeeks => "week",
                     _ => continue,
@@ -766,6 +786,7 @@ pub(super) async fn prepare(
     // A failed case has no rows. It must not look like a case with zero lines.
     let (without, cases): (Vec<_>, Vec<_>) = cases.partition(|case| failed.contains_key(case));
     let mut plan = Plan {
+        calendar: super::distribution::Calendar::default(),
         query,
         trials,
         all_trials,
@@ -813,6 +834,7 @@ pub(super) async fn prepare(
         let mut all_dates = plan.clone();
         all_dates.query.filters.day = DateFilter::default();
         all_dates.query.filters.week = DateFilter::default();
+        all_dates.query.filters.month = DateFilter::default();
         check_values(db, run.id, &all_dates, &every, Place::Lines, retained).await?;
     }
     // A record of the base can be absent in all shown cases.
@@ -826,11 +848,24 @@ pub(super) async fn prepare(
     } else {
         known.as_slice()
     };
+    if used.iter().any(|d| d.value_type() == DimensionType::Date)
+        && (!matches!(retained, Retained::Page)
+            || plan.query.metrics.iter().any(|m| m.choice.is_some()))
+    {
+        plan.calendar = super::distribution::calendar(db, run.id, &plan.query.filters).await?;
+    }
     validate_quantities(db, run.id, &plan, &places, checked, retained).await?;
     for dimension in plan.query.by.clone() {
         if dimension.value_type() == DimensionType::Id {
             let filters = &plan.query.filters;
-            let ids = present_ids(db, run.id, filters, &places, dimension, &known).await?;
+            // Hidden cases need distinct keys for the automatic limits. Only
+            // the selected cases and bases can supply labels for the answer.
+            let cases = if plan.query.metrics.iter().any(|m| m.choice.is_some()) {
+                checked
+            } else {
+                &known
+            };
+            let ids = present_ids(db, run.id, filters, &places, dimension, cases).await?;
             let rows = read_records(db, run.id, [&plan.cases, &bases], dimension, ids).await?;
             plan.records.insert(dimension, Records::new(rows));
         }
@@ -1039,7 +1074,11 @@ async fn load(
         }
         Place::Lines => {
             let rows = line_rows(db, run, case, filters).await?;
-            calculate(table, case, rows, add_lines).await
+            blocking(move || {
+                add_lines(&mut table, case, &rows)?;
+                Ok(table)
+            })
+            .await?
         }
         Place::CenterDays => {
             let selected = filters.ids.contains_key(&Dimension::WorkCenter);
@@ -1445,7 +1484,7 @@ fn by_days<'a, R>(
         let mut of_row = BTreeMap::<Group, Vec<usize>>::new();
         for (index, day) in days(row).iter().copied().enumerate() {
             let monday = week(day);
-            if !filters.day.contains(day) || !filters.week.contains(monday) {
+            if !filters.includes(day) {
                 continue;
             }
             let group = plan.group(|dimension| match dimension {
@@ -1453,6 +1492,7 @@ fn by_days<'a, R>(
                 Dimension::Condition => case.condition,
                 Dimension::Day => date_number(day),
                 Dimension::Week => date_number(monday),
+                Dimension::Month => date_number(month(day)),
                 other => number(row, other),
             });
             of_row.entry(group).or_default().push(index);
@@ -1516,6 +1556,7 @@ fn add_days(table: &mut Table, case: Case, rows: &[DayRow]) {
             Dimension::Condition => case.condition,
             Dimension::Day => date_number(row.day),
             Dimension::Week => date_number(week(row.day)),
+            Dimension::Month => date_number(month(row.day)),
             _ => 0,
         });
         groups.entry(group).or_default().push(row);
@@ -1603,6 +1644,7 @@ fn add_sites(table: &mut Table, case: Case, rows: &[SiteRow]) {
             Dimension::Condition => case.condition,
             Dimension::Day => date_number(row.day),
             Dimension::Week => date_number(week(row.day)),
+            Dimension::Month => date_number(month(row.day)),
             Dimension::Site => table.plan.record(dimension, row.site_location_id),
             _ => 0,
         });
@@ -1757,7 +1799,102 @@ fn sale(
     }
 }
 
-fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) {
+// A sales table has no row on a day without an event. Build the
+// selected periods once, including exact intersections of weeks and months.
+fn empty_periods(
+    table: &mut Table,
+    case: Case,
+    present: impl Iterator<Item = Group>,
+) -> Result<(), Error> {
+    let plan = Arc::clone(&table.plan);
+    let q = &plan.query;
+    let dated = |d: &Dimension| d.value_type() == DimensionType::Date;
+    let count_time = q.count_by.is_some_and(|dims| dims.iter().any(dated));
+    let calendar_only = q.by.iter().all(|d| TRIALS.contains(d) || dated(d));
+    let monthly_page = q.count_by.is_none()
+        && q.by.contains(&Dimension::Month)
+        && !q.by.contains(&Dimension::Line);
+    let needs_zeros = count_time
+        || monthly_page
+        || calendar_only && (q.count_by.is_some() || !q.by.iter().any(dated));
+    if !needs_zeros
+        || !table
+            .metrics
+            .iter()
+            .any(|m| m.choice.is_some() && m.is_sum())
+    {
+        return Ok(());
+    }
+    let periods: BTreeSet<_> = plan
+        .calendar
+        .days
+        .keys()
+        .map(|&n| {
+            let day = date_of(n);
+            plan.group(|d| match d {
+                Dimension::Day => n,
+                Dimension::Week => date_number(week(day)),
+                Dimension::Month => date_number(month(day)),
+                _ => 0,
+            })
+        })
+        .collect();
+    let present: BTreeSet<_> = present.collect();
+    let mut records = BTreeSet::new();
+    if calendar_only {
+        records.insert(plan.group(|d| match d {
+            Dimension::Policy => case.policy,
+            Dimension::Condition => case.condition,
+            _ => 0,
+        }));
+    } else {
+        for mut key in present.iter().copied() {
+            for (n, d) in key.iter_mut().zip(&q.by) {
+                if dated(d) {
+                    *n = 0;
+                }
+            }
+            records.insert(key);
+        }
+    }
+    let no_date = !q.by.iter().any(dated);
+    let periods = if no_date {
+        BTreeSet::from([Group::default()])
+    } else {
+        periods
+    };
+    let mut size = records.len().saturating_mul(periods.len());
+    if q.by.contains(&Dimension::Trial) {
+        size = size.saturating_mul(plan.trials.len());
+    }
+    check_rows(q, size)?;
+    if count_time && records.len() > super::MAX_GROUPS {
+        return Err(too_many_rows(format!(
+            "The answer has more than {} groups. Select fewer records.",
+            super::MAX_GROUPS
+        )));
+    }
+    for record in records {
+        for period in &periods {
+            let mut key = record;
+            for (i, d) in q.by.iter().enumerate() {
+                if dated(d) {
+                    key[i] = period[i];
+                }
+            }
+            if !present.contains(&key) {
+                table.add(
+                    key,
+                    |_| true,
+                    |m, _| m.is_sum().then_some(Decimal::ZERO).into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) -> Result<(), Error> {
     let plan = Arc::clone(&table.plan);
     let by_class = plan.query.by.contains(&Dimension::LateClass);
     let classes = plan.query.filters.late_class.as_ref();
@@ -1785,6 +1922,7 @@ fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) {
             Dimension::Condition => case.condition,
             Dimension::Day => date_number(row.need_date),
             Dimension::Week => date_number(week(row.need_date)),
+            Dimension::Month => date_number(month(row.need_date)),
             Dimension::Item => plan.record(dimension, row.item_id),
             Dimension::Site => plan.record(dimension, row.site_location_id),
             Dimension::Customer => plan.record(dimension, row.customer_id),
@@ -1867,6 +2005,7 @@ fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) {
             value => value.map(round_stored).into(),
         }
     };
+    empty_periods(table, case, groups.keys().chain(of_class.keys()).copied())?;
     for (group, tallies) in groups {
         table.add(
             group,
@@ -1882,6 +2021,7 @@ fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) {
             |metric, trial| read(metric, tallies.get(&trial).unwrap_or(&none), group, trial),
         );
     }
+    Ok(())
 }
 
 /// The stock of an item at a site.
@@ -2220,6 +2360,11 @@ fn select(
         // Monday is day 1 of the week.
         let week = format!("({date} - extract(isodow FROM {date})::integer + 1)");
         dates(&mut sql, &week, &filters.week);
+        dates(
+            &mut sql,
+            &format!("date_trunc('month',{date}::timestamp)::date"),
+            &filters.month,
+        );
     }
     for (dimension, column) in [
         (Dimension::Item, "item_id"),
@@ -2425,8 +2570,7 @@ impl Cut {
         };
         let size = |count: i32| usize::try_from(count).unwrap_or_default();
         let dates = first_day.iter_days().take(size(days)).enumerate();
-        let selected = dates
-            .filter(|(_, day)| filters.day.contains(*day) && filters.week.contains(week(*day)));
+        let selected = dates.filter(|(_, day)| filters.includes(*day));
         let (places, dates): (Vec<_>, Vec<_>) = selected.unzip();
         let ends = places.first().zip(places.last());
         Ok(ends.map(|(first, last)| Self {
@@ -2492,11 +2636,16 @@ async fn check_daily_rows(
     };
     let dates = if has(Dimension::Day) {
         cut.dates.len()
-    } else if has(Dimension::Week) {
+    } else if has(Dimension::Week) || has(Dimension::Month) {
         cut.dates
             .iter()
             .copied()
-            .map(week)
+            .map(|d| {
+                (
+                    has(Dimension::Week).then(|| week(d)),
+                    has(Dimension::Month).then(|| month(d)),
+                )
+            })
             .collect::<BTreeSet<_>>()
             .len()
     } else {
@@ -3046,11 +3195,20 @@ pub(super) async fn describe(
         let entry = place.and_then(|place| entries.get(place)).cloned();
         let (name, details) = entry.unzip();
         Member {
+            partial: None,
             value: KeyValue::Number(number),
             label: name.unwrap_or_else(|| number.to_string()),
             name: None,
             details,
         }
+    };
+    let extended = query.metrics.iter().any(|m| m.choice.is_some());
+    let period = |d, key| Member {
+        value: KeyValue::Date(date_of(key)),
+        label: date_of(key).to_string(),
+        name: None,
+        details: None,
+        partial: Some(plan.calendar.partial(d, key)),
     };
     let mut dimensions = Vec::with_capacity(by.len());
     for (place, dimension) in by.iter().enumerate() {
@@ -3061,7 +3219,10 @@ pub(super) async fn describe(
                 let members = numbers.into_iter();
                 Some(members.map(|number| numbered(*dimension, number)).collect())
             }
-            Dimension::Trial | Dimension::Day | Dimension::Week => None,
+            d if extended && d.value_type() == DimensionType::Date => {
+                Some(numbers.into_iter().map(|n| period(*d, n)).collect())
+            }
+            Dimension::Trial | Dimension::Day | Dimension::Week | Dimension::Month => None,
             // The axis of a chart needs every class.
             Dimension::LateClass => Some(LateClass::ALL.map(class_member).into()),
             _ => {
@@ -3093,7 +3254,20 @@ pub(super) async fn describe(
                 let members = numbers.iter().flatten();
                 Some(members.map(|number| numbered(dimension, *number)).collect())
             }
-            Dimension::Trial | Dimension::Day | Dimension::Week => None,
+            d if extended && d.value_type() == DimensionType::Date => {
+                let keys: BTreeSet<_> = plan
+                    .calendar
+                    .days
+                    .keys()
+                    .map(|&n| match d {
+                        Dimension::Week => date_number(week(date_of(n))),
+                        Dimension::Month => date_number(month(date_of(n))),
+                        _ => n,
+                    })
+                    .collect();
+                Some(keys.into_iter().map(|n| period(d, n)).collect())
+            }
+            Dimension::Trial | Dimension::Day | Dimension::Week | Dimension::Month => None,
             Dimension::LateClass => {
                 let classes = query.filters.late_class.iter().flatten();
                 Some(classes.copied().map(class_member).collect())
@@ -3191,6 +3365,7 @@ fn described(dimension: Dimension, members: Option<Vec<Member>>) -> AnswerDimens
 
 fn class_member(class: LateClass) -> Member {
     Member {
+        partial: None,
         value: KeyValue::Class(class.key()),
         label: class.label().to_owned(),
         name: None,
@@ -3200,6 +3375,7 @@ fn class_member(class: LateClass) -> Member {
 
 fn record_member(record: Record) -> Member {
     Member {
+        partial: None,
         value: KeyValue::Id(record.id),
         label: record.label,
         name: record.name,

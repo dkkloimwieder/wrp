@@ -21,10 +21,11 @@ pub use classes::{ClassLimits, DistributionClass, MAX_CLASSES, MIN_CLASSES};
 use super::compare::{Found, Side, Values, too_many_rows};
 use super::read::{
     AnswerBase, AnswerDimension, AnswerMetric, Cell, FailedCase, Group, KeyValue, LinesWithoutCost,
-    Plan, Sides, blocking, class_number, date_number, describe, lines_without_cost, prepare, week,
+    Plan, Sides, blocking, class_number, date_number, describe, lines_without_cost, month, prepare,
+    week,
 };
 use super::{
-    Better, DAYS_PAST_NEED, DateFilter, Dimension, Faults, LateClass, METRICS, Metric, MetricFault,
+    Better, DAYS_PAST_NEED, Dimension, Faults, LateClass, METRICS, Metric, MetricFault,
     MetricFaultCode, MetricFilters, MetricRequest, NOT_SHIPPED, OPEN_LATE_LINES, Query, Recorded,
     Sizes, check, conditions, keys, list, recorded,
 };
@@ -35,7 +36,7 @@ use classes::{LATE_CHANGES, Rule, fixed, late_change, late_classes};
 /// Most groups of an answer.
 pub const MAX_GROUPS: usize = 500;
 /// Most dimensions that separate the groups.
-pub const MAX_GROUP_DIMENSIONS: usize = 2;
+pub const MAX_GROUP_DIMENSIONS: usize = 6;
 /// Closed classes of a request without a number of classes.
 pub const DEFAULT_CLASSES: u32 = 12;
 /// The same if a trial is the counted unit.
@@ -148,6 +149,9 @@ pub struct DistributionRow {
     pub units: Cell,
     /// Number of weeks that are not complete, so their sums are left out.
     pub left_out_weeks: usize,
+    /// Incomplete calendar months omitted from a distribution of sums.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left_out_months: Option<usize>,
     /// Mean number of units that only one side has. Absent without differences.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub units_without_base: Option<Cell>,
@@ -229,7 +233,27 @@ pub struct Share {
 impl Metric {
     /// Returns the units that a distribution can count, each as a set of dimensions.
     #[must_use]
-    pub fn count_by(&self) -> &'static [&'static [Dimension]] {
+    pub fn count_by(&self) -> Vec<&'static [Dimension]> {
+        if !self.dimensions().contains(&Dimension::Trial) {
+            return Vec::new();
+        }
+        let mut counts: Vec<_> = self.dimensions().chunks(1).collect();
+        use Dimension::{Day, Month, Week, WorkCenter};
+        if self.dimensions().contains(&WorkCenter) {
+            for pair in [
+                &[WorkCenter, Day],
+                &[WorkCenter, Week],
+                &[WorkCenter, Month],
+            ] {
+                if self.dimensions().contains(&pair[1]) {
+                    counts.push(pair);
+                }
+            }
+        }
+        counts
+    }
+
+    pub(super) fn legacy_counts(&self) -> &'static [&'static [Dimension]] {
         use Dimension::{Day, Item, Line, Trial, Vendor, Week, WorkCenter};
         let dimensions = self.dimensions();
         match dimensions {
@@ -261,7 +285,12 @@ impl Metric {
     /// Returns the units that a run with these tables can count.
     pub(super) fn recorded_counts(&self, tables: Recorded) -> Vec<&'static [Dimension]> {
         let stored = self.recorded(tables);
-        let units = self.count_by().iter().copied();
+        let units = if self.choice.is_some() {
+            self.count_by()
+        } else {
+            self.legacy_counts().to_vec()
+        }
+        .into_iter();
         units
             .filter(|unit| unit.iter().all(|row| stored.contains(row)))
             .collect()
@@ -320,10 +349,19 @@ fn check_request(
     let Some(metric) = metric.first().map(|place| registry[*place]) else {
         return Err(faults.0);
     };
-    let weekly =
-        metric.key == super::STOP_OPEN_HOURS && request.count_by.iter().any(|d| d == "week");
-    let metric = if weekly || request.unit.is_some() || !METRICS.iter().any(|m| m.key == metric.key)
-    {
+    let old_count = metric.legacy_counts().iter().any(|dims| {
+        dims.len() == request.count_by.len()
+            && dims
+                .iter()
+                .all(|d| request.count_by.iter().any(|key| key == d.key()))
+    });
+    let extended = request.unit.is_some()
+        || !old_count
+        || request.by.len() + request.count_by.len() > super::LEGACY_DIMENSIONS
+        || request.by.iter().any(|key| key == "month")
+        || request.filters.month != super::DateFilter::default()
+        || !METRICS.iter().any(|m| m.key == metric.key);
+    let metric = if extended {
         super::units::select(
             metric,
             request.unit.as_deref().unwrap_or("default"),
@@ -344,7 +382,7 @@ fn check_request(
     let of_unit = unit.iter().filter(|row| **row != Dimension::Trial);
     let of_unit = of_unit.map(|row| row.key().to_owned());
     let inner = MetricRequest {
-        units: request.unit.iter().cloned().collect(),
+        units: metric.choice.map(str::to_owned).into_iter().collect(),
         metrics: vec![metric.key.to_owned()],
         by: request.by.iter().cloned().chain(of_unit).collect(),
         filters: request.filters.clone(),
@@ -389,6 +427,7 @@ fn check_request(
     let mut query = query;
     // An item with due lines is a unit, also without a line in the selected classes.
     query.keeps_empty = true;
+    query.count_by = Some(unit);
     if is_late {
         // The days alone do not say whether the line shipped.
         query
@@ -424,7 +463,17 @@ fn check_unit(
     let names = |units: &[&[Dimension]]| -> Vec<String> {
         units.iter().map(|unit| unit_key(unit)).collect()
     };
-    let possible = names(units);
+    if metric.weeks_only(tables) && request.count_by.iter().any(|d| d == "month") {
+        faults.add(
+            MetricFaultCode::NotRecorded,
+            "count_by",
+            Some(metric),
+            super::WEEKS_ONLY.into(),
+            None,
+        );
+        return None;
+    }
+    let possible = names(&units);
     let possible: Vec<_> = possible.iter().map(String::as_str).collect();
     if possible.is_empty() {
         let message = format!(
@@ -491,6 +540,28 @@ fn check_groups(request: &DistributionRequest, unit: &[Dimension], faults: &mut 
     if given(Dimension::Day.key()) && unit.contains(&Dimension::Week) {
         unsupported("A day is a part of a week, so no row by day can count weeks.".into());
     }
+    if (unit.contains(&Dimension::Month) && (given("day") || given("week")))
+        || (unit.contains(&Dimension::Week) && given("month"))
+    {
+        faults.add(
+            MetricFaultCode::IncompatibleDimensions,
+            "count_by",
+            None,
+            "A counted period must fit inside the period of its group.".into(),
+            None,
+        );
+    }
+    if (unit.contains(&Dimension::Policy) && request.base_policy.is_some())
+        || (unit.contains(&Dimension::Condition) && request.base_condition.is_some())
+    {
+        faults.add(
+            MetricFaultCode::IncompatibleDimensions,
+            "count_by",
+            None,
+            "A counted dimension cannot have a fixed base.".into(),
+            None,
+        );
+    }
     let most = if unit.len() > 1 {
         MAX_GROUP_DIMENSIONS - 1
     } else {
@@ -510,14 +581,33 @@ fn check_groups(request: &DistributionRequest, unit: &[Dimension], faults: &mut 
 ///
 /// A large run has no values by day. Then the days come from its settings.
 #[derive(Debug, Clone, Default)]
-struct Calendar {
+pub(super) struct Calendar {
     /// The counted seconds of each day.
-    days: BTreeMap<u32, u64>,
+    pub(super) days: BTreeMap<u32, u64>,
+    months: BTreeMap<u32, (u32, u64)>,
     /// The number of days and the seconds of each week.
     weeks: BTreeMap<u32, (u32, u64)>,
 }
 
-async fn calendar(
+impl Calendar {
+    pub(super) fn partial(&self, d: Dimension, key: u32) -> bool {
+        match d {
+            Dimension::Week => self.weeks.get(&key).is_none_or(|v| v.0 != 7),
+            Dimension::Month => {
+                let first = super::read::date_of(key);
+                let length = first
+                    .checked_add_months(chrono::Months::new(1))
+                    .map(|end| (end - first).num_days());
+                self.months
+                    .get(&key)
+                    .is_none_or(|v| Some(i64::from(v.0)) != length)
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(super) async fn calendar(
     db: &mut PgConnection,
     run: Uuid,
     filters: &MetricFilters,
@@ -540,13 +630,14 @@ async fn calendar(
     .bind(run)
     .fetch_all(db)
     .await?;
-    let selected = |filter: &DateFilter, date| filter.contains(date);
     let mut calendar = Calendar::default();
     for (day, seconds) in days {
         let monday = week(day);
-        if selected(&filters.day, day) && selected(&filters.week, monday) {
+        if filters.includes(day) {
             let seconds = u64::try_from(seconds).unwrap_or_default();
             calendar.days.insert(date_number(day), seconds);
+            let m = calendar.months.entry(date_number(month(day))).or_default();
+            *m = (m.0 + 1, m.1 + seconds);
             let week = calendar.weeks.entry(date_number(monday)).or_default();
             *week = (week.0 + 1, week.1 + seconds);
         }
@@ -575,9 +666,10 @@ enum Against {
 /// One counted unit of a case on both sides.
 struct Unit<'a> {
     row: Group,
-    /// The length of an average over time, otherwise 1. Absent for an incomplete week.
+    /// Elapsed time for a time average, otherwise 1. Absent for an incomplete sum.
     weight: Option<u64>,
-    week: u32,
+    period: u32,
+    missing_base: bool,
     shown: Option<&'a Values>,
     base: Option<&'a Values>,
     /// Number of trials in which only one side has the unit.
@@ -609,7 +701,9 @@ impl Shape {
             let place = self.unit.iter().position(|row| *row == dimension);
             place.map(|place| self.by.len() + place)
         };
-        let (day, week) = (place(Dimension::Day), place(Dimension::Week));
+        let period = [Dimension::Day, Dimension::Week, Dimension::Month]
+            .into_iter()
+            .find_map(|d| Some((d, place(d)?)));
         let units = keys.into_iter().map(|key| {
             let mut row = Group::default();
             row[..self.by.len()].copy_from_slice(&key[..self.by.len()]);
@@ -620,20 +714,21 @@ impl Shape {
                     _ => {}
                 }
             }
-            let of_week = week.map(|place| key[place]);
-            let of_week = of_week.and_then(|week| self.calendar.weeks.get(&week));
-            let seconds = match day {
-                Some(place) => self.calendar.days.get(&key[place]).copied(),
-                None => of_week.map(|week| week.1),
-            };
-            let weight = if self.metric.is_average_over_time() {
-                Some(seconds.unwrap_or(1))
-            } else if week.is_some() && self.metric.is_sum_over_days() {
-                // The sum of a shorter week is lower without any reason in the factory.
-                of_week.filter(|week| week.0 == 7).map(|_| 1)
-            } else {
-                Some(1)
-            };
+            let weight = period.map_or(Some(1), |(d, i)| {
+                let key = key[i];
+                if self.metric.is_average_over_time() {
+                    let seconds = match d {
+                        Dimension::Day => self.calendar.days.get(&key).copied(),
+                        Dimension::Week => self.calendar.weeks.get(&key).map(|v| v.1),
+                        _ => self.calendar.months.get(&key).map(|v| v.1),
+                    };
+                    Some(seconds.unwrap_or(1))
+                } else if self.metric.is_sum_over_days() && self.calendar.partial(d, key) {
+                    None
+                } else {
+                    Some(1)
+                }
+            });
             let sides = (shown.get(key), base.and_then(|base| base.get(key)));
             let one_side = sides.0.xor(sides.1).filter(|_| base.is_some());
             let facts = one_side.into_iter().flat_map(|side| &side.facts);
@@ -641,7 +736,8 @@ impl Shape {
             Unit {
                 row,
                 weight,
-                week: week.map_or(0, |place| key[place]),
+                missing_base: base.is_none(),
+                period: period.map_or(0, |(_, i)| key[i]),
                 shown: sides.0,
                 base: sides.1,
                 without_base: u64::try_from(facts).unwrap_or_default(),
@@ -668,6 +764,9 @@ impl Shape {
 
     /// Reads the difference of the two sides.
     fn difference(&self, unit: &Unit<'_>, trial: usize, trials: usize) -> Option<Seen> {
+        if self.metric.choice.is_some() && unit.missing_base {
+            return None;
+        }
         let zero = Found::Value(Decimal::ZERO);
         // A missing item has no late line. A missing line is not in the order book.
         let is_zero = self.metric.is_sum() && !self.has(Dimension::Line);
@@ -862,10 +961,10 @@ fn rows(
     let mut ends = Ends::default();
     let mut calculate = |group: Group, units: &[Unit<'_>]| {
         let compared = has_base && !shape.differences;
-        let counts = count(shape, units, classes, trials, compared, &mut ends);
+        let mut counts = count(shape, units, classes, trials, compared, &mut ends);
         RowShares {
             group,
-            row: finish(shape, &counts, classes, compared, trials),
+            row: finish(shape, &mut counts, classes, compared, trials),
         }
     };
     // The units of a row follow each other, so only the counters of one row are in memory.
@@ -904,9 +1003,25 @@ fn count(
         left_out: BTreeSet::new(),
         without_base: 0,
     };
+    accumulate(shape, units, classes, trials, &mut row, ends);
+    row
+}
+
+// A policy or condition contributes to the same counters as the other
+// members of its group. Keep trial positions separate until finish.
+fn accumulate(
+    shape: &Shape,
+    units: &[Unit<'_>],
+    classes: &Classes,
+    trials: usize,
+    row: &mut RowCounts,
+    ends: &mut Ends,
+) {
+    let by_trial = shape.has(Dimension::Trial);
+    let last = classes.places() - 1;
     for unit in units {
         let Some(weight) = unit.weight else {
-            row.left_out.insert(unit.week);
+            row.left_out.insert(unit.period);
             continue;
         };
         let mut add = |counts: &mut Vec<Counts>, trial: usize, seen: Option<Seen>| {
@@ -934,19 +1049,21 @@ fn count(
         }
         row.without_base += unit.without_base;
     }
-    row.shown.iter_mut().for_each(Counts::close);
-    row.base.iter_mut().for_each(Counts::close);
-    row
 }
 
 fn finish(
     shape: &Shape,
-    counts: &RowCounts,
+    counts: &mut RowCounts,
     classes: &Classes,
     compared: bool,
     all_trials: usize,
 ) -> DistributionRow {
     let by_trial = shape.has(Dimension::Trial);
+    counts
+        .shown
+        .iter_mut()
+        .chain(&mut counts.base)
+        .for_each(Counts::close);
     let statistics = Statistics { counts, by_trial };
     let units = counts.shown.iter().map(|row| row.units);
     let trials = if by_trial {
@@ -999,7 +1116,18 @@ fn finish(
         by: BTreeMap::new(),
         trials,
         units: mean(units, divisor),
-        left_out_weeks: counts.left_out.len(),
+        left_out_weeks: if shape.has(Dimension::Week) {
+            counts.left_out.len()
+        } else {
+            0
+        },
+        left_out_months: shape.metric.choice.map(|_| {
+            if shape.has(Dimension::Month) {
+                counts.left_out.len()
+            } else {
+                0
+            }
+        }),
         units_without_base: shape
             .differences
             .then(|| Cell::Value(Some(round_stored(without_base.unwrap_or_default())))),
@@ -1067,14 +1195,6 @@ async fn answer(
     let metric = query.metrics[0];
     let counted = unit.iter().filter(|row| **row != Dimension::Trial).count();
     let by = query.by[..query.by.len() - counted].to_vec();
-    let calendar = if unit
-        .iter()
-        .any(|row| matches!(row, Dimension::Day | Dimension::Week))
-    {
-        calendar(db, run.id, &query.filters).await?
-    } else {
-        Calendar::default()
-    };
     let retained = if is_late(metric, unit) || limits.is_some() {
         super::read::Retained::FixedLimits
     } else {
@@ -1086,7 +1206,7 @@ async fn answer(
         metric,
         unit,
         by: by.clone(),
-        calendar,
+        calendar: plan.calendar.clone(),
         differences: form == Some(DistributionForm::Differences),
         target,
     });
@@ -1126,7 +1246,7 @@ async fn answer(
         // The shown cases come first, so an answer with too many groups ends early.
         let mut cases = wide.cases_by_base();
         cases.sort_by_key(|case| !plan.cases.contains(case));
-        let mut groups = 0;
+        let mut groups = BTreeSet::new();
         for case in cases {
             let (shown, base) = sides.read(db, run.id, case).await?;
             let shape = Arc::clone(&shape);
@@ -1135,9 +1255,14 @@ async fn answer(
             (pool, groups) = blocking(move || {
                 let units = shape.units(case, &shown, base.as_deref());
                 if is_shown {
-                    groups += units.chunk_by(|a, b| a.row == b.row).count();
+                    for u in &units {
+                        groups.insert(u.row);
+                        if groups.len() > MAX_GROUPS {
+                            break;
+                        }
+                    }
                 }
-                if groups > MAX_GROUPS {
+                if groups.len() > MAX_GROUPS {
                     return (pool, groups);
                 }
                 for unit in units {
@@ -1157,7 +1282,7 @@ async fn answer(
                 (pool, groups)
             })
             .await?;
-            check_group_count(groups)?;
+            check_group_count(groups.len())?;
         }
         Classes::Limits(blocking(move || ClassLimits::choose(pool, rule)).await?)
     };
@@ -1166,9 +1291,37 @@ async fn answer(
     let mut ends = Ends::default();
     let mut sides = sides(&plan);
     let shared = Arc::new(classes.clone());
+    let mut counts = BTreeMap::<Group, RowCounts>::new();
+    let compared = plan.query.base.is_some() && !shape.differences;
+    let trials = plan.trials.len();
     for case in plan.cases_by_base() {
         let (shown, base) = sides.read(db, run.id, case).await?;
         let (shape, plan, classes) = (Arc::clone(&shape), Arc::clone(&plan), Arc::clone(&shared));
+        if shape.has(Dimension::Policy) || shape.has(Dimension::Condition) {
+            (counts, ends) = blocking(move || {
+                let units = shape.units(case, &shown, base.as_deref());
+                for u in &units {
+                    let row = counts.entry(u.row).or_insert_with(|| {
+                        count(&shape, &[], &classes, trials, compared, &mut ends)
+                    });
+                    accumulate(
+                        &shape,
+                        std::slice::from_ref(u),
+                        &classes,
+                        trials,
+                        row,
+                        &mut ends,
+                    );
+                    if counts.len() > MAX_GROUPS {
+                        break;
+                    }
+                }
+                (counts, ends)
+            })
+            .await?;
+            check_group_count(counts.len())?;
+            continue;
+        }
         let work = move || rows(&shape, &plan, &classes, case, &shown, base.as_deref());
         let (rows, of_case) = blocking(work).await?;
         found.extend(rows);
@@ -1176,6 +1329,10 @@ async fn answer(
         ends.end |= of_case.end;
         check_group_count(found.len())?;
     }
+    found.extend(counts.into_iter().map(|(group, mut c)| RowShares {
+        group,
+        row: finish(&shape, &mut c, &classes, compared, trials),
+    }));
     found.sort_by_key(|row| row.group);
     if let Classes::Limits(limits) = &mut classes {
         limits.open(ends.start, ends.end);

@@ -110,9 +110,11 @@ fn read_filter(filters: &mut MetricFilters, name: &str, text: &str) -> Result<()
         Dimension::LateClass => {
             filters.late_class = Some(values(name, text, LateClass::from_key)?);
         }
-        Dimension::Day | Dimension::Week => {
+        Dimension::Day | Dimension::Week | Dimension::Month => {
             let dates = if dimension == Dimension::Day {
                 &mut filters.day
+            } else if dimension == Dimension::Month {
+                &mut filters.month
             } else {
                 &mut filters.week
             };

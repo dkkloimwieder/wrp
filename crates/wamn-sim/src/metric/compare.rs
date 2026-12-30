@@ -365,6 +365,12 @@ impl Table {
 
 // An explicit default keeps the original limits for an existing grouping.
 fn original_read(query: &Query, metric: &Metric) -> bool {
+    if query.by.len() > super::LEGACY_DIMENSIONS
+        || query.by.contains(&Dimension::Month)
+        || query.filters.month != super::DateFilter::default()
+    {
+        return false;
+    }
     if metric.choice.is_none() {
         return true;
     }

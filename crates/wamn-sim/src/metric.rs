@@ -15,7 +15,7 @@ pub use units::{ListedUnit, UnitHeader, measures};
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -43,7 +43,8 @@ use crate::{Error, RunStatus, record};
 /// Most metrics of one request.
 pub const MAX_METRICS: usize = 4;
 /// Most dimensions of one request.
-pub const MAX_DIMENSIONS: usize = 3;
+pub const MAX_DIMENSIONS: usize = 7;
+const LEGACY_DIMENSIONS: usize = 3;
 /// Most rows of one page.
 pub const MAX_METRIC_LIMIT: u32 = 10_000;
 /// Rows of a page without a limit.
@@ -62,6 +63,8 @@ pub enum Dimension {
     Day,
     /// The Monday of the calendar week.
     Week,
+    /// The first day of the calendar month.
+    Month,
     /// An item.
     Item,
     /// A site.
@@ -82,12 +85,13 @@ pub enum Dimension {
 
 impl Dimension {
     /// All dimensions in the order of the list.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Policy,
         Self::Condition,
         Self::Trial,
         Self::Day,
         Self::Week,
+        Self::Month,
         Self::Item,
         Self::Site,
         Self::Customer,
@@ -107,6 +111,7 @@ impl Dimension {
             Self::Trial => "trial",
             Self::Day => "day",
             Self::Week => "week",
+            Self::Month => "month",
             Self::Item => "item",
             Self::Site => "site",
             Self::Customer => "customer",
@@ -127,6 +132,7 @@ impl Dimension {
             Self::Trial => "Trial",
             Self::Day => "Day",
             Self::Week => "Week",
+            Self::Month => "Month",
             Self::Item => "Item",
             Self::Site => "Site",
             Self::Customer => "Customer",
@@ -143,7 +149,7 @@ impl Dimension {
     pub const fn value_type(self) -> DimensionType {
         match self {
             Self::Policy | Self::Condition | Self::Trial => DimensionType::Number,
-            Self::Day | Self::Week => DimensionType::Date,
+            Self::Day | Self::Week | Self::Month => DimensionType::Date,
             Self::LateClass => DimensionType::Class,
             _ => DimensionType::Id,
         }
@@ -158,6 +164,7 @@ impl Dimension {
             Self::Trial => &["trial"],
             Self::Day => &["day", "day_from", "day_to"],
             Self::Week => &["week", "week_from", "week_to"],
+            Self::Month => &["month", "month_from", "month_to"],
             Self::Item => &["item"],
             Self::Site => &["site"],
             Self::Customer => &["customer"],
@@ -452,7 +459,7 @@ pub enum Better {
     Higher,
 }
 
-/// The meaning of the day and the week of a metric.
+/// The date used to group a metric by day, week or month.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DateBasis {
@@ -635,6 +642,7 @@ const DAYS: &[Dimension] = &[
     Dimension::Trial,
     Dimension::Day,
     Dimension::Week,
+    Dimension::Month,
 ];
 const SITE_DAYS: &[Dimension] = &[
     Dimension::Policy,
@@ -642,6 +650,7 @@ const SITE_DAYS: &[Dimension] = &[
     Dimension::Trial,
     Dimension::Day,
     Dimension::Week,
+    Dimension::Month,
     Dimension::Site,
 ];
 const LINES: &[Dimension] = &[
@@ -650,6 +659,7 @@ const LINES: &[Dimension] = &[
     Dimension::Trial,
     Dimension::Day,
     Dimension::Week,
+    Dimension::Month,
     Dimension::Item,
     Dimension::Site,
     Dimension::Customer,
@@ -662,6 +672,7 @@ const CLASSES: &[Dimension] = &[
     Dimension::Trial,
     Dimension::Day,
     Dimension::Week,
+    Dimension::Month,
     Dimension::Item,
     Dimension::Site,
     Dimension::Customer,
@@ -675,6 +686,7 @@ const CENTERS: &[Dimension] = &[
     Dimension::Trial,
     Dimension::Day,
     Dimension::Week,
+    Dimension::Month,
     Dimension::WorkCenter,
 ];
 /// The dimensions of hours without days, as in an old run.
@@ -690,6 +702,7 @@ const ITEMS: &[Dimension] = &[
     Dimension::Trial,
     Dimension::Day,
     Dimension::Week,
+    Dimension::Month,
     Dimension::Item,
     Dimension::Site,
 ];
@@ -768,7 +781,13 @@ const DAYS_PAST_NEED: &str = "days_past_need";
 const NOT_SHIPPED: &str = "lines_not_shipped";
 const OPEN_LATE_LINES: &str = "open_late_lines";
 
+const WEEKS_ONLY: &str = "This run saved weeks only. A week can cross a month.";
+
 impl Metric {
+    fn weeks_only(&self, tables: Recorded) -> bool {
+        self.weekly() || self.key == STOP_OPEN_HOURS || self.recorded(tables) == ITEM_WEEKS
+    }
+
     /// Returns every dimension that a complete run can answer.
     #[must_use]
     pub fn dimensions(&self) -> &'static [Dimension] {
@@ -862,7 +881,7 @@ impl Metric {
             || self.key == OPEN_LATE_LINES && self.unit == MetricUnit::Count
     }
 
-    /// Whether the value of a week is lower if the run counts only some of its days.
+    /// Whether to omit incomplete periods when counting weeks or months.
     fn is_sum_over_days(&self) -> bool {
         match self.source {
             Source::Jobs(..) | Source::Shipments | Source::Sales => self.is_sum(),
@@ -914,7 +933,7 @@ impl Metric {
         }
     }
 
-    /// Returns what day and week mean, or nothing if the metric has neither.
+    /// Returns the date used for calendar groups, if the metric has one.
     #[must_use]
     pub fn date_basis(&self) -> Option<DateBasis> {
         match self.source {
@@ -1737,7 +1756,7 @@ pub struct ListedMetric {
     pub description: &'static str,
     /// The better direction, or null if it depends on the view.
     pub better: Option<Better>,
-    /// The meaning of day and week, or null without these dimensions.
+    /// The date used for calendar groups, or null for an undated measure.
     pub date_basis: Option<DateBasis>,
     /// Keys of the possible dimensions and filters.
     pub dimensions: Vec<&'static str>,
@@ -1823,7 +1842,8 @@ async fn registry(pool: &PgPool, run: Option<Uuid>, extended: bool) -> Result<Me
         let all = metric.dimensions();
         let names = |rows: &[MetricStatistic]| rows.iter().map(|row| row.key()).collect();
         let units = match state {
-            None => metric.count_by().to_vec(),
+            None if extended => metric.count_by(),
+            None => metric.legacy_counts().to_vec(),
             Some(Err(_)) => Vec::new(),
             Some(Ok(tables)) => metric.recorded_counts(tables),
         };
@@ -1851,7 +1871,11 @@ async fn registry(pool: &PgPool, run: Option<Uuid>, extended: bool) -> Result<Me
             description: metric.description,
             better: metric.better,
             date_basis: metric.date_basis(),
-            dimensions: keys(dimensions),
+            dimensions: dimensions
+                .iter()
+                .filter(|d| extended || **d != Dimension::Month)
+                .map(|d| d.key())
+                .collect(),
             required: keys(&metric.required(several)),
             single_value: keys(metric.single_value()),
             statistics: names(metric.statistics()),
@@ -1902,12 +1926,19 @@ async fn registry(pool: &PgPool, run: Option<Uuid>, extended: bool) -> Result<Me
     });
     Ok(MetricList {
         metrics,
-        dimensions: dimensions.into(),
+        dimensions: dimensions
+            .into_iter()
+            .filter(|d| extended || d.key != "month")
+            .collect(),
         statistics: statistics.into(),
         differences: differences.into(),
         forms: forms.into(),
         max_metrics: MAX_METRICS,
-        max_dimensions: MAX_DIMENSIONS,
+        max_dimensions: if extended {
+            MAX_DIMENSIONS
+        } else {
+            LEGACY_DIMENSIONS
+        },
     })
 }
 
@@ -1957,6 +1988,8 @@ pub struct MetricFilters {
     pub day: DateFilter,
     /// Mondays of weeks.
     pub week: DateFilter,
+    /// First days of calendar months.
+    pub month: DateFilter,
     /// Records of the dimensions with an ID.
     pub ids: BTreeMap<Dimension, BTreeSet<Uuid>>,
     /// Classes of days late.
@@ -1995,9 +2028,11 @@ impl MetricFilters {
                 Dimension::Condition => self.condition.as_ref().map(BTreeSet::len),
                 Dimension::Trial => self.trial.as_ref().map(BTreeSet::len),
                 Dimension::LateClass => self.late_class.as_ref().map(BTreeSet::len),
-                Dimension::Day | Dimension::Week => {
+                Dimension::Day | Dimension::Week | Dimension::Month => {
                     let dates = if dimension == Dimension::Day {
                         &self.day
+                    } else if dimension == Dimension::Month {
+                        &self.month
                     } else {
                         &self.week
                     };
@@ -2154,6 +2189,8 @@ struct Query {
     filters: MetricFilters,
     /// Whether a group with due lines stays if no line has a selected class of days late.
     keeps_empty: bool,
+    /// The counted dimensions of a distribution, absent on a page.
+    count_by: Option<&'static [Dimension]>,
     base: Option<Base>,
     /// Whether the sort goes from high to low.
     sort: Vec<(SortKey, bool)>,
@@ -2276,7 +2313,13 @@ fn check(
         })
         .map(|metric| metric.key)
         .collect();
-    let all_dimensions = keys(&Dimension::ALL);
+    let dimension_keys = |dims: &[Dimension]| {
+        dims.iter()
+            .filter(|d| extended || **d != Dimension::Month)
+            .map(|d| d.key())
+            .collect::<Vec<_>>()
+    };
+    let all_dimensions = dimension_keys(&Dimension::ALL);
     let all_statistics = MetricStatistic::ALL.map(MetricStatistic::key);
 
     faults.size(
@@ -2366,6 +2409,22 @@ fn check(
         statistics.push(MetricStatistic::Mean);
     }
 
+    let month = &request.filters.month;
+    for (name, invalid) in [
+        ("month", month.list.iter().flatten().any(|d| d.day() != 1)),
+        ("month_from", month.from.is_some_and(|d| d.day() != 1)),
+        ("month_to", month.to.is_some_and(|d| d.day() != 1)),
+    ] {
+        if invalid {
+            faults.add(
+                MetricFaultCode::InvalidPeriod,
+                name,
+                None,
+                "Use the first day of a calendar month.".into(),
+                None,
+            );
+        }
+    }
     let filters = request.filters.used();
     let grouped = by.iter().map(|row| ("by", *row));
     let used: Vec<_> = grouped
@@ -2373,6 +2432,18 @@ fn check(
         .collect();
     for metric in &metrics {
         let (possible, stored) = (metric.dimensions(), metric.recorded(tables));
+        if metric.weeks_only(tables)
+            && let Some((field, _)) = used.iter().find(|(_, d)| *d == Dimension::Month)
+        {
+            faults.add(
+                MetricFaultCode::NotRecorded,
+                field,
+                Some(metric),
+                WEEKS_ONLY.into(),
+                Some(keys(stored)),
+            );
+            continue;
+        }
         if metric.choice.is_some() && stored.is_empty() {
             let allowed = units::options(metric)
                 .filter(|m| !m.recorded(tables).is_empty())
@@ -2398,7 +2469,7 @@ fn check(
                     Some(keys(stored)),
                 );
             } else if !possible.contains(dimension) {
-                let allowed = keys(possible);
+                let allowed = dimension_keys(possible);
                 let label = metric.label;
                 let message = format!(
                     "{label} has no dimension {key}. Possible are {}.",
@@ -2407,7 +2478,7 @@ fn check(
                 let code = MetricFaultCode::UnsupportedDimension;
                 faults.add(code, field, Some(metric), message, Some(allowed));
             } else if !stored.contains(dimension) {
-                let allowed = keys(stored);
+                let allowed = dimension_keys(stored);
                 let possible = if allowed.is_empty() {
                     String::new()
                 } else {
@@ -2521,6 +2592,7 @@ fn check(
         statistics,
         filters: request.filters.clone(),
         keeps_empty,
+        count_by: None,
         base,
         sort,
         limit: usize::try_from(request.limit).unwrap_or(usize::MAX),
