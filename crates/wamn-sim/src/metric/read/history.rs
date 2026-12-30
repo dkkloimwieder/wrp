@@ -178,6 +178,7 @@ pub(super) async fn check_sources(
     if q.metrics
         .iter()
         .any(|m| m.key == crate::metric::STOP_OPEN_HOURS && m.cost())
+        && (!plan.center_days || cases.iter().any(|c| plan.weekly_cases.contains(c)))
         && !q.by.contains(&Dimension::WorkCenter)
         && !q.filters.ids.contains_key(&Dimension::WorkCenter)
     {
@@ -197,7 +198,10 @@ pub(super) async fn check_sources(
             MAX_DAILY_VALUES,
         )?;
         let missing = missing_cases(db, run, "shared_stops").await?;
-        if cases.iter().any(|c| missing.contains(c)) {
+        if cases
+            .iter()
+            .any(|c| (!plan.center_days || plan.weekly_cases.contains(c)) && missing.contains(c))
+        {
             let mut faults = Faults(Vec::new());
             faults.add(
                 MetricFaultCode::NotRecorded,

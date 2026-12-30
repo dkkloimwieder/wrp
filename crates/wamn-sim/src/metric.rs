@@ -483,6 +483,14 @@ pub enum DateBasis {
     ShipmentDate,
     /// The day a job ended.
     CompletionDate,
+    /// The day a purchase was placed.
+    OrderDate,
+    /// The first promised receipt date.
+    ReceiptDate,
+    /// The day goods arrived.
+    ArrivalDate,
+    /// The day units were lost.
+    LossDate,
 }
 
 /// Value columns of `sim_daily`.
@@ -587,6 +595,7 @@ impl Tally {
 /// The purchases from some vendors in one trial.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Purchases {
+    highest: Option<Decimal>,
     orders: Decimal,
     deliveries: Decimal,
     on_time: Decimal,
@@ -808,12 +817,30 @@ const WEEKS_ONLY: &str = "This run saved weeks only. A week can cross a month.";
 
 impl Metric {
     fn weeks_only(&self, tables: Recorded) -> bool {
-        self.weekly() || self.key == STOP_OPEN_HOURS || self.recorded(tables) == ITEM_WEEKS
+        (self.weekly() || self.key == STOP_OPEN_HOURS) && !tables.center_days
+            || self.recorded(tables) == ITEM_WEEKS
     }
 
     /// Returns every dimension that a complete run can answer.
     #[must_use]
     pub fn dimensions(&self) -> &'static [Dimension] {
+        if self.station_detail() {
+            return CENTERS;
+        }
+        if self.purchase_detail() {
+            return &[
+                Dimension::Policy,
+                Dimension::Condition,
+                Dimension::Trial,
+                Dimension::Day,
+                Dimension::Week,
+                Dimension::Month,
+                Dimension::Vendor,
+            ];
+        }
+        if self.cost_detail() {
+            return SITE_DAYS;
+        }
         if self.release_metric() {
             return LINES;
         }
@@ -830,10 +857,6 @@ impl Metric {
             // Any other count of lines already selects some classes.
             Source::Lines(..) | Source::Sales if self.key == LINES_DUE => CLASSES,
             Source::Lines(..) | Source::Sales => LINES,
-            // The tables by day have only the elapsed stops.
-            Source::Centers(..) if self.key == STOP_OPEN_HOURS && self.choice.is_some() => {
-                units::WEEKLY
-            }
             Source::Centers(..) if self.key == STOP_OPEN_HOURS => CENTERS_ONLY,
             Source::Centers(..) | Source::RunTimes(_) => CENTERS,
             Source::Items { .. } => ITEMS,
@@ -912,6 +935,9 @@ impl Metric {
 
     /// Whether to omit incomplete periods when counting weeks or months.
     fn is_sum_over_days(&self) -> bool {
+        if self.purchase_detail() || self.cost_detail() {
+            return self.aggregation() == "sum";
+        }
         match self.source {
             Source::Sales => self.aggregation() == "sum",
             Source::Shipments => self.aggregation() == "sum",
@@ -967,6 +993,20 @@ impl Metric {
     /// Returns the date used for calendar groups, if the metric has one.
     #[must_use]
     pub fn date_basis(&self) -> Option<DateBasis> {
+        if self.purchase_detail() {
+            return Some(match self.key {
+                "vendor_orders" => DateBasis::OrderDate,
+                "vendor_purchase_value" | "vendor_price_difference" => DateBasis::ArrivalDate,
+                _ => DateBasis::ReceiptDate,
+            });
+        }
+        if self.cost_detail() {
+            return Some(if self.key == "scrapped_value" {
+                DateBasis::LossDate
+            } else {
+                DateBasis::CompletionDate
+            });
+        }
         match self.source {
             Source::Centers(..) if self.key == STOP_OPEN_HOURS && self.choice.is_none() => None,
             Source::Jobs(..) if self.choice.is_some() => Some(DateBasis::CompletionDate),
@@ -997,6 +1037,31 @@ impl Metric {
         }
         if self.choice.is_some() && !self.has_facts(tables) {
             return &[];
+        }
+        if self.station_detail() && tables.centers {
+            return if tables.center_days {
+                CENTERS
+            } else if tables.waits || self.weekly() {
+                units::WEEKLY
+            } else {
+                CENTERS_ONLY
+            };
+        }
+        if self.purchase_detail() && !tables.purchase_days {
+            return if self.choice == Some("highest_days") || !tables.vendors {
+                &[]
+            } else {
+                VENDORS
+            };
+        }
+        if self.cost_detail()
+            && !(if self.key == "scrapped_value" {
+                tables.scrap_days
+            } else {
+                tables.cost_days
+            })
+        {
+            return TRIALS;
         }
         if self.stock_type().is_some() && self.choice.is_some() && !tables.items {
             if self.quantity() {
@@ -1080,6 +1145,9 @@ impl Metric {
         }
         if self.cost() && !tables.rates {
             return crate::facts::RATES;
+        }
+        if let Some((_, reason)) = self.detail() {
+            return reason;
         }
         if self.choice == Some("days_of_supply") && !tables.demand {
             return crate::facts::DEMAND;
@@ -1747,6 +1815,10 @@ fn named(settings: &Map<String, Value>) -> (String, Map<String, Value>) {
 /// The tables for charts that have rows of a run.
 #[derive(Debug, Clone, Copy)]
 struct Recorded {
+    center_days: bool,
+    purchase_days: bool,
+    cost_days: bool,
+    scrap_days: bool,
     releases: bool,
     facts: bool,
     rates: bool,
@@ -1796,9 +1868,19 @@ async fn recorded(db: &mut PgConnection, run: Uuid) -> sqlx::Result<Recorded> {
     EXISTS(SELECT FROM sim_result WHERE sim_run_id=$1 AND scrapped_value IS NOT NULL),
     EXISTS(SELECT FROM sim_result WHERE sim_run_id=$1 AND reduced_orders IS NOT NULL)",
     ).bind(run).fetch_one(&mut *db).await?;
-    let releases=sqlx::query_scalar("SELECT EXISTS(SELECT FROM sim_case_recording WHERE sim_run_id=$1 AND 'sales_releases'=ANY(recorded_metrics))").bind(run).fetch_one(&mut *db).await?;
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT unnest(recorded_metrics) FROM sim_case_recording WHERE sim_run_id=$1",
+    )
+    .bind(run)
+    .fetch_all(db)
+    .await?;
+    let saved = |name: &str| keys.iter().any(|k| k == name);
     Ok(Recorded {
-        releases,
+        center_days: saved("center_details"),
+        purchase_days: saved("purchase_days"),
+        cost_days: saved("job_reasons"),
+        scrap_days: saved("scrap_days"),
+        releases: saved("sales_releases"),
         facts: has("item_facts"),
         rates: has("center_rates"),
         demand: has("demand"),
@@ -1929,6 +2011,7 @@ async fn registry(pool: &PgPool, run: Option<Uuid>, extended: bool) -> Result<Me
     let mut state = None;
     let mut missing = Vec::new();
     let mut missing_releases = Vec::new();
+    let mut gaps = BTreeMap::new();
     let mut several = false;
     if let Some(id) = run {
         let mut tx = pool.begin_with(READ_ONLY).await?;
@@ -1937,11 +2020,23 @@ async fn registry(pool: &PgPool, run: Option<Uuid>, extended: bool) -> Result<Me
         several = conditions(&record.settings).len() > 1;
         state = Some(if status == RunStatus::Completed {
             let tables = recorded(&mut tx, id).await?;
+            if extended {
+                for (key, available) in [
+                    ("center_details", tables.center_days),
+                    ("purchase_days", tables.purchase_days),
+                    ("job_reasons", tables.cost_days),
+                    ("scrap_days", tables.scrap_days),
+                ] {
+                    if available {
+                        gaps.insert(key, read::history::missing_cases(&mut tx, id, key).await?);
+                    }
+                }
+            }
             if extended && tables.releases {
                 missing_releases =
                     read::history::missing_cases(&mut tx, id, "sales_releases").await?;
             }
-            if extended && tables.rates {
+            if extended && tables.rates && !tables.center_days {
                 missing = read::history::missing_cases(&mut tx, id, "shared_stops").await?;
             }
             Ok(tables)
@@ -2041,6 +2136,20 @@ async fn registry(pool: &PgPool, run: Option<Uuid>, extended: bool) -> Result<Me
                                         policy: c.policy,
                                         condition: c.condition,
                                         reason: crate::facts::SHARED,
+                                    })
+                                    .collect();
+                            }
+                            if let Some((key, reason)) = unit.detail()
+                                && let Some(cases) = gaps.get(key)
+                                && !cases.is_empty()
+                            {
+                                listed.options.reason = Some(reason.into());
+                                listed.unavailable_cases = cases
+                                    .iter()
+                                    .map(|c| UnavailableCase {
+                                        policy: c.policy,
+                                        condition: c.condition,
+                                        reason,
                                     })
                                     .collect();
                             }
@@ -2634,7 +2743,7 @@ fn check(
                 }
                 continue;
             }
-            if metric.weekly() && *dimension == Dimension::Day {
+            if metric.weekly() && !tables.center_days && *dimension == Dimension::Day {
                 faults.add(
                     MetricFaultCode::NotRecorded,
                     field,
@@ -2665,6 +2774,7 @@ fn check(
         }
         if metric.choice.is_some()
             && metric.key == STOP_OPEN_HOURS
+            && !tables.center_days
             && !metric.cost()
             && used.iter().any(|(_, d)| *d == Dimension::Week)
             && !by.contains(&Dimension::WorkCenter)
@@ -2888,6 +2998,11 @@ fn statistic_names(statistics: Option<&[MetricStatistic]>) -> Vec<&'static str> 
 }
 
 /// Reads metrics of a completed run.
+///
+/// Dated purchases use the order, first receipt or arrival date of the measure.
+/// Job reasons use completion days. Lost parts and work use the day of the loss.
+/// Undated totals retain the original rounding. Only complete daily recordings
+/// can supply a month, even if a weekly total is available.
 ///
 /// # Errors
 ///

@@ -104,7 +104,7 @@ fn choices(m: &Metric) -> &'static [&'static str] {
         "open_hours" => &["hours", "cost"],
         "setup_hours" | "run_hours" | "standard_hours" | STOP_HOURS | STOP_OPEN_HOURS
         | "free_hours" => &["hours", "open_pct", "cost"],
-        "waiting_hours" => &["hours", "average_queue", "cost"],
+        "waiting_hours" => &["hours", "average_queue", "cost", "open_pct"],
         "load_pct" => &["open_pct", "hours", "cost"],
         "efficiency_pct" => &["efficiency_pct", "lost_hours", "lost_cost"],
         "reduced_orders" | "vendor_orders" => &["orders"],
@@ -112,7 +112,7 @@ fn choices(m: &Metric) -> &'static [&'static str] {
         "vendor_on_time_pct" => &["deliveries_pct", "deliveries"],
         "vendor_late" => &["deliveries", "deliveries_pct"],
         "vendor_price_difference" => &["value", "cheapest_pct"],
-        "vendor_average_days_late" => &["average_days", "total_days"],
+        "vendor_average_days_late" => &["average_days", "highest_days", "total_days"],
         VENDOR_SOLD_ITEMS => &["items"],
         "cause_lot_size" | "cause_run_time" | "cause_material" | "cause_source" | "loss_value"
         | "scrapped_value" => &["value", "estimate_pct"],
@@ -178,6 +178,7 @@ fn selection(mut m: Metric, key: &'static str) -> Metric {
         ("vendor_price_difference", _, _) => Source::Vendors(|p| {
             percent(p.price_difference, p.value.checked_sub(p.price_difference)?)
         }),
+        ("vendor_average_days_late", "highest_days", _) => Source::Vendors(|p| p.highest),
         ("vendor_average_days_late", _, _) => Source::Vendors(|p| Some(p.late_days)),
         ("setup_hours", _, _) => Source::RunTimes(|t| percent(t.setup, t.open)),
         ("run_hours", _, _) => Source::RunTimes(|t| percent(t.real, t.open)),
@@ -255,6 +256,39 @@ impl Metric {
     pub(super) fn cost(&self) -> bool {
         matches!(self.choice, Some("cost" | "lost_cost"))
     }
+    pub(super) fn station_detail(&self) -> bool {
+        self.choice.is_some() && (self.weekly() || self.key == STOP_OPEN_HOURS)
+    }
+    pub(super) fn purchase_detail(&self) -> bool {
+        self.choice.is_some()
+            && matches!(self.source, Source::Vendors(_))
+            && !matches!(self.key, VENDOR_SOLD_ITEMS | "vendor_stock_value")
+    }
+    pub(super) fn cost_detail(&self) -> bool {
+        self.choice.is_some()
+            && matches!(
+                self.key,
+                "cause_lot_size"
+                    | "cause_run_time"
+                    | "cause_material"
+                    | "cause_source"
+                    | "loss_value"
+                    | "scrapped_value"
+            )
+    }
+    pub(super) fn detail(&self) -> Option<(&'static str, &'static str)> {
+        if self.station_detail() {
+            Some(("center_details", crate::facts::CENTERS))
+        } else if self.purchase_detail() {
+            Some(("purchase_days", crate::facts::PURCHASES))
+        } else if self.choice.is_some() && self.key == "scrapped_value" {
+            Some(("scrap_days", crate::facts::SCRAP))
+        } else if self.cost_detail() {
+            Some(("job_reasons", crate::facts::COSTS))
+        } else {
+            None
+        }
+    }
     pub(super) fn weekly(&self) -> bool {
         matches!(self.source, Source::Weekly)
     }
@@ -314,8 +348,10 @@ impl MetricRequest {
         {
             return true;
         }
-        if self.metrics.iter().any(|m| m == STOP_OPEN_HOURS)
-            && (self.by.iter().any(|d| d == "week") || self.filters.week != DateFilter::default())
+        if self
+            .metrics
+            .iter()
+            .any(|key| measures().any(|m| m.key == key && new_period(m, &self.by, &self.filters)))
         {
             return true;
         }
@@ -395,8 +431,8 @@ impl Metric {
         }
         match self.key {
             "items_without_stock" => t.items,
-            "free_hours" => t.gaps,
-            "waiting_hours" => t.waits,
+            "free_hours" => t.gaps || t.center_days,
+            "waiting_hours" => t.waits || t.center_days,
             STOP_OPEN_HOURS => t.stops,
             "scrapped_value" => t.scrap,
             "reduced_orders" => t.reduced,
@@ -609,6 +645,9 @@ impl Metric {
             ("vendor_late", "deliveries_pct") => {
                 "Late and missing deliveries as a percent of deliveries due."
             }
+            ("vendor_average_days_late", "highest_days") => {
+                "Longest delay of a late or missing delivery. A missing delivery counts through the first day after close."
+            }
             ("vendor_average_days_late", "total_days") => {
                 "Total days late of late and missing purchases."
             }
@@ -650,4 +689,17 @@ impl Metric {
             unavailable_dimensions,
         }
     }
+}
+
+pub(super) fn new_period(m: &Metric, by: &[String], filters: &MetricFilters) -> bool {
+    let unit = default_unit(m);
+    unit.detail().is_some()
+        && (by
+            .iter()
+            .any(|d| matches!(d.as_str(), "day" | "week" | "month"))
+            || filters.day != DateFilter::default()
+            || filters.week != DateFilter::default()
+            || filters.month != DateFilter::default()
+            || unit.cost_detail()
+                && (by.iter().any(|d| d == "site") || filters.ids.contains_key(&Dimension::Site)))
 }

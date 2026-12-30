@@ -368,9 +368,10 @@ fn check_request(
             .count_by()
             .into_iter()
             .any(matches_count);
-    let extended = metric.key == OPEN_LATE_LINES
-        && (super::units::sales_dimensions(&request.by, &request.filters)
-            || tables.releases && !tables.days)
+    let extended = super::units::new_period(metric, &request.by, &request.filters)
+        || metric.key == OPEN_LATE_LINES
+            && (super::units::sales_dimensions(&request.by, &request.filters)
+                || tables.releases && !tables.days)
         || request.unit.is_some()
         || request.filters.item_type.is_some()
         || request.filters.ids.contains_key(&Dimension::BaseUnit)
@@ -1417,6 +1418,7 @@ fn check_pool(
 ) -> Result<(), Error> {
     // Automatic limits keep earlier cases, including hidden ones.
     if metric.release_metric()
+        || metric.purchase_detail()
         || metric.choice.is_some()
             && metric.is_sum()
             && metric.dimensions().contains(&Dimension::Line)
