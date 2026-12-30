@@ -137,15 +137,6 @@ async fn activity_per_trial(pool: PgPool) -> TestResult {
                 assert!(answer["total"].as_u64().is_some_and(|n| n > 0));
             }
         }
-        for (m, u) in [
-            ("plan_changes", "quantity"),
-            ("item_supply_cost", "actual_value"),
-        ] {
-            let mut q = request(m, u, "policy,item,trial");
-            q.base_policy = Some(2);
-            let response = json!(read_metrics(&pool, id, &q).await?);
-            assert!(response["rows"][0]["difference"][m]["value"].is_string());
-        }
         // An omitted case is needed for a comparison or automatic class limits,
         // even if the ordinary request only selects the complete case.
         sqlx::raw_sql("ALTER TABLE sim_case_recording DISABLE TRIGGER USER;
@@ -560,6 +551,33 @@ async fn zero_plan_unit(pool: PgPool) -> TestResult {
     for row in a["rows"].as_array().ok_or("rows")? {
         assert_eq!(row["values"]["plan_changes"]["value"], "0");
         assert_eq!(row["base_unit"]["id"], unit.to_string());
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn signed_item_differences(pool: PgPool) -> TestResult {
+    let id = two_policies(&pool).await?;
+    sqlx::raw_sql("ALTER TABLE sim_plan_change DISABLE TRIGGER USER;
+        ALTER TABLE sim_item_supply_day DISABLE TRIGGER USER;
+        DELETE FROM sim_item_supply_day;
+        DELETE FROM sim_plan_change WHERE (item_id,site_location_id)<>(SELECT item_id,site_location_id FROM sim_plan_change ORDER BY 1,2 LIMIT 1);
+        UPDATE sim_plan_change SET changed_qty=ARRAY[2,policy_number*3] || array_fill(0,ARRAY[8]);
+        INSERT INTO sim_item_supply_day SELECT sim_run_id,policy_number,condition_number,item_id,site_location_id,first_day+n,'buy',1,1,10,v-10,v
+        FROM sim_plan_change JOIN (VALUES(1,0,20),(1,1,40),(2,0,45)) x(p,n,v) ON policy_number=p").execute(&pool).await?;
+    // Changed units are 2+3 against 2+6. Actual cost is 20+40 against 45.
+    for (m, u, shown, base, difference) in [
+        ("item_supply_cost", "actual_value", "60", "45", "15"),
+        ("plan_changes", "quantity", "5", "8", "-3"),
+    ] {
+        let mut q = request(m, u, "policy,item,trial");
+        q.base_policy = Some(2);
+        let answer = json!(read_metrics(&pool, id, &q).await?);
+        assert_eq!(answer["total"], 1);
+        let row = &answer["rows"][0];
+        assert_eq!(row["values"][m]["value"], shown);
+        assert_eq!(row["base"][m]["value"], base);
+        assert_eq!(row["difference"][m]["value"], difference, "{m}");
     }
     Ok(())
 }
