@@ -200,20 +200,35 @@ async fn first_reduction_and_later_setup(pool: PgPool) -> TestResult {
     assert_eq!(first(&pool, id, &q).await?, "50");
     q.filters.order_type = Some(["buy".into()].into());
     assert_eq!(first(&pool, id, &q).await?, Value::Null);
-    for (metric, unit, count) in [
-        ("late_reasons", "days_pct", "reason"),
-        ("item_orders", "orders", "order_type"),
-        ("reduced_orders", "orders_pct", "day"),
+    for (metric, unit, count, units, zeros, share) in [
+        ("late_reasons", "days_pct", "reason", "7", "5", "71.428571"),
+        ("item_orders", "orders", "order_type", "1", "0", "0"),
+        ("reduced_orders", "orders_pct", "day", "6", "5", "83.333333"),
     ] {
-        let d = DistributionRequest {
+        let mut d = DistributionRequest {
             metric: metric.into(),
             unit: Some(unit.into()),
             by: vec!["policy".into()],
             count_by: vec![count.into()],
             ..Default::default()
         };
+        d.filters.trial = Some([1].into());
+        let limits = if metric == "reduced_orders" {
+            vec![1.into(), 50.into(), 51.into()]
+        } else {
+            vec![1.into()]
+        };
+        d.limits = wamn_sim::metric::ClassLimits::new(limits, true, true);
         let answer = read_distribution(&pool, id, &d).await?;
         assert_eq!(answer.rows.len(), 1);
+        let row = json!(&answer.rows[0]);
+        assert_eq!(row["units"], units, "{metric} {row}");
+        assert_eq!(row["classes"][0]["units"], zeros);
+        assert_eq!(row["classes"][0]["share"]["mean"], share);
+        if metric == "reduced_orders" {
+            assert_eq!(row["classes"][2]["units"], "1", "{row}");
+            assert_eq!(row["classes"][2]["share"]["mean"], "16.666667");
+        }
     }
     // A second base unit matters only on days with orders for that item.
     sqlx::raw_sql(
