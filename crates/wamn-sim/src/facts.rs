@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 pub(crate) const CENTERS: &str = "This run did not save daily station details. Daily and monthly free hours, waiting hours, stops in open hours, open percentages, costs and average queue are unavailable.";
 pub(crate) const PURCHASES: &str = "This run did not save daily purchases. Dated orders, deliveries, on time and late counts and percentages, purchase value, price difference and percent, average and total days late and the highest days late are unavailable.";
-pub(crate) const COSTS: &str = "This run did not save daily job details. Lot size, run time, material, source, scrapped value and loss value by date or site and their percentages of the estimate are unavailable.";
+pub(crate) const SCRAP: &str = "This run did not save daily scrap. Scrapped value by date or site and its percentage of the estimate are unavailable.";
+pub(crate) const COSTS: &str = "This run did not save daily job details. Lot size, run time, material, source and loss value by date or site and their percentages of the estimate are unavailable.";
 pub(crate) const RELEASES: &str = "This run did not save sales releases. Overdue quantity, value, orders and their percentages, shipped quantity and lines, and sales breakdowns of overdue lines and shipped value are unavailable.";
 pub(crate) const ITEMS: &str = "This run did not save item types and base units. Stock by item type, days of supply and quantities across items are unavailable.";
 pub(crate) const RATES: &str = "This run did not save hourly rates. Costs of open, setup, run, standard, stop, free, waiting and loaded hours and lost cost are unavailable.";
@@ -230,13 +231,10 @@ impl Facts {
         let mut keys = Vec::new();
         let charts = &result.charts;
         if let Some(rows) = recorded.center_days {
-            for batch in charts
-                .centers
-                .iter()
-                .enumerate()
-                .collect::<Vec<_>>()
-                .chunks((100_000 / rows[0].len().max(1) * charts.centers.len()).clamp(1, 128))
-            {
+            let mut centers = charts.centers.iter().enumerate().peekable();
+            while let Some((_, first)) = centers.peek() {
+                let size = (100_000 / first.run_seconds.len().max(1)).clamp(1, 128);
+                let batch = centers.by_ref().take(size);
                 QueryBuilder::new("INSERT INTO sim_center_detail ")
                     .push_values(batch, |mut b, (i, row)| {
                         let days = row.open_seconds.len();
@@ -244,8 +242,9 @@ impl Facts {
                             (i * days..(i + 1) * days)
                                 .flat_map(|j| {
                                     rows.iter().map(move |trial| {
-                                        i64::try_from(get(&trial[j]))
-                                            .expect("center seconds fit in bigint")
+                                        i64::try_from(get(&trial[j])).unwrap_or_else(|_| {
+                                            unreachable!("center seconds fit in bigint")
+                                        })
                                     })
                                 })
                                 .collect::<Vec<_>>()
@@ -264,37 +263,52 @@ impl Facts {
                     .execute(&mut *db)
                     .await?;
             }
-            keys.push("center_days");
+            keys.push("center_details");
         }
-        if let Some(rows) = recorded.cost_days {
-            for batch in charts
-                .site_days
-                .iter()
-                .enumerate()
-                .collect::<Vec<_>>()
-                .chunks((50_000 / rows.len()).clamp(1, 500))
-            {
+        if recorded.cost_days.is_some() || recorded.scrap_days.is_some() {
+            let trials = charts.site_days[0].cause_scrap.len();
+            let mut iter = charts.site_days.iter().enumerate().peekable();
+            while iter.peek().is_some() {
                 QueryBuilder::new("INSERT INTO sim_site_cost_day ")
-                    .push_values(batch, |mut b, (i, row)| {
-                        b.push_bind(id)
-                            .push_bind(p)
-                            .push_bind(c)
-                            .push_bind(&row.site_location_id.0)
-                            .push_unseparated("::text::uuid")
-                            .push_bind(row.day);
-                        for k in 0..6 {
-                            b.push_bind(
-                                rows.iter()
-                                    .map(|trial| sim_core::result::round_stored(trial[*i][k]))
-                                    .collect::<Vec<_>>(),
-                            );
-                        }
-                    })
+                    .push_values(
+                        iter.by_ref().take((50_000 / trials).clamp(1, 500)),
+                        |mut b, (i, row)| {
+                            b.push_bind(id)
+                                .push_bind(p)
+                                .push_bind(c)
+                                .push_bind(&row.site_location_id.0)
+                                .push_unseparated("::text::uuid")
+                                .push_bind(row.day);
+                            let amounts = |k: usize| {
+                                (0..trials)
+                                    .map(|t| {
+                                        let value = if k == 4 {
+                                            recorded.scrap_days.as_ref().map(|rows| rows[t][i][0])
+                                        } else {
+                                            recorded
+                                                .cost_days
+                                                .as_ref()
+                                                .map(|rows| rows[t][i][k.min(4)])
+                                        };
+                                        value.map(sim_core::result::round_stored)
+                                    })
+                                    .collect::<Vec<_>>()
+                            };
+                            for k in 0..6 {
+                                b.push_bind(amounts(k));
+                            }
+                        },
+                    )
                     .build()
                     .execute(&mut *db)
                     .await?;
             }
-            keys.push("cost_days");
+            if recorded.cost_days.is_some() {
+                keys.push("job_reasons");
+            }
+            if recorded.scrap_days.is_some() {
+                keys.push("scrap_days");
+            }
         }
         if let Some(rows) = recorded.purchases {
             let mut iter = rows.rows.into_iter().peekable();

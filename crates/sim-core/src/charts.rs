@@ -1168,12 +1168,12 @@ impl<'a> Recorder<'a> {
         Ok(())
     }
 
-    pub(crate) fn cost(
+    pub(crate) fn cost<const N: usize>(
         &self,
-        rows: &mut Option<Vec<crate::recording::CostDay>>,
+        rows: &mut Option<Vec<[Decimal; N]>>,
         place: usize,
         now: SchedTime,
-        values: crate::recording::CostDay,
+        values: [Decimal; N],
     ) {
         let Some(days) = rows else { return };
         let day = self.plan.day_ends.partition_point(|end| *end < now);

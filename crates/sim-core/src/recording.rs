@@ -37,6 +37,7 @@ impl Budget {
 pub(crate) struct Allowances {
     pub(crate) centers: Budget,
     pub(crate) costs: Budget,
+    scrap: Budget,
     pub(crate) purchases: Budget,
     shared_stops: Budget,
     pub(crate) releases: Budget,
@@ -47,6 +48,7 @@ impl Allowances {
         Self {
             centers: Budget::new(40_000_000, 1280 << 20, slots),
             costs: Budget::new(300_000, 32 << 20, slots),
+            scrap: Budget::new(300_000, 8 << 20, slots),
             purchases: Budget::new(4_000_000, 2048 << 20, slots),
             shared_stops: Budget::new(1_000_000, 128 << 20, slots),
             releases: Budget::new(4_000_000, 256 << 20, slots),
@@ -61,6 +63,8 @@ pub struct Recordings {
     pub center_days: Option<Vec<Vec<CenterDay>>>,
     /// One vector per trial in site day row order.
     pub cost_days: Option<Vec<Vec<CostDay>>>,
+    /// Value lost at operation end, in site day row order.
+    pub scrap_days: Option<Vec<Vec<[Decimal; 1]>>>,
     /// Active vendor days with one entry per trial.
     pub purchases: Option<Purchases>,
     /// Counted releases and shipments in durable key order within each line.
@@ -247,6 +251,26 @@ mod tests {
     use crate::fixture::{clock, midnight, node, sale, settings};
 
     #[test]
+    fn daily_limits_do_not_borrow_from_other_recordings() {
+        let mut limits = Allowances::new(2);
+        limits.scrap = Budget::new(1, 1024, 1);
+        limits.centers = Budget::new(10, 1, 1);
+        limits.purchases = Budget::new(2, 2048, 1);
+        let mut facts = Recordings::default();
+        facts.start(limits, 2, 1, 1);
+        assert!(facts.center_days.is_none() && facts.scrap_days.is_none());
+        assert!(facts.cost_days.is_some());
+        // Two trials with different vendor days need four stored values.
+        for trial in [1, 0] {
+            let mut rows = Some(limits.purchase_trial(2));
+            PurchaseTrial::change(&mut rows, trial, crate::fixture::date(0), |_| Some(()));
+            facts.add_purchases(trial, 2, rows);
+        }
+        assert!(facts.purchases.is_none());
+        assert!(facts.cost_days.is_some());
+    }
+
+    #[test]
     fn midnight_has_two_dates_and_extra_days_keep_the_close() -> Result<(), crate::SimError> {
         let clock = clock(8, &[]);
         let mut run = settings(4, &["base"]);
@@ -283,8 +307,8 @@ pub struct CenterDay {
     pub stopped_once: u64,
 }
 
-/// Lot size, run time, material, source, scrapped value and job loss.
-pub type CostDay = [Decimal; 6];
+/// Lot size, run time, material, source and job loss.
+pub type CostDay = [Decimal; 5];
 
 /// Counts and money by vendor and local day.
 #[derive(Debug, Default, Clone, Copy)]
@@ -329,7 +353,7 @@ impl Allowances {
     pub(crate) fn purchase_trial(self, trials: usize) -> PurchaseTrial {
         let mut budget = self.purchases;
         budget.values /= trials;
-        budget.bytes /= 2 * trials;
+        budget.bytes = budget.bytes / 2 / trials;
         PurchaseTrial {
             rows: BTreeMap::new(),
             budget,
@@ -357,8 +381,10 @@ impl Recordings {
         self.center_days =
             fits(limits.centers, trials, centers, 32).map(|()| vec![Vec::new(); trials]);
         if sites > 0 {
+            self.scrap_days =
+                fits(limits.scrap, trials, sites, 16).map(|()| vec![Vec::new(); trials]);
             self.cost_days =
-                fits(limits.costs, trials, sites, 96).map(|()| vec![Vec::new(); trials]);
+                fits(limits.costs, trials, sites, 80).map(|()| vec![Vec::new(); trials]);
         }
         let mut budget = limits.purchases;
         budget.bytes /= 2;

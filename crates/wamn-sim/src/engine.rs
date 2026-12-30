@@ -121,7 +121,7 @@ async fn write_cases(
     let mut first = None;
     let mut missing = 0;
     let mut missing_releases = 0;
-    let mut omitted = [0usize; 3];
+    let mut omitted = [0usize; 4];
     for (result, recorded) in receive {
         if progress.is_stopped() {
             break;
@@ -161,6 +161,7 @@ async fn write_cases(
             for (count, missing) in omitted.iter_mut().zip([
                 recorded.center_days.is_none(),
                 recorded.cost_days.is_none(),
+                recorded.scrap_days.is_none(),
                 recorded.purchases.is_none(),
             ]) {
                 *count += usize::from(missing);
@@ -175,6 +176,7 @@ async fn write_cases(
         for (count, text) in omitted.into_iter().zip([
             crate::facts::CENTERS,
             crate::facts::COSTS,
+            crate::facts::SCRAP,
             crate::facts::PURCHASES,
         ]) {
             if count > 0 {

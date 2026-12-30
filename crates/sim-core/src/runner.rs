@@ -440,8 +440,12 @@ impl Run<'_> {
                         state.results.charts = self.charts.case_rows(index, self.data, start)?;
                         state.results.releases =
                             Some(crate::recording::Releases::new(self.allowances.releases));
-                        let centers =
-                            state.results.charts.centers.len() * self.charts.day_ends().len();
+                        let centers = state
+                            .results
+                            .charts
+                            .centers
+                            .len()
+                            .saturating_mul(self.charts.day_ends().len());
                         let sites = state.results.charts.site_days.len();
                         state
                             .results
@@ -751,6 +755,9 @@ fn run_trial(
                 Default::default(),
             );
         }
+        if rows.facts.scrap_days.is_some() {
+            ledger.scrap_days = Some(vec![Default::default(); rows.charts.site_days.len()]);
+        }
         if rows.facts.cost_days.is_some() {
             ledger.costs = Some(vec![Default::default(); rows.charts.site_days.len()]);
         }
@@ -818,6 +825,13 @@ fn run_trial(
                 rows[watch.trial] = costs;
             } else {
                 facts.cost_days = None;
+            }
+        }
+        if let Some(rows) = &mut facts.scrap_days {
+            if let Some(days) = ledger.scrap_days.take() {
+                rows[watch.trial] = days;
+            } else {
+                facts.scrap_days = None;
             }
         }
         facts.add_purchases(

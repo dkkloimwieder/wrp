@@ -225,6 +225,7 @@ pub struct Ledger<'a> {
     recorder: Option<Recorder<'a>>,
     // Present with a recorder.
     pub(crate) vendors: Option<VendorBook<'a>>,
+    pub(crate) scrap_days: Option<Vec<[Decimal; 1]>>,
     pub(crate) costs: Option<Vec<crate::recording::CostDay>>,
     closed: bool,
     // Positions of the sales that were not shipped when the books closed.
@@ -281,6 +282,7 @@ impl<'a> Ledger<'a> {
             reduced_orders: 0,
             recorder: charts.map(|plan| Recorder::new(plan, basis)),
             costs: None,
+            scrap_days: None,
             vendors: charts.map(|_| VendorBook::new(basis)),
             closed: false,
             open_sales: BTreeSet::new(),
@@ -711,17 +713,10 @@ impl<'a> Ledger<'a> {
         self.scrapped_value = add(self.scrapped_value, round_value(value))?;
         if let Some(recorder) = &self.recorder {
             recorder.cost(
-                &mut self.costs,
+                &mut self.scrap_days,
                 self.basis.position(&job.node)?,
                 self.stats.now(),
-                [
-                    Decimal::ZERO,
-                    Decimal::ZERO,
-                    Decimal::ZERO,
-                    Decimal::ZERO,
-                    round_value(value),
-                    Decimal::ZERO,
-                ],
+                [round_value(value)],
             );
         }
         Ok(())
@@ -827,7 +822,6 @@ impl<'a> Ledger<'a> {
                         causes.run_time,
                         causes.material,
                         causes.source,
-                        Decimal::ZERO,
                         if good.is_zero() { value } else { Decimal::ZERO },
                     ],
                 );
