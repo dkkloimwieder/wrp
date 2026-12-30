@@ -1,0 +1,224 @@
+//! Historical facts from the same snapshot as the simulation.
+use crate::Error;
+use rust_decimal::Decimal;
+use sim_core::{
+    input::StartData,
+    recording::{Budget, Recordings},
+    result::SimulationResult,
+};
+use sqlx::{PgConnection, QueryBuilder};
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+pub(crate) const ITEMS: &str = "This run did not save item types and base units. Stock by item type, days of supply and quantities across items are unavailable.";
+pub(crate) const RATES: &str = "This run did not save hourly rates. Costs of open, setup, run, standard, stop, free, waiting and loaded hours and lost cost are unavailable.";
+pub(crate) const DEMAND: &str =
+    "This run did not save demand from all pools. Days of supply are unavailable.";
+pub(crate) const SHARED: &str =
+    "This run did not save shared stops. Factory cost of stops during open hours is unavailable.";
+pub(crate) const LIMIT: usize = 1_000_000;
+
+pub(crate) fn warning(text: &str, cases: usize) -> String {
+    format!("{text} The recording limit was exceeded for {cases} cases.")
+}
+
+type Item = (
+    Uuid,
+    Uuid,
+    Option<&'static str>,
+    Uuid,
+    String,
+    Option<String>,
+);
+type Demand = (i32, Uuid, Uuid, Decimal);
+pub(crate) struct Facts {
+    items: Option<Vec<Item>>,
+    rates: Option<Vec<(Uuid, Decimal)>>,
+    demand: Option<Vec<Demand>>,
+}
+
+fn places(
+    data: &StartData,
+    mut budget: Budget,
+) -> Option<BTreeMap<(Uuid, Uuid), Option<&'static str>>> {
+    let mut places = BTreeMap::new();
+    let mut add = |item: &str, site: &str, group| {
+        let key = (Uuid::parse_str(item).ok()?, Uuid::parse_str(site).ok()?);
+        if let std::collections::btree_map::Entry::Vacant(slot) = places.entry(key) {
+            budget.reserve(1, 512)?;
+            slot.insert(group);
+        }
+        Some(())
+    };
+    for (node, group) in data.basis.item_types() {
+        add(&node.item_id.0, &node.site_location_id.0, Some(group.key()))?;
+    }
+    for sale in &data.bases.first()?.opening.sales {
+        add(&sale.node.item_id.0, &sale.node.site_location_id.0, None)?;
+    }
+    Some(places)
+}
+
+fn demand(data: &StartData, mut budget: Budget) -> Option<Vec<Demand>> {
+    let mut rows = Vec::new();
+    for (number, condition) in (1..).zip(&data.conditions) {
+        for (node, qty) in condition.demand.totals() {
+            budget.reserve(1, 128)?;
+            rows.push((
+                number,
+                Uuid::parse_str(&node.item_id.0).ok()?,
+                Uuid::parse_str(&node.site_location_id.0).ok()?,
+                qty?,
+            ));
+        }
+    }
+    Some(rows)
+}
+
+#[cfg(feature = "test-util")]
+tokio::task_local! {static DEMAND_LIMIT:usize;}
+
+/// Runs a simulation with a smaller demand recording budget in this task.
+#[cfg(feature = "test-util")]
+pub async fn with_demand_limit<F: std::future::Future>(limit: usize, work: F) -> F::Output {
+    DEMAND_LIMIT.scope(limit, work).await
+}
+
+pub(crate) async fn read(
+    db: &mut PgConnection,
+    data: &StartData,
+    rates: &BTreeMap<mrp_core::ExtKey, cost_core::Rate>,
+) -> Result<Facts, Error> {
+    let mut items = None;
+    if let Some(places) = places(data, Budget::new(LIMIT, 128 << 20, 1)) {
+        let mut rows = Vec::with_capacity(places.len());
+        let mut iter = places.into_iter();
+        loop {
+            let batch: Vec<_> = iter.by_ref().take(1000).collect();
+            if batch.is_empty() {
+                items = Some(rows);
+                break;
+            }
+            let ids: Vec<_> = batch.iter().map(|((id, _), _)| *id).collect();
+            let units:Vec<(Uuid,String,Option<String>)>=sqlx::query_as(
+                "SELECT u.id,u.code,u.symbol FROM unnest($1::uuid[]) WITH ORDINALITY x(id,n)
+                 JOIN item i ON i.id=x.id JOIN unit_of_measure u ON u.uom_type_id=i.uom_type_id AND u.base
+                 WHERE octet_length(u.code)+coalesce(octet_length(u.symbol),0)<=192 ORDER BY x.n")
+                .bind(ids).fetch_all(&mut *db).await?;
+            if units.len() != batch.len() {
+                break;
+            }
+            for (((item, site), group), (unit, code, symbol)) in batch.into_iter().zip(units) {
+                rows.push((item, site, group, unit, code, symbol));
+            }
+        }
+    }
+    // Longer shifts change only calendars. All cases use the rates from CostInput.
+    let mut budget = Budget::new(100_000, 16 << 20, 1);
+    let rates = data
+        .basis
+        .center_ids()
+        .map(|id| {
+            budget.reserve(1, 128)?;
+            let rate = rates.get(id)?;
+            Some((
+                Uuid::parse_str(&id.0).ok()?,
+                rate.labor?.checked_add(rate.overhead?)?,
+            ))
+        })
+        .collect();
+    let limit = LIMIT;
+    #[cfg(feature = "test-util")]
+    let limit = DEMAND_LIMIT.try_with(|l| *l).unwrap_or(limit);
+    Ok(Facts {
+        items,
+        rates,
+        demand: demand(data, Budget::new(limit, 128 << 20, 1)),
+    })
+}
+
+impl Facts {
+    fn sources(&self) -> [(&'static str, bool, &'static str); 3] {
+        [
+            ("item_facts", self.items.is_some(), ITEMS),
+            ("center_rates", self.rates.is_some(), RATES),
+            ("demand", self.demand.is_some(), DEMAND),
+        ]
+    }
+    pub(crate) fn warn(&self, warnings: &mut Vec<String>, cases: usize) {
+        for (_, saved, text) in self.sources() {
+            if !saved {
+                warnings.push(warning(text, cases));
+            }
+        }
+    }
+    async fn shared(&self, db: &mut PgConnection, id: Uuid) -> Result<(), Error> {
+        let keys: Vec<_> = self
+            .sources()
+            .into_iter()
+            .filter_map(|(k, s, _)| s.then_some(k))
+            .collect();
+        sqlx::query("UPDATE sim_run SET recorded_metric_facts=$2 WHERE id=$1 AND status='running'")
+            .bind(id)
+            .bind(keys)
+            .execute(&mut *db)
+            .await?;
+        // Bounded binary batches. A label pair has at most 192 bytes.
+        for batch in self.items.as_deref().unwrap_or_default().chunks(1000) {
+            QueryBuilder::new("INSERT INTO sim_item_fact(sim_run_id,item_id,site_location_id,item_type,base_unit_id,base_unit_code,base_unit_symbol) ")
+            .push_values(batch,|mut b,(i,s,t,u,c,l)|{b.push_bind(id).push_bind(i).push_bind(s).push_bind(t).push_bind(u).push_bind(c).push_bind(l);}).build().execute(&mut *db).await?;
+        }
+        for batch in self.rates.as_deref().unwrap_or_default().chunks(1000) {
+            QueryBuilder::new(
+                "INSERT INTO sim_center_fact(sim_run_id,work_center_id,hourly_rate) ",
+            )
+            .push_values(batch, |mut b, (c, r)| {
+                b.push_bind(id).push_bind(c).push_bind(r);
+            })
+            .build()
+            .execute(&mut *db)
+            .await?;
+        }
+        for batch in self.demand.as_deref().unwrap_or_default().chunks(1000) {
+            QueryBuilder::new("INSERT INTO sim_item_demand(sim_run_id,condition_number,item_id,site_location_id,demand_qty) ")
+            .push_values(batch,|mut b,(n,i,s,q)|{b.push_bind(id).push_bind(n).push_bind(i).push_bind(s).push_bind(q);}).build().execute(&mut *db).await?;
+        }
+        Ok(())
+    }
+    pub(crate) async fn write(
+        &self,
+        db: &mut PgConnection,
+        id: Uuid,
+        result: &SimulationResult,
+        recorded: Recordings,
+    ) -> Result<(), Error> {
+        let (p, c) = result.cases[0].case.numbers();
+        if (p, c) == (1, 1) {
+            self.shared(db, id).await?;
+        }
+        let (p, c) = (i64::from(p), i64::from(c));
+        let mut keys = Vec::new();
+        if let Some(rows) = recorded.shared_stops {
+            for (center, week, seconds) in rows {
+                sqlx::query("INSERT INTO sim_shared_stop VALUES($1,$2,$3,$4::text::uuid,$5,$6)")
+                    .bind(id)
+                    .bind(p)
+                    .bind(c)
+                    .bind(&result.charts.centers[center].work_center_id.0)
+                    .bind(week)
+                    .bind(seconds)
+                    .execute(&mut *db)
+                    .await?;
+            }
+            keys.push("shared_stops");
+        }
+        sqlx::query("INSERT INTO sim_case_recording VALUES($1,$2,$3,$4)")
+            .bind(id)
+            .bind(p)
+            .bind(c)
+            .bind(keys)
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+}

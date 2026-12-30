@@ -261,6 +261,15 @@ fn started(good: Decimal, yield_pct: Decimal) -> Result<Decimal, SimError> {
 }
 
 impl AverageDemand {
+    /// Returns total input demand from all pools, including dependent demand and warm-up.
+    /// A missing sum means the optional recording would overflow.
+    pub fn totals(&self) -> impl Iterator<Item = (&NodeKey, Option<Decimal>)> {
+        self.places
+            .iter()
+            .filter(|(_, n)| n.common > Decimal::ZERO || n.other > Decimal::ZERO)
+            .map(|(k, n)| (k, n.common.checked_add(n.other)))
+    }
+
     /// Returns the average units of one day in the common pool, not rounded.
     pub(crate) fn of_day(&self, node: &NodeKey) -> Decimal {
         let days = Decimal::from(self.days.max(1));

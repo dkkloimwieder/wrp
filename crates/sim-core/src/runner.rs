@@ -109,7 +109,7 @@ impl RunWatch for NoRunWatch {}
 /// panic.
 pub fn run(data: &StartData, watch: &impl RunWatch) -> Result<SimulationResult, SimError> {
     let rows = Mutex::new(BTreeMap::new());
-    execute(data, watch, true, |result| {
+    execute(data, watch, true, |result, _| {
         lock(&rows).insert(result.cases[0].case, result);
     })?;
     let mut all = empty_result();
@@ -151,6 +151,18 @@ pub fn run_cases(
     watch: &impl RunWatch,
     send: impl Fn(SimulationResult) + Sync,
 ) -> Result<(), SimError> {
+    execute(data, watch, false, |r, _| send(r))
+}
+
+/// Streams a case and its complete optional recordings together.
+///
+/// # Errors
+/// Returns the same failures as [run_cases].
+pub fn recorded_cases(
+    data: &StartData,
+    watch: &impl RunWatch,
+    send: impl Fn(SimulationResult, crate::recording::Recordings) + Sync,
+) -> Result<(), SimError> {
     execute(data, watch, false, send)
 }
 
@@ -166,7 +178,7 @@ fn execute(
     data: &StartData,
     watch: &impl RunWatch,
     collect_all: bool,
-    send: impl Fn(SimulationResult) + Sync,
+    send: impl Fn(SimulationResult, crate::recording::Recordings) + Sync,
 ) -> Result<(), SimError> {
     let settings = &data.settings;
     let conditions = 0..settings.conditions.len();
@@ -201,6 +213,11 @@ fn execute(
         trials,
         cases: cases.collect(),
         charts: &charts,
+        concurrent: if collect_all {
+            data.cases.len()
+        } else {
+            data.cases.len().min(threads.saturating_add(3))
+        },
         send: &send,
         next: AtomicUsize::new(0),
         end: AtomicUsize::new(pairs),
@@ -344,7 +361,8 @@ impl CaseRun {
 struct Run<'a> {
     data: &'a StartData,
     charts: &'a ChartPlan,
-    send: &'a (dyn Fn(SimulationResult) + Sync),
+    concurrent: usize,
+    send: &'a (dyn Fn(SimulationResult, crate::recording::Recordings) + Sync),
     trials: usize,
     next: AtomicUsize,
     /// Pairs from this position on have no use. It is lower than the number of all
@@ -534,7 +552,7 @@ impl Run<'_> {
         let finished = std::mem::take(&mut *state);
         drop(state);
         match self.result(index, finished) {
-            Ok(result) => (self.send)(result),
+            Ok((result, facts)) => (self.send)(result, facts),
             Err(error) => *lock(&case.error) = Some(error),
         }
     }
@@ -558,7 +576,12 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn result(&self, index: usize, state: CaseState) -> Result<SimulationResult, SimError> {
+    fn result(
+        &self,
+        index: usize,
+        state: CaseState,
+    ) -> Result<(SimulationResult, crate::recording::Recordings), SimError> {
+        let mut facts = crate::recording::Recordings::default();
         let settings = &self.data.settings;
         let start = &self.data.cases[index];
         let mut result = empty_result();
@@ -582,6 +605,7 @@ impl Run<'_> {
                 let mut charts = state.results.charts;
                 (charts.late_reasons, charts.late_lines) = state.results.late.rows(case);
                 let checks = state.results.checks;
+                facts.record(&checks, self.concurrent);
                 (charts.item_checks, charts.center_weeks) =
                     checks.rows(self.data, case, self.trials)?;
                 let inputs = self.data.inputs(start)?;
@@ -613,7 +637,7 @@ impl Run<'_> {
             item_changes: start.item_changes.clone(),
         });
 
-        Ok(result)
+        Ok((result, facts))
     }
 }
 

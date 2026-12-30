@@ -11,6 +11,11 @@ use crate::tables::{MRP_RESULTS, SCHEDULING_DETAILS, SCHEDULING_RESULTS};
 const SIMULATIONS: &[&str] = &[
     "sim_run",
     "sim_case",
+    "sim_case_recording",
+    "sim_shared_stop",
+    "sim_item_fact",
+    "sim_center_fact",
+    "sim_item_demand",
     "sim_result",
     "sim_item_cost",
     "sim_daily",

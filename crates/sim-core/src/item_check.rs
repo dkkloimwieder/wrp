@@ -191,6 +191,7 @@ pub(crate) struct TrialCheck {
 struct WeekValues {
     waiting: u64,
     stopped: u64,
+    stopped_once: u64,
     held: u64,
     gap: u64,
     late_days_behind: u64,
@@ -519,7 +520,11 @@ impl TrialRecords<'_> {
                 }
                 for row in times.stopped.get(station).into_iter().flatten() {
                     self.by_week(*row, |week, seconds| {
-                        found.weeks.entry((*center, week)).or_default().stopped += seconds;
+                        let values = found.weeks.entry((*center, week)).or_default();
+                        values.stopped += seconds;
+                        if Some(center) == self.basis.centers_of(station).iter().min() {
+                            values.stopped_once += seconds;
+                        }
                     })?;
                 }
             }
@@ -820,6 +825,15 @@ pub(crate) struct CheckSums {
 }
 
 impl CheckSums {
+    pub(crate) fn shared_stops(
+        &self,
+    ) -> impl Iterator<Item = (usize, NaiveDate, impl Iterator<Item = u64>)> {
+        self.weeks
+            .iter()
+            .filter(|(_, v)| v.iter().any(|w| w.stopped != w.stopped_once))
+            .map(|(&(center, week), v)| (center, week, v.iter().map(|w| w.stopped_once)))
+    }
+
     /// Adds a trial by its position.
     pub(crate) fn add(
         &mut self,
