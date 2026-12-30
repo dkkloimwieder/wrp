@@ -346,6 +346,9 @@ impl Plan {
         match dimension {
             Dimension::Policy | Dimension::Condition | Dimension::Trial => KeyValue::Number(number),
             Dimension::Day | Dimension::Week | Dimension::Month => KeyValue::Date(date_of(number)),
+            Dimension::Reason | Dimension::OrderType => {
+                KeyValue::Class(activity::class(dimension, number))
+            }
             Dimension::ItemType => KeyValue::Class(item_type(number)),
             Dimension::LateClass => KeyValue::Class(late_class(number).key()),
             _ => {
@@ -458,6 +461,8 @@ impl Table {
 /// Where the values of some metrics come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Place {
+    Reasons,
+    Orders,
     Releases,
     Trials,
     Days,
@@ -512,6 +517,11 @@ fn place(metric: &Metric, tables: Recorded, used: &BTreeSet<Dimension>) -> Place
     let dated = used.contains(&Dimension::Day)
         || used.contains(&Dimension::Week)
         || used.contains(&Dimension::Month);
+    if metric.order_activity()
+        && (metric.key == "item_orders" || detailed || metric.choice == Some("orders_pct"))
+    {
+        return Place::Orders;
+    }
     if metric.purchase_detail() && (dated || metric.choice == Some("highest_days")) {
         return Place::PurchaseDays;
     }
@@ -547,6 +557,7 @@ fn place(metric: &Metric, tables: Recorded, used: &BTreeSet<Dimension>) -> Place
         }
         Source::Weekly => Place::CenterDays,
         Source::Shipments => Place::Sites,
+        Source::Activity => Place::Reasons,
         Source::Sales => Place::Lines,
         Source::Days(..) if metric.key == super::STOCK_VALUE && used.contains(&Dimension::Item) => {
             if tables.item_weeks {
@@ -617,7 +628,9 @@ async fn check_values(
     let filters = &plan.query.filters;
     let (table, date, factor, limit) = match place {
         // Trials alone are bounded by the case and trial limits.
-        Place::Trials | Place::Releases | Place::PurchaseDays => return Ok(()),
+        Place::Reasons | Place::Orders | Place::Trials | Place::Releases | Place::PurchaseDays => {
+            return Ok(());
+        }
         Place::Days => ("sim_daily", Some("day"), trials, MAX_DAY_VALUES),
         Place::Sites => ("sim_site_daily", Some("day"), trials, MAX_SITE_VALUES),
         Place::Lines => (
@@ -688,6 +701,7 @@ pub(super) fn check_count(rows: usize, factor: usize, limit: usize) -> Result<()
     Ok(())
 }
 
+mod activity;
 pub(super) mod history;
 mod releases;
 pub use history::BaseUnit;
@@ -820,7 +834,9 @@ pub(super) async fn prepare(
     } else {
         known.as_slice()
     };
-    if places.contains_key(&Place::Releases)
+    if places.contains_key(&Place::Orders)
+        || places.contains_key(&Place::Reasons)
+        || places.contains_key(&Place::Releases)
         || places.contains_key(&Place::PurchaseDays)
         || used.iter().any(|d| d.value_type() == DimensionType::Date)
             && (!matches!(retained, Retained::Page)
@@ -828,6 +844,7 @@ pub(super) async fn prepare(
     {
         plan.calendar = super::distribution::calendar(db, run.id, &plan.query.filters).await?;
     }
+    activity::check(db, run.id, &plan, checked, &places).await?;
     if let Some(metrics) = places.get(&Place::Releases) {
         releases::check(db, run.id, &plan, checked, metrics).await?;
     }
@@ -1159,6 +1176,7 @@ async fn load(
     let plan = Arc::clone(&table.plan);
     let filters = &plan.query.filters;
     match place {
+        Place::Reasons | Place::Orders => activity::load(db, run, case, table, place).await,
         Place::Releases => {
             let rows = releases::rows(db, run, case, filters).await?;
             blocking(move || {
@@ -2798,8 +2816,15 @@ fn select(
             sql.push(")");
         }
     }
+    if let Some(types) = &filters.order_type {
+        sql.push(" AND order_type=ANY(")
+            .push_bind(types.iter().cloned().collect::<Vec<_>>())
+            .push(")");
+    }
     if filters.item_type.is_some() || filters.ids.contains_key(&Dimension::BaseUnit) {
-        let table = if table == releases::SOURCE {
+        let table = if table == activity::BOOKINGS {
+            "bookings"
+        } else if table == releases::SOURCE {
             "release_rows"
         } else {
             table
@@ -3270,6 +3295,21 @@ async fn present_ids(
         _ => "work_center_id",
     };
     let mut ids = BTreeSet::new();
+    if places
+        .get(&Place::Orders)
+        .is_some_and(|ms| ms.iter().any(|m| m.choice == Some("orders_pct")))
+    {
+        let mut sql = select(
+            &format!("DISTINCT {column}"),
+            "sim_order_period",
+            None,
+            run,
+            None,
+            filters,
+        );
+        releases::restrict(&mut sql, cases);
+        ids.extend(sql.build_query_scalar::<Uuid>().fetch_all(&mut *db).await?);
+    }
     if places.contains_key(&Place::Centers) {
         // Every trial has the same work centers, so one row is enough.
         let centers: Vec<Uuid> = sqlx::query_scalar(
@@ -3288,6 +3328,8 @@ async fn present_ids(
         ids.extend(centers);
     }
     for (place, table, date) in [
+        (Place::Orders, "sim_item_order_day", Some("day")),
+        (Place::Reasons, "sim_line_result", Some("need_date")),
         (Place::Sites, "sim_site_daily", Some("day")),
         (Place::Lines, "sim_line_result", Some("need_date")),
         (Place::Releases, releases::SOURCE, None),
@@ -3302,7 +3344,7 @@ async fn present_ids(
         if places.contains_key(&place) {
             let columns = format!("DISTINCT {column}");
             let mut sql = select(&columns, table, date, run, None, filters);
-            if place == Place::Releases {
+            if matches!(place, Place::Releases | Place::Reasons | Place::Orders) {
                 releases::restrict(&mut sql, cases);
             }
             ids.extend(sql.build_query_scalar::<Uuid>().fetch_all(&mut *db).await?);
@@ -3717,6 +3759,12 @@ pub(super) async fn describe(
                     .map(|n| item_member(item_type(n)))
                     .collect(),
             ),
+            Dimension::Reason | Dimension::OrderType => Some(
+                numbers
+                    .into_iter()
+                    .map(|n| activity::member(activity::class(*dimension, n)))
+                    .collect(),
+            ),
             Dimension::LateClass => Some(LateClass::ALL.map(class_member).into()),
             _ => {
                 let rows = plan.records.get(dimension).map(|records| &records.rows);
@@ -3788,6 +3836,21 @@ pub(super) async fn describe(
                     .map(item_member)
                     .collect(),
             ),
+            Dimension::Reason | Dimension::OrderType => {
+                let filter = if dimension == Dimension::Reason {
+                    &query.filters.reason
+                } else {
+                    &query.filters.order_type
+                };
+                Some(
+                    dimension
+                        .activity_classes()
+                        .iter()
+                        .filter(|k| filter.as_ref().is_some_and(|v| v.contains(**k)))
+                        .map(|k| activity::member(k))
+                        .collect(),
+                )
+            }
             Dimension::LateClass => {
                 let classes = query.filters.late_class.iter().flatten();
                 Some(classes.copied().map(class_member).collect())

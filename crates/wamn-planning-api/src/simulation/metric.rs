@@ -107,6 +107,19 @@ fn read_filter(filters: &mut MetricFilters, name: &str, text: &str) -> Result<()
         Dimension::Policy => filters.policy = Some(numbers()?),
         Dimension::Condition => filters.condition = Some(numbers()?),
         Dimension::Trial => filters.trial = Some(numbers()?),
+        Dimension::Reason | Dimension::OrderType => {
+            let set = Some(values(name, text, |word| {
+                dimension
+                    .activity_classes()
+                    .contains(&word)
+                    .then(|| word.to_owned())
+            })?);
+            if dimension == Dimension::Reason {
+                filters.reason = set;
+            } else {
+                filters.order_type = set;
+            }
+        }
         Dimension::ItemType => {
             filters.item_type = Some(values(name, text, |word| {
                 matches!(word, "finished" | "assembly" | "purchased").then(|| word.to_owned())

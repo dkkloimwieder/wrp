@@ -308,7 +308,29 @@ pub(super) async fn read(
         }
         let mut invalid = BTreeMap::new();
         for &case in cases {
-            if *place == Place::Releases {
+            if *place == Place::Orders {
+                let rows = activity::orders(db, run.id, case, &q.filters).await?;
+                for row in rows {
+                    let mut g = row.key.group(plan, &h, case, row.day);
+                    for &trial in &trials {
+                        if row.orders[trial] == 0 {
+                            continue;
+                        }
+                        for (d, v) in q.by.iter().zip(&mut g) {
+                            if *d == Dimension::Trial {
+                                *v = u32::try_from(trial + 1).unwrap_or_default();
+                            }
+                        }
+                        for &m in &quantities {
+                            if let Err(e) =
+                                h.include(q, m, g, row.key.item_id, row.key.site_location_id)
+                            {
+                                invalid.insert(m.key, e);
+                            }
+                        }
+                    }
+                }
+            } else if *place == Place::Releases {
                 let rows = releases::rows(db, run.id, case, &q.filters).await?;
                 for &m in &quantities {
                     releases::population(plan, case, &rows, &trials, m, |group, row| {

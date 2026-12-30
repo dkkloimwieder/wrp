@@ -12,6 +12,22 @@ pub(super) const WEEKLY: &[Dimension] = &[
 
 const EXTRA: &[Metric] = &[
     metric(
+        "late_reasons",
+        "Late days by reason",
+        MetricUnit::Days,
+        LOWER,
+        Source::Activity,
+        "Booked days of late and open lines by first need date.",
+    ),
+    metric(
+        "item_orders",
+        "Item orders",
+        MetricUnit::Count,
+        None,
+        Source::Activity,
+        "Real orders placed in the selected period, including purchases.",
+    ),
+    metric(
         "shipped_goods",
         "Shipped goods",
         MetricUnit::Money,
@@ -107,7 +123,16 @@ fn choices(m: &Metric) -> &'static [&'static str] {
         "waiting_hours" => &["hours", "average_queue", "cost", "open_pct"],
         "load_pct" => &["open_pct", "hours", "cost"],
         "efficiency_pct" => &["efficiency_pct", "lost_hours", "lost_cost"],
-        "reduced_orders" | "vendor_orders" => &["orders"],
+        "late_reasons" => &["days", "days_pct", "lines"],
+        "item_orders" => &[
+            "orders",
+            "quantity",
+            "average_size",
+            "setup_hours",
+            "setup_cost",
+        ],
+        "reduced_orders" => &["orders", "orders_pct"],
+        "vendor_orders" => &["orders"],
         "vendor_deliveries" => &["deliveries"],
         "vendor_on_time_pct" => &["deliveries_pct", "deliveries"],
         "vendor_late" => &["deliveries", "deliveries_pct"],
@@ -135,7 +160,9 @@ fn selection(mut m: Metric, key: &'static str) -> Metric {
     m.unit = match key {
         "value" | "cost" | "lost_cost" => Money,
         "days_of_supply" => Days,
-        "quantity" => ItemUnit,
+        "quantity" | "average_size" => ItemUnit,
+        "setup_cost" => Money,
+        "setup_hours" => Hours,
         "lines" | "orders" | "items" | "deliveries" => Count,
         "highest_days" | "total_days" => Days,
         "hours" | "lost_hours" => Hours,
@@ -236,6 +263,9 @@ pub(super) fn select(m: &'static Metric, key: &str, faults: &mut Faults) -> &'st
 }
 
 impl Metric {
+    pub(super) fn order_activity(&self) -> bool {
+        self.key == "item_orders" || self.key == "reduced_orders" && self.choice.is_some()
+    }
     pub(super) fn release_metric(&self) -> bool {
         self.choice.is_some() && matches!(self.key, OPEN_LATE_LINES | "shipped_goods")
     }
@@ -277,7 +307,11 @@ impl Metric {
             )
     }
     pub(super) fn detail(&self) -> Option<(&'static str, &'static str)> {
-        if self.station_detail() {
+        if self.order_activity() {
+            Some(("item_orders", crate::facts::ORDERS))
+        } else if self.key == "late_reasons" {
+            Some(("line_reasons", crate::facts::REASONS))
+        } else if self.station_detail() {
             Some(("center_details", crate::facts::CENTERS))
         } else if self.purchase_detail() {
             Some(("purchase_days", crate::facts::PURCHASES))
@@ -294,11 +328,15 @@ impl Metric {
     }
 
     pub(super) fn quantity(&self) -> bool {
-        matches!(self.choice, Some("quantity" | "quantity_pct"))
+        matches!(
+            self.choice,
+            Some("quantity" | "quantity_pct" | "average_size")
+        )
     }
     pub(super) fn aggregation(&self) -> &'static str {
         match self.choice {
-            Some("lines") if self.key == "shipped_goods" => "distinct",
+            Some("average_size") => "ratio",
+            Some("lines") if matches!(self.key, "shipped_goods" | "late_reasons") => "distinct",
             Some("highest_days") => "maximum",
             Some("average_days" | "average_queue" | "days_of_supply") => "ratio",
             _ if self.unit == MetricUnit::Percent => "ratio",
@@ -325,6 +363,12 @@ impl MetricRequest {
     pub(super) fn new_combination(&self) -> bool {
         if self.metrics.iter().any(|k| k == OPEN_LATE_LINES)
             && sales_dimensions(&self.by, &self.filters)
+            || self.filters.order_type.is_some()
+            || self.filters.reason.is_some()
+            || self
+                .by
+                .iter()
+                .any(|d| matches!(d.as_str(), "order_type" | "reason"))
             || self.filters.item_type.is_some()
             || self.filters.ids.contains_key(&Dimension::BaseUnit)
             || self.by.iter().any(|d| d == "item_type")
@@ -435,6 +479,9 @@ impl Metric {
             "waiting_hours" => t.waits || t.center_days,
             STOP_OPEN_HOURS => t.stops,
             "scrapped_value" => t.scrap,
+            "late_reasons" => t.reasons,
+            "item_orders" => t.orders,
+            "reduced_orders" if self.choice == Some("orders_pct") => t.orders && t.periods,
             "reduced_orders" => t.reduced,
             _ => true,
         }
@@ -488,6 +535,18 @@ impl Metric {
         }
         let key = h.unit_key;
         let (label, base) = match key {
+            "days_pct" => (
+                "Percent of late days",
+                Some("All booked late days before the reason filter"),
+            ),
+            "lines" if self.key == "late_reasons" => ("Affected lines", None),
+            "orders_pct" if self.key == "reduced_orders" => (
+                "Percent of reduced orders",
+                Some("Distinct work orders and transfers eligible in the period"),
+            ),
+            "average_size" => ("Average order size", Some("Orders placed")),
+            "setup_hours" => ("Setup hours", None),
+            "setup_cost" => ("Setup cost", None),
             "quantity_pct" if self.key == OPEN_LATE_LINES => (
                 "Percent of overdue quantity",
                 Some("Quantity due through each day"),
@@ -587,7 +646,7 @@ impl Metric {
             (OPEN_LATE_LINES, "value") => {
                 "Estimated value of due releases still open at day end, averaged by elapsed time."
             }
-            (_, "orders_pct") => {
+            (_, "orders_pct") if self.key != "reduced_orders" => {
                 "Sales orders with at least one matching line as a percent of the orders due in the same group, with an order counted once in each group where it has a line."
             }
             (_, "average_queue") => {
@@ -604,6 +663,25 @@ impl Metric {
             }
             ("scrapped_value", "estimate_pct") => {
                 "The value of lost parts and work, including losses on open jobs, as a percent of the estimated good output of completed jobs in the period."
+            }
+            ("late_reasons", "days_pct") => {
+                "Booked days divided by all booked days in the group before selecting reasons."
+            }
+            ("late_reasons", "lines") => {
+                "Distinct affected sales lines. A line may have several reasons."
+            }
+            ("item_orders", "quantity") => "Original quantities of orders placed in the period.",
+            ("item_orders", "average_size") => {
+                "Original quantity divided by the number of orders placed."
+            }
+            ("item_orders", "setup_hours") => {
+                "Setup seconds of operations started in the period divided by 3600."
+            }
+            ("item_orders", "setup_cost") => {
+                "Setup valued at each operation rate on the start date."
+            }
+            ("reduced_orders", "orders_pct") => {
+                "First reductions as a percent of distinct jobs and transfers eligible on any selected day."
             }
             (_, "lines_pct") => "Matching lines as a percent of all lines due in the group.",
             (_, "quantity_pct") => {
@@ -666,6 +744,13 @@ impl Metric {
             percent: h.percent,
             aggregation: h.aggregation,
             numerator: match key {
+                "average_size" | "quantity" if self.key == "item_orders" => {
+                    "Original order quantity"
+                }
+                "orders_pct" if self.key == "reduced_orders" => "First reductions",
+                "setup_cost" => "Setup cost",
+                "setup_hours" => "Setup hours",
+                "lines" if self.key == "late_reasons" => "Distinct affected lines",
                 "quantity_pct" if self.key == OPEN_LATE_LINES => "Open due quantity at day end",
                 "orders_pct" if self.key == OPEN_LATE_LINES => {
                     "Orders with an open due release at day end"
@@ -693,13 +778,23 @@ impl Metric {
 
 pub(super) fn new_period(m: &Metric, by: &[String], filters: &MetricFilters) -> bool {
     let unit = default_unit(m);
-    unit.detail().is_some()
+    unit.order_activity()
         && (by
             .iter()
-            .any(|d| matches!(d.as_str(), "day" | "week" | "month"))
-            || filters.day != DateFilter::default()
-            || filters.week != DateFilter::default()
-            || filters.month != DateFilter::default()
-            || unit.cost_detail()
-                && (by.iter().any(|d| d == "site") || filters.ids.contains_key(&Dimension::Site)))
+            .any(|d| matches!(d.as_str(), "item" | "site" | "order_type"))
+            || filters.order_type.is_some()
+            || filters
+                .ids
+                .keys()
+                .any(|d| matches!(d, Dimension::Item | Dimension::Site)))
+        || unit.detail().is_some()
+            && (by
+                .iter()
+                .any(|d| matches!(d.as_str(), "day" | "week" | "month"))
+                || filters.day != DateFilter::default()
+                || filters.week != DateFilter::default()
+                || filters.month != DateFilter::default()
+                || unit.cost_detail()
+                    && (by.iter().any(|d| d == "site")
+                        || filters.ids.contains_key(&Dimension::Site)))
 }

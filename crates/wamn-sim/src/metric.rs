@@ -83,13 +83,35 @@ pub enum Dimension {
     WorkCenter,
     /// A class of days late.
     LateClass,
+    /// A booked reason for late days.
+    Reason,
+    /// A make, buy or transfer order.
+    OrderType,
     /// A vendor.
     Vendor,
 }
 
 impl Dimension {
+    /// Class keys for order activity and late bookings.
+    #[must_use]
+    pub fn activity_classes(self) -> &'static [&'static str] {
+        match self {
+            Self::Reason => &[
+                "late_delivery",
+                "late_transfer",
+                "station_wait",
+                "stop",
+                "slow_work",
+                "no_free_hours",
+                "started_too_late",
+            ],
+            Self::OrderType => &["make", "buy", "transfer"],
+            _ => &[],
+        }
+    }
+
     /// All dimensions in the order of the list.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::Policy,
         Self::Condition,
         Self::Trial,
@@ -105,6 +127,8 @@ impl Dimension {
         Self::Line,
         Self::WorkCenter,
         Self::LateClass,
+        Self::Reason,
+        Self::OrderType,
         Self::Vendor,
     ];
 
@@ -127,6 +151,8 @@ impl Dimension {
             Self::Line => "line",
             Self::WorkCenter => "work_center",
             Self::LateClass => "late_class",
+            Self::Reason => "reason",
+            Self::OrderType => "order_type",
             Self::Vendor => "vendor",
         }
     }
@@ -150,6 +176,8 @@ impl Dimension {
             Self::Line => "Sales line",
             Self::WorkCenter => "Work center",
             Self::LateClass => "Days late",
+            Self::Reason => "Reason",
+            Self::OrderType => "Order type",
             Self::Vendor => "Vendor",
         }
     }
@@ -160,7 +188,9 @@ impl Dimension {
         match self {
             Self::Policy | Self::Condition | Self::Trial => DimensionType::Number,
             Self::Day | Self::Week | Self::Month => DimensionType::Date,
-            Self::LateClass | Self::ItemType => DimensionType::Class,
+            Self::Reason | Self::OrderType | Self::LateClass | Self::ItemType => {
+                DimensionType::Class
+            }
             _ => DimensionType::Id,
         }
     }
@@ -184,6 +214,8 @@ impl Dimension {
             Self::Line => &["line"],
             Self::WorkCenter => &["work_center"],
             Self::LateClass => &["late_class"],
+            Self::Reason => &["reason"],
+            Self::OrderType => &["order_type"],
             Self::Vendor => &["vendor"],
         }
     }
@@ -483,7 +515,7 @@ pub enum DateBasis {
     ShipmentDate,
     /// The day a job ended.
     CompletionDate,
-    /// The day a purchase was placed.
+    /// The day an order was placed.
     OrderDate,
     /// The first promised receipt date.
     ReceiptDate,
@@ -612,6 +644,7 @@ type OfTrial = fn(&TrialValues) -> Option<Decimal>;
 /// The place of the values of a metric.
 #[derive(Debug, Clone, Copy)]
 enum Source {
+    Activity,
     Sales,
     Weekly,
     Shipments,
@@ -824,6 +857,36 @@ impl Metric {
     /// Returns every dimension that a complete run can answer.
     #[must_use]
     pub fn dimensions(&self) -> &'static [Dimension] {
+        if self.key == "late_reasons" {
+            return &[
+                Dimension::Policy,
+                Dimension::Condition,
+                Dimension::Trial,
+                Dimension::Day,
+                Dimension::Week,
+                Dimension::Month,
+                Dimension::Item,
+                Dimension::Site,
+                Dimension::Customer,
+                Dimension::Order,
+                Dimension::Line,
+                Dimension::Reason,
+            ];
+        }
+        if self.order_activity() {
+            return &[
+                Dimension::Policy,
+                Dimension::Condition,
+                Dimension::Trial,
+                Dimension::Day,
+                Dimension::Week,
+                Dimension::Month,
+                Dimension::Item,
+                Dimension::Site,
+                Dimension::OrderType,
+                Dimension::ItemType,
+            ];
+        }
         if self.station_detail() {
             return CENTERS;
         }
@@ -848,6 +911,7 @@ impl Metric {
             return STOCK;
         }
         match self.source {
+            Source::Activity => unreachable!("activity dimensions are defined by the measure"),
             Source::Weekly => units::WEEKLY,
             Source::Shipments => SITE_DAYS,
             Source::Trial(_) => TRIALS,
@@ -900,6 +964,12 @@ impl Metric {
 
     /// Whether a group without any fact has zero and not an unknown value.
     fn is_sum(&self) -> bool {
+        if self.order_activity() || self.key == "late_reasons" {
+            return !matches!(
+                self.choice,
+                Some("average_size" | "orders_pct" | "days_pct")
+            );
+        }
         if self.unit == MetricUnit::Percent {
             return false;
         }
@@ -935,6 +1005,9 @@ impl Metric {
 
     /// Whether to omit incomplete periods when counting weeks or months.
     fn is_sum_over_days(&self) -> bool {
+        if self.order_activity() || self.key == "late_reasons" {
+            return self.is_sum();
+        }
         if self.purchase_detail() || self.cost_detail() {
             return self.aggregation() == "sum";
         }
@@ -993,6 +1066,14 @@ impl Metric {
     /// Returns the date used for calendar groups, if the metric has one.
     #[must_use]
     pub fn date_basis(&self) -> Option<DateBasis> {
+        if self.order_activity() {
+            return Some(match (self.key, self.choice) {
+                ("reduced_orders", _) | (_, Some("setup_hours" | "setup_cost")) => {
+                    DateBasis::CalendarDay
+                }
+                _ => DateBasis::OrderDate,
+            });
+        }
         if self.purchase_detail() {
             return Some(match self.key {
                 "vendor_orders" => DateBasis::OrderDate,
@@ -1015,7 +1096,7 @@ impl Metric {
             | Source::Items { .. }
             | Source::Centers(..)
             | Source::RunTimes(_) => Some(DateBasis::CalendarDay),
-            Source::Lines(..) | Source::Sales => Some(DateBasis::NeedDate),
+            Source::Activity | Source::Lines(..) | Source::Sales => Some(DateBasis::NeedDate),
             Source::Weekly => Some(DateBasis::CalendarDay),
             Source::Shipments => Some(DateBasis::ShipmentDate),
             Source::Trial(_) | Source::Supply(_) | Source::Vendors(_) => None,
@@ -1037,6 +1118,16 @@ impl Metric {
         }
         if self.choice.is_some() && !self.has_facts(tables) {
             return &[];
+        }
+        if self.order_activity() {
+            if !tables.orders {
+                return TRIALS;
+            }
+            return if tables.facts {
+                self.dimensions()
+            } else {
+                &self.dimensions()[..9]
+            };
         }
         if self.station_detail() && tables.centers {
             return if tables.center_days {
@@ -1091,6 +1182,7 @@ impl Metric {
             return ITEMS;
         }
         let (stored, total) = match self.source {
+            Source::Activity => (tables.reasons, None),
             Source::Weekly => (tables.centers, None),
             Source::Shipments => (tables.sites, None),
             Source::Sales => (tables.lines, None),
@@ -1143,6 +1235,17 @@ impl Metric {
 
     /// Returns why a run without the table of this metric answers less.
     fn reason(&self, tables: Recorded) -> &'static str {
+        if self.order_activity() {
+            if !tables.orders {
+                return crate::facts::ORDERS;
+            }
+            if self.choice == Some("orders_pct") && !tables.periods {
+                return crate::facts::PERIODS;
+            }
+            if !tables.facts {
+                return crate::facts::ITEMS;
+            }
+        }
         if self.release_metric() && !tables.releases {
             return crate::facts::RELEASES;
         }
@@ -1818,6 +1921,9 @@ fn named(settings: &Map<String, Value>) -> (String, Map<String, Value>) {
 /// The tables for charts that have rows of a run.
 #[derive(Debug, Clone, Copy)]
 struct Recorded {
+    reasons: bool,
+    orders: bool,
+    periods: bool,
     center_days: bool,
     purchase_days: bool,
     cost_days: bool,
@@ -1879,6 +1985,9 @@ async fn recorded(db: &mut PgConnection, run: Uuid) -> sqlx::Result<Recorded> {
     .await?;
     let saved = |name: &str| keys.iter().any(|k| k == name);
     Ok(Recorded {
+        reasons: saved("line_reasons"),
+        orders: saved("item_orders"),
+        periods: saved("order_periods"),
         center_days: saved("center_details"),
         purchase_days: saved("purchase_days"),
         cost_days: saved("job_reasons"),
@@ -2025,6 +2134,9 @@ async fn registry(pool: &PgPool, run: Option<Uuid>, extended: bool) -> Result<Me
             let tables = recorded(&mut tx, id).await?;
             if extended {
                 for (key, available) in [
+                    ("line_reasons", tables.reasons),
+                    ("item_orders", tables.orders),
+                    ("order_periods", tables.periods),
                     ("center_details", tables.center_days),
                     ("purchase_days", tables.purchase_days),
                     ("job_reasons", tables.cost_days),
@@ -2092,7 +2204,11 @@ async fn registry(pool: &PgPool, run: Option<Uuid>, extended: bool) -> Result<Me
                     extended
                         || !matches!(
                             d,
-                            Dimension::Month | Dimension::ItemType | Dimension::BaseUnit
+                            Dimension::Reason
+                                | Dimension::OrderType
+                                | Dimension::Month
+                                | Dimension::ItemType
+                                | Dimension::BaseUnit
                         )
                 })
                 .map(|d| d.key())
@@ -2156,6 +2272,25 @@ async fn registry(pool: &PgPool, run: Option<Uuid>, extended: bool) -> Result<Me
                                     })
                                     .collect();
                             }
+                            if unit.key == "reduced_orders"
+                                && unit.choice == Some("orders_pct")
+                                && let Some(cases) = gaps.get("order_periods")
+                            {
+                                for c in cases {
+                                    if !listed
+                                        .unavailable_cases
+                                        .iter()
+                                        .any(|r| r.policy == c.policy && r.condition == c.condition)
+                                    {
+                                        listed.options.reason = Some(crate::facts::PERIODS.into());
+                                        listed.unavailable_cases.push(UnavailableCase {
+                                            policy: c.policy,
+                                            condition: c.condition,
+                                            reason: crate::facts::PERIODS,
+                                        });
+                                    }
+                                }
+                            }
                             listed
                         })
                         .collect(),
@@ -2188,7 +2323,13 @@ async fn registry(pool: &PgPool, run: Option<Uuid>, extended: bool) -> Result<Me
         metrics,
         dimensions: dimensions
             .into_iter()
-            .filter(|d| extended || !matches!(d.key, "month" | "item_type" | "base_unit"))
+            .filter(|d| {
+                extended
+                    || !matches!(
+                        d.key,
+                        "reason" | "order_type" | "month" | "item_type" | "base_unit"
+                    )
+            })
             .collect(),
         statistics: statistics.into(),
         differences: differences.into(),
@@ -2252,6 +2393,10 @@ pub struct MetricFilters {
     pub month: DateFilter,
     /// Records of the dimensions with an ID.
     pub ids: BTreeMap<Dimension, BTreeSet<Uuid>>,
+    /// Selected reasons for late days.
+    pub reason: Option<BTreeSet<String>>,
+    /// Selected real order types.
+    pub order_type: Option<BTreeSet<String>>,
     /// Selected historical item types.
     pub item_type: Option<BTreeSet<String>>,
     /// Classes of days late.
@@ -2289,6 +2434,8 @@ impl MetricFilters {
                 Dimension::Policy => self.policy.as_ref().map(BTreeSet::len),
                 Dimension::Condition => self.condition.as_ref().map(BTreeSet::len),
                 Dimension::Trial => self.trial.as_ref().map(BTreeSet::len),
+                Dimension::Reason => self.reason.as_ref().map(BTreeSet::len),
+                Dimension::OrderType => self.order_type.as_ref().map(BTreeSet::len),
                 Dimension::ItemType => self.item_type.as_ref().map(BTreeSet::len),
                 Dimension::LateClass => self.late_class.as_ref().map(BTreeSet::len),
                 Dimension::Day | Dimension::Week | Dimension::Month => {
@@ -2584,7 +2731,11 @@ fn check(
                 extended
                     || !matches!(
                         d,
-                        Dimension::Month | Dimension::ItemType | Dimension::BaseUnit
+                        Dimension::Reason
+                            | Dimension::OrderType
+                            | Dimension::Month
+                            | Dimension::ItemType
+                            | Dimension::BaseUnit
                     )
             })
             .map(|d| d.key())

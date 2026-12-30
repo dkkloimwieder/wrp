@@ -25,7 +25,26 @@ async fn discovery_selection_and_faults(pool: PgPool) -> TestResult {
     )
     .await?;
     let metrics = list["metrics"].as_array().ok_or("metrics")?;
-    assert_eq!(metrics.len(), 66);
+    assert_eq!(metrics.len(), 68);
+    for (key, filter) in [
+        ("late_reasons", "reason=stop"),
+        ("item_orders", "order_type=make"),
+    ] {
+        let metric = metrics.iter().find(|m| m["key"] == key).ok_or("activity")?;
+        assert_eq!(metric["available"], false);
+        get(
+            &pool,
+            &format!("{path}?metric={key}&by=policy&{filter}"),
+            422,
+        )
+        .await?;
+        get(
+            &pool,
+            &format!("{path}?metric={key}&by=policy&{filter}_invalid"),
+            400,
+        )
+        .await?;
+    }
     for metric in metrics {
         let first = &metric["units"][0];
         assert_eq!(metric["default_unit"], first["key"]);
