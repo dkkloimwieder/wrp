@@ -273,7 +273,9 @@ impl TrialRecords<'_> {
                 let value = out.day(
                     trial,
                     self.basis.costed_position(&row.node)?,
-                    self.end_day(at)?,
+                    // A replan can create and reduce an order at the same midnight.
+                    self.end_day(at)?
+                        .max(row.placed_on.unwrap_or(NaiveDate::MIN)),
                     row.order_type(),
                 )?;
                 value.reduced = value.reduced.checked_add(1)?;
@@ -1151,6 +1153,16 @@ mod daily_tests {
         let id = SupplyKey::Transfer(crate::ids::TransferId(1));
         orders.reduced(id, midnight(3));
         orders.closed(id, midnight(4));
+        let job = SupplyKey::Job(JobId(2));
+        orders.add(
+            job,
+            &orders.real[0].node.clone(),
+            Some(date(3)),
+            date(4),
+            10.into(),
+        );
+        orders.reduced(job, midnight(3));
+        orders.closed(job, midnight(3));
         let records = TrialRecords {
             basis: &basis,
             clock: &clock,
@@ -1174,12 +1186,23 @@ mod daily_tests {
             assert_eq!(facts.orders.is_some(), orders_fit);
             assert_eq!(facts.periods.is_some(), periods_fit);
             if let Some(days) = facts.orders {
-                assert_eq!(days.rows.len(), 1);
+                assert_eq!(days.rows.len(), 2);
+                let new = days
+                    .rows
+                    .get(&(0, date(3), "make"))
+                    .ok_or("midnight reduction preceded placement")?[0];
+                assert_eq!((new.orders, new.reduced, new.quantity), (1, 1, 10.into()));
                 let day = days.rows[&(0, date(2), "transfer")][0];
                 assert_eq!((day.orders, day.reduced), (0, 1));
             }
             if let Some(periods) = facts.periods {
-                assert_eq!(periods.rows[0], [(0, "transfer", date(1), date(3))]);
+                assert_eq!(
+                    periods.rows[0],
+                    [
+                        (0, "transfer", date(1), date(3)),
+                        (0, "make", date(3), date(3))
+                    ]
+                );
             }
         }
         Ok(())
