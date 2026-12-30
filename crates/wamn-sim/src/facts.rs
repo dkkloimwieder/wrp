@@ -10,6 +10,7 @@ use sqlx::{PgConnection, QueryBuilder};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+pub(crate) const REASONS: &str = "This run did not save late reasons by trial. Late days, percent of late days and affected lines by reason are unavailable.";
 pub(crate) const CENTERS: &str = "This run did not save daily station details. Daily and monthly free hours, waiting hours, stops in open hours, open percentages, costs and average queue are unavailable.";
 pub(crate) const PURCHASES: &str = "This run did not save daily purchases. Dated orders, deliveries, on time and late counts and percentages, purchase value, price difference and percent, average and total days late and the highest days late are unavailable.";
 pub(crate) const SCRAP: &str = "This run did not save daily scrap. Scrapped value by date or site and its percentage of the estimate are unavailable.";
@@ -230,6 +231,28 @@ impl Facts {
         let (p, c) = (i64::from(p), i64::from(c));
         let mut keys = Vec::new();
         let charts = &result.charts;
+        if let Some(rows) = recorded.line_reasons {
+            for batch in rows.rows.chunks(1000) {
+                QueryBuilder::new("INSERT INTO sim_line_reason ")
+                    .push_values(batch, |mut b, &(i, reason, trial, days)| {
+                        b.push_bind(id)
+                            .push_bind(p)
+                            .push_bind(c)
+                            .push_bind(&charts.lines[i].sales_order_line_id.0)
+                            .push_unseparated("::text::uuid")
+                            .push_bind(sqlx::types::Json(reason))
+                            .push_unseparated("::jsonb #>> '{}'")
+                            .push_bind(i64::from(trial))
+                            .push_bind(
+                                i64::try_from(days).expect("the counted days fit in bigint"),
+                            );
+                    })
+                    .build()
+                    .execute(&mut *db)
+                    .await?;
+            }
+            keys.push("late_reasons");
+        }
         if let Some(rows) = recorded.center_days {
             let mut centers = charts.centers.iter().enumerate().peekable();
             while let Some((_, first)) = centers.peek() {

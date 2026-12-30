@@ -114,3 +114,4 @@ These changes supersede the earlier sales results above.
 | `a_distribution_has_the_documented_form` | Stock by item gave HTTP 422 and `unsupported_count` | HTTP 200 with one item. Customer still gives HTTP 422. | Stock value can count items with recorded trial data. |
 | `all_tables_and_values` | Include `sim_sales_release` and `sim_sales_release_owner` in general reads (136) | Exclude both (134) | Release rows belong to simulation metrics only. |
 | `all_tables_and_values` | Include all three tables of 0040 and 0041 in general reads (137) | Exclude them (134) | Daily station, purchase and job records belong to simulation metrics only. |
+| `all_tables_and_values` | Include `sim_line_reason` in general reads (135) | Exclude it (134) | Booking rows belong to simulation metrics only. |

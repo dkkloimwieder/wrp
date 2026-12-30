@@ -13,6 +13,7 @@ const SIMULATIONS: &[&str] = &[
     "sim_case",
     "sim_case_recording",
     "sim_center_detail",
+    "sim_line_reason",
     "sim_purchase_day",
     "sim_site_cost_day",
     "sim_shared_stop",

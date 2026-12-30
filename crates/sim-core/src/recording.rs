@@ -35,6 +35,7 @@ impl Budget {
 /// Each case starts with the same independent allowances.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Allowances {
+    reasons: Budget,
     pub(crate) centers: Budget,
     pub(crate) costs: Budget,
     scrap: Budget,
@@ -46,6 +47,7 @@ pub(crate) struct Allowances {
 impl Allowances {
     pub(crate) fn new(slots: usize) -> Self {
         Self {
+            reasons: Budget::new(4_000_000, 256 << 20, slots),
             centers: Budget::new(40_000_000, 1280 << 20, slots),
             costs: Budget::new(300_000, 32 << 20, slots),
             scrap: Budget::new(300_000, 8 << 20, slots),
@@ -59,6 +61,8 @@ impl Allowances {
 /// Optional rows of a finished case. None means that the recording was omitted.
 #[derive(Debug, Default)]
 pub struct Recordings {
+    /// Bookings by sales line, reason and trial.
+    pub line_reasons: Option<LineReasons>,
     /// One vector per trial, then center and day.
     pub center_days: Option<Vec<Vec<CenterDay>>>,
     /// One vector per trial in site day row order.
@@ -76,6 +80,42 @@ pub struct Recordings {
 impl Recordings {
     pub(crate) fn record(&mut self, checks: &CheckSums, allowances: Allowances) {
         self.shared_stops = shared_stops(checks, allowances.shared_stops);
+    }
+}
+
+/// Positive contributions in millionths of a day.
+#[derive(Debug)]
+pub struct LineReasons {
+    budget: Budget,
+    /// Line position, reason, one-based trial and booked amount.
+    pub rows: Vec<(usize, crate::late_days::LateReason, u32, u64)>,
+}
+
+impl LineReasons {
+    pub(crate) fn add(
+        &mut self,
+        trial: u32,
+        lines: &[crate::charts::LineRow],
+        late: &[crate::late_days::LateLine],
+    ) -> Option<()> {
+        for line in late {
+            let i = lines
+                .binary_search_by(|l| l.sales_order_line_id.cmp(&line.line))
+                .ok()?;
+            let mut totals = BTreeMap::<_, u64>::new();
+            for (key, days) in line.booked() {
+                let sum = totals.entry(key.reason).or_default();
+                *sum = sum.checked_add(days)?;
+            }
+            self.budget
+                .reserve(totals.len(), totals.len().checked_mul(64)?)?;
+            self.rows.extend(
+                totals
+                    .into_iter()
+                    .map(|(reason, days)| (i, reason, trial, days)),
+            );
+        }
+        Some(())
     }
 }
 
@@ -386,6 +426,10 @@ impl Recordings {
             self.cost_days =
                 fits(limits.costs, trials, sites, 80).map(|()| vec![Vec::new(); trials]);
         }
+        self.line_reasons = Some(LineReasons {
+            budget: limits.reasons,
+            rows: Vec::new(),
+        });
         let mut budget = limits.purchases;
         budget.bytes /= 2;
         self.purchases = Some(Purchases {

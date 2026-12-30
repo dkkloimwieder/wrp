@@ -289,6 +289,11 @@ impl Results {
         late: Vec<LateLine>,
         (check, trials): (TrialCheck, usize),
     ) -> Result<(), (usize, SimError)> {
+        if let Some(rows) = &mut self.facts.line_reasons
+            && rows.add(number(trial), &self.charts.lines, &late).is_none()
+        {
+            self.facts.line_reasons = None;
+        }
         self.late
             .add(number(trial), late, !self.charts.lines.is_empty());
         self.charts.record(trial, result.charts);
