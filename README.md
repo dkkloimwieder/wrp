@@ -1332,6 +1332,7 @@ Extended date members have `partial` when the run or the filters leave out days.
 Stock and overdue lines use elapsed seconds in the planning timezone. Percentages use the sums of both parts.
 
 For a distribution, choose any dimension of a unit with trial data. For example, use `metric=lines_late&count_by=line&by=policy,customer` to count zeros and ones per customer.
+Use `metric=stock_value&count_by=item&policy=1` to count items by their average stock value across sites.
 You can pair `work_center` with `day`, `week` or `month` in `count_by`.
 Use at most six dimensions in `by` and seven in all. Keep the counted dimensions out of `by`. Count `trial` alone.
 Count policies within one condition and conditions within one policy. A counted dimension cannot be a fixed base.

@@ -1,4 +1,5 @@
 //! Metrics of a simulation over HTTP: the examples of the interface, the list and the faults.
+//! Stock distributions count both trials and items.
 
 #[path = "../../wamn-sim/tests/common/chart_run.rs"]
 #[expect(
@@ -552,11 +553,22 @@ async fn a_distribution_has_the_documented_form(pool: PgPool) -> TestResult {
         let message = format!("Invalid parameter {name}.");
         assert_eq!(answer, json!({"code": "bad_request", "message": message}));
     }
-    let answer = call(&pool, &format!("{path}&count_by=item&policy=1"), 422).await?;
+    let items = format!("{path}&count_by=item&policy=1");
+    let answer = call(&pool, &items, 200).await?;
+    assert_eq!(answer["count_by"], json!(["item"]));
+    assert_eq!(answer["rows"][0]["units"], "1");
+    // The two sites hold one item. For trial t its value is
+    // (2 * (2t + 4) + 3 * (2 * 10 + 1)) / 3. Two trials fall below 27.
+    let answer = call(&pool, &format!("{items}&limits=27"), 200).await?;
+    let classes = &answer["rows"][0]["classes"];
+    assert_eq!(classes[0]["share"]["mean"], "40");
+    assert_eq!(classes[1]["share"]["mean"], "60");
+
+    let answer = call(&pool, &format!("{path}&count_by=customer&policy=1"), 422).await?;
     assert_eq!(
         answer["errors"],
         json!([{"code": "unsupported_count", "field": "count_by", "metric": "stock_value",
-                "message": "Stock value cannot be counted by item. Possible are day, week, trial.",
+                "message": "Stock value cannot be counted by customer. Possible are day, week, trial.",
                 "allowed": ["day", "week", "trial"]}])
     );
     Ok(())

@@ -1,4 +1,5 @@
 //! Metrics of a stored run: the registry, the values, the texts and the faults.
+//! The grouping tests cover monthly stock and sales by item, site, order and line.
 
 #[path = "common/chart_run.rs"]
 mod chart_run;
@@ -797,6 +798,33 @@ async fn faults(pool: &PgPool, run: Uuid, request: &MetricRequest) -> TestResult
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn monthly_stock_and_four_sales_dimensions_use_the_stored_rows(pool: PgPool) -> TestResult {
+    let chart = store(&pool, true).await?;
+    let stock = first(request("stock_value", "month", ""));
+    let answer = read(&pool, chart.run, &stock).await?;
+    // The daily means are 30, 20 and 3. The middle day lasts half as long.
+    assert_eq!(
+        values(&answer, "stock_value"),
+        [json!([{"month": "2026-01-01"}, {"mean": "17.2"}])]
+    );
+
+    let sales = first(request("lines_due", "item,site,order,line", ""));
+    let answer = read(&pool, chart.run, &sales).await?;
+    let due = |item: usize, line: usize| {
+        json!([{
+            "item": chart.items[item].to_string(), "site": chart.sites[0].to_string(),
+            "order": chart.orders[item].to_string(), "line": chart.lines[line].to_string()
+        }, {"mean": "1"}])
+    };
+    // The axle sorts before the two gear lines.
+    assert_eq!(
+        values(&answer, "lines_due"),
+        [due(1, 2), due(0, 0), due(0, 1)]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn all_faults_of_a_request_are_in_one_answer(pool: PgPool) -> TestResult {
     let run = store(&pool, true).await?.run;
     let two = request("stock_value", "item", "");
@@ -826,7 +854,7 @@ async fn all_faults_of_a_request_are_in_one_answer(pool: PgPool) -> TestResult {
             vec![("unknown_metric", "metric")],
         ),
         (
-            first(request("stock_value", "month", "")),
+            first(request("stock_value", "quarter", "")),
             vec![("unknown_dimension", "by")],
         ),
         (
@@ -842,7 +870,11 @@ async fn all_faults_of_a_request_are_in_one_answer(pool: PgPool) -> TestResult {
             vec![("too_many", "metric")],
         ),
         (
-            first(request("lines_due", "item,site,order,line", "")),
+            first(request(
+                "lines_due",
+                "policy,condition,day,customer,item,site,order,line",
+                "",
+            )),
             vec![("too_many", "by")],
         ),
         (

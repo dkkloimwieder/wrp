@@ -1233,6 +1233,7 @@ A distribution answers how often a value is high or low, for example on how many
 - Count policies within one condition and conditions within one policy. Add counts at the same trial number. Skip failed cases and list them in `failed`. A counted dimension cannot be a fixed base.
 - A counted period must fit inside the period of the group. A week and a month can cross each other. Neither can count the other.
 - Include periods without events for flows. A count of sales lines by line keeps both zero and one.
+- For `lines_late` by line, a late shipment gives one. An on-time shipment or an unshipped line gives zero.
 - Then each trial has the percent of its units in each class. The statistics over the trials come last. The units of all trials are never put together, because the trials are the independent results.
 - For an average over time, a day, week or month counts with its elapsed seconds. All other units count one time.
 - For sums, omit incomplete counted weeks and months. Report their numbers in `left_out_weeks` and, on extended reads, `left_out_months`.

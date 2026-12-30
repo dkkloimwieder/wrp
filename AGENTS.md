@@ -221,6 +221,7 @@ The repository separates planning, database access, and migrations.
   A distribution can count each dimension with trial data. When counting policies or conditions, combine the class counts for each trial before calculating shares.
   Count generated sales periods across trials before filling zeros. Keep distinct orders in incomplete periods.
   Keep the original list and its limits separate from the extended list. The tests in `metric_periods.rs` cover the calendar and distribution rules.
+  When a metric request becomes valid, check its values against the stored rows. Keep the fault check with another request that still fails.
   Combine the stored amounts of each trial before division. Never use current catalog data to decide whether historical quantities can be added.
   Old weekly item rows cover only some items. Use daily factory or site totals for stock shares without an item filter.
   Keep the original responses byte for byte. Do not add an endpoint for a chart. Rebuild `docs/openapi.json` after a change.
