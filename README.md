@@ -1328,10 +1328,10 @@ curl -fsS "$api/simulation/$run_id/metric/distribution?metric=vendor_late&unit=d
 
 The extended list includes `shipped_goods`, `items_without_stock`, `open_hours`, `free_hours`, `waiting_hours`, `vendor_deliveries` and `vendor_late`.
 Free and waiting hours use whole recorded weeks. The average queue is waiting hours per open station hour.
-An order with two late lines counts once in the same group. A percentage with a zero base is null.
+An order with two late lines counts once in the same group. A missing class has a zero share if that side has a positive base. A percentage with a zero base is null.
 The response gives the selected `unit_key`, `unit_text`, `digits`, `percent` and `aggregation`. Display digits do not round the answer.
 For historical quantities, select one item or group by item. A distribution needs one item across its axis.
-The historical unit symbol is unknown. A request that needs the units of several items returns `unknown_base_unit`.
+Extended reads leave the historical unit symbol unknown, including sales line details. A request that needs the units of several items returns `unknown_base_unit`.
 
 - `metric` takes up to four metrics and `by` up to three dimensions. With `trial` in `by`, each row has the single value of its trial.
 - Every statistic comes from the values of the trials. The service never calculates a percentile from other percentiles.

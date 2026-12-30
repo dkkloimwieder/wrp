@@ -1148,6 +1148,10 @@ The read and the distribution accept `unit`. One unit can apply to several measu
 The original list and reads keep their original fields. An extended answer gives the unit key, text, display digits, percent flag and aggregation.
 For each trial, filter and group first. Divide the sums and round only the final value to six decimal places. A zero divisor gives null.
 A difference of percentages has percentage points.
+A class with no matching line has a zero share if that side has a positive base.
+For old weekly item shares without an item filter, use the stock value of all factory or site days in the period.
+For undated stop shares, recover the whole seconds of each recorded duration before addition.
+An explicit default keeps the row limits of the same original request.
 
 | Measure | Units and facts of one trial |
 |---|---|
@@ -1164,7 +1168,7 @@ A difference of percentages has percentage points.
 | Job costs, differences, losses and scrap | Divide by estimated good output for `estimate_pct`. Use `sim_result` for totals and `sim_site_daily` for dated output, job cost, difference and scrap difference. The source difference on received goods has no saved receipt estimate. |
 
 The stored rows have no historical base units. A quantity or quantity share needs one item per group and one per distribution axis.
-The unit text is null. A live catalog edit cannot make two historical quantities compatible.
+The unit text is null, including the unit of a line in an extended value chart. A live catalog edit cannot make two historical quantities compatible.
 
 Two statistics exist only for the total of a policy in a condition:
 
