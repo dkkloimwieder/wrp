@@ -1,0 +1,497 @@
+//! Unit choices share the same registry for discovery, validation and calculation.
+use super::*;
+use std::sync::LazyLock;
+
+pub(super) const WEEKLY: &[Dimension] = &[
+    Dimension::Policy,
+    Dimension::Condition,
+    Dimension::Trial,
+    Dimension::Week,
+    Dimension::WorkCenter,
+];
+
+const EXTRA: &[Metric] = &[
+    metric(
+        "shipped_goods",
+        "Shipped goods",
+        MetricUnit::Money,
+        None,
+        Source::Shipments,
+        "Goods shipped in the selected days at estimated cost.",
+    ),
+    metric(
+        "items_without_stock",
+        "Items without stock",
+        MetricUnit::Percent,
+        LOWER,
+        Source::Items { value: false },
+        "The percent of selected item-site seconds during which no usable unit was available.",
+    ),
+    metric(
+        "open_hours",
+        "Open hours",
+        MetricUnit::Hours,
+        None,
+        Source::RunTimes(|t| t.open.checked_div(SECONDS_PER_HOUR)),
+        "Open station hours of the selected work centers.",
+    ),
+    metric(
+        "free_hours",
+        "Free hours",
+        MetricUnit::Hours,
+        None,
+        Source::Weekly,
+        "Open station hours during which the station had neither work nor a stop.",
+    ),
+    metric(
+        "waiting_hours",
+        "Waiting hours",
+        MetricUnit::Hours,
+        LOWER,
+        Source::Weekly,
+        "Open hours that ready operations spent waiting for a station occupied by work or a stop, added over the waiting operations.",
+    ),
+    purchases(
+        "vendor_deliveries",
+        "Deliveries due",
+        MetricUnit::Count,
+        None,
+        |p| Some(p.deliveries),
+        "Purchases due in the counted days, including missing deliveries.",
+    ),
+    purchases(
+        "vendor_late",
+        "Late deliveries",
+        MetricUnit::Count,
+        LOWER,
+        |p| p.deliveries.checked_sub(p.on_time),
+        "Purchases that were late or did not arrive.",
+    ),
+];
+
+/// Lists the simulation measures with all implemented units, default first.
+pub fn measures() -> impl Iterator<Item = &'static Metric> {
+    METRICS.iter().chain(EXTRA)
+}
+
+fn choices(m: &Metric) -> &'static [&'static str] {
+    match m.key {
+        LINES_DUE | "lines_on_time" | "lines_late" | NOT_SHIPPED | "missed_lines" => &[
+            "lines",
+            "lines_pct",
+            "quantity",
+            "quantity_pct",
+            "value",
+            "value_pct",
+            "orders",
+            "orders_pct",
+        ],
+        OPEN_LATE_LINES => &["lines", "lines_pct"],
+        "average_days_late" | "average_days_late_all" | DAYS_PAST_NEED => {
+            &["average_days", "highest_days", "total_days"]
+        }
+        "max_days_late" => &["highest_days"],
+        LATE_VALUE_DAYS => &["value_days"],
+        VALUE_ON_TIME => &["value_pct"],
+        STOCK_VALUE | "item_stock_value" => &["value", "quantity", "stock_pct"],
+        "item_stock_quantity" => &["quantity", "value", "stock_pct"],
+        "finished_value" | "assembly_value" | "purchased_value" => &["value", "stock_pct"],
+        "items_without_stock" => &["empty_pct", "items"],
+        "wip_value" | "processing_value" | "transit_value" => &["value", "inventory_pct"],
+        "open_hours" => &["hours"],
+        "setup_hours" | "run_hours" | "standard_hours" | STOP_HOURS | STOP_OPEN_HOURS
+        | "free_hours" => &["hours", "open_pct"],
+        "waiting_hours" => &["hours", "average_queue"],
+        "load_pct" => &["open_pct", "hours"],
+        "efficiency_pct" => &["efficiency_pct", "lost_hours"],
+        "reduced_orders" | "vendor_orders" => &["orders"],
+        "vendor_deliveries" => &["deliveries"],
+        "vendor_on_time_pct" => &["deliveries_pct", "deliveries"],
+        "vendor_late" => &["deliveries", "deliveries_pct"],
+        "vendor_price_difference" => &["value", "cheapest_pct"],
+        "vendor_average_days_late" => &["average_days", "total_days"],
+        VENDOR_SOLD_ITEMS => &["items"],
+        "cause_lot_size" | "cause_run_time" | "cause_material" | "cause_source" | "loss_value"
+        | "scrapped_value" => &["value", "estimate_pct"],
+        _ if m.is_job_cost() => &["value", "estimate_pct"],
+        _ => &["value"],
+    }
+}
+
+pub(super) fn percent(part: Decimal, base: Decimal) -> Option<Decimal> {
+    part.checked_mul(Decimal::ONE_HUNDRED)?.checked_div(base)
+}
+
+fn selection(mut m: Metric, key: &'static str) -> Metric {
+    let default = choices(&m)[0];
+    m.choice = Some(key);
+    if key == default {
+        return m;
+    }
+    use MetricUnit::*;
+    m.unit = match key {
+        "value" => Money,
+        "quantity" => ItemUnit,
+        "orders" | "items" | "deliveries" => Count,
+        "highest_days" | "total_days" => Days,
+        "hours" | "lost_hours" => Hours,
+        "average_queue" => Jobs,
+        _ => Percent,
+    };
+    m.source = match (m.key, key, m.source) {
+        (OPEN_LATE_LINES, _, _) => Source::Days(None, &[DayColumn::OpenLateLines]),
+        (_, "highest_days" | "total_days", Source::Lines(..)) => Source::Lines(
+            None,
+            match (m.key, key) {
+                ("average_days_late", "highest_days") => {
+                    |t| (t.late > 0).then(|| t.most_late.into())
+                }
+                ("average_days_late", _) => |t| Some(t.late_days.into()),
+                (DAYS_PAST_NEED, "highest_days") => |t| Some(t.most_past.into()),
+                (_, "highest_days") => |t| (t.due > t.on_time).then(|| t.most_past.into()),
+                _ => |t| Some(t.past_days.into()),
+            },
+        ),
+        (_, _, Source::Lines(..)) => Source::Sales,
+        (STOCK_VALUE, _, _) | (_, _, Source::Items { .. }) => Source::Items {
+            value: key != "quantity",
+        },
+        (_, _, Source::Days(_, cols)) => Source::Days(None, cols),
+        ("vendor_on_time_pct", _, _) => Source::Vendors(|p| Some(p.on_time)),
+        ("vendor_late", _, _) => {
+            Source::Vendors(|p| percent(p.deliveries.checked_sub(p.on_time)?, p.deliveries))
+        }
+        ("vendor_price_difference", _, _) => Source::Vendors(|p| {
+            percent(p.price_difference, p.value.checked_sub(p.price_difference)?)
+        }),
+        ("vendor_average_days_late", _, _) => Source::Vendors(|p| Some(p.late_days)),
+        ("setup_hours", _, _) => Source::RunTimes(|t| percent(t.setup, t.open)),
+        ("run_hours", _, _) => Source::RunTimes(|t| percent(t.real, t.open)),
+        ("standard_hours", _, _) => Source::RunTimes(|t| percent(t.standard, t.open)),
+        // The factory total has no open hours. Read the centers for the divisor.
+        (STOP_OPEN_HOURS, _, Source::Centers(_, read)) => Source::Centers(None, read),
+        (STOP_HOURS, _, _) => Source::RunTimes(|t| percent(t.stop, t.open)),
+        ("load_pct", _, _) => {
+            Source::RunTimes(|t| t.setup.checked_add(t.real)?.checked_div(SECONDS_PER_HOUR))
+        }
+        ("efficiency_pct", _, _) => {
+            m.better = LOWER;
+            Source::RunTimes(|t| {
+                t.real
+                    .checked_sub(t.standard)?
+                    .checked_div(SECONDS_PER_HOUR)
+            })
+        }
+        _ => m.source,
+    };
+    m
+}
+
+static UNITS: LazyLock<Vec<Metric>> = LazyLock::new(|| {
+    measures()
+        .flat_map(|m| choices(m).iter().map(move |key| selection(*m, key)))
+        .collect()
+});
+
+pub(super) fn options(m: &Metric) -> impl Iterator<Item = &'static Metric> + use<> {
+    let name = m.key;
+    UNITS.iter().filter(move |row| row.key == name)
+}
+
+pub(super) fn default_unit(m: &Metric) -> &'static Metric {
+    options(m)
+        .next()
+        .unwrap_or_else(|| unreachable!("Every metric has a default unit"))
+}
+
+pub(super) fn select(m: &'static Metric, key: &str, faults: &mut Faults) -> &'static Metric {
+    if let Some(found) = options(m).find(|row| key == "default" || row.choice == Some(key)) {
+        return found;
+    }
+    let (code, message) = if UNITS.iter().any(|row| row.choice == Some(key)) {
+        (
+            MetricFaultCode::UnsupportedUnit,
+            format!("{} cannot be shown in {key}.", m.key),
+        )
+    } else {
+        (MetricFaultCode::UnknownUnit, format!("Unknown unit {key}."))
+    };
+    faults.add(code, "unit", Some(m), message, Some(choices(m).to_vec()));
+    m
+}
+
+impl Metric {
+    pub(super) fn weekly(&self) -> bool {
+        matches!(self.source, Source::Weekly)
+    }
+
+    pub(super) fn quantity(&self) -> bool {
+        matches!(self.choice, Some("quantity" | "quantity_pct"))
+    }
+    pub(super) fn aggregation(&self) -> &'static str {
+        match self.choice {
+            Some("highest_days") => "maximum",
+            Some("average_days" | "average_queue") => "ratio",
+            _ if self.unit == MetricUnit::Percent => "ratio",
+            _ if self.key.ends_with("_peak") => "maximum",
+            _ if self.is_average_over_time() || self.key == "vendor_stock_value" => "time_average",
+            Some("orders" | "items")
+                if matches!(self.source, Source::Sales | Source::Items { .. }) =>
+            {
+                "distinct"
+            }
+            _ if self.key == VENDOR_SOLD_ITEMS => "constant",
+            _ => "sum",
+        }
+    }
+}
+
+impl MetricRequest {
+    pub(super) fn new_combination(&self) -> bool {
+        if self.metrics.iter().any(|m| m == STOP_OPEN_HOURS)
+            && (self.by.iter().any(|d| d == "week") || self.filters.week != DateFilter::default())
+        {
+            return true;
+        }
+        // Keep the original faults for requests that cannot identify a policy.
+        (self.by.iter().any(|d| d == "policy")
+            || self.filters.policy.as_ref().is_some_and(|p| p.len() == 1))
+            && self.metrics.iter().any(|m| m == STOCK_VALUE)
+            && (self.by.iter().any(|d| d == "item")
+                || self.filters.ids.contains_key(&Dimension::Item))
+    }
+}
+
+/// Display properties of a selected measurement.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UnitHeader {
+    /// The requested unit after resolving defaults.
+    pub unit_key: &'static str,
+    /// Display text. Historical quantities have no saved symbol.
+    pub unit_text: Option<&'static str>,
+    /// Suggested decimal places.
+    pub digits: u8,
+    /// Whether the value is a percentage.
+    pub percent: bool,
+    /// How a trial combines the source values.
+    pub aggregation: &'static str,
+}
+
+/// The filters, limits and definition of a unit in the registry.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ListedUnit {
+    /// Unit key, label and supported metric options.
+    #[serde(flatten)]
+    pub options: ListedMetric,
+    /// Display text when known.
+    pub unit_text: Option<&'static str>,
+    /// Suggested decimal places.
+    pub digits: u8,
+    /// Whether the value is a percentage.
+    pub percent: bool,
+    /// How each trial combines the facts.
+    pub aggregation: &'static str,
+    /// The amount measured.
+    pub numerator: &'static str,
+    /// The divisor of a ratio.
+    pub base: Option<&'static str>,
+    /// Whether the items must share a base unit.
+    pub requires_same_unit: bool,
+    /// Reasons for restrictions of an older run.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub unavailable_dimensions: BTreeMap<&'static str, String>,
+}
+
+impl Metric {
+    pub(super) fn has_facts(&self, t: Recorded) -> bool {
+        match self.key {
+            "items_without_stock" => t.items,
+            "free_hours" => t.gaps,
+            "waiting_hours" => t.waits,
+            STOP_OPEN_HOURS => t.stops,
+            "scrapped_value" => t.scrap,
+            "reduced_orders" => t.reduced,
+            OPEN_LATE_LINES if self.choice == Some("lines_pct") => t.lines,
+            _ => true,
+        }
+    }
+    pub(super) fn header(&self) -> Option<UnitHeader> {
+        let unit_key = self.choice?;
+        let aggregation = self.aggregation();
+        let (unit_text, digits) = match self.unit {
+            MetricUnit::Money => (Some("Catalog currency"), 2),
+            MetricUnit::MoneyDays => (Some("Catalog currency × days"), 2),
+            MetricUnit::Days => (Some("days"), 1),
+            MetricUnit::Hours => (Some("h"), 1),
+            MetricUnit::Percent => (
+                Some("%"),
+                if matches!(unit_key, "estimate_pct" | "cheapest_pct") {
+                    2
+                } else {
+                    1
+                },
+            ),
+            MetricUnit::PercentPoints => (Some("percentage points"), 1),
+            MetricUnit::Jobs => (Some("jobs"), 2),
+            MetricUnit::Count => (Some(unit_key), u8::from(aggregation == "time_average")),
+            MetricUnit::ItemUnit => (None, 2),
+        };
+        Some(UnitHeader {
+            unit_key,
+            unit_text,
+            digits,
+            percent: self.unit == MetricUnit::Percent,
+            aggregation,
+        })
+    }
+    pub(super) fn listed(&self, mut options: ListedMetric) -> ListedUnit {
+        let Some(h) = self.header() else {
+            unreachable!("A listed unit has a display header")
+        };
+        let unavailable_dimensions = self
+            .dimensions()
+            .iter()
+            .filter_map(|d| {
+                let reason = options.reason.as_ref()?;
+                (!options.dimensions.contains(&d.key())).then(|| (d.key(), reason.clone()))
+            })
+            .collect();
+        let key = h.unit_key;
+        let (label, base) = match key {
+            "lines_pct" if self.key == OPEN_LATE_LINES => (
+                "Percent of overdue lines",
+                Some("All lines due through each day"),
+            ),
+            "lines_pct" => ("Percent of lines", Some("All lines due")),
+            "quantity_pct" => ("Percent of quantity due", Some("Quantity of all lines due")),
+            "value_pct" => (
+                "Percent of value due",
+                Some("Estimated value of all lines due with a cost"),
+            ),
+            "orders_pct" => ("Percent of orders", Some("Distinct orders due")),
+            "quantity" => ("Quantity", None),
+            "orders" => ("Orders", None),
+            "value" => ("Value", None),
+            "items" => ("Items", None),
+            "deliveries" => ("Deliveries", None),
+            "average_days" => ("Average days", Some("Number of eligible delays")),
+            "total_days" => ("Total days", None),
+            "highest_days" => ("Highest days", None),
+            "empty_pct" => ("Time without stock", Some("All selected item-site seconds")),
+            "inventory_pct" => (
+                "Percent of inventory",
+                Some("Total inventory value over the same time"),
+            ),
+            "stock_pct" => (
+                "Percent of stock",
+                Some("All selected stock value over the same time"),
+            ),
+            "open_pct" => ("Percent of open hours", Some("Open station hours")),
+            "efficiency_pct" => ("Efficiency", Some("Actual run hours")),
+            "average_queue" => ("Average queue", Some("Open station hours")),
+            "lost_hours" => ("Lost hours", None),
+            "hours" => ("Hours", None),
+            "estimate_pct" => (
+                "Percent of estimate",
+                Some("Estimated good output of completed jobs"),
+            ),
+            "cheapest_pct" => (
+                "Percent above the cheapest price",
+                Some("Purchase value at the cheapest price"),
+            ),
+            "deliveries_pct" => ("Percent of deliveries", Some("Deliveries due")),
+            _ => (self.label, None),
+        };
+        options.key = key;
+        options.label = label;
+        options.description = match (self.key, key) {
+            (_, "orders_pct") => {
+                "Sales orders with at least one matching line as a percent of the orders due in the same group, with an order counted once in each group where it has a line."
+            }
+            (_, "average_queue") => {
+                "Waiting operation hours divided by open station hours, giving the average number waiting per open station."
+            }
+            (_, "lost_hours") => {
+                "Actual production hours minus planned production hours for the same work, with a negative value showing time saved."
+            }
+            (OPEN_LATE_LINES, "lines_pct") => {
+                "Lines with a due release still open at the end of the day as a percent of all lines due through that day."
+            }
+            ("items_without_stock", "items") => {
+                "Distinct items that had no usable stock at one or more selected sites during some part of the selected time."
+            }
+            ("scrapped_value", "estimate_pct") => {
+                "The value of lost parts and work, including losses on open jobs, as a percent of the estimated good output of completed jobs in the period."
+            }
+            (_, "lines_pct") => "Matching lines as a percent of all lines due in the group.",
+            (_, "quantity_pct") => {
+                "Quantity of matching lines as a percent of all units due in the group."
+            }
+            (_, "value_pct") => {
+                "Estimated value of matching lines as a percent of the value due. Both amounts exclude lines without a cost."
+            }
+            (_, "quantity") if matches!(self.source, Source::Sales) => {
+                "Total quantity of matching sales lines for one item."
+            }
+            (_, "orders") if matches!(self.source, Source::Sales) => {
+                "Distinct sales orders with at least one matching line in this group."
+            }
+            (_, "value") if matches!(self.source, Source::Sales) => {
+                "Total quantity times the estimate of each line. Lines without an estimate are left out."
+            }
+            (_, "quantity") if matches!(self.source, Source::Items { .. }) => {
+                "Average usable quantity of one item over the selected time."
+            }
+            (_, "value") if matches!(self.source, Source::Items { .. }) => {
+                "Average usable stock at estimated cost over the selected time."
+            }
+            (_, "stock_pct") => {
+                "Selected stock as a percent of all stock value over the same time. The total keeps the site and all explicit filters."
+            }
+            (_, "inventory_pct") => {
+                "Share of inventory value over the selected time. Inventory includes stock, work in progress, transit and processing."
+            }
+            (_, "estimate_pct") => {
+                "Amount as a percent of the estimated good output of completed jobs."
+            }
+            (_, "cheapest_pct") => {
+                "Extra purchase cost as a percent of the cost at the cheapest valid price."
+            }
+            ("load_pct", "hours") => "Total setup and production hours.",
+            (_, "open_pct") => "Hours as a percent of the open station hours in the same group.",
+            ("vendor_on_time_pct", "deliveries") => "Deliveries that arrived on time.",
+            ("vendor_late", "deliveries_pct") => {
+                "Late and missing deliveries as a percent of deliveries due."
+            }
+            ("vendor_average_days_late", "total_days") => {
+                "Total days late of late and missing purchases."
+            }
+            ("average_days_late", "total_days") => "Total days late of lines shipped late.",
+            ("average_days_late", "highest_days") => "Longest delay of a line shipped late.",
+            (_, "highest_days") => "Longest delay including the age of lines still open.",
+            (_, "total_days") => "Total days late including the age of lines still open.",
+            _ => self.description,
+        };
+        ListedUnit {
+            options,
+            unit_text: h.unit_text,
+            digits: h.digits,
+            percent: h.percent,
+            aggregation: h.aggregation,
+            numerator: match key {
+                "quantity_pct" => "Quantity of matching lines",
+                "orders_pct" => "Distinct orders with matching lines",
+                "value_pct" => "Estimated value of matching lines",
+                "empty_pct" => "Item-site seconds without stock",
+                "average_days" => "Sum of eligible delays",
+                "efficiency_pct" => "Planned run hours",
+                "open_pct" if self.key == "load_pct" => "Setup and run hours",
+                "deliveries_pct" if self.key == "vendor_on_time_pct" => "Deliveries on time",
+                _ => self.label,
+            },
+            base,
+            requires_same_unit: self.quantity(),
+            unavailable_dimensions,
+        }
+    }
+}

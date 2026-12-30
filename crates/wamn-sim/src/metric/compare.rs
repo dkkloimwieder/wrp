@@ -361,11 +361,17 @@ impl Table {
 
 /// Refuses an answer with a base that has too many rows.
 pub(super) fn check_rows(query: &Query, rows: usize) -> Result<(), Error> {
-    if query.base.is_none() || rows <= MAX_ROWS {
+    if rows <= MAX_ROWS || query.base.is_none() && query.metrics.iter().all(|m| m.choice.is_none())
+    {
         return Ok(());
     }
+    let detail = if query.base.is_some() {
+        "With a base this is the limit."
+    } else {
+        "The row limit applies before pagination."
+    };
     Err(too_many_rows(format!(
-        "The answer has more than {MAX_ROWS} rows. With a base this is the limit. Select one policy or fewer dimensions."
+        "The answer has more than {MAX_ROWS} rows. {detail} Select one policy or fewer dimensions."
     )))
 }
 

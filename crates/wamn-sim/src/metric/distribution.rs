@@ -83,6 +83,8 @@ impl DistributionForm {
 /// A request for [read_distribution] with keys that nobody has checked yet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DistributionRequest {
+    /// The unit of the horizontal axis.
+    pub unit: Option<String>,
     /// Key of the metric.
     pub metric: String,
     /// Keys of the dimensions whose values are counted.
@@ -245,6 +247,9 @@ impl Metric {
                 &[WorkCenter, Week],
                 &[Trial],
             ],
+            _ if dimensions.contains(&WorkCenter) && dimensions.contains(&Week) => {
+                &[&[Week], &[WorkCenter], &[WorkCenter, Week], &[Trial]]
+            }
             _ if dimensions.contains(&WorkCenter) => &[&[WorkCenter], &[Trial]],
             _ if dimensions.contains(&Vendor) => &[&[Vendor], &[Trial]],
             _ if dimensions.contains(&Day) => &[&[Day], &[Week], &[Trial]],
@@ -266,7 +271,7 @@ impl Metric {
     fn is_whole(&self, unit: &[Dimension]) -> bool {
         match self.key {
             // Over several days this is an average.
-            OPEN_LATE_LINES => unit == [Dimension::Day],
+            OPEN_LATE_LINES => self.unit == super::MetricUnit::Count && unit == [Dimension::Day],
             DAYS_PAST_NEED => unit == [Dimension::Line],
             _ => self.unit == super::MetricUnit::Count,
         }
@@ -296,15 +301,36 @@ fn check_request(
     sizes: Sizes,
 ) -> Result<Checked, Vec<MetricFault>> {
     let mut faults = Faults(Vec::new());
-    let all: Vec<_> = METRICS.iter().map(|metric| metric.key).collect();
+    let registry: Vec<_> = super::measures().collect();
+    let all: Vec<_> = registry
+        .iter()
+        .take(if request.unit.is_some() {
+            registry.len()
+        } else {
+            METRICS.len()
+        })
+        .map(|metric| metric.key)
+        .collect();
     let given = Vec::from_iter(Some(request.metric.clone()).filter(|key| !key.is_empty()));
     faults.size("metric", "metrics", given.len(), 1, &all);
     let unknown = MetricFaultCode::UnknownMetric;
     let metric = faults.read("metric", "metric", &given, unknown, &all, |key| {
-        METRICS.iter().position(|metric| metric.key == key)
+        registry.iter().position(|metric| metric.key == key)
     });
-    let Some(metric) = metric.first().map(|place| &METRICS[*place]) else {
+    let Some(metric) = metric.first().map(|place| registry[*place]) else {
         return Err(faults.0);
+    };
+    let weekly =
+        metric.key == super::STOP_OPEN_HOURS && request.count_by.iter().any(|d| d == "week");
+    let metric = if weekly || request.unit.is_some() || !METRICS.iter().any(|m| m.key == metric.key)
+    {
+        super::units::select(
+            metric,
+            request.unit.as_deref().unwrap_or("default"),
+            &mut faults,
+        )
+    } else {
+        metric
     };
     let unit = check_unit(request, metric, tables, &mut faults);
     let Some(unit) = unit.filter(|_| faults.0.is_empty()) else {
@@ -318,6 +344,7 @@ fn check_request(
     let of_unit = unit.iter().filter(|row| **row != Dimension::Trial);
     let of_unit = of_unit.map(|row| row.key().to_owned());
     let inner = MetricRequest {
+        units: request.unit.iter().cloned().collect(),
         metrics: vec![metric.key.to_owned()],
         by: request.by.iter().cloned().chain(of_unit).collect(),
         filters: request.filters.clone(),

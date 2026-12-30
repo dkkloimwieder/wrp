@@ -141,6 +141,7 @@ fn request(uri: &Uri) -> Result<MetricRequest, Error> {
     };
     for (name, text) in parameters(uri)? {
         match name.as_str() {
+            "unit" => request.units = words(&name, &text)?,
             "metric" => request.metrics = words(&name, &text)?,
             "by" => request.by = words(&name, &text)?,
             "stat" => request.statistics = Some(words(&name, &text)?),
@@ -167,6 +168,7 @@ fn distribution_request(uri: &Uri) -> Result<DistributionRequest, Error> {
     for (name, text) in parameters(uri)? {
         let wrong = || invalid(&name);
         match name.as_str() {
+            "unit" if !text.is_empty() && !text.contains(',') => request.unit = Some(text),
             "metric" => request.metric.clone_from(&text),
             "count_by" => request.count_by = words(&name, &text)?,
             "by" => request.by = words(&name, &text)?,
@@ -189,11 +191,19 @@ fn distribution_request(uri: &Uri) -> Result<DistributionRequest, Error> {
 
 pub(crate) async fn list(State(pool): State<PgPool>, uri: Uri) -> Result<Json<MetricList>, Error> {
     let mut run = None;
+    let mut units = false;
     for (name, text) in parameters(&uri)? {
+        if name == "units" {
+            units = text.parse().map_err(|_| invalid(&name))?;
+            continue;
+        }
         if name != "run" {
             return Err(invalid(&name));
         }
         run = Some(Uuid::try_parse(&text).map_err(|_| invalid(&name))?);
+    }
+    if units {
+        return Ok(Json(wamn_sim::metric::list_units(&pool, run).await?));
     }
     Ok(Json(wamn_sim::metric::list_metrics(&pool, run).await?))
 }
