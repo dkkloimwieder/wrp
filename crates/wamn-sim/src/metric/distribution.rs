@@ -1289,7 +1289,8 @@ async fn answer(
             let (shown, base) = sides.read(db, run.id, case).await?;
             let shape = Arc::clone(&shape);
             let trials = wide.trials.len();
-            let is_shown = plan.cases.contains(&case);
+            // With hidden trials only the second pass knows which groups are shown.
+            let is_shown = plan.trials.len() == trials && plan.cases.contains(&case);
             (pool, groups) = blocking(move || {
                 let units = shape.units(case, &shown, base.as_deref());
                 if is_shown {

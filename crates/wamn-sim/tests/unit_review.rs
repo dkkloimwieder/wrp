@@ -29,6 +29,10 @@ async fn weekly_share_includes_unlisted_items(pool: PgPool) -> TestResult {
       DELETE FROM sim_item_daily;
       ALTER TABLE sim_item_daily ENABLE TRIGGER USER;
       ALTER TABLE sim_item_stock ENABLE TRIGGER USER").execute(&pool).await?;
+    for m in ["item_stock_value", "stock_value"] {
+        let a = json!(read_metrics(&pool, c.run, &query(m, "value", "policy,item,week")).await?);
+        assert_eq!(a["rows"][0]["values"][m]["mean"], "4");
+    }
     let mut q = query("item_stock_value", "stock_pct", "item,week");
     let a = json!(read_metrics(&pool, c.run, &q).await?);
     // Two sites each hold one unit worth 2. The factory has 20 on both days.
@@ -125,5 +129,100 @@ async fn maximum_delay_describes_only_shipped_lines(pool: PgPool) -> TestResult 
         "{}",
         unit.options.description
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn load_counts_work(pool: PgPool) -> TestResult {
+    let c = store(&pool, true).await?;
+    let mut center = sim_core::result::work_center_hours(
+        mrp_core::ExtKey(c.centers[0].to_string()),
+        2.into(),
+        6.into(),
+        1.into(),
+        10.into(),
+    );
+    center.stop_open_hours = Some(1.into());
+    sqlx::raw_sql("ALTER TABLE sim_result DISABLE TRIGGER USER")
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "UPDATE sim_result SET work_centers=$1::text::jsonb,stop_open_hours=1,stop_hours=1",
+    )
+    .bind(json!([center]).to_string())
+    .execute(&pool)
+    .await?;
+    let a = json!(
+        read_metrics(
+            &pool,
+            c.run,
+            &query("load_pct", "open_pct", "trial,work_center")
+        )
+        .await?
+    );
+    assert_eq!(a["rows"][0]["values"]["load_pct"]["value"], "80");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn absent_filtered_class(pool: PgPool) -> TestResult {
+    let c = store(&pool, true).await?;
+    let mut q = query("lines_due", "lines_pct", "policy");
+    q.filters.ids.insert(Dimension::Line, [c.lines[0]].into());
+    q.filters.late_class = Some([wamn_sim::metric::LateClass::NotShipped].into());
+    let a = json!(read_metrics(&pool, c.run, &q).await?);
+    assert_eq!(a["rows"][0]["values"]["lines_due"]["mean"], "0");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn best_needs_common_unit(pool: PgPool) -> TestResult {
+    let c = store(&pool, true).await?;
+    sqlx::raw_sql(
+        "ALTER TABLE sim_run DISABLE TRIGGER USER;
+        UPDATE sim_run SET recorded_metric_facts='{item_facts}';
+        ALTER TABLE sim_item_fact DISABLE TRIGGER USER;
+        INSERT INTO sim_item_fact(sim_run_id,item_id,site_location_id,base_unit_id,base_unit_code)
+        SELECT DISTINCT sim_run_id,item_id,site_location_id,item_id,'test' FROM sim_line_result;
+        ALTER TABLE sim_line_result DISABLE TRIGGER USER; UPDATE sim_line_result SET days_late='{1,1,1,1,1}' WHERE policy_number=2;",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query("DELETE FROM sim_line_result WHERE (policy_number=1) <> (item_id=$1)")
+        .bind(c.items[0])
+        .execute(&pool)
+        .await?;
+    let mut q = query("lines_late", "quantity", "policy");
+    q.filters.policy = None;
+    q.filters.trial = None;
+    assert_eq!(read_metrics(&pool, c.run, &q).await?.rows.len(), 2);
+    q.statistics = Some(vec!["distance_to_best".into()]);
+    let e = read_metrics(&pool, c.run, &q)
+        .await
+        .err()
+        .ok_or("mixed policies")?;
+    assert_eq!(
+        e.metric_faults()[0].code,
+        wamn_sim::metric::MetricFaultCode::MixedUnits
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn empty_factory_deliveries(pool: PgPool) -> TestResult {
+    let c = store(&pool, true).await?;
+    sqlx::raw_sql("ALTER TABLE sim_vendor_result DISABLE TRIGGER USER;
+        DELETE FROM sim_vendor_result;
+        ALTER TABLE sim_case_recording DISABLE TRIGGER USER;
+        INSERT INTO sim_case_recording SELECT id, policy,1,'{purchase_days}' FROM sim_run,generate_series(1,2) policy").execute(&pool).await?;
+    let a = json!(
+        read_metrics(
+            &pool,
+            c.run,
+            &query("vendor_deliveries", "deliveries", "policy")
+        )
+        .await?
+    );
+    assert_eq!(a["rows"][0]["values"]["vendor_deliveries"]["mean"], "0");
     Ok(())
 }

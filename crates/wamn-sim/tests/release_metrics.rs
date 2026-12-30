@@ -331,3 +331,22 @@ async fn shipped_value_keeps_site_day_rounding(pool: PgPool) -> TestResult {
     assert_eq!(values(&pool, &c, &q).await?, ["0.200001"]);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn overdue_days_vote_equally(pool: PgPool) -> TestResult {
+    let c = sample(&pool).await?;
+    let mut d = DistributionRequest {
+        metric: OPEN.into(),
+        unit: Some("quantity_pct".into()),
+        by: vec!["policy".into()],
+        count_by: vec!["day".into()],
+        limits: wamn_sim::metric::ClassLimits::new(vec![50.into()], true, true),
+        ..Default::default()
+    };
+    d.filters = request(&c, OPEN, "quantity_pct", "policy").filters;
+    d.filters.day.to = Some(day(1));
+    // The full day has 3 of 3 overdue. The half day has 2 of 6.
+    let a = json!(read_distribution(&pool, c.run, &d).await?);
+    assert_eq!(a["rows"][0]["classes"][1]["share"]["mean"], "50");
+    Ok(())
+}

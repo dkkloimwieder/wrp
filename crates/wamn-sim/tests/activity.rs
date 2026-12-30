@@ -234,6 +234,16 @@ async fn first_reduction_and_later_setup(pool: PgPool) -> TestResult {
             SELECT sim_run_id,policy_number,condition_number,item_id,site_location_id,first_day+a,'make',ARRAY[n,0],ARRAY[q,0],ARRAY[s,0],ARRAY[c,0],ARRAY[r,0]
             FROM (SELECT * FROM sim_item_daily ORDER BY item_id LIMIT 1) d CROSS JOIN (VALUES (1,1,8,0,0,0),(2,1,2,0,0,0),(3,0,0,1800,15,1)) v(a,n,q,s,c,r);").execute(&pool).await?;
     let mut q = request("late_reasons", "lines", "trial");
+    let mut d = DistributionRequest {
+        metric: "late_reasons".into(),
+        unit: Some("lines".into()),
+        by: vec!["policy".into()],
+        count_by: vec!["month".into()],
+        ..Default::default()
+    };
+    d.filters.trial = Some([1].into());
+    let a = json!(read_distribution(&pool, id, &d).await?);
+    assert_eq!(a["rows"][0]["units"], "1");
     let mut by_reason = request("late_reasons", "days_pct", "trial,reason,week");
     by_reason.filters.reason = Some(["stop".into()].into());
     let response = json!(read_metrics(&pool, id, &by_reason).await?);
@@ -579,5 +589,55 @@ async fn signed_item_differences(pool: PgPool) -> TestResult {
         assert_eq!(row["base"][m]["value"], base);
         assert_eq!(row["difference"][m]["value"], difference, "{m}");
     }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn hidden_orders(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut r = settings(10, &["one", "two"]);
+    r.trials = 2;
+    let run = wamn_sim::start_run(&pool, r.into()).await?;
+    let id = run.run_id();
+    run.complete(|_| {}).await?;
+    sqlx::raw_sql("ALTER TABLE sim_item_order_day DISABLE TRIGGER USER;
+        DELETE FROM sim_item_order_day;
+        INSERT INTO sim_item_order_day SELECT sim_run_id,policy_number,condition_number,item_id,site_location_id,first_day,'buy','{0,1}','{0,5}','{0,0}','{0,0}','{0,0}' FROM sim_item_daily LIMIT 1").execute(&pool).await?;
+    let mut d = DistributionRequest {
+        metric: "item_orders".into(),
+        unit: Some("orders".into()),
+        count_by: vec!["policy".into()],
+        by: vec!["item".into()],
+        ..Default::default()
+    };
+    d.filters.trial = Some([2].into());
+    assert_eq!(read_distribution(&pool, id, &d).await?.rows.len(), 1);
+    d.filters.trial = Some([1].into());
+    assert!(read_distribution(&pool, id, &d).await?.rows.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn hidden_groups_only_set_limits(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut r = settings(10, &["one", "two"]);
+    r.trials = 2;
+    let run = wamn_sim::start_run(&pool, r.into()).await?;
+    let id = run.run_id();
+    run.complete(|_| {}).await?;
+    sqlx::raw_sql("ALTER TABLE sim_item_supply_day DISABLE TRIGGER USER;
+        DELETE FROM sim_item_supply_day;
+        INSERT INTO sim_item_supply_day SELECT sim_run_id,policy_number,condition_number,gen_random_uuid(),site_location_id,first_day,'buy',CASE WHEN n=1 THEN 1 ELSE 2 END,1,n,0,n FROM (SELECT * FROM sim_item_daily LIMIT 1) s CROSS JOIN generate_series(1,501) n").execute(&pool).await?;
+    let mut d = DistributionRequest {
+        metric: "item_supply_cost".into(),
+        unit: Some("value".into()),
+        count_by: vec!["policy".into()],
+        by: vec!["item".into()],
+        ..Default::default()
+    };
+    d.filters.trial = Some([1].into());
+    assert_eq!(read_distribution(&pool, id, &d).await?.rows.len(), 1);
     Ok(())
 }

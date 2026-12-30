@@ -3,6 +3,8 @@
 //! [METRICS] preserves the original list. [list_units] includes all choices.
 //! Select a unit for trial supply costs. Original requests keep pooled means.
 //! Zero plan quantities keep the saved unit. Only selected trials supply groups in the answer.
+//! Automatic class limits use hidden trials too. Overdue percentages give each day one vote.
+//! The distance to the best policy requires compatible historical units across policies.
 //! Plan changes use the date of the comparison. Supply costs use arrival or completion.
 //! The list and the read of the
 //! interface follow from it. For each group of an answer, the read first
@@ -1016,17 +1018,16 @@ impl Metric {
     /// Whether a longer day has more weight in the metric.
     fn is_average_over_time(&self) -> bool {
         self.unit != MetricUnit::Percent
-            && self.unit != MetricUnit::Count
-            && matches!(self.source, Source::Days(..) | Source::Items { .. })
-            || self.key == OPEN_LATE_LINES && self.choice != Some("lines_pct")
+            && (self.key == OPEN_LATE_LINES
+                || self.unit != MetricUnit::Count
+                    && matches!(self.source, Source::Days(..) | Source::Items { .. }))
     }
 
     /// Whether to omit incomplete periods when counting weeks or months.
     fn is_sum_over_days(&self) -> bool {
-        if self.order_activity() || self.key == "late_reasons" {
-            return self.is_sum();
-        }
-        if self.purchase_detail()
+        if self.order_activity()
+            || self.key == "late_reasons"
+            || self.purchase_detail()
             || self.cost_detail()
             || self.trial_supply()
             || self.received()
@@ -1230,8 +1231,10 @@ impl Metric {
             Source::Shipments => (tables.sites, None),
             Source::Sales => (tables.lines, None),
             Source::Days(..) if self.key == STOCK_VALUE && self.choice.is_some() => {
-                return if tables.items {
+                return if tables.items || tables.item_weeks && (tables.sites || tables.days) {
                     ITEMS
+                } else if tables.item_weeks {
+                    ITEM_WEEKS
                 } else if tables.sites {
                     SITE_DAYS
                 } else if tables.days {
@@ -2913,7 +2916,18 @@ fn check(
         .chain(filters.iter().map(|(name, row, _)| (*name, *row)))
         .collect();
     for metric in &metrics {
-        let (possible, stored) = (metric.dimensions(), metric.recorded(tables));
+        let possible = metric.dimensions();
+        // Factory and site totals may have days even if item rows have weeks only.
+        let stored = if metric.key == STOCK_VALUE
+            && metric.choice == Some("value")
+            && tables.item_weeks
+            && !tables.items
+            && used.iter().any(|(_, d)| *d == Dimension::Item)
+        {
+            ITEM_WEEKS
+        } else {
+            metric.recorded(tables)
+        };
         if metric.weeks_only(tables)
             && let Some((field, _)) = used.iter().find(|(_, d)| *d == Dimension::Month)
         {

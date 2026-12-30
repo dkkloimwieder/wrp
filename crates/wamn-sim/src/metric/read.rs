@@ -1338,8 +1338,31 @@ async fn load(
             let table_name = "sim_vendor_result";
             let rows = select("*", table_name, None, run, Some(case), filters)
                 .build_query_as()
-                .fetch_all(db)
+                .fetch_all(&mut *db)
                 .await?;
+            if rows.is_empty()
+                && table.metrics.iter().all(|m| m.purchase_detail())
+                && !table.plan.query.by.contains(&Dimension::Vendor)
+                && !filters.ids.contains_key(&Dimension::Vendor)
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT FROM sim_case_recording
+                     WHERE sim_run_id=$1 AND policy_number=$2 AND condition_number=$3
+                     AND 'purchase_days'=ANY(recorded_metrics))",
+                )
+                .bind(run)
+                .bind(i64::from(case.policy))
+                .bind(i64::from(case.condition))
+                .fetch_one(db)
+                .await?
+            {
+                let group = table.plan.group(|d| match d {
+                    Dimension::Policy => case.policy,
+                    Dimension::Condition => case.condition,
+                    _ => 0,
+                });
+                vendor_groups(&mut table, BTreeMap::from([(group, Vec::new())]));
+                return Ok(table);
+            }
             calculate(table, case, rows, add_vendors).await
         }
     }
@@ -1481,7 +1504,7 @@ fn add_centers(table: &mut Table, case: Case, trials: &Results) {
                 return Found::Missing;
             };
             let hours: Vec<_> = ids.iter().filter_map(|id| hours.get(id).copied()).collect();
-            if metric.choice == Some("open_pct") {
+            if metric.key == super::STOP_OPEN_HOURS && metric.choice == Some("open_pct") {
                 // Each duration came from whole seconds. Six decimal places of
                 // hours lose at most 0.0018 seconds. Recover before adding centers.
                 let seconds = |h: Decimal| h.checked_mul(SECONDS_PER_HOUR).map(|s| s.round());
@@ -2231,6 +2254,11 @@ fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) -> Result<(), Erro
         && table.metrics.iter().any(|m| m.is_sum());
     let by_class = plan.query.by.contains(&Dimension::LateClass);
     let classes = plan.query.filters.late_class.as_ref();
+    let filtered_share = classes.is_some()
+        && table
+            .metrics
+            .iter()
+            .any(|m| matches!(m.source, Source::Sales) && m.unit == MetricUnit::Percent);
     let last = plan.trials.last().map_or(0, |trial| trial + 1);
     let mut groups = BTreeMap::<Group, Vec<Tally>>::new();
     // Most groups with a class have only a few trials.
@@ -2268,7 +2296,7 @@ fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) -> Result<(), Erro
             continue;
         }
         let mut of_row = BTreeMap::<LateClass, Vec<(usize, u32, bool)>>::new();
-        if plan.query.keeps_empty || monthly_sum {
+        if plan.query.keeps_empty || monthly_sum || filtered_share {
             // Without these zeros, the number of units depends on the results of other trials.
             let selected = |class: &LateClass| classes.is_none_or(|rows| rows.contains(class));
             let selected = LateClass::ALL.into_iter().filter(selected);
@@ -2338,7 +2366,7 @@ fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) -> Result<(), Erro
     for (group, tallies) in of_class {
         table.add(
             group,
-            |trial| monthly_sum || tallies.contains_key(&trial),
+            |trial| monthly_sum || filtered_share || tallies.contains_key(&trial),
             |metric, trial| read(metric, tallies.get(&trial).unwrap_or(&none), group, trial),
         );
     }

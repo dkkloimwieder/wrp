@@ -63,7 +63,12 @@ fn key(q: &Query, m: &Metric, mut group: Group) -> Group {
     let dense = m.stock() || m.key == "plan_changes";
     for (d, v) in q.by.iter().zip(&mut group) {
         let ignore = match d {
-            Dimension::Policy => q.base.is_some_and(|b| b.policy.is_some()),
+            Dimension::Policy => {
+                q.base.is_some_and(|b| b.policy.is_some())
+                    || q.statistics.as_ref().is_some_and(|stats| {
+                        stats.contains(&crate::metric::MetricStatistic::DistanceToBest)
+                    })
+            }
             Dimension::Condition => q.base.is_some_and(|b| b.condition.is_some()),
             Dimension::Trial | Dimension::LateClass => {
                 dense || m.choice == Some("quantity_pct") && !m.release_metric()

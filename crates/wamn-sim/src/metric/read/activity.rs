@@ -489,13 +489,19 @@ impl Plan {
             sql.push(" AND order_type <> 'buy'");
         }
         // The plan for automatic limits includes all trials. The answer only uses selected trials.
-        if !metric.order_activity() {
+        if self.trials.len() < self.all_trials {
             let trials: Vec<_> = self
                 .trials
                 .iter()
                 .map(|t| i64::try_from(t + 1).unwrap_or_default())
                 .collect();
-            sql.push(" AND trial=ANY(").push_bind(trials).push(")");
+            if metric.order_activity() {
+                sql.push(" AND EXISTS (SELECT FROM unnest(")
+                    .push_bind(trials)
+                    .push(") t WHERE orders[t] > 0 OR setup_s[t] > 0 OR reduced_orders[t] > 0)");
+            } else {
+                sql.push(" AND trial=ANY(").push_bind(trials).push(")");
+            }
         }
         if metric.received() {
             sql.push(" AND order_type <> 'make'");
@@ -531,6 +537,14 @@ fn activity(
     let mut changes = BTreeMap::<_, i64>::new();
     let mut keys = initial_groups(&plan, case, &calendar)?;
     for row in rows {
+        if plan.query.count_by.is_some()
+            && !plan
+                .trials
+                .iter()
+                .any(|&t| row.orders[t] > 0 || row.setup_s[t] > 0 || row.reduced_orders[t] > 0)
+        {
+            continue;
+        }
         if reductions_only && row.key.order_type == "buy" {
             continue;
         }

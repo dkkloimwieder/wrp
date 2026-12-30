@@ -880,3 +880,24 @@ pub(super) fn new_period(m: &Metric, by: &[String], filters: &MetricFilters) -> 
                     && (by.iter().any(|d| d == "site")
                         || filters.ids.contains_key(&Dimension::Site)))
 }
+
+#[test]
+fn overdue_ratios_have_equal_day_weights() {
+    let metric = measures()
+        .find(|m| m.key == OPEN_LATE_LINES)
+        .unwrap_or_else(|| unreachable!("overdue lines"));
+    for choice in ["lines_pct", "quantity_pct", "value_pct", "orders_pct"] {
+        assert!(
+            !selection(*metric, choice).is_average_over_time(),
+            "{choice}"
+        );
+    }
+}
+
+#[test]
+fn distinct_lines_keep_partial_periods() {
+    let metric = measures()
+        .find(|m| m.key == "late_reasons")
+        .unwrap_or_else(|| unreachable!("late reasons"));
+    assert!(!selection(*metric, "lines").is_sum_over_days());
+}
