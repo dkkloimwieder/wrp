@@ -608,10 +608,10 @@ fn distribution() -> Value {
          For an average over time, such as the stock value, a day, week or month counts with its elapsed seconds. All other units count one time. \
          A unit without a value in a trial does not count in this trial. \
          Without limits, the service chooses round limits from the values of all policies, conditions and trials. So they do not move if a filter hides a policy. \
-         Automatic limits count all successful cases and trials. Above 400000 day values, 300000 site day values, 4000000 line values or 40000000 item, vendor or work center values per source, the error is too_many_rows. \
+         Automatic limits count all successful cases and trials. The line limit includes generated calendar values for each trial. Above 400000 day values, 300000 site day values, 4000000 line values or 40000000 item, vendor or work center values per source, the error is too_many_rows. \
          If a value is 0 and none is below 0, 0 is a class of its own. For form=differences it always is one. \
          Sales lines by days late (metric=days_past_need, count_by=line) have fixed classes: the ones of late_class, or with form=differences the 12 changes from earlier_8 to neither. \
-         For sums, leave out incomplete counted weeks and months. Include periods with no events. Count policy within one condition and condition within one policy. A counted dimension cannot also be in by or be a fixed base. \
+         For sums, leave out incomplete counted weeks and months. Keep incomplete periods for distinct orders. Monthly counts include trials without matches. An empty month has zero lines in each selected late class. Count policy within one condition and condition within one policy. A counted dimension cannot also be in by or be a fixed base. \
          If by has nothing except policy and condition, a missing row always means a case in failed. \
          An answer has at most {MAX_GROUPS} rows. \
          A run that is not completed gives 409."
