@@ -14,46 +14,29 @@ fn short_plan(b: SnapshotBuilder) -> PlanningSnapshot {
     s
 }
 
-fn check_orders(s: &PlanningSnapshot, expected: &[(usize, i32, i32, i32, i32)]) {
-    let r = plan(s).unwrap();
-    let offset = |d: chrono::NaiveDate| (d - day(0)).num_days();
-    let actual: Vec<_> = r
-        .planned_orders
-        .iter()
-        .map(|o| {
-            let source = s
-                .sources
-                .iter()
-                .position(|v| v.id == o.item_source_id)
-                .unwrap();
-            (
-                source,
-                o.quantity,
-                offset(o.release_date),
-                offset(o.mrp_due_date.unwrap()),
-                offset(o.available_date),
-            )
-        })
-        .collect();
-    assert_eq!(
-        actual,
-        expected
-            .iter()
-            .map(|&(i, q, r, d, a)| (i, q.into(), r.into(), d.into(), a.into()))
-            .collect::<Vec<_>>()
-    );
-    for o in &r.planned_orders {
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn check_orders(s: &PlanningSnapshot, expected: &[(usize, i32, i32, i32, i32)]) -> TestResult {
+    let r = plan(s)?;
+    assert_eq!(r.planned_orders.len(), expected.len());
+    for (o, &(source, units, release, due, arrival)) in r.planned_orders.iter().zip(expected) {
+        assert_eq!(o.item_source_id, s.sources[source].id);
+        assert_eq!(o.quantity, Decimal::from(units));
+        assert_eq!(o.release_date, day(release));
+        assert_eq!(o.mrp_due_date, Some(day(due)));
+        assert_eq!(o.available_date, day(arrival));
         assert!(r.requirements.iter().any(|n| {
             Some(n.need_date) == o.mrp_due_date
                 && r.pegs(n.id)
                     .any(|p| p.supply == SupplyRef::Planned(o.id) && p.pegged_qty == o.quantity)
         }));
     }
+    Ok(())
 }
 
 #[test]
 #[ignore = "wrp-btb.16: protecting the earlier delivery conflicts with row 173"]
-fn fixed_group_keeps_the_first_delivery() {
+fn fixed_group_keeps_the_first_delivery() -> TestResult {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 0);
@@ -69,11 +52,11 @@ fn fixed_group_keeps_the_first_delivery() {
     s.sources[1].order_multiple = Some(1.into());
     // D0 needs 1 from A immediately (release and due D0). The D6 PO counts
     // from D1, leaving 2 - 1 = 1 for B, released D0, due D1, arriving D10.
-    check_orders(&s, &[(0, 1, 0, 0, 0), (1, 1, 0, 1, 10)]);
+    check_orders(&s, &[(0, 1, 0, 0, 0), (1, 1, 0, 1, 10)])
 }
 
 #[test]
-fn shorter_poq_uses_the_uncovered_quantity() {
+fn shorter_poq_uses_the_uncovered_quantity() -> TestResult {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     let bom = b.bom(&item);
@@ -94,7 +77,7 @@ fn shorter_poq_uses_the_uncovered_quantity() {
     // Buying 8 takes 6 days. Making 10 - 8 = 2 for D0 takes D0 to D2.
     // Make 1 for D3 on D2 and 5 for D4 on D0 (ready D5). Combining
     // the last two would make D3 wait until D6.
-    check_orders(&s, &[(0, 2, 0, 0, 2), (0, 1, 2, 3, 3), (0, 5, 0, 4, 5)]);
+    check_orders(&s, &[(0, 2, 0, 0, 2), (0, 1, 2, 3, 3), (0, 5, 0, 4, 5)])
 }
 
 fn units(needs: &[i32], foq: bool) -> PlanningSnapshot {
@@ -114,56 +97,86 @@ fn units(needs: &[i32], foq: bool) -> PlanningSnapshot {
     s
 }
 
-fn check_units(needs: &[i32], foq: bool) {
+fn check_units(needs: &[i32], foq: bool) -> TestResult {
     // With maximum or fixed quantity 1, each unit needs one purchase
     // from the only vendor, released D2 for D3. Each sale gets its own count.
     let s = units(needs, foq);
-    let r = plan(&s).unwrap();
+    let r = plan(&s)?;
     assert_eq!(
         r.planned_orders.len(),
-        usize::try_from(needs.iter().sum::<i32>()).unwrap()
+        usize::try_from(needs.iter().sum::<i32>())?
     );
     assert!(r.planned_orders.iter().all(|o| o.quantity == Decimal::ONE
         && o.item_source_id == s.sources[0].id
         && o.release_date == day(2)
         && o.mrp_due_date == Some(day(3))));
+    assert_eq!(r.requirements.len(), needs.len());
     for (n, &q) in r.requirements.iter().zip(needs) {
-        assert_eq!(r.pegs(n.id).count(), usize::try_from(q).unwrap());
+        assert_eq!(r.pegs(n.id).count(), usize::try_from(q)?);
     }
+    Ok(())
 }
 
 #[test]
-fn one_large_need_with_a_neighbor() {
+fn one_large_need_with_a_neighbor() -> TestResult {
     // 10,001 + 1 = 10,002. Both totals fit even without a second need.
-    check_units(&[10_001, 1], false);
-    check_units(&[10_001], false);
+    check_units(&[10_001, 1], false)?;
+    check_units(&[10_001], false)
 }
 
 #[test]
-fn fixed_quantity_one() {
+fn fixed_quantity_one() -> TestResult {
     // 6,000 + 6,000 = 12,000 purchases.
-    check_units(&[6000, 6000], true);
+    check_units(&[6000, 6000], true)
 }
 
 #[test]
-fn single_at_limit() {
-    check_units(&[100_000], false);
+fn single_at_limit() -> TestResult {
+    check_units(&[100_000], false)
 }
+
 #[test]
-fn several_at_limit() {
-    check_units(&[50_000, 50_000], true);
+fn several_at_limit() -> TestResult {
+    check_units(&[50_000, 50_000], true)
 }
+
 #[test]
 fn single_over_limit() {
-    assert!(plan(&units(&[100_001], false)).is_err_and(|e| {
-        eprintln!("{e}");
-        e.is_lot_limit_exceeded()
-    }));
+    assert!(plan(&units(&[100_001], false)).is_err_and(|e| e.is_lot_limit_exceeded()));
 }
+
 #[test]
 fn several_over_limit() {
-    assert!(plan(&units(&[50_000, 50_001], true)).is_err_and(|e| {
-        eprintln!("{e}");
-        e.is_lot_limit_exceeded()
-    }));
+    assert!(plan(&units(&[50_000, 50_001], true)).is_err_and(|e| e.is_lot_limit_exceeded()));
+}
+
+#[test]
+fn pools_share_the_daily_limit() {
+    let mut s = units(&[50_000, 50_001], false);
+    s.demands[1].node.demand_pool_id = mrp_core::ExtKey("project".into());
+    assert!(plan(&s).is_err_and(|e| e.is_lot_limit_exceeded()));
+}
+
+#[test]
+fn separate_due_days_have_separate_limits() -> TestResult {
+    let mut s = units(&[50_000, 50_001], false);
+    s.policies[0].combine_days = 7;
+    s.demands[1].need_date = day(4);
+    let r = plan(&s)?;
+    assert_eq!(r.planned_orders.len(), 100_001);
+    assert_eq!(
+        r.planned_orders
+            .iter()
+            .filter(|o| o.mrp_due_date == Some(day(3)))
+            .count(),
+        50_000
+    );
+    assert_eq!(
+        r.planned_orders
+            .iter()
+            .filter(|o| o.mrp_due_date == Some(day(4)))
+            .count(),
+        50_001
+    );
+    Ok(())
 }

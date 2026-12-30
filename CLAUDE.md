@@ -108,6 +108,7 @@ The repository separates planning, database access, and migrations.
 - `crates/mrp-core/src/capacity.rs` and its submodules reserve existing hours and place make lots by work center and day when capacity planning is on.
   `capacity/by_date.rs` gives hours to the lots after netting, the latest need first. Netting must not read the hours of other work.
   `net/material.rs` nets by day and assigns stock and orders by MRP due date.
+  Count at most 100,000 planned lots per item, site and MRP due date across all pools, including refills and fixed batches. The number of needs does not change this limit.
 - `crates/mrp-core/src/pooling.rs` decides which items get the grouping window of a run. The extraction and the item settings of the simulation use this one rule.
 - `crates/wamn-mrp/` is the Postgres layer and the `wamn-mrp` command.
 - `crates/wamn-mrp/src/whole_units.rs` lists the stored quantities of items. Add each new column with a quantity of an item there, or to the list of columns that its test leaves out.

@@ -7,7 +7,6 @@ mod tests;
 #[derive(Default, Clone, Copy)]
 pub(super) struct Day {
     pub need: Decimal,
-    pub members: usize,
     pub supply: Decimal,
     expired: Decimal,
     missing: Decimal,
@@ -106,7 +105,7 @@ impl Input {
     pub fn run(
         &mut self,
         common: impl Fn(NaiveDate, NaiveDate) -> bool,
-        mut size: impl FnMut(&[Peak], usize, TriggerType) -> Result<Vec<Decimal>, PlanError>,
+        mut size: impl FnMut(&[Peak], TriggerType) -> Result<Vec<Decimal>, PlanError>,
     ) -> Result<Vec<Lot>, PlanError> {
         let mut balance = self.prepare()?;
         let mut lots = Vec::new();
@@ -157,11 +156,10 @@ impl Input {
                 }
                 let last = peaks[peaks.len() - 1].date;
                 let mut covered = Decimal::ZERO;
-                for units in size(&peaks, d.members, trigger)? {
-                    let due = peaks
-                        .iter()
-                        .find(|p| p.units > covered)
-                        .map_or(last, |p| p.date);
+                let mut pending = peaks.iter().peekable();
+                for units in size(&peaks, trigger)? {
+                    while pending.next_if(|p| p.units <= covered).is_some() {}
+                    let due = pending.peek().map_or(last, |p| p.date);
                     lots.push(Lot {
                         due,
                         units,

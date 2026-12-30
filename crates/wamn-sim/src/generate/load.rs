@@ -19,8 +19,6 @@ use super::factory::Factory;
 
 const SECONDS_PER_HOUR: Decimal = Decimal::from_parts(3600, 0, 0, false, 0);
 const DAYS_PER_WEEK: u32 = 7;
-/// MRP refuses a need with more orders of the largest size.
-const MAX_LOTS: Decimal = Decimal::from_parts(10_000, 0, 0, false, 0);
 
 fn in_range(value: Option<Decimal>) -> Result<Decimal, DemandFault> {
     value.ok_or(DemandFault::OutOfRange)
@@ -235,7 +233,7 @@ fn each_step(
         }
         let started = factory.paths.started(position, units).map_err(too_large)?;
         if let Some(largest) = good.largest {
-            let most = largest.checked_mul(MAX_LOTS);
+            let most = largest.checked_mul(Decimal::from(mrp_core::lot_sizing::MAX_LOTS_PER_DAY));
             let most =
                 most.and_then(|units| units.checked_mul(periods[position].max(Decimal::ONE)));
             if most.is_some_and(|most| started > most) {

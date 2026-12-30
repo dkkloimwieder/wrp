@@ -148,7 +148,6 @@ fn daily(
             .map_or(r.need_date, |row| row.need_date);
         let units = input.uses.entry(used).or_default();
         *units = add(*units, q)?;
-        day.members += usize::from(!q.is_zero());
         if let Some(job) = pool.rework.inputs.get(&r.id) {
             let total = jobs.entry(job).or_insert(Decimal::ZERO);
             *total = add(*total, q)?;
@@ -222,9 +221,9 @@ pub(super) fn run(
             let start = plan.result.planned_orders.len();
             let lots = input.run(
                 |a, b| routes.common_source(a, b),
-                |peaks, members, t| {
+                |peaks, t| {
                     let i = plan.result.planned_orders.len();
-                    routes.group_lots(plan, pool, node, peaks, members, t)?;
+                    routes.group_lots(plan, pool, node, peaks, t)?;
                     Ok(plan.result.planned_orders[i..]
                         .iter()
                         .map(|o| o.quantity)

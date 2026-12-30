@@ -331,6 +331,8 @@ fn net_pools<'a>(
             .unwrap_or_default();
         let routes =
             soft::replenishment(snapshot, node, policy, sources, calendars, &subsidiaries)?;
+        // All pools and refills of this item and site share the daily limit.
+        let mut daily_lots = BTreeMap::new();
         for (pool_id, mut pool) in pools {
             let mut requirements = plan.prepare_pool(&mut pool, policy, &pool_id)?;
             let pool_node = std::sync::Arc::new(PoolNodeKey {
@@ -356,6 +358,12 @@ fn net_pools<'a>(
                     (snapshot.combine_start, snapshot.open_order_tolerance_days),
                 )
                 .map_err(|e| e.at_lot_limit(node, plan.rows.limit, plan.rows.remaining))?;
+                for order in &plan.result.planned_orders {
+                    let count = daily_lots.entry(order.mrp_due_date).or_default();
+                    *count += 1;
+                    crate::lot_sizing::within_limit(*count)
+                        .map_err(|e| e.at_lot_limit(node, None, 0))?;
+                }
                 if let Some(routes) = &routes {
                     places::record(
                         plan,

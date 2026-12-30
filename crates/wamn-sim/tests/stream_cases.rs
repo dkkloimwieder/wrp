@@ -86,7 +86,7 @@ async fn two_hundred_bike_policies(pool: PgPool) -> TestResult {
 async fn second_condition_of_base_fails_after_first_commit(pool: PgPool) -> TestResult {
     let f = Factory::new(&pool, "UTC").await?;
     let sale = f.west.sales_order("large").await?;
-    f.west.sales_line(sale, 1, f.pump, 100_000, 0, 20).await?;
+    f.west.sales_line(sale, 1, f.pump, 1_000_000, 0, 20).await?;
     let mut run = settings(2, &["base"]);
     run.threads = Some(1);
     run.conditions = vec![

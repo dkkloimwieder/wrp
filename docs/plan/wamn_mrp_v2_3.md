@@ -765,7 +765,7 @@ For make lots with bookings, use the daily placement rules below.
   * Validate every active `item_source` before netting. When `order_multiple` ($\mu$) is set, compute positive lower bound $L_+ = \max(\mu, \lceil \text{min}/\mu \rceil \mu)$ and upper bound $U = \lfloor \text{max}/\mu \rfloor \mu$ (when `max` is set); reject $U = 0$ or $L_+ > U$.
   * Four `(max, multiple)` branches: (1) neither: 1 order of $\max(S, \text{min})$; (2) multiple only: 1 order of $\max(L_+, \lceil S / \mu \rceil \mu)$; (3) max only: $k = \max(1, \lceil S / \text{max} \rceil)$, $T = \max(k \cdot \text{min}, S)$; (4) both: $k = \max(1, \lceil S / U \rceil)$, $T = \max(k L_+, \lceil S / \mu \rceil \mu)$, starting each at $L_+$ and distributing $T - k L_+$ up to $U$.
   * In both capped branches, start each lot at its legal minimum. Distribute the remaining quantity to earlier lots first, up to each lot's legal maximum.
-  * A split can contain at most 10,000 lots including all FOQ repetitions. Exceeding this limit returns an explicit planning error.
+  * One item at one site can have at most 100,000 lots per MRP due date, including all FOQ repetitions. Exceeding this limit returns an explicit planning error.
   * For a nonstock parent without a stock UOM, use the family base unit as its production unit with `parent_stock_rate = 1`.
   * Multiply before dividing in checked `Decimal` arithmetic (`(parent_qty * qty_per_unit * comp_rate) / parent_stock_rate * (1 + scrap_allowance_rate)`), rounding half-up to 6 decimal places once at the final requirement; reject ambiguous rounding and initially positive requirements that round to `0`. Exhaustion of a previously representable gross requirement at six-place base-unit precision leaves zero remaining demand.
 
@@ -1110,8 +1110,8 @@ quantity through its last valid need in the period. If a later need can
 be met sooner on its own, shorten the late group before that need.
 Check the resized lots against the retained deadlines, including the first.
 If necessary compare sources again for the first need alone.
-After 10,000 lots, separate needs on one day can start
-another split. A single need still has the 10,000-lot limit.
+Count all pools and safety stock refills together for the daily limit of 100,000 lots.
+The number of needs on that day does not change the limit.
 
 For `combine_days`, group shortages that share a source. With `combine_start`
 set to `fixed` (the default), count windows from Monday 1970-01-05.
@@ -1652,7 +1652,7 @@ Order again only within the limit in section 4.3. An open order that covers the 
 | 175. Two sales of 2 on consecutive days. | L4L orders 2 twice with one day and 4 once with two days. |
 | 176. Repeat same-day sales across pools and sites. Replace the source on the second day. | Keep the pools, sites and source periods separate. |
 | 177. Two sales of 2 on D0. Make one per day or buy in three days. | Choose the backup purchase for 4 on D3. |
-| 178. Maximum 1. Needs of 5,000, 5,000 and 1. | Start another split after 10,000 lots. |
+| 178. Maximum 1. Needs of 5,000, 5,000 and 1. | Number the lots from 1 to 10,001 in one split. |
 | 179. Two sales of 2 on D0 and a floor of 3. | Order 7 in total with L4L or POQ. |
 | 180. Shuffle three same-day sales and two receipts. | Keep the entire result identical. |
 | 181. Publish two sales lines for 2 and 3 on the same day. | The database default gives one purchase of 5. Zero gives two purchases. Reject negative values. |
@@ -1660,7 +1660,7 @@ Order again only within the limit in section 4.3. An open order that covers the 
 | 183. Convert lots for random sales, receipts, lot limits, horizons and floors. Use buy and make sources, L4L and POQ, and windows from zero to three days. | Count repeat orders. A shorter cutoff explains at most the newly ineligible quantity with lot rounding. Compare one day with zero. |
 | 184. Make one unit per day for two D0 sales of 6. The calculation horizon ends on D11. | Use eligible D12 receipts after the ordinary queue, including the firm and converted job. Allow date advice but no excess or cancellation advice. |
 | 185. Two D0 sales of 1, POQ 7, maximum 2, floor 1. Make one unit per day. | Count surplus through the running cutoff and order 3 in total. |
-| 186. Each of two pumps needs 6,000 gears. The gear maximum is 1. | Combining the pumps exceeds the split limit. Name the gear in the error. |
+| 186. Each of two pumps needs 60,000 gears. The gear maximum is 1. | Combining the pumps exceeds the daily lot limit. Name the gear in the error. |
 | 187. A D0 refill of 2 arrives on D6. Demand of 3 on D1 takes 3 of 5 units on a D3 PO beyond the D2 horizon. | The last 2 units protect the floor. Keep only the D6 refill. |
 | 188. A D4 PO has 2 free units and 1 reserved for D6. A job for 2 projects to D4 or D5. The floor is 2. | If the job arrives on D4, move the PO to D6 and keep the job. If it arrives on D5, leave the PO on D4. |
 | 189. POQ 7 and floor 3. A D4 PO beyond the horizon has 1 unit left after D0 demand. Another unit is due on D3. | Keep the D3 refill cutoff and order 3 once for D3. |

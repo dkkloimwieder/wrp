@@ -266,13 +266,13 @@ fn row_177_the_backup_can_deliver_the_whole_group_sooner() -> Result<(), PlanErr
 }
 
 #[test]
-fn row_178_the_next_need_starts_a_new_split_at_the_limit() -> Result<(), PlanError> {
+fn row_178_one_day_keeps_one_split_across_needs() -> Result<(), PlanError> {
     let mut s = production(&[(5000, 0), (5000, 0), (1, 0)], &[], false, false);
     s.sources[0].max_order_qty = Some(Decimal::ONE);
     let orders = plan(&s)?.planned_orders;
     assert_eq!(orders.len(), 10_001);
     assert_eq!(orders[9999].split_index, 10_000);
-    assert_eq!(orders[10000].split_index, 1);
+    assert_eq!(orders[10000].split_index, 10_001);
     Ok(())
 }
 
@@ -499,7 +499,7 @@ fn row_186_split_limit_names_the_component() {
     let parent = b.item("pump");
     let child = b.item("gear");
     let bom = b.bom(&parent);
-    b.component(&bom, &child, 6000);
+    b.component(&bom, &child, 60_000);
     b.make(&parent, &bom, 1);
     b.buy(&child, 1);
     b.sale(&parent, 1, 1);

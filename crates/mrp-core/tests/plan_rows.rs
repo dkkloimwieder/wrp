@@ -24,25 +24,25 @@ fn row_14_plan_limit_takes_precedence_when_both_limits_are_exceeded() {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 1);
-    b.sale(&item, 10_001, 7);
+    b.sale(&item, 100_001, 7);
     let mut s = b.build();
     s.sources[0].max_order_qty = Some(Decimal::ONE);
     for capacity in [None, Some(Default::default())] {
         s.capacity = capacity;
         assert!(plan(&s).unwrap_err().is_lot_limit_exceeded());
         exceeds(&s, 5);
-        exceeds(&s, 10_001);
+        exceeds(&s, 100_001);
         assert!(
-            plan(&limited(&s, 10_002))
+            plan(&limited(&s, 100_002))
                 .unwrap_err()
                 .is_lot_limit_exceeded()
         );
         s.policies[0].lot_sizing_rule = LotSizingRule::Foq;
         s.policies[0].fixed_order_qty = Some(2.into());
-        // Fixed batches round the split up to 10,002 lots.
-        exceeds(&s, 10_002);
+        // Fixed batches round the split up to 100,002 lots.
+        exceeds(&s, 100_002);
         assert!(
-            plan(&limited(&s, 10_003))
+            plan(&limited(&s, 100_003))
                 .unwrap_err()
                 .is_lot_limit_exceeded()
         );

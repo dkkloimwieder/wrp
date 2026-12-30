@@ -273,11 +273,11 @@ fn row_05_split_feasible_lots_and_reject_impossible_bounds() -> Result<(), PlanE
         &[(&first, 6, OnTime(5), None), (&second, 6, OnTime(5), None)],
     );
 
-    // Bearings sort before motors. Netting them first would exceed the 10,000-lot limit.
+    // Bearings sort before motors. Netting them first would exceed the 100,000-lot limit.
     let (mut b, _, source, _) = motor_shortage();
     let bearing = b.item("bearing");
     b.buy(&bearing, 2);
-    b.sale(&bearing, 10_001, 5);
+    b.sale(&bearing, 100_001, 5);
     let mut snapshot = b.build();
     snapshot.sources[1].max_order_qty = Some(1.into());
     snapshot.sources[0].min_order_qty = Decimal::ZERO;

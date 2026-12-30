@@ -1003,11 +1003,11 @@ async fn the_estimate_needs_a_completed_run_of_this_version(pool: PgPool) -> Tes
 
 /// Adds the forecast scenario `much`, which no plan can cover.
 async fn add_large_forecast(pool: &PgPool, f: &Factory) -> TestResult {
-    // One lot has at most six pumps, and MRP refuses more than 10,000 lots for one need.
+    // One lot has at most six pumps, and MRP refuses more than 100,000 lots per item, site and day.
     sqlx::query(
         "INSERT INTO demand_forecast (id, item_id, site_location_id, demand_pool_id, bucket_date,
                                       quantity, uom_id, scenario)
-         SELECT uuidv7(), i.id, l.id, default_demand_pool_id(), $2, 100000, i.stock_uom_id, 'much'
+         SELECT uuidv7(), i.id, l.id, default_demand_pool_id(), $2, 1000000, i.stock_uom_id, 'much'
          FROM item i, location l WHERE i.id = $1 AND l.number = 'test-site'",
     )
     .bind(f.pump)

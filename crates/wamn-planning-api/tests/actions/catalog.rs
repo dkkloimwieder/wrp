@@ -413,9 +413,9 @@ async fn fixed_batch_must_fit_one_split_on_policy_and_source_edits(pool: PgPool)
     p["planning_method"] = json!("rop");
     p["reorder_point_qty"] = json!("0");
     p["lot_sizing_rule"] = json!("foq");
-    p["fixed_order_qty"] = json!("10001");
+    p["fixed_order_qty"] = json!("100001");
     invalid(&pool, &path, &p, "fixed_order_qty").await?;
-    p["fixed_order_qty"] = json!("10000");
+    p["fixed_order_qty"] = json!("100000");
     put(&pool, &path, &p, 200).await?;
     transfer["max_order_qty"] = json!("0.5");
     invalid(&pool, &url, &transfer, "max_order_qty").await
@@ -708,7 +708,7 @@ async fn minimum_reorder_must_fit_the_split_limit(pool: PgPool) -> Result<()> {
     p["planning_method"] = json!("rop");
     p["lot_sizing_rule"] = json!("min_max");
     p["reorder_point_qty"] = json!("1");
-    p["max_stock_qty"] = json!("10001");
+    p["max_stock_qty"] = json!("100001");
     put(&pool, &path, &p, 200).await?;
     p["reorder_point_qty"] = json!("0");
     invalid(&pool, &path, &p, "max_stock_qty").await
@@ -723,7 +723,7 @@ async fn expired_source_does_not_limit_the_current_fixed_batch(pool: PgPool) -> 
     transfer["max_order_qty"] = json!("1");
     post(&pool, SOURCES, transfer, 200).await?;
     p["lot_sizing_rule"] = json!("foq");
-    p["fixed_order_qty"] = json!("10001");
+    p["fixed_order_qty"] = json!("100001");
     put(
         &pool,
         &policy(&p["item_id"], &p["site_location_id"])?,

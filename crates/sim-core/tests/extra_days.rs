@@ -310,13 +310,13 @@ fn a_changed_case_that_mrp_refuses_in_an_extra_day_keeps_its_counted_days() {
     let row = plant.catalog.policies.last_mut().unwrap();
     row.lot_sizing_rule = LotSizingRule::Foq;
     row.fixed_order_qty = Some(units(100));
-    // The plan of day 10 is the first one that sees this sale. 20,000 lots are too many.
+    // The plan of day 10 is the first one that sees this sale. 200,000 lots are too many.
     let horizon = calculation_horizon(&plant.catalog, date(0), date(30)).unwrap();
     let seen = u32::try_from((horizon - date(0)).num_days()).unwrap();
     plant
         .opening
         .sales
-        .push(sale("nuts", &nut, 20_000, seen + 10));
+        .push(sale("nuts", &nut, 200_000, seen + 10));
     let mut settings = settings(6, &["base", "small lots"]);
     settings.policies[1].item_settings.fixed_order_qty =
         Some(ByGroup::All(Change::Set(Decimal::ONE)));

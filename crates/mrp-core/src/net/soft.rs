@@ -532,24 +532,21 @@ impl Routes<'_> {
         pool: &mut PoolState<'_>,
         node: &PoolNodeKey,
         peaks: &[Peak],
-        members: usize,
         trigger_type: TriggerType,
     ) -> Result<(), PlanError> {
         let day = peaks[0].date;
-        let Peak {
-            date: last, units, ..
-        } = peaks[peaks.len() - 1];
         let poq = self.policy.lot_sizing_rule == LotSizingRule::Poq;
-        let (choice, _) = sources_for(self.sources, last, self.snapshot);
-        let mut place = |quantity, period| {
+        let mut place = |group: &[Peak]| {
+            let last = group[group.len() - 1];
+            let (choice, _) = sources_for(self.sources, last.date, self.snapshot);
             self.plan_lots(
                 Trigger {
                     node,
                     trigger_type,
                     day,
-                    target: ReorderTarget::Good(quantity),
+                    target: ReorderTarget::Good(last.units),
                     last_choice: (!poq).then_some(choice),
-                    period,
+                    period: if poq { group } else { &[] },
                 },
                 pool,
                 &mut plan.rows,
@@ -557,35 +554,12 @@ impl Routes<'_> {
                 &mut plan.places,
             )
         };
-        let result = place(units, if poq { peaks } else { &[] });
-        // A single need still has the split limit. A daily sum can span
-        // several splits, each bounded by the maximum output of its source.
-        if members < 2 || !result.as_ref().is_err_and(PlanError::is_lot_limit_exceeded) {
-            return result;
+        // A group can span several due dates. If the trial is too large,
+        // size the first day alone and leave later days to the daily balance.
+        match place(peaks) {
+            Err(e) if peaks.len() > 1 && e.is_lot_limit_exceeded() => place(&peaks[..1]),
+            result => result,
         }
-        let (_, sources) = self.for_schedule(day);
-        let mut limit = units;
-        for source in sources {
-            let route = &self.by_id[&source.id];
-            let Some(max) = route.bounds.upper() else {
-                return result;
-            };
-            let good = route.bounds.one_lot_for(max)?[0].good;
-            limit = limit.min(qty::checked_mul(
-                good,
-                Decimal::from(lot_sizing::MAX_LOTS_PER_SPLIT),
-            )?);
-        }
-        if limit.is_zero() || units > qty::checked_mul(limit, Decimal::from(members))? {
-            return result;
-        }
-        let mut left = units;
-        while left > Decimal::ZERO {
-            let batch = left.min(limit);
-            place(batch, &[])?;
-            left = qty::checked_sub(left, batch)?;
-        }
-        Ok(())
     }
 
     pub(super) fn date_lot(

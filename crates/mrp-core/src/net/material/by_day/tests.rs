@@ -118,7 +118,7 @@ fn hand_tables() -> Result<(), PlanError> {
         }
         let result = input.run(
             |_, _| true,
-            |peaks, _, _| Ok(vec![peaks.last().unwrap().units.max(min.into())]),
+            |peaks, _| Ok(vec![peaks.last().unwrap().units.max(min.into())]),
         )?;
         let actual: Vec<_> = result.iter().map(|l| (l.due, l.units)).collect();
         assert_eq!(

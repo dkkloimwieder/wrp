@@ -85,8 +85,8 @@ fn a_load_that_no_quantity_reaches_is_a_fault() {
     };
     assert_eq!(fault(&shop, 10, 20), expected);
 
-    // 10,000 lots of 0.001 pumps are 10 pumps for the one day with an order.
-    shop.source(&pump).max_order_qty = Some(dec("0.001"));
+    // 100,000 lots of 0.0001 pumps are 10 pumps for the one day with an order.
+    shop.source(&pump).max_order_qty = Some(dec("0.0001"));
     for steps in shop.operations.values_mut() {
         steps[0].setup_s = Some(Decimal::ZERO);
     }

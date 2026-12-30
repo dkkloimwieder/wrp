@@ -842,7 +842,7 @@ fn an_error_of_a_change_names_the_setting_and_the_item() {
         for row in &mut plant.catalog.policies {
             row.durable_key = format!("{}\0{}", row.item_id.0, row.site_location_id.0);
         }
-        plant.catalog.sources[4].max_order_qty = Some(dec("0.005"));
+        plant.catalog.sources[4].max_order_qty = Some(dec("0.0005"));
     });
     let text = |items: Value| {
         let error = try_change(&shop.plant, &policy(items)).err().unwrap();
@@ -851,7 +851,7 @@ fn an_error_of_a_change_names_the_setting_and_the_item() {
     let rop = text(json!({"planning_method": {"set": "rop"}}));
     let start = "invalid data setup: Planning method cannot change item bolt at site: ";
     assert!(rop.starts_with(start), "{rop}");
-    assert!(rop.contains("limit of 10000 lots"), "{rop}");
+    assert!(rop.contains("limit of 100000 lots"), "{rop}");
     let huge = "50000000000000000000000000000";
     let stock = text(json!({"safety_stock_qty": {"purchased": {"set": huge}}}));
     let start = "invalid data setup: Safety stock cannot change item ";
