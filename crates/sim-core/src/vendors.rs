@@ -308,6 +308,7 @@ impl VendorBasis {
 /// A vendor without a source has no values.
 #[derive(Debug)]
 pub(crate) struct VendorBook<'a> {
+    pub(crate) days: Option<crate::recording::PurchaseTrial>,
     basis: &'a CostBasis,
     first: Vec<Option<usize>>,
     values: Vec<VendorValues>,
@@ -320,6 +321,7 @@ impl<'a> VendorBook<'a> {
         let vendors = basis.vendors();
         Self {
             basis,
+            days: None,
             first: vendors.first.clone(),
             values: vec![VendorValues::default(); vendors.vendors.len()],
             ordered: BTreeMap::new(),
@@ -346,6 +348,12 @@ impl<'a> VendorBook<'a> {
             let units = self.ordered.entry((place, vendor)).or_default();
             *units = plus(*units, purchase.quantity)?;
             self.values[vendor].orders += u32::from(counted);
+            if counted && let Some(date) = purchase.issue_date {
+                crate::recording::PurchaseTrial::change(&mut self.days, vendor, date, |d| {
+                    d.values.orders += 1;
+                    Some(())
+                });
+            }
         }
         Ok(())
     }
@@ -363,12 +371,30 @@ impl<'a> VendorBook<'a> {
             return Ok(());
         };
         let values = &mut self.values[vendor];
-        delivery(values, purchase, purchase.arrival_date, self.basis.period())?;
+        delivery(
+            values,
+            &mut self.days,
+            vendor,
+            purchase,
+            purchase.arrival_date,
+            self.basis.period(),
+        )?;
         if counted {
             let lowest = vendors.lowest(place, purchase.receipt_date, price);
             let more = times(purchase.quantity, minus(price, lowest)?)?;
             values.purchase_value = plus(values.purchase_value, value)?;
             values.price_difference = plus(values.price_difference, round_value(more))?;
+            crate::recording::PurchaseTrial::change(
+                &mut self.days,
+                vendor,
+                purchase.arrival_date,
+                |d| {
+                    d.values.purchase_value = d.values.purchase_value.checked_add(value)?;
+                    d.values.price_difference =
+                        d.values.price_difference.checked_add(round_value(more))?;
+                    Some(())
+                },
+            );
         }
         Ok(())
     }
@@ -384,7 +410,14 @@ impl<'a> VendorBook<'a> {
             if let Some(vendor) = vendor {
                 // The first day after the counted ones is the earliest possible arrival.
                 let values = &mut self.values[vendor];
-                delivery(values, purchase, period.end_date(), period)?;
+                delivery(
+                    values,
+                    &mut self.days,
+                    vendor,
+                    purchase,
+                    period.end_date(),
+                    period,
+                )?;
             }
         }
         Ok(())
@@ -429,6 +462,8 @@ impl<'a> VendorBook<'a> {
 /// Counts a purchase whose first receipt date is a counted day.
 fn delivery(
     values: &mut VendorValues,
+    days_by_vendor: &mut Option<crate::recording::PurchaseTrial>,
+    vendor: usize,
     purchase: &Purchase,
     arrival: NaiveDate,
     period: Period,
@@ -438,6 +473,20 @@ fn delivery(
             .signed_duration_since(purchase.receipt_date)
             .num_days();
         let days = u32::try_from(days).unwrap_or(0);
+        crate::recording::PurchaseTrial::change(
+            days_by_vendor,
+            vendor,
+            purchase.receipt_date,
+            |d| {
+                d.values.deliveries += 1;
+                d.values.on_time += u32::from(days == 0);
+                d.values.late_days = d.values.late_days.checked_add(days)?;
+                if days > 0 {
+                    d.highest = d.highest.max(Some(i16::try_from(days).ok()?));
+                }
+                Some(())
+            },
+        );
         values.deliveries += 1;
         values.on_time += u32::from(days == 0);
         let sum = values.late_days.checked_add(days);

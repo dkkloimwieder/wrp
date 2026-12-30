@@ -316,7 +316,10 @@ impl TrialRecords<'_> {
     ///
     /// Returns an error if an order has no cost, if a time is outside the clock or if a sum is
     /// too large.
-    pub(crate) fn check(&self) -> Result<TrialCheck, SimError> {
+    pub(crate) fn check(
+        &self,
+        days: &mut [crate::recording::CenterDay],
+    ) -> Result<TrialCheck, SimError> {
         let mut found = TrialCheck {
             places: vec![PlaceValues::default(); self.basis.places().len()],
             stock: Vec::new(),
@@ -328,7 +331,7 @@ impl TrialRecords<'_> {
         self.count_deliveries(&mut found)?;
         self.count_line_days(&mut found)?;
         self.count_waiting_days(&mut found)?;
-        self.count_station_waits(&mut found)?;
+        self.count_station_waits(&mut found, days)?;
         for row in &mut found.places {
             row.setup_cost = round_stored(row.setup_cost);
         }
@@ -500,27 +503,45 @@ impl TrialRecords<'_> {
 
     // Open seconds in which ready work waited while other work or a stop held its station, and
     // the open seconds of the stations without both.
-    fn count_station_waits(&self, found: &mut TrialCheck) -> Result<(), SimError> {
+    fn count_station_waits(
+        &self,
+        found: &mut TrialCheck,
+        days: &mut [crate::recording::CenterDay],
+    ) -> Result<(), SimError> {
         let times = self.station_times();
+        let first = self.basis.period().first_date();
+        let count = days.len() / self.basis.work_centers().len().max(1);
+        let index = |center: usize, date: NaiveDate| {
+            center * count + usize::try_from((date - first).num_days()).unwrap_or(usize::MAX)
+        };
         for station in self.basis.stations() {
             let mut gaps = BTreeMap::<_, u64>::new();
             for row in self.basis.open_of(station) {
-                self.by_week(*row, |week, seconds| {
+                self.by_day(*row, |week, seconds| {
                     *gaps.entry(week).or_default() += seconds
                 })?;
             }
             for row in times.blocked.get(station).into_iter().flatten() {
-                self.by_week(*row, |week, seconds| {
+                self.by_day(*row, |week, seconds| {
                     *gaps.entry(week).or_default() -= seconds
                 })?;
             }
             for center in self.basis.centers_of(station) {
                 for (week, gap) in &gaps {
-                    found.weeks.entry((*center, *week)).or_default().gap += gap;
+                    found.weeks.entry((*center, monday(*week))).or_default().gap += gap;
+                    if let Some(d) = days.get_mut(index(*center, *week)) {
+                        d.gap += gap;
+                    }
                 }
                 for row in times.stopped.get(station).into_iter().flatten() {
-                    self.by_week(*row, |week, seconds| {
-                        let values = found.weeks.entry((*center, week)).or_default();
+                    self.by_day(*row, |week, seconds| {
+                        let values = found.weeks.entry((*center, monday(week))).or_default();
+                        if let Some(d) = days.get_mut(index(*center, week)) {
+                            d.stopped += seconds;
+                            if Some(center) == self.basis.centers_of(station).iter().min() {
+                                d.stopped_once += seconds;
+                            }
+                        }
                         values.stopped += seconds;
                         if Some(center) == self.basis.centers_of(station).iter().min() {
                             values.stopped_once += seconds;
@@ -555,15 +576,18 @@ impl TrialRecords<'_> {
                 continue;
             };
             for row in within(times.blocked.get(station), from, until) {
-                self.by_week(row, |week, seconds| {
-                    let row = found.weeks.entry((center, week)).or_default();
+                self.by_day(row, |week, seconds| {
+                    if let Some(d) = days.get_mut(index(center, week)) {
+                        d.waiting += seconds;
+                    }
+                    let row = found.weeks.entry((center, monday(week))).or_default();
                     row.waiting += seconds;
                     row.held += seconds;
                 })?;
             }
             for row in within(times.stopped.get(station), from, until) {
-                self.by_week(row, |week, seconds| {
-                    found.weeks.entry((center, week)).or_default().held -= seconds;
+                self.by_day(row, |week, seconds| {
+                    found.weeks.entry((center, monday(week))).or_default().held -= seconds;
                 })?;
             }
         }
@@ -688,7 +712,7 @@ impl TrialRecords<'_> {
     }
 
     /// Cuts the counted part of an interval at the end of each week.
-    fn by_week(
+    fn by_day(
         &self,
         row: TimeInterval,
         mut count: impl FnMut(NaiveDate, u64),
@@ -697,11 +721,11 @@ impl TrialRecords<'_> {
         let mut from = row.start_at.max(period.counted_from());
         let until = row.end_at.min(period.end_at());
         while from < until {
-            let week = monday(self.clock.date_at(from)?);
+            let week = self.clock.date_at(from)?;
             let next = week
-                .checked_add_days(Days::new(7))
+                .checked_add_days(Days::new(1))
                 .unwrap_or(NaiveDate::MAX);
-            let end = self.clock.midnight(next).min(until);
+            let end = self.clock.day(next)?.first_midnight_at.min(until);
             // Never stands still, also not at a repeated midnight.
             let end = if end > from { end } else { until };
             count(week, end.0.abs_diff(from.0));

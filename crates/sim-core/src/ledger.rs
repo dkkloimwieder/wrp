@@ -224,7 +224,8 @@ pub struct Ledger<'a> {
     reduced_orders: u32,
     recorder: Option<Recorder<'a>>,
     // Present with a recorder.
-    vendors: Option<VendorBook<'a>>,
+    pub(crate) vendors: Option<VendorBook<'a>>,
+    pub(crate) costs: Option<Vec<crate::recording::CostDay>>,
     closed: bool,
     // Positions of the sales that were not shipped when the books closed.
     open_sales: BTreeSet<usize>,
@@ -279,6 +280,7 @@ impl<'a> Ledger<'a> {
             scrapped_value: Decimal::ZERO,
             reduced_orders: 0,
             recorder: charts.map(|plan| Recorder::new(plan, basis)),
+            costs: None,
             vendors: charts.map(|_| VendorBook::new(basis)),
             closed: false,
             open_sales: BTreeSet::new(),
@@ -707,6 +709,21 @@ impl<'a> Ledger<'a> {
             add_share(times(parts, self.standard(place))?, units)?;
         }
         self.scrapped_value = add(self.scrapped_value, round_value(value))?;
+        if let Some(recorder) = &self.recorder {
+            recorder.cost(
+                &mut self.costs,
+                self.basis.position(&job.node)?,
+                self.stats.now(),
+                [
+                    Decimal::ZERO,
+                    Decimal::ZERO,
+                    Decimal::ZERO,
+                    Decimal::ZERO,
+                    round_value(value),
+                    Decimal::ZERO,
+                ],
+            );
+        }
         Ok(())
     }
 
@@ -801,6 +818,19 @@ impl<'a> Ledger<'a> {
             if let Some(recorder) = &mut self.recorder {
                 let values = [output, at_standard, causes.scrap];
                 recorder.job(place, values, self.stats.now())?;
+                recorder.cost(
+                    &mut self.costs,
+                    place,
+                    self.stats.now(),
+                    [
+                        causes.lot_size,
+                        causes.run_time,
+                        causes.material,
+                        causes.source,
+                        Decimal::ZERO,
+                        if good.is_zero() { value } else { Decimal::ZERO },
+                    ],
+                );
             }
             let jobs = &mut self.jobs;
             jobs.output = plus(jobs.output, output)?;

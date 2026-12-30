@@ -121,6 +121,7 @@ async fn write_cases(
     let mut first = None;
     let mut missing = 0;
     let mut missing_releases = 0;
+    let mut omitted = [0usize; 3];
     for (result, recorded) in receive {
         if progress.is_stopped() {
             break;
@@ -156,10 +157,30 @@ async fn write_cases(
         if case.outcome.is_ok() && recorded.shared_stops.is_none() {
             missing += 1;
         }
+        if case.outcome.is_ok() {
+            for (count, missing) in omitted.iter_mut().zip([
+                recorded.center_days.is_none(),
+                recorded.cost_days.is_none(),
+                recorded.purchases.is_none(),
+            ]) {
+                *count += usize::from(missing);
+            }
+        }
         facts.write(&mut tx, id, &result, recorded).await?;
         tx.commit().await?;
         let open = case_warnings(&result.cases, data.settings.conditions.len() > 1);
         warnings.insert(case.case, (result.warnings, open));
+    }
+    if let Some((early, _)) = warnings.values_mut().next() {
+        for (count, text) in omitted.into_iter().zip([
+            crate::facts::CENTERS,
+            crate::facts::COSTS,
+            crate::facts::PURCHASES,
+        ]) {
+            if count > 0 {
+                early.push(crate::facts::warning(text, count));
+            }
+        }
     }
     if missing_releases > 0
         && let Some((early, _)) = warnings.values_mut().next()

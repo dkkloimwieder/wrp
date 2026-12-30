@@ -35,6 +35,9 @@ impl Budget {
 /// Each case starts with the same independent allowances.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Allowances {
+    pub(crate) centers: Budget,
+    pub(crate) costs: Budget,
+    pub(crate) purchases: Budget,
     shared_stops: Budget,
     pub(crate) releases: Budget,
 }
@@ -42,6 +45,9 @@ pub(crate) struct Allowances {
 impl Allowances {
     pub(crate) fn new(slots: usize) -> Self {
         Self {
+            centers: Budget::new(40_000_000, 1280 << 20, slots),
+            costs: Budget::new(300_000, 32 << 20, slots),
+            purchases: Budget::new(4_000_000, 2048 << 20, slots),
             shared_stops: Budget::new(1_000_000, 128 << 20, slots),
             releases: Budget::new(4_000_000, 256 << 20, slots),
         }
@@ -51,6 +57,12 @@ impl Allowances {
 /// Optional rows of a finished case. None means that the recording was omitted.
 #[derive(Debug, Default)]
 pub struct Recordings {
+    /// One vector per trial, then center and day.
+    pub center_days: Option<Vec<Vec<CenterDay>>>,
+    /// One vector per trial in site day row order.
+    pub cost_days: Option<Vec<Vec<CostDay>>>,
+    /// Active vendor days with one entry per trial.
+    pub purchases: Option<Purchases>,
     /// Counted releases and shipments in durable key order within each line.
     pub sales_releases: Option<Releases>,
     /// Open stop seconds after removing shared stops counted by an earlier center.
@@ -255,5 +267,134 @@ mod tests {
         row.shipped_at = Some(midnight(1));
         assert_eq!(offsets(period, &clock, &row, false), Some((Some(0), 0)));
         Ok(())
+    }
+}
+
+/// Seconds by work center on a local day.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CenterDay {
+    /// Open time without work or a stop.
+    pub gap: u64,
+    /// Sum of ready operation waits.
+    pub waiting: u64,
+    /// Stops during open time.
+    pub stopped: u64,
+    /// Open stops assigned to the first center.
+    pub stopped_once: u64,
+}
+
+/// Lot size, run time, material, source, scrapped value and job loss.
+pub type CostDay = [Decimal; 6];
+
+/// Counts and money by vendor and local day.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PurchaseDay {
+    /// Uses the same event amounts as the vendor total.
+    pub values: crate::charts::VendorValues,
+    /// Longest positive delay on this promised date.
+    pub highest: Option<i16>,
+}
+
+/// Sparse vendor days in a case.
+#[derive(Debug)]
+pub struct Purchases {
+    /// Vendor position and date, then trial.
+    pub rows: BTreeMap<(usize, NaiveDate), Vec<PurchaseDay>>,
+    budget: Budget,
+}
+
+#[derive(Debug)]
+pub(crate) struct PurchaseTrial {
+    pub(crate) rows: BTreeMap<(usize, NaiveDate), PurchaseDay>,
+    budget: Budget,
+}
+impl PurchaseTrial {
+    pub(crate) fn change(
+        slot: &mut Option<Self>,
+        vendor: usize,
+        day: NaiveDate,
+        add: impl FnOnce(&mut PurchaseDay) -> Option<()>,
+    ) {
+        let Some(rows) = slot else { return };
+        let key = (vendor, day);
+        if (!rows.rows.contains_key(&key) && rows.budget.reserve(1, 256).is_none())
+            || add(rows.rows.entry(key).or_default()).is_none()
+        {
+            *slot = None;
+        }
+    }
+}
+
+impl Allowances {
+    pub(crate) fn purchase_trial(self, trials: usize) -> PurchaseTrial {
+        let mut budget = self.purchases;
+        budget.values /= trials;
+        budget.bytes /= 2 * trials;
+        PurchaseTrial {
+            rows: BTreeMap::new(),
+            budget,
+        }
+    }
+}
+
+impl Recordings {
+    pub(crate) fn start(
+        &mut self,
+        limits: Allowances,
+        trials: usize,
+        centers: usize,
+        sites: usize,
+    ) {
+        fn fits(mut budget: Budget, trials: usize, n: usize, width: usize) -> Option<()> {
+            let count = n.checked_mul(trials)?;
+            budget.reserve(
+                count,
+                count
+                    .checked_mul(width)?
+                    .checked_add(trials.checked_mul(24)?)?,
+            )
+        }
+        self.center_days =
+            fits(limits.centers, trials, centers, 32).map(|()| vec![Vec::new(); trials]);
+        if sites > 0 {
+            self.cost_days =
+                fits(limits.costs, trials, sites, 96).map(|()| vec![Vec::new(); trials]);
+        }
+        let mut budget = limits.purchases;
+        budget.bytes /= 2;
+        self.purchases = Some(Purchases {
+            rows: BTreeMap::new(),
+            budget,
+        });
+    }
+
+    pub(crate) fn add_purchases(
+        &mut self,
+        trial: usize,
+        trials: usize,
+        rows: Option<PurchaseTrial>,
+    ) {
+        let Some(out) = &mut self.purchases else {
+            return;
+        };
+        let Some(rows) = rows else {
+            self.purchases = None;
+            return;
+        };
+        for (key, day) in rows.rows {
+            if !out.rows.contains_key(&key)
+                && trials
+                    .checked_mul(80)
+                    .and_then(|n| n.checked_add(128))
+                    .and_then(|bytes| out.budget.reserve(trials, bytes))
+                    .is_none()
+            {
+                self.purchases = None;
+                return;
+            }
+            out.rows
+                .entry(key)
+                .or_insert_with(|| vec![PurchaseDay::default(); trials])[trial] = day;
+        }
     }
 }

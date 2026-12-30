@@ -1168,6 +1168,25 @@ impl<'a> Recorder<'a> {
         Ok(())
     }
 
+    pub(crate) fn cost(
+        &self,
+        rows: &mut Option<Vec<crate::recording::CostDay>>,
+        place: usize,
+        now: SchedTime,
+        values: crate::recording::CostDay,
+    ) {
+        let Some(days) = rows else { return };
+        let day = self.plan.day_ends.partition_point(|end| *end < now);
+        let index = self.plan.site_of[place] * self.plan.days.len() + day;
+        for (sum, value) in days[index].iter_mut().zip(values) {
+            let Some(next) = sum.checked_add(value) else {
+                *rows = None;
+                return;
+            };
+            *sum = next;
+        }
+    }
+
     /// Adds the value of a shipment at standard cost to the date of its time.
     ///
     /// A sale can ship from the first midnight of its need date on. So this

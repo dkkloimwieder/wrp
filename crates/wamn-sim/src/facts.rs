@@ -10,6 +10,9 @@ use sqlx::{PgConnection, QueryBuilder};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+pub(crate) const CENTERS: &str = "This run did not save daily station details. Daily and monthly free hours, waiting hours, stops in open hours, open percentages, costs and average queue are unavailable.";
+pub(crate) const PURCHASES: &str = "This run did not save daily purchases. Dated orders, deliveries, on time and late counts and percentages, purchase value, price difference and percent, average and total days late and the highest days late are unavailable.";
+pub(crate) const COSTS: &str = "This run did not save daily job details. Lot size, run time, material, source, scrapped value and loss value by date or site and their percentages of the estimate are unavailable.";
 pub(crate) const RELEASES: &str = "This run did not save sales releases. Overdue quantity, value, orders and their percentages, shipped quantity and lines, and sales breakdowns of overdue lines and shipped value are unavailable.";
 pub(crate) const ITEMS: &str = "This run did not save item types and base units. Stock by item type, days of supply and quantities across items are unavailable.";
 pub(crate) const RATES: &str = "This run did not save hourly rates. Costs of open, setup, run, standard, stop, free, waiting and loaded hours and lost cost are unavailable.";
@@ -225,6 +228,119 @@ impl Facts {
         }
         let (p, c) = (i64::from(p), i64::from(c));
         let mut keys = Vec::new();
+        let charts = &result.charts;
+        if let Some(rows) = recorded.center_days {
+            for batch in charts
+                .centers
+                .iter()
+                .enumerate()
+                .collect::<Vec<_>>()
+                .chunks((100_000 / rows[0].len().max(1) * charts.centers.len()).clamp(1, 128))
+            {
+                QueryBuilder::new("INSERT INTO sim_center_detail ")
+                    .push_values(batch, |mut b, (i, row)| {
+                        let days = row.open_seconds.len();
+                        let values = |get: fn(&sim_core::recording::CenterDay) -> u64| {
+                            (i * days..(i + 1) * days)
+                                .flat_map(|j| {
+                                    rows.iter().map(move |trial| {
+                                        i64::try_from(get(&trial[j]))
+                                            .expect("center seconds fit in bigint")
+                                    })
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                        b.push_bind(id)
+                            .push_bind(p)
+                            .push_bind(c)
+                            .push_bind(&row.work_center_id.0)
+                            .push_unseparated("::text::uuid")
+                            .push_bind(values(|d| d.gap))
+                            .push_bind(values(|d| d.waiting))
+                            .push_bind(values(|d| d.stopped))
+                            .push_bind(values(|d| d.stopped_once));
+                    })
+                    .build()
+                    .execute(&mut *db)
+                    .await?;
+            }
+            keys.push("center_days");
+        }
+        if let Some(rows) = recorded.cost_days {
+            for batch in charts
+                .site_days
+                .iter()
+                .enumerate()
+                .collect::<Vec<_>>()
+                .chunks((50_000 / rows.len()).clamp(1, 500))
+            {
+                QueryBuilder::new("INSERT INTO sim_site_cost_day ")
+                    .push_values(batch, |mut b, (i, row)| {
+                        b.push_bind(id)
+                            .push_bind(p)
+                            .push_bind(c)
+                            .push_bind(&row.site_location_id.0)
+                            .push_unseparated("::text::uuid")
+                            .push_bind(row.day);
+                        for k in 0..6 {
+                            b.push_bind(
+                                rows.iter()
+                                    .map(|trial| sim_core::result::round_stored(trial[*i][k]))
+                                    .collect::<Vec<_>>(),
+                            );
+                        }
+                    })
+                    .build()
+                    .execute(&mut *db)
+                    .await?;
+            }
+            keys.push("cost_days");
+        }
+        if let Some(rows) = recorded.purchases {
+            let mut iter = rows.rows.into_iter().peekable();
+            while let Some((_, values)) = iter.peek() {
+                let size = (50_000 / values.len()).clamp(1, 500);
+                QueryBuilder::new("INSERT INTO sim_purchase_day ")
+                    .push_values(
+                        iter.by_ref().take(size),
+                        |mut b, ((vendor, date), values)| {
+                            let counts = |get: fn(&sim_core::charts::VendorValues) -> u32| {
+                                values
+                                    .iter()
+                                    .map(|v| i64::from(get(&v.values)))
+                                    .collect::<Vec<_>>()
+                            };
+                            b.push_bind(id)
+                                .push_bind(p)
+                                .push_bind(c)
+                                .push_bind(&charts.vendors[vendor].vendor_id.0)
+                                .push_unseparated("::text::uuid")
+                                .push_bind(date)
+                                .push_bind(counts(|v| v.orders))
+                                .push_bind(counts(|v| v.deliveries))
+                                .push_bind(counts(|v| v.on_time))
+                                .push_bind(counts(|v| v.late_days))
+                                .push_bind(values.iter().map(|v| v.highest).collect::<Vec<_>>())
+                                .push_bind(
+                                    values
+                                        .iter()
+                                        .map(|v| v.values.purchase_value)
+                                        .collect::<Vec<_>>(),
+                                )
+                                .push_bind(
+                                    values
+                                        .iter()
+                                        .map(|v| v.values.price_difference)
+                                        .collect::<Vec<_>>(),
+                                );
+                        },
+                    )
+                    .build()
+                    .execute(&mut *db)
+                    .await?;
+            }
+            keys.push("purchase_days");
+        }
         if let Some(rows) = recorded.sales_releases {
             write_releases(db, id, p, c, rows).await?;
             keys.push("sales_releases");

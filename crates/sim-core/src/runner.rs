@@ -246,6 +246,7 @@ struct Results {
     waiting: BTreeMap<usize, (ItemSums, TrialCheck)>,
     // Has a place for each trial from the start.
     charts: Charts,
+    facts: crate::recording::Recordings,
     releases: Option<crate::recording::Releases>,
     late: LateSums,
     checks: CheckSums,
@@ -439,6 +440,13 @@ impl Run<'_> {
                         state.results.charts = self.charts.case_rows(index, self.data, start)?;
                         state.results.releases =
                             Some(crate::recording::Releases::new(self.allowances.releases));
+                        let centers =
+                            state.results.charts.centers.len() * self.charts.day_ends().len();
+                        let sites = state.results.charts.site_days.len();
+                        state
+                            .results
+                            .facts
+                            .start(self.allowances, self.trials, centers, sites);
                         state.started = true;
                     }
                 }
@@ -608,6 +616,7 @@ impl Run<'_> {
                 let mut charts = state.results.charts;
                 (charts.late_reasons, charts.late_lines) = state.results.late.rows(case);
                 let checks = state.results.checks;
+                facts = state.results.facts;
                 facts.sales_releases = state.results.releases;
                 facts.record(&checks, self.allowances);
                 (charts.item_checks, charts.center_weeks) =
@@ -732,6 +741,23 @@ fn run_trial(
     let inputs = &data.inputs(start)?;
     let world = World::new(inputs.opening.clone())?;
     let mut ledger = Ledger::recording(basis, &world, charts)?;
+    let mut center_days = Vec::new();
+    {
+        let state = lock(&watch.run.cases[watch.index].state);
+        let rows = &state.results;
+        if rows.facts.center_days.is_some() {
+            center_days.resize(
+                rows.charts.centers.len() * charts.day_ends().len(),
+                Default::default(),
+            );
+        }
+        if rows.facts.cost_days.is_some() {
+            ledger.costs = Some(vec![Default::default(); rows.charts.site_days.len()]);
+        }
+        if let Some(book) = &mut ledger.vendors {
+            book.days = Some(watch.run.allowances.purchase_trial(watch.run.trials));
+        }
+    }
     if policy.vendor_choice != VendorChoice::Stored {
         ledger.choose_vendors(&inputs.snapshot);
     }
@@ -774,7 +800,7 @@ fn run_trial(
                 late_lines,
                 end_at,
             }
-            .check()
+            .check(&mut center_days)
         },
     )?;
     if let Some(end) = &ended.ended_early {
@@ -783,6 +809,22 @@ fn run_trial(
     {
         let mut state = lock(&watch.run.cases[watch.index].state);
         let results = &mut state.results;
+        let facts = &mut results.facts;
+        if let Some(rows) = &mut facts.center_days {
+            rows[watch.trial] = center_days;
+        }
+        if let Some(rows) = &mut facts.cost_days {
+            if let Some(costs) = ledger.costs.take() {
+                rows[watch.trial] = costs;
+            } else {
+                facts.cost_days = None;
+            }
+        }
+        facts.add_purchases(
+            watch.trial,
+            watch.run.trials,
+            ledger.vendors.as_mut().and_then(|book| book.days.take()),
+        );
         if let Some(rows) = &mut results.releases
             && rows
                 .add(
