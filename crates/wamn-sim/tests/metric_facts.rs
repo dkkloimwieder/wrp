@@ -14,6 +14,11 @@ async fn demand_uses_every_pool_and_the_transfer_origin(pool: PgPool) -> TestRes
     west.sales_line(order, 1, f.motor, 5, 0, 2).await?;
     let mut r = settings(6, &["one", "two"]);
     r.threads = Some(4);
+    r.trials = 2;
+    assert!(
+        r.policies.len() * usize::try_from(r.trials)? >= 4,
+        "four workers need four policy and trial pairs"
+    );
     let mut previous = None;
     for _ in 0..2 {
         let started = start_run(&pool, r.clone().into()).await?;
