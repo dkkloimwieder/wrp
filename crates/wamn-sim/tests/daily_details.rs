@@ -75,17 +75,35 @@ async fn daily_sums_per_trial(pool: PgPool) -> TestResult {
             FROM sim_vendor_result v,generate_subscripts(v.orders,1) t WHERE sim_run_id=$1").bind(id).fetch_one(&pool).await?;
         assert!(vendors);
         // Each site day and the total can round by at most half a millionth.
-        let costs:bool=sqlx::query_scalar("SELECT count(*)=4 AND sum(scrapped_value)>0 AND bool_and(
+        let costs = || {
+            sqlx::query_scalar::<_,bool>("SELECT count(*)=4 AND sum(scrapped_value)>0 AND bool_and(
+            n>0 AND complete AND num_nulls(cause_lot_size,cause_run_time,cause_material,
+                cause_source,cause_scrap,scrapped_value,loss_value)=0 AND
             greatest(abs(a-cause_lot_size),abs(b-cause_run_time),abs(c-cause_material),abs(d-cause_source),
             abs(e-cause_scrap),abs(f-scrapped_value),abs(g-loss_value)) <= (n+1)*0.0000005)
             FROM sim_result r CROSS JOIN LATERAL (
-            SELECT count(*) n,sum(reason_lot_size[trial]) a,sum(reason_run_time[trial]) b,
+            SELECT count(*) n,bool_and(num_nulls(reason_lot_size[trial],reason_run_time[trial],
+                reason_material[trial],reason_source[trial],s.cause_scrap[trial],
+                j.scrapped_value[trial],j.loss_value[trial])=0) complete,
+            sum(reason_lot_size[trial]) a,sum(reason_run_time[trial]) b,
             sum(reason_material[trial]) c,sum(reason_source[trial]) d,sum(s.cause_scrap[trial]) e,
             sum(j.scrapped_value[trial]) f,sum(j.loss_value[trial]) g
             FROM sim_site_cost_day j JOIN sim_site_daily s USING(sim_run_id,policy_number,condition_number,site_location_id,day)
             WHERE (j.sim_run_id,j.policy_number,j.condition_number)=(r.sim_run_id,r.policy_number,r.condition_number)) x
-            WHERE r.sim_run_id=$1").bind(id).fetch_one(&pool).await?;
-        assert!(costs);
+            WHERE r.sim_run_id=$1").bind(id)
+        };
+        assert!(costs().fetch_one(&pool).await?);
+        let mut tx = pool.begin().await?;
+        sqlx::raw_sql(
+            "ALTER TABLE sim_site_cost_day DISABLE TRIGGER USER;
+            UPDATE sim_site_cost_day SET reason_material=ARRAY[NULL,NULL]::numeric[];
+            ALTER TABLE sim_result DISABLE TRIGGER USER;
+            UPDATE sim_result SET cause_material=125;",
+        )
+        .execute(&mut *tx)
+        .await?;
+        assert!(!costs().fetch_one(&mut *tx).await?);
+        tx.rollback().await?;
         for (key, unit) in [
             ("free_hours", "open_pct"),
             ("waiting_hours", "average_queue"),
@@ -229,6 +247,14 @@ async fn one_week_in_two_months(pool: PgPool) -> TestResult {
         };
         let answer = read_distribution(&pool, id, &q).await?;
         assert_eq!(answer.rows.len(), 1);
+        let row = &answer.rows[0];
+        // Average queue has no value on the eight closed weekend days.
+        let days = if key == "waiting_hours" { "20" } else { "28" };
+        assert_eq!(json!(row.units), days, "{key}");
+        if key == "vendor_orders" {
+            let counts: Vec<_> = row.classes.iter().map(|class| json!(class.units)).collect();
+            assert_eq!(json!(counts), json!(["26", "1", "1"]));
+        }
     }
     sqlx::raw_sql(
         "ALTER TABLE sim_purchase_day DISABLE TRIGGER USER;
