@@ -450,6 +450,11 @@ impl StartData {
 }
 
 impl ChartPlan {
+    /// Number of work center entries in one trial, including days without work.
+    pub fn center_values(&self, centers: usize) -> usize {
+        centers.saturating_mul(self.days.len())
+    }
+
     /// Chooses the days, sites and sales lines within the limits, every item and every work
     /// center.
     ///

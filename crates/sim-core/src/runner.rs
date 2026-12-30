@@ -440,12 +440,9 @@ impl Run<'_> {
                         state.results.charts = self.charts.case_rows(index, self.data, start)?;
                         state.results.releases =
                             Some(crate::recording::Releases::new(self.allowances.releases));
-                        let centers = state
-                            .results
+                        let centers = self
                             .charts
-                            .centers
-                            .len()
-                            .saturating_mul(self.charts.day_ends().len());
+                            .center_values(state.results.charts.centers.len());
                         let sites = state.results.charts.site_days.len();
                         state
                             .results
@@ -751,7 +748,7 @@ fn run_trial(
         let rows = &state.results;
         if rows.facts.center_days.is_some() {
             center_days.resize(
-                rows.charts.centers.len() * charts.day_ends().len(),
+                charts.center_values(rows.charts.centers.len()),
                 Default::default(),
             );
         }
