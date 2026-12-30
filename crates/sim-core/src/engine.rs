@@ -738,9 +738,15 @@ pub fn simulate(
     planner: &mut impl Planner,
     observer: &mut impl Observer,
 ) -> Result<Ended, SimError> {
-    simulate_with_records(factory, trial, world, planner, observer, |_, _, _, _, _| {
-        Ok(())
-    })
+    simulate_with_records(
+        factory,
+        trial,
+        world,
+        planner,
+        observer,
+        (0, 0),
+        |_, _, _, _, _| Ok(()),
+    )
     .map(|(ended, ())| ended)
 }
 
@@ -751,10 +757,11 @@ pub(crate) fn simulate_with_records<T>(
     world: World,
     planner: &mut impl Planner,
     observer: &mut impl Observer,
+    event_limits: (usize, usize),
     read: impl FnOnce(&Waits, &OrderBook, &[Sale], &[LateLine], SchedTime) -> Result<T, SimError>,
 ) -> Result<(Ended, T), SimError> {
     let mut nobody = NoObserver;
-    let mut engine = Engine::new(factory, trial, world, planner, observer)?;
+    let mut engine = Engine::new(factory, trial, world, planner, observer, event_limits)?;
     let counted_end = engine.counted_end;
     while let Some(now) = engine.next_time().filter(|now| *now < counted_end) {
         engine.second(now)?;
@@ -774,6 +781,7 @@ pub(crate) fn simulate_with_records<T>(
         counted_end,
     )?;
 
+    engine.orders.discard_events();
     let mut ended_early = None;
     let mut end_at = counted_end;
     let extra = engine.open_sales > 0 && counted_end < engine.end_at;
@@ -991,6 +999,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         world: World,
         planner: &'a mut P,
         observer: &'a mut dyn Observer,
+        event_limits: (usize, usize),
     ) -> Result<Self, SimError> {
         let Factory {
             clock,
@@ -1089,7 +1098,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             plan_events,
             schedules: schedules.into_iter().collect(),
             waits: Waits::new(&world),
-            orders: OrderBook::new(&world),
+            orders: OrderBook::new(&world, event_limits),
             trial_end: end_at,
             world,
             planner,

@@ -23,6 +23,11 @@ impl Budget {
             bytes: bytes / slots,
         }
     }
+    // Half for temporary order events across all concurrent trials, half for case rows.
+    pub(crate) fn event_limit(self, trials: usize) -> usize {
+        self.bytes / 2 / trials
+    }
+
     /// Reserves a batch or returns None. Discard the entire recording on failure.
     pub fn reserve(&mut self, values: usize, bytes: usize) -> Option<()> {
         let values = self.values.checked_sub(values)?;
@@ -44,7 +49,7 @@ pub(crate) struct Allowances {
     pub(crate) costs: Budget,
     scrap: Budget,
     pub(crate) purchases: Budget,
-    shared_stops: Budget,
+    pub(crate) shared_stops: Budget,
     pub(crate) releases: Budget,
 }
 
@@ -94,13 +99,13 @@ pub struct Recordings {
     pub shared_stops: Option<Vec<(usize, NaiveDate, Vec<i64>)>>,
 }
 impl Recordings {
-    pub(crate) fn record(&mut self, checks: &CheckSums, allowances: Allowances) {
+    pub(crate) fn record(&mut self, checks: &mut CheckSums) {
         if let Some(reasons) = &mut self.line_reasons {
             reasons
                 .rows
                 .sort_unstable_by_key(|&(line, reason, trial, _)| (trial, line, reason));
         }
-        self.shared_stops = shared_stops(checks, allowances.shared_stops);
+        self.shared_stops = checks.shared_stops();
     }
 }
 
@@ -271,23 +276,6 @@ impl LineReasons {
         }
         Some(())
     }
-}
-
-fn shared_stops(
-    checks: &CheckSums,
-    mut budget: Budget,
-) -> Option<Vec<(usize, NaiveDate, Vec<i64>)>> {
-    let mut rows = Vec::new();
-    for (center, week, seconds) in checks.shared_stops() {
-        let count = seconds.size_hint().1?;
-        budget.reserve(count, 192usize.checked_add(count.checked_mul(8)?)?)?;
-        rows.push((
-            center,
-            week,
-            seconds.map(i64::try_from).collect::<Result<_, _>>().ok()?,
-        ));
-    }
-    Some(rows)
 }
 
 /// A release and its two local day offsets for each trial.
@@ -505,7 +493,7 @@ mod tests {
                 });
                 assert_eq!(added, Some(()));
             }
-            result.record(&CheckSums::default(), limits);
+            result.record(&mut CheckSums::default());
             result.line_reasons.map(|r| r.rows)
         };
         assert_eq!(finish([2, 1]), finish([1, 2]));
@@ -685,12 +673,15 @@ impl Recordings {
             self.cost_days =
                 fits(limits.costs, trials, sites, 80).map(|()| vec![Vec::new(); trials]);
         }
+        let mut budget = limits.orders;
+        budget.bytes /= 2;
         self.orders = Some(OrderDays {
-            budget: limits.orders,
+            budget,
             rows: BTreeMap::new(),
             trials,
         });
         let mut budget = limits.periods;
+        budget.bytes /= 2;
         self.periods = trials
             .checked_mul(24)
             .and_then(|bytes| budget.reserve(0, bytes))

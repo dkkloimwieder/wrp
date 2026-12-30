@@ -454,6 +454,8 @@ impl Run<'_> {
                             .facts
                             .start(self.allowances, self.trials, centers, sites);
                         let rows = &mut state.results;
+                        rows.checks
+                            .start_stops(self.allowances.shared_stops, self.trials);
                         rows.facts.start_items(
                             self.allowances,
                             self.trials,
@@ -631,10 +633,10 @@ impl Run<'_> {
                 result.item_costs.extend(costs);
                 let mut charts = state.results.charts;
                 (charts.late_reasons, charts.late_lines) = state.results.late.rows(case);
-                let checks = state.results.checks;
+                let mut checks = state.results.checks;
                 facts = state.results.facts;
                 facts.sales_releases = state.results.releases;
-                facts.record(&checks, self.allowances);
+                facts.record(&mut checks);
                 (charts.item_checks, charts.center_weeks) =
                     checks.rows(self.data, case, self.trials)?;
                 let inputs = self.data.inputs(start)?;
@@ -758,9 +760,21 @@ fn run_trial(
     let world = World::new(inputs.opening.clone())?;
     let mut ledger = Ledger::recording(basis, &world, charts)?;
     let mut center_days = Vec::new();
+    let event_limits;
     {
         let mut state = lock(&watch.run.cases[watch.index].state);
         let rows = &mut state.results;
+        let limits = watch.run.allowances;
+        event_limits = (
+            rows.facts
+                .orders
+                .as_ref()
+                .map_or(0, |_| limits.orders.event_limit(watch.run.trials)),
+            rows.facts
+                .periods
+                .as_ref()
+                .map_or(0, |_| limits.periods.event_limit(watch.run.trials)),
+        );
         if rows.facts.plans.is_some() {
             ledger.plans = Some(vec![
                 Default::default();
@@ -818,6 +832,7 @@ fn run_trial(
         world,
         &mut planner,
         &mut ledger,
+        event_limits,
         |waits, orders, sales, late_lines, end_at| {
             let records = TrialRecords {
                 basis,
@@ -828,7 +843,12 @@ fn run_trial(
                 late_lines,
                 end_at,
             };
-            let check = records.check(&mut center_days)?;
+            let check = records.check(&mut center_days, |center, week, seconds| {
+                lock(&watch.run.cases[watch.index].state)
+                    .results
+                    .checks
+                    .duplicate(center, week, watch.trial, seconds);
+            })?;
             let mut state = lock(&watch.run.cases[watch.index].state);
             records.activity(&mut state.results.facts, watch.trial);
             Ok(check)
