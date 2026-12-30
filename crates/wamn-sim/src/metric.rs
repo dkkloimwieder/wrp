@@ -1924,6 +1924,7 @@ struct Recorded {
     reasons: bool,
     orders: bool,
     periods: bool,
+    reduction_share: bool,
     center_days: bool,
     purchase_days: bool,
     cost_days: bool,
@@ -1977,17 +1978,22 @@ async fn recorded(db: &mut PgConnection, run: Uuid) -> sqlx::Result<Recorded> {
     EXISTS(SELECT FROM sim_result WHERE sim_run_id=$1 AND scrapped_value IS NOT NULL),
     EXISTS(SELECT FROM sim_result WHERE sim_run_id=$1 AND reduced_orders IS NOT NULL)",
     ).bind(run).fetch_one(&mut *db).await?;
-    let keys: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT unnest(recorded_metrics) FROM sim_case_recording WHERE sim_run_id=$1",
+    let keys: Vec<Vec<String>> = sqlx::query_scalar(
+        "SELECT DISTINCT recorded_metrics FROM sim_case_recording
+         JOIN sim_case USING(sim_run_id,policy_number,condition_number)
+         WHERE sim_run_id=$1 AND status='completed'",
     )
     .bind(run)
     .fetch_all(db)
     .await?;
-    let saved = |name: &str| keys.iter().any(|k| k == name);
+    let saved = |name: &str| keys.iter().flatten().any(|k| k == name);
     Ok(Recorded {
         reasons: saved("line_reasons"),
         orders: saved("item_orders"),
         periods: saved("order_periods"),
+        reduction_share: keys.iter().any(|case| {
+            case.iter().any(|k| k == "item_orders") && case.iter().any(|k| k == "order_periods")
+        }),
         center_days: saved("center_details"),
         purchase_days: saved("purchase_days"),
         cost_days: saved("job_reasons"),

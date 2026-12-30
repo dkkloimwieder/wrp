@@ -265,3 +265,39 @@ async fn first_reduction_and_later_setup(pool: PgPool) -> TestResult {
     );
     Ok(())
 }
+
+async fn two_policies(pool: &PgPool) -> TestResult<Uuid> {
+    let f = Factory::new(pool, "UTC").await?;
+    f.demand().await?;
+    let mut r = settings(10, &["one", "two"]);
+    r.trials = 1;
+    let run = wamn_sim::start_run(pool, r.into()).await?;
+    let id = run.run_id();
+    run.complete(|_| {}).await?;
+    Ok(id)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn percentage_needs_both_keys_in_one_case(pool: PgPool) -> TestResult {
+    let id = two_policies(&pool).await?;
+    sqlx::raw_sql(
+        "ALTER TABLE sim_case_recording DISABLE TRIGGER USER;
+        UPDATE sim_case_recording SET recorded_metrics=array_remove(recorded_metrics,
+        CASE WHEN policy_number=1 THEN 'order_periods' ELSE 'item_orders' END)",
+    )
+    .execute(&pool)
+    .await?;
+    let list = json!(wamn_sim::metric::list_units(&pool, Some(id)).await?);
+    let metric = list["metrics"]
+        .as_array()
+        .ok_or("metrics")?
+        .iter()
+        .find(|m| m["key"] == "reduced_orders")
+        .ok_or("reductions")?;
+    assert_eq!(metric["units"][0]["available"], true);
+    let pct = &metric["units"][1];
+    assert_eq!(pct["available"], false);
+    assert_eq!(pct["dimensions"], json!([]));
+    assert_eq!(pct["unavailable_cases"].as_array().ok_or("cases")?.len(), 2);
+    Ok(())
+}

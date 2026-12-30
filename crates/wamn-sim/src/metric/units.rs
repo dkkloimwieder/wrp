@@ -481,7 +481,7 @@ impl Metric {
             "scrapped_value" => t.scrap,
             "late_reasons" => t.reasons,
             "item_orders" => t.orders,
-            "reduced_orders" if self.choice == Some("orders_pct") => t.orders && t.periods,
+            "reduced_orders" if self.choice == Some("orders_pct") => t.reduction_share,
             "reduced_orders" => t.reduced,
             _ => true,
         }
