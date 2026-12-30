@@ -355,6 +355,7 @@ The repository separates planning, database access, and migrations.
 
 - `migrations/0045_simulation_recording_checks.sql` rejects negative counts, durations and quantities.
   A null maximum delay still means no late deliveries.
+  An empty factory has complete job and scrap recordings. A chart limit can omit site rows in a factory with items.
   Mark shared facts at the end of the first case transaction so that progress and cancellation can pass.
   Reserve shared stops only for duplicate weeks. Charge temporary order events to their own recording before allocation.
   Keep weekly station checks on the later midnight and daily charts on the first.

@@ -1351,7 +1351,7 @@ mod daily_tests {
             if !periods_fit {
                 limits.periods = Budget::new(1, 0, 1);
             }
-            facts.start(limits, 1, 0, 0);
+            facts.start(limits, 1, 0, None);
             records.activity(&mut facts, 0);
             assert_eq!(facts.orders.is_some(), orders_fit);
             assert_eq!(facts.periods.is_some(), periods_fit);

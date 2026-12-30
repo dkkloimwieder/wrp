@@ -417,9 +417,9 @@ impl Facts {
             keys.push("center_details");
         }
         if recorded.cost_days.is_some() || recorded.scrap_days.is_some() {
-            let trials = charts.site_days[0].cause_scrap.len();
             let mut iter = charts.site_days.iter().enumerate().peekable();
-            while iter.peek().is_some() {
+            while let Some((_, first)) = iter.peek() {
+                let trials = first.cause_scrap.len();
                 QueryBuilder::new("INSERT INTO sim_site_cost_day ")
                     .push_values(
                         iter.by_ref().take((50_000 / trials).clamp(1, 500)),

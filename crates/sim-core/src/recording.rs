@@ -482,7 +482,7 @@ mod tests {
         let finish = |trials: [u32; 2]| {
             let mut result = Recordings::default();
             let limits = Allowances::new(1);
-            result.start(limits, 2, 0, 0);
+            result.start(limits, 2, 0, None);
             for trial in trials {
                 let added = result.line_reasons.as_mut().and_then(|r| {
                     r.add(
@@ -538,13 +538,23 @@ mod tests {
     }
 
     #[test]
+    fn empty_sites_and_omitted_sites_are_different() {
+        for sites in [Some(0), None] {
+            let mut facts = Recordings::default();
+            facts.start(Allowances::new(1), 2, 0, sites);
+            assert_eq!(facts.cost_days.is_some(), sites.is_some());
+            assert_eq!(facts.scrap_days.is_some(), sites.is_some());
+        }
+    }
+
+    #[test]
     fn daily_limits_do_not_borrow_from_other_recordings() {
         let mut limits = Allowances::new(2);
         limits.scrap = Budget::new(1, 1024, 1);
         limits.centers = Budget::new(10, 1, 1);
         limits.purchases = Budget::new(2, 2048, 1);
         let mut facts = Recordings::default();
-        facts.start(limits, 2, 1, 1);
+        facts.start(limits, 2, 1, Some(1));
         assert!(facts.center_days.is_none() && facts.scrap_days.is_none());
         assert!(facts.cost_days.is_some());
         // Two trials with different vendor days need four stored values.
@@ -654,7 +664,7 @@ impl Recordings {
         limits: Allowances,
         trials: usize,
         centers: usize,
-        sites: usize,
+        sites: Option<usize>,
     ) {
         fn fits(mut budget: Budget, trials: usize, n: usize, width: usize) -> Option<()> {
             let count = n.checked_mul(trials)?;
@@ -667,7 +677,7 @@ impl Recordings {
         }
         self.center_days =
             fits(limits.centers, trials, centers, 32).map(|()| vec![Vec::new(); trials]);
-        if sites > 0 {
+        if let Some(sites) = sites {
             self.scrap_days =
                 fits(limits.scrap, trials, sites, 16).map(|()| vec![Vec::new(); trials]);
             self.cost_days =

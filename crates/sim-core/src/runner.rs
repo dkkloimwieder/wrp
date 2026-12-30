@@ -448,7 +448,11 @@ impl Run<'_> {
                         let centers = self
                             .charts
                             .center_values(state.results.charts.centers.len());
-                        let sites = state.results.charts.site_days.len();
+                        // An empty factory has a complete recording. A chart limit can
+                        // also leave no rows when the factory has costed items.
+                        let count = state.results.charts.site_days.len();
+                        let sites = (count > 0 || self.data.basis_of(start).places().is_empty())
+                            .then_some(count);
                         state
                             .results
                             .facts
