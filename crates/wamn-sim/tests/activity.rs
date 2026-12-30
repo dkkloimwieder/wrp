@@ -59,22 +59,22 @@ async fn activity_per_trial(pool: PgPool) -> TestResult {
              (orders,order_qty,setup_seconds,setup_cost)) FROM a FULL JOIN (SELECT * FROM sim_item_check WHERE sim_run_id=$1) b USING(policy_number,condition_number,item_id,site_location_id)"
         ).bind(id).fetch_one(&pool).await?;
         assert!(orders);
-        let plans:bool=sqlx::query_scalar("WITH a AS (
+        let plans: bool = sqlx::query_scalar("WITH a AS (
           SELECT policy_number,condition_number,item_id,site_location_id,sum(changed_qty[t]) c,sum(planned_qty[t]) p
           FROM sim_plan_change,LATERAL generate_subscripts(changed_qty,1) t WHERE sim_run_id=$1 GROUP BY 1,2,3,4)
           SELECT sum(p)>0 AND bool_and((c,p) IS NOT DISTINCT FROM (coalesce(changed_qty,0),coalesce(planned_qty,0)))
           FROM a FULL JOIN (SELECT * FROM sim_item_check WHERE sim_run_id=$1) b USING(policy_number,condition_number,item_id,site_location_id)").bind(id).fetch_one(&pool).await?;
         assert!(plans);
         // Each of the five differences rounds separately at six places in the pooled row.
-        let supplies:bool=sqlx::query_scalar("WITH a AS (
+        let supplies: bool = sqlx::query_scalar("WITH a AS (
           SELECT policy_number,condition_number,item_id,site_location_id,sum(quantity) q,sum(cost_difference) d,
-          sum(actual_value) v,sum(quantity*standard_cost) e FROM sim_item_supply_day WHERE sim_run_id=$1 GROUP BY 1,2,3,4)
-          SELECT sum(q)>0 AND bool_and(q IS NOT DISTINCT FROM units AND
+          sum(actual_value) v,sum(quantity*standard_cost) e, min(standard_cost) lo,max(standard_cost) hi FROM sim_item_supply_day WHERE sim_run_id=$1 GROUP BY 1,2,3,4)
+          SELECT sum(q)>0 AND bool_and(q IS NOT DISTINCT FROM units AND lo=hi AND round(lo,6)=standard_cost AND
           abs(d-(cause_lot_size+cause_run_time+cause_material+cause_scrap+cause_source))<=0.0000025 AND
           abs(v-e-d-cause_parts_cost)<=0.0000005 AND round(v/nullif(q,0),6) IS NOT DISTINCT FROM run_cost)
           FROM a FULL JOIN (SELECT * FROM sim_item_cost WHERE sim_run_id=$1) b USING(policy_number,condition_number,item_id,site_location_id)").bind(id).fetch_one(&pool).await?;
         assert!(supplies);
-        let receipts:bool=sqlx::query_scalar("SELECT bool_and(cause_source_received=coalesce((SELECT round(sum(cost_difference),6)
+        let receipts: bool = sqlx::query_scalar("SELECT bool_and(cause_source_received=coalesce((SELECT round(sum(cost_difference),6)
          FROM sim_item_supply_day d WHERE d.order_type<>'make' AND (d.sim_run_id,d.policy_number,d.condition_number,d.trial)=
          (r.sim_run_id,r.policy_number,r.condition_number,r.trial)),0)) FROM sim_result r WHERE sim_run_id=$1").bind(id).fetch_one(&pool).await?;
         assert!(receipts);
@@ -90,6 +90,31 @@ async fn activity_per_trial(pool: PgPool) -> TestResult {
         .await?;
         assert!(reduced);
         for (m, units, by) in [
+            (
+                "plan_changes",
+                "quantity,planned_pct",
+                "trial,item,site,item_type,day",
+            ),
+            (
+                "item_supply_standard_cost",
+                "value,estimate_pct,per_unit,quantity",
+                "trial,item,site,item_type,order_type,month",
+            ),
+            (
+                "item_supply_cost",
+                "value,estimate_pct,per_unit,actual_value,actual_per_unit",
+                "trial,item,site,item_type,order_type,week",
+            ),
+            (
+                "item_supply_cost_difference",
+                "value,estimate_pct,per_unit",
+                "trial,item,site,item_type,order_type,day",
+            ),
+            (
+                "cause_source_received",
+                "value,estimate_pct",
+                "trial,site,month",
+            ),
             (
                 "late_reasons",
                 "days,days_pct,lines",
@@ -112,12 +137,47 @@ async fn activity_per_trial(pool: PgPool) -> TestResult {
                 assert!(answer["total"].as_u64().is_some_and(|n| n > 0));
             }
         }
+        for (m, u) in [
+            ("plan_changes", "quantity"),
+            ("item_supply_cost", "actual_value"),
+        ] {
+            let mut q = request(m, u, "policy,item,trial");
+            q.base_policy = Some(2);
+            let response = json!(read_metrics(&pool, id, &q).await?);
+            assert!(response["rows"][0]["difference"][m]["value"].is_string());
+        }
         // An omitted case is needed for a comparison or automatic class limits,
         // even if the ordinary request only selects the complete case.
         sqlx::raw_sql("ALTER TABLE sim_case_recording DISABLE TRIGGER USER;
-            UPDATE sim_case_recording SET recorded_metrics=array_remove(recorded_metrics,'line_reasons')
+            UPDATE sim_case_recording SET recorded_metrics=array_remove(array_remove(array_remove(recorded_metrics,'line_reasons'),'item_supplies'),'plan_changes')
             WHERE policy_number=2;
             ALTER TABLE sim_case_recording ENABLE TRIGGER USER;").execute(&pool).await?;
+        for (m, u) in [
+            ("plan_changes", "quantity"),
+            ("item_supply_cost", "actual_value"),
+        ] {
+            let mut q = request(m, u, "policy,item,trial");
+            read_metrics(&pool, id, &q).await?;
+            q.base_policy = Some(2);
+            let error = read_metrics(&pool, id, &q)
+                .await
+                .err()
+                .ok_or("missing item recording")?;
+            assert_eq!(error.metric_faults()[0].code, MetricFaultCode::NotRecorded);
+            let d = DistributionRequest {
+                metric: m.into(),
+                unit: Some(u.into()),
+                filters: q.filters,
+                by: vec!["policy".into()],
+                count_by: vec!["day".into()],
+                ..Default::default()
+            };
+            let error = read_distribution(&pool, id, &d)
+                .await
+                .err()
+                .ok_or("hidden item recording")?;
+            assert_eq!(error.metric_faults()[0].code, MetricFaultCode::NotRecorded);
+        }
         let mut q = request("late_reasons", "days", "policy,trial");
         read_metrics(&pool, id, &q).await?;
         q.base_policy = Some(2);
@@ -351,6 +411,100 @@ async fn zero_order_policy_counts(pool: PgPool) -> TestResult {
         assert_eq!(row["units"], "2");
         assert_eq!(row["classes"][0]["units"], "1");
         assert_eq!(row["classes"][0]["share"]["mean"], "50");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn supply_prices_and_plan_shares(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut r = settings(10, &["one"]);
+    r.trials = 2;
+    let run = wamn_sim::start_run(&pool, r.into()).await?;
+    let id = run.run_id();
+    run.complete(|_| {}).await?;
+    let mut pooled = request("item_supply_cost", "value", "policy");
+    pooled.units.clear();
+    let original = json!(read_metrics(&pool, id, &pooled).await?);
+    sqlx::raw_sql("ALTER TABLE sim_plan_change DISABLE TRIGGER USER;
+        ALTER TABLE sim_item_supply_day DISABLE TRIGGER USER;
+        DELETE FROM sim_item_supply_day;
+        UPDATE sim_plan_change SET changed_qty=array_fill(0,ARRAY[20]),planned_qty=array_fill(0,ARRAY[20]);
+        UPDATE sim_plan_change SET changed_qty[1]=8,changed_qty[2]=3,changed_qty[3]=4,planned_qty[1]=2,planned_qty[3]=6
+        WHERE item_id=(SELECT min(item_id::text)::uuid FROM sim_plan_change);
+        INSERT INTO sim_item_supply_day SELECT sim_run_id,policy_number,condition_number,item_id,site_location_id,
+            first_day+a,k,t,q,10,d,v FROM (SELECT * FROM sim_item_daily ORDER BY item_id LIMIT 1) s
+            CROSS JOIN (VALUES (0,'make',1,0,5,6),(1,'buy',1,2,2,22),(2,'transfer',1,3,-2,32),(0,'make',2,1,4,15)) x(a,k,t,q,d,v)").execute(&pool).await?;
+    assert_eq!(json!(read_metrics(&pool, id, &pooled).await?), original);
+    for (m, u, want) in [
+        ("plan_changes", "quantity", "12"),
+        ("plan_changes", "planned_pct", "150"),
+        ("item_supply_standard_cost", "quantity", "5"),
+        ("item_supply_standard_cost", "per_unit", "10"),
+        ("item_supply_standard_cost", "estimate_pct", "100"),
+        ("item_supply_standard_cost", "value", "50"),
+        ("item_supply_cost", "value", "55"),
+        ("item_supply_cost", "estimate_pct", "110"),
+        ("item_supply_cost", "actual_value", "60"),
+        ("item_supply_cost", "actual_per_unit", "12"),
+        ("item_supply_cost", "per_unit", "11"),
+        ("item_supply_cost_difference", "value", "5"),
+        ("item_supply_cost_difference", "estimate_pct", "10"),
+        ("item_supply_cost_difference", "per_unit", "1"),
+        ("cause_source_received", "estimate_pct", "0"),
+    ] {
+        assert_eq!(
+            first(&pool, id, &request(m, u, "trial")).await?,
+            want,
+            "{m} {u}"
+        );
+    }
+    let mut q = request("item_supply_cost", "actual_per_unit", "trial");
+    q.filters.order_type = Some(["make".into()].into());
+    assert_eq!(first(&pool, id, &q).await?, Value::Null);
+    q.filters.trial = Some([2].into());
+    assert_eq!(first(&pool, id, &q).await?, "15");
+    let mut q = request("plan_changes", "planned_pct", "trial");
+    q.filters.trial = Some([2].into());
+    assert_eq!(first(&pool, id, &q).await?, Value::Null);
+    let mut q = request("cause_source_received", "estimate_pct", "trial");
+    let day: chrono::NaiveDate =
+        sqlx::query_scalar("SELECT day FROM sim_item_supply_day WHERE order_type='buy'")
+            .fetch_one(&pool)
+            .await?;
+    q.filters.day.list = Some([day].into());
+    assert_eq!(first(&pool, id, &q).await?, "10");
+    for (m, u, limit) in [
+        ("item_supply_cost", "actual_per_unit", 13),
+        ("plan_changes", "quantity", 5),
+    ] {
+        let d = DistributionRequest {
+            metric: m.into(),
+            unit: Some(u.into()),
+            count_by: vec!["trial".into()],
+            by: vec!["policy".into()],
+            limits: wamn_sim::metric::ClassLimits::new(vec![limit.into()], true, true),
+            ..Default::default()
+        };
+        let a = json!(read_distribution(&pool, id, &d).await?);
+        assert_eq!(a["rows"][0]["units"], "2", "{a}");
+        assert_eq!(a["rows"][0]["classes"][0]["units"], "1");
+    }
+    sqlx::raw_sql("ALTER TABLE sim_item_fact DISABLE TRIGGER USER;
+        UPDATE sim_item_fact SET base_unit_id=gen_random_uuid();
+        INSERT INTO sim_item_supply_day SELECT sim_run_id,policy_number,condition_number,item_id,site_location_id,first_day,'buy',1,2,5,0,10
+        FROM sim_item_daily ORDER BY item_id DESC LIMIT 1;
+        UPDATE sim_plan_change SET changed_qty[1]=1 WHERE item_id=(SELECT max(item_id::text)::uuid FROM sim_plan_change)").execute(&pool).await?;
+    for (m, u) in [
+        ("plan_changes", "planned_pct"),
+        ("item_supply_cost", "per_unit"),
+    ] {
+        let err = read_metrics(&pool, id, &request(m, u, "trial"))
+            .await
+            .err()
+            .ok_or("mixed units")?;
+        assert_eq!(err.metric_faults()[0].code, MetricFaultCode::MixedUnits);
     }
     Ok(())
 }

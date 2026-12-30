@@ -417,7 +417,7 @@ async fn an_impossible_distribution_names_the_reason(pool: PgPool) -> TestResult
         ),
         (
             of_policy("item_supply_cost", "trial", 1),
-            vec![("unsupported_count", "metric")],
+            vec![("not_recorded", "count_by")],
         ),
         (
             of_policy("lines_late", "vendor", 1),

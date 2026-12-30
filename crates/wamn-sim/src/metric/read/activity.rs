@@ -36,6 +36,24 @@ pub(super) async fn check(
 ) -> Result<(), Error> {
     for (place, key, message, source, date, count, limit) in [
         (
+            Place::Plans,
+            "plan_changes",
+            crate::facts::PLANS,
+            "sim_plan_change",
+            None,
+            "coalesce(sum(cardinality(changed_qty)),0)",
+            40_000_000,
+        ),
+        (
+            Place::Supplies,
+            "item_supplies",
+            crate::facts::SUPPLIES,
+            "sim_item_supply_day",
+            Some("day"),
+            "count(*)",
+            8_000_000,
+        ),
+        (
             Place::Reasons,
             "line_reasons",
             crate::facts::REASONS,
@@ -175,6 +193,14 @@ pub(super) async fn load(
     place: Place,
 ) -> Result<Table, Error> {
     let f = &table.plan.query.filters;
+    if matches!(place, Place::Plans | Place::Supplies) {
+        let rows = items(db, run, case, f, place).await?;
+        return blocking(move || {
+            item_totals(&mut table, case, rows)?;
+            Ok(table)
+        })
+        .await?;
+    }
     if place == Place::Reasons {
         let rows = select("*", BOOKINGS, Some("need_date"), run, Some(case), f)
             .push(" ORDER BY sales_order_line_id")
@@ -429,7 +455,7 @@ impl Plan {
     ) -> Result<(), Error> {
         self.order_groups.clear();
         let metric = self.query.metrics[0];
-        if !metric.order_activity()
+        if !(metric.order_activity() || metric.trial_supply() || metric.received())
             || !metric.is_sum()
             || self
                 .query
@@ -446,7 +472,11 @@ impl Plan {
         };
         let mut sql = select(
             &format!("DISTINCT {column} AS member,item_id,site_location_id,order_type"),
-            "sim_item_order_day",
+            if metric.order_activity() {
+                "sim_item_order_day"
+            } else {
+                "sim_item_supply_day"
+            },
             Some("day"),
             run,
             None,
@@ -457,6 +487,9 @@ impl Plan {
         releases::restrict(&mut sql, &cases);
         if metric.key == "reduced_orders" {
             sql.push(" AND order_type <> 'buy'");
+        }
+        if metric.received() {
+            sql.push(" AND order_type <> 'make'");
         }
         let empty = Case {
             policy: 0,
@@ -486,38 +519,8 @@ fn activity(
     let calendar = Calendar::new(&plan, case);
     let mut sums = BTreeMap::<_, Sum>::new();
     let reductions_only = table.metrics.iter().all(|m| m.key == "reduced_orders");
-    let mut keys = BTreeSet::new();
     let mut changes = BTreeMap::<_, i64>::new();
-    let member = if matches!(plan.query.count_by, Some([Dimension::Policy])) {
-        case.condition
-    } else {
-        case.policy
-    };
-    if let Some(groups) = plan.order_groups.get(&member) {
-        for mut key in groups.iter().copied() {
-            for (place, d) in key.iter_mut().zip(&plan.query.by) {
-                match d {
-                    Dimension::Policy => *place = case.policy,
-                    Dimension::Condition => *place = case.condition,
-                    _ => {}
-                }
-            }
-            keys.insert(key);
-        }
-        expand(&plan, &keys, &calendar)?;
-    }
-    if plan
-        .query
-        .by
-        .iter()
-        .all(|d| TRIALS.contains(d) || d.value_type() == DimensionType::Date)
-    {
-        keys.insert(plan.group(|d| match d {
-            Dimension::Policy => case.policy,
-            Dimension::Condition => case.condition,
-            _ => 0,
-        }));
-    }
+    let mut keys = initial_groups(&plan, case, &calendar)?;
     for row in rows {
         if reductions_only && row.key.order_type == "buy" {
             continue;
@@ -570,6 +573,257 @@ fn activity(
                     sums.get(&(group, t))
                         .unwrap_or(&zero)
                         .value(m, eligible[t])
+                        .map(round_stored)
+                        .into()
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+fn initial_groups(plan: &Plan, case: Case, calendar: &Calendar) -> Result<BTreeSet<Group>, Error> {
+    let mut keys = BTreeSet::new();
+    let member = if matches!(plan.query.count_by, Some([Dimension::Policy])) {
+        case.condition
+    } else {
+        case.policy
+    };
+    if let Some(groups) = plan.order_groups.get(&member) {
+        for mut key in groups.iter().copied() {
+            for (place, d) in key.iter_mut().zip(&plan.query.by) {
+                match d {
+                    Dimension::Policy => *place = case.policy,
+                    Dimension::Condition => *place = case.condition,
+                    _ => {}
+                }
+            }
+            keys.insert(key);
+        }
+        expand(plan, &keys, calendar)?;
+    }
+    if plan
+        .query
+        .by
+        .iter()
+        .all(|d| TRIALS.contains(d) || d.value_type() == DimensionType::Date)
+    {
+        keys.insert(plan.group(|d| match d {
+            Dimension::Policy => case.policy,
+            Dimension::Condition => case.condition,
+            _ => 0,
+        }));
+    }
+    Ok(keys)
+}
+
+#[derive(sqlx::FromRow)]
+pub(super) struct Changes {
+    #[sqlx(flatten)]
+    key: Key,
+    first_day: NaiveDate,
+    changed_qty: Vec<Decimal>,
+    planned_qty: Vec<Decimal>,
+}
+#[derive(sqlx::FromRow)]
+pub(super) struct Supply {
+    #[sqlx(flatten)]
+    key: Key,
+    day: NaiveDate,
+    trial: i16,
+    quantity: Decimal,
+    standard_cost: Decimal,
+    cost_difference: Decimal,
+    actual_value: Decimal,
+}
+pub(super) enum Items {
+    Plans(Vec<Changes>),
+    Supplies(Vec<Supply>),
+}
+pub(super) async fn items(
+    db: &mut PgConnection,
+    run: Uuid,
+    case: Case,
+    f: &MetricFilters,
+    place: Place,
+) -> sqlx::Result<Items> {
+    if place == Place::Plans {
+        return select(
+            "*,'' AS order_type",
+            "sim_plan_change",
+            None,
+            run,
+            Some(case),
+            f,
+        )
+        .build_query_as()
+        .fetch_all(db)
+        .await
+        .map(Items::Plans);
+    }
+    select("*", "sim_item_supply_day", Some("day"), run, Some(case), f)
+        .push(" ORDER BY item_id,site_location_id,day,order_type,trial")
+        .build_query_as()
+        .fetch_all(db)
+        .await
+        .map(Items::Supplies)
+}
+
+#[derive(Default)]
+pub(super) struct Amounts {
+    quantity: Decimal,
+    planned: Decimal,
+    estimate: Decimal,
+    difference: Decimal,
+    actual: Decimal,
+    receipts: Decimal,
+    source: Decimal,
+}
+impl Amounts {
+    fn add(&mut self, row: Self) -> Option<()> {
+        self.quantity = self.quantity.checked_add(row.quantity)?;
+        self.planned = self.planned.checked_add(row.planned)?;
+        self.estimate = self.estimate.checked_add(row.estimate)?;
+        self.difference = self.difference.checked_add(row.difference)?;
+        self.actual = self.actual.checked_add(row.actual)?;
+        self.receipts = self.receipts.checked_add(row.receipts)?;
+        self.source = self.source.checked_add(row.source)?;
+        Some(())
+    }
+    fn value(&self, m: &Metric) -> Option<Decimal> {
+        let amount = match m.key {
+            "item_supply_standard_cost" => self.estimate,
+            "item_supply_cost" => self.estimate.checked_add(self.difference)?,
+            "cause_source_received" => self.source,
+            _ => self.difference,
+        };
+        match m.choice {
+            Some("quantity") => Some(self.quantity),
+            Some("planned_pct") => percent(self.quantity, self.planned),
+            Some("actual_value") => Some(self.actual),
+            Some("actual_per_unit") => self.actual.checked_div(self.quantity),
+            Some("per_unit") => amount.checked_div(self.quantity),
+            Some("estimate_pct") => percent(
+                amount,
+                if m.received() {
+                    self.receipts
+                } else {
+                    self.estimate
+                },
+            ),
+            _ => Some(amount),
+        }
+    }
+}
+impl Items {
+    // The unit check and the sums must see the same trials and local dates.
+    pub(super) fn visit(
+        self,
+        plan: &Plan,
+        trials: &[usize],
+        mut visit: impl FnMut(&Key, NaiveDate, usize, Amounts) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Plans(rows) => {
+                for row in rows {
+                    for &d in plan.calendar.days.keys() {
+                        let day = date_of(d);
+                        let offset = usize::try_from((day - row.first_day).num_days())
+                            .map_err(|_| overflow())?
+                            * plan.all_trials;
+                        for &t in trials {
+                            let quantity = *row.changed_qty.get(offset + t).ok_or_else(overflow)?;
+                            let planned = *row.planned_qty.get(offset + t).ok_or_else(overflow)?;
+                            if !quantity.is_zero() || !planned.is_zero() {
+                                visit(
+                                    &row.key,
+                                    day,
+                                    t,
+                                    Amounts {
+                                        quantity,
+                                        planned,
+                                        ..Default::default()
+                                    },
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            Self::Supplies(rows) => {
+                for row in rows {
+                    let t = usize::try_from(row.trial - 1).map_err(|_| overflow())?;
+                    let received = row.key.order_type != "make";
+                    if trials.binary_search(&t).is_err()
+                        || !received && plan.query.metrics.iter().all(|m| m.received())
+                    {
+                        continue;
+                    }
+                    let estimate = row
+                        .quantity
+                        .checked_mul(row.standard_cost)
+                        .ok_or_else(overflow)?;
+                    visit(
+                        &row.key,
+                        row.day,
+                        t,
+                        Amounts {
+                            quantity: row.quantity,
+                            estimate,
+                            difference: row.cost_difference,
+                            actual: row.actual_value,
+                            receipts: if received { estimate } else { Decimal::ZERO },
+                            source: if received {
+                                row.cost_difference
+                            } else {
+                                Decimal::ZERO
+                            },
+                            ..Default::default()
+                        },
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+fn overflow() -> Error {
+    too_many_rows("The item total is too large.".into())
+}
+
+fn item_totals(table: &mut Table, case: Case, rows: Items) -> Result<(), Error> {
+    let plan = Arc::clone(&table.plan);
+    let calendar = Calendar::new(&plan, case);
+    let mut keys = initial_groups(&plan, case, &calendar)?;
+    let mut sums = BTreeMap::<_, Amounts>::new();
+    if let Items::Plans(changes) = &rows {
+        for row in changes {
+            let group = row.key.group(&plan, &plan.history, case, row.first_day);
+            keys.insert(dated(&plan, group, Group::default()));
+        }
+        expand(&plan, &keys, &calendar)?;
+    }
+    rows.visit(&plan, &plan.trials, |key, day, t, row| {
+        let group = key.group(&plan, &plan.history, case, day);
+        if keys.insert(dated(&plan, group, Group::default())) {
+            expand(&plan, &keys, &calendar)?;
+        }
+        sums.entry((group, t))
+            .or_default()
+            .add(row)
+            .ok_or_else(overflow)
+    })?;
+    let zero = Amounts::default();
+    for key in keys {
+        for &date in &calendar.periods {
+            let group = dated(&plan, key, date);
+            table.add(
+                group,
+                |_| true,
+                |m, t| {
+                    sums.get(&(group, t))
+                        .unwrap_or(&zero)
+                        .value(m)
                         .map(round_stored)
                         .into()
                 },

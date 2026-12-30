@@ -1120,6 +1120,40 @@ mod daily_tests {
     use crate::recording::CenterDay;
 
     #[test]
+    fn a_new_receipt_counts_only_within_previous_visibility() -> Result<(), SimError> {
+        use crate::fixture::{date, node};
+        #[derive(Default)]
+        struct Changes(Vec<(NaiveDate, Decimal, Decimal)>);
+        impl crate::engine::Observer for Changes {
+            fn plan_change(
+                &mut self,
+                date: NaiveDate,
+                _: &PoolNodeKey,
+                changed: Decimal,
+                planned: Decimal,
+            ) {
+                self.0.push((date, changed, planned));
+            }
+        }
+        let mut changes = Changes::default();
+        let mut book = OrderBook::default();
+        let item = Arc::new(node("wheel", "east"));
+        let days = date(1)..date(9);
+        let lots = BTreeMap::new();
+        book.add(SupplyKey::Job(JobId(1)), &item, None, date(3), 7.into());
+        book.planned(date(0), &lots, &days, Some(date(5)), &mut changes)?;
+        book.real[0].units = 4.into();
+        book.add(SupplyKey::Job(JobId(2)), &item, None, date(4), 6.into());
+        book.add(SupplyKey::Job(JobId(3)), &item, None, date(6), 8.into());
+        book.planned(date(1), &lots, &days, Some(date(6)), &mut changes)?;
+        assert_eq!(
+            changes.0,
+            vec![(date(1), 3.into(), 7.into()), (date(1), 6.into(), 0.into())]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn opening_transfer_reduced_at_midnight() -> Result<(), Box<dyn std::error::Error>> {
         use crate::fixture::date;
         use crate::recording::{Allowances, Budget, Recordings};

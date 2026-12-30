@@ -25,7 +25,7 @@ async fn discovery_selection_and_faults(pool: PgPool) -> TestResult {
     )
     .await?;
     let metrics = list["metrics"].as_array().ok_or("metrics")?;
-    assert_eq!(metrics.len(), 68);
+    assert_eq!(metrics.len(), 69);
     for (key, filter) in [
         ("late_reasons", "reason=stop"),
         ("item_orders", "order_type=make"),

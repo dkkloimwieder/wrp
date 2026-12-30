@@ -450,6 +450,10 @@ impl StartData {
 }
 
 impl ChartPlan {
+    pub(crate) fn counted_days(&self) -> usize {
+        self.days.len()
+    }
+
     /// Number of work center entries in one trial, including days without work.
     pub fn center_values(&self, centers: usize) -> usize {
         centers.saturating_mul(self.days.len())

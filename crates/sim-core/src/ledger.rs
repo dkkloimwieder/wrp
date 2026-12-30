@@ -1125,8 +1125,8 @@ impl Observer for Ledger<'_> {
             self.plans = None;
             return;
         };
-        let day =
-            usize::try_from((date - period.first_date()).num_days()).expect("counted plan date");
+        let day = usize::try_from((date - period.first_date()).num_days())
+            .unwrap_or_else(|_| unreachable!("plan dates are in the counted period"));
         let index = place * (rows.len() / self.basis.places().len()) + day;
         for (sum, v) in rows[index].iter_mut().zip([changed, planned]) {
             let Some(next) = sum.checked_add(v) else {

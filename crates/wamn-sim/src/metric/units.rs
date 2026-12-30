@@ -12,6 +12,14 @@ pub(super) const WEEKLY: &[Dimension] = &[
 
 const EXTRA: &[Metric] = &[
     metric(
+        "plan_changes",
+        "Plan changes",
+        MetricUnit::ItemUnit,
+        LOWER,
+        Source::Activity,
+        "Absolute changes to receipts over the next 28 days visible to the previous plan. Each comparison includes real orders.",
+    ),
+    metric(
         "late_reasons",
         "Late days by reason",
         MetricUnit::Days,
@@ -131,6 +139,17 @@ fn choices(m: &Metric) -> &'static [&'static str] {
             "setup_hours",
             "setup_cost",
         ],
+        "plan_changes" => &["quantity", "planned_pct"],
+        "item_supply_standard_cost" => &["value", "estimate_pct", "per_unit", "quantity"],
+        "item_supply_cost" => &[
+            "value",
+            "estimate_pct",
+            "per_unit",
+            "actual_value",
+            "actual_per_unit",
+        ],
+        "item_supply_cost_difference" => &["value", "estimate_pct", "per_unit"],
+        "cause_source_received" => &["value", "estimate_pct"],
         "reduced_orders" => &["orders", "orders_pct"],
         "vendor_orders" => &["orders"],
         "vendor_deliveries" => &["deliveries"],
@@ -153,6 +172,9 @@ pub(super) fn percent(part: Decimal, base: Decimal) -> Option<Decimal> {
 fn selection(mut m: Metric, key: &'static str) -> Metric {
     let default = choices(&m)[0];
     m.choice = Some(key);
+    if matches!(m.source, Source::Supply(_)) {
+        m.source = Source::Activity;
+    }
     if key == default {
         return m;
     }
@@ -161,7 +183,8 @@ fn selection(mut m: Metric, key: &'static str) -> Metric {
         "value" | "cost" | "lost_cost" => Money,
         "days_of_supply" => Days,
         "quantity" | "average_size" => ItemUnit,
-        "setup_cost" => Money,
+        "per_unit" | "actual_per_unit" => MoneyPerUnit,
+        "actual_value" | "setup_cost" => Money,
         "setup_hours" => Hours,
         "lines" | "orders" | "items" | "deliveries" => Count,
         "highest_days" | "total_days" => Days,
@@ -263,6 +286,12 @@ pub(super) fn select(m: &'static Metric, key: &str, faults: &mut Faults) -> &'st
 }
 
 impl Metric {
+    pub(super) fn trial_supply(&self) -> bool {
+        matches!(self.source, Source::Activity) && self.key.starts_with("item_supply_")
+    }
+    pub(super) fn received(&self) -> bool {
+        self.key == "cause_source_received" && self.choice.is_some()
+    }
     pub(super) fn order_activity(&self) -> bool {
         self.key == "item_orders" || self.key == "reduced_orders" && self.choice.is_some()
     }
@@ -307,7 +336,11 @@ impl Metric {
             )
     }
     pub(super) fn detail(&self) -> Option<(&'static str, &'static str)> {
-        if self.order_activity() {
+        if self.key == "plan_changes" {
+            Some(("plan_changes", crate::facts::PLANS))
+        } else if self.trial_supply() || self.received() {
+            Some(("item_supplies", crate::facts::SUPPLIES))
+        } else if self.order_activity() {
             Some(("item_orders", crate::facts::ORDERS))
         } else if self.key == "late_reasons" {
             Some(("line_reasons", crate::facts::REASONS))
@@ -330,12 +363,19 @@ impl Metric {
     pub(super) fn quantity(&self) -> bool {
         matches!(
             self.choice,
-            Some("quantity" | "quantity_pct" | "average_size")
+            Some(
+                "quantity"
+                    | "quantity_pct"
+                    | "average_size"
+                    | "per_unit"
+                    | "actual_per_unit"
+                    | "planned_pct"
+            )
         )
     }
     pub(super) fn aggregation(&self) -> &'static str {
         match self.choice {
-            Some("average_size") => "ratio",
+            Some("average_size" | "per_unit" | "actual_per_unit") => "ratio",
             Some("lines") if matches!(self.key, "shipped_goods" | "late_reasons") => "distinct",
             Some("highest_days") => "maximum",
             Some("average_days" | "average_queue" | "days_of_supply") => "ratio",
@@ -480,6 +520,10 @@ impl Metric {
             STOP_OPEN_HOURS => t.stops,
             "scrapped_value" => t.scrap,
             "late_reasons" => t.reasons,
+            "plan_changes" => t.plans,
+            _ if self.trial_supply() || self.received() && self.choice == Some("estimate_pct") => {
+                t.supplies
+            }
             "item_orders" => t.orders,
             "reduced_orders" if self.choice == Some("orders_pct") => t.reduction_share,
             "reduced_orders" => t.reduced,
@@ -490,6 +534,7 @@ impl Metric {
         let unit_key = self.choice?;
         let aggregation = self.aggregation();
         let (unit_text, digits) = match self.unit {
+            MetricUnit::MoneyPerUnit => (Some("Catalog currency per base unit"), 2),
             MetricUnit::Money => (Some("Catalog currency"), 2),
             MetricUnit::MoneyDays => (Some("Catalog currency × days"), 2),
             MetricUnit::Days => (Some("days"), 1),
@@ -535,6 +580,21 @@ impl Metric {
         }
         let key = h.unit_key;
         let (label, base) = match key {
+            "planned_pct" => (
+                "Percent of planned quantity",
+                Some("Previous quantity on visible receipt dates"),
+            ),
+            "per_unit" => ("Cost per unit", Some("Supplied quantity")),
+            "actual_per_unit" => ("Actual cost per unit", Some("Supplied quantity")),
+            "actual_value" => ("Actual value", None),
+            "estimate_pct" if self.trial_supply() => (
+                "Percent of estimate",
+                Some("Estimated value of supplied units"),
+            ),
+            "estimate_pct" if self.received() => (
+                "Percent of estimate",
+                Some("Estimated value of purchases and transfers received"),
+            ),
             "days_pct" => (
                 "Percent of late days",
                 Some("All booked late days before the reason filter"),
@@ -613,6 +673,25 @@ impl Metric {
         options.key = key;
         options.label = label;
         options.description = match (self.key, key) {
+            ("plan_changes", "planned_pct") => {
+                "Absolute changes as a percent of the previous quantities. This can exceed 100 percent."
+            }
+            (_, "per_unit") => {
+                "Total value of this measure divided by total supplied quantity. Include costs of jobs with zero output."
+            }
+            (_, "actual_per_unit") => {
+                "Actual carried value including parts at actual cost divided by supplied quantity."
+            }
+            (_, "actual_value") => "Total carried cost including parts at actual cost.",
+            (_, "quantity") if self.trial_supply() => {
+                "Good output and received quantity in one base unit."
+            }
+            (_, "estimate_pct") if self.trial_supply() => {
+                "Value of this measure as a percent of the estimated supplied value."
+            }
+            (_, "estimate_pct") if self.received() => {
+                "Source difference on purchases and transfers as a percent of their estimated value."
+            }
             (_, "days_of_supply") => {
                 "Average usable stock divided by average daily demand over all demand pools, using estimated value when the items have different base units."
             }
@@ -744,6 +823,8 @@ impl Metric {
             percent: h.percent,
             aggregation: h.aggregation,
             numerator: match key {
+                "actual_value" | "actual_per_unit" => "Actual carried cost",
+                "quantity" if self.trial_supply() => "Supplied quantity",
                 "average_size" | "quantity" if self.key == "item_orders" => {
                     "Original order quantity"
                 }
@@ -778,15 +859,16 @@ impl Metric {
 
 pub(super) fn new_period(m: &Metric, by: &[String], filters: &MetricFilters) -> bool {
     let unit = default_unit(m);
-    unit.order_activity()
-        && (by
-            .iter()
-            .any(|d| matches!(d.as_str(), "item" | "site" | "order_type"))
-            || filters.order_type.is_some()
-            || filters
-                .ids
-                .keys()
-                .any(|d| matches!(d, Dimension::Item | Dimension::Site)))
+    unit.trial_supply() && (by.iter().any(|d| d == "trial") || filters.trial.is_some())
+        || (unit.order_activity() || unit.received())
+            && (by
+                .iter()
+                .any(|d| matches!(d.as_str(), "item" | "site" | "order_type"))
+                || filters.order_type.is_some()
+                || filters
+                    .ids
+                    .keys()
+                    .any(|d| matches!(d, Dimension::Item | Dimension::Site)))
         || unit.detail().is_some()
             && (by
                 .iter()

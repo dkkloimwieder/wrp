@@ -1421,6 +1421,9 @@ fn check_pool(
 ) -> Result<(), Error> {
     // Automatic limits keep earlier cases, including hidden ones.
     if metric.release_metric()
+        || metric.trial_supply()
+        || metric.received()
+        || metric.key == "plan_changes"
         || metric.order_activity()
         || metric.key == "late_reasons"
         || metric.purchase_detail()

@@ -161,7 +161,16 @@ impl Recordings {
                 budget.reserve(n, n.checked_mul(32)?.checked_add(trials.checked_mul(24)?)?)
             })
             .map(|()| vec![Vec::new(); trials]);
-        let b = limits.supplies;
+        let mut b = limits.supplies;
+        // Reserve the trial maps even when there are no supplies.
+        if trials
+            .checked_mul(size_of::<SupplyTrial>())
+            .and_then(|bytes| b.reserve(0, bytes))
+            .is_none()
+        {
+            self.supplies = None;
+            return;
+        }
         let budget = Budget::new(b.values, b.bytes, trials);
         self.supplies = Some(
             (0..trials)
@@ -512,6 +521,32 @@ mod tests {
                 (0, LateReason::StartedTooLate, 2, 1_000_000)
             ]
         );
+    }
+
+    #[test]
+    fn plans_and_supplies_have_independent_limits() -> Result<(), &'static str> {
+        let mut limits = Allowances::new(5);
+        let mut facts = Recordings::default();
+        limits.plans = Budget::new(3, 1024, 1);
+        facts.start_items(limits, 2, 1, 2);
+        assert!(facts.plans.is_none());
+        let key = (0, crate::fixture::date(1), "make");
+        let row = crate::ledger::ItemTotals::default();
+        assert!(
+            facts.supplies.as_mut().ok_or("missing supply recorder")?[0]
+                .book(key, &row)
+                .is_some()
+        );
+        limits.plans = Budget::new(4, 1024, 1);
+        limits.supplies = Budget::new(1, 1024, 1);
+        facts.start_items(limits, 2, 1, 2);
+        assert!(
+            facts.supplies.as_mut().ok_or("missing supply recorder")?[0]
+                .book(key, &row)
+                .is_none()
+        );
+        assert!(facts.plans.is_some());
+        Ok(())
     }
 
     #[test]

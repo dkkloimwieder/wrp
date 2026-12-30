@@ -118,3 +118,6 @@ These changes supersede the earlier sales results above.
 | `all_tables_and_values` | Include the two tables of 0043 in general reads (136) | Exclude both (134) | Orders and eligibility dates belong to simulation metrics only. |
 | `discovery_selection_and_faults` | 66 extended measures | 68 extended measures | Add `late_reasons` and `item_orders`. Both are unavailable on a run without their bookings. |
 | `all_tables_and_values` | Include both tables of 0044 in general reads (136) | Exclude both (134) | Plan and supply rows belong to simulation metrics only. |
+| `discovery_selection_and_faults` | 68 extended measures | 69 extended measures | Add plan changes. |
+| `an_impossible_distribution_names_the_reason` | `unsupported_count` on metric | `not_recorded` on count_by | A supply distribution by trial needs the new rows. The fixture has only pooled costs. The vendor count on late lines still checks unsupported counts. |
+| `the_cost_of_an_item_has_only_a_mean` | Two `unsupported_dimension` faults for trial and week | `not_recorded` for the old run | Trial and week need daily supplies. Vendor and customer remain unsupported. The statistic fault stays. |

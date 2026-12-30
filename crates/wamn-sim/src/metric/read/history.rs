@@ -308,7 +308,21 @@ pub(super) async fn read(
         }
         let mut invalid = BTreeMap::new();
         for &case in cases {
-            if *place == Place::Orders {
+            if matches!(place, Place::Plans | Place::Supplies) {
+                let rows = activity::items(db, run.id, case, &q.filters, *place).await?;
+                rows.visit(plan, &trials, |key, day, trial, _| {
+                    let mut g = key.group(plan, &h, case, day);
+                    if let Some(i) = q.by.iter().position(|d| *d == Dimension::Trial) {
+                        g[i] = u32::try_from(trial + 1).unwrap_or_default();
+                    }
+                    for &m in &quantities {
+                        if let Err(e) = h.include(q, m, g, key.item_id, key.site_location_id) {
+                            invalid.insert(m.key, e);
+                        }
+                    }
+                    Ok(())
+                })?;
+            } else if *place == Place::Orders {
                 let rows = activity::orders(db, run.id, case, &q.filters).await?;
                 for row in rows {
                     let mut g = row.key.group(plan, &h, case, row.day);

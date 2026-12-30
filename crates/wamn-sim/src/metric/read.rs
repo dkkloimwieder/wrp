@@ -462,6 +462,8 @@ impl Table {
 /// Where the values of some metrics come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Place {
+    Plans,
+    Supplies,
     Reasons,
     Orders,
     Releases,
@@ -518,6 +520,14 @@ fn place(metric: &Metric, tables: Recorded, used: &BTreeSet<Dimension>) -> Place
     let dated = used.contains(&Dimension::Day)
         || used.contains(&Dimension::Week)
         || used.contains(&Dimension::Month);
+    if metric.key == "plan_changes" {
+        return Place::Plans;
+    }
+    if metric.trial_supply()
+        || metric.received() && (detailed || metric.choice == Some("estimate_pct"))
+    {
+        return Place::Supplies;
+    }
     if metric.order_activity()
         && (metric.key == "item_orders" || detailed || metric.choice == Some("orders_pct"))
     {
@@ -629,7 +639,13 @@ async fn check_values(
     let filters = &plan.query.filters;
     let (table, date, factor, limit) = match place {
         // Trials alone are bounded by the case and trial limits.
-        Place::Reasons | Place::Orders | Place::Trials | Place::Releases | Place::PurchaseDays => {
+        Place::Plans
+        | Place::Supplies
+        | Place::Reasons
+        | Place::Orders
+        | Place::Trials
+        | Place::Releases
+        | Place::PurchaseDays => {
             return Ok(());
         }
         Place::Days => ("sim_daily", Some("day"), trials, MAX_DAY_VALUES),
@@ -836,7 +852,9 @@ pub(super) async fn prepare(
     } else {
         known.as_slice()
     };
-    if places.contains_key(&Place::Orders)
+    if places.contains_key(&Place::Plans)
+        || places.contains_key(&Place::Supplies)
+        || places.contains_key(&Place::Orders)
         || places.contains_key(&Place::Reasons)
         || places.contains_key(&Place::Releases)
         || places.contains_key(&Place::PurchaseDays)
@@ -1178,7 +1196,9 @@ async fn load(
     let plan = Arc::clone(&table.plan);
     let filters = &plan.query.filters;
     match place {
-        Place::Reasons | Place::Orders => activity::load(db, run, case, table, place).await,
+        Place::Plans | Place::Supplies | Place::Reasons | Place::Orders => {
+            activity::load(db, run, case, table, place).await
+        }
         Place::Releases => {
             let rows = releases::rows(db, run, case, filters).await?;
             blocking(move || {
@@ -3330,6 +3350,8 @@ async fn present_ids(
         ids.extend(centers);
     }
     for (place, table, date) in [
+        (Place::Plans, "sim_plan_change", None),
+        (Place::Supplies, "sim_item_supply_day", Some("day")),
         (Place::Orders, "sim_item_order_day", Some("day")),
         (Place::Reasons, "sim_line_result", Some("need_date")),
         (Place::Sites, "sim_site_daily", Some("day")),
@@ -3346,7 +3368,10 @@ async fn present_ids(
         if places.contains_key(&place) {
             let columns = format!("DISTINCT {column}");
             let mut sql = select(&columns, table, date, run, None, filters);
-            if matches!(place, Place::Releases | Place::Reasons | Place::Orders) {
+            if matches!(
+                place,
+                Place::Plans | Place::Supplies | Place::Releases | Place::Reasons | Place::Orders
+            ) {
                 releases::restrict(&mut sql, cases);
             }
             ids.extend(sql.build_query_scalar::<Uuid>().fetch_all(&mut *db).await?);

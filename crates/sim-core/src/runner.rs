@@ -458,10 +458,7 @@ impl Run<'_> {
                             self.allowances,
                             self.trials,
                             rows.charts.item_stock.len(),
-                            rows.charts
-                                .item_stock
-                                .first()
-                                .map_or(1, |row| row.seconds.len()),
+                            self.charts.counted_days(),
                         );
                         if !self.charts.has_lines {
                             state.results.facts.line_reasons = None;
@@ -767,12 +764,7 @@ fn run_trial(
         if rows.facts.plans.is_some() {
             ledger.plans = Some(vec![
                 Default::default();
-                rows.charts.item_stock.len()
-                    * rows
-                        .charts
-                        .item_stock
-                        .first()
-                        .map_or(1, |row| row.seconds.len())
+                rows.charts.item_stock.len() * charts.counted_days()
             ]);
         }
         if let Some(rows) = &mut rows.facts.supplies {

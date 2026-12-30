@@ -1,6 +1,8 @@
 //! Metrics of a stored run: one registry and the check of a request.
 //!
 //! [METRICS] preserves the original list. [list_units] includes all choices.
+//! Select a unit for trial supply costs. Original requests keep pooled means.
+//! Plan changes use the date of the comparison. Supply costs use arrival or completion.
 //! The list and the read of the
 //! interface follow from it. For each group of an answer, the read first
 //! calculates one value for each trial and then the statistics over the
@@ -423,6 +425,8 @@ impl MetricStatistic {
 pub enum MetricUnit {
     /// The one currency of the catalog.
     Money,
+    /// Catalog currency per base unit.
+    MoneyPerUnit,
     /// Money times calendar days.
     MoneyDays,
     /// Calendar days.
@@ -507,6 +511,10 @@ pub enum Better {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DateBasis {
+    /// The day of the new plan.
+    PlanDate,
+    /// Arrival for purchases and transfers or completion for jobs.
+    SupplyDate,
     /// The day of the simulation.
     CalendarDay,
     /// The date on which the customer needs the goods.
@@ -873,7 +881,13 @@ impl Metric {
                 Dimension::Reason,
             ];
         }
-        if self.order_activity() {
+        if self.key == "plan_changes" {
+            return STOCK;
+        }
+        if self.received() {
+            return SITE_DAYS;
+        }
+        if self.order_activity() || self.trial_supply() {
             return &[
                 Dimension::Policy,
                 Dimension::Condition,
@@ -964,6 +978,9 @@ impl Metric {
 
     /// Whether a group without any fact has zero and not an unknown value.
     fn is_sum(&self) -> bool {
+        if self.trial_supply() || self.key == "plan_changes" || self.received() {
+            return self.aggregation() == "sum";
+        }
         if self.order_activity() || self.key == "late_reasons" {
             return !matches!(
                 self.choice,
@@ -1008,7 +1025,12 @@ impl Metric {
         if self.order_activity() || self.key == "late_reasons" {
             return self.is_sum();
         }
-        if self.purchase_detail() || self.cost_detail() {
+        if self.purchase_detail()
+            || self.cost_detail()
+            || self.trial_supply()
+            || self.received()
+            || self.key == "plan_changes"
+        {
             return self.aggregation() == "sum";
         }
         match self.source {
@@ -1066,6 +1088,15 @@ impl Metric {
     /// Returns the date used for calendar groups, if the metric has one.
     #[must_use]
     pub fn date_basis(&self) -> Option<DateBasis> {
+        if self.key == "plan_changes" {
+            return Some(DateBasis::PlanDate);
+        }
+        if self.trial_supply() {
+            return Some(DateBasis::SupplyDate);
+        }
+        if self.received() {
+            return Some(DateBasis::ArrivalDate);
+        }
         if self.order_activity() {
             return Some(match (self.key, self.choice) {
                 ("reduced_orders", _) | (_, Some("setup_hours" | "setup_cost")) => {
@@ -1118,6 +1149,17 @@ impl Metric {
         }
         if self.choice.is_some() && !self.has_facts(tables) {
             return &[];
+        }
+        if self.trial_supply() || self.key == "plan_changes" {
+            let dims = self.dimensions();
+            return if tables.facts {
+                dims
+            } else {
+                &dims[..dims.len() - 1]
+            };
+        }
+        if self.received() {
+            return if tables.supplies { SITE_DAYS } else { TRIALS };
         }
         if self.order_activity() {
             if !tables.orders {
@@ -1235,6 +1277,11 @@ impl Metric {
 
     /// Returns why a run without the table of this metric answers less.
     fn reason(&self, tables: Recorded) -> &'static str {
+        if (self.trial_supply() && tables.supplies || self.key == "plan_changes" && tables.plans)
+            && !tables.facts
+        {
+            return crate::facts::ITEMS;
+        }
         if self.order_activity() {
             if !tables.orders {
                 return crate::facts::ORDERS;
@@ -1921,6 +1968,8 @@ fn named(settings: &Map<String, Value>) -> (String, Map<String, Value>) {
 /// The tables for charts that have rows of a run.
 #[derive(Debug, Clone, Copy)]
 struct Recorded {
+    plans: bool,
+    supplies: bool,
     reasons: bool,
     orders: bool,
     periods: bool,
@@ -1989,6 +2038,8 @@ async fn recorded(db: &mut PgConnection, run: Uuid) -> sqlx::Result<Recorded> {
     let saved = |name: &str| keys.iter().flatten().any(|k| k == name);
     Ok(Recorded {
         reasons: saved("line_reasons"),
+        plans: saved("plan_changes"),
+        supplies: saved("item_supplies"),
         orders: saved("item_orders"),
         periods: saved("order_periods"),
         reduction_share: keys.iter().any(|case| {
@@ -2141,6 +2192,8 @@ async fn registry(pool: &PgPool, run: Option<Uuid>, extended: bool) -> Result<Me
             if extended {
                 for (key, available) in [
                     ("line_reasons", tables.reasons),
+                    ("plan_changes", tables.plans),
+                    ("item_supplies", tables.supplies),
                     ("item_orders", tables.orders),
                     ("order_periods", tables.periods),
                     ("center_details", tables.center_days),
