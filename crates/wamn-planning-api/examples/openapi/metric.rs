@@ -27,7 +27,11 @@ fn metric_keys() -> Vec<&'static str> {
 }
 
 fn dimension_keys() -> Vec<&'static str> {
-    Dimension::ALL.map(Dimension::key).to_vec()
+    Dimension::ALL
+        .into_iter()
+        .filter(|d| *d != Dimension::BaseUnit)
+        .map(Dimension::key)
+        .collect()
 }
 
 fn statistic_keys() -> Vec<&'static str> {
@@ -36,7 +40,7 @@ fn statistic_keys() -> Vec<&'static str> {
 
 fn unit() -> Value {
     json!({"type":"string","enum":["money","money_days","days","hours","percent","count","item_unit","jobs"],
-           "description":"money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, with an unknown symbol for historical quantities."})
+           "description":"money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, with the symbol saved by the run when available."})
 }
 
 fn difference_keys() -> Vec<&'static str> {
@@ -55,7 +59,10 @@ fn unit_keys() -> Vec<String> {
         let keys: Vec<_> = unit.iter().map(|row| row.key()).collect();
         keys.join(",")
     };
-    let keys: BTreeSet<_> = units.map(key).collect();
+    let keys: BTreeSet<_> = units
+        .map(key)
+        .chain([Dimension::ItemType.key().to_owned()])
+        .collect();
     keys.into_iter().collect()
 }
 
@@ -117,6 +124,12 @@ fn schemas(schemas: &mut Value) {
     choice["base"] = nullable(text("Divisor for a ratio."));
     choice["requires_same_unit"] = json!({"type":"boolean"});
     schemas["SimulationMetricUnit"] = complete(choice);
+    schemas["SimulationMetricUnit"]["properties"]["unavailable_cases"] = array(complete(json!({
+        "policy":{"type":"integer","minimum":1},"condition":{"type":"integer","minimum":1},"reason":{"type":"string"}
+    })));
+    schemas["SimulationBaseUnit"] = complete(
+        json!({"id":{"type":"string","format":"uuid"},"code":{"type":"string"},"symbol":{"type":["string","null"]}}),
+    );
     schemas["SimulationMetricUnit"]["properties"]["unavailable_dimensions"] =
         json!({"type":"object","additionalProperties":{"type":"string"}});
     let metric = &mut schemas["SimulationMetric"]["properties"];
@@ -126,7 +139,7 @@ fn schemas(schemas: &mut Value) {
     let label = |key: Vec<&str>| {
         complete(json!({"key":{"type":"string","enum":key},"label":{"type":"string"}}))
     };
-    let mut dimension = label(dimension_keys());
+    let mut dimension = label(Dimension::ALL.map(Dimension::key).to_vec());
     dimension["properties"]["type"] = value_type();
     dimension["properties"]["filters"] =
         with_note(array(json!({"type":"string"})), "Names of the parameters.");
@@ -152,7 +165,7 @@ fn schemas(schemas: &mut Value) {
         &["value", "label", "name", "details"],
     );
     schemas["SimulationMetricDimension"] = complete(json!({
-        "key":{"type":"string","enum":dimension_keys()},
+        "key":{"type":"string","enum":Dimension::ALL.map(Dimension::key)},
         "label":{"type":"string"},
         "type":value_type(),
         "members":{"type":["array","null"],"items":member,"description":"The text of each value on this page. Extended date members include partial. Trial and original date dimensions have null members. late_class always has all classes from early to late."}
@@ -180,18 +193,24 @@ fn schemas(schemas: &mut Value) {
         ),
         "The requested statistics. Numbers are decimal strings, also counts of records. Only trials with a value count. If no trial has one, the numbers are null.",
     );
-    let by = Dimension::ALL.map(|row| {
-        let schema = match row.value_type() {
-            DimensionType::Number => json!({"type":"integer","minimum":1}),
-            DimensionType::Date => json!({"type":"string","format":"date"}),
-            DimensionType::Id => json!({"type":"string","format":"uuid"}),
-            DimensionType::Class => {
-                json!({"type":"string","enum":LateClass::ALL.map(LateClass::key)})
-            }
-        };
-        (row.key().to_owned(), schema)
-    });
-    let by = object(Value::Object(by.into_iter().collect()), &[]);
+    let by = Dimension::ALL
+        .into_iter()
+        .filter(|d| *d != Dimension::BaseUnit)
+        .map(|row| {
+            let schema = match row.value_type() {
+                DimensionType::Number => json!({"type":"integer","minimum":1}),
+                DimensionType::Date => json!({"type":"string","format":"date"}),
+                DimensionType::Id => json!({"type":"string","format":"uuid"}),
+                DimensionType::Class if row == Dimension::ItemType => {
+                    json!({"type":"string","enum":["finished","assembly","purchased"]})
+                }
+                DimensionType::Class => {
+                    json!({"type":"string","enum":LateClass::ALL.map(LateClass::key)})
+                }
+            };
+            (row.key().to_owned(), schema)
+        });
+    let by = object(Value::Object(by.collect()), &[]);
     let values =
         measures().map(|metric| (metric.key.to_owned(), reference("SimulationMetricValues")));
     let values = object(Value::Object(values.collect()), &[]);
@@ -268,6 +287,8 @@ fn schemas(schemas: &mut Value) {
             "failed":with_note(array(reference("SimulationMetricFailedCase")), "The selected policies and conditions without results, and bases without results. The selected ones have no rows. A missing row of a count means 0 only for the others."),
             "rows":array(object(json!({
                 "by":by,
+                "base_unit":reference("SimulationBaseUnit"),
+                "base_units":{"type":"object","additionalProperties":reference("SimulationBaseUnit")},
                 "values":values.clone(),
                 "base":part("The same values of the base."),
                 "difference":part("The shown values minus those of the base. If better is lower, a value below zero is good. count is the number of trials with a difference, and only with by_trial."),
@@ -362,6 +383,7 @@ fn distribution_schemas(schemas: &mut Value, base: &Value, without_cost: &Value,
     schemas["SimulationDistribution"] = object(
         json!({
             "metric":reference("SimulationMetricHead"),
+            "base_unit":reference("SimulationBaseUnit"),
             "count_by":with_note(array(json!({"type":"string","enum":dimension_keys()})), "The counted unit."),
             "form":{"type":["string","null"],"enum":[form_keys()[0], form_keys()[1], null],"description":"How the answer uses the base. Null without one."},
             "base":base,
@@ -463,6 +485,7 @@ fn read() -> Value {
     get["description"] = json!(
         "For each group, the service first calculates one value for each trial and then the statistics over these values. \
          It never calculates a statistic from another statistic. Only distance_to_best compares the means of the policies. The best value of each trial contains luck, so the distance does not use it. \
+         Stock supports value, quantity, stock_pct and days_of_supply with any grouping by item, site and item_type. Coverage uses demand from all pools including warm-up. Mixed units use estimated values for coverage. Quantities need one saved base unit per group and one per distribution axis. Time cost uses the saved labor and overhead rates. \
          Extended reads use calendar months in the planning timezone. Filters select dates before grouping. Week and month together give the exact intersection. A weekly total cannot give a month. A monthly sum includes zero for a period without events. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. \
          With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. \
          With base_policy or base_condition, each row also has the values of its base and the differences. \
@@ -496,10 +519,14 @@ fn base_condition() -> Value {
 fn filters() -> Vec<Value> {
     let mut parameters = Vec::new();
     for dimension in Dimension::ALL {
+        let row = dimension;
         let item = match dimension.value_type() {
             DimensionType::Number => json!({"type":"integer","minimum":1}),
             DimensionType::Date => json!({"type":"string","format":"date"}),
             DimensionType::Id => json!({"type":"string","format":"uuid"}),
+            DimensionType::Class if row == Dimension::ItemType => {
+                json!({"type":"string","enum":["finished","assembly","purchased"]})
+            }
             DimensionType::Class => {
                 json!({"type":"string","enum":LateClass::ALL.map(LateClass::key)})
             }
@@ -511,6 +538,10 @@ fn filters() -> Vec<Value> {
                 parameter["explode"] = json!(false);
                 parameter["schema"] = array(item.clone());
                 parameter["description"] = json!(match dimension {
+                    Dimension::BaseUnit =>
+                        "Filter by the historical base unit UUID. This filter cannot group rows.",
+                    Dimension::ItemType =>
+                        "Type of the item at the selected site. A transfer follows the origin.",
                     Dimension::Trial => "Calculates the statistics only over these trials.",
                     Dimension::Month => "Use the first day of each calendar month.",
                     Dimension::Week => "Only these weeks. The date of a week is its Monday.",

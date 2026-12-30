@@ -241,6 +241,13 @@ The repository separates planning, database access, and migrations.
   The writer takes `FOR KEY SHARE` on the running row. Progress and cancel can pass it. The end and recovery take `FOR UPDATE` before cleanup.
   Read result rows only for completed runs. Check `MAX_REPLANS` in `sim-core/src/settings.rs` before narrowing the count.
 
+- `migrations/0038_simulation_metric_facts.sql` saves optional facts. Read historical units, types, demand and rates only from the run.
+  `wamn-sim/src/facts.rs` writes shared keys in `sim_run.recorded_metric_facts` and case keys in `sim_case_recording.recorded_metrics`.
+  A missing key means that the recording is unavailable. Only a complete recording can give zero for an absent row.
+  Give each recording its own `Budget` in `sim-core/src/recording.rs`. Divide case limits once before starting workers.
+  Pass case rows through `recorded_cases`. Save them with the case and warn once per missing recording with the number of affected cases.
+  The new rows cascade through `sim_case`. Shared rows belong to case (1, 1). Keep the original result rows unchanged.
+
 ### Scheduling milestone 3
 
 `wamn-sched run` publishes a finite schedule without changing work orders or their operations.

@@ -2283,6 +2283,30 @@
         ],
         "type": "object"
       },
+      "SimulationBaseUnit": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "symbol": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "id",
+          "symbol"
+        ],
+        "type": "object"
+      },
       "SimulationBestPolicies": {
         "additionalProperties": false,
         "properties": {
@@ -2471,6 +2495,9 @@
             ],
             "description": "What the differences compare the rows with. A null policy or condition means that each row has the base in its own policy or condition. Null without a base."
           },
+          "base_unit": {
+            "$ref": "#/components/schemas/SimulationBaseUnit"
+          },
           "classes": {
             "description": "The classes from low to high. Empty if no policy has a value.",
             "items": {
@@ -2520,6 +2547,7 @@
                 "week",
                 "month",
                 "item",
+                "item_type",
                 "site",
                 "customer",
                 "order",
@@ -2599,6 +2627,14 @@
                     },
                     "item": {
                       "format": "uuid",
+                      "type": "string"
+                    },
+                    "item_type": {
+                      "enum": [
+                        "finished",
+                        "assembly",
+                        "purchased"
+                      ],
                       "type": "string"
                     },
                     "late_class": {
@@ -3214,6 +3250,7 @@
                 "customer",
                 "day",
                 "item",
+                "item_type",
                 "late_class",
                 "line",
                 "month",
@@ -3275,6 +3312,7 @@
                 "week",
                 "month",
                 "item",
+                "item_type",
                 "site",
                 "customer",
                 "order",
@@ -3385,6 +3423,7 @@
                 "week",
                 "month",
                 "item",
+                "item_type",
                 "site",
                 "customer",
                 "order",
@@ -3408,6 +3447,7 @@
                 "week",
                 "month",
                 "item",
+                "item_type",
                 "site",
                 "customer",
                 "order",
@@ -3455,7 +3495,7 @@
             "type": "array"
           },
           "unit": {
-            "description": "money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, with an unknown symbol for historical quantities.",
+            "description": "money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, with the symbol saved by the run when available.",
             "enum": [
               "money",
               "money_days",
@@ -3756,6 +3796,15 @@
                     "null"
                   ]
                 },
+                "base_unit": {
+                  "$ref": "#/components/schemas/SimulationBaseUnit"
+                },
+                "base_units": {
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/SimulationBaseUnit"
+                  },
+                  "type": "object"
+                },
                 "by": {
                   "additionalProperties": false,
                   "properties": {
@@ -3773,6 +3822,14 @@
                     },
                     "item": {
                       "format": "uuid",
+                      "type": "string"
+                    },
+                    "item_type": {
+                      "enum": [
+                        "finished",
+                        "assembly",
+                        "purchased"
+                      ],
                       "type": "string"
                     },
                     "late_class": {
@@ -4568,6 +4625,8 @@
               "week",
               "month",
               "item",
+              "item_type",
+              "base_unit",
               "site",
               "customer",
               "order",
@@ -4887,7 +4946,7 @@
             "type": "boolean"
           },
           "unit": {
-            "description": "money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, with an unknown symbol for historical quantities.",
+            "description": "money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, with the symbol saved by the run when available.",
             "enum": [
               "money",
               "money_days",
@@ -4968,6 +5027,8 @@
                     "week",
                     "month",
                     "item",
+                    "item_type",
+                    "base_unit",
                     "site",
                     "customer",
                     "order",
@@ -5131,6 +5192,7 @@
                 "customer",
                 "day",
                 "item",
+                "item_type",
                 "late_class",
                 "line",
                 "month",
@@ -5192,6 +5254,7 @@
                 "week",
                 "month",
                 "item",
+                "item_type",
                 "site",
                 "customer",
                 "order",
@@ -5242,6 +5305,7 @@
                 "week",
                 "month",
                 "item",
+                "item_type",
                 "site",
                 "customer",
                 "order",
@@ -5268,6 +5332,7 @@
                 "week",
                 "month",
                 "item",
+                "item_type",
                 "site",
                 "customer",
                 "order",
@@ -5314,6 +5379,31 @@
             },
             "type": "array"
           },
+          "unavailable_cases": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "condition": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "policy": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "condition",
+                "policy",
+                "reason"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
           "unavailable_dimensions": {
             "additionalProperties": {
               "type": "string"
@@ -5321,7 +5411,7 @@
             "type": "object"
           },
           "unit": {
-            "description": "money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, with an unknown symbol for historical quantities.",
+            "description": "money is the one currency of the catalog. money_days is money times calendar days. item_unit is the base unit of the item, with the symbol saved by the run when available.",
             "enum": [
               "money",
               "money_days",
@@ -44976,7 +45066,7 @@
     },
     "/api/simulation/{id}/metric": {
       "get": {
-        "description": "For each group, the service first calculates one value for each trial and then the statistics over these values. It never calculates a statistic from another statistic. Only distance_to_best compares the means of the policies. The best value of each trial contains luck, so the distance does not use it. Extended reads use calendar months in the planning timezone. Filters select dates before grouping. Week and month together give the exact intersection. A weekly total cannot give a month. A monthly sum includes zero for a period without events. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. With base_policy or base_condition, each row also has the values of its base and the differences. The filters policy and condition select only the shown rows, and all others apply to both sides. A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. In a difference in each trial, average_days_late, average_days_late_all and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, average_days_late and max_days_late have no difference. Then compare average_days_late_all. New groupings, comparisons and daily item or work center reads allow at most 500000 rows before pagination. Above it, the error is too_many_rows. Without a base the source limits per table are 400000 day values, 300000 site day values, 4000000 sales line values and 40000000 vendor, undated work center, item cost or old weekly stock values. Above a limit the error is too_many_rows. Daily item and work center pages keep their row limit. A record that does not exist gives total 0. A run that is not completed gives 409.",
+        "description": "For each group, the service first calculates one value for each trial and then the statistics over these values. It never calculates a statistic from another statistic. Only distance_to_best compares the means of the policies. The best value of each trial contains luck, so the distance does not use it. Stock supports value, quantity, stock_pct and days_of_supply with any grouping by item, site and item_type. Coverage uses demand from all pools including warm-up. Mixed units use estimated values for coverage. Quantities need one saved base unit per group and one per distribution axis. Time cost uses the saved labor and overhead rates. Extended reads use calendar months in the planning timezone. Filters select dates before grouping. Week and month together give the exact intersection. A weekly total cannot give a month. A monthly sum includes zero for a period without events. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. With base_policy or base_condition, each row also has the values of its base and the differences. The filters policy and condition select only the shown rows, and all others apply to both sides. A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. In a difference in each trial, average_days_late, average_days_late_all and max_days_late have 0 days for a trial whose due lines all shipped on time. If no line shipped late and a line did not ship, average_days_late and max_days_late have no difference. Then compare average_days_late_all. New groupings, comparisons and daily item or work center reads allow at most 500000 rows before pagination. Above it, the error is too_many_rows. Without a base the source limits per table are 400000 day values, 300000 site day values, 4000000 sales line values and 40000000 vendor, undated work center, item cost or old weekly stock values. Above a limit the error is too_many_rows. Daily item and work center pages keep their row limit. A record that does not exist gives total 0. A run that is not completed gives 409.",
         "parameters": [
           {
             "in": "path",
@@ -45099,6 +45189,7 @@
                   "week",
                   "month",
                   "item",
+                  "item_type",
                   "site",
                   "customer",
                   "order",
@@ -45285,6 +45376,38 @@
             "explode": false,
             "in": "query",
             "name": "item",
+            "schema": {
+              "items": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Type of the item at the selected site. A transfer follows the origin.",
+            "explode": false,
+            "in": "query",
+            "name": "item_type",
+            "schema": {
+              "items": {
+                "enum": [
+                  "finished",
+                  "assembly",
+                  "purchased"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Filter by the historical base unit UUID. This filter cannot group rows.",
+            "explode": false,
+            "in": "query",
+            "name": "base_unit",
             "schema": {
               "items": {
                 "format": "uuid",
@@ -45670,6 +45793,7 @@
                   "week",
                   "month",
                   "item",
+                  "item_type",
                   "site",
                   "customer",
                   "order",
@@ -45700,6 +45824,7 @@
                   "week",
                   "month",
                   "item",
+                  "item_type",
                   "site",
                   "customer",
                   "order",
@@ -45857,6 +45982,38 @@
             "explode": false,
             "in": "query",
             "name": "item",
+            "schema": {
+              "items": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Type of the item at the selected site. A transfer follows the origin.",
+            "explode": false,
+            "in": "query",
+            "name": "item_type",
+            "schema": {
+              "items": {
+                "enum": [
+                  "finished",
+                  "assembly",
+                  "purchased"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Filter by the historical base unit UUID. This filter cannot group rows.",
+            "explode": false,
+            "in": "query",
+            "name": "base_unit",
             "schema": {
               "items": {
                 "format": "uuid",

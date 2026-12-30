@@ -1172,8 +1172,26 @@ An explicit default keeps the row limits of the same original request.
 | `vendor_deliveries`, `vendor_late`, vendor performance | Use `sim_vendor_result`. Late deliveries are deliveries due less those on time. Give both outcomes as counts or percentages. Sum late days or divide by the late count. Divide the price difference by purchase value less the difference for `cheapest_pct`. |
 | Job costs, differences, losses and scrap | Divide by estimated good output for `estimate_pct`. Use `sim_result` for totals and `sim_site_daily` for dated output, job cost, difference and scrap difference. The source difference on received goods has no saved receipt estimate. |
 
-The stored rows have no historical base units. A quantity or quantity share needs one item per group and one per distribution axis.
-The unit text is null, including the unit of a line in an extended value chart. A live catalog edit cannot make two historical quantities compatible.
+For `stock_value`, combine any of `item`, `site` and `item_type` in `by`, or leave out all three.
+Choose `quantity`, `value`, `stock_pct` or `days_of_supply`. For example, use `metric=stock_value&unit=days_of_supply&by=site,item_type&item_type=assembly`.
+The other types are `finished` and `purchased`. The filter `base_unit` takes a saved unit ID.
+Days of supply divides average stock by daily demand from all pools. Zero demand gives null.
+When a group mixes base units, both amounts use estimated costs.
+
+For a quantity, all items in a group must have the same saved base unit ID. This includes sales lines and both sides of a quantity share.
+A distribution uses one unit across its axis. Different IDs give `mixed_units`. Missing IDs across items give `unknown_base_unit`.
+Extended answers give `base_unit` when known or `base_units` by measure when units differ.
+An older run can still show a single item with an unknown unit. The service never checks the current catalog for historical units.
+
+Use `cost` for hours and `lost_cost` for the cost of actual run time less standard run time.
+Each center uses its saved labor and overhead rate. Extra shifts add open time at the same rate.
+Check the unit list for unavailable recordings and the cases they affect.
+
+Use the condition total of positive requirements at each item and site. Divide by all input days including warm-up.
+An absent demand row means zero only when the run saved demand. Use the selected days for average stock.
+For each cost, multiply seconds by the rate of that center, sum the products and divide by 3,600.
+For open stops across centers, replace repeated station time with the saved time counted once.
+For a copied run, record the inputs of the new run. Never copy recording keys from a previous run.
 
 Two statistics exist only for the total of a policy in a condition:
 
@@ -1243,6 +1261,11 @@ Example: 95 lines on time and 5 late is better than 90 on time and 10 not shippe
 | --- | --- |
 | `sim_run` | One for each run: settings, state, counters, last sign of life, request to cancel, error message, warnings, checksums of the start data, speed |
 | `sim_case` | One for each policy and condition: status, error message and the numbers of changed items |
+| `sim_case_recording` | Complete recording keys in `recorded_metrics` per case. The shared keys are in `sim_run.recorded_metric_facts`. |
+| `sim_item_fact` | Item type and base unit ID, code and symbol per item and site. A sale can lack a type. |
+| `sim_center_fact` | Hourly rate per work center |
+| `sim_item_demand` | Positive demand over the input days per condition, item and site |
+| `sim_shared_stop` | Adjusted open stop seconds by trial for each case, center and week where a station would count twice |
 | `sim_result` | One for each policy, condition and trial |
 | `sim_item_cost` | One for each policy, condition, item and site over all trials: units, standard cost, run cost for one unit and the six differences |
 | `sim_daily` | One for each policy, condition and counted day: length of the day, average values and open late lines. Each value is an array of the trials |

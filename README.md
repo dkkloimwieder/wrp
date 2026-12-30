@@ -1340,8 +1340,20 @@ The extended list includes `shipped_goods`, `items_without_stock`, `open_hours`,
 Free and waiting hours use whole recorded weeks. The average queue is waiting hours per open station hour.
 An order with two late lines counts once in the same group. A missing class has a zero share if that side has a positive base. A percentage with a zero base is null.
 The response gives the selected `unit_key`, `unit_text`, `digits`, `percent` and `aggregation`. Display digits do not round the answer.
-For historical quantities, select one item or group by item. A distribution needs one item across its axis.
-Extended reads leave the historical unit symbol unknown, including sales line details. A request that needs the units of several items returns `unknown_base_unit`.
+For `stock_value`, combine any of `item`, `site` and `item_type` in `by`, or leave out all three.
+Choose `quantity`, `value`, `stock_pct` or `days_of_supply`. For example, use `metric=stock_value&unit=days_of_supply&by=site,item_type&item_type=assembly`.
+The other types are `finished` and `purchased`. The filter `base_unit` takes a saved unit ID.
+Days of supply divides average stock by daily demand from all pools. Zero demand gives null.
+When a group mixes base units, both amounts use estimated costs.
+
+For a quantity, all items in a group must have the same saved base unit ID. This includes sales lines and both sides of a quantity share.
+A distribution uses one unit across its axis. Different IDs give `mixed_units`. Missing IDs across items give `unknown_base_unit`.
+Extended answers give `base_unit` when known or `base_units` by measure when units differ.
+An older run can still show a single item with an unknown unit. The service never checks the current catalog for historical units.
+
+Use `cost` for hours and `lost_cost` for the cost of actual run time less standard run time.
+Each center uses its saved labor and overhead rate. Extra shifts add open time at the same rate.
+Check the unit list for unavailable recordings and the cases they affect.
 
 - `metric` takes up to four metrics and `by` up to seven dimensions. With `trial` in `by`, each row has the single value of its trial.
 - Every statistic comes from the values of the trials. The service never calculates a percentile from other percentiles.
@@ -1489,6 +1501,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0034](migrations/0034_simulation_proposal_values.sql) adds the average daily demand, the late days and the days late of deliveries at 90 percent to `sim_item_check`. They are null for an older run.
 - [0035](migrations/0035_scheduled_means_firm.sql) adds MRP dates, the firm window, tolerance, capacity periods and the grouping anchor.
 - [0037](migrations/0037_simulation_cases.sql) removes the results of failed and canceled simulations.
+- [0038](migrations/0038_simulation_metric_facts.sql) saves historical units, types, demand, rates, shared stops and recording keys.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.
