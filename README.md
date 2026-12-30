@@ -1353,6 +1353,7 @@ Use `setup_hours` or `setup_cost` for setup on the day each operation starts.
 Order types are `make`, `buy` and `transfer`. You can also group or filter by site, item type and calendar period.
 
 Use `metric=plan_changes&unit=planned_pct&by=policy,item,month` for changes as a percent of the previous plan.
+A zero quantity keeps the saved base unit of the item.
 Each new plan compares receipts over the next 28 days that the previous plan could see.
 Use `quantity` for the sum of absolute changes. A change can exceed 100 percent.
 
@@ -1362,6 +1363,8 @@ The estimate also offers `quantity`. Supply cost uses estimated part prices. Use
 A job with zero good units still adds its costs. A unit price with no units is null.
 Group by item, site, item type, order type or calendar period. Quantities and unit prices require a common base unit.
 For `cause_source_received`, use `estimate_pct` to divide the source difference by the estimated value of purchases and transfers received.
+A distribution by policy or condition includes supply groups from the selected trials. Hidden trials can still set automatic class limits.
+Trial statistics such as `p90` have a limit of 500,000 rows before pagination.
 For a whole run, select `unit=value` to get trial statistics. Omit the unit and all new options to keep the original pooled answers.
 
 Use `metric=reduced_orders&unit=orders_pct&by=policy,week` for first reductions as a share of eligible orders.

@@ -280,6 +280,8 @@ The repository separates planning, database access, and migrations.
   Use the comparisons in `OrderBook::planned` before combining pools. In `sim_plan_change`, store trials within days.
   Use the arrival date for purchases and transfers in `sim_item_supply_day`. Use the completion date for jobs.
   Keep zero-output costs. Sum unrounded amounts before division. Only actual cost includes the carried cost of parts.
+  Register plan units even for zero days. Share supply groups only across selected trials.
+  Apply the row limit to trial statistics that pooled reads cannot return.
   Keep the original pooled reads on `sim_item_cost`. Check saved base units for quantities and unit prices.
 
 ### Scheduling milestone 3

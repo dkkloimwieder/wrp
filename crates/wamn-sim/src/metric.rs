@@ -2,6 +2,7 @@
 //!
 //! [METRICS] preserves the original list. [list_units] includes all choices.
 //! Select a unit for trial supply costs. Original requests keep pooled means.
+//! Zero plan quantities keep the saved unit. Only selected trials supply groups in the answer.
 //! Plan changes use the date of the comparison. Supply costs use arrival or completion.
 //! The list and the read of the
 //! interface follow from it. For each group of an answer, the read first
