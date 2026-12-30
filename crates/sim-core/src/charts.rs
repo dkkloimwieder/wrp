@@ -398,7 +398,7 @@ pub struct ChartPlan {
     sites: Vec<ExtKey>,
     site_of: Vec<usize>,
     // Whether the trials record the sales lines. False above the limits.
-    has_lines: bool,
+    pub(crate) has_lines: bool,
     // Policies with the same sales share a template without trial values.
     lines: Vec<Arc<Vec<LineRow>>>,
     warnings: Vec<String>,

@@ -1114,6 +1114,78 @@ mod daily_tests {
     use crate::recording::CenterDay;
 
     #[test]
+    fn opening_transfer_reduced_at_midnight() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::fixture::date;
+        use crate::recording::{Allowances, Budget, Recordings};
+        use crate::world::{Opening, OrderedTransfer};
+        let clock = clock(8, &[]);
+        let mut run = settings(4, &["base"]);
+        run.warm_up_days = 1;
+        let period = Period::new(&clock, &run)?;
+        let mut b = mrp_core::fixture::SnapshotBuilder::default();
+        let node = Arc::new(b.item("gear"));
+        let source = b.buy(&node, 1);
+        let snapshot = b.build();
+        let mut input = cost_core::CostInput::default();
+        input.unit_costs.insert(node.item_id.clone(), Decimal::ONE);
+        let costs = cost_core::standard_costs(&snapshot, &input)?;
+        let basis = CostBasis::new(&snapshot, &input.unit_costs, &costs, &[], period)?;
+        let world = World::new(Opening {
+            ordered: vec![(
+                "open".into(),
+                OrderedTransfer {
+                    node,
+                    quantity: 10.into(),
+                    count: 0,
+                    reduced: false,
+                    item_source_id: source,
+                    origin_site_location_id: ExtKey("west".into()),
+                    mrp_dates: None,
+                    release_date: date(0),
+                    receipt_date: date(4),
+                },
+            )],
+            ..Opening::default()
+        })?;
+        let mut orders = OrderBook::new(&world);
+        let id = SupplyKey::Transfer(crate::ids::TransferId(1));
+        orders.reduced(id, midnight(3));
+        orders.closed(id, midnight(4));
+        let records = TrialRecords {
+            basis: &basis,
+            clock: &clock,
+            waits: &Waits::default(),
+            orders: &orders,
+            sales: &[],
+            late_lines: &[],
+            end_at: midnight(5),
+        };
+        for (orders_fit, periods_fit) in [(true, true), (false, true), (true, false)] {
+            let mut facts = Recordings::default();
+            let mut limits = Allowances::new(1);
+            if !orders_fit {
+                limits.orders = Budget::new(0, 1024, 1);
+            }
+            if !periods_fit {
+                limits.periods = Budget::new(1, 0, 1);
+            }
+            facts.start(limits, 1, 0, 0);
+            records.activity(&mut facts, 0);
+            assert_eq!(facts.orders.is_some(), orders_fit);
+            assert_eq!(facts.periods.is_some(), periods_fit);
+            if let Some(days) = facts.orders {
+                assert_eq!(days.rows.len(), 1);
+                let day = days.rows[&(0, date(2), "transfer")][0];
+                assert_eq!((day.orders, day.reduced), (0, 1));
+            }
+            if let Some(periods) = facts.periods {
+                assert_eq!(periods.rows[0], [(0, "transfer", date(1), date(3))]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn shared_repair_crosses_midnight_and_closed_shifts() -> Result<(), SimError> {
         let clock = clock(5, &[]);
         let period = Period::new(&clock, &settings(3, &["base"]))?;

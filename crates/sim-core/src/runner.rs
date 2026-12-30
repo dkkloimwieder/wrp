@@ -453,6 +453,9 @@ impl Run<'_> {
                             .results
                             .facts
                             .start(self.allowances, self.trials, centers, sites);
+                        if !self.charts.has_lines {
+                            state.results.facts.line_reasons = None;
+                        }
                         state.started = true;
                     }
                 }

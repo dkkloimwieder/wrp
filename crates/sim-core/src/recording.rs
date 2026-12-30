@@ -35,8 +35,8 @@ impl Budget {
 /// Each case starts with the same independent allowances.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Allowances {
-    orders: Budget,
-    periods: Budget,
+    pub(crate) orders: Budget,
+    pub(crate) periods: Budget,
     reasons: Budget,
     pub(crate) centers: Budget,
     pub(crate) costs: Budget,
@@ -353,6 +353,67 @@ mod tests {
     use crate::fixture::{clock, midnight, node, sale, settings};
 
     #[test]
+    fn bookings_combine_two_centers_on_one_line() {
+        use crate::charts::{LineRow, SalesLineOwner};
+        use crate::late_days::{LateLine, LateReason, LateRest, ReasonDays};
+        let id = ExtKey("sale".into());
+        let row = LineRow {
+            policy_number: 1,
+            condition_number: 1,
+            sales_order_line_id: id.clone(),
+            owner: SalesLineOwner {
+                sales_order_id: id.clone(),
+                customer_id: id.clone(),
+                numbers: None,
+            },
+            item_id: id.clone(),
+            site_location_id: id.clone(),
+            need_date: crate::fixture::date(0),
+            quantity: 1.into(),
+            standard_cost: None,
+            results: vec![],
+        };
+        let rest = |center: &str, micros| LateRest {
+            days: ReasonDays {
+                reason: LateReason::NoFreeHours,
+                micros,
+            },
+            node: None,
+            work_center_id: Some(ExtKey(center.into())),
+        };
+        let line = LateLine {
+            line: id,
+            late_days: 4,
+            shipped_at: None,
+            steps: vec![],
+            rest: vec![
+                rest("a", 1_000_000),
+                rest("b", 2_000_000),
+                LateRest {
+                    days: ReasonDays {
+                        reason: LateReason::StartedTooLate,
+                        micros: 1_000_000,
+                    },
+                    node: Some(node("gear", "west").into()),
+                    work_center_id: None,
+                },
+            ],
+        };
+        let mut facts = LineReasons {
+            budget: Budget::new(2, 128, 1),
+            rows: Vec::new(),
+        };
+        assert_eq!(facts.add(2, &[row], &[line]), Some(()));
+        assert_eq!(
+            facts.rows,
+            [
+                (0, LateReason::NoFreeHours, 2, 3_000_000),
+                (0, LateReason::StartedTooLate, 2, 1_000_000)
+            ]
+        );
+    }
+
+    #[test]
     fn daily_limits_do_not_borrow_from_other_recordings() {
         let mut limits = Allowances::new(2);
         limits.scrap = Budget::new(1, 1024, 1);
@@ -493,10 +554,14 @@ impl Recordings {
             rows: BTreeMap::new(),
             trials,
         });
-        self.periods = Some(OrderPeriods {
-            budget: limits.periods,
-            rows: vec![Vec::new(); trials],
-        });
+        let mut budget = limits.periods;
+        self.periods = trials
+            .checked_mul(24)
+            .and_then(|bytes| budget.reserve(0, bytes))
+            .map(|()| OrderPeriods {
+                budget,
+                rows: vec![Vec::new(); trials],
+            });
         self.line_reasons = Some(LineReasons {
             budget: limits.reasons,
             rows: Vec::new(),
