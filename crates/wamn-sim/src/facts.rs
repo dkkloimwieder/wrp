@@ -10,6 +10,8 @@ use sqlx::{PgConnection, QueryBuilder};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+pub(crate) const PLANS: &str = "This run has no plan changes. Changed quantity and percent of planned quantity are unavailable.";
+pub(crate) const SUPPLIES: &str = "This run has no item supplies by trial. Supplied quantity, estimated cost, supply cost, cost difference, actual cost, unit prices, percentages of the estimate and dated source differences on receipts are unavailable.";
 pub(crate) const ORDERS: &str = "This run did not save daily orders. Order counts, quantity, average size, setup hours, setup cost and reduced orders by date or item and their percentage are unavailable.";
 pub(crate) const PERIODS: &str =
     "This run did not save eligible order periods. The percent of reduced orders is unavailable.";
@@ -234,6 +236,64 @@ impl Facts {
         let (p, c) = (i64::from(p), i64::from(c));
         let mut keys = Vec::new();
         let charts = &result.charts;
+        if let Some(trials) = recorded.plans {
+            let days = charts.item_stock.first().map_or(1, |row| row.seconds.len());
+            let size = (50_000 / (days * trials.len())).clamp(1, 500);
+            for (batch, rows) in charts.item_stock.chunks(size).enumerate() {
+                QueryBuilder::new("INSERT INTO sim_plan_change ")
+                    .push_values(rows.iter().enumerate(), |mut b, (i, row)| {
+                        let start = (batch * size + i) * days;
+                        let series = |field: usize| {
+                            (start..start + days)
+                                .flat_map(|d| trials.iter().map(move |t| t[d][field]))
+                                .collect::<Vec<_>>()
+                        };
+                        b.push_bind(id)
+                            .push_bind(p)
+                            .push_bind(c)
+                            .push_bind(&row.item_id.0)
+                            .push_unseparated("::text::uuid")
+                            .push_bind(&row.site_location_id.0)
+                            .push_unseparated("::text::uuid")
+                            .push_bind(row.first_day)
+                            .push_bind(series(0))
+                            .push_bind(series(1));
+                    })
+                    .build()
+                    .execute(&mut *db)
+                    .await?;
+            }
+            keys.push("plan_changes");
+        }
+        if let Some(trials) = recorded.supplies {
+            for (trial, rows) in (1i32..).zip(trials) {
+                let mut iter = rows.rows.into_iter().peekable();
+                while iter.peek().is_some() {
+                    QueryBuilder::new("INSERT INTO sim_item_supply_day ")
+                        .push_values(iter.by_ref().take(500), |mut b, ((i, date, ty), v)| {
+                            let row = &charts.item_stock[i];
+                            b.push_bind(id)
+                                .push_bind(p)
+                                .push_bind(c)
+                                .push_bind(&row.item_id.0)
+                                .push_unseparated("::text::uuid")
+                                .push_bind(&row.site_location_id.0)
+                                .push_unseparated("::text::uuid")
+                                .push_bind(date)
+                                .push_bind(ty)
+                                .push_bind(trial)
+                                .push_bind(v.quantity)
+                                .push_bind(row.standard_cost)
+                                .push_bind(v.difference)
+                                .push_bind(v.actual);
+                        })
+                        .build()
+                        .execute(&mut *db)
+                        .await?;
+                }
+            }
+            keys.push("item_supplies");
+        }
         if let Some(rows) = recorded.orders {
             let mut iter = rows.rows.into_iter().peekable();
             while let Some((_, values)) = iter.peek() {

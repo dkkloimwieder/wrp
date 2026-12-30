@@ -117,3 +117,4 @@ These changes supersede the earlier sales results above.
 | `all_tables_and_values` | Include `sim_line_reason` in general reads (135) | Exclude it (134) | Booking rows belong to simulation metrics only. |
 | `all_tables_and_values` | Include the two tables of 0043 in general reads (136) | Exclude both (134) | Orders and eligibility dates belong to simulation metrics only. |
 | `discovery_selection_and_faults` | 66 extended measures | 68 extended measures | Add `late_reasons` and `item_orders`. Both are unavailable on a run without their bookings. |
+| `all_tables_and_values` | Include both tables of 0044 in general reads (136) | Exclude both (134) | Plan and supply rows belong to simulation metrics only. |

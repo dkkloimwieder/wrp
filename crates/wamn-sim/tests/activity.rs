@@ -34,6 +34,8 @@ async fn activity_per_trial(pool: PgPool) -> TestResult {
         let rows: String = sqlx::query_scalar(
             "SELECT jsonb_agg(v ORDER BY v)::text FROM (
              SELECT to_jsonb(d)-'sim_run_id' v FROM sim_item_order_day d WHERE sim_run_id=$1 UNION ALL
+             SELECT to_jsonb(d)-'sim_run_id' FROM sim_plan_change d WHERE sim_run_id=$1 UNION ALL
+             SELECT to_jsonb(d)-'sim_run_id' FROM sim_item_supply_day d WHERE sim_run_id=$1 UNION ALL
              SELECT to_jsonb(d)-'sim_run_id' FROM sim_order_period d WHERE sim_run_id=$1 UNION ALL
              SELECT to_jsonb(d)-'sim_run_id' FROM sim_line_reason d WHERE sim_run_id=$1) s",
         )
@@ -57,6 +59,25 @@ async fn activity_per_trial(pool: PgPool) -> TestResult {
              (orders,order_qty,setup_seconds,setup_cost)) FROM a FULL JOIN (SELECT * FROM sim_item_check WHERE sim_run_id=$1) b USING(policy_number,condition_number,item_id,site_location_id)"
         ).bind(id).fetch_one(&pool).await?;
         assert!(orders);
+        let plans:bool=sqlx::query_scalar("WITH a AS (
+          SELECT policy_number,condition_number,item_id,site_location_id,sum(changed_qty[t]) c,sum(planned_qty[t]) p
+          FROM sim_plan_change,LATERAL generate_subscripts(changed_qty,1) t WHERE sim_run_id=$1 GROUP BY 1,2,3,4)
+          SELECT sum(p)>0 AND bool_and((c,p) IS NOT DISTINCT FROM (coalesce(changed_qty,0),coalesce(planned_qty,0)))
+          FROM a FULL JOIN (SELECT * FROM sim_item_check WHERE sim_run_id=$1) b USING(policy_number,condition_number,item_id,site_location_id)").bind(id).fetch_one(&pool).await?;
+        assert!(plans);
+        // Each of the five differences rounds separately at six places in the pooled row.
+        let supplies:bool=sqlx::query_scalar("WITH a AS (
+          SELECT policy_number,condition_number,item_id,site_location_id,sum(quantity) q,sum(cost_difference) d,
+          sum(actual_value) v,sum(quantity*standard_cost) e FROM sim_item_supply_day WHERE sim_run_id=$1 GROUP BY 1,2,3,4)
+          SELECT sum(q)>0 AND bool_and(q IS NOT DISTINCT FROM units AND
+          abs(d-(cause_lot_size+cause_run_time+cause_material+cause_scrap+cause_source))<=0.0000025 AND
+          abs(v-e-d-cause_parts_cost)<=0.0000005 AND round(v/nullif(q,0),6) IS NOT DISTINCT FROM run_cost)
+          FROM a FULL JOIN (SELECT * FROM sim_item_cost WHERE sim_run_id=$1) b USING(policy_number,condition_number,item_id,site_location_id)").bind(id).fetch_one(&pool).await?;
+        assert!(supplies);
+        let receipts:bool=sqlx::query_scalar("SELECT bool_and(cause_source_received=coalesce((SELECT round(sum(cost_difference),6)
+         FROM sim_item_supply_day d WHERE d.order_type<>'make' AND (d.sim_run_id,d.policy_number,d.condition_number,d.trial)=
+         (r.sim_run_id,r.policy_number,r.condition_number,r.trial)),0)) FROM sim_result r WHERE sim_run_id=$1").bind(id).fetch_one(&pool).await?;
+        assert!(receipts);
         let reduced: bool = sqlx::query_scalar(
             "SELECT bool_and(r.reduced_orders IS NOT DISTINCT FROM (
                 SELECT sum(d.reduced_orders[r.trial]) FROM sim_item_order_day d

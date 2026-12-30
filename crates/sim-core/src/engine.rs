@@ -187,6 +187,16 @@ pub trait Observer {
         Ok(())
     }
 
+    /// Records a comparison for one visible pool and receipt date on the plan date.
+    fn plan_change(
+        &mut self,
+        date: NaiveDate,
+        node: &PoolNodeKey,
+        changed: Decimal,
+        planned: Decimal,
+    ) {
+    }
+
     /// Looks at the factory directly after it took a new plan, before the schedule.
     fn planned(&mut self, world: &World) {}
 
@@ -1293,7 +1303,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         self.waits.planned();
         let shown = self.planner.shows_until(date);
         self.orders
-            .planned(date, self.world.lots(), &self.counted, shown)?;
+            .planned(date, self.world.lots(), &self.counted, shown, self.observer)?;
         self.observer.planned(&self.world);
         self.plan_events
             .retain(|(_, event)| !matches!(event, PlanEvent::PlacePurchase(_)));

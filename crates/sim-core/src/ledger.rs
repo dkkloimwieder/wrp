@@ -226,6 +226,8 @@ pub struct Ledger<'a> {
     // Present with a recorder.
     pub(crate) vendors: Option<VendorBook<'a>>,
     pub(crate) scrap_days: Option<Vec<[Decimal; 1]>>,
+    pub(crate) plans: Option<Vec<[Decimal; 2]>>,
+    pub(crate) supplies: Option<crate::recording::SupplyTrial>,
     pub(crate) costs: Option<Vec<crate::recording::CostDay>>,
     closed: bool,
     // Positions of the sales that were not shipped when the books closed.
@@ -281,6 +283,8 @@ impl<'a> Ledger<'a> {
             scrapped_value: Decimal::ZERO,
             reduced_orders: 0,
             recorder: charts.map(|plan| Recorder::new(plan, basis)),
+            plans: None,
+            supplies: None,
             costs: None,
             scrap_days: None,
             vendors: charts.map(|_| VendorBook::new(basis)),
@@ -405,8 +409,18 @@ impl<'a> Ledger<'a> {
     }
 
     // Goods from a vendor or another site, with the cost of one unit from their source.
+    fn supply(&mut self, place: usize, ty: &'static str, totals: &ItemTotals) {
+        if let (Some(rows), Some(recorder)) = (&mut self.supplies, &self.recorder) {
+            let day = recorder.supply_date(self.stats.now(), ty == "make");
+            if rows.book((place, day, ty), totals).is_none() {
+                self.supplies = None;
+            }
+        }
+    }
+
     fn receipt(
         &mut self,
+        ty: &'static str,
         node: &PoolNodeKey,
         units: Decimal,
         cost: Decimal,
@@ -424,6 +438,7 @@ impl<'a> Ledger<'a> {
             total_cost: value,
             causes,
         };
+        self.supply(place, ty, &totals);
         self.items.book(place, &totals)
     }
 
@@ -473,7 +488,7 @@ impl<'a> Ledger<'a> {
         let value = round_value(times(units, cost)?);
         let purchase = world.receive_purchase(id, usable_at, value)?;
         self.totals.purchased = add(self.totals.purchased, value)?;
-        self.receipt(&purchase.node, purchase.quantity, cost, value)?;
+        self.receipt("buy", &purchase.node, purchase.quantity, cost, value)?;
         if let Some(vendors) = &mut self.vendors {
             let counted = self.basis.period().contains_arrival(self.stats.now());
             vendors.received(&purchase, (cost, value), counted)?;
@@ -526,7 +541,7 @@ impl<'a> Ledger<'a> {
         } = &transfer;
         let cost = self.basis.source(item_source_id)?.cost;
         self.hold(Holding::Transit, node, -*quantity)?;
-        self.receipt(node, *quantity, cost, *value)?;
+        self.receipt("transfer", node, *quantity, cost, *value)?;
         Ok(transfer)
     }
 
@@ -838,6 +853,7 @@ impl<'a> Ledger<'a> {
                 total_cost: value,
                 causes,
             };
+            self.supply(place, "make", &totals);
             self.items.book(place, &totals)?;
         }
         Ok(job)
@@ -1096,6 +1112,31 @@ impl<'a> Ledger<'a> {
 ///
 /// The other events move no value, so they keep the defaults.
 impl Observer for Ledger<'_> {
+    fn plan_change(
+        &mut self,
+        date: NaiveDate,
+        node: &PoolNodeKey,
+        changed: Decimal,
+        planned: Decimal,
+    ) {
+        let Some(rows) = &mut self.plans else { return };
+        let period = self.basis.period();
+        let Some(place) = self.basis.costed_position(node) else {
+            self.plans = None;
+            return;
+        };
+        let day =
+            usize::try_from((date - period.first_date()).num_days()).expect("counted plan date");
+        let index = place * (rows.len() / self.basis.places().len()) + day;
+        for (sum, v) in rows[index].iter_mut().zip([changed, planned]) {
+            let Some(next) = sum.checked_add(v) else {
+                self.plans = None;
+                return;
+            };
+            *sum = next;
+        }
+    }
+
     fn advance(&mut self, now: SchedTime) -> Result<(), SimError> {
         Ledger::advance(self, now)
     }

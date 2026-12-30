@@ -453,6 +453,16 @@ impl Run<'_> {
                             .results
                             .facts
                             .start(self.allowances, self.trials, centers, sites);
+                        let rows = &mut state.results;
+                        rows.facts.start_items(
+                            self.allowances,
+                            self.trials,
+                            rows.charts.item_stock.len(),
+                            rows.charts
+                                .item_stock
+                                .first()
+                                .map_or(1, |row| row.seconds.len()),
+                        );
                         if !self.charts.has_lines {
                             state.results.facts.line_reasons = None;
                         }
@@ -752,8 +762,22 @@ fn run_trial(
     let mut ledger = Ledger::recording(basis, &world, charts)?;
     let mut center_days = Vec::new();
     {
-        let state = lock(&watch.run.cases[watch.index].state);
-        let rows = &state.results;
+        let mut state = lock(&watch.run.cases[watch.index].state);
+        let rows = &mut state.results;
+        if rows.facts.plans.is_some() {
+            ledger.plans = Some(vec![
+                Default::default();
+                rows.charts.item_stock.len()
+                    * rows
+                        .charts
+                        .item_stock
+                        .first()
+                        .map_or(1, |row| row.seconds.len())
+            ]);
+        }
+        if let Some(rows) = &mut rows.facts.supplies {
+            ledger.supplies = Some(std::mem::take(&mut rows[watch.trial]));
+        }
         if rows.facts.center_days.is_some() {
             center_days.resize(
                 charts.center_values(rows.charts.centers.len()),
@@ -825,6 +849,16 @@ fn run_trial(
         let mut state = lock(&watch.run.cases[watch.index].state);
         let results = &mut state.results;
         let facts = &mut results.facts;
+        if let (Some(rows), Some(plan)) = (&mut facts.plans, ledger.plans.take()) {
+            rows[watch.trial] = plan;
+        } else {
+            facts.plans = None;
+        }
+        if let (Some(rows), Some(supply)) = (&mut facts.supplies, ledger.supplies.take()) {
+            rows[watch.trial] = supply;
+        } else {
+            facts.supplies = None;
+        }
         if let Some(rows) = &mut facts.center_days {
             rows[watch.trial] = center_days;
         }

@@ -121,7 +121,7 @@ async fn write_cases(
     let mut first = None;
     let mut missing = 0;
     let mut missing_releases = 0;
-    let mut omitted = [0usize; 7];
+    let mut omitted = [0usize; 9];
     for (result, recorded) in receive {
         if progress.is_stopped() {
             break;
@@ -159,6 +159,8 @@ async fn write_cases(
         }
         if case.outcome.is_ok() {
             for (count, missing) in omitted.iter_mut().zip([
+                recorded.plans.is_none(),
+                recorded.supplies.is_none(),
                 recorded.orders.is_none(),
                 recorded.periods.is_none(),
                 recorded.line_reasons.is_none(),
@@ -177,6 +179,8 @@ async fn write_cases(
     }
     if let Some((early, _)) = warnings.values_mut().next() {
         for (count, text) in omitted.into_iter().zip([
+            crate::facts::PLANS,
+            crate::facts::SUPPLIES,
             crate::facts::ORDERS,
             crate::facts::PERIODS,
             crate::facts::REASONS,

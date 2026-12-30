@@ -35,6 +35,8 @@ impl Budget {
 /// Each case starts with the same independent allowances.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Allowances {
+    plans: Budget,
+    supplies: Budget,
     pub(crate) orders: Budget,
     pub(crate) periods: Budget,
     reasons: Budget,
@@ -49,6 +51,8 @@ pub(crate) struct Allowances {
 impl Allowances {
     pub(crate) fn new(slots: usize) -> Self {
         Self {
+            plans: Budget::new(52_000_000, 1664 << 20, slots),
+            supplies: Budget::new(8_000_000, 2048 << 20, slots),
             orders: Budget::new(8_000_000, 2048 << 20, slots),
             periods: Budget::new(8_000_000, 512 << 20, slots),
             reasons: Budget::new(4_000_000, 256 << 20, slots),
@@ -65,6 +69,10 @@ impl Allowances {
 /// Optional rows of a finished case. None means that the recording was omitted.
 #[derive(Debug, Default)]
 pub struct Recordings {
+    /// Changed and previous quantities by trial, then item-site and counted day.
+    pub plans: Option<Vec<Vec<[Decimal; 2]>>>,
+    /// Active supply dates in trial order.
+    pub supplies: Option<Vec<SupplyTrial>>,
     /// Order activity by item, date and type.
     pub orders: Option<OrderDays>,
     /// Inclusive eligibility dates by trial.
@@ -93,6 +101,76 @@ impl Recordings {
                 .sort_unstable_by_key(|&(line, reason, trial, _)| (trial, line, reason));
         }
         self.shared_stops = shared_stops(checks, allowances.shared_stops);
+    }
+}
+
+/// Active supplies by item position, local day and order type.
+#[derive(Debug, Default)]
+pub struct SupplyTrial {
+    /// Quantities and unrounded amounts before pooling.
+    pub rows: BTreeMap<(usize, NaiveDate, &'static str), SupplyDay>,
+    budget: Option<Budget>,
+}
+
+/// Supply totals of one trial.
+#[derive(Debug, Default)]
+pub struct SupplyDay {
+    /// Good output or arrivals.
+    pub quantity: Decimal,
+    /// The five differences with parts at estimated prices.
+    pub difference: Decimal,
+    /// Actual cost including the carried cost of parts.
+    pub actual: Decimal,
+}
+
+impl SupplyTrial {
+    pub(crate) fn book(
+        &mut self,
+        key: (usize, NaiveDate, &'static str),
+        totals: &crate::ledger::ItemTotals,
+    ) -> Option<()> {
+        if !self.rows.contains_key(&key) {
+            self.budget.as_mut()?.reserve(1, 256)?;
+        }
+        let row = self.rows.entry(key).or_default();
+        let c = &totals.causes;
+        row.quantity = row.quantity.checked_add(totals.units)?;
+        row.actual = row.actual.checked_add(totals.total_cost)?;
+        for v in [c.lot_size, c.run_time, c.material, c.scrap, c.source] {
+            row.difference = row.difference.checked_add(v)?;
+        }
+        Some(())
+    }
+}
+impl Recordings {
+    pub(crate) fn start_items(
+        &mut self,
+        limits: Allowances,
+        trials: usize,
+        items: usize,
+        days: usize,
+    ) {
+        if days == 0 {
+            return;
+        }
+        let mut budget = limits.plans;
+        self.plans = items
+            .checked_mul(days)
+            .and_then(|n| n.checked_mul(trials))
+            .and_then(|n| {
+                budget.reserve(n, n.checked_mul(32)?.checked_add(trials.checked_mul(24)?)?)
+            })
+            .map(|()| vec![Vec::new(); trials]);
+        let b = limits.supplies;
+        let budget = Budget::new(b.values, b.bytes, trials);
+        self.supplies = Some(
+            (0..trials)
+                .map(|_| SupplyTrial {
+                    budget: Some(budget),
+                    ..Default::default()
+                })
+                .collect(),
+        );
     }
 }
 

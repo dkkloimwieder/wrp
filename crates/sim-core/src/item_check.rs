@@ -162,6 +162,7 @@ impl OrderBook {
         lots: &BTreeMap<PlannedOrderId, PlannedLot>,
         counted: &Range<NaiveDate>,
         until: Option<NaiveDate>,
+        observer: &mut dyn crate::engine::Observer,
     ) -> Result<(), SimError> {
         let mut next = Receipts::new();
         let planned = lots.values();
@@ -184,13 +185,16 @@ impl OrderBook {
             for (key, units) in old.filter(|(key, _)| shown(key)) {
                 let now = next.get(key).copied().unwrap_or_default();
                 let row = self.changes.entry(key.0.clone()).or_default();
-                row.0 = add(row.0, subtract(now, *units)?.abs())?;
+                let changed = subtract(now, *units)?.abs();
+                row.0 = add(row.0, changed)?;
+                observer.plan_change(date, &key.0, changed, *units);
                 row.1 = add(row.1, *units)?;
             }
             let new = next.iter().filter(|(key, _)| shown(key));
             for (key, units) in new.filter(|(key, _)| !last.receipts.contains_key(*key)) {
                 let row = self.changes.entry(key.0.clone()).or_default();
                 row.0 = add(row.0, *units)?;
+                observer.plan_change(date, &key.0, *units, Decimal::ZERO);
             }
         }
         let mut last_receipts = HashMap::new();

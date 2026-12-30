@@ -1173,6 +1173,14 @@ impl<'a> Recorder<'a> {
         Ok(())
     }
 
+    pub(crate) fn supply_date(&self, now: SchedTime, made: bool) -> NaiveDate {
+        let day = self
+            .plan
+            .day_ends
+            .partition_point(|end| *end < now || (!made && *end == now));
+        self.plan.days[day].date
+    }
+
     pub(crate) fn cost<const N: usize>(
         &self,
         rows: &mut Option<Vec<[Decimal; N]>>,
