@@ -1355,6 +1355,9 @@ Order types are `make`, `buy` and `transfer`. You can also group or filter by si
 Use `metric=reduced_orders&unit=orders_pct&by=policy,week` for first reductions as a share of eligible orders.
 Each job or transfer open on any selected day counts once, including an opening order.
 Purchases are excluded. Without eligible orders the share is null.
+A midnight reduction belongs to the previous day unless that would put it before placement.
+The share needs both order recordings in the same completed case.
+When a distribution counts policies or conditions, a missing order count in a selected group is zero.
 The original total of reduced orders stays available on runs that saved it.
 
 For purchases, use the order date for orders and the arrival date for value and price difference.

@@ -271,6 +271,9 @@ The repository separates planning, database access, and migrations.
 - `migrations/0043_simulation_item_activity.sql` records `item_orders` and `order_periods` separately.
   Use the original quantity when the order becomes real. Use the operation start for setup.
   Record before extra days. Include open jobs and transfers until completion, dispatch or cancellation.
+  Keep a midnight reduction on or after the placement date. Require both recordings in one completed case for the share.
+  Count zero orders for a policy or condition with no row in a selected group.
+  Sort line bookings by trial, line and reason before returning a case.
   Count eligible orders once per period. Keep plan changes and item supplies in separate recordings with their own limits.
 
 ### Scheduling milestone 3
