@@ -76,6 +76,7 @@ pub struct LotBounds {
     whole_units: bool,
     // Only for an item with whole units and a yield below 100. All others split the starts.
     whole_good: Option<WholeGood>,
+    due_days: usize,
 }
 
 /// Whole good units of the smallest and of the largest order of a source.
@@ -181,6 +182,7 @@ pub fn validate(source: &ItemSource) -> Result<LotBounds, PlanError> {
         yield_pct: source.yield_pct,
         whole_units: source.whole_units,
         whole_good,
+        due_days: 1,
     })
 }
 
@@ -227,6 +229,22 @@ pub(crate) fn validate_constraints(source: &ItemSource) -> Result<(), PlanError>
 }
 
 impl LotBounds {
+    // Bound the allocation for a trial before assigning its lots to dates.
+    // The exact count across all pools is checked after dating the orders.
+    pub(crate) fn for_days(self, days: usize) -> Self {
+        Self {
+            due_days: days.max(1),
+            ..self
+        }
+    }
+
+    fn check_count(&self, count: usize) -> Result<usize, PlanError> {
+        if count.div_ceil(self.due_days) > MAX_LOTS_PER_DAY {
+            return Err(error::lot_limit_exceeded(MAX_LOTS_PER_DAY, count));
+        }
+        Ok(count)
+    }
+
     /// Returns the effective minimum, possibly zero without an order multiple.
     pub fn lower(&self) -> Decimal {
         self.lower
@@ -260,7 +278,7 @@ impl LotBounds {
         let Some(whole) = &self.whole_good else {
             return self.split(self.starts_for(good)?);
         };
-        let count = within_limit(whole.count(good)?)?;
+        let count = self.check_count(whole.count(good)?)?;
         let Some(most) = whole.most else {
             return Ok(vec![self.whole_lot(good)?]);
         };
@@ -451,7 +469,7 @@ impl LotBounds {
 
     fn checked_size(&self, need: StartQty, fixed: StartQty) -> Result<SplitSize, PlanError> {
         let size = self.size(need, fixed)?;
-        within_limit(size.count())?;
+        self.check_count(size.count())?;
         Ok(size)
     }
 
