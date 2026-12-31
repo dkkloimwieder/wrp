@@ -1,7 +1,4 @@
-WITH run AS (
-    SELECT id, mrp_run_id, planning_timezone, material_scope, max_days_early,
-           explained AND supply_links='shared' AND material_mode='on' AS shared FROM sched_run WHERE id = $1
-), operations AS (
+, operations AS (
     -- Filter both tables through run so PostgreSQL estimates an average run size.
     -- Before ANALYZE, seeing the new ID at planning time can make it estimate
     -- one order and recompute all operation finishes for every order.
@@ -88,17 +85,8 @@ WITH run AS (
     SELECT mrp_run_id, id, finish, true AS made FROM production
     UNION ALL
     SELECT mrp_run_id, id, finish, false FROM arrivals
-), midnights AS MATERIALIZED (
-    -- Advance the local date before applying the time zone.
-    -- If midnight occurs twice, use the first one as in capacity_days.sql.
-    SELECT r.need_date,
-           least((r.need_date + 1)::timestamp AT TIME ZONE run.planning_timezone,
-                 ((r.need_date + 1 - interval '1 microsecond') AT TIME ZONE run.planning_timezone)
-                     + interval '1 microsecond') AS end_at
-    FROM run
-    JOIN mrp_requirement r ON r.mrp_run_id = run.mrp_run_id
-    WHERE r.demand_sales_order_line_id IS NOT NULL OR r.demand_sales_order_line_release_id IS NOT NULL
-    GROUP BY r.need_date, run.planning_timezone
+), midnights AS (
+    SELECT day - 1 AS need_date, start_at AS end_at FROM day_starts
 ), lines AS (
     -- Keep lines with only external supply in the total. Compare each release
     -- before grouping, so a later need cannot hide an earlier missed date.

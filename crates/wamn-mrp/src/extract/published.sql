@@ -23,25 +23,21 @@
         GROUP BY slot
     ) open_work
     GROUP BY slot
+), booking_bounds AS (
+    SELECT day, start_at, lead(start_at) OVER (ORDER BY day) AS end_at
+    FROM day_starts
+), pair_bounds AS MATERIALIZED (
+    SELECT first_day, last_day, b.*
+    FROM date_pairs
+    CROSS JOIN LATERAL generate_series(0, last_day - first_day + 1) n
+    JOIN booking_bounds b ON b.day = first_day + n
 ), days AS (
-    -- Keep the latest seconds first. Open work from earlier days belongs to today.
-    SELECT slot, greatest(d::date, ($2::timestamptz AT TIME ZONE $1)::date) AS day,
-           sum(extract(epoch FROM end_at - start_at))::bigint AS seconds
-    FROM spans CROSS JOIN LATERAL generate_series(
-        (lower(span) AT TIME ZONE $1)::date::timestamp,
-        (upper(span) AT TIME ZONE $1)::date::timestamp, interval '1 day') WITH ORDINALITY AS dates(d, n)
-    -- Only convert midnights inside a booking. Use the first one as in capacity_days.sql.
-    CROSS JOIN LATERAL (
-        SELECT CASE WHEN n = 1 THEN lower(span) ELSE
-                   least(d AT TIME ZONE $1,
-                         ((d - interval '1 microsecond') AT TIME ZONE $1)
-                             + interval '1 microsecond') END AS start_at,
-               CASE WHEN d::date = (upper(span) AT TIME ZONE $1)::date THEN upper(span) ELSE
-                   least((d + interval '1 day') AT TIME ZONE $1,
-                         ((d + interval '1 day' - interval '1 microsecond') AT TIME ZONE $1)
-                             + interval '1 microsecond') END AS end_at
-    ) bounds
-    GROUP BY slot, day
+    SELECT slot, greatest(b.day, ($2::timestamptz AT TIME ZONE $1)::date) AS day,
+           sum(extract(epoch FROM least(upper(span), b.end_at)
+                                 - greatest(lower(span), b.start_at)))::bigint AS seconds
+    FROM booking_dates JOIN pair_bounds b USING (first_day, last_day)
+    WHERE greatest(lower(span), b.start_at) < least(upper(span), b.end_at)
+    GROUP BY slot, greatest(b.day, ($2::timestamptz AT TIME ZONE $1)::date)
 ), loads AS (
     -- Keep later days first. Today takes the rest, including work that
     -- no longer fits between now and the end of today's slot.

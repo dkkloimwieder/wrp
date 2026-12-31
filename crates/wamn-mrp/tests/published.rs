@@ -25,6 +25,8 @@ async fn check(
          ), intervals AS (
             SELECT 1 AS station, span FROM spans WHERE false
          )",
+        include_str!("../src/extract/booking_dates.sql"),
+        include_str!("../src/extract/day_starts.sql"),
         include_str!("../src/extract/published.sql"),
         " ORDER BY day"
     ))
@@ -39,7 +41,7 @@ async fn check(
         days,
         expected
             .iter()
-            .map(|&(date, hours)| (date.to_owned(), hours * 3600))
+            .map(|&(date, minutes)| (date.to_owned(), minutes * 60))
             .collect::<Vec<_>>()
     );
     Ok(())
@@ -53,7 +55,7 @@ async fn first_midnight(pool: PgPool) -> anyhow::Result<()> {
         "America/Havana",
         "2024-11-03T00:00:00-04:00",
         "2024-11-03T02:00:00-05:00",
-        &[("2024-11-03", 3)],
+        &[("2024-11-03", 180)],
     )
     .await
 }
@@ -66,7 +68,7 @@ async fn across_repeated_midnight(pool: PgPool) -> anyhow::Result<()> {
         "America/Havana",
         "2024-11-02T23:00:00-04:00",
         "2024-11-03T02:00:00-05:00",
-        &[("2024-11-02", 1), ("2024-11-03", 3)],
+        &[("2024-11-02", 60), ("2024-11-03", 180)],
     )
     .await
 }
@@ -79,7 +81,46 @@ async fn skipped_midnight(pool: PgPool) -> anyhow::Result<()> {
         "America/Santiago",
         "2024-09-07T23:00:00-04:00",
         "2024-09-08T03:00:00-03:00",
-        &[("2024-09-07", 1), ("2024-09-08", 2)],
+        &[("2024-09-07", 60), ("2024-09-08", 120)],
+    )
+    .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn backward_date(pool: PgPool) -> anyhow::Result<()> {
+    // Casey first reaches March 5 at 13:00 UTC. All 60 minutes follow that boundary.
+    check(
+        pool,
+        "Antarctica/Casey",
+        "2010-03-04T14:30:00Z",
+        "2010-03-04T15:30:00Z",
+        &[("2010-03-05", 60)],
+    )
+    .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn repeated_previous_hour(pool: PgPool) -> anyhow::Result<()> {
+    // 12:00 to 13:00 gives 60 minutes. 13:00 to 17:00 gives 240 minutes.
+    check(
+        pool,
+        "Antarctica/Casey",
+        "2010-03-04T12:00:00Z",
+        "2010-03-04T17:00:00Z",
+        &[("2010-03-04", 60), ("2010-03-05", 240)],
+    )
+    .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn gap_across_midnight(pool: PgPool) -> anyhow::Result<()> {
+    // Toronto jumps at 04:30 UTC. The two hours split into 30 and 90 minutes.
+    check(
+        pool,
+        "America/Toronto",
+        "1919-03-31T04:00:00Z",
+        "1919-03-31T06:00:00Z",
+        &[("1919-03-30", 30), ("1919-03-31", 90)],
     )
     .await
 }

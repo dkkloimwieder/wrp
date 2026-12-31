@@ -1885,14 +1885,15 @@ async fn clock(
     schedule: &StaticSchedule,
 ) -> Result<SimClock, Error> {
     // The first midnight of a date that has two, as in the capacity of MRP.
-    let first: Vec<i64> = sqlx::query_scalar(
-        "SELECT extract(epoch FROM least(d AT TIME ZONE $2::text,
-                    ((d - interval '1 microsecond') AT TIME ZONE $2) + interval '1 microsecond')
-                    - $3::timestamptz)::bigint
-         FROM generate_series($1::date::timestamp, $1::date::timestamp + ($4 - 1) * interval '1 day',
-                              interval '1 day') d
-         ORDER BY d",
-    )
+    let first: Vec<i64> = sqlx::query_scalar(concat!(
+        "WITH local_dates AS (
+                 SELECT $1::date + n AS day, $2::text AS zone
+                 FROM generate_series(0, $4::int - 1) n
+             )",
+        include_str!("../../wamn-mrp/src/extract/day_starts.sql"),
+        "SELECT extract(epoch FROM start_at - $3::timestamptz)::bigint
+             FROM day_starts ORDER BY day"
+    ))
     .bind(start_date)
     .bind(timezone)
     .bind(start_at)
@@ -2100,4 +2101,31 @@ async fn route_lines(
         (ExtKey(line.to_string()), row)
     });
     Ok(rows.collect())
+}
+
+#[sqlx::test(migrations = false)]
+async fn casey_clock(mut db: sqlx::pool::PoolConnection<sqlx::Postgres>) -> anyhow::Result<()> {
+    use sched_core::{LocalDay, SchedTime};
+    // March 4 starts at 13:00 UTC on March 3. The scheduler uses the later
+    // midnight 27 hours later. Daily counts start March 5 after 24 hours.
+    let schedule = StaticSchedule {
+        local_days: [(0, 27), (27, 51)]
+            .map(|(start, end)| LocalDay {
+                start_at: SchedTime(start * 3600),
+                end_at: SchedTime(end * 3600),
+                clock_change_at: None,
+            })
+            .to_vec(),
+        ..StaticSchedule::default()
+    };
+    let clock = clock(
+        &mut db,
+        "Antarctica/Casey",
+        "2010-03-04".parse()?,
+        "2010-03-03T13:00:00Z".parse()?,
+        &schedule,
+    )
+    .await?;
+    assert_eq!(clock.day("2010-03-05".parse()?)?.first_midnight_at.0, 86400);
+    Ok(())
 }

@@ -39,6 +39,8 @@ async fn days(
         include_str!("capacity_stations.sql"),
         include_str!("shift_bounds.sql"),
         include_str!("shift_intervals.sql"),
+        ", local_dates AS (SELECT day, $3::text AS zone FROM dates)",
+        include_str!("day_starts.sql"),
         include_str!("capacity_days.sql")
     ))
     .bind(start)

@@ -63,13 +63,12 @@ pub(super) async fn load(
              -- Phantom components inherit the sale, but their supply is indirect.
              WHERE r.mrp_run_id = $1 AND r.parent_requirement_id IS NULL
                AND (r.demand_sales_order_line_id IS NOT NULL OR r.demand_sales_order_line_release_id IS NOT NULL)
-         ), midnights AS (
-             -- If midnight occurs twice, use the first one as in the summary.
-             SELECT need_date,
-                    least((need_date + 1)::timestamp AT TIME ZONE $2::text,
-                          ((need_date + 1 - interval '1 microsecond') AT TIME ZONE $2) + interval '1 microsecond')
-                        AS need_end_at
-             FROM needs GROUP BY need_date
+         ), local_dates AS (
+             SELECT DISTINCT need_date + 1 AS day, $2::text AS zone FROM needs
+         )",
+        include_str!("../../../wamn-mrp/src/extract/day_starts.sql"),
+        ", midnights AS (
+             SELECT day - 1 AS need_date, start_at AS need_end_at FROM day_starts
          ), supplies AS (
              SELECT DISTINCT n.line_id, n.need_date, n.site_location_id, ",
         supply_type!(),

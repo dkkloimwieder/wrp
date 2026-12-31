@@ -71,6 +71,8 @@ pub(super) async fn load(
         include_str!("published_slots.sql"),
         include_str!("capacity_stations.sql"),
         include_str!("shift_intervals.sql"),
+        include_str!("booking_dates.sql"),
+        include_str!("day_starts.sql"),
         include_str!("published.sql")
     ))
     .bind(timezone)

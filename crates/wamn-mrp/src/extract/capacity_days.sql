@@ -1,13 +1,6 @@
--- PostgreSQL resolves an ambiguous midnight to its later occurrence.
--- The instant immediately after the preceding day gives the earlier one.
-, midnights AS (
-    SELECT day, least(day::timestamp AT TIME ZONE $3,
-                      ((day - interval '1 microsecond') AT TIME ZONE $3)
-                          + interval '1 microsecond') AS start_at
-    FROM dates
-), bounds AS (
+, bounds AS (
     SELECT day, start_at, lead(start_at) OVER (ORDER BY day) AS end_at
-    FROM midnights
+    FROM day_starts
 ), station_days AS (
     SELECT station, b.day,
            sum(extract(epoch FROM least(upper(span), b.end_at)
@@ -15,7 +8,7 @@
     FROM intervals
     CROSS JOIN LATERAL generate_series(
         date_trunc('day', lower(span) AT TIME ZONE $3),
-        date_trunc('day', upper(span) AT TIME ZONE $3), interval '1 day') d
+        date_trunc('day', upper(span) AT TIME ZONE $3) + interval '1 day', interval '1 day') d
     JOIN bounds b ON b.day = d::date
     WHERE greatest(lower(span), b.start_at) < least(upper(span), b.end_at)
     GROUP BY station, b.day

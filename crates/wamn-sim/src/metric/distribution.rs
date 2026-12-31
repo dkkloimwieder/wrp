@@ -646,31 +646,28 @@ pub(super) async fn calendar(
     run: Uuid,
     filters: &MetricFilters,
 ) -> sqlx::Result<Calendar> {
-    let days: Vec<(chrono::NaiveDate, i32)> = sqlx::query_as(
-        "SELECT DISTINCT day, seconds FROM sim_daily WHERE sim_run_id = $1
+    let days: Vec<(chrono::NaiveDate, i32)> = sqlx::query_as(concat!(
+        "WITH local_dates AS (
+                 SELECT (settings->>'start_date')::date
+                            + coalesce((settings->>'warm_up_days')::integer, 0) + n AS day,
+                        coalesce(settings->>'timezone', 'UTC') AS zone,
+                        (settings->>'start_date')::date AS origin
+                 FROM sim_run, generate_series(0, (settings->>'days')::integer) n
+                 WHERE id = $1 AND NOT EXISTS (SELECT FROM sim_daily WHERE sim_run_id = $1)
+             )",
+        include_str!("../../../wamn-mrp/src/extract/day_starts.sql"),
+        ", bounds AS (
+                 -- A run starts at the later midnight. A warm-up ends at the first.
+                 SELECT day, CASE WHEN day = origin THEN day::timestamp AT TIME ZONE zone
+                                  ELSE start_at END AS counted_from,
+                        lead(start_at) OVER (ORDER BY day) AS end_at
+                 FROM day_starts
+             )
+             SELECT DISTINCT day, seconds FROM sim_daily WHERE sim_run_id = $1
              UNION ALL
-             SELECT day, extract(epoch FROM end_at - start_at)::integer
-             FROM sim_run,
-                  LATERAL (SELECT coalesce(settings->>'timezone', 'UTC') AS zone,
-                                  (settings->>'start_date')::date
-                                      + coalesce((settings->>'warm_up_days')::integer, 0)
-                                      AS first_day) start,
-                  generate_series(0, (settings->>'days')::integer - 1) n,
-                  LATERAL (SELECT first_day + n AS day) counted,
-                  -- Match Period and the daily charts. Only time zero can be the later midnight.
-                  LATERAL (
-                      SELECT CASE WHEN day = (settings->>'start_date')::date
-                                  THEN day::timestamp AT TIME ZONE zone
-                                  ELSE least(day::timestamp AT TIME ZONE zone,
-                                      ((day - interval '1 microsecond') AT TIME ZONE zone)
-                                          + interval '1 microsecond') END AS start_at,
-                             least((day + 1)::timestamp AT TIME ZONE zone,
-                                   ((day + 1 - interval '1 microsecond') AT TIME ZONE zone)
-                                       + interval '1 microsecond') AS end_at
-                  ) bounds
-             WHERE id = $1
-               AND NOT EXISTS (SELECT FROM sim_daily WHERE sim_run_id = $1)",
-    )
+             SELECT day, extract(epoch FROM end_at - counted_from)::integer
+             FROM bounds WHERE end_at IS NOT NULL"
+    ))
     .bind(run)
     .fetch_all(db)
     .await?;
@@ -1492,6 +1489,9 @@ mod tests {
             .await?;
             assert_eq!(days(&mut db).await?, [hours * 3600]);
         }
+        // Casey repeats three hours after the first midnight.
+        sqlx::query(r#"UPDATE sim_run SET settings = '{"start_date":"2010-03-04","days":2,"timezone":"Antarctica/Casey"}'::jsonb"#).execute(&mut *db).await?;
+        assert_eq!(days(&mut db).await?, [24 * 3600, 27 * 3600]);
         Ok(())
     }
 }

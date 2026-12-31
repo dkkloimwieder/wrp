@@ -2544,3 +2544,22 @@ async fn buffer_08_capacity_off_ignores_buffer(pool: PgPool) -> Result<()> {
     assert_eq!(plan(&zero)?, plan(&one)?);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn capacity_across_a_date_change(pool: PgPool) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    wamn_mrp::set_planning_timezone(&pool, "Antarctica/Casey").await?;
+    sqlx::raw_sql(
+        "DELETE FROM shift_calendar_window WHERE weekday <> 0;
+        INSERT INTO shift_calendar_exception (id,shift_calendar_id,start_at,end_at,available)
+        SELECT uuidv7(),id,'2010-03-04 14:30Z','2010-03-04 15:30Z',true FROM shift_calendar",
+    )
+    .execute(&pool)
+    .await?;
+    let mut opt = options();
+    opt.snapshot_at = "2010-03-04T12:00:00Z".parse()?;
+    let s = extract(&pool, &opt).await?.snapshot;
+    let c = center(&s, f.site.work_center)?;
+    assert_eq!(c.on("2010-03-05".parse()?).station_s, 3600);
+    Ok(())
+}

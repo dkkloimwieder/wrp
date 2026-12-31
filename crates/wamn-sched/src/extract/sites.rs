@@ -129,20 +129,19 @@ pub(super) async fn load_buckets(
     timezone: &str,
     end: DateTime<Utc>,
 ) -> Result<Vec<LoadBucketDef>, Error> {
-    let rows = sqlx::query_as::<_, (NaiveDate, DateTime<Utc>, DateTime<Utc>)>(
-        "SELECT d::date, greatest($1, start_at),
-                least($2, lead(start_at, 1, $2) OVER (ORDER BY d))
-         FROM generate_series(
-             date_trunc('day', $1::timestamptz AT TIME ZONE $3::text),
-             date_trunc('day', $2::timestamptz AT TIME ZONE $3::text),
-             interval '1 day') d
-         CROSS JOIN LATERAL (
-             SELECT least(d AT TIME ZONE $3,
-                          ((d - interval '1 microsecond') AT TIME ZONE $3)
-                              + interval '1 microsecond') AS start_at
-         ) bounds
-         ORDER BY d",
-    )
+    let rows = sqlx::query_as::<_, (NaiveDate, DateTime<Utc>, DateTime<Utc>)>(concat!(
+        "WITH local_dates AS (
+                 SELECT d::date AS day, $3::text AS zone
+                 FROM generate_series(
+                     date_trunc('day', $1::timestamptz AT TIME ZONE $3::text),
+                     date_trunc('day', $2::timestamptz AT TIME ZONE $3::text) + interval '1 day',
+                     interval '1 day') d
+             )",
+        include_str!("../../../wamn-mrp/src/extract/day_starts.sql"),
+        "SELECT day, greatest($1, start_at),
+                    least($2, lead(start_at, 1, $2) OVER (ORDER BY day))
+             FROM day_starts ORDER BY day"
+    ))
     .bind(clock.snapshot_at)
     .bind(end)
     .bind(timezone)
