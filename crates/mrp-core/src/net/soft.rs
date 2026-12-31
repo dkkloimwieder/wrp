@@ -37,6 +37,20 @@ pub(super) struct Routes<'a> {
 type ScheduledLot = (Lot, Schedule);
 type ScheduledLots = Vec<ScheduledLot>;
 
+// A rejected trial spends no lots. Keep its error in case no source fits.
+fn candidate(
+    sizes: Result<Vec<Lot>, PlanError>,
+    rejected: &mut Option<PlanError>,
+) -> Result<Option<Vec<Lot>>, PlanError> {
+    match sizes {
+        Err(e) if e.is_lot_limit_exceeded() => {
+            rejected.get_or_insert(e);
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
 // The full need is covered only when the last split is available.
 fn latest_available(lots: &[ScheduledLot]) -> Result<NaiveDate, PlanError> {
     lots.iter()
@@ -124,15 +138,19 @@ impl Routes<'_> {
         let schedule = |route: &Replenishment<'_>, sizes| {
             route.schedule_lots(trigger.trigger_type, day, sizes)
         };
+        let mut rejected = None;
         let mut candidates = Vec::with_capacity(sources.len());
         for &source in &sources {
             let route = &self.by_id[&source.id];
             let sizes = match trigger.target {
-                ReorderTarget::Starts(batch) => route.bounds.batch(batch)?,
+                ReorderTarget::Starts(batch) => route.bounds.batch(batch),
                 ReorderTarget::Good(units) if trigger.trigger_type == TriggerType::RopTrigger => {
-                    route.bounds.lots_for(units)?
+                    route.bounds.lots_for(units)
                 }
-                ReorderTarget::Good(units) => route.split_target(units, trigger.period.len())?,
+                ReorderTarget::Good(units) => route.split_target(units, trigger.period.len()),
+            };
+            let Some(sizes) = candidate(sizes, &mut rejected)? else {
+                continue;
             };
             let lots = schedule(route, sizes)?;
             let available = latest_available(&lots)?;
@@ -141,7 +159,11 @@ impl Routes<'_> {
         let (source, (lots, _, _)) = choose(candidates, |(lots, available, ty)| {
             Some(self.timing(trigger, lots, *available, *ty))
         })
-        .ok_or_else(|| error::missing_route(self.node.clone(), day.schedule, Box::new([])))?;
+        .ok_or_else(|| {
+            rejected.unwrap_or_else(|| {
+                error::missing_route(self.node.clone(), day.schedule, Box::new([]))
+            })
+        })?;
         Ok((source, lots))
     }
 
@@ -160,6 +182,7 @@ impl Routes<'_> {
         // need is common to every trial. Reserve the winner in plan_lots.
         self.check_split(rows, sources, ReorderTarget::Good(peaks[0].units))?;
         let kind = trigger.trigger_type;
+        let mut rejected = None;
         let mut candidates = Vec::new();
         for &source in sources {
             let count = peaks
@@ -170,7 +193,10 @@ impl Routes<'_> {
                 .count();
             let target = peaks[count - 1].units;
             let route = &self.by_id[&source.id];
-            let lots = route.schedule_lots(kind, day, route.split_target(target, count)?)?;
+            let Some(sizes) = candidate(route.split_target(target, count), &mut rejected)? else {
+                continue;
+            };
+            let lots = route.schedule_lots(kind, day, sizes)?;
             let available = latest_available(&lots)?;
             candidates.push((source, (lots, available, source.source_type, count)));
         }
@@ -178,7 +204,11 @@ impl Routes<'_> {
             choose(candidates, |(lots, available, ty, _)| {
                 Some(self.timing(trigger, lots, *available, *ty))
             })
-            .ok_or_else(|| error::missing_route(self.node.clone(), day.schedule, Box::new([])))?;
+            .ok_or_else(|| {
+                rejected.unwrap_or_else(|| {
+                    error::missing_route(self.node.clone(), day.schedule, Box::new([]))
+                })
+            })?;
         if available <= trigger.day {
             return Ok((source, lots));
         }
