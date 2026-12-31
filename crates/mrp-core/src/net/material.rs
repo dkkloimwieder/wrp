@@ -222,9 +222,9 @@ pub(super) fn run(
             let lots = input.run(
                 plan,
                 |plan, first, t| routes.group_window(node, first, t, &plan.rows),
-                |plan, peaks, t| {
+                |plan, peaks, t, first| {
                     let i = plan.result.planned_orders.len();
-                    routes.group_lots(plan, pool, node, peaks, t)?;
+                    routes.group_lots(plan, pool, node, peaks, t, first)?;
                     Ok(plan.result.planned_orders[i..]
                         .iter()
                         .map(|o| o.quantity)
