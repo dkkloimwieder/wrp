@@ -26,11 +26,21 @@
 ), days AS (
     -- Keep the latest seconds first. Open work from earlier days belongs to today.
     SELECT slot, greatest(d::date, ($2::timestamptz AT TIME ZONE $1)::date) AS day,
-           sum(extract(epoch FROM least(upper(span),(d+interval '1 day') AT TIME ZONE $1)
-                                 - greatest(lower(span),d AT TIME ZONE $1)))::bigint AS seconds
+           sum(extract(epoch FROM end_at - start_at))::bigint AS seconds
     FROM spans CROSS JOIN LATERAL generate_series(
         (lower(span) AT TIME ZONE $1)::date::timestamp,
-        (upper(span) AT TIME ZONE $1)::date::timestamp,interval '1 day') d
+        (upper(span) AT TIME ZONE $1)::date::timestamp, interval '1 day') WITH ORDINALITY AS dates(d, n)
+    -- Only convert midnights inside a booking. Use the first one as in capacity_days.sql.
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN n = 1 THEN lower(span) ELSE
+                   least(d AT TIME ZONE $1,
+                         ((d - interval '1 microsecond') AT TIME ZONE $1)
+                             + interval '1 microsecond') END AS start_at,
+               CASE WHEN d::date = (upper(span) AT TIME ZONE $1)::date THEN upper(span) ELSE
+                   least((d + interval '1 day') AT TIME ZONE $1,
+                         ((d + interval '1 day' - interval '1 microsecond') AT TIME ZONE $1)
+                             + interval '1 microsecond') END AS end_at
+    ) bounds
     GROUP BY slot, day
 ), loads AS (
     -- Keep later days first. Today takes the rest, including work that

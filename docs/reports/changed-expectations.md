@@ -148,3 +148,4 @@ These changes supersede the earlier sales results above.
 | `an_error_of_a_plan_names_the_item` | Split limit 10000 | Daily limit 100000 | Name the item when the daily count fails. |
 | `a_load_that_no_quantity_reaches_is_a_fault` | 10,000 lots of 0.001 | 100,000 lots of 0.0001 | The maximum stays at ten pumps per day. |
 | `more_lots_than_mrp_allows_are_refused` | 9,975 frame lots fit and 10,500 fail | 99,750 fit and 105,000 fail | The generator uses the same daily limit as MRP. |
+| `a_run_can_start_in_each_pass_of_a_repeated_midnight_hour` | 5,400 seconds on October 24 | 1,800 seconds | The first midnight starts October 25. Both passes of 00:00 belong to that day. |

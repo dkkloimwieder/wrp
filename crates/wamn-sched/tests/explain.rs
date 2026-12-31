@@ -653,7 +653,7 @@ async fn a_run_can_start_in_each_pass_of_a_repeated_midnight_hour(pool: PgPool) 
     wamn_mrp::set_planning_timezone(&pool, "Atlantic/Azores").await?;
     work(&f, "job", 2, 300).await?;
     for (start, first_day, load) in [
-        ("2026-10-24T23:30:00Z", "2026-10-24", 5400),
+        ("2026-10-24T23:30:00Z", "2026-10-24", 1800),
         ("2026-10-25T00:30:00Z", "2026-10-25", 7200),
         ("2026-10-25T01:30:00Z", "2026-10-25", 7200),
     ] {
@@ -676,8 +676,8 @@ async fn a_run_can_start_in_each_pass_of_a_repeated_midnight_hour(pool: PgPool) 
             .bind(id)
             .fetch_one(&pool)
             .await?;
-            // The job starts at once. October 24 ends at the second midnight, so 90 minutes
-            // are left.
+            // At 23:30 only 30 minutes remain before the first midnight.
+            // Both passes of 00:30 leave the full two hours on October 25.
             assert_eq!((bucket_start, load_s), (start, load), "{start}");
             if capacity_mode == CapacityMode::Finite {
                 let (day, run_s): (NaiveDate, i64) = sqlx::query_as(
