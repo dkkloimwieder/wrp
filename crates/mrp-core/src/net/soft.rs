@@ -665,6 +665,12 @@ impl<'a> Routes<'a> {
                 schedule,
             )?);
         }
+        if self.snapshot.capacity.is_none() {
+            // A source gap or a shared POQ date can move release ahead of the need.
+            order.mrp_start_date = order
+                .mrp_start_date
+                .map(|start| start.min(order.required_release_date));
+        }
         Ok(())
     }
 

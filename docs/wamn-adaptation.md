@@ -365,8 +365,9 @@ The planner cannot recover rows that the caller omits.
   Use route calendars and lead times without the hours of other work.
   Send `reschedule_in` only for a late arrival, even inside the tolerance.
   Stock comes first. Real orders and new lots follow in `mrp_due_date` order. Real orders win ties.
+  With capacity off, the MRP start cannot fall after the required release date.
   The MRP dates stay fixed when a job moves. Its finish sets the receipt date.
-  With `combine_start` set to `fixed` (default), windows start at multiples of the window length from Monday 1970-01-05.
+  With `combine_start` set to `fixed` (default), L4L windows start at multiples of the window length from Monday 1970-01-05.
   With `first_need`, each window starts at the first uncovered need.
 - Overdue receipts. Every open order past its receipt date counts on Day 0. MRP waits for an order that never comes, so somebody must cancel it.
 - Firm planned orders. Copy `mrp_firm_planned_order.item_source_id` to `SupplyOccurrence.item_source_id`.
@@ -377,7 +378,7 @@ The planner cannot recover rows that the caller omits.
   without a lot or with no expiry. Put each expiring lot in `OpeningStock.expiring` by lot ID.
   Give it a positive `free_qty` in base units and the same `last_usable_date` across all pools and sites.
   Version 2 snapshots can omit the map when empty. Receipts and planned orders never expire.
-- POQ. Use `period_order_days` for the window and `combine_start` for its start.
+- POQ. Start the period at the first uncovered need. Use `period_order_days` for its length.
   Size the lots for the largest shortage in the window. Keep refills separate.
 - Receipts. Set `SupplyOccurrence.received_qty` in base units. Count each purchase receipt once.
   Give each release its named receipts and its share of unnamed receipts. Leave the rest on the line.

@@ -694,3 +694,61 @@ fn reserved_purchase_after_the_horizon_uses_its_own_vendor_calendar() -> Result<
     assert_eq!(result.actions[0].suggested_date, Some(day(4)));
     Ok(())
 }
+
+fn check_gear_parts(split: bool) -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let gear = b.item("gear");
+    let bolt = b.item("bolt");
+    let bom = b.bom(&gear);
+    b.component(&bom, &bolt, 1);
+    b.make(&gear, &bom, 2);
+    if split {
+        b.sale(&gear, 10, 10);
+        b.sale(&gear, 10, 14);
+    } else {
+        b.make(&gear, &bom, 2);
+        b.sale(&gear, 10, 12);
+    }
+    b.buy(&bolt, 3);
+    let mut s = b.build();
+    let (start, count, units) = if split {
+        s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+        s.policies[0].period_order_days = Some(7);
+        s.sources[0].max_order_qty = Some(10.into());
+        (8, 2, 20)
+    } else {
+        s.sources[0].expiration_date = Some(day(8));
+        s.sources[1].effective_date = Some(day(20));
+        (6, 1, 10)
+    };
+    let result = plan(&s)?;
+    let orders = |node: &PoolNodeKey| {
+        result
+            .planned_orders_for_node(node)
+            .map(|o| (o.quantity, o.release_date, o.available_date))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        orders(&gear),
+        vec![(10.into(), day(start), day(start + 2)); count]
+    );
+    assert_eq!(orders(&bolt), [(units.into(), day(start - 3), day(start))]);
+    assert!(result.peggings.iter().all(|p| !p.late));
+    assert_eq!(
+        result
+            .actions_by_type(mrp_core::ActionType::LateComponent)
+            .count(),
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn gear_parts_for_split_poq() -> Result<(), PlanError> {
+    check_gear_parts(true)
+}
+
+#[test]
+fn gear_parts_for_source_gap() -> Result<(), PlanError> {
+    check_gear_parts(false)
+}

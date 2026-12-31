@@ -1678,12 +1678,13 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   Zero means on time. Empty (default) counts all orders from day one. To clear it, send null or run `wamn-mrp set-open-order-tolerance-days` without days.
   Send `reschedule_in` only for a late arrival, even inside the tolerance.
   Stock comes first. Real orders and new lots follow in `mrp_due_date` order. Real orders win ties.
+  With capacity off, the MRP start cannot fall after the required release date.
   The MRP dates stay fixed when a job moves. Its finish sets the receipt date.
-  With `combine_start` set to `fixed` (default), windows start at multiples of the window length from Monday 1970-01-05.
+  With `combine_start` set to `fixed` (default), L4L windows start at multiples of the window length from Monday 1970-01-05.
   With `first_need`, each window starts at the first uncovered need.
 - Purchases. The vendor calendar controls lead time (time from release to receipt). If the vendor lacks a calendar, the destination site supplies one.
 - Make lead time. For each lot, add setup time and run time for its quantity across all active BOM operations. Use each work center's weekly shift hours per plant working day. Count overlaps once. Round the total up to whole working days. If the revision has no active operations or any rate is missing, use `lead_time_days`.
-- Production. Each new order creates component demand at its attainable start on the plant calendar. Isolated components retain the parent pool. Other components use the common pool.
+- Production. MRP nets parts at the MRP start and checks delivery against the scheduled release. Isolated components retain the parent pool. Other components use the common pool.
 - Existing jobs. The engine reads remaining good output and open operation inputs, including manual lines. It never rebuilds those inputs from the current BOM.
 - Future jobs. From demand inside the calculation horizon, extraction follows matched hard allocations through every work order and transfer awaiting dispatch. It keeps the outstanding inputs and their reservations at each level.
   With capacity on, extraction also keeps open work orders and transfers awaiting dispatch beyond the horizon, including firm planned production and transfer orders.
@@ -1744,7 +1745,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   An undated line counts fulfilled units on Day 0 only if the header and line are open and no release exists.
 - Forecast boundaries. Older buckets and sales beyond the calculation cutoff can affect matching. Extraction withholds reserved supply for those later sales, and the planner creates no requirements for them.
 - Fixed order quantity (FOQ). The engine repeats the legal split of one fixed quantity until supply covers the shortage. The fixed quantity counts units started, so a yield of 80 turns a batch of 10 into 8 good units. Later demand can use the surplus.
-- Period order quantity (POQ). The window uses `period_order_days` and `combine_start`.
+- Period order quantity (POQ). The period starts at the first uncovered need and lasts `period_order_days` days.
   Order for the largest shortage in the window that shares a source. Count each receipt once and keep the limit on total units.
 - Reorder point (ROP). This threshold triggers one common pool decision after hard allocations and before free supply assignment. Inventory position equals free stock plus dependable open supply minus remaining demand due through Day 0.
   Free stock includes all lot lines usable on Day 0. Source selection starts on Day 0.
