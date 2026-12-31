@@ -152,7 +152,7 @@ async fn a_plan_that_mrp_refuses_in_the_extra_days_does_not_fail_a_changed_case(
 ) -> TestResult {
     let f = Factory::new(&pool, "UTC").await?;
     f.demand().await?;
-    // MRP splits a need into at most 10,000 lots. The plan of day 23 is the first one
+    // MRP allows 100,000 lots per item, site and day. The plan of day 23 is the first one
     // that knows this sale.
     sqlx::query(
         "UPDATE item_source SET min_order_qty = 0, max_order_qty = 1, order_multiple = NULL
@@ -162,7 +162,7 @@ async fn a_plan_that_mrp_refuses_in_the_extra_days_does_not_fail_a_changed_case(
     .execute(&pool)
     .await?;
     let order = f.west.sales_order("bolts").await?;
-    f.west.sales_line(order, 1, f.bolt, 1_000, 0, 25).await?;
+    f.west.sales_line(order, 1, f.bolt, 10_000, 0, 25).await?;
     let known = Condition {
         supplier_lead_time_days: Some(Change::Set(30)),
         sales_known_days: Some(Change::Set(2)),

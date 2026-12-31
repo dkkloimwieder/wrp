@@ -19,8 +19,6 @@ use super::factory::Factory;
 
 const SECONDS_PER_HOUR: Decimal = Decimal::from_parts(3600, 0, 0, false, 0);
 const DAYS_PER_WEEK: u32 = 7;
-/// MRP refuses a need with more orders of the largest size.
-const MAX_LOTS: Decimal = Decimal::from_parts(10_000, 0, 0, false, 0);
 
 fn in_range(value: Option<Decimal>) -> Result<Decimal, DemandFault> {
     value.ok_or(DemandFault::OutOfRange)
@@ -225,6 +223,7 @@ fn each_step(
     factory: &Factory,
     needs: &[Need],
     periods: &[Decimal],
+    estimate: bool,
     mut add: impl FnMut(usize, usize, Hours) -> Result<(), DemandFault>,
 ) -> Result<(), HoursFault> {
     for (position, good) in factory.goods.iter().enumerate() {
@@ -234,8 +233,8 @@ fn each_step(
             continue;
         }
         let started = factory.paths.started(position, units).map_err(too_large)?;
-        if let Some(largest) = good.largest {
-            let most = largest.checked_mul(MAX_LOTS);
+        if estimate && let Some(largest) = good.largest {
+            let most = largest.checked_mul(Decimal::from(mrp_core::lot_sizing::MAX_LOTS_PER_DAY));
             let most =
                 most.and_then(|units| units.checked_mul(periods[position].max(Decimal::ONE)));
             if most.is_some_and(|most| started > most) {
@@ -272,7 +271,7 @@ pub(super) fn hours(
     periods: &[Decimal],
 ) -> Result<Vec<Hours>, HoursFault> {
     let mut centers = vec![Hours::default(); factory.centers.len()];
-    each_step(factory, needs, periods, |_, center, hours| {
+    each_step(factory, needs, periods, true, |_, center, hours| {
         add_to(&mut centers[center], hours)
     })?;
     Ok(centers)
@@ -350,6 +349,55 @@ pub struct CenterLoad {
     pub top_2_weeks_pct: Option<Decimal>,
 }
 
+// A total that fits on one day also fits on every individual day.
+// Only expand daily component needs if a total can exceed the limit.
+fn check_days(factory: &Factory, total: &[Need], lines: &[LoadLine]) -> Result<(), DemandFault> {
+    let excess = |needs: &[Need]| -> Result<Option<usize>, DemandFault> {
+        for (position, good) in factory.goods.iter().enumerate() {
+            let Some(largest) = good.largest else {
+                continue;
+            };
+            let need = &needs[position];
+            let units = in_range(need.common.checked_add(need.other))?;
+            let started = factory.paths.started(position, units).map_err(too_large)?;
+            if largest
+                .checked_mul(Decimal::from(mrp_core::lot_sizing::MAX_LOTS_PER_DAY))
+                .is_some_and(|limit| started > limit)
+            {
+                return Ok(Some(position));
+            }
+        }
+        Ok(None)
+    };
+    if excess(total)?.is_none() {
+        return Ok(());
+    }
+    let mut days = BTreeMap::<_, Vec<_>>::new();
+    for line in lines {
+        if let Some(position) = factory.paths.position(&line.node) {
+            days.entry(line.day)
+                .or_default()
+                .push((position, line.quantity));
+        }
+    }
+    let mut needs = vec![Need::default(); total.len()];
+    for rows in days.values() {
+        needs.fill(Need::default());
+        for &(position, quantity) in rows {
+            needs[position]
+                .add(quantity, Decimal::ZERO)
+                .map_err(too_large)?;
+        }
+        factory.paths.pass_on(&mut needs).map_err(too_large)?;
+        if let Some(position) = excess(&needs)? {
+            return Err(DemandFault::LargeQuantity {
+                item: factory.goods[position].item.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Calculates the load that sales lines give each work center, the highest load first.
 ///
 /// Give the lines of all `days` in any order. The weeks begin with the first day, and an
@@ -362,7 +410,7 @@ pub struct CenterLoad {
 ///
 /// # Errors
 ///
-/// Returns [DemandFault::LargeQuantity] for an item that needs more lots than MRP allows, and
+/// Returns [DemandFault::LargeQuantity] for an item that exceeds the lot limit on one day, and
 /// [DemandFault::OutOfRange].
 ///
 /// # Panics
@@ -392,12 +440,19 @@ pub fn of_lines(
     }
     let periods = dated_periods(factory, &dates, days);
     paths.pass_on(&mut total).map_err(too_large)?;
+    check_days(factory, &total, lines)?;
     let mut centers = vec![Hours::default(); factory.centers.len()];
     let mut steps = vec![Vec::new(); total.len()];
-    let split = each_step(factory, &total, &periods, |position, center, hours| {
-        steps[position].push((center, hours.total()?));
-        add_to(&mut centers[center], hours)
-    });
+    let split = each_step(
+        factory,
+        &total,
+        &periods,
+        false,
+        |position, center, hours| {
+            steps[position].push((center, hours.total()?));
+            add_to(&mut centers[center], hours)
+        },
+    );
     split.map_err(|fault| match fault {
         HoursFault::TooManyLots(position) => DemandFault::LargeQuantity {
             item: factory.goods[position].item.clone(),

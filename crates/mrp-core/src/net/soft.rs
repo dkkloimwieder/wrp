@@ -37,6 +37,20 @@ pub(super) struct Routes<'a> {
 type ScheduledLot = (Lot, Schedule);
 type ScheduledLots = Vec<ScheduledLot>;
 
+// A rejected trial spends no lots. Keep its error in case no source fits.
+fn candidate(
+    sizes: Result<Vec<Lot>, PlanError>,
+    rejected: &mut Option<PlanError>,
+) -> Result<Option<Vec<Lot>>, PlanError> {
+    match sizes {
+        Err(e) if e.is_lot_limit_exceeded() => {
+            rejected.get_or_insert(e);
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
 // The full need is covered only when the last split is available.
 fn latest_available(lots: &[ScheduledLot]) -> Result<NaiveDate, PlanError> {
     lots.iter()
@@ -117,22 +131,26 @@ impl Routes<'_> {
         if let Some(last) = trigger.last_choice {
             sources.retain(|source| source.valid_on(last));
         }
-        if trigger.period.len() > 1 {
+        if trigger.period.len() > 1 && trigger.last_choice.is_none() {
             return self.period_lots(trigger, rows, day, &sources);
         }
         self.check_split(rows, &sources, trigger.target)?;
         let schedule = |route: &Replenishment<'_>, sizes| {
             route.schedule_lots(trigger.trigger_type, day, sizes)
         };
+        let mut rejected = None;
         let mut candidates = Vec::with_capacity(sources.len());
         for &source in &sources {
             let route = &self.by_id[&source.id];
             let sizes = match trigger.target {
-                ReorderTarget::Starts(batch) => route.bounds.batch(batch)?,
+                ReorderTarget::Starts(batch) => route.bounds.batch(batch),
                 ReorderTarget::Good(units) if trigger.trigger_type == TriggerType::RopTrigger => {
-                    route.bounds.lots_for(units)?
+                    route.bounds.lots_for(units)
                 }
-                ReorderTarget::Good(units) => route.split_target(units)?,
+                ReorderTarget::Good(units) => route.split_target(units, trigger.period.len()),
+            };
+            let Some(sizes) = candidate(sizes, &mut rejected)? else {
+                continue;
             };
             let lots = schedule(route, sizes)?;
             let available = latest_available(&lots)?;
@@ -141,7 +159,11 @@ impl Routes<'_> {
         let (source, (lots, _, _)) = choose(candidates, |(lots, available, ty)| {
             Some(self.timing(trigger, lots, *available, *ty))
         })
-        .ok_or_else(|| error::missing_route(self.node.clone(), day.schedule, Box::new([])))?;
+        .ok_or_else(|| {
+            rejected.unwrap_or_else(|| {
+                error::missing_route(self.node.clone(), day.schedule, Box::new([]))
+            })
+        })?;
         Ok((source, lots))
     }
 
@@ -160,6 +182,7 @@ impl Routes<'_> {
         // need is common to every trial. Reserve the winner in plan_lots.
         self.check_split(rows, sources, ReorderTarget::Good(peaks[0].units))?;
         let kind = trigger.trigger_type;
+        let mut rejected = None;
         let mut candidates = Vec::new();
         for &source in sources {
             let count = peaks
@@ -170,7 +193,10 @@ impl Routes<'_> {
                 .count();
             let target = peaks[count - 1].units;
             let route = &self.by_id[&source.id];
-            let lots = route.schedule_lots(kind, day, route.split_target(target)?)?;
+            let Some(sizes) = candidate(route.split_target(target, count), &mut rejected)? else {
+                continue;
+            };
+            let lots = route.schedule_lots(kind, day, sizes)?;
             let available = latest_available(&lots)?;
             candidates.push((source, (lots, available, source.source_type, count)));
         }
@@ -178,7 +204,11 @@ impl Routes<'_> {
             choose(candidates, |(lots, available, ty, _)| {
                 Some(self.timing(trigger, lots, *available, *ty))
             })
-            .ok_or_else(|| error::missing_route(self.node.clone(), day.schedule, Box::new([])))?;
+            .ok_or_else(|| {
+                rejected.unwrap_or_else(|| {
+                    error::missing_route(self.node.clone(), day.schedule, Box::new([]))
+                })
+            })?;
         if available <= trigger.day {
             return Ok((source, lots));
         }
@@ -195,9 +225,11 @@ impl Routes<'_> {
                 self.attainable_day(kind, date, qty::checked_sub(total, peaks[i - 1].units)?)?;
             if available > deadline {
                 let route = &self.by_id[&source.id];
-                lots = route.schedule_lots(kind, day, route.split_target(peaks[i - 1].units)?)?;
+                lots =
+                    route.schedule_lots(kind, day, route.split_target(peaks[i - 1].units, i)?)?;
                 if latest_available(&lots)? > cutoff {
-                    lots = route.schedule_lots(kind, day, route.split_target(peaks[0].units)?)?;
+                    lots =
+                        route.schedule_lots(kind, day, route.split_target(peaks[0].units, 1)?)?;
                 }
                 break;
             }
@@ -491,19 +523,18 @@ impl Routes<'_> {
 }
 
 impl Replenishment<'_> {
-    // No lot of a split waits for another one when only the first date matters, so one
-    // maximum lot is enough.
+    // The largest actual lot sets the date when no lot waits for another.
     fn trial(&self, good: Decimal) -> Result<Vec<Lot>, PlanError> {
         match self.policy.lot_sizing_rule {
             LotSizingRule::L4l | LotSizingRule::Poq => self.bounds.one_lot_for(good),
-            _ => self.split_target(good),
+            _ => self.split_target(good, 1),
         }
     }
 
     // Apply the source's lot limits after choosing the good units for a cutoff or order.
-    fn split_target(&self, good: Decimal) -> Result<Vec<Lot>, PlanError> {
+    fn split_target(&self, good: Decimal, days: usize) -> Result<Vec<Lot>, PlanError> {
         match self.policy.lot_sizing_rule {
-            LotSizingRule::L4l | LotSizingRule::Poq => self.bounds.lots_for(good),
+            LotSizingRule::L4l | LotSizingRule::Poq => self.bounds.for_days(days).lots_for(good),
             LotSizingRule::Foq => {
                 let Some(fixed) = self.policy.fixed_order_qty else {
                     return Err(error::internal_invariant(
@@ -532,24 +563,21 @@ impl Routes<'_> {
         pool: &mut PoolState<'_>,
         node: &PoolNodeKey,
         peaks: &[Peak],
-        members: usize,
         trigger_type: TriggerType,
     ) -> Result<(), PlanError> {
         let day = peaks[0].date;
-        let Peak {
-            date: last, units, ..
-        } = peaks[peaks.len() - 1];
         let poq = self.policy.lot_sizing_rule == LotSizingRule::Poq;
-        let (choice, _) = sources_for(self.sources, last, self.snapshot);
-        let mut place = |quantity, period| {
+        let mut place = |group: &[Peak]| {
+            let last = group[group.len() - 1];
+            let (choice, _) = sources_for(self.sources, last.date, self.snapshot);
             self.plan_lots(
                 Trigger {
                     node,
                     trigger_type,
                     day,
-                    target: ReorderTarget::Good(quantity),
+                    target: ReorderTarget::Good(last.units),
                     last_choice: (!poq).then_some(choice),
-                    period,
+                    period: group,
                 },
                 pool,
                 &mut plan.rows,
@@ -557,35 +585,12 @@ impl Routes<'_> {
                 &mut plan.places,
             )
         };
-        let result = place(units, if poq { peaks } else { &[] });
-        // A single need still has the split limit. A daily sum can span
-        // several splits, each bounded by the maximum output of its source.
-        if members < 2 || !result.as_ref().is_err_and(PlanError::is_lot_limit_exceeded) {
-            return result;
+        // A group can span several due dates. If the trial is too large,
+        // size the first day alone and leave later days to the daily balance.
+        match place(peaks) {
+            Err(e) if peaks.len() > 1 && e.is_lot_limit_exceeded() => place(&peaks[..1]),
+            result => result,
         }
-        let (_, sources) = self.for_schedule(day);
-        let mut limit = units;
-        for source in sources {
-            let route = &self.by_id[&source.id];
-            let Some(max) = route.bounds.upper() else {
-                return result;
-            };
-            let good = route.bounds.one_lot_for(max)?[0].good;
-            limit = limit.min(qty::checked_mul(
-                good,
-                Decimal::from(lot_sizing::MAX_LOTS_PER_SPLIT),
-            )?);
-        }
-        if limit.is_zero() || units > qty::checked_mul(limit, Decimal::from(members))? {
-            return result;
-        }
-        let mut left = units;
-        while left > Decimal::ZERO {
-            let batch = left.min(limit);
-            place(batch, &[])?;
-            left = qty::checked_sub(left, batch)?;
-        }
-        Ok(())
     }
 
     pub(super) fn date_lot(
@@ -647,6 +652,7 @@ impl Routes<'_> {
             SourceType::Make => OrderType::Work,
             SourceType::Transfer => OrderType::Transfer,
         };
+        pool.defer_queue_sort = true;
         for (split_index, (size, mut schedule)) in (1..).zip(lots) {
             // With capacity, the hours by date move the purchase after all items are netted.
             if self.snapshot.capacity.is_none() {

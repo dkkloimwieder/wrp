@@ -121,3 +121,30 @@ These changes supersede the earlier sales results above.
 | `discovery_selection_and_faults` | 68 extended measures | 69 extended measures | Add plan changes. |
 | `an_impossible_distribution_names_the_reason` | `unsupported_count` on metric | `not_recorded` on count_by | A supply distribution by trial needs the new rows. The fixture has only pooled costs. The vendor count on late lines still checks unsupported counts. |
 | `the_cost_of_an_item_has_only_a_mean` | Two `unsupported_dimension` faults for trial and week | `not_recorded` for the old run | Trial and week need daily supplies. Vendor and customer remain unsupported. The statistic fault stays. |
+
+## Daily lots (wrp-btb.16)
+
+| Test | Before | After | Rule |
+| --- | --- | --- | --- |
+| `fixed_lots_share_one_split_limit` | 60,000 units fit and 60,001 fail | 600,000 fit and 600,001 fail | Count all fixed batches against 100,000 lots. |
+| `split_total_checks_the_limit_and_uncapped_rounding` | 10,000 fit and 10,001 fail | 100,000 fit and 100,001 fail | Check the daily limit before allocation. |
+| `split_accepts_ten_thousand_lots_and_rejects_larger_counts` (now `split_accepts_one_hundred_thousand_lots_and_rejects_larger_counts`) | 10,000 fit and 10,001 fail | 100,000 fit and 100,001 fail | Each lot covers one millionth of a unit. |
+| `whole_items_respect_the_split_limit` | 90,000 good units fit | 900,000 fit | Each of 100,000 lots yields nine whole units. |
+| `row_05_split_feasible_lots_and_reject_impossible_bounds` | 10,001 bearings | 100,001 bearings | Invalid bounds still fail before the daily lot count. |
+| `row_14_plan_limit_takes_precedence_when_both_limits_are_exceeded` | 10,001 or 10,002 lots | 100,001 or 100,002 lots | The run limit still takes precedence. |
+| `row_178_the_next_need_starts_a_new_split_at_the_limit` (now `row_178_one_day_keeps_one_split_across_needs`) | Last index 1 | Last index 10,001 | The daily count continues across needs. |
+| `row_186_split_limit_names_the_component` | 6,000 gears per pump | 60,000 | Two pumps exceed 100,000 lots. |
+| `fixed_batch_must_fit_one_split_on_policy_and_source_edits` | 10,000 fit and 10,001 fail | 100,000 fit and 100,001 fail | A fixed batch must fit the daily limit. |
+| `minimum_reorder_must_fit_the_split_limit` | Maximum stock 10,001 | 100,001 | Reorder point 1 fits and 0 fails. |
+| `expired_source_does_not_limit_the_current_fixed_batch` | 10,001 | 100,001 | An expired source cannot block a fixed batch above the daily limit of that source. |
+| `a_plan_that_mrp_refuses_only_in_the_extra_days_does_not_fail_the_changed_case` | Sale 2,000 and warning 10000 | Sale 20,000 and warning 100000 | Only the larger condition exceeds the daily limit. |
+| `a_changed_case_that_mrp_refuses_in_an_extra_day_keeps_its_counted_days` | 20,000 nuts | 200,000 | Only batches of one exceed the daily limit. |
+| `an_error_of_a_change_names_the_setting_and_the_item` | Maximum 0.005 and limit 10000 | Maximum 0.0005 and limit 100000 | The reorder still exceeds the daily limit. |
+| `a_plan_that_mrp_refuses_in_the_extra_days_does_not_fail_a_changed_case` | 1,000 bolts | 10,000 | Only the larger condition exceeds the daily limit. |
+| `a_changed_case_keeps_its_counted_days_if_mrp_refuses_an_extra_day` | 30,000 wires | 300,000 | Only batches of one exceed the daily limit. |
+| `each_policy_of_vary_has_a_difference_to_the_first_one` | Forecast 100,000 | 1,000,000 | Lots of six exceed the daily limit. |
+| `a_policy_that_fails_later_keeps_the_results_of_the_first_one` | Forecast 100,000 | 1,000,000 | Lots of six exceed the daily limit. |
+| `second_condition_of_base_fails_after_first_commit` | Sale 100,000 | 1,000,000 | The visible sale exceeds the daily limit. |
+| `an_error_of_a_plan_names_the_item` | Split limit 10000 | Daily limit 100000 | Name the item when the daily count fails. |
+| `a_load_that_no_quantity_reaches_is_a_fault` | 10,000 lots of 0.001 | 100,000 lots of 0.0001 | The maximum stays at ten pumps per day. |
+| `more_lots_than_mrp_allows_are_refused` | 9,975 frame lots fit and 10,500 fail | 99,750 fit and 105,000 fail | The generator uses the same daily limit as MRP. |

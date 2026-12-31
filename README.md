@@ -1017,7 +1017,7 @@ Each source must remain distinct under the [import key](docs/openapi.json), incl
 
 The API checks the edited item and site and any routes affected by the new calculation horizon.
 It uses today's planning date and the default 180-day display horizon. You can repair independent routing errors one item at a time.
-For active sources in that horizon, the API checks lot precision and the 10,000-lot limit for a fixed batch or the smallest min/max reorder (maximum stock minus reorder point).
+For active sources in that horizon, the API checks lot precision and the 100,000-lot limit for a fixed batch or the smallest min/max reorder (maximum stock minus reorder point).
 It also checks affected operation times, required routes, component and origin policies, and sourcing cycles.
 If two cycles share an item, repairing one can expose the other and cause the edit to be rejected. Put the shared item on engineering hold while repairing the routes.
 Policy deletion checks the item and site across all dates and rejects new errors caused by a shorter horizon. HTTP 409 names a dependency such as an open order, firm order, forecast, stock, active BOM input or transfer origin.
@@ -2063,7 +2063,7 @@ The MRP document or an explicit user decision sets these rules.
 | 4 | Base units | Extraction converts quantities to the family base unit before aggregation. Allocations require compatible units and exact conversion, including both the transferred quantity and the remainder of a split reservation. | quantities, allocation |
 | 5 | Posting scope | `ops.rs` updates balances and reservations directly in one transaction per purchase receipt or build. At adoption, WAMN supplies the posting commands and inventory history. | quantities, allocation |
 | 6a | Lot order | When a source sets a maximum, each lot starts at its legal minimum. The planner fills earlier lots first, with or without an order multiple. | quantities |
-| 6b | Split size | If a split exceeds 10,000 lots, the planner returns an error. The limit includes all FOQ repetitions. | quantities |
+| 6b | Daily lot count | The planner allows 100,000 lots per item, site and MRP due date. Count all pools, safety stock refills and FOQ repetitions together. | quantities |
 | 6c | Combined needs | MRP groups L4L and POQ shortages for `combine_days` calendar days. The database defaults to 1. Old snapshots use 0. For values above 1, set `reschedule_out_dampener_days` to `combine_days - 1`. | quantities, dates, coverage |
 | 7 | Source interval | Both effective and expiration dates count. Sources can overlap. In a gap, use the last earlier day with a valid source in the calculation period. If none came earlier, use the first later day with a valid source. | quantities, dates, coverage |
 | 8 | Phantom rows | Each phantom keeps an intermediate requirement without pegs. Its children inherit demand and supply links, its leaves determine coverage and risk, and firming freezes only the leaves. | coverage, firm planned orders |
@@ -2098,7 +2098,7 @@ The MRP document or an explicit user decision sets these rules.
 | 36a | Run control | Successful simulations use `completed`, and all sites share one database timezone. Release statuses cannot mean both open and closed. | dates, coverage |
 | 37 | Snapshot firming | Under v2.3, firming uses the published snapshot without revalidating live demand. Cancellation after publication does not prevent a planner from firming the order, and the next run reflects the change. | firm planned orders |
 | 38a | Unsupported policies | During Phase 2 development, the engine had to reject active policies that required unavailable features. The error named the item, site and policy. | none |
-| 39a | Period lots | POQ starts with the peak cumulative deficit and counts each eligible receipt once. Check source lists before the choice. Check a later need's cutoff only if the lot arrives after its need date. Stop before the first need that fails this check. Check the shorter window and the trigger before the final choice. | quantities |
+| 39a | Period lots | POQ starts with the peak cumulative deficit and counts each eligible receipt once. Check source lists before the choice. Check a later need's cutoff only if the lot arrives after its need date. Stop before the first need that fails this check. Check the shorter window and the trigger before the final choice. Use the largest lot after reserving the minimum for each other lot to check the delivery date. | quantities |
 | 39b | Fixed lots | FOQ repeats the complete legal split until its actual cumulative quantity covers the shortage. If a target of ten yields two legal lots of six, one repetition covers eleven. | quantities |
 | 40 | Forecast window | A sale on `s` consumes `[s - back, s + fwd]` backward from `s`, then forward, nearest first in each direction. Section 5 rows 20 and 21 govern. | quantities, dates |
 | 41 | Residual forecast | Eligible positive residual forecasts in the common pool keep their original dates and ordinary late reporting. Matching history outside the demand window, zero residuals, project forecasts and fulfilled sales create no requirements. | quantities, dates |
@@ -2160,7 +2160,9 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
   demand to avoid repeating the planner's supply matching.
 - Overdue operations. Opening stock counts as on time for input coverage, and its peg stays undated. For job completion, the planner counts working days from the input need date to Day 0 as delay.
 - Scrap exhaustion. An order calls for 10 outputs and 11 gross input units. After the plant builds 5 outputs and consumes all 11 input units, the remaining 5 outputs show zero input demand. If the job needs more material, record it on the work order.
-- The lot splitter rejects more than 10,000 lots per split. If combining parent orders pushes one component over this limit, cap the parent source or set the parent window to zero.
+- The planner rejects more than 100,000 lots for one item at one site on one MRP due date. Dividing a need into several lines on that day does not raise the limit.
+  Each lot counts on the first date it covers, even when some of its units cover later dates. A source that loses the comparison uses no lots.
+  The generator checks dated demand for each day separately, including parts. It still uses grouping periods to estimate setup hours.
 - POQ refill sizing counts free stock on the check day. It misses the loss of unused units when a lot expires later in the window.
 - With combination off, a lot for a later need can arrive first. A make source can finish a small lot before a larger lot.
   A faster buy source can also become valid between two needs.

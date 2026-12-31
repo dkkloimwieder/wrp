@@ -479,12 +479,12 @@ async fn a_changed_case_keeps_its_counted_days_if_mrp_refuses_an_extra_day(
     changed.item_settings.fixed_order_qty = Some(ByGroup::All(Change::Set(1.into())));
     settings.policies.push(changed);
     settings.max_extra_days = 40;
-    // Only the plans of the extra days see this sale. It needs 30,000 lots of one wire.
+    // Only the plans of the extra days see this sale. It needs 300,000 lots of one wire.
     let data = start_data(&pool, &prepare(&pool, settings.clone()).await?).await?;
     let seen = data.cases[1].horizons[&day(14)];
     let need = i32::try_from((seen - day(0)).num_days())? + 5;
     let sale = f.east.sales_order("wires").await?;
-    f.east.sales_line(sale, 1, f.wire, 30_000, 0, need).await?;
+    f.east.sales_line(sale, 1, f.wire, 300_000, 0, need).await?;
 
     settings.max_extra_days = 0;
     let without = simulate(&pool, settings.clone()).await?;

@@ -29,7 +29,7 @@ enum ErrorType {
         "plan exceeds max_plan_rows = {0} planned orders plus requirements. Use a shorter horizon, less demand or a larger maximum order quantity to make the run smaller."
     )]
     PlanRowLimitExceeded(i64),
-    #[error("a single split would exceed the limit of {limit} lots")]
+    #[error("the daily limit of {limit} lots per item and site would be exceeded")]
     LotLimitExceeded {
         limit: usize,
         count: usize,
@@ -304,7 +304,7 @@ impl PlanError {
         matches!(self.error_type, ErrorType::PlanRowLimitExceeded(_))
     }
 
-    /// Whether a single shortage requires more lots than the splitter allows.
+    /// Whether the lot count exceeds the daily limit for one item at one site.
     pub fn is_lot_limit_exceeded(&self) -> bool {
         matches!(self.error_type, ErrorType::LotLimitExceeded { .. })
     }

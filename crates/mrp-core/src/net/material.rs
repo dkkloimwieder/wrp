@@ -148,7 +148,6 @@ fn daily(
             .map_or(r.need_date, |row| row.need_date);
         let units = input.uses.entry(used).or_default();
         *units = add(*units, q)?;
-        day.members += usize::from(!q.is_zero());
         if let Some(job) = pool.rework.inputs.get(&r.id) {
             let total = jobs.entry(job).or_insert(Decimal::ZERO);
             *total = add(*total, q)?;
@@ -222,9 +221,9 @@ pub(super) fn run(
             let start = plan.result.planned_orders.len();
             let lots = input.run(
                 |a, b| routes.common_source(a, b),
-                |peaks, members, t| {
+                |peaks, t| {
                     let i = plan.result.planned_orders.len();
-                    routes.group_lots(plan, pool, node, peaks, members, t)?;
+                    routes.group_lots(plan, pool, node, peaks, t)?;
                     Ok(plan.result.planned_orders[i..]
                         .iter()
                         .map(|o| o.quantity)
@@ -291,33 +290,107 @@ fn assign(
             k.clone(),
         )
     });
-    let mut first = 0;
+    // Each link holds the next live balance. The last slot is the head.
+    // Bypass exhausted balances even when an earlier one must stay for
+    // a different use date or a different rework job.
+    let head = available.len();
+    let mut next: Vec<_> = (1..=head).chain([0]).collect();
     for i in 0..plan.result.requirements.len() {
         let r = &plan.result.requirements[i];
         let (id, date) = (r.id, r.need_date);
         let mut need = pool.open_qty[&id];
-        for (key, left) in &mut available[first..] {
-            if need.is_zero() {
-                break;
-            }
-            if left.is_zero()
-                || expiry(&pool.supplies[key], plan.calc_horizon_date).is_some_and(|last| {
-                    last < pool.real_rows.get(&id).map_or(date, |row| row.need_date)
-                })
-                || pool.rework.circular(id, key)
+        let mut previous = head;
+        while !need.is_zero() && next[previous] != head {
+            let current = next[previous];
+            let (key, left) = &mut available[current];
+            #[cfg(test)]
+            costs::VISITS.with(|n| n.set(n.get() + 1));
+            if expiry(&pool.supplies[key], plan.calc_horizon_date).is_some_and(|last| {
+                last < pool.real_rows.get(&id).map_or(date, |row| row.need_date)
+            }) || pool.rework.circular(id, key)
             {
+                previous = current;
                 continue;
             }
             let take = need.min(*left);
             peg(plan, pool, id, key, take)?;
             *left = sub(*left, take)?;
             need = sub(need, take)?;
-        }
-        while first < available.len() && available[first].1.is_zero() {
-            first += 1;
+            if left.is_zero() {
+                next[previous] = next[current];
+            }
         }
     }
     pool.queue
         .retain(|k| !pool.supplies[k].remaining_qty.is_zero());
+    pool.finish_queue();
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) mod costs {
+    use crate::{
+        ExpiringStock, ExtKey, LotSizingRule, PlanError,
+        fixture::{SnapshotBuilder, day},
+        plan,
+    };
+    use rust_decimal::Decimal;
+    use std::cell::Cell;
+    thread_local! {
+        pub static MOVES: Cell<usize> = const { Cell::new(0) };
+        pub static VISITS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn alternating_arrivals_do_not_shift_the_queue_per_lot() -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("gear");
+        let bom = b.bom(&item);
+        b.make(&item, &bom, 1);
+        b.sale(&item, 1500, 0);
+        let mut s = b.build();
+        s.calc_horizon_date = day(30);
+        s.display_horizon_date = day(20);
+        s.policies[0].lot_sizing_rule = LotSizingRule::Foq;
+        s.policies[0].fixed_order_qty = Some(3.into());
+        let a = &mut s.sources[0];
+        a.min_order_qty = 1.into();
+        a.max_order_qty = Some(2.into());
+        a.lead_time_fixed_days = Some(Decimal::ZERO);
+        a.lead_time_per_unit_days = Some(Decimal::ONE);
+        // 500 batches of 3 make 500 pairs of 2 and 1 due and released D0, arriving D2 and D1.
+        MOVES.set(0);
+        let r = plan(&s)?;
+        assert_eq!(r.planned_orders.len(), 1000);
+        assert!(MOVES.get() <= 1000, "{} shifts", MOVES.get());
+        Ok(())
+    }
+
+    #[test]
+    fn expired_stock_does_not_force_rescans_of_spent_orders() -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("gear");
+        b.buy(&item, 1);
+        b.free_stock(&item, 0);
+        for _ in 0..1000 {
+            b.sale(&item, 1, 3);
+        }
+        let mut s = b.build();
+        s.calc_horizon_date = day(30);
+        s.display_horizon_date = day(20);
+        s.sources[0].max_order_qty = Some(1.into());
+        s.opening_stock[0].expiring.insert(
+            ExtKey("A".into()),
+            ExpiringStock {
+                free_qty: Decimal::ONE,
+                last_usable_date: day(0),
+            },
+        );
+        // Each D3 sale takes one new purchase released D2. The expired unit cannot help.
+        VISITS.set(0);
+        let r = plan(&s)?;
+        assert_eq!(r.peggings.len(), 1000);
+        assert!(VISITS.get() <= 2000, "{} visits", VISITS.get());
+        Ok(())
+    }
 }

@@ -15,8 +15,8 @@ use crate::qty::{
 };
 use crate::{ItemSource, PlanError, error};
 
-/// Bounds the memory used by the output of one split.
-pub(crate) const MAX_LOTS_PER_SPLIT: usize = 10_000;
+/// Maximum number of lots due for one item at one site on one day across all pools.
+pub const MAX_LOTS_PER_DAY: usize = 100_000;
 
 /// Units to start, a separate type from good units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -76,6 +76,7 @@ pub struct LotBounds {
     whole_units: bool,
     // Only for an item with whole units and a yield below 100. All others split the starts.
     whole_good: Option<WholeGood>,
+    due_days: usize,
 }
 
 /// Whole good units of the smallest and of the largest order of a source.
@@ -181,6 +182,7 @@ pub fn validate(source: &ItemSource) -> Result<LotBounds, PlanError> {
         yield_pct: source.yield_pct,
         whole_units: source.whole_units,
         whole_good,
+        due_days: 1,
     })
 }
 
@@ -227,6 +229,22 @@ pub(crate) fn validate_constraints(source: &ItemSource) -> Result<(), PlanError>
 }
 
 impl LotBounds {
+    // Bound the allocation for a trial before assigning its lots to dates.
+    // The exact count across all pools is checked after dating the orders.
+    pub(crate) fn for_days(self, days: usize) -> Self {
+        Self {
+            due_days: days.max(1),
+            ..self
+        }
+    }
+
+    fn check_count(&self, count: usize) -> Result<usize, PlanError> {
+        if count.div_ceil(self.due_days) > MAX_LOTS_PER_DAY {
+            return Err(error::lot_limit_exceeded(MAX_LOTS_PER_DAY, count));
+        }
+        Ok(count)
+    }
+
     /// Returns the effective minimum, possibly zero without an order multiple.
     pub fn lower(&self) -> Decimal {
         self.lower
@@ -260,7 +278,7 @@ impl LotBounds {
         let Some(whole) = &self.whole_good else {
             return self.split(self.starts_for(good)?);
         };
-        let count = within_limit(whole.count(good)?)?;
+        let count = self.check_count(whole.count(good)?)?;
         let Some(most) = whole.most else {
             return Ok(vec![self.whole_lot(good)?]);
         };
@@ -316,15 +334,23 @@ impl LotBounds {
         Ok(lots)
     }
 
-    /// Splits a need of at most one maximum order.
-    ///
-    /// No order of a split waits for another one, so this is enough to find a date.
+    /// Returns the largest lot after reserving the minimum for all other lots.
     pub(crate) fn one_lot_for(&self, good: Decimal) -> Result<Vec<Lot>, PlanError> {
         if let Some(whole) = &self.whole_good {
-            return self.lots_for(whole.most.map_or(good, |most| good.min(most)));
+            let count = whole.count(good)?;
+            let reserved = checked_mul((count - 1).into(), whole.least)?;
+            let first = checked_sub(good, reserved)?.max(whole.least);
+            return Ok(vec![
+                self.whole_lot(whole.most.map_or(first, |max| first.min(max)))?,
+            ]);
         }
         let need = self.starts_for(good)?;
-        self.split(self.upper.map_or(need, |max| need.min(StartQty(max))))
+        let size = self.size(need, need)?;
+        let extra = checked_sub(size.total, size.minimum)?;
+        let first = checked_add(self.lower, extra)?;
+        Ok(vec![
+            self.lot(self.upper.map_or(first, |max| first.min(max)))?,
+        ])
     }
 
     /// Returns the number of orders for a target, without a check of the limit.
@@ -358,7 +384,7 @@ impl LotBounds {
     ///
     /// # Errors
     /// Returns a [lot limit error](PlanError::is_lot_limit_exceeded) before
-    /// allocating the output if the shortage requires more than 10,000 lots.
+    /// allocating the output if the shortage requires more than 100,000 lots.
     /// Returns an [invariant error](PlanError::is_internal_invariant) for a
     /// zero or negative shortage or if lot capacity cannot cover the total.
     pub fn split(&self, need: StartQty) -> Result<Vec<Lot>, PlanError> {
@@ -436,14 +462,14 @@ impl LotBounds {
         })
     }
 
-    /// Checks one batch against the split limit and returns its rounded total without allocating lots.
+    /// Checks one batch against the daily lot limit and returns its rounded total without allocating lots.
     pub fn split_total(&self, quantity: StartQty) -> Result<Lot, PlanError> {
         self.lot(self.checked_size(quantity, quantity)?.total)
     }
 
     fn checked_size(&self, need: StartQty, fixed: StartQty) -> Result<SplitSize, PlanError> {
         let size = self.size(need, fixed)?;
-        within_limit(size.count())?;
+        self.check_count(size.count())?;
         Ok(size)
     }
 
@@ -514,9 +540,9 @@ fn whole_batches(lots: &[Lot], good: Decimal) -> Result<usize, PlanError> {
     Ok(usize::try_from(count_needed(good, batch)?).unwrap_or(usize::MAX))
 }
 
-fn within_limit(count: usize) -> Result<usize, PlanError> {
-    if count > MAX_LOTS_PER_SPLIT {
-        return Err(error::lot_limit_exceeded(MAX_LOTS_PER_SPLIT, count));
+pub(crate) fn within_limit(count: usize) -> Result<usize, PlanError> {
+    if count > MAX_LOTS_PER_DAY {
+        return Err(error::lot_limit_exceeded(MAX_LOTS_PER_DAY, count));
     }
     Ok(count)
 }
@@ -527,7 +553,7 @@ fn count_needed(quantity: Decimal, capacity: Decimal) -> Result<Decimal, PlanErr
     let full = floor_to_multiple(quantity, capacity)?;
     let count = full
         .checked_div(capacity)
-        .ok_or_else(|| error::lot_limit_exceeded(MAX_LOTS_PER_SPLIT, usize::MAX))?;
+        .ok_or_else(|| error::lot_limit_exceeded(MAX_LOTS_PER_DAY, usize::MAX))?;
     if full < quantity {
         checked_add(count, Decimal::ONE)
     } else {
@@ -632,11 +658,11 @@ mod tests {
     fn fixed_lots_share_one_split_limit() -> Result<(), PlanError> {
         let bounds = validate(&source(5, Some(9), Some(2)))?;
         // Each fixed quantity produces two six-unit orders.
-        let lots = bounds.split_fixed(StartQty(60_000.into()), StartQty(Decimal::TEN))?;
-        assert_eq!(lots.len(), 10_000);
+        let lots = bounds.split_fixed(StartQty(600_000.into()), StartQty(Decimal::TEN))?;
+        assert_eq!(lots.len(), 100_000);
         assert!(
             bounds
-                .split_fixed(StartQty(60_001.into()), StartQty(Decimal::TEN))
+                .split_fixed(StartQty(600_001.into()), StartQty(Decimal::TEN))
                 .is_err_and(|error| error.is_lot_limit_exceeded())
         );
         Ok(())
@@ -646,12 +672,12 @@ mod tests {
     fn split_total_checks_the_limit_and_uncapped_rounding() -> Result<(), PlanError> {
         let capped = validate(&source(0, Some(1), None))?;
         assert_eq!(
-            capped.split_total(StartQty(10_000.into()))?.start,
-            Decimal::from(10_000)
+            capped.split_total(StartQty(100_000.into()))?.start,
+            Decimal::from(100_000)
         );
         assert!(
             capped
-                .split_total(StartQty(10_001.into()))
+                .split_total(StartQty(100_001.into()))
                 .is_err_and(|e| e.is_lot_limit_exceeded())
         );
         let uncapped = validate(&source(0, None, Some(6)))?;
@@ -663,12 +689,17 @@ mod tests {
     }
 
     #[test]
-    fn split_accepts_ten_thousand_lots_and_rejects_larger_counts() -> Result<(), PlanError> {
+    fn split_accepts_one_hundred_thousand_lots_and_rejects_larger_counts() -> Result<(), PlanError>
+    {
         let mut input = source(0, None, None);
         input.max_order_qty = Some(Decimal::new(1, 6));
         let bounds = validate(&input)?;
-        assert_eq!(split(&bounds, Decimal::new(10_000, 6))?.len(), 10_000);
-        for shortage in [Decimal::new(10_001, 6), Decimal::from(10_000), Decimal::MAX] {
+        assert_eq!(split(&bounds, Decimal::new(100_000, 6))?.len(), 100_000);
+        for shortage in [
+            Decimal::new(100_001, 6),
+            Decimal::from(100_000),
+            Decimal::MAX,
+        ] {
             assert!(
                 split(&bounds, shortage)
                     .unwrap_err()
@@ -866,16 +897,16 @@ mod tests {
     #[test]
     fn whole_items_respect_the_split_limit() -> Result<(), PlanError> {
         let bounds = validate(&whole(95.into(), 0, Some(10), None))?;
-        let most = Decimal::from(90_000);
+        let most = Decimal::from(900_000);
         assert_eq!(
             bounds.count_for(super::ReorderTarget::Good(most), None)?,
-            10_000
+            100_000
         );
         assert_eq!(
             bounds.count_for(super::ReorderTarget::Good(most + Decimal::ONE), None)?,
-            10_001
+            100_001
         );
-        assert_eq!(bounds.lots_for(most)?.len(), 10_000);
+        assert_eq!(bounds.lots_for(most)?.len(), 100_000);
         for error in [
             bounds.lots_for(most + Decimal::ONE).unwrap_err(),
             bounds.lots_for(Decimal::MAX).unwrap_err(),

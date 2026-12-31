@@ -167,15 +167,15 @@ fn a_center_without_open_hours_has_no_load() {
 fn more_lots_than_mrp_allows_are_refused() {
     let (mut shop, pump, frame) = pumps();
     shop.source(&frame).max_order_qty = Some(1.into());
-    // 4,000 pumps start 5,000 and need 10,500 frames on one day.
-    let fault = of_lines(&shop.factory(), &lines(&pump, &[(0, 4_000)]), 10).unwrap_err();
+    // 40,000 pumps start 50,000 and need 105,000 frames on one day.
+    let fault = of_lines(&shop.factory(), &lines(&pump, &[(0, 40_000)]), 10).unwrap_err();
     assert_eq!(
         fault,
         DemandFault::LargeQuantity {
             item: "FRAME".into()
         }
     );
-    assert!(of_lines(&shop.factory(), &lines(&pump, &[(0, 3_800)]), 10).is_ok());
+    assert!(of_lines(&shop.factory(), &lines(&pump, &[(0, 38_000)]), 10).is_ok());
 }
 
 #[test]
@@ -216,4 +216,34 @@ fn only_the_source_with_the_first_priority_counts() {
         }
     }
     assert_eq!(load(&shop), (Decimal::ZERO, 7.into()));
+}
+
+#[test]
+fn dated_load_checks_each_day_inside_the_period() {
+    let (mut shop, _, frame) = pumps();
+    shop.source(&frame).max_order_qty = Some(1.into());
+    shop.policy(&frame).combine_days = 7;
+    // 50,000 and 50,001 unit lots each fit their day.
+    assert!(
+        of_lines(
+            &shop.factory(),
+            &lines(&frame, &[(0, 50_000), (1, 50_001)]),
+            7
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn a_light_day_cannot_hide_an_overloaded_day() {
+    let (mut shop, _, frame) = pumps();
+    shop.source(&frame).max_order_qty = Some(1.into());
+    shop.policy(&frame).combine_days = 1;
+    // D0 alone needs 100,001 unit lots even though D1 needs only one.
+    assert_eq!(
+        of_lines(&shop.factory(), &lines(&frame, &[(0, 100_001), (1, 1)]), 7),
+        Err(DemandFault::LargeQuantity {
+            item: "FRAME".into()
+        })
+    );
 }

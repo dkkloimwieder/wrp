@@ -1258,10 +1258,10 @@ fn an_unknown_sale_keeps_the_trial_open_and_stays_hidden_in_the_extra_days() {
 fn a_plan_that_mrp_refuses_only_in_the_extra_days_does_not_fail_the_changed_case() {
     let (b, p) = bought(12);
     let mut plant = b.build(Opening {
-        sales: vec![sale("counted", &p, 1, 5), sale("huge", &p, 2_000, 12)],
+        sales: vec![sale("counted", &p, 1, 5), sale("huge", &p, 20_000, 12)],
         ..Opening::default()
     });
-    // MRP splits a need into at most 10,000 lots.
+    // MRP allows 100,000 lots per item, site and day.
     plant.catalog.sources[0].max_order_qty = Some(units(1));
     let more = Condition {
         sales_known_days: Some(Change::Set(2)),
@@ -1286,7 +1286,7 @@ fn a_plan_that_mrp_refuses_only_in_the_extra_days_does_not_fail_the_changed_case
         warning.contains("extra days end before 2026-01-15"),
         "{warning}"
     );
-    assert!(warning.contains("10000"), "{warning}");
+    assert!(warning.contains("100000"), "{warning}");
     let without = run(0);
     assert_eq!(
         without.cases[1].trials()[0].stock_value_avg,

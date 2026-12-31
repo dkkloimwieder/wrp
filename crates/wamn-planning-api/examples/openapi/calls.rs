@@ -741,7 +741,7 @@ fn catalog_edits(paths: &mut Value, schemas: &Value, types: &TableColumns) {
         reference("item_source"),
     );
     let source_rules = "Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Only a make source can have standard_lot_qty. Only a purchase source can have unit_cost, on_time_pct, days_late_low, days_late_likely and days_late_high. Active lots must satisfy the minimum, maximum and multiple together. These limits count units started. Priority ties and overlapping dates are allowed. The import key must stay unique.";
-    let checks = "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction.";
+    let checks = "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the daily limit of 100,000 lots per item and site and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction.";
     post["description"] = json!(format!("{checks} {source_rules}"));
     paths[create]["post"] = post;
     for (path, table, keys, summary, rules) in [

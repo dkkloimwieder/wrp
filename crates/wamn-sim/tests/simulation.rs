@@ -1016,7 +1016,7 @@ async fn an_error_of_a_plan_names_the_item(pool: PgPool) -> TestResult {
     assert_eq!(
         message,
         "policy \"base\", trial 1, plan of 2026-01-05: MRP failed: \
-         a single split would exceed the limit of 10000 lots for item test-bolt"
+         the daily limit of 100000 lots per item and site would be exceeded for item test-bolt"
     );
     Ok(())
 }
