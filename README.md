@@ -1695,6 +1695,10 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Lot sizes. For order sizing, a lot is one order quantity. Lot-for-lot (`l4l`) covers the remaining shortage subject to minimum, maximum and multiple constraints.
 - Combined needs. The engine nets each day. L4L uses `combine_days` to group days. Zero and one both keep days separate.
   The default `combine_start` is `fixed`. Choose `first_need` to start a window at the first shortage.
+  MRP finds the source it would use for the first shortage alone.
+  The group ends before a day for which that source is no longer valid.
+  Another source can win the whole group. A larger order can arrive later.
+  POQ keeps its own grouping rule.
   `system_setting.combine_days` or a run option can [replace this value for made items](#combine-the-needs-of-made-items).
   A combined work order takes longer because production time grows with quantity. Set `max_order_qty` on the source to limit each order.
 - Splitting. The engine rejects impossible positive lot sizes before netting. It schedules each lot separately. It covers the shortage through the last new lot and reuses surplus from each lot on its availability date.

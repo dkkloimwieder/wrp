@@ -179,6 +179,9 @@ The repository separates planning, database access, and migrations.
   `net/material.rs` nets by day and assigns stock and orders by MRP due date.
   Count at most 100,000 planned lots per item, site and MRP due date across all pools, including refills and fixed batches. The number of needs does not change this limit.
   Preserve the sizes of grouped lots across due dates. A discarded source uses no lots.
+  For `combine_days`, find the source for the first day alone once per group.
+  End the group before the first day for which that source is no longer valid.
+  Keep the usual source choice for the group. POQ has its own rule.
   For POQ, reserve the minimum of each lot before calculating the first delivery date.
   Check dated generator loads by day, including the needs of parts.
 - `crates/mrp-core/src/pooling.rs` decides which items get the grouping window of a run. The extraction and the item settings of the simulation use this one rule.

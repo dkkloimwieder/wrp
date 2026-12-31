@@ -1117,6 +1117,14 @@ For `combine_days`, group shortages that share a source. With `combine_start`
 set to `fixed` (the default), count windows from Monday 1970-01-05.
 With `first_need`, start at the first uncovered need.
 
+For `combine_days`, find the source for the first day alone once per group.
+Use the uncovered quantity and trigger of that day. For each later day,
+check that source on the usual source lookup date for the need.
+End the group before the first day that fails this check.
+Choose the source and lot sizes for the group as usual.
+A different source can win. A larger order can arrive later.
+This check does not apply to POQ.
+
 **Step B.** Take needs by MRP date. On a tie, components of a pure
 planned safety refill follow regular needs. Within each rank compare
 business keys including the component path. Forecasts precede orders,

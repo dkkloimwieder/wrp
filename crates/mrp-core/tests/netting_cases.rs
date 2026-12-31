@@ -35,7 +35,6 @@ fn check_orders(s: &PlanningSnapshot, expected: &[(usize, i32, i32, i32, i32)]) 
 }
 
 #[test]
-#[ignore = "wrp-btb.16: protecting the earlier delivery conflicts with row 173"]
 fn fixed_group_keeps_the_first_delivery() -> TestResult {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
@@ -53,6 +52,44 @@ fn fixed_group_keeps_the_first_delivery() -> TestResult {
     // D0 needs 1 from A immediately (release and due D0). The D6 PO counts
     // from D1, leaving 2 - 1 = 1 for B, released D0, due D1, arriving D10.
     check_orders(&s, &[(0, 1, 0, 0, 0), (1, 1, 0, 1, 10)])
+}
+
+#[test]
+fn only_combine_days_stops_when_the_first_source_expires() -> TestResult {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    let bom = b.bom(&item);
+    b.make(&item, &bom, 1);
+    let backup = b.buy(&item, 0);
+    for d in 1..=3 {
+        b.sale(&item, 1, d);
+    }
+    let mut s = short_plan(b);
+    s.sources[0].lead_time_fixed_days = Some(Decimal::ZERO);
+    s.sources[0].lead_time_per_unit_days = Some(Decimal::ONE);
+    s.sources[0].expiration_date = Some(day(2));
+    s.sources[1].priority = 2;
+    let check = |snapshot: &PlanningSnapshot, expected: &[(i32, i32)]| -> TestResult {
+        let orders = plan(snapshot)?.planned_orders;
+        assert_eq!(orders.len(), expected.len());
+        for (order, &(units, d)) in orders.iter().zip(expected) {
+            assert_eq!(order.item_source_id, backup);
+            assert_eq!(order.quantity, Decimal::from(units));
+            assert_eq!(order.release_date, day(d));
+            assert_eq!(order.mrp_due_date, Some(day(d)));
+            assert_eq!(order.available_date, day(d));
+        }
+        Ok(())
+    };
+    // Making one by D1 wins on priority. Only the backup can deliver two by D1.
+    s.policies[0].combine_days = 7;
+    check(&s, &[(2, 1), (1, 3)])?;
+
+    // POQ lets the backup compete for all three days.
+    s.policies[0].combine_days = 1;
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(7);
+    check(&s, &[(3, 1)])
 }
 
 #[test]

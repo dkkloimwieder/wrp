@@ -231,6 +231,8 @@ pub struct ItemPlanningPolicy {
     /// Number of days grouped into one POQ window.
     pub period_order_days: Option<u32>,
     /// Calendar days in a shortage group. Zero keeps needs separate.
+    /// End the group before a day for which the source chosen for the first
+    /// day alone is no longer valid. POQ uses its own window.
     #[serde(default)]
     pub combine_days: u32,
     /// Site working days that a purchase arrives before its need.

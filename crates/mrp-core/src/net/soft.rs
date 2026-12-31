@@ -36,6 +36,7 @@ pub(super) struct Routes<'a> {
 
 type ScheduledLot = (Lot, Schedule);
 type ScheduledLots = Vec<ScheduledLot>;
+type Trial<'a> = (&'a ItemSource, ScheduledLots);
 
 // A rejected trial spends no lots. Keep its error in case no source fits.
 fn candidate(
@@ -127,6 +128,8 @@ impl Routes<'_> {
         trigger: &Trigger<'_>,
         rows: &PlanRows,
     ) -> Result<(&ItemSource, ScheduledLots), PlanError> {
+        #[cfg(test)]
+        SOURCE_CHOICES.with(|count| count.set(count.get() + 1));
         let (day, mut sources) = self.for_schedule(trigger.day);
         if let Some(last) = trigger.last_choice {
             sources.retain(|source| source.valid_on(last));
@@ -514,6 +517,7 @@ impl Routes<'_> {
                 last_choice: None,
                 period: &[],
             },
+            None,
             pool,
             &mut plan.rows,
             &mut plan.result.planned_orders,
@@ -550,11 +554,42 @@ impl Replenishment<'_> {
     }
 }
 
-impl Routes<'_> {
-    pub(super) fn common_source(&self, first: NaiveDate, last: NaiveDate) -> bool {
-        let (_, sources) = self.for_schedule(first);
-        let (choice, _) = sources_for(self.sources, last, self.snapshot);
-        sources.iter().any(|source| source.valid_on(choice))
+impl<'a> Routes<'a> {
+    /// Check later days against the source for the first shortage alone.
+    /// POQ keeps all sources that can supply the first day.
+    pub(super) fn group_window<'b>(
+        &'b self,
+        node: &PoolNodeKey,
+        first: Peak,
+        trigger_type: TriggerType,
+        rows: &PlanRows,
+    ) -> Result<(impl Fn(NaiveDate) -> bool + use<'a, 'b>, Option<Trial<'b>>), PlanError> {
+        let (_, mut sources) = self.for_schedule(first.date);
+        let trial = if sources.len() > 1 && self.policy.lot_sizing_rule != LotSizingRule::Poq {
+            let (source, lots) = self.on(
+                &Trigger {
+                    node,
+                    trigger_type,
+                    day: first.date,
+                    target: ReorderTarget::Good(first.units),
+                    last_choice: None,
+                    period: &[first],
+                },
+                rows,
+            )?;
+            sources.clear();
+            sources.push(source);
+            Some((source, lots))
+        } else {
+            None
+        };
+        Ok((
+            move |last| {
+                let (choice, _) = sources_for(self.sources, last, self.snapshot);
+                sources.iter().any(|source| source.valid_on(choice))
+            },
+            trial,
+        ))
     }
 
     pub(super) fn group_lots(
@@ -564,6 +599,7 @@ impl Routes<'_> {
         node: &PoolNodeKey,
         peaks: &[Peak],
         trigger_type: TriggerType,
+        mut first: Option<Trial<'_>>,
     ) -> Result<(), PlanError> {
         let day = peaks[0].date;
         let poq = self.policy.lot_sizing_rule == LotSizingRule::Poq;
@@ -579,6 +615,7 @@ impl Routes<'_> {
                     last_choice: (!poq).then_some(choice),
                     period: group,
                 },
+                if group.len() == 1 { first.take() } else { None },
                 pool,
                 &mut plan.rows,
                 &mut plan.result.planned_orders,
@@ -634,13 +671,17 @@ impl Routes<'_> {
     fn plan_lots(
         &self,
         trigger: Trigger<'_>,
+        trial: Option<Trial<'_>>,
         pool: &mut PoolState<'_>,
         rows: &mut PlanRows,
         orders: &mut Vec<PlannedOrder>,
         places: &mut Vec<Place>,
     ) -> Result<(), PlanError> {
         // A fence can move the release past expiry without changing the source.
-        let (source, lots) = self.on(&trigger, rows)?;
+        let (source, lots) = match trial {
+            Some(selected) => selected,
+            None => self.on(&trigger, rows)?,
+        };
         // The selected trial already sized the split. Reserve its exact count
         // once, before creating orders and supplies.
         rows.reserve(lots.len())?;
@@ -720,6 +761,11 @@ impl Routes<'_> {
 }
 
 #[cfg(test)]
+thread_local! {
+    static SOURCE_CHOICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
@@ -737,6 +783,25 @@ mod tests {
         schedule::CalendarIndex,
         validate,
     };
+
+    #[test]
+    fn expiring_source_is_chosen_once_per_group() -> Result<(), PlanError> {
+        let (mut b, item) = buy(0);
+        b.buy(&item, 10);
+        b.sale(&item, 1, 0);
+        b.sale(&item, 2, 1);
+        b.po(&item, 1, 6);
+        let mut snapshot = b.build();
+        snapshot.open_order_tolerance_days = Some(5);
+        snapshot.policies[0].combine_days = 7;
+        snapshot.sources[0].expiration_date = Some(day(0));
+
+        super::SOURCE_CHOICES.set(0);
+        let result = net(&snapshot)?;
+        assert_eq!(result.planned_orders.len(), 2);
+        assert_eq!(super::SOURCE_CHOICES.get(), 2);
+        Ok(())
+    }
 
     #[test]
     fn empty_schedule_reports_an_internal_invariant() {
