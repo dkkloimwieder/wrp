@@ -543,7 +543,7 @@ For each policy and each trial, the simulation repeats these steps until T.
 A schedule comes every `schedule_days` and counts again from each plan. With 7 and 2 days, the schedules are on days 0, 2, 4 and 6, and the next plan is on day 7.
 A day with only a schedule begins with step 3. It has no new order and changes no quantity. Only the scheduled starts and ends change.
 
-Both horizons move forward. If a date has two midnights, the planner runs at the later one.
+Both horizons move forward. If a date has two midnights, the planner runs at the first one.
 
 ### Events of the same second
 
@@ -1273,7 +1273,7 @@ Example: 95 lines on time and 5 late is better than 90 on time and 10 not shippe
 ### Tables
 
 Write shared keys just before the first case commits. Progress and cancellation can then pass the inserts.
-Reserve shared stop rows only for weeks with duplicate stops. Weekly checks use the later Monday midnight. Daily details use the first midnight.
+Reserve shared stop rows only for weeks with duplicate stops. Weekly checks start at the first instant of Monday. Daily details use the first instant of each date.
 For each order recording, reserve half the memory for events across trials and half for case rows. Drop the event list if it exceeds its share.
 Daily center, purchase, order and plan counts, durations and quantities cannot be negative. The maximum delay is null without late deliveries.
 
@@ -1413,7 +1413,7 @@ The order of the owner did not settle these points.
 1. Transfers arrive at the dispatch time plus the transit days, as in the scheduler. The text of the order named the receiving cutoff.
 2. An open job and an ordered transfer keep a receipt date in the past. MRP counts it as a receipt on the day of the plan. See section 7.
 3. Goods in processing stay a supply. Otherwise MRP orders them again.
-4. The planner runs at the later of two midnights. Sales ship from the first one.
+4. The planner and sales use the first of two midnights.
 5. Jobs, purchases and transfers share one sequence of numbers, so ties follow the order of creation.
 6. A sales line without a date gets the start date as its need date.
 7. An error of a planner in the counted days fails its policy in this condition, not the other ones. See section 11. Decision 50 has the rule for the extra days.
@@ -1475,7 +1475,7 @@ The order of the owner did not settle these points.
 40. The value of a day is an average and not the value at a fixed time. Only then do the days agree with the averages of the run.
 41. Each run records the values for charts. There is no setting to turn this off.
 42. A run above a limit loses a chart and not its result.
-43. The run ends at the first midnight after the last counted day, also if the clock shows midnight twice on that date. If the start date has two midnights, the run starts at the second one, and the counted time does too.
+43. The run ends at the first midnight after the last counted day, also if the clock shows midnight twice on that date. The run starts at the first instant of its start date. A skipped date has zero seconds.
 44. A read of metrics needs a completed run. An empty chart looks like a result.
 45. A stored request to cancel cannot disappear or change, because it decides the end of the run.
 

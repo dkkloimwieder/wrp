@@ -2245,3 +2245,39 @@ async fn shared_phantom_sale_uses_both_parts(pool: PgPool) -> TestResult {
     assert_eq!(ready, snapshot_at() + Duration::seconds(times[1].2.0));
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn receipt_at_24_uses_first_midnight(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    let need = job.requirement(0).await?;
+    job.peg(
+        need,
+        "purchase_order_line",
+        Some(job.purchase_line().await?),
+        Some(292),
+        false,
+    )
+    .await?;
+    job.peg(
+        need,
+        "purchase_order_line",
+        Some(job.purchase_line().await?),
+        Some(1),
+        false,
+    )
+    .await?;
+    sqlx::query("UPDATE system_setting SET timezone = 'Atlantic/Azores'")
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO sched_site_policy (site_location_id, receiving_cutoff_time) VALUES ($1, '24:00')")
+        .bind(job.f.site.id).execute(&pool).await?;
+    // The first Sunday midnight is 00:00 UTC, 293 days from January 5.
+    let mut options = job.options();
+    options.horizon_end_at = at(295);
+    let data = extract(&pool, &options).await?;
+    assert_eq!(
+        data.snapshot.orders[0].operations[0].material_status,
+        MaterialStatus::ReadyAt(SchedTime(293 * 86400))
+    );
+    Ok(())
+}

@@ -124,9 +124,11 @@ pub(crate) async fn default_days(
     db: &mut PgConnection,
     settings: &RunSettings,
 ) -> Result<u32, Error> {
-    let start_at: DateTime<Utc> = sqlx::query_scalar(
-        "SELECT $1::date::timestamp AT TIME ZONE timezone FROM system_setting WHERE singleton_key",
-    )
+    let start_at: DateTime<Utc> = sqlx::query_scalar(concat!(
+        "SELECT ",
+        wamn_mrp::day_start_sql!("$1", "timezone"),
+        " FROM system_setting WHERE singleton_key"
+    ))
     .bind(settings.start_date)
     .fetch_one(&mut *db)
     .await?;

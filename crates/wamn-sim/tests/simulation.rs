@@ -1107,3 +1107,48 @@ async fn a_missing_route_names_the_item_the_site_and_the_source(pool: PgPool) ->
     assert_eq!(message.lines().next(), Some(&*expected));
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn midnight_skipped_date(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "Pacific/Apia").await?;
+    let mut run = settings(3, &["base"]);
+    run.start_date = "2011-12-29".parse()?;
+    let (id, _) = simulate(&pool, run).await?;
+    // The clock jumps from Thursday to Saturday. Friday has zero elapsed hours.
+    let seconds: Vec<i32> =
+        sqlx::query_scalar("SELECT seconds FROM sim_item_daily WHERE sim_run_id=$1 LIMIT 1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(seconds, [86400, 0, 86400]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn midnight_toronto(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "America/Toronto").await?;
+    let mut run = settings(1, &["base"]);
+    run.start_date = "1919-03-31".parse()?;
+    let (id, _) = simulate(&pool, run).await?;
+    let seconds: i32 = sqlx::query_scalar("SELECT seconds FROM sim_daily WHERE sim_run_id=$1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(seconds, 23 * 3600 + 1800);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn midnight_skipped_first_date(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "Pacific/Apia").await?;
+    let mut run = settings(2, &["base"]);
+    run.start_date = "2011-12-30".parse()?;
+    let (id, _) = simulate(&pool, run).await?;
+    let seconds: Vec<i32> =
+        sqlx::query_scalar("SELECT seconds FROM sim_item_daily WHERE sim_run_id=$1 LIMIT 1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(seconds, [0, 86400]);
+    Ok(())
+}

@@ -1243,7 +1243,13 @@ impl<'a> Recorder<'a> {
         for site in 0..plan.sites.len() {
             self.count_site(site, end_at)?;
         }
-        let average = |area: Decimal, seconds: u32| per(area, seconds.into()).map(round_stored);
+        let average = |area: Decimal, seconds: u32| {
+            if seconds == 0 {
+                Ok(Decimal::ZERO)
+            } else {
+                per(area, seconds.into()).map(round_stored)
+            }
+        };
         let mut site_days = Vec::with_capacity(plan.sites.len() * plan.days.len());
         for track in &self.sites {
             for (values, day) in track.days.iter().zip(&plan.days) {

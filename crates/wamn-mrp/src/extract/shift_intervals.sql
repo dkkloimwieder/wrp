@@ -1,21 +1,18 @@
--- Expand active calendars for the stations in bindings over shift_bounds.
--- A 24-hour shift can cross two midnights when the next day is short.
--- Resolve both wall times before rejecting windows reversed by a DST gap.
-, dates AS (
-    SELECT d::date AS day
-    FROM shift_bounds b CROSS JOIN LATERAL generate_series(
-        date_trunc('day', b.from_at AT TIME ZONE b.zone) - interval '2 days',
-        date_trunc('day', b.to_at AT TIME ZONE b.zone) + interval '1 day',
-        interval '1 day') d
+    SELECT day, start_at, lead(start_at) OVER (ORDER BY day) AS end_at FROM day_starts
 ), shifts AS (
-    SELECT w.shift_calendar_id,
-           (day + w.start_time) AT TIME ZONE b.zone AS start_at,
-           CASE WHEN w.end_time IS NULL THEN
-               ((day + w.start_time) AT TIME ZONE b.zone)
-                   + make_interval(secs => w.duration_s)
-           ELSE (day + (w.end_time <= w.start_time)::int + w.end_time)
-                   AT TIME ZONE b.zone END AS end_at
-    FROM shift_bounds b CROSS JOIN dates JOIN shift_calendar_window w ON w.weekday = extract(isodow FROM day) - 1
+    SELECT w.shift_calendar_id, opening AS start_at,
+           CASE WHEN w.end_time IS NULL THEN opening + make_interval(secs => w.duration_s)
+                WHEN w.end_time IN (time '00:00', time '24:00') THEN dates.end_at
+                ELSE (day + (w.end_time <= w.start_time)::int + w.end_time)
+                     AT TIME ZONE b.zone END AS end_at
+    FROM shift_bounds b CROSS JOIN dates
+    JOIN shift_calendar_window w ON w.weekday = extract(isodow FROM day) - 1
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN w.start_time = time '00:00' THEN dates.start_at
+                    WHEN w.start_time = time '24:00' THEN dates.end_at
+                    ELSE (day + w.start_time) AT TIME ZONE b.zone END AS opening
+    ) resolved
+    WHERE dates.start_at < dates.end_at
 ), windows AS (
     SELECT shift_calendar_id, tstzrange(start_at, end_at) AS span, true AS available
     FROM shifts WHERE start_at < end_at

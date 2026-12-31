@@ -32,12 +32,12 @@
     CROSS JOIN LATERAL generate_series(0, last_day - first_day + 1) n
     JOIN booking_bounds b ON b.day = first_day + n
 ), days AS (
-    SELECT slot, greatest(b.day, ($2::timestamptz AT TIME ZONE $1)::date) AS day,
+    SELECT slot, greatest(b.day, $4::date) AS day,
            sum(extract(epoch FROM least(upper(span), b.end_at)
                                  - greatest(lower(span), b.start_at)))::bigint AS seconds
     FROM booking_dates JOIN pair_bounds b USING (first_day, last_day)
     WHERE greatest(lower(span), b.start_at) < least(upper(span), b.end_at)
-    GROUP BY slot, greatest(b.day, ($2::timestamptz AT TIME ZONE $1)::date)
+    GROUP BY 1, 2
 ), loads AS (
     -- Keep later days first. Today takes the rest, including work that
     -- no longer fits between now and the end of today's slot.
@@ -49,7 +49,7 @@
     WHERE complete
 )
 SELECT id, operation, (scheduled_start_at AT TIME ZONE $1)::date,
-       (greatest(scheduled_end_at, $2) AT TIME ZONE $1)::date, day,
+       greatest((scheduled_end_at AT TIME ZONE $1)::date, $4::date), day,
        least(seconds, greatest(0, round(least(total * share, total - elapsed)) - later))::bigint,
        line_number, scheduled_start_at, scheduled_end_at
 FROM loads

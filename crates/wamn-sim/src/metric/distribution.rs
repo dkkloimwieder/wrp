@@ -647,26 +647,27 @@ pub(super) async fn calendar(
     filters: &MetricFilters,
 ) -> sqlx::Result<Calendar> {
     let days: Vec<(chrono::NaiveDate, i32)> = sqlx::query_as(concat!(
-        "WITH local_dates AS (
+        "WITH recorded AS MATERIALIZED (
+                 SELECT DISTINCT day, seconds FROM sim_daily WHERE sim_run_id = $1
+             ), local_dates AS (
                  SELECT (settings->>'start_date')::date
                             + coalesce((settings->>'warm_up_days')::integer, 0) + n AS day,
-                        coalesce(settings->>'timezone', 'UTC') AS zone,
-                        (settings->>'start_date')::date AS origin
+                        coalesce(settings->>'timezone', 'UTC') AS zone
                  FROM sim_run, generate_series(0, (settings->>'days')::integer) n
-                 WHERE id = $1 AND NOT EXISTS (SELECT FROM sim_daily WHERE sim_run_id = $1)
+                 WHERE id = $1 AND (SELECT count(*) FROM recorded) < (settings->>'days')::integer
              )",
         include_str!("../../../wamn-mrp/src/extract/day_starts.sql"),
         ", bounds AS (
-                 -- A run starts at the later midnight. A warm-up ends at the first.
-                 SELECT day, CASE WHEN day = origin THEN day::timestamp AT TIME ZONE zone
-                                  ELSE start_at END AS counted_from,
+                 SELECT day, start_at AS counted_from,
                         lead(start_at) OVER (ORDER BY day) AS end_at
                  FROM day_starts
              )
-             SELECT DISTINCT day, seconds FROM sim_daily WHERE sim_run_id = $1
+             SELECT day, seconds FROM recorded
              UNION ALL
              SELECT day, extract(epoch FROM end_at - counted_from)::integer
-             FROM bounds WHERE end_at IS NOT NULL"
+             FROM bounds WHERE end_at IS NOT NULL
+               -- Summary rows require positive seconds. Keep skipped dates in the calendar.
+               AND (end_at = counted_from OR NOT EXISTS (SELECT FROM recorded))"
     ))
     .bind(run)
     .fetch_all(db)
@@ -1477,8 +1478,11 @@ mod tests {
         };
         // Saturday has 24 hours. Both midnight hours belong to Sunday, so it has 25.
         assert_eq!(days(&mut db).await?, [24 * 3600, 25 * 3600]);
-        // A warm-up includes Saturday. A run starting on Sunday misses its first hour.
-        for (start, warm_up, hours) in [("2024-11-02", 1, 25), ("2024-11-03", 0, 24)] {
+        sqlx::query(r#"UPDATE sim_run SET settings = '{"start_date":"1919-03-31","days":1,"timezone":"America/Toronto"}'::jsonb"#).execute(&mut *db).await?;
+        assert_eq!(days(&mut db).await?, [84600]);
+        sqlx::query("UPDATE sim_run SET settings = settings || jsonb_build_object('timezone', 'America/Havana')").execute(&mut *db).await?;
+        // Sunday includes both midnights with or without a warm-up.
+        for (start, warm_up, hours) in [("2024-11-02", 1, 25), ("2024-11-03", 0, 25)] {
             sqlx::query(
                 "UPDATE sim_run SET settings = settings || jsonb_build_object(
                 'start_date', $1::text, 'warm_up_days', $2::int, 'days', 1)",
@@ -1492,6 +1496,10 @@ mod tests {
         // Casey repeats three hours after the first midnight.
         sqlx::query(r#"UPDATE sim_run SET settings = '{"start_date":"2010-03-04","days":2,"timezone":"Antarctica/Casey"}'::jsonb"#).execute(&mut *db).await?;
         assert_eq!(days(&mut db).await?, [24 * 3600, 27 * 3600]);
+        // The two stored days span three dates. Apia skipped Friday.
+        sqlx::raw_sql(r#"UPDATE sim_run SET settings = '{"start_date":"2011-12-29","days":3,"timezone":"Pacific/Apia"}'::jsonb;
+            INSERT INTO sim_daily SELECT id, d, 86400 FROM sim_run CROSS JOIN (VALUES (date '2011-12-29'), (date '2011-12-31')) v(d)"#).execute(&mut *db).await?;
+        assert_eq!(days(&mut db).await?, [86400, 0, 86400]);
         Ok(())
     }
 }

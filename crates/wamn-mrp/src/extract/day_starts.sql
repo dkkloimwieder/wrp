@@ -3,7 +3,8 @@
 -- from 24 hours earlier and keep it only if it gives a real midnight.
 , day_starts AS MATERIALIZED (
     SELECT l.*,
-           CASE WHEN earlier < usual AND earlier AT TIME ZONE zone = day::timestamp THEN earlier
+           CASE WHEN NOT isfinite(day) THEN usual
+                WHEN earlier < usual AND earlier AT TIME ZONE zone = day::timestamp THEN earlier
                 WHEN usual AT TIME ZONE zone = day::timestamp THEN usual
                 -- A gap can straddle midnight. Zone changes have whole seconds.
                 -- Search only the skipped time for the first second of the new date.

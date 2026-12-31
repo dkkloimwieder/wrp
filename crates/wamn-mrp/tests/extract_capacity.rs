@@ -2563,3 +2563,27 @@ async fn capacity_across_a_date_change(pool: PgPool) -> Result<()> {
     assert_eq!(c.on("2010-03-05".parse()?).station_s, 3600);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn midnight_shift_includes_both_hours(pool: PgPool) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    wamn_mrp::set_planning_timezone(&pool, "Atlantic/Azores").await?;
+    sqlx::query("INSERT INTO shift_calendar_window SELECT uuidv7(),id,6,'00:00','02:00',NULL FROM shift_calendar").execute(&pool).await?;
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(
+        center(&s, f.site.work_center)?.on(day(293)).station_s,
+        10800
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn shift_ending_at_24_stops_at_first_midnight(pool: PgPool) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    wamn_mrp::set_planning_timezone(&pool, "Atlantic/Azores").await?;
+    // Saturday 22:00 to 24:00 is two hours. Neither Sunday midnight hour is open.
+    sqlx::query("INSERT INTO shift_calendar_window SELECT uuidv7(),id,5,'22:00','24:00',NULL FROM shift_calendar").execute(&pool).await?;
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(center(&s, f.site.work_center)?.on(day(293)).station_s, 0);
+    Ok(())
+}

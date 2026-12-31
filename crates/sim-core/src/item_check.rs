@@ -937,7 +937,7 @@ impl TrialRecords<'_> {
         }
     }
 
-    // Weekly checks have always used the later midnight. Daily charts use the first.
+    // Use the first midnight for both weekly checks and daily charts.
     fn by_week(
         &self,
         row: TimeInterval,
@@ -1499,7 +1499,7 @@ mod daily_tests {
                 check.weeks[&(0, date(0))].gap,
                 check.weeks[&(0, date(7))].gap
             ),
-            (7200, 3600)
+            (3600, 7200)
         );
         Ok(())
     }

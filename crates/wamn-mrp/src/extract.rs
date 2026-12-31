@@ -463,18 +463,20 @@ async fn read_rows(
         plan_capacity,
         combine_days,
     });
-    let snapshot_date: NaiveDate =
-        sqlx::query_scalar("SELECT ($1::timestamptz AT TIME ZONE $2::text)::date")
-            .bind(options.snapshot_at)
-            .bind(&timezone)
-            .fetch_one(&mut *db)
-            .await
-            .map_err(
-                |e| match e.as_database_error().and_then(|db| db.code()).as_deref() {
-                    Some("22023") => error::timezone(&timezone),
-                    _ => Error::from(e),
-                },
-            )?;
+    let snapshot_date: NaiveDate = sqlx::query_scalar(concat!(
+        "SELECT ",
+        crate::planning_date_sql!("$1", "$2::text")
+    ))
+    .bind(options.snapshot_at)
+    .bind(&timezone)
+    .fetch_one(&mut *db)
+    .await
+    .map_err(
+        |e| match e.as_database_error().and_then(|db| db.code()).as_deref() {
+            Some("22023") => error::timezone(&timezone),
+            _ => Error::from(e),
+        },
+    )?;
 
     let display_horizon_date = snapshot_date
         .checked_add_days(Days::new(options.display_horizon_days.into()))
@@ -529,6 +531,7 @@ async fn read_rows(
         db,
         options,
         &timezone,
+        snapshot_date,
         work.as_deref_mut().map(|w| &mut w.published),
     )
     .await?;

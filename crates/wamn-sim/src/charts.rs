@@ -276,11 +276,11 @@ pub(crate) async fn insert(
     } = charts;
     let values = |row: &DayRow| row.stock_value.len() * DAY_COLUMNS;
     let sql = "INSERT INTO sim_daily
-               SELECT * FROM jsonb_populate_recordset(NULL::sim_daily, $1::text::jsonb)";
+               SELECT * FROM jsonb_populate_recordset(NULL::sim_daily, $1::text::jsonb) WHERE seconds > 0";
     insert_rows(db, run, sql, days, values, |row| row).await?;
     let values = |row: &SiteDayRow| row.stock_value.len() * SITE_COLUMNS;
     let sql = "INSERT INTO sim_site_daily
-               SELECT * FROM jsonb_populate_recordset(NULL::sim_site_daily, $1::text::jsonb)";
+               SELECT * FROM jsonb_populate_recordset(NULL::sim_site_daily, $1::text::jsonb) WHERE seconds > 0";
     insert_rows(db, run, sql, site_days, values, |row| row).await?;
     let values = |row: &LineRow| row.results.len();
     let sql = "INSERT INTO sim_line_result
@@ -311,10 +311,12 @@ pub(crate) async fn insert(
     if late_lines.is_empty() {
         return Ok(());
     }
-    let start_at: DateTime<Utc> = sqlx::query_scalar(
-        "SELECT (settings->>'start_date')::timestamp AT TIME ZONE (settings->>'timezone')
-         FROM sim_run WHERE id = $1",
-    )
+    let start_at: DateTime<Utc> = sqlx::query_scalar(concat!(
+        "SELECT ",
+        wamn_mrp::day_start_sql!("settings->>'start_date'", "settings->>'timezone'"),
+        "
+         FROM sim_run WHERE id = $1"
+    ))
     .bind(run_id)
     .fetch_one(&mut *db)
     .await?;

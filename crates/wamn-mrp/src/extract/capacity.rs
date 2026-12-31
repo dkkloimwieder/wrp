@@ -38,9 +38,9 @@ async fn days(
          )",
         include_str!("capacity_stations.sql"),
         include_str!("shift_bounds.sql"),
-        include_str!("shift_intervals.sql"),
-        ", local_dates AS (SELECT day, $3::text AS zone FROM dates)",
+        include_str!("shift_dates.sql"),
         include_str!("day_starts.sql"),
+        include_str!("shift_intervals.sql"),
         include_str!("capacity_days.sql")
     ))
     .bind(start)
@@ -156,7 +156,7 @@ pub(super) async fn load(
     let end = horizon
         .checked_add_days(Days::new(1831))
         .ok_or_else(error::horizon)?;
-    let end = sqlx::query_scalar("SELECT $1::date::timestamp AT TIME ZONE $2::text")
+    let end = sqlx::query_scalar(concat!("SELECT ", crate::day_start_sql!("$1", "$2")))
         .bind(end)
         .bind(timezone)
         .fetch_one(&mut *db)

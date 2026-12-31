@@ -195,13 +195,15 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     };
 
     let run_id = Uuid::now_v7();
-    sqlx::query(
+    sqlx::query(concat!(
         "INSERT INTO mrp_run
             (id, subsidiary_id, admission_seq, base_firming_seq, status, engine_version,
              snapshot_at, display_horizon_days, calc_horizon_date, forecast_scenario, simulation)
          VALUES ($1, $2, $3, $4, 'running', $5, $6, $7,
-                 ($6::timestamptz AT TIME ZONE $8::text)::date + $7, $9, $10)",
-    )
+                 ",
+        crate::planning_date_sql!("$6", "$8::text"),
+        " + $7, $9, $10)"
+    ))
     .bind(run_id)
     .bind(extract.scope_subsidiary_id)
     .bind(admission_seq)

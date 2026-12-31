@@ -18,11 +18,8 @@ use crate::{SimError, error};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClockDay {
     /// First instant of the date.
-    ///
-    /// Differs from the start of the local day only if the clock shows
-    /// midnight twice on this date. MRP capacity uses this instant.
     pub first_midnight_at: SchedTime,
-    /// The date as the scheduler sees it, from the later of two midnights.
+    /// The interval and clock change used by the scheduler.
     pub local: LocalDay,
 }
 
@@ -57,9 +54,15 @@ impl SimClock {
             ));
         }
         if days.iter().any(|day| {
-            day.first_midnight_at > day.local.start_at || day.local.start_at >= day.local.end_at
+            day.first_midnight_at > day.local.start_at
+                || day.local.start_at > day.local.end_at
+                || (day.local.start_at == day.local.end_at
+                    && day.local.clock_change_at != Some(day.local.start_at))
         }) || days.array_windows().any(|[day, next]| {
-            day.local.end_at != next.local.start_at || next.first_midnight_at <= day.local.start_at
+            day.local.end_at != next.local.start_at
+                || next.first_midnight_at < day.local.start_at
+                || (next.first_midnight_at == day.local.start_at
+                    && day.local.end_at != day.local.start_at)
         }) {
             return Err(error::invalid_clock("the dates must be consecutive"));
         }
@@ -129,7 +132,7 @@ impl SimClock {
     pub(crate) fn midnight(&self, date: NaiveDate) -> SchedTime {
         let index = date.signed_duration_since(self.start_date).num_days();
         match usize::try_from(index).map(|index| self.days.get(index)) {
-            Ok(Some(day)) => day.local.start_at,
+            Ok(Some(day)) => day.first_midnight_at,
             Ok(None) => {
                 let last = i64::try_from(self.days.len()).unwrap_or(i64::MAX);
                 let later = index.saturating_sub(last).saturating_mul(86_400);
@@ -138,7 +141,7 @@ impl SimClock {
             // The due time of an old need keeps its order among other old needs.
             // An earlier clock change moves it by one hour, but never past another date.
             Err(_) => {
-                let start = self.days.first().map_or(0, |day| day.local.start_at.0);
+                let start = self.days.first().map_or(0, |day| day.first_midnight_at.0);
                 SchedTime(start.saturating_add(index.saturating_mul(86_400)))
             }
         }

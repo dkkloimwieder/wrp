@@ -56,11 +56,14 @@ pub(super) async fn load(
             .fetch_one(&mut *db)
             .await?;
     options.read_through = Some(
-        sqlx::query_scalar("SELECT ($1::timestamptz AT TIME ZONE $2)::date")
-            .bind(clock.to_utc(data.snapshot.config.horizon_end_at)?)
-            .bind(&data.planning_timezone)
-            .fetch_one(&mut *db)
-            .await?,
+        sqlx::query_scalar(concat!(
+            "SELECT ",
+            wamn_mrp::planning_date_sql!("$1", "$2::text")
+        ))
+        .bind(clock.to_utc(data.snapshot.config.horizon_end_at)?)
+        .bind(&data.planning_timezone)
+        .fetch_one(&mut *db)
+        .await?,
     );
     let jobs = data
         .snapshot
@@ -132,15 +135,21 @@ pub(super) async fn load(
         .filter(|d| *d < snapshot.snapshot_date)
         .collect();
     let dates = sqlx::query(
-        "WITH dates(d) AS (
-             SELECT generate_series($2::date::timestamp, $3::date::timestamp + interval '1 day', interval '1 day')
-             UNION SELECT unnest($4::date[])::timestamp
-             UNION SELECT need_date::timestamp FROM mrp_requirement WHERE mrp_run_id=$5 AND need_date<$2
-         )
-         SELECT l.id::text AS site, d::date AS local_date, d AT TIME ZONE $1 AS midnight,
-                (d::date + coalesce(p.receiving_cutoff_time, time '00:00')) AT TIME ZONE $1 AS ready
+        concat!("WITH local_dates AS (
+            SELECT DISTINCT d::date AS day, $1::text AS zone FROM (
+                SELECT generate_series($2::date::timestamp, $3::date::timestamp + interval '1 day', interval '1 day') AS d
+                UNION ALL SELECT unnest($4::date[])::timestamp
+                UNION ALL SELECT need_date::timestamp FROM mrp_requirement WHERE mrp_run_id=$5 AND need_date<$2
+                UNION ALL SELECT (unnest($4::date[]) + 1)::timestamp
+            ) dates
+         )",
+         include_str!("../../../../wamn-mrp/src/extract/day_starts.sql"),
+         "SELECT l.id::text AS site, day AS local_date, start_at AS midnight,
+                CASE WHEN coalesce(p.receiving_cutoff_time,time '00:00') = time '00:00' THEN start_at
+                     WHEN p.receiving_cutoff_time = time '24:00' THEN ", wamn_mrp::day_start_sql!("day + 1", "$1"), "
+                     ELSE (day + p.receiving_cutoff_time) AT TIME ZONE $1 END AS ready
          FROM location l LEFT JOIN sched_site_policy p ON p.site_location_id=l.id
-         CROSS JOIN dates WHERE l.id=l.site_location_id",
+         CROSS JOIN day_starts WHERE l.id=l.site_location_id"),
     )
     .bind(&data.planning_timezone)
     .bind(snapshot.snapshot_date)

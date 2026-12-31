@@ -496,11 +496,30 @@ async fn read(
     let end = end.map_or(last, |end| end.max(last)).succ_opt();
     let end = end.ok_or_else(|| error::out_of_range("the last date of the simulation"))?;
     let end_at = midnight(db, &timezone, end).await?;
-    let schedule = static_on(db, start_at, end_at, &revisions).await?;
+    let mut schedule = static_on(db, start_at, end_at, &revisions).await?;
+    // A skipped start date shares time zero with the following date. The
+    // scheduler starts at the visible date, but simulation arrays need both.
+    let tomorrow = settings
+        .start_date
+        .succ_opt()
+        .ok_or_else(|| error::out_of_range("the second date of the simulation"))?;
+    if midnight(db, &timezone, tomorrow).await? == start_at {
+        schedule.local_days.insert(
+            0,
+            sched_core::LocalDay {
+                start_at: SchedTime(0),
+                end_at: SchedTime(0),
+                clock_change_at: Some(SchedTime(0)),
+            },
+        );
+        for cutoffs in schedule.receiving_cutoffs.values_mut() {
+            cutoffs.insert(0, SchedTime(0));
+        }
+    }
     if let Some(problem) = closed_stations(db, &schedule).await? {
         return Err(error::unsupported_data(vec![problem]));
     }
-    let clock = clock(db, &timezone, settings.start_date, start_at, &schedule).await?;
+    let clock = clock(settings.start_date, &schedule)?;
     let stations = stations(db, &schedule).await?;
     let owners = match &orders {
         Some(orders) => orders.owners.clone(),
@@ -1226,13 +1245,13 @@ fn refused_items(snapshot: &PlanningSnapshot) -> String {
     problems::named(names, texts).map_or_else(String::new, |(_, text)| format!("{text} "))
 }
 
-/// Returns the later of two midnights, as the MRP and scheduling runs do.
+/// Returns the first instant of the local day.
 async fn midnight(
     db: &mut PgConnection,
     timezone: &str,
     date: NaiveDate,
 ) -> Result<DateTime<Utc>, Error> {
-    let at = sqlx::query_scalar("SELECT $1::date::timestamp AT TIME ZONE $2::text")
+    let at = sqlx::query_scalar(concat!("SELECT ", wamn_mrp::day_start_sql!("$1", "$2")))
         .bind(date)
         .bind(timezone)
         .fetch_one(db)
@@ -1877,32 +1896,10 @@ fn margin_days(snapshot: &PlanningSnapshot, conditions: &[Condition]) -> u32 {
         .min(MAX_MARGIN_DAYS)
 }
 
-async fn clock(
-    db: &mut PgConnection,
-    timezone: &str,
-    start_date: NaiveDate,
-    start_at: DateTime<Utc>,
-    schedule: &StaticSchedule,
-) -> Result<SimClock, Error> {
-    // The first midnight of a date that has two, as in the capacity of MRP.
-    let first: Vec<i64> = sqlx::query_scalar(concat!(
-        "WITH local_dates AS (
-                 SELECT $1::date + n AS day, $2::text AS zone
-                 FROM generate_series(0, $4::int - 1) n
-             )",
-        include_str!("../../wamn-mrp/src/extract/day_starts.sql"),
-        "SELECT extract(epoch FROM start_at - $3::timestamptz)::bigint
-             FROM day_starts ORDER BY day"
-    ))
-    .bind(start_date)
-    .bind(timezone)
-    .bind(start_at)
-    .bind(i32::try_from(schedule.local_days.len()).unwrap_or(i32::MAX))
-    .fetch_all(db)
-    .await?;
-    let days = schedule.local_days.iter().zip(first);
-    let days = days.map(|(local, first)| ClockDay {
-        first_midnight_at: SchedTime(first),
+fn clock(start_date: NaiveDate, schedule: &StaticSchedule) -> Result<SimClock, Error> {
+    // Keep the scheduler's date indices, including skipped dates.
+    let days = schedule.local_days.iter().map(|local| ClockDay {
+        first_midnight_at: local.start_at,
         local: *local,
     });
     let cutoffs = schedule.receiving_cutoffs.iter();
@@ -2103,29 +2100,19 @@ async fn route_lines(
     Ok(rows.collect())
 }
 
-#[sqlx::test(migrations = false)]
+#[sqlx::test(migrations = "../../migrations")]
 async fn casey_clock(mut db: sqlx::pool::PoolConnection<sqlx::Postgres>) -> anyhow::Result<()> {
-    use sched_core::{LocalDay, SchedTime};
-    // March 4 starts at 13:00 UTC on March 3. The scheduler uses the later
-    // midnight 27 hours later. Daily counts start March 5 after 24 hours.
-    let schedule = StaticSchedule {
-        local_days: [(0, 27), (27, 51)]
-            .map(|(start, end)| LocalDay {
-                start_at: SchedTime(start * 3600),
-                end_at: SchedTime(end * 3600),
-                clock_change_at: None,
-            })
-            .to_vec(),
-        ..StaticSchedule::default()
-    };
-    let clock = clock(
+    sqlx::query("UPDATE system_setting SET timezone='Antarctica/Casey'")
+        .execute(&mut *db)
+        .await?;
+    let schedule = static_on(
         &mut db,
-        "Antarctica/Casey",
-        "2010-03-04".parse()?,
         "2010-03-03T13:00:00Z".parse()?,
-        &schedule,
+        "2010-03-06T16:00:00Z".parse()?,
+        &[],
     )
     .await?;
+    let clock = clock("2010-03-04".parse()?, &schedule)?;
     assert_eq!(clock.day("2010-03-05".parse()?)?.first_midnight_at.0, 86400);
     Ok(())
 }

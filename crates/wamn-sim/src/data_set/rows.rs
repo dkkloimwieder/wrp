@@ -301,14 +301,14 @@ pub(super) async fn times(
     let texts = rows.flat_map(|row| TIMES.iter().filter_map(|field| row.get(*field)?.as_str()));
     let texts: BTreeSet<_> = texts.collect();
     let texts: Vec<_> = texts.into_iter().collect();
-    let rows: Vec<(String, Option<String>, Option<NaiveDate>)> = sqlx::query_as(
-        "SELECT v, CASE WHEN is_date THEN to_char((v::date::timestamp AT TIME ZONE $2)
+    let rows: Vec<(String, Option<String>, Option<NaiveDate>)> = sqlx::query_as(concat!(
+        "SELECT v, CASE WHEN is_date THEN to_char(", wamn_mrp::day_start_sql!("v::date", "$2"), "
                        AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') END,
                 CASE WHEN is_date THEN v::date
                      WHEN is_time THEN (v::timestamptz AT TIME ZONE $2)::date END
          FROM (SELECT v, v ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' AND pg_input_is_valid(v, 'date') AS is_date,
                       v ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ]' AND pg_input_is_valid(v, 'timestamptz') AS is_time
-               FROM unnest($1::text[]) v) t",
+               FROM unnest($1::text[]) v) t"),
     )
     .bind(texts)
     .bind(&known.timezone)
@@ -986,4 +986,23 @@ fn readable(mut error: RowError, row: &Row, known: &Known) -> Option<RowError> {
         error.field = "line_number".to_owned();
     }
     Some(error)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn date_in_order_uses_first_midnight(
+    mut db: sqlx::pool::PoolConnection<sqlx::Postgres>,
+) -> anyhow::Result<()> {
+    let mut known = Known::read(&mut db).await?;
+    known.timezone = "America/Havana".into();
+    let doc = Map::from_iter([(
+        "purchase_order".into(),
+        serde_json::json!([{"issued_at": "2024-11-03"}]),
+    )]);
+    let found = times(&mut db, &doc, &known).await?;
+    // The first midnight uses UTC minus four. The next uses UTC minus five.
+    assert_eq!(
+        found["2024-11-03"].0.as_deref(),
+        Some("2024-11-03T04:00:00Z")
+    );
+    Ok(())
 }

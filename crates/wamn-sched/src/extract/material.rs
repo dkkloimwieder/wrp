@@ -242,7 +242,7 @@ async fn inputs(
              ) day
              -- As in MRP, an overdue delivery date says nothing about the arrival.
              WHERE l.fulfilled_quantity > 0
-               AND delivery.date >= (run.snapshot_at AT TIME ZONE $2)::date
+               AND delivery.date >= ", wamn_mrp::planning_date_sql!("run.snapshot_at", "$2::text"), "
          ), moved_supplies AS (
              SELECT u.id, m.available_date, m.fulfilled, m.remaining
              FROM moved m JOIN mrp_supply u ON u.mrp_run_id = $1 AND u.transfer_order_line_id = m.id
@@ -289,8 +289,12 @@ async fn inputs(
                           SELECT sum(g.pegged_qty) FROM mrp_pegging g
                           WHERE g.mrp_run_id = u.mrp_run_id AND g.supply_id = u.id)
                 )) IS TRUE AS uncertain,
-                (coalesce(way.available_date, p.effective_avail_date) + coalesce(s.receiving_cutoff_time, time '00:00'))
-                    AT TIME ZONE $2::text AS ready_at
+                CASE WHEN s.receiving_cutoff_time = time '24:00'
+                     THEN ", wamn_mrp::day_start_sql!("coalesce(way.available_date, p.effective_avail_date) + 1", "$2"), "
+                     WHEN coalesce(s.receiving_cutoff_time, time '00:00') = time '00:00'
+                     THEN ", wamn_mrp::day_start_sql!("coalesce(way.available_date, p.effective_avail_date)", "$2"), "
+                     ELSE (coalesce(way.available_date, p.effective_avail_date) + s.receiving_cutoff_time)
+                         AT TIME ZONE $2::text END AS ready_at
          FROM inputs i LEFT JOIN leaves r ON r.id = i.need_id
          LEFT JOIN item part ON part.id = coalesce(r.item_id, i.item_id)
          LEFT JOIN planned_operations op ON i.order_type = 'planned_order' AND op.id = i.need_id

@@ -10,14 +10,32 @@ async fn check(
     to: &str,
     expected: &[(&str, i64)],
 ) -> anyhow::Result<()> {
+    check_at(pool, zone, from, to, from, expected).await
+}
+
+async fn check_at(
+    pool: PgPool,
+    zone: &str,
+    from: &str,
+    to: &str,
+    snapshot: &str,
+    expected: &[(&str, i64)],
+) -> anyhow::Result<()> {
     let start: DateTime<Utc> = from.parse()?;
     let end: DateTime<Utc> = to.parse()?;
+    let at = snapshot.parse::<DateTime<Utc>>()?;
+    let today: NaiveDate =
+        sqlx::query_scalar(concat!("SELECT ", wamn_mrp::planning_date_sql!("$1", "$2")))
+            .bind(at)
+            .bind(zone)
+            .fetch_one(&pool)
+            .await?;
     // Supply one placed slot and its booking to the production query.
     let rows: Vec<(Uuid, Uuid, NaiveDate, NaiveDate, NaiveDate, i64)> = sqlx::query_as(concat!(
         "WITH placed AS (
             SELECT $3::uuid AS slot, $3 AS id, $3 AS operation, $3 AS work_center_id,
                    1 AS line_number, true AS complete, NULL::timestamptz AS real_start,
-                   1::numeric AS share, $4::timestamptz AS scheduled_start_at, $5::timestamptz AS scheduled_end_at
+                   1::numeric AS share, $5::timestamptz AS scheduled_start_at, $6::timestamptz AS scheduled_end_at
          ), spans AS (
             SELECT slot, tstzrange(scheduled_start_at, scheduled_end_at) AS span FROM placed
          ), stations AS (
@@ -30,7 +48,7 @@ async fn check(
         include_str!("../src/extract/published.sql"),
         " ORDER BY day"
     ))
-    .bind(zone).bind(start).bind(Uuid::nil()).bind(start).bind(end)
+    .bind(zone).bind(at).bind(Uuid::nil()).bind(today).bind(start).bind(end)
     .fetch_all(&pool).await?;
     let days: Vec<_> = rows.iter().map(|r| (r.4.to_string(), r.5)).collect();
     assert_eq!(
@@ -121,6 +139,20 @@ async fn gap_across_midnight(pool: PgPool) -> anyhow::Result<()> {
         "1919-03-31T04:00:00Z",
         "1919-03-31T06:00:00Z",
         &[("1919-03-30", 30), ("1919-03-31", 90)],
+    )
+    .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn casey_snapshot_after_rollback(pool: PgPool) -> anyhow::Result<()> {
+    // March 5 began at 13:00 UTC. The 60 minutes of open work move to that date.
+    check_at(
+        pool,
+        "Antarctica/Casey",
+        "2010-03-04T11:00:00Z",
+        "2010-03-04T12:00:00Z",
+        "2010-03-04T15:30:00Z",
+        &[("2010-03-05", 60)],
     )
     .await
 }

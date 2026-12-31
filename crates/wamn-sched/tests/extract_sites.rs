@@ -196,3 +196,28 @@ async fn buckets_across_a_date_change(pool: PgPool) -> TestResult {
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn cutoff_at_24_is_the_first_midnight(pool: PgPool) -> TestResult {
+    let base = Fixture::new(pool.clone()).await?;
+    wamn_mrp::set_planning_timezone(&pool, "Atlantic/Azores").await?;
+    sqlx::query("INSERT INTO sched_site_policy (site_location_id, receiving_cutoff_time) VALUES ($1, '24:00')")
+        .bind(base.site.id).execute(&pool).await?;
+    let schedule = wamn_sched::static_on(
+        &mut *pool.acquire().await?,
+        "2026-10-24T00:00:00Z".parse()?,
+        "2026-10-26T02:00:00Z".parse()?,
+        &[],
+    )
+    .await?;
+    // Saturday ends after 24 hours, before Sunday repeats midnight.
+    assert_eq!(
+        schedule
+            .receiving_cutoffs
+            .values()
+            .next()
+            .ok_or("missing cutoff")?[0],
+        SchedTime(86400)
+    );
+    Ok(())
+}

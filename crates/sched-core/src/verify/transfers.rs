@@ -123,8 +123,8 @@ fn local_clock(days: &[LocalDay]) -> Result<Vec<Stretch>, SchedError> {
     for (midnight, day) in (0_i64..).step_by(86_400).zip(days) {
         let (start, end) = (day.start_at.0, day.end_at.0);
         let length = end.checked_sub(start).ok_or_else(invalid)?;
-        // A change moves the clock by less than one day.
-        if !(1..2 * DAY_S).contains(&length) || previous.is_some_and(|t| t != start) {
+        // A skipped date has equal bounds and one clock change.
+        if !(0..=2 * DAY_S).contains(&length) || previous.is_some_and(|t| t != start) {
             return Err(invalid());
         }
         previous = Some(end);
@@ -155,6 +155,13 @@ fn after_days(clock: &[Stretch], at: SchedTime, days: u32) -> Option<i64> {
     let local =
         at.0.checked_add(here.offset)?
             .checked_add(i64::from(days) * DAY_S)?;
+    // The first stretch of each date starts at its first instant.
+    if local % DAY_S == 0 {
+        return clock
+            .iter()
+            .find(|s| s.from.checked_add(s.offset) == Some(local))
+            .map(|s| s.from);
+    }
     // The last stretch that begins by this local time has the later of two
     // equal times and also the old clock of a skipped time.
     let there = clock
@@ -371,4 +378,44 @@ impl Transfer<'_> {
         }
         expected
     }
+}
+
+#[test]
+fn skipped_date_in_transfer_clock() -> Result<(), SchedError> {
+    // Apia skipped December 30. Two calendar days from December 29 take 24 hours.
+    let days = [
+        (0, DAY_S, None),
+        (DAY_S, DAY_S, Some(SchedTime(DAY_S))),
+        (DAY_S, 2 * DAY_S, None),
+    ]
+    .map(|(start, end, clock_change_at)| LocalDay {
+        start_at: SchedTime(start),
+        end_at: SchedTime(end),
+        clock_change_at,
+    });
+    let clock = local_clock(&days)?;
+    assert_eq!(after_days(&clock, SchedTime(0), 2), Some(DAY_S));
+    Ok(())
+}
+
+#[test]
+fn verify_repeated_midnight_arrival() -> Result<(), SchedError> {
+    // The second day repeats its first hour. The trip takes 24 hours.
+    let days = [
+        LocalDay {
+            start_at: SchedTime(0),
+            end_at: SchedTime(DAY_S),
+            clock_change_at: None,
+        },
+        LocalDay {
+            start_at: SchedTime(DAY_S),
+            end_at: SchedTime(2 * DAY_S + 3600),
+            clock_change_at: Some(SchedTime(DAY_S + 3600)),
+        },
+    ];
+    assert_eq!(
+        after_days(&local_clock(&days)?, SchedTime(0), 1),
+        Some(DAY_S)
+    );
+    Ok(())
 }

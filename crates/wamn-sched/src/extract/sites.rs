@@ -10,6 +10,16 @@ use uuid::Uuid;
 use super::Clock;
 use crate::{Error, convert::key};
 
+macro_rules! site_days {
+    () => {
+        concat!(
+            include_str!("site_dates.sql"),
+            include_str!("../../../wamn-mrp/src/extract/day_starts.sql"),
+            include_str!("site_bounds.sql")
+        )
+    };
+}
+
 /// Expand site working days and local receiving cutoffs (S1–S3, S25, S27).
 ///
 /// The first day starts as in [local_days].
@@ -20,24 +30,22 @@ pub(super) async fn day_tables(
     timezone: &str,
     end: DateTime<Utc>,
 ) -> Result<(Vec<SiteDayTable>, BTreeMap<ExtKey, Vec<SchedTime>>), Error> {
-    let rows = sqlx::query(
+    let rows = sqlx::query(concat!(
+        site_days!(),
         "SELECT l.site_location_id,
-                CASE WHEN d = date_trunc('day', $1 AT TIME ZONE $3) AND $1 < d AT TIME ZONE $3
-                     THEN $1 - (($1 AT TIME ZONE $3) - d) ELSE d AT TIME ZONE $3 END AS day_start_at,
-                (d + interval '1 day') AT TIME ZONE $3 AS day_end_at,
-                (d::date + coalesce(p.receiving_cutoff_time, time '00:00')) AT TIME ZONE $3 AS cutoff_at,
+                horizon.s AS day_start_at, horizon.e AS day_end_at,
+                CASE WHEN coalesce(p.receiving_cutoff_time, time '00:00') = time '00:00' THEN s
+                     WHEN p.receiving_cutoff_time = time '24:00' THEN e
+                     ELSE (d + p.receiving_cutoff_time) AT TIME ZONE $3 END AS cutoff_at,
                 coalesce(e.working_day,
                          c.workday_mask & (1 << (extract(isodow FROM d)::int - 1)) <> 0) AS working
          FROM location_calendar l
          JOIN calendar c ON c.id = l.calendar_id AND c.active
          LEFT JOIN sched_site_policy p ON p.site_location_id = l.site_location_id
-         CROSS JOIN generate_series(
-             date_trunc('day', $1::timestamptz AT TIME ZONE $3::text),
-             date_trunc('day', $2::timestamptz AT TIME ZONE $3::text),
-             interval '1 day') d
+         CROSS JOIN horizon
          LEFT JOIN calendar_exception e ON e.calendar_id = c.id AND e.exception_date = d::date
-         ORDER BY l.site_location_id, d",
-    )
+         ORDER BY l.site_location_id, d"
+    ))
     .bind(clock.snapshot_at)
     .bind(end)
     .bind(timezone)
@@ -68,9 +76,6 @@ pub(super) async fn day_tables(
 }
 
 /// Expand every date of the planning time zone with its clock change, if any.
-///
-/// If midnight occurs twice, `AT TIME ZONE` gives the second one. A run that starts before
-/// it has a first day from the first midnight, so the first day always contains time zero.
 pub(super) async fn local_days(
     db: &mut PgConnection,
     clock: Clock,
@@ -81,26 +86,18 @@ pub(super) async fn local_days(
     // On a day without 24 hours, find the first instant with the new clock.
     // Search in steps of 15 minutes first, because each second costs time.
     let rows = sqlx::query_as::<_, Day>(
-        "SELECT s, e, CASE WHEN e - s <> interval '24 hours' THEN (
+        concat!(site_days!(), "SELECT s, e, CASE WHEN s=e THEN s WHEN e - s <> interval '24 hours' THEN (
                     SELECT min(t) FROM (
                         SELECT coalesce(min(q), e) AS q FROM generate_series(s, e, interval '15 minutes') q
                         WHERE (q AT TIME ZONE $3) - (q AT TIME ZONE 'UTC') <> old.shift
                     ) step, generate_series(q - interval '15 minutes', q, interval '1 second') t
                     WHERE (t AT TIME ZONE $3) - (t AT TIME ZONE 'UTC') <> old.shift
                 ) END
-         FROM generate_series(
-             date_trunc('day', $1::timestamptz AT TIME ZONE $3::text),
-             date_trunc('day', $2::timestamptz AT TIME ZONE $3::text),
-             interval '1 day') d
-         CROSS JOIN LATERAL (
-             SELECT CASE WHEN d = date_trunc('day', $1 AT TIME ZONE $3) AND $1 < d AT TIME ZONE $3
-                         THEN $1 - (($1 AT TIME ZONE $3) - d) ELSE d AT TIME ZONE $3 END,
-                    (d + interval '1 day') AT TIME ZONE $3
-         ) day(s, e)
+         FROM horizon
          CROSS JOIN LATERAL (
              SELECT ((s - interval '1 second') AT TIME ZONE $3) - ((s - interval '1 second') AT TIME ZONE 'UTC')
          ) old(shift)
-         ORDER BY d",
+         ORDER BY d"),
     )
     .bind(clock.snapshot_at)
     .bind(end)
@@ -109,13 +106,11 @@ pub(super) async fn local_days(
     .await?;
     let mut days = Vec::with_capacity(rows.len());
     for (start, end, change) in rows {
-        if let Some(day) = clock.interval(start, end)? {
-            days.push(LocalDay {
-                start_at: day.start_at,
-                end_at: day.end_at,
-                clock_change_at: change.map(|at| clock.to_sched(at)).transpose()?,
-            });
-        }
+        days.push(LocalDay {
+            start_at: clock.to_sched(start)?,
+            end_at: clock.to_sched(end)?,
+            clock_change_at: change.map(|at| clock.to_sched(at)).transpose()?,
+        });
     }
     Ok(days)
 }
@@ -130,17 +125,8 @@ pub(super) async fn load_buckets(
     end: DateTime<Utc>,
 ) -> Result<Vec<LoadBucketDef>, Error> {
     let rows = sqlx::query_as::<_, (NaiveDate, DateTime<Utc>, DateTime<Utc>)>(concat!(
-        "WITH local_dates AS (
-                 SELECT d::date AS day, $3::text AS zone
-                 FROM generate_series(
-                     date_trunc('day', $1::timestamptz AT TIME ZONE $3::text),
-                     date_trunc('day', $2::timestamptz AT TIME ZONE $3::text) + interval '1 day',
-                     interval '1 day') d
-             )",
-        include_str!("../../../wamn-mrp/src/extract/day_starts.sql"),
-        "SELECT day, greatest($1, start_at),
-                    least($2, lead(start_at, 1, $2) OVER (ORDER BY day))
-             FROM day_starts ORDER BY day"
+        site_days!(),
+        "SELECT d, greatest($1,s), least($2,e) FROM horizon ORDER BY d"
     ))
     .bind(clock.snapshot_at)
     .bind(end)
