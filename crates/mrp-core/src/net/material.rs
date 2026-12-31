@@ -220,8 +220,9 @@ pub(super) fn run(
             }
             let start = plan.result.planned_orders.len();
             let lots = input.run(
-                |a, b| routes.common_source(a, b),
-                |peaks, t| {
+                plan,
+                |plan, first, t| routes.group_window(node, first, t, &plan.rows),
+                |plan, peaks, t| {
                     let i = plan.result.planned_orders.len();
                     routes.group_lots(plan, pool, node, peaks, t)?;
                     Ok(plan.result.planned_orders[i..]

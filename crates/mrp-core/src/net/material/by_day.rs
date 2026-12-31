@@ -102,10 +102,11 @@ impl Input {
         }
     }
 
-    pub fn run(
+    pub fn run<S, F: Fn(NaiveDate) -> bool>(
         &mut self,
-        common: impl Fn(NaiveDate, NaiveDate) -> bool,
-        mut size: impl FnMut(&[Peak], TriggerType) -> Result<Vec<Decimal>, PlanError>,
+        state: &mut S,
+        group: impl Fn(&S, Peak, TriggerType) -> Result<F, PlanError>,
+        mut size: impl FnMut(&mut S, &[Peak], TriggerType) -> Result<Vec<Decimal>, PlanError>,
     ) -> Result<Vec<Lot>, PlanError> {
         let mut balance = self.prepare()?;
         let mut lots = Vec::new();
@@ -135,11 +136,16 @@ impl Input {
                 let mut future = balance;
                 if !floor {
                     use std::ops::Bound::{Excluded, Unbounded};
+                    let mut accepts = None;
                     for (&next, row) in self.days.range((Excluded(date), Unbounded)) {
-                        if !self.together(date, next)
-                            || !row.missing.is_zero()
-                            || !common(date, next)
-                        {
+                        if !self.together(date, next) || !row.missing.is_zero() {
+                            break;
+                        }
+                        let valid = match &accepts {
+                            Some(valid) => valid,
+                            None => accepts.insert(group(state, peaks[0], trigger)?),
+                        };
+                        if !valid(next) {
                             break;
                         }
                         future = sub(add(future, row.supply)?, add(row.need, row.expired)?)?;
@@ -157,7 +163,7 @@ impl Input {
                 let last = peaks[peaks.len() - 1].date;
                 let mut covered = Decimal::ZERO;
                 let mut pending = peaks.iter().peekable();
-                for units in size(&peaks, trigger)? {
+                for units in size(state, &peaks, trigger)? {
                     while pending.next_if(|p| p.units <= covered).is_some() {}
                     let due = pending.peek().map_or(last, |p| p.date);
                     lots.push(Lot {

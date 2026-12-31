@@ -550,11 +550,36 @@ impl Replenishment<'_> {
     }
 }
 
-impl Routes<'_> {
-    pub(super) fn common_source(&self, first: NaiveDate, last: NaiveDate) -> bool {
-        let (_, sources) = self.for_schedule(first);
-        let (choice, _) = sources_for(self.sources, last, self.snapshot);
-        sources.iter().any(|source| source.valid_on(choice))
+impl<'a> Routes<'a> {
+    /// Check later days against the source for the first shortage alone.
+    /// POQ keeps all sources that can supply the first day.
+    pub(super) fn group_window<'b>(
+        &'b self,
+        node: &PoolNodeKey,
+        first: Peak,
+        trigger_type: TriggerType,
+        rows: &PlanRows,
+    ) -> Result<impl Fn(NaiveDate) -> bool + use<'a, 'b>, PlanError> {
+        let (_, mut sources) = self.for_schedule(first.date);
+        if sources.len() > 1 && self.policy.lot_sizing_rule != LotSizingRule::Poq {
+            let (source, _) = self.on(
+                &Trigger {
+                    node,
+                    trigger_type,
+                    day: first.date,
+                    target: ReorderTarget::Good(first.units),
+                    last_choice: None,
+                    period: &[first],
+                },
+                rows,
+            )?;
+            sources.clear();
+            sources.push(source);
+        }
+        Ok(move |last| {
+            let (choice, _) = sources_for(self.sources, last, self.snapshot);
+            sources.iter().any(|source| source.valid_on(choice))
+        })
     }
 
     pub(super) fn group_lots(
