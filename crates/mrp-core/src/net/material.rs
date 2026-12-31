@@ -290,32 +290,35 @@ fn assign(
             k.clone(),
         )
     });
-    let mut first = 0;
+    // Each link holds the next live balance. The last slot is the head.
+    // Bypass exhausted balances even when an earlier one must stay for
+    // a different use date or a different rework job.
+    let head = available.len();
+    let mut next: Vec<_> = (1..=head).chain([0]).collect();
     for i in 0..plan.result.requirements.len() {
         let r = &plan.result.requirements[i];
         let (id, date) = (r.id, r.need_date);
         let mut need = pool.open_qty[&id];
-        for (key, left) in &mut available[first..] {
-            if need.is_zero() {
-                break;
-            }
+        let mut previous = head;
+        while !need.is_zero() && next[previous] != head {
+            let current = next[previous];
+            let (key, left) = &mut available[current];
             #[cfg(test)]
             costs::VISITS.with(|n| n.set(n.get() + 1));
-            if left.is_zero()
-                || expiry(&pool.supplies[key], plan.calc_horizon_date).is_some_and(|last| {
-                    last < pool.real_rows.get(&id).map_or(date, |row| row.need_date)
-                })
-                || pool.rework.circular(id, key)
+            if expiry(&pool.supplies[key], plan.calc_horizon_date).is_some_and(|last| {
+                last < pool.real_rows.get(&id).map_or(date, |row| row.need_date)
+            }) || pool.rework.circular(id, key)
             {
+                previous = current;
                 continue;
             }
             let take = need.min(*left);
             peg(plan, pool, id, key, take)?;
             *left = sub(*left, take)?;
             need = sub(need, take)?;
-        }
-        while first < available.len() && available[first].1.is_zero() {
-            first += 1;
+            if left.is_zero() {
+                next[previous] = next[current];
+            }
         }
     }
     pool.queue
