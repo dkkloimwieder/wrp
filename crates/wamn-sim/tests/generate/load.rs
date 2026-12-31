@@ -217,3 +217,33 @@ fn only_the_source_with_the_first_priority_counts() {
     }
     assert_eq!(load(&shop), (Decimal::ZERO, 7.into()));
 }
+
+#[test]
+fn dated_load_checks_each_day_inside_the_period() {
+    let (mut shop, _, frame) = pumps();
+    shop.source(&frame).max_order_qty = Some(1.into());
+    shop.policy(&frame).combine_days = 7;
+    // 50,000 and 50,001 unit lots each fit their day.
+    assert!(
+        of_lines(
+            &shop.factory(),
+            &lines(&frame, &[(0, 50_000), (1, 50_001)]),
+            7
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn a_light_day_cannot_hide_an_overloaded_day() {
+    let (mut shop, _, frame) = pumps();
+    shop.source(&frame).max_order_qty = Some(1.into());
+    shop.policy(&frame).combine_days = 1;
+    // D0 alone needs 100,001 unit lots even though D1 needs only one.
+    assert_eq!(
+        of_lines(&shop.factory(), &lines(&frame, &[(0, 100_001), (1, 1)]), 7),
+        Err(DemandFault::LargeQuantity {
+            item: "FRAME".into()
+        })
+    );
+}

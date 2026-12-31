@@ -253,6 +253,9 @@ impl<'a> PoolState<'a> {
             let index = self
                 .queue
                 .partition_point(|other| self.supplies[other].queue_key(other) < position);
+            #[cfg(test)]
+            super::material::costs::MOVES
+                .with(|n| n.set(n.get() + index.min(self.queue.len() - index)));
             self.queue.insert(index, key.clone());
         }
         let previous = self.supplies.insert(key, balance);

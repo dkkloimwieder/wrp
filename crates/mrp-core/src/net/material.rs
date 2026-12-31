@@ -299,6 +299,8 @@ fn assign(
             if need.is_zero() {
                 break;
             }
+            #[cfg(test)]
+            costs::VISITS.with(|n| n.set(n.get() + 1));
             if left.is_zero()
                 || expiry(&pool.supplies[key], plan.calc_horizon_date).is_some_and(|last| {
                     last < pool.real_rows.get(&id).map_or(date, |row| row.need_date)
@@ -319,4 +321,72 @@ fn assign(
     pool.queue
         .retain(|k| !pool.supplies[k].remaining_qty.is_zero());
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) mod costs {
+    use crate::{
+        ExpiringStock, ExtKey, LotSizingRule, PlanError,
+        fixture::{SnapshotBuilder, day},
+        plan,
+    };
+    use rust_decimal::Decimal;
+    use std::cell::Cell;
+    thread_local! {
+        pub static MOVES: Cell<usize> = const { Cell::new(0) };
+        pub static VISITS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn alternating_arrivals_do_not_shift_the_queue_per_lot() -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("gear");
+        let bom = b.bom(&item);
+        b.make(&item, &bom, 1);
+        b.sale(&item, 1500, 0);
+        let mut s = b.build();
+        s.calc_horizon_date = day(30);
+        s.display_horizon_date = day(20);
+        s.policies[0].lot_sizing_rule = LotSizingRule::Foq;
+        s.policies[0].fixed_order_qty = Some(3.into());
+        let a = &mut s.sources[0];
+        a.min_order_qty = 1.into();
+        a.max_order_qty = Some(2.into());
+        a.lead_time_fixed_days = Some(Decimal::ZERO);
+        a.lead_time_per_unit_days = Some(Decimal::ONE);
+        // 500 batches of 3 make 500 pairs of 2 and 1 due and released D0, arriving D2 and D1.
+        MOVES.set(0);
+        let r = plan(&s)?;
+        assert_eq!(r.planned_orders.len(), 1000);
+        assert!(MOVES.get() <= 1000, "{} shifts", MOVES.get());
+        Ok(())
+    }
+
+    #[test]
+    fn expired_stock_does_not_force_rescans_of_spent_orders() -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("gear");
+        b.buy(&item, 1);
+        b.free_stock(&item, 0);
+        for _ in 0..1000 {
+            b.sale(&item, 1, 3);
+        }
+        let mut s = b.build();
+        s.calc_horizon_date = day(30);
+        s.display_horizon_date = day(20);
+        s.sources[0].max_order_qty = Some(1.into());
+        s.opening_stock[0].expiring.insert(
+            ExtKey("A".into()),
+            ExpiringStock {
+                free_qty: Decimal::ONE,
+                last_usable_date: day(0),
+            },
+        );
+        // Each D3 sale takes one new purchase released D2. The expired unit cannot help.
+        VISITS.set(0);
+        let r = plan(&s)?;
+        assert_eq!(r.peggings.len(), 1000);
+        assert!(VISITS.get() <= 2000, "{} visits", VISITS.get());
+        Ok(())
+    }
 }

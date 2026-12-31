@@ -180,3 +180,74 @@ fn separate_due_days_have_separate_limits() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn poq_deadline_uses_both_minimum_lots() -> TestResult {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    let bom = b.bom(&item);
+    b.make(&item, &bom, 1);
+    b.buy(&item, 7);
+    for (date, q) in [(0, 11), (1, 2), (2, 1)] {
+        b.sale(&item, q, date);
+    }
+    let mut s = short_plan(b);
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(7);
+    let a = &mut s.sources[0];
+    a.min_order_qty = 6.into();
+    a.max_order_qty = Some(10.into());
+    a.lead_time_fixed_days = Some(Decimal::ZERO);
+    a.lead_time_per_unit_days = Some(Decimal::ONE);
+    // D0 alone takes 6 + 6, both released D0 and ready D6 before buying on D7.
+    // The spare unit covers half of D1. One more make lot of 6 due D1
+    // covers the rest of D1 and D2, also released D0 and ready D6.
+    let r = plan(&s)?;
+    assert_eq!(r.planned_orders.len(), 3);
+    for (o, d) in r.planned_orders.iter().zip([0, 0, 1]) {
+        assert_eq!(o.item_source_id, s.sources[0].id);
+        assert_eq!(
+            (o.quantity, o.release_date, o.mrp_due_date, o.available_date),
+            (6.into(), day(0), Some(day(d)), day(6))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn grouped_surplus_counts_on_the_first_due_day() -> TestResult {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 0);
+    b.sale(&item, 1, 0);
+    b.sale(&item, 300_002, 1);
+    let mut s = short_plan(b);
+    s.sources[0].max_order_qty = Some(3.into());
+    s.policies[0].combine_days = 7;
+    // One purchase of 3 released and due D0 leaves 2 for D1.
+    // The other 300,000 need 100,000 purchases of 3 released and due D1.
+    let r = plan(&s)?;
+    assert_eq!(r.planned_orders.len(), 100_001);
+    for (i, o) in r.planned_orders.iter().enumerate() {
+        let date = day(i32::from(i != 0));
+        assert_eq!(
+            (o.quantity, o.release_date, o.mrp_due_date),
+            (3.into(), date, Some(date))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unused_vendor_spends_no_lots() -> TestResult {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 1);
+    b.buy(&item, 2);
+    b.sale(&item, 100_001, 3);
+    let mut s = short_plan(b);
+    s.sources[1].max_order_qty = Some(1.into());
+    s.sources[1].priority = 2;
+    // A supplies all 100,001 in one purchase released D2 and due D3.
+    check_orders(&s, &[(0, 100_001, 2, 3, 3)])
+}
