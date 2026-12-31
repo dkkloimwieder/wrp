@@ -38,6 +38,9 @@
     FROM booking_dates JOIN pair_bounds b USING (first_day, last_day)
     WHERE greatest(lower(span), b.start_at) < least(upper(span), b.end_at)
     GROUP BY 1, 2
+), endpoint_dates AS MATERIALIZED (
+    SELECT DISTINCT ON (at_time) at_time, day - (at_time < start_at)::int AS planning_date
+    FROM endpoints JOIN day_starts ON day = tomorrow
 ), loads AS (
     -- Keep later days first. Today takes the rest, including work that
     -- no longer fits between now and the end of today's slot.
@@ -48,8 +51,10 @@
     FROM placed LEFT JOIN days USING (slot) LEFT JOIN worked USING (slot)
     WHERE complete
 )
-SELECT id, operation, (scheduled_start_at AT TIME ZONE $1)::date,
-       greatest((scheduled_end_at AT TIME ZONE $1)::date, $4::date), day,
+SELECT id, operation, first_date.planning_date,
+       greatest(last_date.planning_date, $4::date), loads.day,
        least(seconds, greatest(0, round(least(total * share, total - elapsed)) - later))::bigint,
        line_number, scheduled_start_at, scheduled_end_at
 FROM loads
+JOIN endpoint_dates first_date ON first_date.at_time = scheduled_start_at
+JOIN endpoint_dates last_date ON last_date.at_time = scheduled_end_at

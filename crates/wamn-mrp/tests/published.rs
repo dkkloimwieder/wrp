@@ -24,6 +24,12 @@ async fn check_at(
     let start: DateTime<Utc> = from.parse()?;
     let end: DateTime<Utc> = to.parse()?;
     let at = snapshot.parse::<DateTime<Utc>>()?;
+    let expected_start: NaiveDate =
+        sqlx::query_scalar(concat!("SELECT ", wamn_mrp::planning_date_sql!("$1", "$2")))
+            .bind(start)
+            .bind(zone)
+            .fetch_one(&pool)
+            .await?;
     let today: NaiveDate =
         sqlx::query_scalar(concat!("SELECT ", wamn_mrp::planning_date_sql!("$1", "$2")))
             .bind(at)
@@ -50,6 +56,16 @@ async fn check_at(
     ))
     .bind(zone).bind(at).bind(Uuid::nil()).bind(today).bind(start).bind(end)
     .fetch_all(&pool).await?;
+    for row in &rows {
+        assert_eq!(row.2, expected_start);
+        assert!(
+            row.2 <= row.3 && row.4 <= row.3,
+            "start {} finish {} load {}",
+            row.2,
+            row.3,
+            row.4
+        );
+    }
     let days: Vec<_> = rows.iter().map(|r| (r.4.to_string(), r.5)).collect();
     assert_eq!(
         days.iter().map(|r| r.1).sum::<i64>(),
@@ -153,6 +169,34 @@ async fn casey_snapshot_after_rollback(pool: PgPool) -> anyhow::Result<()> {
         "2010-03-04T12:00:00Z",
         "2010-03-04T15:30:00Z",
         &[("2010-03-05", 60)],
+    )
+    .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn casey_finish(pool: PgPool) -> anyhow::Result<()> {
+    // March 5 started at 13:00 UTC. The next 90 booked minutes finish on March 5.
+    check_at(
+        pool,
+        "Antarctica/Casey",
+        "2010-03-04T14:00:00Z",
+        "2010-03-04T15:30:00Z",
+        "2010-03-04T12:00:00Z",
+        &[("2010-03-05", 90)],
+    )
+    .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn casey_start(pool: PgPool) -> anyhow::Result<()> {
+    // Both endpoints of these 15 minutes display March 4 after March 5 began.
+    check_at(
+        pool,
+        "Antarctica/Casey",
+        "2010-03-04T15:15:00Z",
+        "2010-03-04T15:30:00Z",
+        "2010-03-04T12:00:00Z",
+        &[("2010-03-05", 15)],
     )
     .await
 }

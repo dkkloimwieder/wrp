@@ -147,7 +147,8 @@ fn move_days(
 ) -> Option<SchedTime> {
     let index = days.partition_point(|day| day.end_at <= at);
     let from = days.get(index).filter(|day| day.start_at <= at)?;
-    let to = days.get(target(index)?)?;
+    let target = target(index)?;
+    let to = days.get(target)?;
     let mut clock_s = at.0.checked_sub(from.start_at.0)?;
     if from.clock_change_at.is_some_and(|change| change <= at) {
         clock_s = clock_s.checked_add(clock_step(from)?)?;
@@ -155,6 +156,15 @@ fn move_days(
     // The inverse search needs the latest possible dispatch.
     if forward && clock_s == 0 {
         return Some(to.start_at);
+    }
+    // A rollback after midnight can repeat the end of the previous date.
+    // Resolve that wall time on the later offset, just as within a day.
+    if let Some(next) = days.get(target + 1)
+        && let Some(change) = next.clock_change_at
+        && let Some(later) = next.end_at.0.checked_sub(2 * DAY_S)?.checked_add(clock_s)
+        && later >= change.0
+    {
+        return Some(SchedTime(later));
     }
     let old_clock = to.start_at.0.checked_add(clock_s)?;
     let new_clock = old_clock.checked_sub(clock_step(to)?)?;
@@ -247,6 +257,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn casey_late_evening() {
+        // Casey repeats 23:30 when day five rolls back three hours at 02:00.
+        // One transit day from 23:30 on day three takes 27 hours.
+        let days = local_days(7200, -10800);
+        let dispatch = SchedTime(4 * DAY_S - 1800);
+        assert_eq!(
+            add_local_days(&days, dispatch, 1),
+            Some(SchedTime(dispatch.0 + 27 * 3600))
+        );
     }
 
     #[test]

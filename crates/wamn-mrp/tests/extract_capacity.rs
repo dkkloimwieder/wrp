@@ -2587,3 +2587,16 @@ async fn shift_ending_at_24_stops_at_first_midnight(pool: PgPool) -> Result<()> 
     assert_eq!(center(&s, f.site.work_center)?.on(day(293)).station_s, 0);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn monday_24_to_24(pool: PgPool) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    sqlx::query("DELETE FROM shift_calendar_window WHERE weekday = 1")
+        .execute(&pool)
+        .await?;
+    // Monday 24:00 to Tuesday 24:00 covers all 24 hours of Tuesday in UTC.
+    sqlx::query("INSERT INTO shift_calendar_window SELECT uuidv7(),id,0,'24:00','24:00',NULL FROM shift_calendar").execute(&pool).await?;
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(center(&s, f.site.work_center)?.on(day(1)).station_s, 86400);
+    Ok(())
+}

@@ -1,7 +1,9 @@
-    SELECT day, start_at, lead(start_at) OVER (ORDER BY day) AS end_at FROM day_starts
+    SELECT day, start_at, lead(start_at) OVER (ORDER BY day) AS end_at,
+           lead(start_at, 2) OVER (ORDER BY day) AS following_end_at FROM day_starts
 ), shifts AS (
     SELECT w.shift_calendar_id, opening AS start_at,
            CASE WHEN w.end_time IS NULL THEN opening + make_interval(secs => w.duration_s)
+                WHEN w.start_time = time '24:00' AND w.end_time = time '24:00' THEN dates.following_end_at
                 WHEN w.end_time IN (time '00:00', time '24:00') THEN dates.end_at
                 ELSE (day + (w.end_time <= w.start_time)::int + w.end_time)
                      AT TIME ZONE b.zone END AS end_at
