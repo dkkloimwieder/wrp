@@ -1746,6 +1746,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Forecast boundaries. Older buckets and sales beyond the calculation cutoff can affect matching. Extraction withholds reserved supply for those later sales, and the planner creates no requirements for them.
 - Fixed order quantity (FOQ). The engine repeats the legal split of one fixed quantity until supply covers the shortage. The fixed quantity counts units started, so a yield of 80 turns a batch of 10 into 8 good units. Later demand can use the surplus.
 - Period order quantity (POQ). The period starts at the first uncovered need and lasts `period_order_days` days.
+  Past needs stay separate and do not start a period.
   Order for the largest shortage in the window that shares a source. Count each receipt once and keep the limit on total units.
 - Reorder point (ROP). This threshold triggers one common pool decision after hard allocations and before free supply assignment. Inventory position equals free stock plus dependable open supply minus remaining demand due through Day 0.
   Free stock includes all lot lines usable on Day 0. Source selection starts on Day 0.
@@ -2070,7 +2071,7 @@ The MRP document or an explicit user decision sets these rules.
 | 5 | Posting scope | `ops.rs` updates balances and reservations directly in one transaction per purchase receipt or build. At adoption, WAMN supplies the posting commands and inventory history. | quantities, allocation |
 | 6a | Lot order | When a source sets a maximum, each lot starts at its legal minimum. The planner fills earlier lots first, with or without an order multiple. | quantities |
 | 6b | Daily lot count | The planner allows 100,000 lots per item, site and MRP due date. Count all pools, safety stock refills and FOQ repetitions together. | quantities |
-| 6c | Combined needs | MRP groups L4L and POQ shortages for `combine_days` calendar days. The database defaults to 1. Old snapshots use 0. For values above 1, set `reschedule_out_dampener_days` to `combine_days - 1`. | quantities, dates, coverage |
+| 6c | Combined needs | MRP groups POQ shortages for `period_order_days` calendar days and L4L shortages for `combine_days` calendar days. The database defaults to 1. Old snapshots use 0. For values above 1, set `reschedule_out_dampener_days` to `combine_days - 1`. | quantities, dates, coverage |
 | 7 | Source interval | Both effective and expiration dates count. Sources can overlap. In a gap, use the last earlier day with a valid source in the calculation period. If none came earlier, use the first later day with a valid source. | quantities, dates, coverage |
 | 8 | Phantom rows | Each phantom keeps an intermediate requirement without pegs. Its children inherit demand and supply links, its leaves determine coverage and risk, and firming freezes only the leaves. | coverage, firm planned orders |
 | 9 | Planned order surplus | Unused units carry forward. Every open receipt follows the same tolerance. | quantities, dates, coverage |

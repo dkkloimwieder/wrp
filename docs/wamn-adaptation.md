@@ -379,6 +379,7 @@ The planner cannot recover rows that the caller omits.
   Give it a positive `free_qty` in base units and the same `last_usable_date` across all pools and sites.
   Version 2 snapshots can omit the map when empty. Receipts and planned orders never expire.
 - POQ. Start the period at the first uncovered need. Use `period_order_days` for its length.
+  Past needs stay separate and do not start a period.
   Size the lots for the largest shortage in the window. Keep refills separate.
 - Receipts. Set `SupplyOccurrence.received_qty` in base units. Count each purchase receipt once.
   Give each release its named receipts and its share of unnamed receipts. Leave the rest on the line.
