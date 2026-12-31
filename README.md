@@ -2098,7 +2098,7 @@ The MRP document or an explicit user decision sets these rules.
 | 36a | Run control | Successful simulations use `completed`, and all sites share one database timezone. Release statuses cannot mean both open and closed. | dates, coverage |
 | 37 | Snapshot firming | Under v2.3, firming uses the published snapshot without revalidating live demand. Cancellation after publication does not prevent a planner from firming the order, and the next run reflects the change. | firm planned orders |
 | 38a | Unsupported policies | During Phase 2 development, the engine had to reject active policies that required unavailable features. The error named the item, site and policy. | none |
-| 39a | Period lots | POQ starts with the peak cumulative deficit and counts each eligible receipt once. Check source lists before the choice. Check a later need's cutoff only if the lot arrives after its need date. Stop before the first need that fails this check. Check the shorter window and the trigger before the final choice. | quantities |
+| 39a | Period lots | POQ starts with the peak cumulative deficit and counts each eligible receipt once. Check source lists before the choice. Check a later need's cutoff only if the lot arrives after its need date. Stop before the first need that fails this check. Check the shorter window and the trigger before the final choice. Use the largest lot after reserving the minimum for each other lot to check the delivery date. | quantities |
 | 39b | Fixed lots | FOQ repeats the complete legal split until its actual cumulative quantity covers the shortage. If a target of ten yields two legal lots of six, one repetition covers eleven. | quantities |
 | 40 | Forecast window | A sale on `s` consumes `[s - back, s + fwd]` backward from `s`, then forward, nearest first in each direction. Section 5 rows 20 and 21 govern. | quantities, dates |
 | 41 | Residual forecast | Eligible positive residual forecasts in the common pool keep their original dates and ordinary late reporting. Matching history outside the demand window, zero residuals, project forecasts and fulfilled sales create no requirements. | quantities, dates |
@@ -2161,6 +2161,8 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 - Overdue operations. Opening stock counts as on time for input coverage, and its peg stays undated. For job completion, the planner counts working days from the input need date to Day 0 as delay.
 - Scrap exhaustion. An order calls for 10 outputs and 11 gross input units. After the plant builds 5 outputs and consumes all 11 input units, the remaining 5 outputs show zero input demand. If the job needs more material, record it on the work order.
 - The planner rejects more than 100,000 lots for one item at one site on one MRP due date. Dividing a need into several lines on that day does not raise the limit.
+  Each lot counts on the first date it covers, even when some of its units cover later dates. A source that loses the comparison uses no lots.
+  The generator checks dated demand for each day separately, including parts. It still uses grouping periods to estimate setup hours.
 - POQ refill sizing counts free stock on the check day. It misses the loss of unused units when a lot expires later in the window.
 - With combination off, a lot for a later need can arrive first. A make source can finish a small lot before a larger lot.
   A faster buy source can also become valid between two needs.
