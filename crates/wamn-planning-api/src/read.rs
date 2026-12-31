@@ -141,10 +141,14 @@ pub(crate) async fn scheduling_summary(
     let requested = requested_run(&uri, true)?;
     let mut tx = snapshot(&pool).await?;
     let run = finished_schedule(&mut tx, requested).await?;
-    let body = sqlx::query_scalar(include_str!("read/summary.sql"))
-        .bind(run)
-        .fetch_one(&mut *tx)
-        .await?;
+    let body = sqlx::query_scalar(concat!(
+        include_str!("read/summary_dates.sql"),
+        include_str!("../../wamn-mrp/src/extract/day_starts.sql"),
+        include_str!("read/summary.sql")
+    ))
+    .bind(run)
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(json(body))
 }

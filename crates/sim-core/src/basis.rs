@@ -86,7 +86,7 @@ impl Period {
             return Err(error::invalid_clock("the run needs a counted day"));
         }
         Ok(Self {
-            // Time zero is the later midnight if the clock shows two of them.
+            // Count only time since the run began.
             counted_from: clock.day(first_date)?.first_midnight_at.max(SchedTime(0)),
             end_at: clock.day(end_date)?.first_midnight_at,
             first_date,

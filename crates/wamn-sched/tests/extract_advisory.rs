@@ -753,3 +753,34 @@ async fn early_start_uses_local_dates_across_the_spring_clock_change(pool: PgPoo
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn first_midnight_before_and_after_conversion(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let mut options = SchedFixture { base: &f }.options();
+    wamn_mrp::set_planning_timezone(&pool, "Atlantic/Azores").await?;
+    options.mrp_run_id = Some(splits(&f).await?);
+    sqlx::raw_sql("UPDATE mrp_planned_order SET release_date='2026-10-25',receipt_date='2026-10-26',available_date='2026-10-26';
+         UPDATE bom_operation SET run_rate=10;
+         UPDATE mrp_run SET status='published';
+         UPDATE mrp_planning_control SET authoritative_run_id=(SELECT id FROM mrp_run);")
+        .execute(&pool).await?;
+    options.snapshot_at = at(292);
+    options.horizon_end_at = at(296);
+    let planned = extract(&pool, &options).await?.snapshot.orders;
+    let id = sqlx::query_scalar("SELECT id FROM mrp_planned_order WHERE split_index=1")
+        .fetch_one(&pool)
+        .await?;
+    let firm = wamn_mrp::firm_planned_order(&pool, id).await?.id;
+    let job = wamn_mrp::convert_firm_planned_order(&pool, firm).await?;
+    let start: DateTime<Utc> =
+        sqlx::query_scalar("SELECT planned_start_at FROM work_order WHERE id=$1")
+            .bind(job.order_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        (planned[0].earliest_start_at, start),
+        (Some(SchedTime(86400)), at(293))
+    );
+    Ok(())
+}

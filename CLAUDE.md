@@ -234,6 +234,7 @@ The repository separates planning, database access, and migrations.
   Publication firms a job when its first operation has a slot in the firm window.
   Until the schedule gives the job an end, MRP keeps its due date.
   Count open shifts of the booked station from the actual start to the snapshot. Use the work center only when no station is booked.
+  Split published slots and daily loads at the first local midnight. If the clock skips midnight, use the first instant of the day.
 
 - `migrations/0036_supply_links.sql` stores `supply_links` on the system and the schedule.
   Use `mrp_core::shared::pools` for live balances after hard allocations.
@@ -296,7 +297,7 @@ The repository separates planning, database access, and migrations.
   An empty factory has complete job and scrap recordings. A chart limit can omit site rows in a factory with items.
   Mark shared facts at the end of the first case transaction so that progress and cancellation can pass.
   Reserve shared stops only for duplicate weeks. Charge temporary order events to their own recording before allocation.
-  Keep weekly station checks on the later midnight and daily charts on the first.
+  Use day_starts.sql for the first instant of each date. A skipped date has zero seconds in the daily arrays.
   Check saved units across policies for `distance_to_best`. Hidden trials set class limits but do not add answer groups.
 
 ### Scheduling milestone 3

@@ -148,7 +148,7 @@ pub(super) async fn load(
     // Rank splits separately so fail_fast still decodes headers in the original order.
     // MRP assigns planned UUIDv7s in run-local order. Firming preserves both
     // origin IDs even when the original run is later removed.
-    let rows = sqlx::query_as::<_, Advisory>(
+    let rows = sqlx::query_as::<_, Advisory>(concat!(
         "WITH advisory AS (
              SELECT 'firm_planned_order' AS order_type, f.id, f.item_id, f.site_location_id, f.demand_pool_id,
                     f.release_date, f.receipt_date, f.quantity, f.start_qty, f.bom_revision_id,
@@ -179,15 +179,15 @@ pub(super) async fn load(
                 row_number() OVER (
                     ORDER BY a.split_index, origin.admission_seq, a.origin_run_id, a.origin_planned_order_id
                 ) AS rank,
-                (a.release_date - nullif($4::integer, -1))::timestamp AT TIME ZONE $2::text AS earliest_start_at,
-                coalesce(due.due_date, a.receipt_date)::timestamp AT TIME ZONE $2::text AS due_at
+                ", wamn_mrp::day_start_sql!("a.release_date - nullif($4::integer, -1)", "$2"), " AS earliest_start_at,
+                ", wamn_mrp::day_start_sql!("coalesce(due.due_date, a.receipt_date)", "$2"), " AS due_at
          FROM headers a JOIN item i ON i.id = a.item_id
          LEFT JOIN unnest($5::uuid[], $6::date[]) due(id, due_date) ON due.id = a.id
          LEFT JOIN mrp_run origin ON origin.id = a.origin_run_id
          JOIN bom_revision r ON r.id = a.bom_revision_id
          JOIN bom b ON b.id = r.bom_id
          JOIN location l ON l.id = a.site_location_id
-         JOIN demand_pool p ON p.id = a.demand_pool_id ORDER BY a.order_type, a.id",
+         JOIN demand_pool p ON p.id = a.demand_pool_id ORDER BY a.order_type, a.id"),
     )
     .bind(mrp_run_id)
     .bind(&data.planning_timezone)

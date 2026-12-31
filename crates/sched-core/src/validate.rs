@@ -389,9 +389,9 @@ fn check_local_days(days: &[LocalDay], horizon: SchedTime) -> Result<(), SchedEr
         };
         match day.clock_change_at {
             None => length == 86_400,
-            // A change moves the clock by less than one day.
+            // A skipped date has a single boundary and no elapsed time.
             Some(change) => {
-                (1..172_800).contains(&length)
+                (0..=172_800).contains(&length)
                     && length != 86_400
                     && (day.start_at..=day.end_at).contains(&change)
             }

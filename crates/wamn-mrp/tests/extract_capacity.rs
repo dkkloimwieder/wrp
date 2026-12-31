@@ -2544,3 +2544,59 @@ async fn buffer_08_capacity_off_ignores_buffer(pool: PgPool) -> Result<()> {
     assert_eq!(plan(&zero)?, plan(&one)?);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn capacity_across_a_date_change(pool: PgPool) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    wamn_mrp::set_planning_timezone(&pool, "Antarctica/Casey").await?;
+    sqlx::raw_sql(
+        "DELETE FROM shift_calendar_window WHERE weekday <> 0;
+        INSERT INTO shift_calendar_exception (id,shift_calendar_id,start_at,end_at,available)
+        SELECT uuidv7(),id,'2010-03-04 14:30Z','2010-03-04 15:30Z',true FROM shift_calendar",
+    )
+    .execute(&pool)
+    .await?;
+    let mut opt = options();
+    opt.snapshot_at = "2010-03-04T12:00:00Z".parse()?;
+    let s = extract(&pool, &opt).await?.snapshot;
+    let c = center(&s, f.site.work_center)?;
+    assert_eq!(c.on("2010-03-05".parse()?).station_s, 3600);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn midnight_shift_includes_both_hours(pool: PgPool) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    wamn_mrp::set_planning_timezone(&pool, "Atlantic/Azores").await?;
+    sqlx::query("INSERT INTO shift_calendar_window SELECT uuidv7(),id,6,'00:00','02:00',NULL FROM shift_calendar").execute(&pool).await?;
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(
+        center(&s, f.site.work_center)?.on(day(293)).station_s,
+        10800
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn shift_ending_at_24_stops_at_first_midnight(pool: PgPool) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    wamn_mrp::set_planning_timezone(&pool, "Atlantic/Azores").await?;
+    // Saturday 22:00 to 24:00 is two hours. Neither Sunday midnight hour is open.
+    sqlx::query("INSERT INTO shift_calendar_window SELECT uuidv7(),id,5,'22:00','24:00',NULL FROM shift_calendar").execute(&pool).await?;
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(center(&s, f.site.work_center)?.on(day(293)).station_s, 0);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn monday_24_to_24(pool: PgPool) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    sqlx::query("DELETE FROM shift_calendar_window WHERE weekday = 1")
+        .execute(&pool)
+        .await?;
+    // Monday 24:00 to Tuesday 24:00 covers all 24 hours of Tuesday in UTC.
+    sqlx::query("INSERT INTO shift_calendar_window SELECT uuidv7(),id,0,'24:00','24:00',NULL FROM shift_calendar").execute(&pool).await?;
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(center(&s, f.site.work_center)?.on(day(1)).station_s, 86400);
+    Ok(())
+}

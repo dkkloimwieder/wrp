@@ -159,3 +159,65 @@ async fn active_sites_keep_empty_tables_and_the_horizon_date(pool: PgPool) -> Te
     assert_eq!(data.load_buckets.len(), 1);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn buckets_across_a_date_change(pool: PgPool) -> TestResult {
+    let base = Fixture::new(pool.clone()).await?;
+    let f = SchedFixture { base: &base };
+    for (zone, start, end, seconds) in [
+        (
+            "Antarctica/Casey",
+            "2010-03-04T12:00:00Z",
+            "2010-03-04T17:00:00Z",
+            vec![3600, 14400],
+        ),
+        (
+            "Antarctica/Casey",
+            "2010-03-04T14:30:00Z",
+            "2010-03-04T15:30:00Z",
+            vec![3600],
+        ),
+        (
+            "America/Toronto",
+            "1919-03-31T04:00:00Z",
+            "1919-03-31T06:00:00Z",
+            vec![1800, 5400],
+        ),
+    ] {
+        wamn_mrp::set_planning_timezone(&pool, zone).await?;
+        let data = f.snapshot(start.parse()?, end.parse()?).await?;
+        assert_eq!(
+            data.load_buckets
+                .iter()
+                .map(|b| b.end_at.0 - b.start_at.0)
+                .collect::<Vec<_>>(),
+            seconds
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn cutoff_at_24_is_the_first_midnight(pool: PgPool) -> TestResult {
+    let base = Fixture::new(pool.clone()).await?;
+    wamn_mrp::set_planning_timezone(&pool, "Atlantic/Azores").await?;
+    sqlx::query("INSERT INTO sched_site_policy (site_location_id, receiving_cutoff_time) VALUES ($1, '24:00')")
+        .bind(base.site.id).execute(&pool).await?;
+    let schedule = wamn_sched::static_on(
+        &mut *pool.acquire().await?,
+        "2026-10-24T00:00:00Z".parse()?,
+        "2026-10-26T02:00:00Z".parse()?,
+        &[],
+    )
+    .await?;
+    // Saturday ends after 24 hours, before Sunday repeats midnight.
+    assert_eq!(
+        schedule
+            .receiving_cutoffs
+            .values()
+            .next()
+            .ok_or("missing cutoff")?[0],
+        SchedTime(86400)
+    );
+    Ok(())
+}

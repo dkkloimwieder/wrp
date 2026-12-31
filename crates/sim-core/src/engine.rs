@@ -1009,8 +1009,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             whole_items,
             made_items,
         } = *factory;
-        // PostgreSQL uses the later of two midnights, so the plans do too.
-        let midnight = |date| Ok::<_, SimError>(clock.day(date)?.local.start_at);
+        let midnight = |date| Ok::<_, SimError>(clock.day(date)?.first_midnight_at);
         // Results end at the first one, as in [crate::basis::Period].
         let counted_end = clock.day(trial.end_date)?.first_midnight_at;
         let end_at = clock.day(trial.last_date)?.first_midnight_at;
@@ -1342,7 +1341,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             // A purchase after the last day has no effect.
             if day < self.end_date {
                 let at = if day > date {
-                    self.clock.day(day)?.local.start_at
+                    self.clock.day(day)?.first_midnight_at
                 } else {
                     now
                 };
@@ -1589,7 +1588,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         if promised >= self.end_date {
             return Ok(true);
         }
-        let at = self.clock.day(promised)?.local.start_at;
+        let at = self.clock.day(promised)?.first_midnight_at;
         if at > passed {
             self.plan_events.insert((at, PlanEvent::NewPromise(supply)));
         }
@@ -1619,7 +1618,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         id: PurchaseId,
     ) -> Result<SchedTime, SimError> {
         let received = self.clock.day(self.purchase(id).arrival_date)?;
-        self.ready_after(received.local.start_at, node)
+        self.ready_after(received.first_midnight_at, node)
     }
 
     // The same rule as in the scheduler.

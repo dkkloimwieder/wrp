@@ -254,11 +254,13 @@ async fn purchase(
     uom: Uuid,
     requested_date: NaiveDate,
 ) -> sqlx::Result<Uuid> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(concat!(
         "WITH header AS (
              INSERT INTO purchase_order
                  (number, subsidiary_id, site_location_id, vendor_id, issued_at, type_id, status_id)
-             SELECT 'PO-' || c.id, s.subsidiary_id, s.id, c.vendor_id, c.release_date,
+             SELECT 'PO-' || c.id, s.subsidiary_id, s.id, c.vendor_id, ",
+        crate::day_start_sql!("c.release_date", "current_setting('TimeZone')"),
+        ",
                     (SELECT id FROM purchase_order_type WHERE code = 'standard'),
                     (SELECT id FROM purchase_order_status WHERE code = 'open')
              FROM mrp_firm_planned_order c JOIN location s ON s.id = c.site_location_id
@@ -268,11 +270,15 @@ async fn purchase(
              (purchase_order_id, line_number, number, item_id, demand_pool_id, uom_id,
               ordered_quantity, requested_at, promised_at, status_id)
          SELECT h.id, 1, h.number || '-1', c.item_id, c.demand_pool_id, $2,
-                c.quantity, $3::date, c.receipt_date,
+                c.quantity, ",
+        crate::day_start_sql!("$3::date", "current_setting('TimeZone')"),
+        ", ",
+        crate::day_start_sql!("c.receipt_date", "current_setting('TimeZone')"),
+        ",
                 (SELECT id FROM purchase_order_line_status WHERE code = 'open')
          FROM header h CROSS JOIN mrp_firm_planned_order c WHERE c.id = $1
-         RETURNING purchase_order_id",
-    )
+         RETURNING purchase_order_id"
+    ))
     .bind(id)
     .bind(uom)
     .bind(requested_date)
@@ -281,13 +287,19 @@ async fn purchase(
 }
 
 async fn transfer(db: &mut PgConnection, id: Uuid, uom: Uuid) -> sqlx::Result<Uuid> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(concat!(
         "WITH header AS (
              INSERT INTO transfer_order
                  (number, src_site_location_id, dst_site_location_id, dispatch_at, delivery_at,
                   issued_at, type_id, status_id)
-             SELECT 'TO-' || id, src_site_location_id, site_location_id, release_date, receipt_date,
-                    release_date, (SELECT id FROM transfer_order_type WHERE code = 'standard'),
+             SELECT 'TO-' || id, src_site_location_id, site_location_id, ",
+        crate::day_start_sql!("release_date", "current_setting('TimeZone')"),
+        ", ",
+        crate::day_start_sql!("receipt_date", "current_setting('TimeZone')"),
+        ",
+                    ",
+        crate::day_start_sql!("release_date", "current_setting('TimeZone')"),
+        ", (SELECT id FROM transfer_order_type WHERE code = 'standard'),
                     (SELECT id FROM transfer_order_status WHERE code = 'open')
              FROM mrp_firm_planned_order WHERE id = $1 RETURNING id, number
          )
@@ -297,8 +309,8 @@ async fn transfer(db: &mut PgConnection, id: Uuid, uom: Uuid) -> sqlx::Result<Uu
          SELECT h.id, 1, h.number || '-1', c.item_id, c.demand_pool_id, $2, c.quantity,
                 (SELECT id FROM transfer_order_line_status WHERE code = 'open')
          FROM header h CROSS JOIN mrp_firm_planned_order c WHERE c.id = $1
-         RETURNING transfer_order_id",
-    )
+         RETURNING transfer_order_id"
+    ))
     .bind(id)
     .bind(uom)
     .fetch_one(db)
@@ -323,19 +335,27 @@ async fn work(
     .await?
     .ok_or_else(|| error::inactive_bom_site(id))?;
 
-    let job: Uuid = sqlx::query_scalar(
+    let job: Uuid = sqlx::query_scalar(concat!(
         "INSERT INTO work_order
              (number, subsidiary_id, site_location_id, item_id, demand_pool_id, uom_id,
               bom_id, bom_revision_id, quantity, start_qty, planned_start_at, planned_end_at,
               required_completion_at, issued_at, type_id, status_id)
          SELECT 'WO-' || c.id, s.subsidiary_id, s.id, c.item_id, c.demand_pool_id, $2,
-                c.bom_id, c.bom_revision_id, c.quantity, c.start_qty, c.release_date, c.receipt_date,
-                $3::date, c.release_date,
+                c.bom_id, c.bom_revision_id, c.quantity, c.start_qty, ",
+        crate::day_start_sql!("c.release_date", "current_setting('TimeZone')"),
+        ", ",
+        crate::day_start_sql!("c.receipt_date", "current_setting('TimeZone')"),
+        ",
+                ",
+        crate::day_start_sql!("$3::date", "current_setting('TimeZone')"),
+        ", ",
+        crate::day_start_sql!("c.release_date", "current_setting('TimeZone')"),
+        ",
                 (SELECT id FROM work_order_type WHERE code = 'standard'),
                 (SELECT id FROM work_order_status WHERE code = 'open')
          FROM mrp_firm_planned_order c JOIN location s ON s.id = c.site_location_id
-         WHERE c.id = $1 RETURNING id",
-    )
+         WHERE c.id = $1 RETURNING id"
+    ))
     .bind(id)
     .bind(uom)
     .bind(due_date)
@@ -355,7 +375,7 @@ async fn copy_operations(
     // the route comes from the BOM. Section 4.1 gives all inputs of a lot the
     // same need date, which extraction reads from their operation's start.
     type CopyResult = (bool, bool, Vec<(Uuid, i32, i32)>);
-    let (has_operations, missing_unit, assignments): CopyResult = sqlx::query_as(
+    let (has_operations, missing_unit, assignments): CopyResult = sqlx::query_as(concat!(
         "WITH route AS (
              SELECT o.* FROM bom_operation o
              JOIN bom_operation_status s ON s.id = o.status_id
@@ -391,7 +411,7 @@ async fn copy_operations(
                   planned_start_at, planned_end_at, type_id, status_id)
              SELECT w.id, r.line_number, w.number || '-' || r.line_number, r.id, r.optional,
                     r.work_center_id, r.location_id, r.setup_time, r.run_rate, w.start_qty, w.uom_id,
-                    coalesce((SELECT DISTINCT need_date::timestamptz FROM inputs
+                    coalesce((SELECT DISTINCT ", crate::day_start_sql!("need_date", "current_setting('TimeZone')"), " FROM inputs
                               WHERE operation_id = r.id), w.planned_start_at),
                     w.planned_end_at,
                     (SELECT id FROM work_order_operation_type WHERE code = 'standard'),
@@ -418,7 +438,7 @@ async fn copy_operations(
                 EXISTS (SELECT FROM components WHERE uom_id IS NULL),
                 ARRAY(SELECT (l.id, l.line_number, o.line_number)
                       FROM inputs l JOIN operations o ON o.bom_operation_id = l.operation_id
-                      WHERE l.source_line_id IS NULL ORDER BY l.line_number)",
+                      WHERE l.source_line_id IS NULL ORDER BY l.line_number)"),
     )
     .bind(id)
     .bind(job)

@@ -2,6 +2,7 @@
 
 mod control;
 pub mod convert;
+mod day;
 mod error;
 pub mod extract;
 pub mod firm;

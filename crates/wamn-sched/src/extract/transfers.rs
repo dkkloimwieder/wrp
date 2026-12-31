@@ -49,9 +49,9 @@ async fn rows(
     mrp_run_id: Uuid,
     timezone: &str,
 ) -> Result<Vec<Row>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as(concat!(
         "WITH run AS (
-             SELECT subsidiary_id, (snapshot_at AT TIME ZONE $2::text)::date AS today
+             SELECT subsidiary_id, ", wamn_mrp::planning_date_sql!("snapshot_at", "$2::text"), " AS today
              FROM mrp_run WHERE id = $1
          ), advisory AS (
              SELECT 'firm_planned_transfer' AS transfer_type, id, item_id, src_site_location_id,
@@ -70,8 +70,8 @@ async fn rows(
          ), transfers AS (
              SELECT a.transfer_type, a.id, a.item_id, a.src_site_location_id, a.dst_site_location_id,
                     a.demand_pool_id, NULL::text AS line,
-                    CASE WHEN isfinite(a.release_date) THEN a.release_date::timestamp AT TIME ZONE $2 END AS dispatch_at,
-                    CASE WHEN isfinite(a.receipt_date) THEN a.receipt_date::timestamp AT TIME ZONE $2 END AS delivery_at,
+                    CASE WHEN isfinite(a.release_date) THEN ", wamn_mrp::day_start_sql!("a.release_date", "$2"), " END AS dispatch_at,
+                    CASE WHEN isfinite(a.receipt_date) THEN ", wamn_mrp::day_start_sql!("a.receipt_date", "$2"), " END AS delivery_at,
                     a.release_date::text AS raw_dispatch, a.receipt_date::text AS raw_delivery,
                     CASE WHEN isfinite(a.release_date) AND isfinite(a.receipt_date)
                          THEN a.receipt_date - a.release_date END AS transit_days,
@@ -130,7 +130,7 @@ async fn rows(
          JOIN demand_pool p ON p.id = t.demand_pool_id
          WHERE t.quantity IS DISTINCT FROM 0
            AND (run.subsidiary_id IS NULL OR src.subsidiary_id = run.subsidiary_id)
-         ORDER BY t.transfer_type, t.id",
+         ORDER BY t.transfer_type, t.id"),
     )
     .bind(mrp_run_id)
     .bind(timezone)

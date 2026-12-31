@@ -37,6 +37,7 @@ pub(super) async fn load(
     db: &mut PgConnection,
     options: &ExtractOptions,
     timezone: &str,
+    snapshot_date: NaiveDate,
     mut work: Option<&mut PublishedWork>,
 ) -> Result<Schedule, Error> {
     let mut schedule = Schedule::new();
@@ -70,12 +71,17 @@ pub(super) async fn load(
         include_str!("operation_progress.sql"),
         include_str!("published_slots.sql"),
         include_str!("capacity_stations.sql"),
+        include_str!("shift_dates.sql"),
+        include_str!("day_starts.sql"),
         include_str!("shift_intervals.sql"),
+        include_str!("booking_dates.sql"),
+        include_str!("day_starts.sql"),
         include_str!("published.sql")
     ))
     .bind(timezone)
     .bind(options.snapshot_at)
     .bind(run)
+    .bind(snapshot_date)
     .fetch_all(db)
     .await?;
     for (id, operation, start, finish, day, seconds, line, from, to) in rows {

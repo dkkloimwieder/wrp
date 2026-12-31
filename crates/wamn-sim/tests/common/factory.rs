@@ -283,10 +283,14 @@ pub async fn prepare(pool: &PgPool, run: RunSettings) -> Result<CompleteSettings
     complete_settings(pool, run.into()).await
 }
 
-/// Returns the later midnight of a date in the planning time zone.
+/// Returns the first instant of a date in the planning time zone.
 pub async fn midnight(pool: &PgPool, date: NaiveDate) -> sqlx::Result<DateTime<Utc>> {
-    sqlx::query_scalar("SELECT $1::date::timestamp AT TIME ZONE timezone FROM system_setting")
-        .bind(date)
-        .fetch_one(pool)
-        .await
+    sqlx::query_scalar(concat!(
+        "SELECT ",
+        wamn_mrp::day_start_sql!("$1", "timezone"),
+        " FROM system_setting"
+    ))
+    .bind(date)
+    .fetch_one(pool)
+    .await
 }

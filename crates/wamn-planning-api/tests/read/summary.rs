@@ -69,6 +69,8 @@ async fn new_schedule_does_not_compare_every_order_with_every_finish(pool: PgPoo
     // pairs. Check the work done without depending on machine speed or join type.
     let plan = sqlx::query_scalar::<_, String>(concat!(
         "EXPLAIN (ANALYZE, TIMING OFF) ",
+        include_str!("../../src/read/summary_dates.sql"),
+        include_str!("../../../wamn-mrp/src/extract/day_starts.sql"),
         include_str!("../../src/read/summary.sql")
     ))
     .bind(new)
@@ -268,16 +270,38 @@ async fn sales_delay_starts_at_the_first_midnight_after_the_need_date(pool: PgPo
     .await
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn casey_sales_delay(pool: PgPool) -> Result {
+    // March 4 ends at 13:00 UTC. The job finishes one hour later.
+    sales_delays(
+        &pool,
+        "Antarctica/Casey",
+        -5786,
+        -5786,
+        &[("2010-03-04 14:00Z", Some(1))],
+    )
+    .await
+}
+
 async fn azores_sales_delays(pool: &PgPool, need: i32, cases: &[(&str, Option<i32>)]) -> Result {
+    sales_delays(pool, "Atlantic/Azores", 292, need, cases).await
+}
+
+async fn sales_delays(
+    pool: &PgPool,
+    zone: &str,
+    base: i32,
+    need: i32,
+    cases: &[(&str, Option<i32>)],
+) -> Result {
     let f = Fixture::new(pool.clone()).await?;
-    let zone = "Atlantic/Azores";
     wamn_mrp::set_planning_timezone(pool, zone).await?;
     let item = f.item("made").await?;
     f.buy(item, 1).await?;
-    let work = f.work_order("work", item, 1, 0, 290, 291).await?;
+    let work = f.work_order("work", item, 1, 0, base - 2, base - 1).await?;
     f.sales_line(f.sales_order("sale").await?, 1, item, 1, 0, need)
         .await?;
-    let mut extract = wamn_mrp::ExtractOptions::new(at(287));
+    let mut extract = wamn_mrp::ExtractOptions::new(at(base - 5));
     extract.plan_capacity = Some(true);
     let options = wamn_mrp::RunOptions {
         extract,

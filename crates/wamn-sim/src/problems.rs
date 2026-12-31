@@ -342,11 +342,12 @@ async fn rows(
     start_date: NaiveDate,
     timezone: &str,
 ) -> Result<Vec<u64>, Error> {
-    let start_at: DateTime<Utc> = sqlx::query_scalar("SELECT $1::timestamp AT TIME ZONE $2")
-        .bind(start_date)
-        .bind(timezone)
-        .fetch_one(&mut *db)
-        .await?;
+    let start_at: DateTime<Utc> =
+        sqlx::query_scalar(concat!("SELECT ", wamn_mrp::day_start_sql!("$1", "$2")))
+            .bind(start_date)
+            .bind(timezone)
+            .fetch_one(&mut *db)
+            .await?;
     // In the order of COUNTED.
     let rows: Vec<i64> = sqlx::query_scalar(concat!(
         "WITH reservation AS (",

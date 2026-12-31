@@ -79,7 +79,7 @@ impl TransferRoute<'_> {
             }
         }
         let days = usize::try_from(self.transit_days).ok()?;
-        let nominal = move_days(self.local_days, dispatch_at, |i| i.checked_sub(days))?;
+        let nominal = move_days(self.local_days, dispatch_at, false, |i| i.checked_sub(days))?;
         dispatch_at = last_open(self.src_days, nominal)?;
         // A clock change on either day can make this trip late by the size of
         // the change at most. No later dispatch arrives in time.
@@ -124,13 +124,13 @@ pub fn first_common_open(
 /// Returns the same local time on a later date.
 ///
 /// The clock shows one time twice after it goes back, and skips times when it
-/// goes forward. As PostgreSQL does, use the later instant of a repeated time
+/// goes forward. Use the first midnight for a new day. For other times use the later instant
 /// and read a skipped time on the old clock.
 ///
 /// The days must be consecutive. Return `None` if they do not cover both dates.
 pub fn add_local_days(local_days: &[LocalDay], at: SchedTime, days: u32) -> Option<SchedTime> {
     let days = usize::try_from(days).ok()?;
-    move_days(local_days, at, |index| index.checked_add(days))
+    move_days(local_days, at, days > 0, |index| index.checked_add(days))
 }
 
 fn last_open(days: &[SiteWorkingDay], at: SchedTime) -> Option<SchedTime> {
@@ -142,14 +142,29 @@ fn last_open(days: &[SiteWorkingDay], at: SchedTime) -> Option<SchedTime> {
 fn move_days(
     days: &[LocalDay],
     at: SchedTime,
+    forward: bool,
     target: impl FnOnce(usize) -> Option<usize>,
 ) -> Option<SchedTime> {
     let index = days.partition_point(|day| day.end_at <= at);
     let from = days.get(index).filter(|day| day.start_at <= at)?;
-    let to = days.get(target(index)?)?;
+    let target = target(index)?;
+    let to = days.get(target)?;
     let mut clock_s = at.0.checked_sub(from.start_at.0)?;
     if from.clock_change_at.is_some_and(|change| change <= at) {
         clock_s = clock_s.checked_add(clock_step(from)?)?;
+    }
+    // The inverse search needs the latest possible dispatch.
+    if forward && clock_s == 0 {
+        return Some(to.start_at);
+    }
+    // A rollback after midnight can repeat the end of the previous date.
+    // Resolve that wall time on the later offset, just as within a day.
+    if let Some(next) = days.get(target + 1)
+        && let Some(change) = next.clock_change_at
+        && let Some(later) = next.end_at.0.checked_sub(2 * DAY_S)?.checked_add(clock_s)
+        && later >= change.0
+    {
+        return Some(SchedTime(later));
     }
     let old_clock = to.start_at.0.checked_add(clock_s)?;
     let new_clock = old_clock.checked_sub(clock_step(to)?)?;
@@ -242,6 +257,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn casey_late_evening() {
+        // Casey repeats 23:30 when day five rolls back three hours at 02:00.
+        // One transit day from 23:30 on day three takes 27 hours.
+        let days = local_days(7200, -10800);
+        let dispatch = SchedTime(4 * DAY_S - 1800);
+        assert_eq!(
+            add_local_days(&days, dispatch, 1),
+            Some(SchedTime(dispatch.0 + 27 * 3600))
+        );
+    }
+
+    #[test]
+    fn transit_to_repeated_midnight_uses_first_instant() {
+        let days = local_days(3600, -3600);
+        // The first midnight is 24 hours after the previous one, not 25.
+        assert_eq!(
+            add_local_days(&days, days[4].start_at, 1),
+            Some(days[5].start_at)
+        );
     }
 
     #[test]

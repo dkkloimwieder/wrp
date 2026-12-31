@@ -487,7 +487,7 @@ async fn a_plan_can_start_in_each_pass_of_a_repeated_midnight_hour(pool: PgPool)
     wamn_mrp::set_planning_timezone(&pool, "Atlantic/Azores").await?;
     Shop::with(&pool, Source::Stock, 1, 2, 296).await?;
     let second: DateTime<Utc> = "2026-10-25T01:00:00Z".parse()?;
-    for (minutes, first_midnight, change) in [(-30, -30, Some(30)), (30, -30, None)] {
+    for (minutes, first_midnight, change) in [(-30, -30, Some(30)), (30, -90, Some(-30))] {
         let start = second + Duration::minutes(minutes);
         let plan = wamn_mrp::RunOptions {
             extract: wamn_mrp::ExtractOptions::new(start),
@@ -500,7 +500,7 @@ async fn a_plan_can_start_in_each_pass_of_a_repeated_midnight_hour(pool: PgPool)
         let snapshot = extract(&pool, &options.extract).await?.snapshot;
         let day = snapshot.local_days[0];
         let minute = |at: SchedTime| at.0 / 60;
-        // Only the first pass sees the hour that occurs twice.
+        // Both passes belong to the date that started at 00:00 UTC.
         assert_eq!(minute(day.start_at), first_midnight, "{start}");
         assert_eq!(day.clock_change_at.map(minute), change, "{start}");
         for site in &snapshot.site_day_tables {
@@ -513,8 +513,14 @@ async fn a_plan_can_start_in_each_pass_of_a_repeated_midnight_hour(pool: PgPool)
         let id = run(&pool, &options).await?.run_id;
         let rows = transfers(&pool, id).await?;
         let trip = (rows[0].dispatch_at, rows[0].arrival_at);
-        let leaves = start.max(second);
-        assert_eq!(trip, (Some(leaves), Some(leaves + Duration::days(2))));
+        let leaves = start;
+        assert_eq!(
+            trip,
+            (
+                Some(leaves),
+                Some(second + Duration::minutes(30) + Duration::days(2))
+            )
+        );
     }
     Ok(())
 }

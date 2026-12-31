@@ -55,6 +55,8 @@ pub async fn stored_shifts(
             SELECT id AS station, id AS shift_calendar_id FROM shift_calendar WHERE active
          )",
         include_str!("../../../wamn-mrp/src/extract/shift_bounds.sql"),
+        include_str!("../../../wamn-mrp/src/extract/shift_dates.sql"),
+        include_str!("../../../wamn-mrp/src/extract/day_starts.sql"),
         include_str!("../../../wamn-mrp/src/extract/shift_intervals.sql"),
         "SELECT shift_calendar_id, lower(span), upper(span), available
          FROM windows JOIN bindings USING (shift_calendar_id) ORDER BY 1, 2, 3, 4"
@@ -91,6 +93,8 @@ pub(super) async fn load(
             SELECT id AS station, id AS shift_calendar_id FROM shift_calendar WHERE active
          )",
         include_str!("../../../wamn-mrp/src/extract/shift_bounds.sql"),
+        include_str!("../../../wamn-mrp/src/extract/shift_dates.sql"),
+        include_str!("../../../wamn-mrp/src/extract/day_starts.sql"),
         include_str!("../../../wamn-mrp/src/extract/shift_intervals.sql"),
         "SELECT c.id, lower(i.span) AS start_at, upper(i.span) AS end_at
          FROM shift_calendar c LEFT JOIN intervals i ON i.station = c.id

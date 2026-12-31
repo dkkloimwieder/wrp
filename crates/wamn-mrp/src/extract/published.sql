@@ -23,15 +23,24 @@
         GROUP BY slot
     ) open_work
     GROUP BY slot
+), booking_bounds AS (
+    SELECT day, start_at, lead(start_at) OVER (ORDER BY day) AS end_at
+    FROM day_starts
+), pair_bounds AS MATERIALIZED (
+    SELECT first_day, last_day, b.*
+    FROM date_pairs
+    CROSS JOIN LATERAL generate_series(0, last_day - first_day + 1) n
+    JOIN booking_bounds b ON b.day = first_day + n
 ), days AS (
-    -- Keep the latest seconds first. Open work from earlier days belongs to today.
-    SELECT slot, greatest(d::date, ($2::timestamptz AT TIME ZONE $1)::date) AS day,
-           sum(extract(epoch FROM least(upper(span),(d+interval '1 day') AT TIME ZONE $1)
-                                 - greatest(lower(span),d AT TIME ZONE $1)))::bigint AS seconds
-    FROM spans CROSS JOIN LATERAL generate_series(
-        (lower(span) AT TIME ZONE $1)::date::timestamp,
-        (upper(span) AT TIME ZONE $1)::date::timestamp,interval '1 day') d
-    GROUP BY slot, day
+    SELECT slot, greatest(b.day, $4::date) AS day,
+           sum(extract(epoch FROM least(upper(span), b.end_at)
+                                 - greatest(lower(span), b.start_at)))::bigint AS seconds
+    FROM booking_dates JOIN pair_bounds b USING (first_day, last_day)
+    WHERE greatest(lower(span), b.start_at) < least(upper(span), b.end_at)
+    GROUP BY 1, 2
+), endpoint_dates AS MATERIALIZED (
+    SELECT DISTINCT ON (at_time) at_time, day - (at_time < start_at)::int AS planning_date
+    FROM endpoints JOIN day_starts ON day = tomorrow
 ), loads AS (
     -- Keep later days first. Today takes the rest, including work that
     -- no longer fits between now and the end of today's slot.
@@ -42,8 +51,10 @@
     FROM placed LEFT JOIN days USING (slot) LEFT JOIN worked USING (slot)
     WHERE complete
 )
-SELECT id, operation, (scheduled_start_at AT TIME ZONE $1)::date,
-       (greatest(scheduled_end_at, $2) AT TIME ZONE $1)::date, day,
+SELECT id, operation, first_date.planning_date,
+       greatest(last_date.planning_date, $4::date), loads.day,
        least(seconds, greatest(0, round(least(total * share, total - elapsed)) - later))::bigint,
        line_number, scheduled_start_at, scheduled_end_at
 FROM loads
+JOIN endpoint_dates first_date ON first_date.at_time = scheduled_start_at
+JOIN endpoint_dates last_date ON last_date.at_time = scheduled_end_at

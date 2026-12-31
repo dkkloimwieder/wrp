@@ -653,7 +653,7 @@ async fn a_run_can_start_in_each_pass_of_a_repeated_midnight_hour(pool: PgPool) 
     wamn_mrp::set_planning_timezone(&pool, "Atlantic/Azores").await?;
     work(&f, "job", 2, 300).await?;
     for (start, first_day, load) in [
-        ("2026-10-24T23:30:00Z", "2026-10-24", 5400),
+        ("2026-10-24T23:30:00Z", "2026-10-24", 1800),
         ("2026-10-25T00:30:00Z", "2026-10-25", 7200),
         ("2026-10-25T01:30:00Z", "2026-10-25", 7200),
     ] {
@@ -676,8 +676,8 @@ async fn a_run_can_start_in_each_pass_of_a_repeated_midnight_hour(pool: PgPool) 
             .bind(id)
             .fetch_one(&pool)
             .await?;
-            // The job starts at once. October 24 ends at the second midnight, so 90 minutes
-            // are left.
+            // At 23:30 only 30 minutes remain before the first midnight.
+            // Both passes of 00:30 leave the full two hours on October 25.
             assert_eq!((bucket_start, load_s), (start, load), "{start}");
             if capacity_mode == CapacityMode::Finite {
                 let (day, run_s): (NaiveDate, i64) = sqlx::query_as(
@@ -690,5 +690,58 @@ async fn a_run_can_start_in_each_pass_of_a_repeated_midnight_hour(pool: PgPool) 
             }
         }
     }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn casey_shared_sale(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    wamn_mrp::set_planning_timezone(&pool, "Antarctica/Casey").await?;
+    let s = SchedFixture { base: &f };
+    let shift = s.calendar("shift").await?;
+    let start: Time = "2010-03-04T12:00:00Z".parse()?;
+    s.exception(shift, start, start + TimeDelta::days(4), true)
+        .await?;
+    s.resource("A", shift, "work_center", Some(f.site.work_center))
+        .await?;
+    let item = f.item("job").await?;
+    f.buy(item, 1).await?;
+    f.work_order("job", item, 2, 0, -5787, -5786).await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate = 1")
+        .execute(&pool)
+        .await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 2, 0, -5786)
+        .await?;
+    let plan = wamn_mrp::run(
+        &pool,
+        &wamn_mrp::RunOptions {
+            extract: wamn_mrp::ExtractOptions::new(start),
+            run_type: wamn_mrp::RunType::Authoritative,
+            snapshot_uri: None,
+        },
+    )
+    .await?;
+    let mut extract = s.options();
+    extract.snapshot_at = start;
+    extract.horizon_end_at = start + TimeDelta::days(3);
+    extract.mrp_run_id = Some(plan.run_id);
+    extract.material_mode = MaterialConstraintMode::On;
+    extract.supply_links = Some(sched_core::shared::SupplyLinks::Shared);
+    let id = run(
+        &pool,
+        &RunOptions {
+            run_type: RunType::Simulation,
+            extract,
+        },
+    )
+    .await?
+    .run_id;
+    let actual: (Time, i64) =
+        sqlx::query_as("SELECT usable_at, late_s::bigint FROM sched_sale WHERE sched_run_id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+    // March 4 ends at 13:00 UTC. Two hours from noon gives one hour late.
+    assert_eq!(actual, (start + TimeDelta::hours(2), 3600));
     Ok(())
 }
