@@ -147,3 +147,4 @@ These changes supersede the earlier sales results above.
 | `second_condition_of_base_fails_after_first_commit` | Sale 100,000 | 1,000,000 | The visible sale exceeds the daily limit. |
 | `an_error_of_a_plan_names_the_item` | Split limit 10000 | Daily limit 100000 | Name the item when the daily count fails. |
 | `a_load_that_no_quantity_reaches_is_a_fault` | 10,000 lots of 0.001 | 100,000 lots of 0.0001 | The maximum stays at ten pumps per day. |
+| `more_lots_than_mrp_allows_are_refused` | 9,975 frame lots fit and 10,500 fail | 99,750 fit and 105,000 fail | The generator uses the same daily limit as MRP. |

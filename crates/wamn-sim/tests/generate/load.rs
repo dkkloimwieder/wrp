@@ -167,15 +167,15 @@ fn a_center_without_open_hours_has_no_load() {
 fn more_lots_than_mrp_allows_are_refused() {
     let (mut shop, pump, frame) = pumps();
     shop.source(&frame).max_order_qty = Some(1.into());
-    // 4,000 pumps start 5,000 and need 10,500 frames on one day.
-    let fault = of_lines(&shop.factory(), &lines(&pump, &[(0, 4_000)]), 10).unwrap_err();
+    // 40,000 pumps start 50,000 and need 105,000 frames on one day.
+    let fault = of_lines(&shop.factory(), &lines(&pump, &[(0, 40_000)]), 10).unwrap_err();
     assert_eq!(
         fault,
         DemandFault::LargeQuantity {
             item: "FRAME".into()
         }
     );
-    assert!(of_lines(&shop.factory(), &lines(&pump, &[(0, 3_800)]), 10).is_ok());
+    assert!(of_lines(&shop.factory(), &lines(&pump, &[(0, 38_000)]), 10).is_ok());
 }
 
 #[test]
