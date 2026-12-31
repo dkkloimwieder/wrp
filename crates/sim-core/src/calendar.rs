@@ -53,6 +53,13 @@ impl SimClock {
                 "time zero must be a midnight of the start date",
             ));
         }
+        // A skipped date may share its boundary with the next date, but
+        // the clock must cover some time after the start of the run.
+        if days.last().is_some_and(|day| day.local.end_at.0 <= 0) {
+            return Err(error::invalid_clock(
+                "the clock must cover time after midnight",
+            ));
+        }
         if days.iter().any(|day| {
             day.first_midnight_at > day.local.start_at
                 || day.local.start_at > day.local.end_at
