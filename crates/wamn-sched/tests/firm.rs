@@ -304,3 +304,99 @@ async fn migration_keeps_the_first_need(pool: PgPool) -> Result<()> {
     assert_eq!(count, 2);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn firming_does_not_scan_every_operation_for_each_order(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("made").await?;
+    let bom = f.bom("route", item).await?;
+    f.make(item, bom, 1).await?;
+    let mut tx = pool.begin().await?;
+    let orders = 500;
+    let expected = sqlx::query_scalar::<_, Uuid>(
+        "WITH plan AS (
+            INSERT INTO mrp_run
+                (id,admission_seq,base_firming_seq,status,engine_version,snapshot_at,calc_horizon_date)
+            VALUES (uuidv7(),1,0,'running','test',now(),current_date+10) RETURNING id
+         ), planned AS (
+            INSERT INTO mrp_planned_order
+                (id,mrp_run_id,item_id,site_location_id,demand_pool_id,item_source_id,
+                 order_type,bom_id,bom_revision_id,quantity,start_qty,required_release_date,
+                 release_date,receipt_date,available_date,trigger_type,split_index)
+            SELECT uuidv7(),plan.id,s.item_id,s.site_location_id,default_demand_pool_id(),s.id,
+                   'work',s.bom_id,s.bom_revision_id,1,1,current_date,current_date,
+                   current_date,current_date,'mrp_shortage',n
+            FROM plan CROSS JOIN item_source s CROSS JOIN generate_series(1,$1) n
+            RETURNING id,split_index
+         ) SELECT id FROM planned WHERE split_index%2=0 ORDER BY id",
+    )
+    .bind(orders)
+    .fetch_all(&mut *tx)
+    .await?;
+    let old = Uuid::now_v7();
+    let new = Uuid::now_v7();
+    for run in [old, new] {
+        sqlx::query(
+            "INSERT INTO sched_run
+             (id,mrp_run_id,status,engine_version,planning_timezone,capacity_mode,direction,
+              material_mode,priority_policy,snapshot_at,horizon_end_at,firm_window_days)
+             SELECT $1,id,'running','test','UTC','finite','forward','on','due_date',
+                    snapshot_at,snapshot_at+interval '10 days',7 FROM mrp_run",
+        )
+        .bind(run)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "WITH jobs AS (
+                INSERT INTO sched_order
+                    (id,sched_run_id,planned_order_id,durable_key,item_id,site_location_id,qty,priority,due_at)
+                SELECT uuidv7(),$1,id,split_index::text,item_id,site_location_id,quantity,split_index,now()
+                FROM mrp_planned_order RETURNING id,priority
+             )
+             INSERT INTO sched_operation_schedule
+                (id,sched_run_id,sched_order_id,bom_operation_id,line_number,scheduled_start_at,status)
+             SELECT uuidv7(),$1,id,$2,10,now()+interval '1 day' * (priority%2*7),'scheduled'
+             FROM jobs",
+        )
+        .bind(run)
+        .bind(bom.operation)
+        .execute(&mut *tx)
+        .await?;
+        if run == old {
+            sqlx::query("ANALYZE sched_order, sched_operation_schedule, mrp_planned_order")
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    let ids = sqlx::query_scalar::<_, Uuid>(include_str!("../src/firm_orders.sql"))
+        .bind(new)
+        .fetch_all(&mut *tx)
+        .await?;
+    assert_eq!(expected.len(), 250);
+    assert_eq!(ids, expected);
+    let plan = sqlx::query_scalar::<_, String>(concat!(
+        "EXPLAIN (ANALYZE, TIMING OFF) ",
+        include_str!("../src/firm_orders.sql")
+    ))
+    .bind(new)
+    .fetch_all(&mut *tx)
+    .await?;
+    // EXPLAIN reports rows per loop. Include discarded rows as well as output.
+    let mut work = 0.0;
+    let mut loops = 1.0;
+    for line in &plan {
+        if let Some((_, actual)) = line.split_once("actual rows=") {
+            let (rows, count) = actual.split_once(" loops=").context("missing loops")?;
+            loops = count.trim_end_matches(')').parse::<f64>()?;
+            work += rows.parse::<f64>()? * loops;
+        } else if line.trim().starts_with("Rows Removed by ") {
+            let (_, rows) = line.split_once(": ").context("missing removed rows")?;
+            work += rows.parse::<f64>()? * loops;
+        }
+    }
+    assert!(
+        (f64::from(orders)..f64::from(orders) * 40.0).contains(&work),
+        "{work}: {plan:#?}"
+    );
+    Ok(())
+}
