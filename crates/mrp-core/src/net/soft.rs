@@ -491,8 +491,7 @@ impl Routes<'_> {
 }
 
 impl Replenishment<'_> {
-    // No lot of a split waits for another one when only the first date matters, so one
-    // maximum lot is enough.
+    // The largest actual lot sets the date when no lot waits for another.
     fn trial(&self, good: Decimal) -> Result<Vec<Lot>, PlanError> {
         match self.policy.lot_sizing_rule {
             LotSizingRule::L4l | LotSizingRule::Poq => self.bounds.one_lot_for(good),

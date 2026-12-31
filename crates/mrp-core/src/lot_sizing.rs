@@ -316,15 +316,23 @@ impl LotBounds {
         Ok(lots)
     }
 
-    /// Splits a need of at most one maximum order.
-    ///
-    /// No order of a split waits for another one, so this is enough to find a date.
+    /// Returns the largest lot after reserving the minimum for all other lots.
     pub(crate) fn one_lot_for(&self, good: Decimal) -> Result<Vec<Lot>, PlanError> {
         if let Some(whole) = &self.whole_good {
-            return self.lots_for(whole.most.map_or(good, |most| good.min(most)));
+            let count = whole.count(good)?;
+            let reserved = checked_mul((count - 1).into(), whole.least)?;
+            let first = checked_sub(good, reserved)?.max(whole.least);
+            return Ok(vec![
+                self.whole_lot(whole.most.map_or(first, |max| first.min(max)))?,
+            ]);
         }
         let need = self.starts_for(good)?;
-        self.split(self.upper.map_or(need, |max| need.min(StartQty(max))))
+        let size = self.size(need, need)?;
+        let extra = checked_sub(size.total, size.minimum)?;
+        let first = checked_add(self.lower, extra)?;
+        Ok(vec![
+            self.lot(self.upper.map_or(first, |max| first.min(max)))?,
+        ])
     }
 
     /// Returns the number of orders for a target, without a check of the limit.
