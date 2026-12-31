@@ -320,6 +320,7 @@ fn assign(
     }
     pool.queue
         .retain(|k| !pool.supplies[k].remaining_qty.is_zero());
+    pool.finish_queue();
     Ok(())
 }
 

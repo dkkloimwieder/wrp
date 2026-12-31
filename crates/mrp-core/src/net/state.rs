@@ -109,6 +109,8 @@ pub(super) struct PoolState<'a> {
     pub(super) supplies: BTreeMap<SupplyRef, SupplyBalance<'a>>,
     /// Immediately usable free stock followed by eligible dated receipts.
     pub(super) queue: VecDeque<SupplyRef>,
+    /// Assignment sorts by material date first. Only surplus needs queue order.
+    pub(super) defer_queue_sort: bool,
     /// External receipts without reliable dates, still available to hard matches.
     pub(super) uncertain: Vec<SupplyRef>,
     /// Needs of real orders with their real dates.
@@ -241,6 +243,17 @@ impl<'a> PoolState<'a> {
         }
     }
 
+    pub(super) fn finish_queue(&mut self) {
+        if self.defer_queue_sort {
+            self.queue.make_contiguous().sort_unstable_by(|a, b| {
+                self.supplies[a]
+                    .queue_key(a)
+                    .cmp(&self.supplies[b].queue_key(b))
+            });
+            self.defer_queue_sort = false;
+        }
+    }
+
     /// Retain the lot balance and make any surplus available in chronological order.
     pub(super) fn add_lot(
         &mut self,
@@ -249,14 +262,18 @@ impl<'a> PoolState<'a> {
     ) -> Result<(), PlanError> {
         // New lots always enter the ordinary queue.
         if balance.remaining_qty > Decimal::ZERO {
-            let position = balance.queue_key(&key);
-            let index = self
-                .queue
-                .partition_point(|other| self.supplies[other].queue_key(other) < position);
-            #[cfg(test)]
-            super::material::costs::MOVES
-                .with(|n| n.set(n.get() + index.min(self.queue.len() - index)));
-            self.queue.insert(index, key.clone());
+            if self.defer_queue_sort {
+                self.queue.push_back(key.clone());
+            } else {
+                let position = balance.queue_key(&key);
+                let index = self
+                    .queue
+                    .partition_point(|other| self.supplies[other].queue_key(other) < position);
+                #[cfg(test)]
+                super::material::costs::MOVES
+                    .with(|n| n.set(n.get() + index.min(self.queue.len() - index)));
+                self.queue.insert(index, key.clone());
+            }
         }
         let previous = self.supplies.insert(key, balance);
         if previous.is_some() {

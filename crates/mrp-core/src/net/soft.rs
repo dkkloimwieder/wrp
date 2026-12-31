@@ -652,6 +652,7 @@ impl Routes<'_> {
             SourceType::Make => OrderType::Work,
             SourceType::Transfer => OrderType::Transfer,
         };
+        pool.defer_queue_sort = true;
         for (split_index, (size, mut schedule)) in (1..).zip(lots) {
             // With capacity, the hours by date move the purchase after all items are netted.
             if self.snapshot.capacity.is_none() {
