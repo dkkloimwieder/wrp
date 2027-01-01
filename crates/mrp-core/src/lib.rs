@@ -26,6 +26,7 @@ mod net;
 pub use net::shared;
 mod pages;
 pub mod pooling;
+pub mod promise;
 mod propagate;
 pub mod qty;
 mod result;

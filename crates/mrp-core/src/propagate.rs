@@ -24,14 +24,14 @@ mod tests;
 
 /// In this order, max ignores usable stock and propagates any unknown input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Projected {
+pub(crate) enum Projected {
     Immediate,
     On(NaiveDate),
     Unknown,
 }
 
 impl Projected {
-    fn date(self) -> Option<NaiveDate> {
+    pub(crate) fn date(self) -> Option<NaiveDate> {
         match self {
             Self::On(date) => Some(date),
             Self::Immediate | Self::Unknown => None,
@@ -156,7 +156,7 @@ impl Assignments<'_> {
     }
 }
 
-enum Timing<'a> {
+pub(crate) enum Timing<'a> {
     Existing(&'a SupplyOccurrence),
     Planned {
         order: &'a Order<'a>,
@@ -533,7 +533,7 @@ impl Timing<'_> {
         })
     }
 
-    fn project(
+    pub(crate) fn project(
         &self,
         inputs: impl ExactSizeIterator<Item = (NaiveDate, Projected)>,
         snapshot_date: NaiveDate,
