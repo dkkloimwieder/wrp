@@ -356,3 +356,6 @@ fn check_shortage_parts(with_capacity: bool) {
     assert!(links > 0);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[path = "by_date/balances.rs"]
+mod balances;
