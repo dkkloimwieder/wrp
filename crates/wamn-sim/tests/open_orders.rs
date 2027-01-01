@@ -620,3 +620,44 @@ async fn exact_product_fault(pool: PgPool) -> TestResult {
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn firm_parts_keep_their_quantity(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    let line: Uuid = sqlx::query_scalar(
+        "UPDATE bom_operation_line SET item_id=$1, quantity_per_unit=2 WHERE item_id=$2 RETURNING id",
+    )
+    .bind(f.bolt)
+    .bind(f.slow)
+    .fetch_one(&pool)
+    .await?;
+    let sale = f.west.sales_order("valves").await?;
+    f.west.sales_line(sale, 1, f.valve, 10, 0, 9).await?;
+    let first = planned(&pool, f.valve, 1).await?[0];
+    wamn_mrp::firm_planned_order(&pool, first).await?;
+
+    sqlx::query("UPDATE bom_operation_line SET quantity_per_unit=3 WHERE id=$1")
+        .bind(line)
+        .execute(&pool)
+        .await?;
+    f.west.sales_line(sale, 2, f.valve, 10, 0, 18).await?;
+    let next = planned(&pool, f.valve, 1).await?[0];
+    let needs: Vec<(bool, Decimal)> = sqlx::query_as(
+        "SELECT demand_firm_planned_order_line_id IS NOT NULL AS firm, required_qty
+         FROM mrp_requirement WHERE item_id=$1 AND mrp_run_id =
+             (SELECT mrp_run_id FROM mrp_planned_order WHERE id=$2)
+         ORDER BY firm DESC",
+    )
+    .bind(f.bolt)
+    .bind(next)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(needs, [(true, 20.into()), (false, 30.into())]);
+
+    let data = start_data(&pool, &prepare(&pool, short()).await?).await?;
+    let job = &data.bases[0].opening.jobs[0].1;
+    assert_eq!(job.quantity, 10.into());
+    assert_eq!(job.lines[0].node.item_id, ExtKey(f.bolt.to_string()));
+    assert_eq!(job.lines[0].needed, 20.into());
+    Ok(())
+}

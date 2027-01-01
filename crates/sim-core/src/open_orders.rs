@@ -4,13 +4,13 @@
 //! done stays done: only the open units and the open parts are left. The value of the units
 //! on their way and of the finished work is at standard cost.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use chrono::NaiveDate;
 use mrp_core::{
-    ExtKey, ItemSource, NodeKey, OrderType, PlanningSnapshot, PoolNodeKey, SourceType,
-    SupplyOccurrence, SupplyType, qty, sources_for,
+    EnabledSupply, ExtKey, ItemSource, NodeKey, OrderType, PlanningSnapshot, PoolNodeKey,
+    SourceType, SupplyOccurrence, SupplyType, qty, sources_for,
 };
 use rust_decimal::Decimal;
 use sched_core::SchedTime;
@@ -141,6 +141,9 @@ struct Leaf<'a> {
     lines: Vec<&'a ExtKey>,
 }
 
+// The same leaf can occur through several phantoms.
+type FirmParts<'a> = BTreeMap<(&'a ExtKey, &'a ExtKey, &'a ExtKey), VecDeque<Decimal>>;
+
 struct Loader<'a> {
     snapshot: &'a PlanningSnapshot,
     factory: &'a FactoryData,
@@ -167,6 +170,18 @@ impl PlanningInputs {
         progress: &BTreeMap<ExtKey, WorkProgress>,
     ) -> Result<NotLoaded, SimError> {
         let orders = std::mem::take(&mut self.open_orders);
+        let lines = std::mem::take(&mut self.snapshot.demands);
+        let mut firm_parts = FirmParts::new();
+        for line in &lines {
+            if let (Some(EnabledSupply::FirmPlannedOrder(id)), Some(bom_line)) =
+                (&line.enables_supply, &line.bom_operation_line_id)
+            {
+                firm_parts
+                    .entry((id, bom_line, &line.node.item_id))
+                    .or_default()
+                    .push_back(line.quantity);
+            }
+        }
         if orders.is_empty() {
             return Ok(NotLoaded::default());
         }
@@ -203,7 +218,7 @@ impl PlanningInputs {
                     let found = if row.supply_type == SupplyType::WorkOrder && !known {
                         Err("it has no operations".to_owned())
                     } else {
-                        loader.job(row, order)?
+                        loader.job(row, order, &mut firm_parts)?
                     };
                     found.map(|order| match order {
                         Some(order) => jobs.push((key, order)),
@@ -312,9 +327,14 @@ impl<'a> Loader<'a> {
             }))
     }
 
-    // A firm planned order has no progress. It gets the operations and the parts of the BOM.
+    // A firm order has no progress. Match its saved quantities to the current BOM.
     // Returns nothing for an order without a unit to make.
-    fn job(&self, row: &SupplyOccurrence, order: Option<&WorkProgress>) -> Loaded<Option<Job>> {
+    fn job(
+        &self,
+        row: &'a SupplyOccurrence,
+        order: Option<&WorkProgress>,
+        firm_parts: &mut FirmParts<'a>,
+    ) -> Loaded<Option<Job>> {
         let firm = WorkProgress::default();
         let order = order.unwrap_or(&firm);
         let Some(receipt_date) = row.fixed_receipt_date else {
@@ -519,8 +539,32 @@ impl<'a> Loader<'a> {
                 return Ok(Err(format!("it does not have the part {name} of the BOM")));
             }
             let path: Vec<Arc<str>> = leaf.lines.iter().map(|id| self.line_key(id)).collect();
-            let mut part_use = if let Some(stored) = part.and_then(|p| p.stored) {
-                let (numerator, denominator) = stored.factors(order.start_qty);
+            let position = part.map_or(leaf.operation, |line| line.operation);
+            let at_operation = input(units, position);
+            let saved = leaf
+                .lines
+                .last()
+                .and_then(|line| firm_parts.get_mut(&(&row.id, *line, leaf.item)))
+                .and_then(VecDeque::pop_front);
+            // A firm line already includes all losses up to this operation.
+            let stored = saved
+                .map(|expected| mrp_core::open_job::Part {
+                    expected,
+                    used: Decimal::ZERO,
+                    ratio: None,
+                    per_unit: None,
+                    line_rate: Decimal::ONE,
+                    pct: Decimal::ONE_HUNDRED,
+                    whole: whole(leaf.item),
+                })
+                .or_else(|| part.and_then(|p| p.stored));
+            let start = if saved.is_some() {
+                at_operation
+            } else {
+                order.start_qty
+            };
+            let mut part_use = if let Some(stored) = stored {
+                let (numerator, denominator) = stored.factors(start);
                 crate::engine::PartUse {
                     numerator,
                     denominator,
@@ -535,7 +579,7 @@ impl<'a> Loader<'a> {
                 }
                 factors
             };
-            if frozen {
+            if frozen && stored.is_none() {
                 part_use.yield_factor = leaf
                     .lines
                     .iter()
@@ -549,11 +593,10 @@ impl<'a> Loader<'a> {
                     })
                     .product();
             }
-            let position = part.map_or(leaf.operation, |line| line.operation);
-            let planned = if let Some(stored) = part.and_then(|p| p.stored) {
-                stored.gross(order.start_qty, input(units, position))
+            let planned = if let Some(stored) = stored {
+                stored.gross(start, at_operation)
             } else {
-                part_use.need(input(units, position), whole(leaf.item))?
+                part_use.need(at_operation, whole(leaf.item))?
             };
             let needed = part.map_or(planned, |part| part.open_qty);
             let mut before = Decimal::ZERO;

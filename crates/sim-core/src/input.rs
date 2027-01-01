@@ -73,7 +73,7 @@ impl FactoryData {
 /// can share them.
 #[derive(Debug, Clone)]
 pub struct PlanningInputs {
-    /// Master data for every planning day. Stock, orders and demand are empty.
+    /// Master data for every planning day. Firm parts stay until open orders are loaded.
     pub snapshot: PlanningSnapshot,
     /// Sales lines and releases with their quantities on the start date.
     pub sales: Vec<DemandOccurrence>,
@@ -221,11 +221,22 @@ impl PlanningInputs {
             });
         }
 
-        let (forecasts, sales): (Vec<_>, Vec<_>) = std::mem::take(&mut snapshot.demands)
-            .into_iter()
-            // The factory gives the needs of its real orders to each plan.
-            .filter(|row| row.enables_supply.is_none())
-            .partition(|row| matches!(row.demand, DemandRef::Forecast(_)));
+        let mut forecasts = Vec::new();
+        let mut sales = Vec::new();
+        for row in std::mem::take(&mut snapshot.demands) {
+            if row.enables_supply.is_none() {
+                if matches!(row.demand, DemandRef::Forecast(_)) {
+                    forecasts.push(row);
+                } else {
+                    sales.push(row);
+                }
+            } else if matches!(row.demand, DemandRef::FirmPlannedOrderLine(_))
+                && row.bom_operation_line_id.is_some()
+            {
+                // Keep the saved quantities until the factory has its jobs.
+                snapshot.demands.push(row);
+            }
+        }
         for row in &sales {
             let line = match &row.demand {
                 DemandRef::SalesOrderLine(id) => id,
