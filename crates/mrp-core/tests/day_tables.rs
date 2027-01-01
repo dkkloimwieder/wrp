@@ -815,3 +815,28 @@ tolerance_cases!(tolerance_none, None, (2, 12, 14));
 tolerance_cases!(tolerance_zero, Some(0), (6, 6, 8));
 tolerance_cases!(tolerance_three, Some(3), (6, 6, 8));
 tolerance_cases!(tolerance_four, Some(4), (2, 12, 14));
+
+#[test]
+fn safety_stock_alone_with_a_maximum_lot() {
+    for kind in [Purchase, Work, Transfer] {
+        let mut b = SnapshotBuilder::default();
+        let (_, gear, _) = gear_source(&mut b, kind, false);
+        let mut s = b.build();
+        let policy = s
+            .policies
+            .iter_mut()
+            .find(|p| p.site_location_id == gear.site_location_id)
+            .unwrap();
+        policy.safety_stock_qty = 10.into();
+        s.sources[0].lead_time_days = 0;
+        s.sources[0].max_order_qty = Some(4.into());
+        let result = check(&s, &[(&gear, kind, &[(4, 0, 0), (4, 0, 0), (2, 0, 0)])]);
+        let mut lots = Vec::new();
+        for lot in result.planned_orders.iter() {
+            assert_eq!(lot.trigger_type, mrp_core::TriggerType::SafetyStockRefill);
+            lots.push((lot.split_index, lot.quantity));
+        }
+        lots.sort();
+        assert_eq!(lots, [(1, 4.into()), (2, 4.into()), (3, 2.into())]);
+    }
+}
