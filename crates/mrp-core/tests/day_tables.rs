@@ -1,21 +1,58 @@
-//! Day tables of one item, calculated by hand.
+//! Day tables of orders and needs, calculated by hand.
 
 #![expect(clippy::unwrap_used, reason = "a failed step stops the test")]
 
 use mrp_core::{
+    OrderType::{self, Purchase, Transfer, Work},
     PlanningResult, PlanningSnapshot, PoolNodeKey,
     fixture::{SnapshotBuilder, day},
     plan,
 };
 use rust_decimal::Decimal;
 
-/// Compares the lots and the needs of a plan with a table.
+// Good units, MRP start day and MRP due day.
+type Lot = (i32, i32, i32);
+
+#[track_caller]
+fn check(s: &PlanningSnapshot, expected: &[(&PoolNodeKey, OrderType, &[Lot])]) -> PlanningResult {
+    let result = plan(s).unwrap();
+    let mut wanted = Vec::new();
+    for &(node, kind, lots) in expected {
+        for &(qty, start, due) in lots {
+            wanted.push((
+                node,
+                kind,
+                Decimal::from(qty),
+                Some(day(start)),
+                Some(day(due)),
+            ));
+        }
+    }
+    let mut actual: Vec<_> = result
+        .planned_orders
+        .iter()
+        .map(|lot| {
+            (
+                &lot.node,
+                lot.order_type,
+                lot.quantity,
+                lot.mrp_start_date,
+                lot.mrp_due_date,
+            )
+        })
+        .collect();
+    actual.sort();
+    wanted.sort();
+    assert_eq!(actual, wanted, "all planned lots");
+    result
+}
+
+/// Checks the balance and needs in a hand table.
 ///
 /// A row has the day, the opening balance, the open orders, the new lots, the needs, the closing
 /// balance and the safety stock. An open order is in the row of the day from which it counts.
 #[track_caller]
-fn check(s: &PlanningSnapshot, node: &PoolNodeKey, table: &[[i32; 7]]) -> PlanningResult {
-    let result = plan(s).unwrap();
+fn balance(result: &PlanningResult, node: &PoolNodeKey, table: &[[i32; 7]]) {
     let rows = |column: usize| -> Vec<_> {
         let rows = table.iter().filter(|row| row[column] != 0);
         rows.map(|row| (day(row[0]), Decimal::from(row[column])))
@@ -42,7 +79,6 @@ fn check(s: &PlanningSnapshot, node: &PoolNodeKey, table: &[[i32; 7]]) -> Planni
     let mut needs: Vec<_> = needs.map(|r| (r.need_date, r.required_qty)).collect();
     needs.sort();
     assert_eq!(needs, rows(4), "needs");
-    result
 }
 
 #[test]
@@ -62,14 +98,22 @@ fn an_order_counts_from_its_arrival_or_from_the_first_day() {
         [10, 20, 0, 0, 12, 8, 4],
         [20, 8, 0, 12, 16, 4, 4],
     ];
-    check(&s, &bolt, &on_time);
+    balance(
+        &check(&s, &[(&bolt, Purchase, &[(4, 0, 0), (12, 20, 20)])]),
+        &bolt,
+        &on_time,
+    );
     s.open_order_tolerance_days = None;
     let always = [
         [0, 0, 16, 0, 0, 16, 4],
         [10, 16, 0, 0, 12, 4, 4],
         [20, 4, 0, 16, 16, 4, 4],
     ];
-    check(&s, &bolt, &always);
+    balance(
+        &check(&s, &[(&bolt, Purchase, &[(16, 20, 20)])]),
+        &bolt,
+        &always,
+    );
 }
 
 #[test]
@@ -87,7 +131,11 @@ fn a_minimum_lot_and_a_fixed_week() {
         [6, 5, 0, 0, 2, 3, 0],
         [7, 3, 0, 0, 2, 1, 0],
     ];
-    check(&s, &bolt, &minimum);
+    balance(
+        &check(&s, &[(&bolt, Purchase, &[(8, 2, 2)])]),
+        &bolt,
+        &minimum,
+    );
     s.sources[0].min_order_qty = Decimal::ZERO;
     s.policies[0].combine_days = 7;
     let week = [
@@ -95,7 +143,11 @@ fn a_minimum_lot_and_a_fixed_week() {
         [6, 2, 0, 0, 2, 0, 0],
         [7, 0, 0, 2, 2, 0, 0],
     ];
-    check(&s, &bolt, &week);
+    balance(
+        &check(&s, &[(&bolt, Purchase, &[(5, 2, 2), (2, 7, 7)])]),
+        &bolt,
+        &week,
+    );
 }
 
 #[test]
@@ -106,7 +158,11 @@ fn an_overdue_need_and_the_safety_stock_of_today() {
     b.sale(&gear, 3, -2);
     let mut s = b.build();
     s.policies[0].safety_stock_qty = 2.into();
-    check(&s, &gear, &[[-2, 0, 0, 3, 3, 0, 0], [0, 0, 0, 2, 0, 2, 2]]);
+    balance(
+        &check(&s, &[(&gear, Purchase, &[(3, -2, -2), (2, 0, 0)])]),
+        &gear,
+        &[[-2, 0, 0, 3, 3, 0, 0], [0, 0, 0, 2, 0, 2, 2]],
+    );
 }
 
 #[test]
@@ -122,7 +178,11 @@ fn a_sale_uses_the_forecast_and_its_reserved_stock() {
     b.hard_allocation(&stock, &sale, 2);
     // The sale of 10 uses the forecasts of 4 and 5 before it and 1 of the 6 after it.
     let table = [[5, 2, 0, 8, 10, 0, 0], [6, 0, 0, 5, 5, 0, 0]];
-    check(&b.build(), &spring, &table);
+    balance(
+        &check(&b.build(), &[(&spring, Purchase, &[(8, 4, 5), (5, 5, 6)])]),
+        &spring,
+        &table,
+    );
 }
 
 #[test]
@@ -140,6 +200,402 @@ fn a_sale_of_a_phantom_needs_its_parts() {
     let mut s = b.build();
     s.policies[0].phantom = true;
     // 3 kits need 4.5 nuts, which are 5 whole units.
-    check(&s, &nut, &[[5, 0, 0, 5, 5, 0, 0]]);
-    check(&s, &rod, &[[5, 0, 0, 6, 6, 0, 0]]);
+    let result = check(
+        &s,
+        &[
+            (&nut, Purchase, &[(5, 4, 5)]),
+            (&rod, Purchase, &[(6, 4, 5)]),
+        ],
+    );
+    balance(&result, &nut, &[[5, 0, 0, 5, 5, 0, 0]]);
+    balance(&result, &rod, &[[5, 0, 0, 6, 6, 0, 0]]);
 }
+
+fn east(b: &mut SnapshotBuilder, name: &str) -> PoolNodeKey {
+    let daily = b.calendar(127);
+    let site = b.site(&daily);
+    b.item_at(name, &site)
+}
+
+fn make_gear(b: &mut SnapshotBuilder, gear: &PoolNodeKey, bolt: Option<&PoolNodeKey>) {
+    let parts = b.bom(gear);
+    if let Some(bolt) = bolt {
+        b.component(&parts, bolt, 2);
+    }
+    b.make(gear, &parts, 2);
+}
+
+#[derive(Clone, Copy)]
+enum Case {
+    Open,
+    FixedQty,
+    Period,
+    Minimum,
+    Reserve,
+    FirstNeed,
+    FixedWeek,
+}
+
+type Sales = &'static [(i32, i32)];
+type Lots = &'static [Lot];
+
+/// Sales (quantity, day), finished lots and bolt purchases for case g.
+fn table(case: Case) -> (Sales, Lots, Lots) {
+    use Case::*;
+    match case {
+        Open => (
+            &[(10, 10), (6, 12)],
+            &[(2, 8, 10), (6, 10, 12)],
+            &[(11, 7, 10)],
+        ),
+        FixedQty => (
+            &[(5, 10), (6, 12)],
+            &[(8, 8, 10), (8, 10, 12)],
+            &[(16, 5, 8), (16, 7, 10)],
+        ),
+        Period => (
+            &[(6, 10), (8, 13), (5, 16)],
+            &[(10, 8, 10), (4, 8, 13), (5, 14, 16)],
+            &[(28, 5, 8), (10, 11, 14)],
+        ),
+        Minimum => (
+            &[(9, 10), (4, 12)],
+            &[(12, 8, 10), (8, 10, 12)],
+            &[(24, 5, 8), (16, 7, 10)],
+        ),
+        Reserve => (&[(5, 10)], &[(5, 8, 10)], &[(10, 5, 8)]),
+        FirstNeed => (
+            &[(4, 10), (4, 14), (4, 18)],
+            &[(8, 8, 10), (4, 16, 18)],
+            &[(16, 5, 8), (8, 13, 16)],
+        ),
+        FixedWeek => (
+            &[(4, 10), (4, 14), (4, 18)],
+            &[(4, 8, 10), (8, 12, 14)],
+            &[(8, 5, 8), (16, 9, 12)],
+        ),
+    }
+}
+
+fn gear_source(
+    b: &mut SnapshotBuilder,
+    kind: OrderType,
+    with_bolts: bool,
+) -> (PoolNodeKey, PoolNodeKey, Option<PoolNodeKey>) {
+    let main = b.item("gear");
+    let gear = if kind == Transfer {
+        east(b, "gear")
+    } else {
+        main.clone()
+    };
+    let bolt = with_bolts.then(|| b.item("bolt"));
+    match kind {
+        Purchase => {
+            b.buy(&gear, 2);
+        }
+        Work => make_gear(b, &gear, bolt.as_ref()),
+        Transfer => {
+            b.free_stock(&main, 100);
+            b.transfer(&gear, &main.site_location_id, 2);
+            // The origin needs a valid route even though stock covers every dispatch.
+            b.buy(&main, 0);
+        }
+    }
+    (main, gear, bolt)
+}
+
+fn open_order(b: &mut SnapshotBuilder, kind: OrderType, main: &PoolNodeKey, gear: &PoolNodeKey) {
+    match kind {
+        Purchase => b.po(gear, 4, 9),
+        Work => b.work_order(gear, 4, 7, 9, Some(2)),
+        Transfer => b.transfer_in_transit("line", gear, &main.site_location_id, 4, 9),
+    };
+}
+
+fn run_case(case: Case, kind: OrderType, with_bolts: bool) {
+    use Case::*;
+    use mrp_core::{CombineStart, LotSizingRule, SafetyStockPolicy};
+    let (sales, lots, purchases) = table(case);
+    let mut b = SnapshotBuilder::default();
+    let (main, gear, bolt) = gear_source(&mut b, kind, with_bolts);
+    if let Some(part) = &bolt {
+        b.buy(part, 3);
+        if matches!(case, Open) {
+            b.free_stock(part, 5);
+        }
+    }
+    if matches!(case, Open) {
+        b.free_stock(&gear, 4);
+        open_order(&mut b, kind, &main, &gear);
+    }
+    if matches!(case, Reserve) {
+        b.free_stock(&gear, 3);
+    }
+    for &(qty, date) in sales {
+        b.sale(&gear, qty, date);
+    }
+    let mut s = b.build();
+    s.open_order_tolerance_days = Some(0);
+    let gear_index = s
+        .policies
+        .iter()
+        .position(|p| p.site_location_id == gear.site_location_id && p.item_id == gear.item_id)
+        .unwrap();
+    let policy = &mut s.policies[gear_index];
+    match case {
+        Open => {}
+        FixedQty => {
+            policy.lot_sizing_rule = LotSizingRule::Foq;
+            policy.fixed_order_qty = Some(8.into());
+        }
+        Period => {
+            policy.lot_sizing_rule = LotSizingRule::Poq;
+            policy.period_order_days = Some(5);
+            s.sources[0].max_order_qty = Some(10.into());
+        }
+        Minimum => {
+            s.sources[0].min_order_qty = 8.into();
+            s.sources[0].order_multiple = Some(4.into());
+        }
+        Reserve => policy.safety_stock_qty = 3.into(),
+        FirstNeed | FixedWeek => {
+            policy.combine_days = 7;
+            s.combine_start = if matches!(case, FirstNeed) {
+                CombineStart::FirstNeed
+            } else {
+                CombineStart::Fixed
+            };
+        }
+    }
+    let mut expected = vec![(&gear, kind, lots)];
+    if let Some(part) = &bolt {
+        expected.push((part, Purchase, purchases));
+    }
+    let result = check(&s, &expected);
+    if kind == Transfer {
+        let mut needs: Vec<_> = result
+            .requirements
+            .iter()
+            .filter(|r| r.node == main)
+            .map(|r| (r.required_qty, r.need_date))
+            .collect();
+        let mut wanted: Vec<_> = lots
+            .iter()
+            .map(|&(qty, start, _)| (Decimal::from(qty), day(start)))
+            .collect();
+        needs.sort();
+        wanted.sort();
+        assert_eq!(needs, wanted, "origin needs");
+    }
+    if matches!(case, Reserve) {
+        s.policies[gear_index].safety_stock_policy = SafetyStockPolicy::Hard;
+        check(&s, &expected);
+    }
+}
+
+macro_rules! cases {
+    ($name:ident, $case:ident) => {
+        mod $name {
+            use super::*;
+            #[test]
+            fn purchase() {
+                run_case(Case::$case, Purchase, false);
+            }
+            #[test]
+            fn work() {
+                run_case(Case::$case, Work, false);
+            }
+            #[test]
+            fn transfer() {
+                run_case(Case::$case, Transfer, false);
+            }
+            #[test]
+            fn g_work_and_purchase() {
+                run_case(Case::$case, Work, true);
+            }
+        }
+    };
+}
+
+cases!(a, Open);
+cases!(b, FixedQty);
+cases!(c, Period);
+cases!(d, Minimum);
+cases!(e, Reserve);
+cases!(f_first_need, FirstNeed);
+cases!(f_fixed, FixedWeek);
+
+fn transfer_gears(kind: OrderType, with_bolts: bool) {
+    let mut b = SnapshotBuilder::default();
+    let gear = b.item("gear");
+    let far = east(&mut b, "gear");
+    let bolt = with_bolts.then(|| b.item("bolt"));
+    let mut expected = vec![(&far, Transfer, &[(5, 8, 12)][..])];
+    b.transfer(&far, &gear.site_location_id, 4);
+    b.sale(&far, 5, 12);
+    if kind == Purchase {
+        b.buy(&gear, 3);
+        expected.push((&gear, Purchase, &[(5, 5, 8)]));
+    } else {
+        make_gear(&mut b, &gear, bolt.as_ref());
+        expected.push((&gear, Work, &[(5, 6, 8)]));
+    }
+    if let Some(part) = &bolt {
+        b.buy(part, 3);
+        expected.push((part, Purchase, &[(10, 3, 6)]));
+    }
+    check(&b.build(), &expected);
+}
+
+#[test]
+fn h_transfer_and_work() {
+    transfer_gears(Work, false);
+}
+#[test]
+fn i_transfer_and_purchase() {
+    transfer_gears(Purchase, false);
+}
+#[test]
+fn j_transfer_work_and_purchase() {
+    transfer_gears(Work, true);
+}
+
+#[test]
+fn k_transfer_parts() {
+    let mut b = SnapshotBuilder::default();
+    let bolt = b.item("bolt");
+    let gear = east(&mut b, "gear");
+    let far = b.item_at("bolt", &gear.site_location_id);
+    b.buy(&bolt, 3);
+    b.transfer(&far, &bolt.site_location_id, 1);
+    make_gear(&mut b, &gear, Some(&far));
+    b.sale(&gear, 5, 12);
+    check(
+        &b.build(),
+        &[
+            (&gear, Work, &[(5, 10, 12)]),
+            (&far, Transfer, &[(10, 9, 10)]),
+            (&bolt, Purchase, &[(10, 6, 9)]),
+        ],
+    );
+}
+
+#[test]
+fn l_shared_part() {
+    let mut b = SnapshotBuilder::default();
+    let [pump, gear, bolt] = ["pump", "gear", "bolt"].map(|name| b.item(name));
+    let parts = b.bom(&pump);
+    b.component(&parts, &gear, 1);
+    b.component(&parts, &bolt, 3);
+    b.make(&pump, &parts, 1);
+    make_gear(&mut b, &gear, Some(&bolt));
+    b.buy(&bolt, 3);
+    b.sale(&pump, 4, 10);
+    check(
+        &b.build(),
+        &[
+            (&pump, Work, &[(4, 9, 10)]),
+            (&gear, Work, &[(4, 7, 9)]),
+            (&bolt, Purchase, &[(8, 4, 7), (12, 6, 9)]),
+        ],
+    );
+}
+
+#[test]
+fn m_yield() {
+    let mut b = SnapshotBuilder::default();
+    let gear = b.item("gear");
+    let bolt = b.item("bolt");
+    make_gear(&mut b, &gear, Some(&bolt));
+    b.buy(&bolt, 3);
+    b.sale(&gear, 8, 10);
+    let mut s = b.build();
+    s.sources[0].yield_pct = 80.into();
+    let result = check(
+        &s,
+        &[
+            (&gear, Work, &[(8, 8, 10)]),
+            (&bolt, Purchase, &[(20, 5, 8)]),
+        ],
+    );
+    assert_eq!(
+        result
+            .planned_orders_for_node(&gear)
+            .next()
+            .unwrap()
+            .start_qty,
+        Decimal::from(10)
+    );
+}
+
+fn reorder(
+    kind: OrderType,
+    stock: i32,
+    sale: Option<(i32, i32)>,
+    fixed: bool,
+    expected: Option<i32>,
+) {
+    use mrp_core::{LotSizingRule, PlanningMethod};
+    for later in [false, true] {
+        let mut b = SnapshotBuilder::default();
+        let (main, gear, _) = gear_source(&mut b, kind, false);
+        b.free_stock(&gear, stock);
+        if let Some((qty, date)) = sale {
+            b.sale(&gear, qty, date);
+        } else {
+            open_order(&mut b, kind, &main, &gear);
+        }
+        if later {
+            b.sale(&gear, 30, 20);
+        }
+        let mut s = b.build();
+        let p = s
+            .policies
+            .iter_mut()
+            .find(|p| p.site_location_id == gear.site_location_id)
+            .unwrap();
+        p.planning_method = PlanningMethod::Rop;
+        p.reorder_point_qty = Some(8.into());
+        if fixed {
+            p.lot_sizing_rule = LotSizingRule::Foq;
+            p.fixed_order_qty = Some(10.into());
+        } else {
+            p.lot_sizing_rule = LotSizingRule::MinMax;
+            p.max_stock_qty = Some(20.into());
+        }
+        let result = plan(&s).unwrap();
+        let actual: Vec<_> = result
+            .planned_orders
+            .iter()
+            .map(|o| (&o.node, o.order_type, o.quantity))
+            .collect();
+        let wanted = expected.map(|qty| (&gear, kind, Decimal::from(qty)));
+        assert_eq!(actual, wanted.as_slice(), "{kind:?}, later sale {later}");
+    }
+}
+
+macro_rules! reorder_case {
+    ($name:ident,$stock:expr,$sale:expr,$fixed:expr,$expected:expr) => {
+        mod $name {
+            use super::*;
+            #[test]
+            fn purchase() {
+                reorder(Purchase, $stock, $sale, $fixed, $expected);
+            }
+            #[test]
+            fn work() {
+                reorder(Work, $stock, $sale, $fixed, $expected);
+            }
+            #[test]
+            fn transfer() {
+                reorder(Transfer, $stock, $sale, $fixed, $expected);
+            }
+        }
+    };
+}
+
+reorder_case!(reorder_below, 5, Some((6, 10)), false, Some(15));
+reorder_case!(reorder_at_point, 9, Some((1, 0)), false, Some(12));
+reorder_case!(reorder_above, 9, Some((6, 10)), false, None);
+reorder_case!(reorder_fixed, 5, Some((6, 10)), true, Some(10));
+reorder_case!(reorder_open, 5, None, false, None);
