@@ -75,7 +75,7 @@ async fn named_stored_rows(pool: PgPool) -> TestResult {
         let populated:bool=sqlx::query_scalar("SELECT jsonb_array_length(warnings)>0 AND EXISTS(SELECT FROM sim_late_line WHERE sim_run_id=$1) FROM sim_run WHERE id=$1").bind(id).fetch_one(&pool).await?;
         assert!(populated);
         let actual = named(&pool, id, false).await?;
-        assert_eq!(actual, "f7dbef60832d003ebd9062c28874c923");
+        assert_eq!(actual, "e305611e8353ac1b686ee45736dc35c5");
         assert_ne!(named(&pool, id, true).await?, actual);
     }
     Ok(())

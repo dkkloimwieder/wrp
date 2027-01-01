@@ -758,7 +758,7 @@ async fn assembly(pool: &PgPool) -> sqlx::Result<Assembly> {
     let product = f.item("assembly").await?;
     let motor = f.item("motor").await?;
     let order = f.work_order("WO", product, 10, 0, 0, 4).await?;
-    let input_line_id = f.work_order_input(order, 10, motor, 20, 0, 0).await?;
+    let input_line_id = f.work_order_input(order, 10, motor, 20, 0, 100).await?;
     let inventory_id = f.stock("motors", motor, 20).await?;
     let request = PostBuild {
         work_order_id: order.id,
@@ -1093,7 +1093,7 @@ async fn build_combines_one_and_eleven_pieces_from_separate_stock_into_one_case(
     let product = f.item("assembly").await?;
     let motor = f.item("motor").await?;
     let order = f.work_order("WO", product, 1, 0, 0, 4).await?;
-    let input = cases.work_order_input(order, 10, motor, 1, 0, 0).await?;
+    let input = cases.work_order_input(order, 10, motor, 1, 0, 100).await?;
     let allocation = f.allocation("motors").await?;
     let mut consumptions = Vec::new();
     let mut withdrawals = Vec::new();
@@ -1157,7 +1157,7 @@ async fn build_groups_mixed_consumptions_before_unit_conversion_in_either_order(
         let product = f.item("assembly").await?;
         let motor = f.item("motor").await?;
         let order = f.work_order("WO", product, 10, 0, 0, 4).await?;
-        let input = cases.work_order_input(order, 10, motor, 2, 0, 0).await?;
+        let input = cases.work_order_input(order, 10, motor, 2, 0, 100).await?;
         let boxed = cases.stock("boxed", motor, 2).await?;
         let loose = f.stock("loose", motor, 6).await?;
         let allocation = f.allocation("motors").await?;
@@ -1236,7 +1236,7 @@ async fn build_cannot_consume_its_own_new_inventory_identity(pool: PgPool) -> Te
     let f = Fixture::new(pool.clone()).await?;
     let item = f.item("rework").await?;
     let order = f.work_order("WO", item, 3, 0, 0, 4).await?;
-    let input_line_id = f.work_order_input(order, 10, item, 1, 0, 0).await?;
+    let input_line_id = f.work_order_input(order, 10, item, 1, 0, 100).await?;
     let next: String = sqlx::query_scalar(
         "SELECT 'INV' || (last_value + CASE WHEN is_called THEN 1 ELSE 0 END)
          FROM inventory_id_seq",
@@ -1597,7 +1597,7 @@ async fn reserve_input_without_operation_start(p: &Purchase) -> sqlx::Result<(Uu
         .bind(wo.operation)
         .execute(&p.f.pool)
         .await?;
-    let input = p.f.work_order_input(wo, 10, p.item, 5, 0, 0).await?;
+    let input = p.f.work_order_input(wo, 10, p.item, 5, 0, 100).await?;
     let work =
         p.f.lock(
             p.allocation,
@@ -1683,7 +1683,7 @@ async fn rollover_prioritizes_dispatch_operation_and_sales_release_dates(
 
     let assembly = f.item("assembly").await?;
     let wo = f.work_order("WO", assembly, 10, 0, 5, 9).await?;
-    let input = f.work_order_input(wo, 10, p.item, 10, 0, 0).await?;
+    let input = f.work_order_input(wo, 10, p.item, 10, 0, 100).await?;
     let input_lock = f
         .lock(
             p.allocation,
@@ -1800,7 +1800,7 @@ async fn build_rejects_reservations_above_remaining_input(pool: PgPool) -> TestR
     let product = f.item("assembly").await?;
     let motor = f.item("motor").await?;
     let order = f.work_order("WO", product, 10, 0, 0, 4).await?;
-    let input = f.work_order_input(order, 10, motor, 10, 0, 0).await?;
+    let input = f.work_order_input(order, 10, motor, 10, 0, 100).await?;
     let reserved = f.stock("A", motor, 10).await?;
     let free = f.stock("B", motor, 6).await?;
     let lock = f

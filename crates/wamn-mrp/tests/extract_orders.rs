@@ -619,7 +619,7 @@ async fn only_firmed_orders_and_their_frozen_inputs_survive(pool: PgPool) -> Tes
     let motor = dest.item("motor").await?;
     let buy = dest.buy(motor, 1).await?;
     let bom = dest.bom("bom", assembly).await?;
-    let component = dest.component(bom, 1, motor, 99, 0).await?;
+    let component = dest.component(bom, 1, motor, 99, 100).await?;
     let make = dest.make(assembly, bom, 12).await?;
     let transfer = sqlx::query_scalar(
         "SELECT id FROM item_source WHERE item_id = $1 AND site_location_id = $2",
@@ -706,7 +706,7 @@ async fn first_firm_planned_order_line_gets_the_motor_for_both_uuid_orders(
     f.buy(motor, 1).await?;
     f.stock("motor", motor, 1).await?;
     let bom = f.bom("bom", assembly).await?;
-    let component = f.component(bom, 1, motor, 1, 0).await?;
+    let component = f.component(bom, 1, motor, 1, 100).await?;
     let make = f.make(assembly, bom, 4).await?;
     let work = firm_planned_order(&f, make, "firmed").await?;
     let low = Uuid::from_u128(1);
@@ -1224,7 +1224,7 @@ async fn expired_firm_make_needs_no_current_shift_calendar(pool: PgPool) -> Test
     let pump = f.item("pump").await?;
     let gear = f.item("gear").await?;
     let bom = f.bom("pump", pump).await?;
-    let line = f.component(bom, 1, gear, 99, 0).await?;
+    let line = f.component(bom, 1, gear, 99, 100).await?;
     let old = f.make(pump, bom, 4).await?;
     let firm = firm_planned_order(&f, old, "firmed").await?;
     let input = frozen_line(&f, firm, 1, gear, Some(line), 4).await?;

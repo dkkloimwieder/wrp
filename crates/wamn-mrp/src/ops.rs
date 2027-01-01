@@ -1423,9 +1423,9 @@ async fn input_reservations(
         include_str!("extract/active_allocation_lines.sql"),
         ")
          SELECT l.*, i.id AS input_id, i.number AS input_number,
-                open_part_need(i.expected_quantity, i.quantity_per_unit, i.scrap_allowance_rate,
+                open_part_need(i.expected_quantity, i.quantity_per_unit, i.component_yield_pct,
                                i.consumed_quantity, u.conversion_rate, y.whole_units, w.start_qty,
-                               lost.scrapped_before) AS need
+                               lost.scrapped_before,i.ratio_numerator,i.ratio_denominator) AS need
          FROM work_order_operation_line i
          JOIN work_order_operation o ON o.id = i.work_order_operation_id
          JOIN work_order w ON w.id = o.work_order_id
@@ -1435,10 +1435,20 @@ async fn input_reservations(
          CROSS JOIN LATERAL (
              -- OFFSET 0 keeps one result for each row. Without it, PostgreSQL calls open_part_need
              -- for each line or repeats this sum. Most orders have no scrap.
-             SELECT CASE WHEN w.scrapped_quantity > 0 THEN (
-                        SELECT coalesce(sum(b.scrapped_quantity), 0) FROM work_order_operation b
-                        WHERE b.work_order_id = w.id AND b.line_number < o.line_number)
-                    ELSE 0 END AS scrapped_before OFFSET 0
+             SELECT route_loss(w.start_qty,
+                    array_agg(CASE WHEN st.open THEN b.operation_yield_pct ELSE 100 END ORDER BY b.line_number),
+                    array_agg(b.scrapped_quantity ORDER BY b.line_number),
+                    array_agg(CASE WHEN st.open AND b.operation_yield_pct < 100 THEN (
+                        SELECT sum(e.completed_quantity * u.conversion_rate) / wu.conversion_rate
+                        FROM production_execution_operation e
+                        JOIN unit_of_measure u ON u.id=coalesce(e.uom_id,b.uom_id,w.uom_id)
+                        JOIN unit_of_measure wu ON wu.id=w.uom_id AND wu.uom_type_id=u.uom_type_id
+                        WHERE e.work_order_operation_id=b.id GROUP BY wu.conversion_rate
+                    ) END ORDER BY b.line_number)) AS scrapped_before,
+                    coalesce(sum(b.scrapped_quantity),0) AS posted
+             FROM work_order_operation b JOIN work_order_operation_status st ON st.id=b.status_id
+             WHERE b.work_order_id=w.id AND b.line_number < o.line_number
+               AND (b.scrapped_quantity > 0 OR b.operation_yield_pct < 100) OFFSET 0
          ) lost
          WHERE i.id = ANY($2)
          ORDER BY i.id, l.supply_inventory_id IS NULL, l.created_at, l.id"

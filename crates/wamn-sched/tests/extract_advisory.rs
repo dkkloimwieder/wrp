@@ -318,7 +318,7 @@ async fn swap_orders(pool: PgPool, split: bool) -> TestResult {
         .await?;
     for name in ["A", "B"] {
         let assembly = f.work_order(name, product, 1, 0, 1, 2).await?;
-        f.work_order_input(assembly, 1, part, 1, 0, 0).await?;
+        f.work_order_input(assembly, 1, part, 1, 0, 100).await?;
     }
     // Build the two unit supplies with their own pegs, then publish either
     // two independent first lots or the two halves of one shortage.

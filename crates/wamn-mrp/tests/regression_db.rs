@@ -122,9 +122,9 @@ async fn f9_retained_jobs_load_each_level_but_skip_later_and_unrelated_jobs(
         f.buy(item, 0).await?;
     }
     let job = f.work_order("motor", motor, 1, 0, 2, 2).await?;
-    let gear_input = f.work_order_input(job, 1, gear, 1, 0, 0).await?;
+    let gear_input = f.work_order_input(job, 1, gear, 1, 0, 100).await?;
     let upstream = f.work_order("gear", gear, 1, 0, 2, 2).await?;
-    let steel_input = f.work_order_input(upstream, 1, steel, 1, 0, 0).await?;
+    let steel_input = f.work_order_input(upstream, 1, steel, 1, 0, 100).await?;
     let po = f
         .purchase_line(f.purchase_order("steel").await?, 1, steel, 1, 0, 2)
         .await?;
@@ -132,7 +132,7 @@ async fn f9_retained_jobs_load_each_level_but_skip_later_and_unrelated_jobs(
     f.buy(other, 0).await?;
     for (label, item, date) in [("late", motor, 3), ("unrelated", other, 2)] {
         let skipped = f.work_order(label, item, 1, 0, 2, date).await?;
-        f.work_order_input(skipped, 1, steel, 1, 0, 0).await?;
+        f.work_order_input(skipped, 1, steel, 1, 0, 100).await?;
     }
     let plan = load_run(&pool, motor_run(&pool, 1).await?).await?;
     assert!(plan.planned_orders.is_empty());
@@ -161,12 +161,12 @@ async fn f9_planned_descendant_uses_a_job_with_omitted_inputs(pool: PgPool) -> R
     let gear = f.item("gear").await?;
     let steel = f.item("steel").await?;
     let bom = f.bom("motor", motor).await?;
-    f.component(bom, 1, gear, 1, 0).await?;
+    f.component(bom, 1, gear, 1, 100).await?;
     f.make(motor, bom, 0).await?;
     f.buy(gear, 0).await?;
     f.buy(steel, 0).await?;
     let job = f.work_order("gear", gear, 1, 0, 2, 2).await?;
-    let omitted = f.work_order_input(job, 1, steel, 1, 0, 0).await?;
+    let omitted = f.work_order_input(job, 1, steel, 1, 0, 100).await?;
     let plan = load_run(&pool, motor_run(&pool, 1).await?).await?;
     assert!(
         plan.requirement(&DemandRef::WorkOrderOperationLine(key(omitted)))
@@ -190,7 +190,7 @@ async fn retained_motor(f: &Fixture) -> Result<(Uuid, DemandRef)> {
         .sales_line(f.sales_order("sale").await?, 1, pump, 1, 0, 1)
         .await?;
     let job = f.work_order("pump", pump, 1, 0, 2, 3).await?;
-    let input = f.work_order_input(job, 1, motor, 1, 0, 0).await?;
+    let input = f.work_order_input(job, 1, motor, 1, 0, 100).await?;
     f.lock(
         f.allocation("lock").await?,
         1,
@@ -258,7 +258,7 @@ async fn f9_r1_retained_motor_uses_frozen_and_converted_make(pool: PgPool) -> Re
     let (motor, input) = retained_motor(&f).await?;
     let gear = f.item("gear").await?;
     let bom = f.bom("motor", motor).await?;
-    f.component(bom, 1, gear, 1, 0).await?;
+    f.component(bom, 1, gear, 1, 100).await?;
     f.make(motor, bom, 0).await?;
     f.buy(gear, 0).await?;
     let po = f
@@ -315,7 +315,7 @@ async fn f9_r2_retained_motor_uses_open_job_and_propagates_missing_gear(
         .bind(gear)
         .execute(&pool)
         .await?;
-    f.work_order_input(job, 1, gear, 1, 0, 0).await?;
+    f.work_order_input(job, 1, gear, 1, 0, 100).await?;
     let blocked = motor_plans(&pool).await?;
     let supply = external(SupplyType::WorkOrder, job.id);
     check_motor_plans(&ready, &input, supply.clone(), Some(day(2)))?;
@@ -408,7 +408,7 @@ async fn f9_r5_only_the_pool_with_retained_needs_loads_future_inputs(pool: PgPoo
     let made = f.item("made").await?;
     let part = f.item("part").await?;
     let bom = f.bom("made", made).await?;
-    f.component(bom, 1, part, 1, 0).await?;
+    f.component(bom, 1, part, 1, 100).await?;
     f.make(made, bom, 0).await?;
     f.buy(part, 0).await?;
     let moved = f.item("moved").await?;
@@ -436,8 +436,8 @@ async fn f9_r5_only_the_pool_with_retained_needs_loads_future_inputs(pool: PgPoo
         .sales_line(project.sales_order("sale").await?, 1, pump, 1, 0, 1)
         .await?;
     let job = project.work_order("pump", pump, 1, 0, 2, 3).await?;
-    project.work_order_input(job, 1, made, 1, 0, 0).await?;
-    project.work_order_input(job, 2, moved, 1, 0, 0).await?;
+    project.work_order_input(job, 1, made, 1, 0, 100).await?;
+    project.work_order_input(job, 2, moved, 1, 0, 100).await?;
     project
         .lock(
             project.allocation("lock").await?,
@@ -536,7 +536,7 @@ async fn future_job_reserved_for_a_current_sale_exposes_its_missing_input(
         .sales_line(f.sales_order("sale").await?, 1, pump, 1, 0, 1)
         .await?;
     let job = f.work_order("job", pump, 1, 0, 2, 3).await?;
-    let input = f.work_order_input(job, 1, motor, 1, 0, 0).await?;
+    let input = f.work_order_input(job, 1, motor, 1, 0, 100).await?;
     let lock = f
         .lock(
             f.allocation("lock").await?,
@@ -680,9 +680,9 @@ async fn future_jobs_propagate_a_component_shortage_through_each_hard_allocation
         .sales_line(f.sales_order("sale").await?, 1, a, 1, 0, 1)
         .await?;
     let wo_a = f.work_order("WO-A", a, 1, 0, 3, 4).await?;
-    let input_b = f.work_order_input(wo_a, 1, b, 1, 0, 0).await?;
+    let input_b = f.work_order_input(wo_a, 1, b, 1, 0, 100).await?;
     let wo_b = f.work_order("WO-B", b, 1, 0, 2, 3).await?;
-    let input_c = f.work_order_input(wo_b, 1, c, 1, 0, 0).await?;
+    let input_c = f.work_order_input(wo_b, 1, c, 1, 0, 100).await?;
     let header = f.allocation("locks").await?;
     let lock_b = f
         .lock(
@@ -865,7 +865,7 @@ async fn unstarted_manual_job_keeps_its_day_with_or_without_material_inputs(
     let motor = f.item("motor").await?;
     f.stock("motor", motor, 1).await?;
     f.buy(motor, 1).await?;
-    f.work_order_input(job, 1, motor, 1, 0, 0).await?;
+    f.work_order_input(job, 1, motor, 1, 0, 100).await?;
     let with = published(&pool).await?;
     assert_eq!(with.result.requirements.len(), 2);
     check_unstarted_production_day(&with, sale, supply)
@@ -906,7 +906,7 @@ async fn displaced_receipt_stays_under_review_after_firming_the_delayed_make(
     let pump = f.item("pump").await?;
     let gear = f.item("gear").await?;
     let bom = f.bom("pump-bom", pump).await?;
-    f.component(bom, 1, gear, 1, 0).await?;
+    f.component(bom, 1, gear, 1, 100).await?;
     f.make(pump, bom, 1).await?;
     f.buy(gear, 2).await?;
     let sale = f
@@ -980,7 +980,7 @@ async fn check_unstarted_conversion(pool: PgPool, with_input: bool) -> Result<()
         let motor = f.item("motor").await?;
         f.stock("motor", motor, 1).await?;
         f.buy(motor, 1).await?;
-        f.component(bom, 1, motor, 1, 0).await?;
+        f.component(bom, 1, motor, 1, 100).await?;
     }
     f.make(pump, bom, 1).await?;
     let sale = f
@@ -1078,7 +1078,7 @@ async fn row_09_partial_build_retains_only_open_receipts_and_inputs(pool: PgPool
     let stock = f.stock("motors", motor, 20).await?;
     f.buy(motor, 1).await?;
     let bom = f.bom("pump-bom", pump).await?;
-    f.component(bom, 1, motor, 2, 0).await?;
+    f.component(bom, 1, motor, 2, 100).await?;
     f.make(pump, bom, 3).await?;
     let sale = f
         .sales_line(f.sales_order("sale").await?, 1, pump, 10, 0, 3)
@@ -1418,7 +1418,7 @@ async fn row_09_and_13_regenerate_through_receipt_reservation_and_build(
     )
     .await?;
     let bom = f.bom("pump-bom", pump).await?;
-    let component = f.component(bom, 1, motor, 2, 0).await?;
+    let component = f.component(bom, 1, motor, 2, 100).await?;
     f.make(pump, bom, 3).await?;
     let sale = f.sales_order("sale").await?;
     let pumps = f.sales_line(sale, 1, pump, 10, 0, 4).await?;
@@ -1707,7 +1707,7 @@ async fn scrap_plans(pool: &PgPool, converted: bool) -> Result<[NormalizedResult
     let stock = f.stock("motors", motor, 50).await?;
     f.buy(motor, 1).await?;
     let bom = f.bom("pump-bom", pump).await?;
-    let rate = Decimal::new(1, 1);
+    let rate = Decimal::new(90_909_091, 6);
     let component = f.component(bom, 1, motor, 10, rate).await?;
     f.make(pump, bom, 3).await?;
     f.sales_line(f.sales_order("sale").await?, 1, pump, 10, 0, 5)
@@ -1719,13 +1719,13 @@ async fn scrap_plans(pool: &PgPool, converted: bool) -> Result<[NormalizedResult
         let firm_planned_order = firm_planned_order(pool, lot).await?;
         let job = convert_firm_planned_order(pool, firm_planned_order.id).await?;
         let (input, gross, scrap): (Uuid, Decimal, Decimal) = sqlx::query_as(
-            "SELECT id, expected_quantity, scrap_allowance_rate FROM work_order_operation_line
+            "SELECT id, expected_quantity, component_yield_pct FROM work_order_operation_line
              WHERE bom_operation_line_id = $1",
         )
         .bind(component)
         .fetch_one(pool)
         .await?;
-        assert_eq!((gross, scrap), (110.into(), Decimal::ZERO));
+        assert_eq!((gross, scrap), (100.into(), Decimal::new(90_909_091, 6)));
         (job.order_id, input)
     } else {
         let job = f.work_order("pump-job", pump, 10, 0, 2, 5).await?;
@@ -1832,7 +1832,7 @@ async fn ratio_without_expected_quantity_fails_the_run_and_names_the_input(
     f.buy(pump, 0).await?;
     f.buy(motor, 0).await?;
     let job = f.work_order("job", pump, 2, 0, 0, 2).await?;
-    let input = f.work_order_input(job, 1, motor, 1, 0, 0).await?;
+    let input = f.work_order_input(job, 1, motor, 1, 0, 100).await?;
     let number: String = sqlx::query_scalar(
         "UPDATE work_order_operation_line SET expected_quantity = NULL, quantity_per_unit = 1
          WHERE id = $1 RETURNING number",
@@ -1931,14 +1931,14 @@ async fn tied_orders(pool: &PgPool, reverse: bool) -> Result<NormalizedResult> {
     )
     .await?;
     let assembly = f.bom("assembly", pump).await?;
-    f.component(assembly, 1, kit, 1, 0).await?;
+    f.component(assembly, 1, kit, 1, 100).await?;
     let source = f.make(pump, assembly, 4).await?;
     sqlx::query("UPDATE item_source SET max_order_qty = 5 WHERE id = $1")
         .bind(source)
         .execute(pool)
         .await?;
     let seals = f.bom("seals", kit).await?;
-    f.component(seals, 1, seal, 2, 0).await?;
+    f.component(seals, 1, seal, 2, 100).await?;
     f.make(kit, seals, 1).await?;
     f.buy(seal, 1).await?;
 
@@ -2401,7 +2401,7 @@ async fn row_29_fence_preserves_firm_supply_and_waits_for_the_po(pool: PgPool) -
     f.buy(part, 1).await?;
     f.stock("bin", part, 1).await?;
     let bom = f.bom("pump-bom", pump).await?;
-    f.component(bom, 1, part, 1, 0).await?;
+    f.component(bom, 1, part, 1, 100).await?;
     f.make(pump, bom, 2).await?;
     sqlx::query("UPDATE item_planning_policy SET planning_time_fence_days = 3 WHERE item_id = $1")
         .bind(pump)

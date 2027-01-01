@@ -50,7 +50,7 @@ async fn plant(pool: &PgPool) -> TestResult<Plant> {
     let motor = factory.item("motor").await?;
     factory.buy(motor, 1).await?;
     let bom = factory.bom("pump-bom", pump).await?;
-    factory.component(bom, 1, motor, 2, 0).await?;
+    factory.component(bom, 1, motor, 2, 100).await?;
     let make = factory.make(pump, bom, 3).await?;
     let mut depot = factory.clone();
     depot.site = factory.site("depot", factory.site.subsidiary, 127).await?;

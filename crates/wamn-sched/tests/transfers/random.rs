@@ -142,7 +142,7 @@ async fn local_chain(f: &Fixture, n: i32, draw: &mut Draw) -> Result<()> {
     make(f, &format!("{label}-part"), part, 1 + draw.below(90)?).await?;
     let whole = f.item(&label).await?;
     let bom = make(f, &label, whole, 1 + draw.below(20)?).await?;
-    f.component(bom, 1, part, 1, 0).await?;
+    f.component(bom, 1, part, 1, 100).await?;
     let sale = f.sales_order(&label).await?;
     f.sales_line(sale, 1, whole, 1, 0, 15 + draw.below(40)?)
         .await?;
@@ -185,7 +185,7 @@ async fn transfer_chain(sites: &[Fixture; 3], n: i32, draw: &mut Draw) -> Result
     } else {
         let whole = last.item(&format!("{label}-whole")).await?;
         let bom = make(last, &format!("{label}-whole"), whole, 1 + draw.below(20)?).await?;
-        last.component(bom, 1, part, 1, 0).await?;
+        last.component(bom, 1, part, 1, 100).await?;
         whole
     };
     last.sales_line(sale, 1, sold, 1, 0, need).await?;

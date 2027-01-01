@@ -225,7 +225,7 @@ impl<'a> Shop<'a> {
 
     fn production(
         &self,
-        order: &Order<'_>,
+        order: &Order<'a>,
         need: NaiveDate,
         buffer_days: u32,
     ) -> Result<Option<Production<'a>>, PlanError> {
@@ -233,6 +233,7 @@ impl<'a> Shop<'a> {
             return Ok(None);
         };
         Ok(Some(Production {
+            source: order.source,
             input,
             route,
             snapshot: self.snapshot,

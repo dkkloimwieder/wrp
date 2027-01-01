@@ -41,7 +41,7 @@ async fn two_steps(pool: &PgPool) -> TestResult<(Job, Uuid, Uuid)> {
             stock,
             2,
             0,
-            0,
+            100,
         )
         .await?;
     let first = job.requirement(0).await?;
@@ -398,7 +398,7 @@ async fn consumed_input_on_a_skipped_step_preserves_operation_scope(pool: PgPool
             job.part,
             1,
             0,
-            0,
+            100,
         )
         .await?;
     assert_eq!(first_start(&job).await?, Some(SchedTime(172_800)));

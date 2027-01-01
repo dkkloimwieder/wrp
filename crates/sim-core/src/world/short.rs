@@ -281,7 +281,24 @@ fn job_need(
         unreachable!("{key:?} is not a part of a job")
     };
     let line = &job.lines[line];
-    let need = needs.need(&job.item_source_id, &line.path, &line.node, units)?;
+    let rows = job
+        .operations
+        .iter()
+        .take(line.operation)
+        .filter(|o| !matches!(o.status, OperationStatus::Done(_)));
+    let input = mrp_core::qty::expected_units(
+        units,
+        rows.map(|o| {
+            (
+                o.operation_yield_pct.unwrap_or(Decimal::ONE_HUNDRED),
+                o.posted_loss,
+            )
+        }),
+    );
+    let need = match line.factors {
+        Some(part) => part.need(input, needs.is_whole(&line.node.item_id))?,
+        None => needs.need(&job.item_source_id, &line.path, &line.node, input)?,
+    };
     Ok((need - line.before).max(Decimal::ZERO))
 }
 
@@ -367,6 +384,19 @@ impl World {
             found.extend(shares(&needs, losses)?);
         }
         Ok(found)
+    }
+
+    /// The plan already reduced the later needs and the good units for this loss.
+    pub(crate) fn planned_loss(
+        &mut self,
+        id: JobId,
+        operation: usize,
+        lost: Decimal,
+    ) -> Result<(), SimError> {
+        let job = found(self.jobs.get_mut(&id), "job", id);
+        let row = found(job.operations.get_mut(operation), "operation", operation);
+        row.scrapped = add(row.scrapped, lost)?;
+        Ok(())
     }
 
     /// Scraps units of a job at the end of one of its operations.
@@ -627,7 +657,7 @@ impl World {
         let part = PartUse {
             numerator: need.open(),
             denominator: row.quantity,
-            allowance: Decimal::ZERO,
+            yield_factor: Decimal::ONE,
         };
         part.need(units, needs.is_whole(&need.node().item_id))
     }
@@ -728,8 +758,7 @@ impl World {
         let units = job.units();
         let mut rows = Vec::new();
         for (index, line) in job.lines.iter().enumerate().filter(|(_, line)| !line.taken) {
-            let need = needs.need(&job.item_source_id, &line.path, &line.node, units)?;
-            let need = (need - line.before).max(Decimal::ZERO);
+            let need = job_need(job, NeedKey::JobLine(id, index), units, needs)?;
             if need < line.needed {
                 rows.push((index, need));
             }

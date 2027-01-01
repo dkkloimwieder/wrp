@@ -67,7 +67,7 @@ An earlier release moves component needs earlier. It never changes a quantity or
    Conversion locks the `mrp_planning_control` row first, then the firm planned order.
    It creates the operational PO, WO or TO once and changes the status from `firmed` to `converted`.
 2. **Stock Ownership & Hard Allocation (`demand_pool` + `allocation_line`):** Every individual `inventory` row, `inv_trx_line` (`src_demand_pool_id?` / `dst_demand_pool_id?`), and order line carries `demand_pool_id` (single seeded `'common'` pool in POC). Active, unexpired `allocation_line` rows are pre-matched before soft netting. Posting must preserve active reservations.
-3. **Scrap Convention (Allowance):** $\text{gross} = \text{net} \times (1 + \text{scrap\_allowance\_rate})$, where `scrap_allowance_rate >= 0`.
+3. **Component yield.** Divide net use by the fraction of the component that survives. Apply this rule once per line, including every line of a phantom path.
 4. **Safety Stock (Phase 2).** Compare the free balance in the `'common'` pool with `safety_stock_qty`.
    Do not apply the floor to project pools or order a separate refill alongside ROP.
    If free stock falls below the floor on day $t$, use that day to check for a refill.
@@ -774,12 +774,12 @@ For make lots with bookings, use the daily placement rules below.
   * In both capped branches, start each lot at its legal minimum. Distribute the remaining quantity to earlier lots first, up to each lot's legal maximum.
   * One item at one site can have at most 100,000 lots per MRP due date, including all FOQ repetitions. Exceeding this limit returns an explicit planning error.
   * For a nonstock parent without a stock UOM, use the family base unit as its production unit with `parent_stock_rate = 1`.
-  * Multiply before dividing in checked `Decimal` arithmetic (`(parent_qty * qty_per_unit * comp_rate) / parent_stock_rate * (1 + scrap_allowance_rate)`), rounding half-up to 6 decimal places once at the final requirement; reject ambiguous rounding and initially positive requirements that round to `0`. Exhaustion of a previously representable gross requirement at six-place base-unit precision leaves zero remaining demand.
+  * Multiply before dividing in checked `Decimal` arithmetic. Use `(units_at_operation * qty_per_unit * comp_rate * 100) / (parent_stock_rate * component_yield_pct)`. Round only the final requirement, half up to six places or up to a whole unit. Reject ambiguous rounding and positive initial needs that vanish. An exhausted balance can round to zero.
 
 #### Planned yield
 
-`item_source.yield_pct` is the share of good units that a make source delivers.
-MRP plans the loss at the end of the last operation, so all operations and all inputs process the units started.
+The yield of a make source starts at 100. In line order, multiply it by each active `operation_yield_pct` and divide by 100. Round half up to six places of a percent after each operation. The result must stay positive. A route without operations keeps 100.
+Multiply starts by the fraction surviving all earlier operations. Keep that input unrounded even for whole items. For 12 starts and a press yield of 95, the bench uses 11.4 for time and parts.
 Demand, supply, pegs, coverage and `built_quantity` stay in good units.
 `quantity` holds the good units of an order and `start_qty` holds its units started.
 The two are equal for purchases and transfers and for a yield of 100.
@@ -791,8 +791,8 @@ The two are equal for purchases and transfers and for a yield of 100.
   All lots together then give the good units of one lot that starts $S$ units. Keep the minimum. Do not reduce fixed batches.
 * A fixed order quantity is a number of units started. A reorder point adds one such batch. Do not divide the batch by the yield.
   The maximum stock of `min_max` is in good units, so convert the gap.
-* Use units started for component needs, lead time by quantity, hours and the operation quantity of a work order.
-* Firming and conversion keep both quantities. A later edit of the source yield does not change an existing order.
+* Use the input of each operation for its parts, run time and share of the lead time. Charge setup once per lot.
+* Keep both quantities, each operation yield, component yield and consumption switch through firming and conversion. A later BOM edit leaves the copied values unchanged.
 * A phantom item with an active make source below 100 is an error, because MRP makes no order for it.
 
 For example, a need of 100 at a yield of 95 with a multiple of 1 starts 106 units and supplies 100.7. An item with whole units supplies 100.
@@ -965,14 +965,14 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
      For a duration estimate, check the work centers and units. Use `day_s` and setup seconds from section 4.1.
      Sum all operations, round the total days half-up to nine decimal places, then round up once to whole days.
      `remaining_run_days = ceil(round_half_up(sum((setup_time + q * 3600 / run_rate) / day_s), 9))`.
-   * In the line unit, compute `remaining = max(0, expected * (1 + scrap) - consumed)`. Apply `scrap_allowance_rate` once to `expected_quantity` before subtracting actual `consumed_quantity`. Convert the balance to base units, then round half-up once to 6 decimal places. For an item with whole units, round up to a whole number instead. With 4 expected, an allowance of 2 percent and 2 consumed, 3 are open.
-   * Lost units reduce the supply and the needs of a work order. `start_qty` never changes. The supply is `quantity - built_quantity`.
+   * Store the expected line quantity before loss. Divide by the component survival fraction, subtract consumption and convert to base units. Round the balance once, half up to six places or up to a whole unit.
+   * Keep `start_qty` fixed. Use actual losses for finished operations and planned losses for open operations. A posted loss on an open operation sets a lower bound. Cap expected output at the commitment and subtract built units. The remaining supply cannot be negative.
      After each loss, `quantity` is the smaller of `quantity` and `start_qty - scrapped_quantity`. So the planned loss is used first. With 100 units started and 95 good ones planned, 3 lost units keep 95 and 8 lost units give 92.
      The next run plans only the missing units.
    * Units that an earlier operation lost need no parts at this operation. The units of an input line are `start_qty` minus the units lost at operations with a lower line number.
-     If `quantity_per_unit` still gives the expected quantity of all started units, the need is `quantity_per_unit * units - consumed`. Otherwise it is `expected * (1 + scrap) * units / start_qty - consumed`.
+     Use the exact ratio if it still explains the expected quantity. Otherwise scale that quantity by the fraction of starts reaching this operation. Apply component yield before subtracting consumption.
      Round it once as above. It is never below zero.
-     Example: 100 units start, and 8 are lost at operation 10. Operation 20 needs 2 motors for each unit with an allowance of 2 percent. The need is 187.68, so 188 motors.
+     For example, 200 starts with 8 actual losses leave 192 units for a bench at 90 percent yield. The bench expects 172.8 good units. A commitment of 171 limits the receipt to 171.
    * Material can be issued in advance. Once all gross input is issued, remaining input is zero even with unfinished output. If the original gross requirement rounds to a positive base quantity and the remaining balance rounds to zero, treat the input as exhausted. Never infer consumption from remaining output. Record additional requirements explicitly.
    * Reject incompatible units on every retained outstanding input, including required future dependency chains. Identify the work order, operation and input line.
 4. **Orders, Releases, Transfers & Firm Planned Orders:**
@@ -1397,11 +1397,11 @@ each week. Keep dates within a period that has enough hours.
      Set `status = 'converted'` and store the header ID in `converted_purchase_order_id`, `converted_work_order_id`
      or `converted_transfer_order_id` to match the order type. Increment `last_firming_seq`.
      In `wamn_mrp`, `FirmPlannedOrder` exposes these three fields as `Option<Uuid>`. Only the matching field has a value after conversion.
-     * Assign unmatched frozen inputs, including phantom leaves, to the first active operation.
+     * Assign phantom leaves to the operation that uses the phantom. Assign unmatched frozen inputs to the first active operation.
        Retain traceability to the frozen firm planned order line and disclose the fallback
        assignment. At adoption, WAMN must enforce work-center site membership.
-     * Store the need of one started unit with its allowance in `quantity_per_unit` of the input line, because the frozen quantity is rounded already.
-       Leave the field empty for a part below a phantom and for a ratio that needs more than six decimal places. Also leave it empty after a change of the BOM line that no longer gives the frozen quantity.
+     * Keep the exact numerator and denominator of the part requirement even when all yields are 100 percent. A direct input can also show a rounded `quantity_per_unit`.
+       Use the exact ratio while it reproduces the stored expected total after rounding. A manual change to that total takes precedence.
      * Preserve frozen receiving time where available. If operational processing changes availability at conversion, report the frozen and new availability dates to the planner.
 
 ### 4.6 Standard Cost (`cost-core`)
@@ -1416,8 +1416,8 @@ MRP does not read the costs, and a run does not change them.
   The standard cost comes from the source with the lowest priority number and then the smallest ID among the sources valid on the first day.
   Do not compare lead times, because they depend on demand.
   Select the BOM revision by the rule of section 4.2 for the cost interval.
-* **Values.** Each cost has three values: material, labor and overhead. For a make source, let $Y$ be `yield_pct / 100`,
-  $L$ be `standard_lot_qty` and $q$ the component quantity in base units for one started unit with the scrap allowance.
+* **Values.** Each cost has three values: material, labor and overhead. For a make source, let $Y$ be the combined operation yield divided by 100,
+  $L$ be `standard_lot_qty` and $q$ the component quantity in base units for one started unit after earlier operation losses and component loss.
   Use the unit conversion of section 4.1, without its final rounding.
   * Buy: material = `item.unit_cost`, labor = 0 and overhead = 0.
   * Transfer: the three values of the item at the sending site. No freight.

@@ -476,7 +476,7 @@ impl<P: Planner> Engine<'_, P> {
         let part_at = part.as_ref().map(|part| part.usable_at);
         let ready_at = Some(released_at).max(previous_at).max(part_at);
         let ready_at = ready_at.unwrap_or(released_at).min(end_at);
-        let units = job.operations[next].open_units(job.units());
+        let units = job.operations[next].open_units(job.expected_units(next));
         let open_at = self.open_at((work, next), &job.bom_revision_id, units, ready_at, end_at)?;
         let mut rows = rows.clone();
         rows.push(OperationRecord {
@@ -490,7 +490,7 @@ impl<P: Planner> Engine<'_, P> {
             normal_end_at: end_at,
             end_without_stop_at: end_at,
             ended_at: None,
-            units: job.units(),
+            units: job.expected_units(next),
             normal_s: 0,
             setup_s: 0,
         });

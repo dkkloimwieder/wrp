@@ -109,15 +109,12 @@ async fn execute(
     })
 }
 
-/// Returns the reason for a failed check that has only the field `yield_pct` at fault.
+/// Returns the reason for a failed check that has a yield at fault.
 #[must_use]
 pub fn yield_reason(check: &str) -> Option<&'static str> {
     match check {
-        "item_source_yield_pct_check" => {
+        name if name.ends_with("_yield_pct_check") => {
             Some("must be above 0 and at most 100, with up to six decimal places")
-        }
-        "item_source_yield_type_check" => {
-            Some("must be 100, because only a make source can have a yield below 100")
         }
         _ => None,
     }
@@ -258,7 +255,11 @@ pub(crate) async fn merge(
         let field = if let Some(column) = column {
             table.field(column).to_string()
         } else if yield_reason.is_some() {
-            "yield_pct".into()
+            if constraint.is_some_and(|c| c.contains("component_yield")) {
+                "component_yield_pct".into()
+            } else {
+                "operation_yield_pct".into()
+            }
         } else if let Some((fields, _)) = constraint.and_then(vendor_reason) {
             fields.into()
         } else if oversized {

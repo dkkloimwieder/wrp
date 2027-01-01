@@ -277,16 +277,16 @@ fn validation_error(name: &str, deleting: bool, error: wamn_mrp::Error) -> Error
         if name == POLICY {
             "phantom"
         } else {
-            "yield_pct"
+            "operation_yield_pct"
         }
     } else if plan.is_some_and(mrp_core::PlanError::is_missing_calendar) {
         "site_location_id, src_site_location_id"
     } else if error.is_invalid_result()
         || plan.is_some_and(mrp_core::PlanError::is_lot_limit_exceeded)
     {
-        "fixed_order_qty, max_stock_qty, reorder_point_qty, min_order_qty, max_order_qty, order_multiple, yield_pct"
+        "fixed_order_qty, max_stock_qty, reorder_point_qty, min_order_qty, max_order_qty, order_multiple, operation_yield_pct"
     } else if plan.is_some_and(mrp_core::PlanError::is_infeasible_lot) {
-        "fixed_order_qty, min_order_qty, max_order_qty, order_multiple, yield_pct"
+        "fixed_order_qty, min_order_qty, max_order_qty, order_multiple, operation_yield_pct"
     } else if name == POLICY {
         "planning_method, phantom, requires_engineering_def, gr_processing_days, planning_time_fence_days, lot_sizing_rule, combine_days, period_order_days"
     } else {
@@ -308,7 +308,12 @@ async fn write_error(
         return Ok(error.into());
     };
     if let Some(reason) = write::yield_reason(check) {
-        return Ok(invalid(format!("yield_pct: {reason}.")));
+        let field = if check.contains("component_yield") {
+            "component_yield_pct"
+        } else {
+            "operation_yield_pct"
+        };
+        return Ok(invalid(format!("{field}: {reason}.")));
     }
     if let Some((fields, reason)) = write::vendor_reason(check) {
         return Ok(invalid(format!("{fields}: {reason}")));

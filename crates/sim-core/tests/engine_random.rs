@@ -285,6 +285,10 @@ impl<P: Planner> Planner for Watched<'_, P> {
         self.planner.knows_sale(sale, date)
     }
 
+    fn operation_yield(&self, source: &ExtKey, operation: usize) -> rust_decimal::Decimal {
+        self.planner.operation_yield(source, operation)
+    }
+
     fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
         self.planner.part_use(source, path)
     }
@@ -433,7 +437,14 @@ fn the_ledger_books_every_event_of_the_engine_without_a_loss_of_money() {
         if seed % 2 == 0 {
             let makes = plant.catalog.sources.iter_mut();
             for source in makes.filter(|s| s.source_type == SourceType::Make) {
-                source.yield_pct = units(80);
+                let steps = source
+                    .bom_revision_id
+                    .as_ref()
+                    .and_then(|id| plant.routes.operations.get(id))
+                    .copied()
+                    .unwrap_or(1);
+                source.operation_yields = vec![units(100); steps.saturating_sub(1)];
+                source.operation_yields.push(units(80));
             }
         }
         // A third of the runs has no events.

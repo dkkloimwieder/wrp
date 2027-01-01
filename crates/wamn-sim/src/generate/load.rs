@@ -249,7 +249,11 @@ fn each_step(
         for step in &good.steps {
             let setup = lots.checked_mul(step.setup_s);
             let hours = Hours {
-                run: in_range(started.checked_div(step.run_rate))?,
+                run: in_range(
+                    started
+                        .checked_mul(step.input_rate)
+                        .and_then(|n| n.checked_div(step.run_rate)),
+                )?,
                 setup: in_range(setup.and_then(|s| s.checked_div(SECONDS_PER_HOUR)))?,
             };
             add(position, step.center, hours)?;

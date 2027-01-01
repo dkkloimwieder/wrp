@@ -75,12 +75,18 @@ async fn two_level_bom_with_scheduled_supply_and_reserved_stock(pool: PgPool) ->
     let wire = f.item("wire").await?;
 
     let assembly = f.bom("pump", pump).await?;
-    f.component(assembly, 10, motor, 1, 0).await?;
-    f.component(assembly, 20, seal, 2, 0).await?;
+    f.component(assembly, 10, motor, 1, 100).await?;
+    f.component(assembly, 20, seal, 2, 100).await?;
     f.make(pump, assembly, 2).await?;
     let winding = f.bom("motor", motor).await?;
-    f.component(winding, 10, wire, Decimal::new(125, 1), Decimal::new(5, 2))
-        .await?;
+    f.component(
+        winding,
+        10,
+        wire,
+        Decimal::new(125, 1),
+        Decimal::new(95_238_095, 6),
+    )
+    .await?;
     f.make(motor, winding, 1).await?;
     f.buy(seal, 2).await?;
     f.buy(wire, 3).await?;
@@ -127,7 +133,7 @@ async fn two_level_bom_with_scheduled_supply_and_reserved_stock(pool: PgPool) ->
     assert_eq!(numbers.2, "test-pump-test-site-A-10-20");
 
     let inputs: Vec<(Uuid, Uuid, Decimal, Decimal)> = sqlx::query_as(
-        "SELECT s.item_id, l.item_id, l.quantity_per_unit, l.scrap_allowance_rate
+        "SELECT s.item_id, l.item_id, l.quantity_per_unit, l.component_yield_pct
          FROM item_source s JOIN bom_item i USING (bom_id, item_id)
          JOIN bom_site b USING (bom_id, site_location_id)
          JOIN bom_revision r ON r.id = s.bom_revision_id AND r.bom_id = b.bom_id
@@ -142,9 +148,14 @@ async fn two_level_bom_with_scheduled_supply_and_reserved_stock(pool: PgPool) ->
     assert_eq!(
         inputs,
         vec![
-            (motor, wire, Decimal::new(125, 1), Decimal::new(5, 2)),
-            (pump, motor, 1.into(), 0.into()),
-            (pump, seal, 2.into(), 0.into())
+            (
+                motor,
+                wire,
+                Decimal::new(125, 1),
+                Decimal::new(95_238_095, 6)
+            ),
+            (pump, motor, 1.into(), 100.into()),
+            (pump, seal, 2.into(), 100.into())
         ]
     );
 
@@ -249,7 +260,7 @@ async fn partial_transfer_supplies_a_work_order_at_a_second_site(pool: PgPool) -
     )
     .await?;
     let job = dest.work_order("WO", pump, 10, 3, 2, 6).await?;
-    let input = dest.work_order_input(job, 10, part, 20, 6, 0).await?;
+    let input = dest.work_order_input(job, 10, part, 20, 6, 100).await?;
     let inspection = dest.inspection_stock("quarantine", part, 3).await?;
     let allocation = dest.allocation("input").await?;
     dest.lock(
@@ -353,7 +364,7 @@ async fn named_fixtures_can_reuse_business_labels_in_one_database(
         let bom = f.bom("kit", item).await?;
         f.make(item, bom, 0).await?;
         let part = f.item("bolt").await?;
-        f.component(bom, 10, part, 2, 0).await?;
+        f.component(bom, 10, part, 2, 100).await?;
         f.buy(part, 1).await?;
         f.stock("bin-stock", part, 4).await?;
         let so = f.sales_order("SO").await?;

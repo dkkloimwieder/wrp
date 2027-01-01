@@ -92,7 +92,7 @@ async fn component_poq_window_includes_the_parent_poq_lot(pool: PgPool) -> TestR
     let parent = f.item("assembly").await?;
     let part = f.item("part").await?;
     let bom = f.bom("assembly", parent).await?;
-    f.component(bom, 1, part, 1, 0).await?;
+    f.component(bom, 1, part, 1, 100).await?;
     f.make(parent, bom, 1).await?;
     f.buy(part, 1).await?;
     sqlx::query("UPDATE item_planning_policy SET lot_sizing_rule = 'poq', period_order_days = 2")
@@ -229,7 +229,7 @@ async fn weekend_demand_after_friday_completion_still_needs_monday_release(
     let item = f.item("assembly").await?;
     let part = f.item("motor").await?;
     let bom = f.bom("assembly", item).await?;
-    f.component(bom, 1, part, 1, 0).await?;
+    f.component(bom, 1, part, 1, 100).await?;
     f.make(item, bom, 3).await?;
     f.buy(part, 1).await?;
     let so = f.sales_order("so").await?;
@@ -301,10 +301,10 @@ async fn phantom_passes_component_dates_to_parent_without_lead_or_processing(
     let kit = f.item("kit").await?;
     let part = f.item("part").await?;
     let assembly = f.bom("assembly", parent).await?;
-    f.component(assembly, 1, kit, 1, 0).await?;
+    f.component(assembly, 1, kit, 1, 100).await?;
     f.make(parent, assembly, 2).await?;
     let bom = f.bom("kit", kit).await?;
-    f.component(bom, 1, part, 1, 0).await?;
+    f.component(bom, 1, part, 1, 100).await?;
     f.policy(
         kit,
         Policy {
@@ -417,7 +417,7 @@ async fn purchase_lead_does_not_follow_a_later_make_sources_components(pool: PgP
     let gear = f.item("gear").await?;
     let buy = f.buy(pump, 10).await?;
     let bom = f.bom("pump", pump).await?;
-    f.component(bom, 1, gear, 1, 0).await?;
+    f.component(bom, 1, gear, 1, 100).await?;
     let make = f.make(pump, bom, 1).await?;
     f.buy(gear, 10).await?;
     sqlx::query("UPDATE item_source SET expiration_at = $2 WHERE id = $1")
@@ -602,7 +602,7 @@ async fn row_160_dropped_forecast_and_work_input_warn_on_the_display_boundary(
     let parent = f.item("pump").await?;
     f.buy(parent, 1).await?;
     let job = f.work_order("pump", parent, 1, 0, 13, 14).await?;
-    let input = f.work_order_input(job, 1, item, 24, 0, 0).await?;
+    let input = f.work_order_input(job, 1, item, 24, 0, 100).await?;
 
     let data = extract(&pool, &display(10)).await?;
     assert!(data.snapshot.demands.is_empty());
@@ -742,8 +742,8 @@ async fn row_164_retained_input_order_is_independent_of_make_estimates(pool: PgP
     let a = f.item("shaft").await?;
     let b = f.item("gear").await?;
     let mut inputs = [
-        (f.work_order_input(job, 1, a, 1, 0, 0).await?, a),
-        (f.work_order_input(job, 2, b, 1, 0, 0).await?, b),
+        (f.work_order_input(job, 1, a, 1, 0, 100).await?, a),
+        (f.work_order_input(job, 2, b, 1, 0, 100).await?, b),
     ];
     inputs.sort_unstable();
     // Both unreferenced inputs must stay in the loader's UUID order.
@@ -818,9 +818,9 @@ async fn row_166_phantom_gap_extends_to_the_next_make_and_uses_the_earlier_bom(
     let part = f.item("part").await?;
     f.buy(part, 0).await?;
     let first = f.bom("early", kit).await?;
-    let line = f.component(first, 1, part, 2, 0).await?;
+    let line = f.component(first, 1, part, 2, 100).await?;
     let last = f.bom("late", kit).await?;
-    f.component(last, 1, part, 3, 0).await?;
+    f.component(last, 1, part, 3, 100).await?;
     sqlx::query("UPDATE item_source SET expiration_at = $2 WHERE id = $1")
         .bind(f.make(kit, first, 1).await?)
         .bind(common::at(3))

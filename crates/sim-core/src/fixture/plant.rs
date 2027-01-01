@@ -111,10 +111,10 @@ pub struct Step {
 pub struct Part {
     /// Item number of the part.
     pub item: String,
-    /// Units for one unit of the product, without the allowance.
+    /// Units for one unit of the product, before loss.
     pub quantity: Decimal,
-    /// Scrap allowance as a rate. The planner adds it to each need.
-    pub allowance: Decimal,
+    /// Usable share of this component as a percentage.
+    pub component_yield_pct: Decimal,
     /// Position of the operation that uses the part.
     pub step: usize,
 }
@@ -152,11 +152,26 @@ pub struct Good {
     /// Units of each order, or absent for any number.
     pub lot: Option<u32>,
     /// Good units for each 100 units that start.
-    pub yield_pct: u32,
+    pub last_step_pct: u32,
     /// Units in stock at the start.
     pub stock: u32,
     /// Units to keep in stock.
     pub safety_stock: u32,
+}
+impl Good {
+    fn operation_yields(&self) -> Vec<Decimal> {
+        let Supply::Make { steps, .. } = &self.supply else {
+            return Vec::new();
+        };
+        if self.last_step_pct == 100 {
+            return Vec::new();
+        }
+        let mut values = vec![Decimal::ONE_HUNDRED; steps.len()];
+        if let Some(last) = values.last_mut() {
+            *last = self.last_step_pct.into();
+        }
+        values
+    }
 }
 
 /// One sales order with one line.
@@ -262,7 +277,7 @@ impl PlantSpec {
             supply,
             lead_days,
             lot,
-            yield_pct: 100,
+            last_step_pct: 100,
             stock: 0,
             safety_stock: 0,
         });
@@ -299,7 +314,7 @@ impl PlantSpec {
         let parts = parts.iter().map(|&(item, quantity, step)| Part {
             item: item.to_owned(),
             quantity: quantity.into(),
-            allowance: Decimal::ZERO,
+            component_yield_pct: Decimal::ONE_HUNDRED,
             step,
         });
         let supply = Supply::Make {
@@ -315,25 +330,31 @@ impl PlantSpec {
     /// # Panics
     ///
     /// Panics if the first site does not have the item.
-    pub fn free_lots(&mut self, item: &str, yield_pct: u32) {
+    pub fn free_lots(&mut self, item: &str, last_step_pct: u32) {
         let good = self.good_at(item, 0);
         let good = &mut self.goods[good];
-        (good.lot, good.yield_pct) = (None, yield_pct);
+        (good.lot, good.last_step_pct) = (None, last_step_pct);
     }
 
-    /// Changes the units and the scrap allowance of a part of an item at the first site.
+    /// Changes the units and the component yield of a part of an item at the first site.
     ///
     /// # Panics
     ///
     /// Panics if the item does not use the part.
-    pub fn part_need(&mut self, item: &str, part: &str, quantity: Decimal, allowance: Decimal) {
+    pub fn part_need(
+        &mut self,
+        item: &str,
+        part: &str,
+        quantity: Decimal,
+        component_yield_pct: Decimal,
+    ) {
         let good = self.good_at(item, 0);
         let parts = match &mut self.goods[good].supply {
             Supply::Make { parts, .. } => parts.as_mut_slice(),
             Supply::Buy | Supply::Transfer { .. } => &mut [],
         };
         let row = position(parts, "the item must use the part", |row| row.item == part);
-        (parts[row].quantity, parts[row].allowance) = (quantity, allowance);
+        (parts[row].quantity, parts[row].component_yield_pct) = (quantity, component_yield_pct);
     }
 
     /// Adds a sale from the first site.
@@ -565,7 +586,9 @@ impl PlantSpec {
             component_item_id: key(Row::Item, self.item(&part.item)),
             quantity_per_unit: part.quantity,
             comp_rate: Decimal::ONE,
-            scrap_allowance_rate: part.allowance,
+            operation_index: part.step,
+            variable_consumption: false,
+            component_yield_pct: part.component_yield_pct,
         })
         .collect()
     }
@@ -674,7 +697,8 @@ impl PlantSpec {
             lead_time_days: good.lead_days,
             lead_time_fixed_days: make.then_some(Decimal::ZERO),
             lead_time_per_unit_days: self.days_per_unit(good),
-            yield_pct: good.yield_pct.into(),
+            operation_ids: Vec::new(),
+            operation_yields: good.operation_yields(),
             min_order_qty: Decimal::ZERO,
             max_order_qty: good.lot.map(Decimal::from),
             order_multiple: good.lot.map(Decimal::from),
@@ -789,6 +813,7 @@ impl PlantSpec {
         let cutoffs = schedule.receiving_cutoffs.iter();
         let cutoffs = cutoffs.map(|(site, list)| (ExtKey(site.0.clone()), list.clone()));
         let clock = SimClock::new(date(0), days.collect(), cutoffs.collect())?;
+        let mut component_yields = BTreeMap::new();
         let mut routes = Routes::default();
         for (n, good) in self.goods.iter().enumerate() {
             let Supply::Make { steps, parts } = &good.supply else {
@@ -801,6 +826,7 @@ impl PlantSpec {
                     operation: part.step,
                     durable_key: self.line_number(n, row, part).into(),
                 };
+                component_yields.insert(key(Row::Line, part_of(n, row)), part.component_yield_pct);
                 routes.lines.insert(key(Row::Line, part_of(n, row)), line);
             }
         }
@@ -808,6 +834,13 @@ impl PlantSpec {
         let sites = self.sites.iter().enumerate();
         let whole_items = items.clone().filter(|_| self.whole_units);
         Ok(FactoryData {
+            component_yields,
+            operation_yields: self
+                .goods
+                .iter()
+                .enumerate()
+                .map(|(n, g)| (key(Row::Source, n), g.operation_yields()))
+                .collect(),
             clock,
             schedule,
             routes,

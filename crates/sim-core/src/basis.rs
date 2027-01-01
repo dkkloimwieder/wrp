@@ -226,7 +226,7 @@ impl MakeBasis {
         work_centers: &WorkCenters,
     ) -> Result<Self, SimError> {
         let mut make = Self {
-            yield_rate: per(source.yield_pct, Decimal::ONE_HUNDRED)?,
+            yield_rate: per(source.item_yield(), Decimal::ONE_HUNDRED)?,
             parts: Decimal::ZERO,
             setup: Decimal::ZERO,
             run: Decimal::ZERO,
@@ -252,7 +252,7 @@ impl MakeBasis {
             };
             let unit_run = per(rate, run_rate)?;
             make.setup = plus(make.setup, unit_setup)?;
-            make.run = plus(make.run, unit_run)?;
+            make.run = plus(make.run, times(unit_run, operation.input_rate)?)?;
             make.operations.push(OperationRates {
                 work_center: work_centers.position(&operation.work_center_id),
                 labor: labor_rate,

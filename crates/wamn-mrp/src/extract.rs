@@ -349,6 +349,7 @@ pub struct OpeningHours {
 }
 
 struct WorkHours<'a> {
+    progress: &'a crate::progress::Progress,
     schedule: &'a published::Schedule,
     stored: Option<&'a mut BTreeMap<ExtKey, BTreeMap<ExtKey, mrp_core::StoredOperation>>>,
 }
@@ -561,11 +562,17 @@ async fn read_inputs(
     let operations = master::operations(db, revisions).await?;
     let mut replenishing = BTreeSet::new();
     let mut missing_orders = 0;
+    let progress = if options.rows.sales.is_some() {
+        crate::progress::Progress::default()
+    } else {
+        crate::progress::Progress::read(db).await?
+    };
     let schedule = published::load(
         db,
         options,
         &timezone,
         snapshot_date,
+        &progress,
         work.as_deref_mut().map(|w| &mut w.published),
     )
     .await?;
@@ -583,6 +590,7 @@ async fn read_inputs(
             centers,
             &mut warnings,
             WorkHours {
+                progress: &progress,
                 schedule: &schedule,
                 stored: work.map(|w| &mut w.stored),
             },
@@ -621,7 +629,7 @@ async fn read_inputs(
             rows.push_demand(orders::given_sale(sale, common_pool));
         }
     } else {
-        pending_inputs = work_orders::load(db, &timezone, &mut rows, scheduled).await?;
+        pending_inputs = work_orders::load(db, &timezone, &mut rows, scheduled, &progress).await?;
         releases = orders::load(
             db,
             &timezone,

@@ -316,12 +316,21 @@ fn is_default_priority(priority: &u32) -> bool {
     *priority == default_priority()
 }
 
-fn whole_yield() -> Decimal {
-    Decimal::ONE_HUNDRED
-}
+impl ItemSource {
+    /// Percentage reaching a step, with zero for an invalid route.
+    pub fn input_pct(&self, step: usize) -> Decimal {
+        self.operation_yields
+            .iter()
+            .take(step)
+            .fold(Decimal::ONE_HUNDRED, |pct, &value| {
+                crate::qty::combined_yield(pct, value)
+            })
+    }
 
-fn is_whole_yield(yield_pct: &Decimal) -> bool {
-    *yield_pct == whole_yield()
+    /// Good units from one hundred starts.
+    pub fn item_yield(&self) -> Decimal {
+        self.input_pct(self.operation_yields.len())
+    }
 }
 
 /// Sourcing route with lot constraints and the selected production unit basis.
@@ -371,9 +380,12 @@ pub struct ItemSource {
     /// Run time per base unit started in producing site working days.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_time_per_unit_days: Option<Decimal>,
-    /// Good units per 100 units started, above 0 and at most 100.
-    #[serde(default = "whole_yield", skip_serializing_if = "is_whole_yield")]
-    pub yield_pct: Decimal,
+    /// Ordered operation IDs for a stored route with loss.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operation_ids: Vec<ExtKey>,
+    /// Operation percentages in route order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operation_yields: Vec<Decimal>,
     /// Minimum units started per order.
     pub min_order_qty: Decimal,
     /// Maximum units started per order, if capped.
@@ -397,7 +409,7 @@ pub struct BomRevisionDef {
     pub components: Vec<BomComponentLine>,
 }
 
-/// Material input ratio before base-unit conversion and scrap allowance.
+/// Material input ratio before unit conversion and component loss.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BomComponentLine {
     /// Business key for ordering ties. Equal or empty keys fall back to the reference.
@@ -411,8 +423,14 @@ pub struct BomComponentLine {
     pub quantity_per_unit: Decimal,
     /// Component base units per line unit, paired with [ItemSource::parent_stock_rate].
     pub comp_rate: Decimal,
-    /// Fractional markup applied once to the net component requirement.
-    pub scrap_allowance_rate: Decimal,
+    /// Position of the operation that uses the line.
+    #[serde(default)]
+    pub operation_index: usize,
+    /// Whether consumption varies in a simulation.
+    #[serde(default)]
+    pub variable_consumption: bool,
+    /// Percentage of the component that survives use.
+    pub component_yield_pct: Decimal,
 }
 
 /// Nettable opening stock with reserved quantities excluded from the free balance.

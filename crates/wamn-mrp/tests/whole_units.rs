@@ -23,7 +23,7 @@ const LEFT_OUT: &[(&str, &str)] = &[
     ("bom_operation", "run_rate"),
     ("bom_operation", "setup_time"),
     ("bom_operation_line", "quantity_per_unit"),
-    ("bom_operation_line", "scrap_allowance_rate"),
+    ("bom_operation_line", "component_yield_pct"),
     ("item", "unit_cost"),
     ("item", "weight"),
     ("item_source", "days_late_high"),
@@ -31,7 +31,8 @@ const LEFT_OUT: &[(&str, &str)] = &[
     ("item_source", "days_late_low"),
     ("item_source", "on_time_pct"),
     ("item_source", "unit_cost"),
-    ("item_source", "yield_pct"),
+    ("bom_operation", "operation_yield_pct"),
+    ("work_order_operation", "operation_yield_pct"),
     ("item_standard_cost", "labor_cost"),
     ("item_standard_cost", "material_cost"),
     ("item_standard_cost", "overhead_cost"),
@@ -53,7 +54,9 @@ const LEFT_OUT: &[(&str, &str)] = &[
     // Like the quantity of a BOM line, this is the need before the allowance.
     ("work_order_operation_line", "expected_quantity"),
     ("work_order_operation_line", "quantity_per_unit"),
-    ("work_order_operation_line", "scrap_allowance_rate"),
+    ("work_order_operation_line", "ratio_numerator"),
+    ("work_order_operation_line", "ratio_denominator"),
+    ("work_order_operation_line", "component_yield_pct"),
 ];
 
 fn dec(text: &str) -> Decimal {
@@ -131,8 +134,15 @@ async fn records(pool: &PgPool) -> TestResult {
     let job = f
         .work_order("WO", pump, dec("4.5"), dec("0.5"), 0, 4)
         .await?;
-    f.work_order_input(job, 1, gear, dec("4.08"), dec("0.25"), dec("0.02"))
-        .await?;
+    f.work_order_input(
+        job,
+        1,
+        gear,
+        dec("4.08"),
+        dec("0.25"),
+        Decimal::new(98_039_216, 6),
+    )
+    .await?;
     let allocation = f.allocation("lock").await?;
     let lock = f
         .lock(
@@ -443,7 +453,8 @@ async fn whole_items_stay_whole_from_the_plan_to_the_build(pool: PgPool) -> Test
     let motor = f.item("motor").await?;
     f.buy(motor, 1).await?;
     let bom = f.bom("pump-bom", pump).await?;
-    f.component(bom, 1, motor, 1, dec("0.02")).await?;
+    f.component(bom, 1, motor, 1, Decimal::new(98_039_216, 6))
+        .await?;
     f.make(pump, bom, 3).await?;
     f.sales_line(f.sales_order("sale").await?, 1, pump, 4, 0, 10)
         .await?;

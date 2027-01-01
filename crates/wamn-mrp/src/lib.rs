@@ -8,6 +8,7 @@ pub mod extract;
 pub mod firm;
 pub mod ops;
 pub mod persist;
+pub mod progress;
 mod run;
 pub mod snapshot_file;
 mod standard_cost;

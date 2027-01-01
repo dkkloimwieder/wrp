@@ -31,7 +31,7 @@ const ALL_DAY: &[(i64, i64)] = &[(0, DAY_S)];
 const ONE_PART: PartUse = PartUse {
     numerator: Decimal::ONE,
     denominator: Decimal::ONE,
-    allowance: Decimal::ZERO,
+    yield_factor: Decimal::ONE,
 };
 
 fn decimal(text: &str) -> Decimal {
@@ -603,6 +603,10 @@ impl<F: FnMut(SchedTime, &World) -> (NewPlan, Schedule)> Planner for Script<F> {
         Ok(self.schedule.clone())
     }
 
+    fn operation_yield(&self, _: &ExtKey, _: usize) -> rust_decimal::Decimal {
+        rust_decimal::Decimal::ONE_HUNDRED
+    }
+
     fn part_use(&self, _: &ExtKey, _: &[Arc<str>]) -> Result<PartUse, SimError> {
         Ok(ONE_PART)
     }
@@ -1144,6 +1148,10 @@ impl Planner for TwoOrders {
             transfers: rows.collect(),
             ..Schedule::default()
         })
+    }
+
+    fn operation_yield(&self, _: &ExtKey, _: usize) -> rust_decimal::Decimal {
+        rust_decimal::Decimal::ONE_HUNDRED
     }
 
     fn part_use(&self, _: &ExtKey, _: &[Arc<str>]) -> Result<PartUse, SimError> {

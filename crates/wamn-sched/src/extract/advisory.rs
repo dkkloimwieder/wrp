@@ -31,6 +31,8 @@ struct Advisory {
     due_at: Option<DateTime<Utc>>,
     quantity: Option<Decimal>,
     // Fail fast reports the first bad column, so keep this field after quantity.
+    inputs: Vec<Decimal>,
+    ids: Vec<Uuid>,
     start_qty: Option<Decimal>,
     raw_release_date: String,
     raw_receipt_date: String,
@@ -151,20 +153,20 @@ pub(super) async fn load(
     let rows = sqlx::query_as::<_, Advisory>(concat!(
         "WITH advisory AS (
              SELECT 'firm_planned_order' AS order_type, f.id, f.item_id, f.site_location_id, f.demand_pool_id,
-                    f.release_date, f.receipt_date, f.quantity, f.start_qty, f.bom_revision_id,
+                    f.release_date, f.receipt_date, f.quantity, f.start_qty, f.route_yields, f.bom_revision_id,
                     f.origin_run_id, f.origin_planned_order_id, p.split_index
              FROM mrp_firm_planned_order f
              LEFT JOIN mrp_planned_order p ON p.mrp_run_id = f.origin_run_id AND p.id = f.origin_planned_order_id
              WHERE f.status = 'firmed' AND f.order_type = 'work'
              UNION ALL
              SELECT 'planned', id, item_id, site_location_id, demand_pool_id,
-                    release_date, receipt_date, quantity, start_qty, bom_revision_id, mrp_run_id, id, split_index
+                    release_date, receipt_date, quantity, start_qty, route_yields, bom_revision_id, mrp_run_id, id, split_index
              FROM mrp_planned_order p
              WHERE mrp_run_id = $1 AND order_type = 'work'
                AND NOT EXISTS (SELECT 1 FROM mrp_firm_planned_order c
                                WHERE c.origin_run_id = p.mrp_run_id AND c.origin_planned_order_id = p.id)
          ), headers AS (
-             SELECT order_type, id, item_id, site_location_id, demand_pool_id, bom_revision_id, split_index,
+             SELECT ARRAY(SELECT value::uuid FROM jsonb_array_elements_text(route_yields->'ids')) AS ids,ARRAY(SELECT value::numeric FROM jsonb_array_elements_text(route_yields->'inputs')) AS inputs, order_type, id, item_id, site_location_id, demand_pool_id, bom_revision_id, split_index,
                     origin_run_id, origin_planned_order_id,
                     CASE WHEN $3 OR isfinite(release_date) THEN release_date END AS release_date,
                     CASE WHEN $3 OR isfinite(receipt_date) THEN receipt_date END AS receipt_date,
@@ -255,7 +257,23 @@ pub(super) async fn load(
         // Operations process every unit started, including the later scrap.
         let start_qty = row.start_qty.unwrap_or_default();
         let mut operations = Vec::new();
-        for step in steps {
+        for (index, step) in steps.iter().enumerate() {
+            let id: Uuid = step.try_get("bom_operation_id")?;
+            if !row.ids.is_empty()
+                && (row.ids.len() != steps.len() || row.ids.get(index) != Some(&id))
+            {
+                let reason = format!("BOM {} route changed after planning.", row.bom_number);
+                faults
+                    .report_header(error::missing_bom_operation(&durable_key, &reason), reason)?;
+                break;
+            }
+            let start_qty = mrp_core::qty::at_operation(
+                start_qty,
+                row.inputs
+                    .get(index)
+                    .copied()
+                    .unwrap_or(Decimal::ONE_HUNDRED),
+            );
             faults.line_number = step.try_get("line_number")?;
             operations.push(routes.operation(step, &durable_key, start_qty, None, &mut faults)?);
         }

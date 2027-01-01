@@ -90,7 +90,10 @@ fn example(shape: Shape) -> Example {
     input.rates.insert(ExtKey("M1".into()), hour);
     let makes = plant.catalog.sources.iter_mut();
     for source in makes.filter(|source| source.source_type == SourceType::Make) {
-        source.yield_pct = units(10_000) / units(shape.started);
+        source.operation_yields = vec![
+            units(100),
+            (units(10_000) / units(shape.started)).round_dp(6),
+        ];
         input.standard_lots.insert(source.id.clone(), units(100));
     }
     let mut settings = settings(shape.days, &["base"]);

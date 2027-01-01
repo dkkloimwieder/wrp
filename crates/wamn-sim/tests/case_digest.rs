@@ -53,7 +53,15 @@ async fn same_stored_rows(pool: PgPool) -> TestResult {
         let populated:bool=sqlx::query_scalar("SELECT jsonb_array_length(warnings)>0 AND EXISTS(SELECT FROM sim_late_line WHERE sim_run_id=$1) FROM sim_run WHERE id=$1").bind(id).fetch_one(&pool).await?;
         assert!(populated);
         let (all, stable) = digest(&pool, id).await?;
-        assert_eq!(stable, "39a102473876771b09958aa6c20ad115");
+        // The last pump operation loses ten percent even without a random event.
+        let loss: bool = sqlx::query_scalar(
+            "SELECT bool_or(scrapped_value > 0) FROM sim_result WHERE sim_run_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await?;
+        assert!(loss);
+        assert_eq!(stable, "abfb0d02cd41dedc06f030992e88f701");
         assert_eq!(raw.get_or_insert_with(|| all.clone()), &all);
     }
     Ok(())

@@ -302,7 +302,7 @@ fn invalid_sources_and_operations_are_reported() {
         let (mut snapshot, input) = c.finish();
         for source in &mut snapshot.sources {
             if source.bom_id.is_some() {
-                source.yield_pct = dec(yield_pct);
+                source.operation_yields = vec![dec(yield_pct)];
                 source.parent_stock_rate = origin.then(|| dec("1"));
             }
         }
@@ -324,7 +324,7 @@ fn a_phantom_with_a_yield_is_an_error() {
     let source = c.input.standard_lots.keys().next().cloned();
     assert!(source.is_some());
     if let Some(id) = source {
-        c.change(&id, |s| s.yield_pct = dec("90"));
+        c.change(&id, |s| s.operation_yields = vec![dec("90")]);
     }
     let (mut snapshot, input) = c.finish();
     for policy in &mut snapshot.policies {

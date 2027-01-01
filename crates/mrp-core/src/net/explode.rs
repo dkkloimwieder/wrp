@@ -96,11 +96,13 @@ pub(super) fn components<'a>(
             catalog.common_pool_id
         };
         let basis = qty::component_basis(
-            parent.basis,
+            parent
+                .basis
+                .at_step(source.input_pct(line.operation_index))?,
             line.quantity_per_unit,
             line.comp_rate,
             stock_rate,
-            line.scrap_allowance_rate,
+            line.component_yield_pct,
         )?;
         let (key, details) = match parent.origin {
             Parent::Order(id) => {
@@ -327,7 +329,7 @@ mod tests {
         snapshot.sources[0].parent_stock_rate = Some(Decimal::from(3));
         let line = &mut snapshot.boms[0].components[0];
         line.comp_rate = Decimal::new(25, 1);
-        line.scrap_allowance_rate = Decimal::new(1, 1);
+        line.component_yield_pct = Decimal::new(90_909_091, 6);
         let result = net(&snapshot)?;
         // 5 * 2 * 2.5 / 3 * 1.1 rounds to 9.166667. Rounding before scrap gives 9.166666.
         assert_eq!(

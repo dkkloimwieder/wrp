@@ -112,7 +112,7 @@ async fn pump_assembly(pool: &PgPool) -> TestResult<(Fixture, Uuid, Uuid, Uuid)>
     let motor = f.item("motor").await?;
     f.buy(motor, 1).await?;
     let bom = f.bom("pump-bom", pump).await?;
-    let line = f.component(bom, 1, motor, 2, 0).await?;
+    let line = f.component(bom, 1, motor, 2, 100).await?;
     f.make(pump, bom, 3).await?;
     Ok((f, pump, motor, line))
 }
@@ -321,7 +321,7 @@ async fn work_round_trips_frozen_inputs_after_bom_edit(pool: PgPool) -> TestResu
 
     let (f, c, motor, line) = assembly(&pool).await?;
     sqlx::query(
-        "UPDATE bom_operation_line SET quantity_per_unit = 9, scrap_allowance_rate = 0.5
+        "UPDATE bom_operation_line SET quantity_per_unit = 9, component_yield_pct = 0.5
          WHERE id = $1",
     )
     .bind(line)
@@ -663,7 +663,7 @@ async fn conversion_keeps_the_frozen_revision_when_a_new_one_takes_effect(
         revision,
         operation,
     };
-    f.component(newer, 1, motor, 9, 0).await?;
+    f.component(newer, 1, motor, 9, 100).await?;
     sqlx::query("UPDATE item_source SET bom_revision_id = $2 WHERE id = $1")
         .bind(c.item_source_id)
         .bind(revision)
@@ -707,12 +707,12 @@ async fn cutting_and_assembly_keep_their_centers_and_frozen_inputs(pool: PgPool)
     f.buy(plate, 1).await?;
     let bom = f.bom("pump-bom", pump).await?;
     let (cutting, center) = add_cutting(&f, bom.revision).await?;
-    let motor_line = f.component(bom, 1, motor, 2, 0).await?;
+    let motor_line = f.component(bom, 1, motor, 2, 100).await?;
     let cutting_bom = common::manufacturing::Bom {
         operation: cutting,
         ..bom
     };
-    let plate_line = f.component(cutting_bom, 1, plate, 3, 0).await?;
+    let plate_line = f.component(cutting_bom, 1, plate, 3, 100).await?;
     f.make(pump, bom, 3).await?;
     let c = firm(&f, pump, &options()).await?;
     let order = convert_firm_planned_order(&pool, c.id).await?;
@@ -766,7 +766,7 @@ async fn converted_inputs(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn phantom_leaf_uses_first_operation_without_foreign_revision_lineage(
+async fn phantom_leaf_keeps_the_consuming_operation_without_foreign_revision_lineage(
     pool: PgPool,
 ) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
@@ -774,8 +774,8 @@ async fn phantom_leaf_uses_first_operation_without_foreign_revision_lineage(
     let motor = f.item("motor").await?;
     f.buy(motor, 1).await?;
     let bom = f.bom("pump-bom", pump).await?;
-    let (first, _) = add_cutting(&f, bom.revision).await?;
-    let motor_line = f.component(bom, 1, motor, 2, 0).await?;
+    add_cutting(&f, bom.revision).await?;
+    let motor_line = f.component(bom, 1, motor, 2, 100).await?;
     let kit = f.item("kit").await?;
     f.policy(
         kit,
@@ -787,20 +787,17 @@ async fn phantom_leaf_uses_first_operation_without_foreign_revision_lineage(
     .await?;
     let kit_bom = f.bom("kit-bom", kit).await?;
     f.make(kit, kit_bom, 1).await?;
-    f.component(bom, 2, kit, 3, 0).await?;
+    f.component(bom, 2, kit, 3, 100).await?;
     let bolt = f.item("bolt").await?;
     f.buy(bolt, 1).await?;
-    f.component(kit_bom, 1, bolt, 4, 0).await?;
+    f.component(kit_bom, 1, bolt, 4, 100).await?;
     f.make(pump, bom, 3).await?;
     let c = firm(&f, pump, &options()).await?;
     let job = convert_firm_planned_order(&pool, c.id).await?;
-    assert_eq!(
-        converted_inputs(&pool, job.order_id).await?,
-        [
-            (first, bolt, 120.into(), None),
-            (bom.operation, motor, 20.into(), Some(motor_line)),
-        ]
-    );
+    let inputs = converted_inputs(&pool, job.order_id).await?;
+    assert_eq!(inputs.len(), 2);
+    assert!(inputs.contains(&(bom.operation, bolt, 120.into(), None)));
+    assert!(inputs.contains(&(bom.operation, motor, 20.into(), Some(motor_line))));
     let (firm_planned_order_line_id, line_number) = sqlx::query_as(
         "SELECT id, line_number FROM mrp_firm_planned_order_line
          WHERE firm_planned_order_id = $1 AND item_id = $2",
@@ -814,9 +811,10 @@ async fn phantom_leaf_uses_first_operation_without_foreign_revision_lineage(
         [FallbackAssignment {
             firm_planned_order_line_id,
             line_number,
-            operation_number: 5
+            operation_number: 10
         }]
     );
+
     let retry = convert_firm_planned_order(&pool, c.id).await?;
     assert_eq!(retry.order_id, job.order_id);
     assert!(!retry.created);
@@ -899,7 +897,7 @@ async fn inactive_output_and_component_base_units_each_block_conversion(
     let motor = parts.item("motor").await?;
     parts.buy(motor, 1).await?;
     let bom = f.bom("pump-bom", pump).await?;
-    parts.component(bom, 1, motor, 2, 0).await?;
+    parts.component(bom, 1, motor, 2, 100).await?;
     f.make(pump, bom, 3).await?;
     let c = firm(&f, pump, &options()).await?;
     for unit in [f.uom, parts.uom] {

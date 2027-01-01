@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::{Days, NaiveDate};
-use mrp_core::qty::component_basis;
+use mrp_core::qty;
 use mrp_core::{ExtKey, NodeKey, PlannedOrderId, PoolNodeKey};
 use rust_decimal::Decimal;
 use sched_core::{
@@ -70,8 +70,8 @@ pub struct PartUse {
     pub numerator: Decimal,
     /// Rates of the stock units along the path, multiplied.
     pub denominator: Decimal,
-    /// Scrap allowances along the path as one rate. The planner adds it to each need.
-    pub allowance: Decimal,
+    /// Product of the component yields along this path as a fraction.
+    pub yield_factor: Decimal,
 }
 
 impl PartUse {
@@ -84,22 +84,16 @@ impl PartUse {
     ///
     /// Returns an error if a value is out of range or if lost digits could change the result.
     pub fn need(&self, units: Decimal, whole: bool) -> Result<Decimal, SimError> {
-        if units.is_zero() {
+        if self.numerator.is_zero() {
             return Ok(Decimal::ZERO);
         }
-        let Self {
-            numerator,
-            denominator,
-            allowance,
-        } = *self;
-        let basis = component_basis(
-            units.into(),
-            numerator,
-            Decimal::ONE,
-            denominator,
-            allowance,
-        )?;
-        Ok(basis.required_or_smallest(whole)?)
+        Ok(qty::part_need(
+            units,
+            self.numerator,
+            self.denominator,
+            self.yield_factor,
+            whole,
+        )?)
     }
 }
 
@@ -149,10 +143,12 @@ pub trait Planner {
         Some(NaiveDate::MAX)
     }
 
+    /// Percentage surviving this operation in the factory.
+    fn operation_yield(&self, source: &ExtKey, operation: usize) -> Decimal;
+
     /// Returns the units of a part for one started unit of a make source.
     ///
-    /// The path has the BOM line keys from the product to the part. The engine asks only
-    /// if the use of parts is random or if an order has fewer units than planned.
+    /// The engine copies the factors for each path when it creates the job.
     ///
     /// # Errors
     ///
@@ -1886,14 +1882,28 @@ impl<'a, P: Planner> Engine<'a, P> {
         }
         // Nobody worked on units that only pass the operation, so none of them is lost there.
         let works = !job.operations[operation].is_passed(job.units());
-        if let Some(random) = self.random.filter(|random| works && random.has_scrap()) {
-            let key = self.order_key(&job.node, job.count)?;
-            let lost = random.scrapped_at(key, job, operation)?.min(job.units());
+        if works {
+            let whole = self.whole_items.contains(&job.node.item_id);
+            let receipt = |units| qty::good_output(units, Decimal::ONE, Decimal::ONE, whole);
+            let random = self.random.filter(|random| random.has_scrap());
+            let lost = if let Some(random) = random {
+                let key = self.order_key(&job.node, job.count)?;
+                random.scrapped_at(key, job, operation)?.min(job.units())
+            } else {
+                job.planned_loss(operation)
+            };
             if lost > Decimal::ZERO {
-                let short = self.short_production;
-                let needs = needs_of(self.planner, self.whole_items);
-                let effects = self.world.scrap(id, operation, lost, short, &needs)?;
-                self.follow_loss(now, effects)?;
+                // Until receipt the exact work can be just below the rounded promise.
+                if random.is_none() && receipt(job.units() - lost)? >= job.quantity {
+                    self.world.planned_loss(id, operation, lost)?;
+                    self.observer.scrapped(&self.world, id, lost)?;
+                } else {
+                    let needs = needs_of(self.planner, self.whole_items);
+                    let effects =
+                        self.world
+                            .scrap(id, operation, lost, self.short_production, &needs)?;
+                    self.follow_loss(now, effects)?;
+                }
             }
         }
         if is_last || self.world.jobs()[&id].units().is_zero() {
@@ -1968,9 +1978,20 @@ impl<'a, P: Planner> Engine<'a, P> {
     // Closes a job after its last operation, or as soon as it has no units.
     fn close_job(&mut self, now: SchedTime, id: JobId) -> Result<(), SimError> {
         let job = &self.world.jobs()[&id];
-        let good = match self.random {
-            Some(random) if random.has_scrap() => job.units(),
-            _ => job.quantity,
+        let good = if self.random.is_some_and(|random| random.has_scrap()) {
+            job.units()
+        } else if !job.reduced
+            && job.start_qty == job.planned_start_qty
+            && let Some(good) = job.operations.last().and_then(|op| op.opening?.receipt)
+        {
+            good
+        } else {
+            qty::good_output(
+                job.units(),
+                Decimal::ONE,
+                Decimal::ONE,
+                self.whole_items.contains(&job.node.item_id),
+            )?
         };
         let usable_at = self.ready_after(now, &job.node)?;
         self.forget_places(id);
@@ -2142,8 +2163,22 @@ impl<'a, P: Planner> Engine<'a, P> {
             let route = self.routes[revision.0.as_str()];
             step.clone_from(&job_route(route, &self.world.jobs()[&id])[operation]);
         }
+        let planned_loss = !self.random.is_some_and(|r| r.has_scrap());
         let open = |jobs: &BTreeMap<JobId, Job>, units| match work {
-            WorkRef::Job(id) => jobs[&id].operations[operation].open_units(units),
+            WorkRef::Job(id) => {
+                let job = &jobs[&id];
+                let step = &job.operations[operation];
+                if !job.reduced
+                    && job.start_qty == job.planned_start_qty
+                    && planned_loss
+                    && units == all
+                    && let Some(opening) = step.opening
+                {
+                    opening.open
+                } else {
+                    step.open_units(units)
+                }
+            }
             WorkRef::Planned(_) => units,
         };
         step.remaining_qty = open(self.world.jobs(), all);
@@ -2519,6 +2554,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         let delay = self.world.lots().get(&lot);
         let delay = delay.and_then(|lot| lot.capacity_delay.clone());
         let id = self.observer.create_job(&mut self.world, lot)?;
+        self.world.copy_yields(id, self.planner)?;
         self.waits.add_job(&self.world, id, released_at, delay);
         let today = self.clock.date_at(now)?;
         let row = &self.world.jobs()[&id];
@@ -2557,12 +2593,15 @@ impl<'a, P: Planner> Engine<'a, P> {
                 continue;
             };
             let line = &job.lines[index];
-            let part = self.planner.part_use(&job.item_source_id, &line.path)?;
+            let part = match line.factors {
+                Some(part) => part,
+                None => self.planner.part_use(&job.item_source_id, &line.path)?,
+            };
             let whole = self.whole_items.contains(&line.node.item_id);
             let used = if self.is_made(&line.node) {
                 // The loss of a made part is its own scrap, so its use has no change.
                 let part = PartUse {
-                    allowance: Decimal::ZERO,
+                    yield_factor: Decimal::ONE,
                     ..part
                 };
                 part.need(units, whole)?

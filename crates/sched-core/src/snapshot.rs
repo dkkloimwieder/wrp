@@ -242,6 +242,15 @@ pub struct ResourceRequirement {
 /// How to measure production time excluding setup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunDuration {
+    /// Work with a rounded quantity in operation units.
+    ConvertedRate {
+        /// Operation units per hour.
+        rate: Decimal,
+        /// Base units per operation unit.
+        conversion: Decimal,
+        /// Exact remaining work.
+        base_units: Decimal,
+    },
     /// A fixed number of elapsed work seconds.
     FixedSeconds(
         /// Duration in seconds.

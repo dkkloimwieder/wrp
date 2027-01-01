@@ -29,7 +29,7 @@ fn gear(yield_pct: i32, need: i32, due: i32) -> PlanningSnapshot {
         b.sale(&gear, need, due);
     }
     let mut snapshot = b.build();
-    snapshot.sources[0].yield_pct = yield_pct.into();
+    snapshot.sources[0].operation_yields = vec![yield_pct.into()];
     snapshot
 }
 
@@ -46,6 +46,28 @@ fn sizes(result: &PlanningResult) -> Vec<(Decimal, Decimal)> {
 fn fixed_batch(snapshot: &mut PlanningSnapshot, fixed: i32) {
     snapshot.policies[0].lot_sizing_rule = LotSizingRule::Foq;
     snapshot.policies[0].fixed_order_qty = Some(fixed.into());
+}
+
+#[test]
+fn two_operations_obey_minimum_maximum_and_fixed_starts() -> Result<(), PlanError> {
+    let mut input = gear(100, 19, 10);
+    let source = &mut input.sources[0];
+    source.operation_yields = vec![80.into(), 50.into()];
+    source.min_order_qty = 10.into();
+    source.max_order_qty = Some(20.into());
+    let lots = plan(&input)?;
+    assert_eq!(
+        sizes(&lots),
+        [
+            (20.into(), 8.into()),
+            (qty("17.5"), 7.into()),
+            (10.into(), 4.into())
+        ]
+    );
+    fixed_batch(&mut input, 20);
+    let lots = plan(&input)?;
+    assert_eq!(sizes(&lots), [(20.into(), 8.into()); 3]);
+    Ok(())
 }
 
 #[test]
@@ -154,7 +176,7 @@ fn each_source_sizes_its_lots_with_its_own_yield() -> Result<(), PlanError> {
     let mut better = snapshot.sources[0].clone();
     better.id = ExtKey("better".into());
     better.priority = 1;
-    better.yield_pct = 80.into();
+    better.operation_yields = vec![80.into()];
     snapshot.sources.push(better);
     assert_eq!(sizes(&plan(&snapshot)?), [(qty("12.5"), 10.into())]);
     snapshot.sources[0].priority = 1;
@@ -216,7 +238,7 @@ fn rounding_of_many_lots_is_no_excess() -> Result<(), PlanError> {
         (500, "87.654321", "25", 23),
     ] {
         let mut snapshot = gear(100, need, 5);
-        snapshot.sources[0].yield_pct = qty(percent);
+        snapshot.sources[0].operation_yields = vec![qty(percent)];
         snapshot.sources[0].max_order_qty = Some(qty(max));
         let first = plan(&snapshot)?;
         assert_eq!(work(&first).len(), lots);
@@ -298,7 +320,7 @@ fn reduction_advice_rounds_the_units_started() -> Result<(), PlanError> {
     assert!(result.actions.is_empty(), "{:?}", result.actions);
 
     // The order keeps its own yield after an edit of the source.
-    snapshot.sources[0].yield_pct = 50.into();
+    snapshot.sources[0].operation_yields = vec![50.into()];
     let result = plan(&snapshot)?;
     assert!(result.actions.is_empty(), "{:?}", result.actions);
 
@@ -341,7 +363,7 @@ fn reorder(sources: &[(&str, u32, u32, i32)]) -> PlanningSnapshot {
         source.id = ExtKey(id.into());
         source.priority = priority;
         source.lead_time_days = lead;
-        source.yield_pct = yield_pct.into();
+        source.operation_yields = vec![yield_pct.into()];
         snapshot.sources.push(source);
     }
     snapshot
@@ -426,7 +448,7 @@ fn compact_and_full_results_are_equal() -> Result<(), Box<dyn std::error::Error>
 fn old_snapshots_read_as_a_whole_yield() -> Result<(), Box<dyn std::error::Error>> {
     let whole = gear(100, 10, 5);
     let json = serde_json::to_string(&whole)?;
-    assert!(!json.contains("yield_pct") && !json.contains("start_qty"));
+    assert!(!json.contains("\"yield_pct\"") && !json.contains("start_qty"));
     assert_eq!(serde_json::from_str::<PlanningSnapshot>(&json)?, whole);
     let partial = gear(95, 10, 5);
     let json = serde_json::to_string(&partial)?;
@@ -438,9 +460,12 @@ fn old_snapshots_read_as_a_whole_yield() -> Result<(), Box<dyn std::error::Error
 fn a_yield_must_be_positive_and_belong_to_a_make_source() {
     for (index, yield_pct) in [(0, "0"), (0, "-1"), (0, "100.1"), (1, "99")] {
         let mut snapshot = gear(100, 10, 5);
-        snapshot.sources[index].yield_pct = qty(yield_pct);
+        snapshot.sources[index].operation_yields = vec![qty(yield_pct)];
         let error = validate(&snapshot).unwrap_err();
-        assert_eq!(error.invalid_snapshot().map(|e| e.0), Some("yield_pct"));
+        assert_eq!(
+            error.invalid_snapshot().map(|e| e.0),
+            Some("operation_yield_pct")
+        );
     }
 }
 
@@ -457,7 +482,7 @@ fn a_phantom_must_have_a_whole_yield() {
         text.contains("gear") && text.contains(&snapshot.sources[0].id.0),
         "{text}"
     );
-    snapshot.sources[0].yield_pct = 100.into();
+    snapshot.sources[0].operation_yields = vec![100.into()];
     assert!(validate(&snapshot).is_ok());
 }
 
@@ -473,7 +498,7 @@ fn a_transfer_of_an_assembly_keeps_equal_quantities() -> Result<(), PlanError> {
     b.sale(&here, 10, 9);
     let mut snapshot = b.build();
     let source = snapshot.sources.iter_mut().find(|s| s.id == made).unwrap();
-    source.yield_pct = 80.into();
+    source.operation_yields = vec![80.into()];
     let result = plan(&snapshot)?;
     let transfer = &result.planned_orders[0];
     assert_eq!(transfer.order_type, OrderType::Transfer);
@@ -489,4 +514,114 @@ fn a_transfer_of_an_assembly_keeps_equal_quantities() -> Result<(), PlanError> {
     );
     assert_eq!(sizes(&result), [(qty("12.5"), 10.into())]);
     Ok(())
+}
+
+#[test]
+fn operation_and_component_hand_cases() -> Result<(), PlanError> {
+    for (case, need, start, plates, covers, good) in [
+        ("M1", 19, "20", "20", None, "19"),
+        ("M2", 171, "200", "200", Some("190"), "171"),
+        ("M3", 171, "200", "200", Some("200"), "171"),
+        ("M4", 171, "200", "200", Some("190"), "171"),
+        ("M5", 10, "12", "12", Some("12"), "10"),
+        ("M6", 10, "10.526316", "5.370569", None, "10.000001"),
+    ] {
+        let mut b = SnapshotBuilder::default();
+        let gear = b.item("gear");
+        let plate = b.item("plate");
+        let rev = b.bom(&gear);
+        b.make(&gear, &rev, 1);
+        b.buy(&plate, 0);
+        b.component(&rev, &plate, 1);
+        if covers.is_some() {
+            let cover = b.item("cover");
+            b.buy(&cover, 0);
+            b.component(&rev, &cover, 1);
+            if case == "M5" {
+                b.whole(&cover);
+                b.whole(&plate);
+                b.whole(&gear);
+            }
+        }
+        b.sale(&gear, need, 10);
+        let mut input = b.build();
+        let source = &mut input.sources[0];
+        source.operation_yields = vec![95.into()];
+        let lines = &mut input.boms[0].components;
+        if covers.is_some() {
+            source.operation_yields.push(90.into());
+            lines[1].operation_index = 1;
+            if matches!(case, "M3" | "M5") {
+                lines[1].component_yield_pct = 95.into();
+            }
+        }
+        if case == "M6" {
+            lines[0].quantity_per_unit = qty("0.5");
+            lines[0].component_yield_pct = 98.into();
+        }
+        if case == "M4" {
+            let mut capacity = CapacityInput::default();
+            let center = ExtKey("shop".into());
+            let day = CapacityDay {
+                station_s: 86400,
+                bucket_s: 86400,
+            };
+            capacity.work_centers.insert(
+                center.clone(),
+                WorkCenterCapacity {
+                    number: "shop".into(),
+                    unlimited: false,
+                    weekly: [day; 7],
+                    dates: BTreeMap::new(),
+                },
+            );
+            capacity.routes.insert(
+                rev.clone(),
+                ["press", "bench"]
+                    .map(|name| CapacityOperation {
+                        bom_operation_id: ExtKey(name.into()),
+                        work_center_id: center.clone(),
+                        setup_s: 0.into(),
+                        run_rate: 10.into(),
+                    })
+                    .to_vec(),
+            );
+            input.capacity = Some(capacity);
+        }
+        let result = plan(&input)?;
+        assert_eq!(sizes(&result), [(qty(start), qty(good))], "{case}");
+        let need = |item: &str| {
+            result
+                .requirements
+                .iter()
+                .find(|r| r.node.item_id.0 == item)
+                .map(|r| r.required_qty)
+        };
+        assert_eq!(need("plate"), Some(qty(plates)), "{case}");
+        assert_eq!(need("cover"), covers.map(qty), "{case}");
+        if case == "M4" {
+            let seconds = |step: &str| {
+                result
+                    .planned_order_loads
+                    .iter()
+                    .filter(|l| l.bom_operation_id.0 == step)
+                    .map(|l| l.load_s)
+                    .sum::<i64>()
+            };
+            assert_eq!((seconds("press"), seconds("bench")), (72000, 68400));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn product_rounds_after_every_operation_and_rejects_zero() {
+    let mut input = gear(100, 1, 10);
+    let source = &mut input.sources[0];
+    source.operation_yields.clear();
+    assert_eq!(source.item_yield(), qty("100"));
+    source.operation_yields = vec![qty("0.000001"), qty("50"), qty("50")];
+    assert_eq!(source.item_yield(), qty("0.000001"));
+    source.operation_yields.push(qty("49"));
+    assert!(validate(&input).is_err());
 }

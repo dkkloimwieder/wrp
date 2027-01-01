@@ -586,16 +586,16 @@ async fn store_items(pool: &PgPool, changed: &PlanningSnapshot) -> TestResult {
         .await?;
     }
     for source in &changed.sources {
-        sqlx::query("UPDATE item_source SET yield_pct = $2 WHERE id = $1")
+        sqlx::query("UPDATE bom_operation SET operation_yield_pct=$2 WHERE id=(SELECT o.id FROM bom_operation o JOIN item_source s ON s.bom_revision_id=o.bom_revision_id WHERE s.id=$1 ORDER BY o.line_number DESC LIMIT 1)")
             .bind(id(&source.id)?)
-            .bind(source.yield_pct)
+            .bind(source.item_yield())
             .execute(pool)
             .await?;
     }
     for line in changed.boms.iter().flat_map(|bom| &bom.components) {
-        sqlx::query("UPDATE bom_operation_line SET scrap_allowance_rate = $2 WHERE id = $1")
+        sqlx::query("UPDATE bom_operation_line SET component_yield_pct = $2 WHERE id = $1")
             .bind(id(&line.bom_operation_line_id)?)
-            .bind(line.scrap_allowance_rate)
+            .bind(line.component_yield_pct)
             .execute(pool)
             .await?;
     }

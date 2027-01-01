@@ -3,9 +3,9 @@
            s.work_operation_id AS operation_id, s.bom_operation_id, s.work_center_id, s.line_number, s.number,
            s.setup_time, s.run_rate, u.conversion_rate,
            u.uom_type_id <> s.uom_type_id OR wu.uom_type_id <> s.uom_type_id
-               OR coalesce(cardinality(p.bad_execution_units), 0) > 0 AS bad_unit,
+               OR coalesce(p.bad_unit,false) AS bad_unit,
            p.target_base, p.remaining,
-           p.remaining = p.target_base - p.before_base AND NOT EXISTS (
+           p.remaining = p.target_base AND NOT EXISTS (
                SELECT FROM production_execution_operation e
                JOIN production_execution h ON h.id = e.production_execution_id
                WHERE e.work_order_operation_id = s.work_operation_id
@@ -20,7 +20,7 @@
     -- has no bookings either.
     SELECT true, f.id, f.receipt_date, l.subsidiary_id, o.id, o.id, o.work_center_id,
            o.line_number, coalesce(o.number, f.id::text), o.setup_time, o.run_rate, 1, false,
-           f.start_qty, f.start_qty, true
+           f.start_qty * coalesce((f.route_yields->'inputs'->>(array_position(ARRAY(SELECT jsonb_array_elements_text(f.route_yields->'ids')),o.id::text)-1))::numeric,100)/100, f.start_qty * coalesce((f.route_yields->'inputs'->>(array_position(ARRAY(SELECT jsonb_array_elements_text(f.route_yields->'ids')),o.id::text)-1))::numeric,100)/100, true
     FROM mrp_firm_planned_order f JOIN location l ON l.id = f.site_location_id
     LEFT JOIN (bom_operation o JOIN bom_operation_status os ON os.id = o.status_id AND os.code = 'active')
            ON o.bom_revision_id = f.bom_revision_id

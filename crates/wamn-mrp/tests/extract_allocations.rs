@@ -323,7 +323,7 @@ async fn purchase_feeds_work_and_work_feeds_transfer_dispatch(pool: PgPool) -> T
     let po = f.purchase_order("po").await?;
     let purchase = f.purchase_line(po, 1, part, 10, 0, 2).await?;
     let work = f.work_order("wo", assembly, 5, 0, 2, 5).await?;
-    let input = f.work_order_input(work, 1, part, 10, 0, 0).await?;
+    let input = f.work_order_input(work, 1, part, 10, 0, 100).await?;
     let to = dest.transfer_order("to", f.site.id, 5, 6).await?;
     let dispatch = dest.transfer_line(to, 1, assembly, 5, 0, 0).await?;
     let header = f.allocation("locks").await?;
@@ -902,7 +902,7 @@ async fn future_inputs_dispatches_and_sales_releases_keep_their_supply(pool: PgP
     let po = f.purchase_order("po").await?;
     let purchase = f.purchase_line(po, 1, part, 12, 0, 2).await?;
     let work = f.work_order("wo", assembly, 5, 0, 300, 302).await?;
-    let input = f.work_order_input(work, 1, part, 10, 0, 0).await?;
+    let input = f.work_order_input(work, 1, part, 10, 0, 100).await?;
     let to = dest.transfer_order("to", f.site.id, 303, 304).await?;
     let line = dest.transfer_line(to, 1, assembly, 8, 3, 0).await?;
     let so = dest.sales_order("so").await?;

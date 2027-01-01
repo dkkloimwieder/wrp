@@ -172,7 +172,7 @@ impl ItemContext {
                         (node, part.quantity)
                     });
                     Supply::Make {
-                        yield_pct: source.yield_pct,
+                        yield_pct: source.item_yield(),
                         parts: parts.collect(),
                     }
                 }
@@ -715,7 +715,7 @@ fn change_yields(
             continue;
         }
         if let Some((group, change)) = setting.change(&node, Some(group)) {
-            let before = source.yield_pct;
+            let before = source.item_yield();
             let after = rate(before, change)?.min(Decimal::ONE_HUNDRED);
             yields.insert(source.id.clone(), after);
             items
@@ -726,7 +726,18 @@ fn change_yields(
     }
     for source in &mut snapshot.sources {
         if let Some(changed) = yields.get(&source.id) {
-            source.yield_pct = *changed;
+            let count = snapshot
+                .capacity
+                .as_ref()
+                .and_then(|c| {
+                    source
+                        .bom_revision_id
+                        .as_ref()
+                        .and_then(|id| c.routes.get(id))
+                })
+                .map_or(source.operation_yields.len(), Vec::len);
+            source.operation_yields = vec![Decimal::ONE_HUNDRED; count.saturating_sub(1)];
+            source.operation_yields.push(*changed);
         }
     }
     for ((node, group), values) in &items {
@@ -779,11 +790,13 @@ fn change_allowances(
             !is_made(context.group(&part))
         });
         for line in lines {
-            let before = in_range(line.scrap_allowance_rate.checked_mul(Decimal::ONE_HUNDRED))?;
+            let before = (Decimal::from(10000) / line.component_yield_pct - Decimal::ONE_HUNDRED)
+                .round_dp(5);
             let after = rate(before, change)?;
             // A stored allowance that stays the same keeps its form.
             if after != before {
-                line.scrap_allowance_rate = after / Decimal::ONE_HUNDRED;
+                line.component_yield_pct =
+                    (Decimal::from(10000) / (Decimal::ONE_HUNDRED + after)).round_dp(6);
             }
             let lines = values.entry(bom.id.clone()).or_default();
             lines.push((before, after));
@@ -1028,16 +1041,17 @@ fn rounded_needs(
         };
         let group = context.group(node);
         let yield_pct = if phantoms.contains(node) {
-            source.yield_pct
+            source.item_yield()
         } else {
-            changed(&own.planned_yield_pct, group, source.yield_pct)
+            changed(&own.planned_yield_pct, group, source.item_yield())
         };
         let loss = yield_pct < Decimal::ONE_HUNDRED;
         let more_starts = more_needs || loss && whole.contains(&node.item_id);
         for line in &bom.components {
             let item = &line.component_item_id;
             let part = place(item, &node.site_location_id);
-            let stored = line.scrap_allowance_rate * Decimal::ONE_HUNDRED;
+            let stored = (Decimal::from(10000) / line.component_yield_pct - Decimal::ONE_HUNDRED)
+                .round_dp(5);
             // As in change_allowances, the line of a made part keeps its stored value.
             let allowance = if is_made(context.group(&part)) {
                 stored

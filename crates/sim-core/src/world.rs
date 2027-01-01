@@ -271,7 +271,62 @@ impl Job {
     /// Returns the units in work: the units to start without the scrapped ones.
     pub fn units(&self) -> Decimal {
         // Nobody can scrap more units than the job has.
-        self.start_qty - self.scrapped()
+        mrp_core::qty::in_work(self.start_qty, self.scrapped())
+    }
+
+    /// Units expected at a waiting operation, including the effect of running work.
+    pub fn expected_units(&self, index: usize) -> Decimal {
+        if !self.reduced && self.start_qty == self.planned_start_qty {
+            if let Some(step) = self.operations.get(index).and_then(|o| o.opening) {
+                return step.units;
+            }
+            return if index == 0 {
+                self.start_qty
+            } else {
+                self.planned_output(index - 1)
+            };
+        }
+        let rows = self
+            .operations
+            .iter()
+            .take(index)
+            .filter(|o| !matches!(o.status, OperationStatus::Done(_)));
+        mrp_core::qty::expected_units(
+            self.units(),
+            rows.map(|o| {
+                (
+                    o.operation_yield_pct.unwrap_or(Decimal::ONE_HUNDRED),
+                    o.posted_loss,
+                )
+            }),
+        )
+    }
+
+    /// Planned loss left after postings, before rounding the receipt.
+    pub(crate) fn planned_loss(&self, index: usize) -> Decimal {
+        if self.operations[index].operation_yield_pct == Some(Decimal::ONE_HUNDRED) {
+            return Decimal::ZERO;
+        }
+        if !self.reduced
+            && self.start_qty == self.planned_start_qty
+            && let Some(step) = self.operations[index].opening
+        {
+            return step.loss.min(self.units());
+        }
+        mrp_core::qty::in_work(self.units(), self.planned_output(index))
+    }
+
+    fn planned_output(&self, index: usize) -> Decimal {
+        let first = if self.reduced { index } else { 0 };
+        mrp_core::qty::expected_units(
+            self.units_at(first),
+            self.operations[first..=index].iter().map(|o| {
+                (
+                    o.operation_yield_pct.unwrap_or(Decimal::ONE_HUNDRED),
+                    o.posted_loss,
+                )
+            }),
+        )
     }
 
     /// Returns the position of the first operation that has not started.
@@ -283,13 +338,22 @@ impl Job {
     /// Returns the units that an operation works on, without the scrap of the operations before it.
     pub fn units_at(&self, operation: usize) -> Decimal {
         let before = self.operations.iter().take(operation);
-        self.start_qty - before.map(|row| row.scrapped).sum::<Decimal>()
+        mrp_core::qty::in_work(
+            self.start_qty,
+            before.map(|row| row.scrapped).sum::<Decimal>(),
+        )
     }
 }
 
 /// One operation of a job.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobOperation {
+    /// Forecast at trial start, before new losses or reductions.
+    pub opening: Option<mrp_core::open_job::Step>,
+    /// Frozen percentage for this job. An absent value means no loss.
+    pub operation_yield_pct: Option<Decimal>,
+    /// Loss already deducted from the units at the start of the trial.
+    pub posted_loss: Decimal,
     /// Original local date of a slot imported at the start of the trial.
     pub published_start: Option<NaiveDate>,
     /// Start in the current schedule. Absent if the schedule has no place for it.
@@ -312,6 +376,11 @@ pub struct JobOperation {
 impl JobOperation {
     /// Returns how many of these units of the job the operation still works on.
     pub fn open_units(&self, units: Decimal) -> Decimal {
+        if let Some(step) = self.opening
+            && (units == step.units || units == step.units.ceil())
+        {
+            return step.open;
+        }
         (units - self.done_qty).max(Decimal::ZERO)
     }
 
@@ -378,6 +447,8 @@ pub struct WorkSegment {
 /// One part of a job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobLine {
+    /// Component factors at release.
+    pub factors: Option<crate::engine::PartUse>,
     /// Item, site and pool of the part.
     pub node: Arc<PoolNodeKey>,
     /// Position of the operation that uses the part.
@@ -668,6 +739,24 @@ impl World {
     }
 
     /// Returns the unfinished jobs.
+    pub(crate) fn copy_yields(
+        &mut self,
+        id: JobId,
+        planner: &impl crate::engine::Planner,
+    ) -> Result<(), SimError> {
+        let Some(job) = self.jobs.get_mut(&id) else {
+            unreachable!("new job")
+        };
+        for (i, step) in job.operations.iter_mut().enumerate() {
+            step.operation_yield_pct = Some(planner.operation_yield(&job.item_source_id, i));
+        }
+        for line in &mut job.lines {
+            line.factors = Some(planner.part_use(&job.item_source_id, &line.path)?);
+        }
+        Ok(())
+    }
+
+    /// Jobs currently in the factory.
     pub fn jobs(&self) -> &BTreeMap<JobId, Job> {
         &self.jobs
     }
@@ -1286,6 +1375,7 @@ impl World {
                 NeedKey::JobLine(id, index),
             );
             lines.push(JobLine {
+                factors: None,
                 node: line.node,
                 operation: line.operation,
                 path: line.path,

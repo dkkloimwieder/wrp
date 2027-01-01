@@ -54,7 +54,7 @@ impl PartNeeds for Ratios {
         let part = PartUse {
             numerator: self.0[&part.item_id.0],
             denominator: Decimal::ONE,
-            allowance: Decimal::ZERO,
+            yield_factor: Decimal::ONE,
         };
         part.need(units, true)
     }
@@ -882,7 +882,7 @@ fn more_use(
     for item in [&a, &p] {
         plant.make_whole(&item.item_id);
     }
-    plant.catalog.boms[0].components[0].scrap_allowance_rate = decimal("0.02");
+    plant.catalog.boms[0].components[0].component_yield_pct = decimal("98.039216");
     (plant, [a, p])
 }
 
@@ -989,7 +989,7 @@ fn row_25a_a_try_that_does_not_start_changes_nothing() {
     for item in [&a, &c, &p] {
         plant.make_whole(&item.item_id);
     }
-    plant.catalog.boms[1].components[0].scrap_allowance_rate = decimal("0.02");
+    plant.catalog.boms[1].components[0].component_yield_pct = decimal("98.039216");
     let events = Events {
         run_time_pct: Some(fixed(30)),
         ..three_percent_more()
@@ -1030,7 +1030,7 @@ fn row_25_a_job_that_can_run_no_unit_waits_for_its_parts() {
             ..Opening::default()
         },
     );
-    plant.catalog.boms[0].components[0].scrap_allowance_rate = Decimal::ZERO;
+    plant.catalog.boms[0].components[0].component_yield_pct = Decimal::ONE_HUNDRED;
     for row in &mut plant.catalog.policies {
         row.whole_units = row.item_id == a.item_id;
     }
@@ -1415,7 +1415,7 @@ fn row_32_each_missing_unit_is_planned_exactly_once() {
             .catalog
             .sources
             .iter()
-            .filter(|row| row.yield_pct == units(100) && row.order_multiple.is_none())
+            .filter(|row| row.item_yield() == units(100) && row.order_multiple.is_none())
             .map(|row| (&row.item_id, &row.site_location_id))
             .collect();
         // MRP can order again for a purchase from before the start that comes too late.
@@ -1518,6 +1518,10 @@ impl<P: Planner> Planner for Backward<P> {
         world: &World,
     ) -> Result<Schedule, SimError> {
         self.0.schedule(date, now, world)
+    }
+
+    fn operation_yield(&self, source: &ExtKey, operation: usize) -> rust_decimal::Decimal {
+        self.0.operation_yield(source, operation)
     }
 
     fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {

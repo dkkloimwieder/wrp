@@ -69,7 +69,7 @@ async fn factory(pool: &PgPool) -> TestResult<Fixture> {
     let wire = f.item("wire").await?;
 
     let bom = f.bom("gear", gear).await?;
-    f.component(bom, 1, part, 2, 0).await?;
+    f.component(bom, 1, part, 2, 100).await?;
     f.make(gear, bom, 3).await?;
     // The second supplier is slower. Its start extends the horizon.
     valid(pool, f.buy(part, 5).await?, None, Some(120)).await?;
@@ -77,7 +77,7 @@ async fn factory(pool: &PgPool) -> TestResult<Fixture> {
     // The company starts to make this item later. Only then are bolts needed.
     valid(pool, f.buy(kit, 4).await?, None, Some(200)).await?;
     let bom = f.bom("kit", kit).await?;
-    f.component(bom, 1, bolt, 6, 0).await?;
+    f.component(bom, 1, bolt, 6, 100).await?;
     valid(pool, f.make(kit, bom, 2).await?, Some(201), None).await?;
     f.buy(bolt, 9).await?;
     // Nobody sells this item for nine days.
@@ -178,6 +178,8 @@ fn trim(snapshot: &mut PlanningSnapshot) {
             || source.expiration_date.is_some_and(|date| date < start)
         {
             source.bom_revision_id = None;
+            source.operation_yields.clear();
+            source.operation_ids.clear();
             source.lead_time_fixed_days = None;
             source.lead_time_per_unit_days = None;
         }
@@ -240,7 +242,7 @@ async fn a_long_read_moved_to_a_later_day_equals_an_extraction_on_that_day(
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_long_read_keeps_the_yield_and_the_combined_needs(pool: PgPool) -> TestResult {
     let f = factory(&pool).await?;
-    sqlx::query("UPDATE item_source SET yield_pct = 80 WHERE source_type = 'make'")
+    sqlx::query("UPDATE bom_operation SET operation_yield_pct=80")
         .execute(&pool)
         .await?;
     // The system setting must not replace the days of the policy.
@@ -268,7 +270,7 @@ async fn a_long_read_keeps_the_yield_and_the_combined_needs(pool: PgPool) -> Tes
             .filter(|s| s.source_type == SourceType::Make)
             .collect();
         assert_eq!(makes.len(), 2);
-        assert!(makes.iter().all(|s| s.yield_pct == Decimal::from(80)));
+        assert!(makes.iter().all(|s| s.item_yield() == Decimal::from(80)));
         // Only the gear is made at all times. Kits can also be bought.
         for policy in &long.policies {
             let only_made = policy.item_id == ExtKey(gear.to_string());

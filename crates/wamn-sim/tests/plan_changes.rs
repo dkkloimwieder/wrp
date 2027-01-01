@@ -243,8 +243,8 @@ fn pumps(wire_step: usize) -> PlantSpec {
     plant.make("pump", "main", 100, &steps, &parts);
     plant.free_lots("motor", 100);
     plant.free_lots("pump", 95);
-    plant.part_need("motor", "wire", Decimal::new(5, 1), Decimal::ZERO);
-    plant.part_need("pump", "seal", Decimal::ONE, Decimal::new(2, 2));
+    plant.part_need("motor", "wire", Decimal::new(5, 1), Decimal::ONE_HUNDRED);
+    plant.part_need("pump", "seal", Decimal::ONE, Decimal::new(98_039_216, 6));
     plant.sale("pump", 71, 14);
     plant.sale("pump", 71, 24);
     plant

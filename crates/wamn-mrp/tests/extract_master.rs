@@ -127,8 +127,8 @@ async fn two_level_bom_counts_processing_and_holidays(pool: PgPool) -> TestResul
     let part = f.item("part").await?;
     let top = f.bom("top", finished).await?;
     let bottom = f.bom("bottom", sub).await?;
-    f.component(top, 1, sub, 1, 0).await?;
-    f.component(bottom, 1, part, 1, 0).await?;
+    f.component(top, 1, sub, 1, 100).await?;
+    f.component(bottom, 1, part, 1, 100).await?;
     f.make(finished, top, 5).await?;
     f.make(sub, bottom, 3).await?;
     f.policy(
@@ -309,7 +309,7 @@ async fn non_inventory_phantom_uses_family_base_unit(pool: PgPool) -> TestResult
     let part = f.item("part").await?;
     f.buy(part, 2).await?;
     let bom = f.bom("kit-bom", kit).await?;
-    f.component(bom, 1, part, 2, 0).await?;
+    f.component(bom, 1, part, 2, 100).await?;
     let make = f.make(kit, bom, 0).await?;
 
     let s = extract(&pool, &options()).await?.snapshot;
@@ -364,11 +364,13 @@ async fn shared_revision_preserves_parent_and_line_units(pool: PgPool) -> TestRe
         .bind(make)
         .execute(&pool)
         .await?;
-    let each = f.component(bom, 20, plate, 3, Decimal::new(5, 2)).await?;
-    let case = cases
-        .component(bom, 10, bolts, 2, Decimal::new(1, 1))
+    let each = f
+        .component(bom, 20, plate, 3, Decimal::new(95_238_095, 6))
         .await?;
-    let output = f.component(bom, 30, plate, 1, 0).await?;
+    let case = cases
+        .component(bom, 10, bolts, 2, Decimal::new(90_909_091, 6))
+        .await?;
+    let output = f.component(bom, 30, plate, 1, 100).await?;
     sqlx::query(
         "UPDATE bom_operation_line SET requirement_id = NULL,
                  type_id = (SELECT id FROM bom_operation_line_type WHERE code = 'output')
@@ -414,13 +416,13 @@ async fn shared_revision_preserves_parent_and_line_units(pool: PgPool) -> TestRe
     assert_eq!(first.component_item_id, key(bolts));
     assert_eq!(first.quantity_per_unit, 2.into());
     assert_eq!(first.comp_rate, 12.into());
-    assert_eq!(first.scrap_allowance_rate, Decimal::new(1, 1));
+    assert_eq!(first.component_yield_pct, Decimal::new(90_909_091, 6));
     let second = &revision.components[1];
     assert_eq!(second.bom_operation_line_id, key(each));
     assert_eq!(second.component_item_id, key(plate));
     assert_eq!(second.quantity_per_unit, 3.into());
     assert_eq!(second.comp_rate, 1.into());
-    assert_eq!(second.scrap_allowance_rate, Decimal::new(5, 2));
+    assert_eq!(second.component_yield_pct, Decimal::new(95_238_095, 6));
     // 24 kits are two parent stock units. Each needs two cases of
     // bolts plus 10% scrap and three individual plates plus 5% scrap.
     for (line, gross) in [(first, Decimal::new(528, 1)), (second, Decimal::new(63, 1))] {
@@ -430,7 +432,7 @@ async fn shared_revision_preserves_parent_and_line_units(pool: PgPool) -> TestRe
                 line.quantity_per_unit,
                 line.comp_rate,
                 parent.parent_stock_rate.ok_or("missing stock rate")?,
-                line.scrap_allowance_rate,
+                line.component_yield_pct,
             )?,
             gross
         );
@@ -731,7 +733,7 @@ async fn ambiguous_revision_is_excluded_before_cycle_detection(pool: PgPool) -> 
     let f = Fixture::new(pool.clone()).await?;
     let item = f.item("assembly").await?;
     let bom = f.bom("assembly-bom", item).await?;
-    f.component(bom, 1, item, 1, 0).await?;
+    f.component(bom, 1, item, 1, 100).await?;
     let make = f.make(item, bom, 5).await?;
     sqlx::query("UPDATE item_source SET bom_revision_id = NULL WHERE id = $1")
         .bind(make)
@@ -760,7 +762,7 @@ async fn cycle_cannot_have_a_finite_horizon(pool: PgPool) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
     let item = f.item("loop").await?;
     let bom = f.bom("cycle", item).await?;
-    f.component(bom, 1, item, 1, 0).await?;
+    f.component(bom, 1, item, 1, 100).await?;
     f.make(item, bom, 2).await?;
     assert!(
         extract(&pool, &options())
@@ -793,7 +795,7 @@ async fn incompatible_component_unit_is_an_error(pool: PgPool) -> TestResult {
     let bom = f.bom("routing", item).await?;
     f.make(item, bom, 2).await?;
     (f.uom, _) = f.units("length").await?;
-    f.component(bom, 1, input, 2, 0).await?;
+    f.component(bom, 1, input, 2, 100).await?;
     assert!(
         extract(&pool, &options())
             .await

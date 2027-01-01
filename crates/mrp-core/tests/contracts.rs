@@ -52,7 +52,7 @@ fn snapshot_preserves_units_reservations_and_existing_job_timing() -> serde_json
             "id": "rev", "bom_id": "kit", "site_location_id": "mill",
             "components": [{
                 "bom_operation_line_id": "line", "component_item_id": "motor",
-                "quantity_per_unit": "1.25", "comp_rate": "6", "scrap_allowance_rate": "0.025"
+                "quantity_per_unit": "1.25", "comp_rate": "6", "component_yield_pct": "97.560976","operation_index":0,"variable_consumption":false
             }]
         }],
         "opening_stock": [{"node": node, "free_qty": "4", "hard_inventory": {"INV-01": "2"}}],

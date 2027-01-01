@@ -1,7 +1,7 @@
 //! Positive lot feasibility and deterministic order splitting under MRP section 4.1.
 //!
 //! Lot limits apply to units started. Needs and supplies are in good units.
-//! Only this module converts between the two with the yield of a source.
+//! Only this module converts between the two with the product of the operation yields.
 //!
 //! For an item with whole units, the units started round up and the good units of each
 //! order round down to a whole number. So a split of such an item begins with the good
@@ -10,8 +10,8 @@
 use rust_decimal::Decimal;
 
 use crate::qty::{
-    ceil_ratio, ceil_to_multiple, checked_add, checked_mul, checked_sub, floor_ratio,
-    floor_to_multiple,
+    ceil_ratio, ceil_to_multiple, checked_add, checked_mul, checked_sub, floor_to_multiple,
+    good_output,
 };
 use crate::{ItemSource, PlanError, error};
 
@@ -91,8 +91,7 @@ fn good_units(start: Decimal, yield_pct: Decimal, whole_units: bool) -> Result<D
     if yield_pct == Decimal::ONE_HUNDRED {
         return Ok(start);
     }
-    let round = if whole_units { floor_ratio } else { ceil_ratio };
-    round(start, yield_pct, Decimal::ONE_HUNDRED)
+    good_output(start, yield_pct, Decimal::ONE_HUNDRED, whole_units)
 }
 
 fn starts_for(good: Decimal, yield_pct: Decimal, whole_units: bool) -> Result<StartQty, PlanError> {
@@ -113,7 +112,7 @@ impl ItemSource {
     ///
     /// Returns an overflow error if the result is out of range.
     pub fn starts_for(&self, good: Decimal) -> Result<StartQty, PlanError> {
-        starts_for(good, self.yield_pct, self.whole_units)
+        starts_for(good, self.item_yield(), self.whole_units)
     }
 
     /// Returns the good units expected from a start quantity, rounded up to six places.
@@ -124,7 +123,7 @@ impl ItemSource {
     ///
     /// Returns an overflow error if the result is out of range.
     pub fn good_units(&self, start: Decimal) -> Result<Decimal, PlanError> {
-        good_units(start, self.yield_pct, self.whole_units)
+        good_units(start, self.item_yield(), self.whole_units)
     }
 }
 
@@ -165,7 +164,7 @@ pub fn validate(source: &ItemSource) -> Result<LotBounds, PlanError> {
         (min, max)
     };
 
-    let whole_good = if source.whole_units && source.yield_pct != Decimal::ONE_HUNDRED {
+    let whole_good = if source.whole_units && source.item_yield() != Decimal::ONE_HUNDRED {
         let most = upper.map(|units| source.good_units(units)).transpose()?;
         if let Some(units) = upper.filter(|_| most.is_some_and(|good| good.is_zero())) {
             return Err(error::no_good_unit(source, units, None));
@@ -179,7 +178,7 @@ pub fn validate(source: &ItemSource) -> Result<LotBounds, PlanError> {
         lower,
         upper,
         multiple,
-        yield_pct: source.yield_pct,
+        yield_pct: source.item_yield(),
         whole_units: source.whole_units,
         whole_good,
         due_days: 1,
@@ -748,7 +747,8 @@ mod tests {
 
     fn yielding(yield_pct: i32, max: Option<Decimal>) -> ItemSource {
         ItemSource {
-            yield_pct: yield_pct.into(),
+            operation_ids: Vec::new(),
+            operation_yields: vec![yield_pct.into()],
             max_order_qty: max,
             ..source(0, None, None)
         }
@@ -812,7 +812,8 @@ mod tests {
     fn whole(yield_pct: Decimal, min: u32, max: Option<u32>, multiple: Option<u32>) -> ItemSource {
         ItemSource {
             whole_units: true,
-            yield_pct,
+            operation_ids: Vec::new(),
+            operation_yields: vec![yield_pct],
             min_order_qty: min.into(),
             max_order_qty: max.map(Decimal::from),
             order_multiple: multiple.map(Decimal::from),
@@ -1009,7 +1010,7 @@ mod tests {
             let need = Decimal::new(need, 6);
             let mut input = source(0, None, None);
             input.min_order_qty = Decimal::new(min, 6);
-            input.yield_pct = Decimal::new(yield_pct, 2);
+            input.operation_yields = vec![Decimal::new(yield_pct, 2)];
             input.max_order_qty = max.map(|n| Decimal::new(n, 6));
             input.order_multiple = multiple.map(|n| Decimal::new(n, 6));
             let Ok(bounds) = validate(&input) else {
@@ -1030,7 +1031,7 @@ mod tests {
             let started: Decimal = lots.iter().map(|lot| lot.start).sum();
             if multiple.is_none() && min == 0 {
                 let tick = Decimal::new(1, 6);
-                prop_assert!((started - tick) * input.yield_pct < need * Decimal::ONE_HUNDRED);
+                prop_assert!((started - tick) * input.item_yield() < need * Decimal::ONE_HUNDRED);
                 prop_assert!(good - need <= tick);
             }
         }

@@ -153,7 +153,14 @@ fn row_31_the_differences_explain_the_cost_of_random_plants() {
         let (mut plant, _) = plant(seed);
         let makes = plant.catalog.sources.iter_mut();
         for source in makes.filter(|s| s.source_type == SourceType::Make) {
-            source.yield_pct = units(80);
+            let steps = source
+                .bom_revision_id
+                .as_ref()
+                .and_then(|id| plant.routes.operations.get(id))
+                .copied()
+                .unwrap_or(1);
+            source.operation_yields = vec![units(100); steps.saturating_sub(1)];
+            source.operation_yields.push(units(80));
         }
         let mut data = start(&plant, 2);
         let result = with_threads(&mut data, 4);
@@ -207,11 +214,11 @@ fn row_31_a_second_source_with_another_yield_and_two_levels() {
     for source in &mut plant.catalog.sources {
         if source.source_type == SourceType::Make {
             source.order_multiple = Some(Decimal::ONE);
-            source.yield_pct = units(95);
+            source.operation_yields = vec![units(95)];
             if source.item_id == b_item.item_id {
                 of_b += 1;
                 source.priority = of_b;
-                source.yield_pct = units(if of_b == 1 { 90 } else { 80 });
+                source.operation_yields = vec![units(if of_b == 1 { 90 } else { 80 })];
             }
         }
     }

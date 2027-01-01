@@ -280,10 +280,9 @@ fn validate_master_data(
         }
         let candidates = routes.get(key).map(Vec::as_slice).unwrap_or_default();
         if policy.phantom {
-            for source in candidates
-                .iter()
-                .filter(|s| s.source_type == SourceType::Make && s.yield_pct < Decimal::ONE_HUNDRED)
-            {
+            for source in candidates.iter().filter(|s| {
+                s.source_type == SourceType::Make && s.item_yield() < Decimal::ONE_HUNDRED
+            }) {
                 let error = error::phantom_yield(key.clone(), source.id.clone());
                 report(key, Some(&source.id), error)?;
             }
@@ -517,11 +516,11 @@ fn validate_source(s: &ItemSource, calendars: &CalendarIndex<'_>) -> Result<(), 
     if s.priority == 0 {
         return Err(error::invalid_snapshot("priority", &s.id));
     }
-    if s.yield_pct <= Decimal::ZERO
-        || s.yield_pct > Decimal::ONE_HUNDRED
-        || (s.source_type != SourceType::Make && s.yield_pct != Decimal::ONE_HUNDRED)
+    if s.item_yield() <= Decimal::ZERO
+        || s.item_yield() > Decimal::ONE_HUNDRED
+        || (s.source_type != SourceType::Make && s.item_yield() != Decimal::ONE_HUNDRED)
     {
-        return Err(error::invalid_snapshot("yield_pct", &s.id));
+        return Err(error::invalid_snapshot("operation_yield_pct", &s.id));
     }
     let valid_estimate = match (s.lead_time_fixed_days, s.lead_time_per_unit_days) {
         (None, None) => true,
@@ -605,14 +604,21 @@ fn validate_components(
             &line.component_item_id,
             line.quantity_per_unit,
             line.comp_rate,
-            line.scrap_allowance_rate,
+            line.component_yield_pct,
         )
     });
     for line in lines {
         for check in [
             positive("quantity_per_unit", line.quantity_per_unit),
             positive("comp_rate", line.comp_rate),
-            nonnegative("scrap_allowance_rate", line.scrap_allowance_rate),
+            if crate::qty::valid_yield(line.component_yield_pct) {
+                Ok(())
+            } else {
+                Err(error::invalid_quantity(
+                    "component_yield_pct",
+                    line.component_yield_pct,
+                ))
+            },
         ] {
             if let Err(error) = check {
                 report(&line.bom_operation_line_id, error)?;

@@ -221,6 +221,9 @@ impl PlantBuilder {
 
     pub fn build(self, opening: Opening) -> Plant {
         let mut catalog = self.catalog.build();
+        for line in catalog.boms.iter_mut().flat_map(|bom| &mut bom.components) {
+            line.operation_index = self.lines[&line.bom_operation_line_id].operation;
+        }
         let mut cutoffs = BTreeMap::new();
         let mut schedule = self.schedule;
         for site in &self.sites {
@@ -453,6 +456,19 @@ impl Plant {
             },
             horizons: horizons.collect(),
             factory: FactoryData {
+                component_yields: self
+                    .catalog
+                    .boms
+                    .iter()
+                    .flat_map(|b| &b.components)
+                    .map(|l| (l.bom_operation_line_id.clone(), l.component_yield_pct))
+                    .collect(),
+                operation_yields: self
+                    .catalog
+                    .sources
+                    .iter()
+                    .map(|s| (s.id.clone(), s.operation_yields.clone()))
+                    .collect(),
                 clock: self.clock.clone(),
                 schedule: self.schedule.clone(),
                 routes: self.routes.clone(),
@@ -572,7 +588,9 @@ impl Plant {
                 },
                 setup_s: Some(step.base_setup_s.into()),
                 run_rate: Some(match step.run_duration {
-                    RunDuration::RatePerHour(rate) => rate,
+                    RunDuration::RatePerHour(rate) | RunDuration::ConvertedRate { rate, .. } => {
+                        rate
+                    }
                     RunDuration::FixedSeconds(_) => units(1_000),
                 }),
             });
@@ -748,6 +766,10 @@ impl Planner for Keeper<'_> {
         self.planner.knows_sale(sale, date)
     }
 
+    fn operation_yield(&self, source: &ExtKey, operation: usize) -> Decimal {
+        self.planner.operation_yield(source, operation)
+    }
+
     fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
         self.planner.part_use(source, path)
     }
@@ -880,7 +902,14 @@ fn check_whole(world: &World, items: &BTreeSet<ExtKey>) {
     for job in world.jobs().values() {
         rows.push(("started units of a job", &job.node, job.start_qty));
         rows.push(("job", &job.node, job.quantity));
-        rows.push(("units in work", &job.node, job.units()));
+        // Operation inputs may be fractional until the final receipt.
+        if job
+            .operations
+            .iter()
+            .all(|op| op.scrapped.fract().is_zero())
+        {
+            rows.push(("units in work", &job.node, job.units()));
+        }
         for line in &job.lines {
             rows.push(("planned part of a job", &line.node, line.planned));
             rows.push(("part of a job", &line.node, line.needed));

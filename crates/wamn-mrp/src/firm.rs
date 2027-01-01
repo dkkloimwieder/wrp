@@ -153,11 +153,11 @@ pub async fn firm_in_transaction(
         "INSERT INTO mrp_firm_planned_order (
              id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
              item_source_id, order_type, intercompany, vendor_id, src_site_location_id,
-             bom_id, bom_revision_id, quantity, start_qty, release_date, receipt_date, available_date,
+             bom_id, bom_revision_id, quantity, start_qty, route_yields, release_date, receipt_date, available_date,
              mrp_start_date, mrp_due_date)
          SELECT uuidv7(), mrp_run_id, id, item_id, site_location_id, demand_pool_id,
                 item_source_id, order_type, intercompany, vendor_id, src_site_location_id,
-                bom_id, bom_revision_id, quantity, start_qty, release_date, receipt_date, available_date,
+                bom_id, bom_revision_id, quantity, start_qty, route_yields, release_date, receipt_date, available_date,
                 coalesce(mrp_start_date,release_date), coalesce(mrp_due_date,available_date)
          FROM mrp_planned_order WHERE id = ANY($1) AND mrp_run_id = $2 ORDER BY id
          ON CONFLICT (origin_planned_order_id) DO NOTHING
@@ -215,29 +215,56 @@ async fn freeze_lines(db: &mut PgConnection, ids: &[Uuid]) -> Result<(), Error> 
     // An empty expansion has no children, no pegs and zero uncovered_qty.
     // A real leaf has a peg in this run or a positive uncovered_qty.
     sqlx::query(
-        "WITH inputs AS (
-             SELECT r.*, o.order_type, f.id AS firm_id FROM mrp_requirement r
+        "WITH RECURSIVE inputs AS (
+             SELECT r.*, o.order_type, f.id AS firm_id,
+                    f.route_yields->r.bom_operation_line_id::text AS settings,
+                    (f.route_yields->>'stock')::numeric AS stock FROM mrp_requirement r
              JOIN mrp_supply s ON s.mrp_run_id = r.mrp_run_id AND s.id = r.enables_supply_id
              JOIN mrp_planned_order o ON o.mrp_run_id = r.mrp_run_id AND o.id = r.demand_planned_order_id
              JOIN mrp_firm_planned_order f ON f.origin_run_id=s.mrp_run_id AND f.origin_planned_order_id=s.planned_order_id
              WHERE f.id=ANY($1)
-         )
-         INSERT INTO mrp_firm_planned_order_line (
-             id, firm_planned_order_id, line_number, line_type, item_id, site_location_id,
-             demand_pool_id, bom_operation_line_id, quantity, need_date)
-         SELECT uuidv7(), r.firm_id, row_number() OVER (PARTITION BY r.firm_id ORDER BY r.id),
+         ), owners AS (
+             SELECT i.firm_id,i.id,coalesce((i.settings->>'operation')::uuid,b.bom_operation_id) AS bom_operation_id,
+                    (i.settings->>'rate')::numeric * (i.settings->>'conversion')::numeric AS numerator,
+                    i.stock * (i.settings->>'pct')::numeric * 0.01 AS denominator,
+                    (i.settings->>'stock')::numeric AS stock
+             FROM inputs i LEFT JOIN bom_operation_line b ON b.id=i.bom_operation_line_id
+             WHERE i.parent_requirement_id IS NULL
+             UNION ALL
+             SELECT i.firm_id,i.id,o.bom_operation_id,
+                    o.numerator * (i.settings->>'rate')::numeric * (i.settings->>'conversion')::numeric,
+                    o.denominator * o.stock * (i.settings->>'pct')::numeric * 0.01,
+                    (i.settings->>'stock')::numeric
+             FROM owners o JOIN inputs i ON i.parent_requirement_id=o.id AND i.firm_id=o.firm_id
+         ), leaves AS (
+         SELECT uuidv7() AS line_id, r.firm_id, row_number() OVER (PARTITION BY r.firm_id ORDER BY r.id),
                 CASE r.order_type
                     WHEN 'work' THEN 'component'
                     WHEN 'transfer' THEN 'transfer_dispatch'
-                END,
+                END AS case_type,
                 r.item_id, r.site_location_id, r.demand_pool_id, r.bom_operation_line_id,
-                r.required_qty, r.need_date
-         FROM inputs r
+                r.required_qty, r.need_date, CASE WHEN r.parent_requirement_id IS NOT NULL THEN owner.bom_operation_id END AS consumer,
+                owner.numerator,owner.denominator
+         FROM inputs r LEFT JOIN owners owner ON owner.id=r.id AND owner.firm_id=r.firm_id
          WHERE NOT EXISTS (SELECT 1 FROM inputs child WHERE child.firm_id = r.firm_id AND child.parent_requirement_id = r.id)
            AND (r.uncovered_qty > 0 OR EXISTS (
                SELECT 1 FROM mrp_pegging p
                WHERE p.mrp_run_id = r.mrp_run_id AND p.requirement_id = r.id
-           ))",
+           ))
+         ), factors AS (
+             SELECT firm_id,jsonb_object_agg(line_id::text,jsonb_build_object(
+                    'numerator',numerator::text,'denominator',denominator::text)) AS ratios
+             FROM leaves WHERE consumer IS NOT NULL AND denominator>0 AND numerator IS NOT NULL
+             GROUP BY firm_id
+         ), saved AS (
+             UPDATE mrp_firm_planned_order f SET route_yields=f.route_yields || factors.ratios
+             FROM factors WHERE f.id=factors.firm_id
+         )
+         INSERT INTO mrp_firm_planned_order_line (
+             id, firm_planned_order_id, line_number, line_type, item_id, site_location_id,
+             demand_pool_id, bom_operation_line_id, quantity, need_date, consuming_operation_id)
+         SELECT line_id,firm_id,row_number,case_type,item_id,site_location_id,demand_pool_id,
+                bom_operation_line_id,required_qty,need_date,consumer FROM leaves",
     )
     .bind(ids)
     .execute(db)

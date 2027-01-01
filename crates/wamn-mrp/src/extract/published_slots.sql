@@ -9,7 +9,7 @@
 ), needed AS (
     SELECT j.*, j.job AS id, s.work_operation_id AS operation,
            s.bom_operation_id AS bom, s.work_center_id,
-           p.remaining, p.target_base - p.before_base AS target, u.conversion_rate,
+           p.remaining, p.target_base AS target, u.conversion_rate,
            (
                SELECT min(e.started_at) FROM production_execution_operation e
                JOIN production_execution h ON h.id=e.production_execution_id

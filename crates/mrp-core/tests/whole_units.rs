@@ -63,7 +63,7 @@ fn equal(units: i32) -> (Decimal, Decimal) {
 fn the_need_of_a_whole_part_rounds_up_after_the_allowance() -> Result<(), PlanError> {
     let mut s = pump(&[("motor", "1", true), ("grease", "1", false)], 4, true);
     for line in &mut s.boms[0].components {
-        line.scrap_allowance_rate = qty("0.02");
+        line.component_yield_pct = qty("98.039216");
     }
     let result = plan(&s)?;
     assert_eq!(needs(&result, "motor"), [5.into()]);
@@ -156,7 +156,7 @@ fn a_part_below_a_phantom_rounds_once() -> Result<(), PlanError> {
 /// Pumps of a source with this yield.
 fn lossy(yield_pct: i32, units: i32) -> PlanningSnapshot {
     let mut s = pump(&[("motor", "1", true)], units, true);
-    s.sources[1].yield_pct = yield_pct.into();
+    s.sources[1].operation_yields = vec![yield_pct.into()];
     s
 }
 
@@ -190,7 +190,7 @@ fn a_fixed_batch_counts_its_whole_good_units() -> Result<(), PlanError> {
     s.policies[0].fixed_order_qty = Some(11.into());
     s.sources[1].max_order_qty = Some(10.into());
     assert!(plan(&s).unwrap_err().is_infeasible_lot());
-    s.sources[1].yield_pct = 100.into();
+    s.sources[1].operation_yields = vec![100.into()];
     assert_eq!(orders(&plan(&s)?, "pump").len(), 4);
     Ok(())
 }
@@ -459,7 +459,7 @@ fn a_transfer_copies_the_whole_units() -> Result<(), PlanError> {
     b.whole(&here);
     b.sale(&here, 10, 9);
     let mut s = b.build();
-    s.sources[1].yield_pct = 80.into();
+    s.sources[1].operation_yields = vec![80.into()];
     let result = plan(&s)?;
     let rows: Vec<_> = result.planned_orders.iter().collect();
     assert_eq!(rows[0].order_type, OrderType::Transfer);

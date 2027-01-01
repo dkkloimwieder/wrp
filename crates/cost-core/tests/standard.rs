@@ -15,7 +15,7 @@ fn row_15(yield_pct: &'static str) -> Result<StandardCosts, CostErrors> {
     let bom = c.bom(&item, &[(&part, "2")]);
     c.operation(&bom, "W", "1", "10");
     let source = c.make(&item, &bom, "10");
-    c.change(&source, move |s| s.yield_pct = dec(yield_pct));
+    c.change(&source, move |s| s.operation_yields = vec![dec(yield_pct)]);
     c.costs()
 }
 
@@ -161,20 +161,20 @@ fn plan_example_matches_the_hand_calculation() -> Result<(), CostErrors> {
     let bom_a = c.bom(&a, &[(&p, "2")]);
     c.operation(&bom_a, "W", "0.5", "20");
     let source_a = c.make(&a, &bom_a, "10");
-    c.change(&source_a, |s| s.yield_pct = dec("95"));
+    c.change(&source_a, |s| s.operation_yields = vec![dec("95")]);
     let bom_1 = c.bom(&b, &[(&a, "1"), (&p, "3")]);
     c.operation(&bom_1, "W", "1", "10");
     let first = c.make(&b, &bom_1, "5");
-    c.change(&first, |s| s.yield_pct = dec("90"));
+    c.change(&first, |s| s.operation_yields = vec![dec("90")]);
     let bom_2 = c.bom(&b, &[(&a, "1"), (&p, "3")]);
     c.operation(&bom_2, "W", "1", "8");
     let second = c.make(&b, &bom_2, "5");
     c.change(&second, |s| {
-        s.yield_pct = dec("80");
+        s.operation_yields = vec![dec("80")];
         s.priority = 2;
     });
     let (mut snapshot, input) = c.finish();
-    snapshot.boms[0].components[0].scrap_allowance_rate = dec("0.02");
+    snapshot.boms[0].components[0].component_yield_pct = dec("98.039216");
     let costs = standard_costs(&snapshot, &input)?;
     let total = |source| costs.by_source[source].cost.total().map(|n| n.round_dp(6));
     assert_eq!(total(&source_a), Some(dec("17.010526")));
@@ -183,7 +183,7 @@ fn plan_example_matches_the_hand_calculation() -> Result<(), CostErrors> {
     assert_eq!(costs.preferred[&node(&b)], first);
 
     let cost = &costs.by_source[&source_a];
-    assert_eq!(cost.parts[0].quantity, dec("2.04"));
+    assert_eq!(cost.parts[0].quantity, dec("2") / dec("0.98039216"));
     assert_eq!(cost.parts[0].net_quantity, dec("2"));
     let operation = &cost.operations[0];
     assert_eq!(operation.setup_s, dec("1800"));
@@ -260,21 +260,21 @@ fn a_phantom_adds_only_its_parts_from_its_make_source() -> Result<(), CostErrors
     for policy in &mut snapshot.policies {
         policy.phantom = policy.item_id == kit.item_id;
     }
-    for (bom, line, allowance) in [(0, "K-10", "0.02"), (1, "I-10", "0.02")] {
+    for (bom, line, pct) in [(0, "K-10", "80"), (1, "I-10", "80")] {
         let line_def = &mut snapshot.boms[bom].components[0];
         line_def.durable_key = line.into();
-        line_def.scrap_allowance_rate = dec(allowance);
+        line_def.component_yield_pct = dec(pct);
     }
     let costs = standard_costs(&snapshot, &input)?;
     let parts = &costs.by_source[&source].parts;
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0].path, ["I-10", "K-10"]);
     assert_eq!(parts[0].component_item_id, bolt.item_id);
-    assert_eq!(parts[0].quantity, dec("2.0808"));
+    assert_eq!(parts[0].quantity, dec("3.125"));
     assert_eq!(parts[0].net_quantity, dec("2"));
     assert_eq!(parts[1].component_item_id, plate.item_id);
-    assert_cost(&costs, &item, ["13.2424", "6", "10"]);
-    assert_cost(&costs, &kit, ["3.06", "0", "0"]);
+    assert_cost(&costs, &item, ["16.375", "6", "10"]);
+    assert_cost(&costs, &kit, ["3.75", "0", "0"]);
     assert_eq!(costs.preferred[&node(&kit)], kit_source);
     Ok(())
 }
@@ -373,5 +373,30 @@ fn the_price_of_a_source_wins_over_the_one_of_the_item() -> Result<(), CostError
         &item,
         [if preferred == second { "18.4" } else { "20" }, "0", "0"],
     );
+    Ok(())
+}
+
+#[test]
+fn two_steps_charge_only_units_that_reach_the_bench() -> Result<(), CostErrors> {
+    let mut catalog = Catalog::default();
+    catalog.rate("press", "10", "0");
+    catalog.rate("bench", "10", "0");
+    let plate = catalog.part("plate", "1");
+    let cover = catalog.part("cover", "1");
+    let gear = catalog.plan.item("gear");
+    let revision = catalog.bom(&gear, &[(&plate, "1"), (&cover, "1")]);
+    catalog.operation(&revision, "press", "0", "10");
+    catalog.operation(&revision, "bench", "0", "10");
+    let source = catalog.make(&gear, &revision, "200");
+    catalog.change(&source, |s| s.operation_yields = vec![dec("95"), dec("90")]);
+    let (mut snapshot, input) = catalog.finish();
+    let line = &mut snapshot.boms[0].components[1];
+    line.operation_index = 1;
+    line.component_yield_pct = dec("95");
+    let costs = standard_costs(&snapshot, &input)?;
+    // Two hundred plates and covers each. Labor costs 390 for 171 good gears.
+    let cost = &costs.by_source[&source].cost;
+    assert_eq!(cost.material.round_dp(6), dec("2.339181"));
+    assert_eq!(cost.labor.round_dp(6), dec("2.280702"));
     Ok(())
 }

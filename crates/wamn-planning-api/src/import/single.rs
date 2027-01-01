@@ -450,7 +450,10 @@ async fn write_error(
         "end_time, duration_s" => "Set exactly one of end_time and duration_s.",
         "start_at, end_at" => "end_at must be after start_at.",
         "efficiency_factor" => "must be positive.",
-        "quantity_per_unit" | "scrap_allowance_rate" => "must be nonnegative.",
+        "component_yield_pct" | "operation_yield_pct" => {
+            "must be above 0 and at most 100 with up to six decimal places."
+        }
+        "quantity_per_unit" => "must be nonnegative.",
         "unit_cost" | "labor_rate" | "overhead_rate" => COST_RANGE,
         _ => "This value is not allowed.",
     };

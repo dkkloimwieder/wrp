@@ -173,7 +173,7 @@ fn row_11_the_planned_loss_is_used_first() {
         plant.opening.stock = vec![(p.clone(), units(400))];
         let makes = plant.catalog.sources.iter_mut();
         for source in makes.filter(|row| row.item_id == a.item_id) {
-            source.yield_pct = units(95);
+            source.operation_yields = vec![units(100), units(95)];
         }
         let events = losing(&[(&a, 1, 0, lost)], &Events::default());
         let run = plant.run(&Options {
@@ -192,27 +192,27 @@ fn row_11_the_planned_loss_is_used_first() {
 
 #[test]
 fn row_11_the_need_of_fewer_units_rounds_once() {
-    let part = |numerator: &str, denominator: i64, allowance: &str| PartUse {
+    let part = |numerator: &str, denominator: i64, survival: &str| PartUse {
         numerator: decimal(numerator),
         denominator: units(denominator),
-        allowance: decimal(allowance),
+        yield_factor: decimal(survival),
     };
     for (part, started, whole, need) in [
-        (part("0.5", 1, "0"), 3, true, "2"),
-        (part("0.5", 1, "0"), 2, true, "1"),
-        (part("0.1", 1, "0"), 95, true, "10"),
-        (part("0.1", 1, "0"), 91, true, "10"),
-        (part("0.1", 1, "0"), 90, true, "9"),
-        (part("0.01", 1, "0"), 101, true, "2"),
-        (part("0.01", 1, "0"), 100, true, "1"),
-        (part("2", 1, "0"), 99, true, "198"),
-        (part("2", 1, "0.02"), 92, true, "188"),
-        (part("2", 1, "0.02"), 92, false, "187.68"),
-        (part("1", 3, "0"), 1, false, "0.333333"),
-        (part("1", 1, "0"), 0, true, "0"),
+        (part("0.5", 1, "1"), 3, true, "2"),
+        (part("0.5", 1, "1"), 2, true, "1"),
+        (part("0.1", 1, "1"), 95, true, "10"),
+        (part("0.1", 1, "1"), 91, true, "10"),
+        (part("0.1", 1, "1"), 90, true, "9"),
+        (part("0.01", 1, "1"), 101, true, "2"),
+        (part("0.01", 1, "1"), 100, true, "1"),
+        (part("2", 1, "1"), 99, true, "198"),
+        (part("1.632", 1, "0.8"), 92, true, "188"),
+        (part("1.632", 1, "0.8"), 92, false, "187.68"),
+        (part("1", 3, "1"), 1, false, "0.333333"),
+        (part("1", 1, "1"), 0, true, "0"),
         // Six decimal places cannot show this need, so it is the smallest quantity.
-        (part("0.0000001", 1, "0"), 1, false, "0.000001"),
-        (part("0.0000001", 1, "0"), 1, true, "1"),
+        (part("0.0000001", 1, "1"), 1, false, "0.000001"),
+        (part("0.0000001", 1, "1"), 1, true, "1"),
     ] {
         let found = part.need(units(started), whole).unwrap();
         assert_eq!(found, decimal(need), "{part:?} for {started}");
@@ -235,7 +235,7 @@ fn row_11_the_need_of_all_units_is_the_planned_one() {
         }
         let sources = plant.catalog.sources.iter_mut();
         for source in sources.filter(|row| row.item_id.0 == "B") {
-            source.yield_pct = units(100);
+            source.operation_yields = vec![units(100)];
         }
         let run = plant.run(&options);
         let prepared = plant.prepare(&options);
@@ -343,7 +343,7 @@ fn row_28_only_bought_parts_have_a_random_use() {
     });
     for bom in &mut plant.catalog.boms {
         for line in &mut bom.components {
-            line.scrap_allowance_rate = decimal("0.2");
+            line.component_yield_pct = decimal("83.333333");
         }
     }
     let more = Events {
@@ -402,4 +402,65 @@ fn row_30_started_units_are_good_or_scrapped() {
     }
     println!("{middle} units lost before the last operation, {empty} jobs without the last one");
     assert!(middle > units(100) && empty > 0);
+}
+
+#[test]
+fn s1_each_operation_loses_its_planned_units() {
+    let (mut plant, [a, p]) = two_operations();
+    plant.opening.sales = vec![sale("1", &a, 171, 6)];
+    plant.opening.stock = vec![(p, units(380))];
+    plant.catalog.sources[0].operation_yields = vec![units(95), units(90)];
+    plant.catalog.boms[0].components[0].operation_index = 1;
+    let run = plant.run(&Options {
+        days: 9,
+        ..Options::default()
+    });
+    let losses: Vec<_> = run.log.scrapped.iter().map(|row| row.2).collect();
+    assert_eq!(losses, [units(10), units(19)]);
+    assert_eq!(run.log.finished[0].3, units(171));
+}
+
+#[test]
+fn m5_keeps_fractional_work_until_output() {
+    let (mut plant, [a, p]) = two_operations();
+    plant.opening.sales = vec![sale("1", &a, 10, 3)];
+    plant.opening.stock = vec![(p, units(12))];
+    let cover = &mut plant.catalog.boms[0].components[0];
+    cover.operation_index = 1;
+    cover.quantity_per_unit = units(1);
+    cover.component_yield_pct = units(95);
+    plant.catalog.sources[0].operation_yields = vec![units(95), units(90)];
+    let run = plant.run(&Options {
+        days: 6,
+        ..Options::default()
+    });
+    let (_, _, job, good) = &run.log.finished[0];
+    assert_eq!(job.units_at(1), decimal("11.4"));
+    assert_eq!(job.lines[0].needed, units(12));
+    let seconds = match &job.operations[1].status {
+        OperationStatus::Done(step) => Some(step.run_s),
+        _ => None,
+    };
+    assert_eq!((seconds, *good), (Some(4104), units(10)));
+}
+
+#[test]
+fn fractional_promise_survives_intermediate_work() {
+    let (mut plant, [a, _]) = two_operations();
+    for row in &mut plant.catalog.policies {
+        row.whole_units = false;
+    }
+    for row in &mut plant.catalog.sources {
+        row.whole_units = false;
+    }
+    plant.opening.sales = vec![sale("1", &a, 10, 3)];
+    plant.catalog.sources[0].operation_yields = vec![units(95), units(100)];
+    let run = plant.run(&Options {
+        days: 6,
+        ..Options::default()
+    });
+    let (_, _, job, good) = &run.log.finished[0];
+    assert_eq!(job.start_qty, decimal("10.526316"));
+    assert_eq!(job.units_at(1), decimal("10.0000002"));
+    assert_eq!(*good, decimal("10.000001"));
 }

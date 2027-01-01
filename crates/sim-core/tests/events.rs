@@ -409,7 +409,7 @@ fn rounding_never_scraps_more_than_the_started_units() {
 
 #[test]
 fn row_42_part_use_equals_an_allowance_of_the_same_size() {
-    let two = number("0.02");
+    let pct = number("80");
     let used = |n, range, need: Decimal, stock_rate: Decimal| {
         let factor = part_use_factor(TRIAL, pump(n), &["7"], range);
         factor.quantity(need, stock_rate).unwrap()
@@ -419,7 +419,7 @@ fn row_42_part_use_equals_an_allowance_of_the_same_size() {
     for stock_rate in ["1", "3", "6", "12", "0.45359237"].map(number) {
         for started in (1..=5000).map(|n| Decimal::new(n * 5, 5)) {
             let planned =
-                component_requirement(started, Decimal::ONE, Decimal::ONE, stock_rate, two)
+                component_requirement(started, number("0.816"), Decimal::ONE, stock_rate, pct)
                     .unwrap();
             let found = used(1, fixed, started, stock_rate);
             assert_eq!(found, planned, "{started} / {stock_rate}");

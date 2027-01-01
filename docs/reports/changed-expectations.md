@@ -173,3 +173,75 @@ Only two lists of simulation settings changed. No expected number changed.
 
 * `crates/wamn-sim/tests/launch.rs` in `stored_settings_have_every_value_that_the_run_uses` now expects `sales_date` to be `promised` on a new run with the defaults.
 * `crates/wamn-sim/tests/store.rs` in `a_finished_run_reads_back_every_value` now expects `sales_date` to be `promised` when an old run has no stored choice.
+
+## Operation and component yields
+
+The percentage of a component that survives is 100 divided by one plus the former allowance as a fraction. A repeating quotient needs six decimal places. The following tests check changed stored numbers or amounts.
+
+| Test | Before | Now | Calculation |
+| --- | --- | --- | --- |
+| `shared_revision_preserves_parent_and_line_units` | 0.10 and 0.05 | 90.909091 and 95.238095 | 100 / 1.10 and 100 / 1.05 |
+| `two_level_bom_with_scheduled_supply_and_reserved_stock` | 0.05 | 95.238095 | 100 / 1.05 |
+| `an_entry_of_an_item_wins_over_its_group` | 0.07 | 93.457944 | 100 / 1.07 |
+| `plan_example_matches_the_hand_calculation` | 2.04 | 2 / 0.98039216 | The unrounded cost basis is about 2.039999993472. At six places it is still 2.04. |
+| `a_phantom_adds_only_its_parts_from_its_make_source` | 2.0808, 13.2424 and 3.06 | 3.125, 16.375 and 3.75 | Use exact yields of 80 twice. The count is 2 / 0.8 / 0.8. Material costs 7 + 3 × 3.125. The kit costs 3 / 0.8. |
+| `row_09_external_and_converted_inputs_agree_through_partial_build` | 110 and 0 | 100 and 90.909091 | Store 10 × 10 before loss. At the copied yield the gross need rounds to 110. |
+| `conversion_keeps_the_exact_ratio_of_each_part` and the changed BOM case | 62 and 1.02, or 62 without a ratio after an edit | 60 and 1 in both | 12 motors per case / 12 pumps gives 1. Store 60 × 1 with yield 98.039216. Round up 60 / 0.98039216 to 62 and 50 / 0.98039216 to 51. |
+| `bom_revisions_require_site_membership` and `work_order_keeps_its_plan_and_optional_lineage` | 9.999999 and overflow at 10 | 99.999999 and a check failure at 101 | The yield bound is 100 and the scale limit is six. |
+| `a_component_line_changes_the_next_requirement` | 4 with 0.5 | 3 with 50 | Both give 6, since 3 / 0.5 = 6. |
+| `a_yield_that_no_plan_can_use_is_refused_with_its_limit` | 50, 10 and 16.666667 | 70.710678, 31.622776 and 40.824829 | For 2, 10 and 6 starts find the smallest percentage p with round(p × p / 100, 6) × starts at least 100. |
+
+The grease examples use 163.2 / 0.8 = 204, so 92 percent still takes 187.68. The schedule balance test uses 0.990001 / 0.9 less 1.100001. Its remainder is one ninth of a millionth. Multiplication by 4 still rounds to zero and multiplication by 5 or 12 rounds to one millionth.
+
+The simulation test `same_stored_rows` uses a pump whose final operation yields 90 percent. Its stored digest changes from `39a102473876771b09958aa6c20ad115` to `abfb0d02cd41dedc06f030992e88f701`. With 5 starts the operation loses 5 × 0.10 = 0.5 units and delivers 4.5. The loss previously had no operation record. It now contributes its share of the parts and work to scrapped value and the daily records. The test checks positive scrapped value and compares all stored rows across worker counts. The planning digest constants are unchanged.
+
+The test `named_stored_rows` uses the same 90 percent pump operation and a one day limit for extra work. The same 0.5 loss per 5 starts changes its digest from `f7dbef60832d003ebd9062c28874c923` to `e305611e8353ac1b686ee45736dc35c5`. Both worker counts must give the same digest.
+
+The ledger examples keep 2.04 parts exactly by using 1.632 / 0.8. The file comparison issues 3 / 0.95238095 = 3.15 parts to six places for the completed motor. The open pump fixture stores 5 before loss instead of 5.1 after loss. Its copied 98.039216 percent gives 5 / 0.98039216 = 5.1 to six places.
+
+The conversion test for a phantom leaf now checks operation 10 instead of 5.
+The pump uses the kit at operation 10. Each of 10 pumps needs 3 kits with 4 bolts each.
+All 120 bolts stay there. Operation 5 is the first step and needs no bolts.
+The assignment for the leaf reports operation 10.
+
+In `a_run_continues_the_open_orders`, the 5 pumps need 4 bolts each.
+All 20 bolts move from step index 0 to index 1 with the kit.
+Closing the first operation used to mark the bolts taken with 6 units already used.
+Only the shells were issued there, so the bolts now have 0 used and 20 still needed.
+
+### Remaining numeric changes since 4e589f4
+
+This comparison covers the old tests and their helpers in all 77 changed files under tests.
+The same field conversion is listed once. The percentages below include values written as scaled integers in Rust.
+
+| Tests or fixtures | Before | Now | Reason |
+| --- | --- | --- | --- |
+| Component allowances throughout the fixtures and readback tests | 0, 0.0175, 0.02, 0.025, 0.03, 0.05, 0.07, 0.1, 0.125, 0.2, 0.25, 0.5, 1 | 100, 98.280098, 98.039216, 97.560976, 97.087379, 95.238095, 93.457944, 90.909091, 88.888889, 83.333333, 80, 66.666667, 50 | Divide 100 by 1 plus the old fraction. In simulation factors, 0 extra becomes a multiplier of 1. |
+| `random_plant.rs` | 0, 2, 10 at scale 2 | 100, 98.039216, 90.909091 | The same conversion for the random choices. |
+| `by_date.rs` fractional digest | 1.37 and 0.025 | 1.1234 and 80 | 1.37 × 1.025 = 1.1234 / 0.8 = 1.40425 exactly. |
+| `events.rs`, `ledger.rs`, simulation `scrap.rs` and MRP grease in `scrap.rs` | 1, 2 or 200 with 0.02 | 0.816, 1.632 or 163.2 with 80 | Divide by 0.8 to get the same 1.02, 2.04 or 204. |
+| `extract_material.rs` converted balance | 1.000001 with 0.1 | 0.990001 with 90 | After consuming 1.100001 the remainder changes from one tenth to one ninth of a millionth. Both cross the rounding boundary at 5. |
+| `schema_production.rs` | SQLSTATE 22003 | 23514 | The bound at 100 uses a check constraint. |
+| `planned_yield.rs`, `actions/catalog.rs` and import | Buy or transfer at 99 or 90 instead of the required 100 | A component at 0 fails the database check. Both new fields reject out of range values with HTTP 422. | Sources have no yield. An operation or component must have positive yield. |
+| `catalog_records.rs` | 10 exceeds numeric(7,6) | 101 exceeds 100 | The lower bound changes from nonnegative to strictly above 0. |
+| `demo_items.rs` and `demo_yield.rs` | 0 or 0.0, 2.50 stored as 0.025, 2 stored as 0.02 | 100 or 100.0, 98.50 stored as 98.5, 98 stored as 98 | The demo takes a survival percentage directly. These are example inputs. The losses are 0, 1.5 and 2 percent. Every component gets the setting, including made parts. |
+| `demo_yield.rs` invalid precision | 2.00001 | 9.0000001 | Five places in percent used to give seven in a fraction. Seven places in the new percentage exceed six. |
+| `demo_yield.rs` refusal and acceptance pairs | 49.999999 and 50, 9.999999 and 10, 16.6 and 16.666667 | 70.710677 and 70.710678, 31.622775 and 31.622776, 40.824828 and 40.824829 | The first value of each pair leaves less than one unit. The second reaches one after rounding the product of two operations as above. |
+| `demo_yield.rs` work receipts | floor(starts × 0.95) | floor(starts × last input percentage × 0.0095) | The last operation keeps 95 percent of its input. For two operations the factor is 95 × 0.0095 = 0.9025. Index −1 reads the last input. The database example requests 300 items at the same 2 sites to keep the run small. |
+
+Source percentages such as 90 now apply to the final operation of the corresponding fixture.
+SQL bind positions moved when that column moved. The percentage itself stays the same.
+
+### Open job progress after the third review
+
+No hand case or older expected result changed. The open order fixtures now supply posted execution quantities and finished flags. The old 5 units open mean 0 completed. The case with 2 open out of 5 posts 3 completed. The bypassed step with 0 open records a bypass. The partial build with 1.25 open still checks 1.25. The cases with 200 and 190 open, 4.75 open, 47.5 and 45 open, and 100 and 90 open now calculate these balances from the original starts and postings.
+
+The W4 validation case in `wamn-sim/tests/open_orders.rs` still sets the expected quantity to 1 on an incompatible motor line. It clears the copied factors so the fixture continues to test the missing ratio case. With copied factors a manual total is authoritative. The random comparison adds 2 to selected totals and checks the resulting balances. M4 now also checks that the converted order retains 72,000 and 68,400 booked seconds.
+
+## Review 1e
+
+M1 through M6 and S1 retain their approved numbers. The generated schedule comparison now requires the exact open balance in base units. For 0.33333333 units at one per hour the ceiling is 1200 seconds. Rounding the units first used to give 1201.
+
+The fourth job in the incompatible order fixture now lacks its motor line. The old fixture changed the total to one and removed the exact ratio. That is a valid manual total even without a ratio. The test still requires five named refusals. Separate cases cover manual totals including zero.
+
+A completed press with no actual loss can deliver 100 against 90 promised. The bench previously recorded ten as scrap. It now records zero, and the ten extra join free stock. Receipt rounding alone never produces scrap.

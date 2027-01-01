@@ -236,6 +236,14 @@ impl<W: PlanWatch> Planner for PolicyPlanner<'_, W> {
         self.input.shows_until(date)
     }
 
+    fn operation_yield(&self, source: &ExtKey, operation: usize) -> rust_decimal::Decimal {
+        self.factory
+            .operation_yields
+            .get(source)
+            .and_then(|steps| steps.get(operation))
+            .copied()
+            .unwrap_or(rust_decimal::Decimal::ONE_HUNDRED)
+    }
     fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
         self.shop.part_use(source, path)
     }

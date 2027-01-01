@@ -113,13 +113,19 @@ fn untouched(plant: &Plant, node: &PoolNodeKey) -> WorkProgress {
     let bom = plant.catalog.boms.iter().find(|bom| bom.id == *revision);
     let route = &plant.schedule.operations[&sched_core::ExtKey(revision.0.clone())];
     let operations = route.iter().map(|step| OperationProgress {
+        operation_yield_pct: units(100),
+        posted_loss: Decimal::ZERO,
         line_number: step.line_number,
         bom_operation_id: Some(ExtKey(step.op_id.0.clone())),
-        open_qty: units(5),
+        completed: Decimal::ZERO,
+        finished: false,
         skipped: false,
         difference: None,
     });
     let parts = bom.unwrap().components.iter().map(|line| PartProgress {
+        stored: None,
+
+        component_yield_pct: units(100),
         item: line.component_item_id.0.clone(),
         node: PoolNodeKey {
             item_id: line.component_item_id.clone(),
@@ -133,11 +139,15 @@ fn untouched(plant: &Plant, node: &PoolNodeKey) -> WorkProgress {
         total_qty: units(5),
     });
     WorkProgress {
+        work: None,
         started: false,
         bom_revision_id: None,
         due_date: None,
         start_qty: units(5),
         from_bom: None,
+        frozen_ids: Vec::new(),
+        frozen: Vec::new(),
+        frozen_parts: BTreeMap::new(),
         operations: operations.collect(),
         parts: parts.collect(),
         stored: BTreeMap::new(),
@@ -229,7 +239,7 @@ fn a_bypassed_operation_has_no_work_and_no_value() {
     for skipped in [0, 1] {
         let mut orders = Orders::new();
         let step = &mut orders.progress[1].operations[skipped];
-        (step.open_qty, step.skipped) = (Decimal::ZERO, true);
+        step.skipped = true;
         let job = orders.pumps();
         assert!(job.operations.iter().all(|row| row.before_s == (0, 0)));
         let run = orders.plant.run(&Options::default());
@@ -257,9 +267,7 @@ fn a_unit_that_is_rounded_up_has_no_finished_work() {
     (row.remaining_qty, row.received_qty) = (units(1), units(3));
     row.start_qty = Some(units(5));
     let open = Decimal::new(125, 2);
-    for step in &mut orders.progress[1].operations {
-        step.open_qty = open;
-    }
+
     let job = orders.pumps();
     assert_eq!(job.start_qty, units(2));
     for row in &job.operations {
@@ -286,7 +294,7 @@ fn a_job_is_started_if_the_order_was_started() {
 fn a_loss_of_all_open_units_leaves_no_setup() {
     let mut orders = Orders::new();
     for step in &mut orders.progress[1].operations {
-        step.open_qty = units(2);
+        step.completed = units(3);
     }
     orders.load();
     let events = losing(&[(&orders.pump, 1, 0, 2)], &Events::default());
@@ -319,7 +327,7 @@ fn an_order_with_only_its_units_starts_the_rest_at_the_first_operation() {
         let mut orders = Orders::new();
         for source in &mut orders.plant.catalog.sources {
             if source.item_id == orders.pump.item_id {
-                source.yield_pct = units(yield_pct);
+                source.operation_yields = vec![units(yield_pct)];
             }
         }
         let row = &mut orders.rows[1];
@@ -353,4 +361,318 @@ fn opening_work_keeps_the_published_slot() {
     assert_eq!(job.operations[0].scheduled_start_at, None);
     assert_eq!(job.operations[1].scheduled_end_at, Some(SchedTime(90000)));
     assert_eq!(job.operations[1].scheduled[&date(1)], 3600);
+}
+
+#[test]
+fn expected_loss_does_not_finish_work() {
+    let mut orders = Orders::new();
+    orders.rows[1].remaining_qty = units(171);
+    orders.rows[1].start_qty = Some(units(200));
+    let progress = &mut orders.progress[1];
+    progress.start_qty = units(200);
+    for part in &mut progress.parts {
+        part.total_qty = units(200);
+        part.open_qty = units(200);
+    }
+    progress.operations[0].operation_yield_pct = units(95);
+    progress.operations[1].operation_yield_pct = units(90);
+    orders.plant.catalog.sources[1].operation_yields = vec![units(95), units(90)];
+    let job = orders.pumps();
+    assert_eq!(job.operations[1].done_qty, Decimal::ZERO);
+}
+
+#[test]
+fn copies_drive_waiting_work_and_posted_loss() {
+    let mut orders = Orders::new();
+    orders.plant.catalog.sources[1].operation_yields = vec![units(80), units(100)];
+    orders.progress[1].operations[0].operation_yield_pct = units(95);
+    let mut job = orders.pumps();
+    job.start_qty = units(100);
+    assert_eq!(job.expected_units(1), units(95));
+    job.start_qty = units(95);
+    job.operations[0].operation_yield_pct = Some(units(90));
+    job.operations[0].posted_loss = units(5);
+    assert_eq!(job.expected_units(1), units(90));
+    job.start_qty = units(200);
+    job.operations[0].posted_loss = Decimal::ZERO;
+    job.operations[0].operation_yield_pct = Some(units(95));
+    assert_eq!(job.expected_units(1) * units(360), units(68400));
+}
+
+#[test]
+fn firm_bench_needs_two_hundred_covers() {
+    let mut orders = Orders::new();
+    let row = &mut orders.rows[1];
+    row.supply_type = mrp_core::SupplyType::FirmPlannedOrder;
+    row.firm_planned_order_type = Some(mrp_core::OrderType::Work);
+    row.remaining_qty = units(171);
+    row.start_qty = Some(units(200));
+    let id = orders.progress[1].parts[1]
+        .bom_operation_line_id
+        .clone()
+        .unwrap();
+    orders.plant.routes.lines.get_mut(&id).unwrap().operation = 1;
+    let line = orders
+        .plant
+        .catalog
+        .boms
+        .iter_mut()
+        .flat_map(|b| &mut b.components)
+        .find(|l| l.bom_operation_line_id == id)
+        .unwrap();
+    line.component_yield_pct = units(80);
+    orders.progress[1] = WorkProgress {
+        frozen: vec![units(95), units(90)],
+        frozen_parts: BTreeMap::from([(id, units(95))]),
+        ..Default::default()
+    };
+    assert_eq!(orders.pumps().lines[1].needed, units(200));
+}
+
+#[test]
+fn open_bench_uses_the_units_expected_at_the_bench() {
+    let mut orders = Orders::new();
+    orders.rows[1].remaining_qty = units(171);
+    orders.rows[1].start_qty = Some(units(200));
+    let order = &mut orders.progress[1];
+    order.start_qty = units(200);
+    for line in &mut order.parts {
+        line.open_qty = units(200);
+        line.total_qty = units(200);
+    }
+    let line = &mut order.parts[1];
+    line.component_yield_pct = units(95);
+    line.operation = 1;
+    orders
+        .plant
+        .routes
+        .lines
+        .get_mut(line.bom_operation_line_id.as_ref().unwrap())
+        .unwrap()
+        .operation = 1;
+    order.operations[0].operation_yield_pct = units(95);
+    order.operations[1].operation_yield_pct = units(90);
+    assert_eq!(orders.pumps().lines[1].planned, units(200));
+}
+
+#[test]
+fn factory_finishes_with_copied_loss_and_credits_posted_scrap() {
+    for (pct, posted, good) in [(95, 0, 95), (90, 5, 90)] {
+        let mut orders = Orders::new();
+        orders.plant.catalog.sources[1].operation_yields = vec![units(80), units(100)];
+
+        let starts = units(100 - posted);
+        let good = units(good);
+        orders.rows[1].start_qty = Some(starts);
+        orders.rows[1].remaining_qty = good;
+        let progress = &mut orders.progress[1];
+        progress.start_qty = units(100);
+        progress.started = posted > 0;
+        progress.operations[0].operation_yield_pct = units(pct);
+        progress.operations[0].posted_loss = units(posted);
+        for part in &mut progress.parts {
+            part.total_qty = units(100);
+            part.open_qty = units(100);
+            orders
+                .plant
+                .opening
+                .stock
+                .push((part.node.clone(), units(100)));
+        }
+        orders.pumps();
+        let run = orders.plant.run(&Options {
+            days: 12,
+            ..Options::default()
+        });
+        let (_, _, job, output) = run
+            .log
+            .finished
+            .iter()
+            .find(|(_, _, job, _)| *job.node == orders.pump)
+            .unwrap();
+        assert_eq!((job.units_at(1), *output), (good, good));
+        assert_eq!(job.scrapped(), units(5));
+    }
+}
+
+#[test]
+fn partial_output_scales_posted_scrap() {
+    let mut orders = Orders::new();
+    for row in &mut orders.plant.catalog.policies {
+        row.whole_units = false;
+    }
+    for row in &mut orders.plant.catalog.sources {
+        row.whole_units = false;
+    }
+    let row = &mut orders.rows[1];
+    row.remaining_qty = units(45);
+    row.received_qty = units(45);
+    row.start_qty = Some(units(95));
+    let progress = &mut orders.progress[1];
+    progress.started = true;
+    progress.start_qty = units(100);
+    for part in &mut progress.parts {
+        part.total_qty = units(100);
+        part.open_qty = units(100);
+    }
+    progress.operations[0].posted_loss = units(5);
+    progress.operations[0].operation_yield_pct = units(90);
+    let job = orders.pumps();
+    assert_eq!(job.expected_units(1), units(45));
+    assert_eq!(job.operations[1].done_qty, Decimal::ZERO);
+}
+
+#[test]
+fn issued_job_keeps_rounded_product() {
+    let mut orders = Orders::new();
+    orders.rows[1].remaining_qty = units(30);
+    orders.rows[1].start_qty = Some(units(100));
+    let progress = &mut orders.progress[1];
+    progress.started = true;
+    progress.start_qty = units(100);
+    for part in &mut progress.parts {
+        part.total_qty = units(100);
+        part.open_qty = Decimal::ZERO;
+        part.used_qty = units(100);
+    }
+    progress.operations[0].operation_yield_pct = units(90);
+    progress.operations[1].operation_yield_pct = Decimal::new(33333333, 6);
+    orders.pumps();
+    let run = orders.plant.run(&Options {
+        days: 12,
+        ..Options::default()
+    });
+    assert_eq!(
+        run.log
+            .finished
+            .iter()
+            .find(|r| *r.2.node == orders.pump)
+            .unwrap()
+            .3,
+        units(30)
+    );
+}
+
+#[test]
+fn one_built() {
+    let mut orders = Orders::new();
+    for row in &mut orders.plant.catalog.policies {
+        row.whole_units = false;
+    }
+    for row in &mut orders.plant.catalog.sources {
+        row.whole_units = false;
+    }
+    let row = &mut orders.rows[1];
+    row.remaining_qty = units(89);
+    row.received_qty = units(1);
+    row.start_qty = Some(units(100));
+    let progress = &mut orders.progress[1];
+    progress.started = true;
+    progress.start_qty = units(100);
+    for part in &mut progress.parts {
+        part.total_qty = units(100);
+        part.open_qty = units(100);
+    }
+    progress.operations[0].posted_loss = units(0);
+    progress.operations[0].operation_yield_pct = units(90);
+    let job = orders.pumps();
+    assert_eq!(job.expected_units(1), units(89));
+    assert_eq!(job.operations[1].done_qty, Decimal::ZERO);
+}
+
+#[test]
+fn bench_loss() {
+    let mut orders = Orders::new();
+    for row in &mut orders.plant.catalog.policies {
+        row.whole_units = false;
+    }
+    for row in &mut orders.plant.catalog.sources {
+        row.whole_units = false;
+    }
+    let row = &mut orders.rows[1];
+    row.remaining_qty = units(85);
+    row.received_qty = units(0);
+    row.start_qty = Some(units(95));
+    let progress = &mut orders.progress[1];
+    progress.started = true;
+    progress.start_qty = units(100);
+    for part in &mut progress.parts {
+        part.total_qty = units(100);
+        part.open_qty = units(100);
+    }
+    progress.operations[1].posted_loss = units(5);
+    progress.operations[0].operation_yield_pct = units(90);
+    let job = orders.pumps();
+    assert_eq!(job.expected_units(1), units(85));
+    assert_eq!(job.operations[1].done_qty, Decimal::ZERO);
+}
+
+#[test]
+fn complete_press() {
+    let mut orders = Orders::new();
+    for row in &mut orders.plant.catalog.policies {
+        row.whole_units = false;
+    }
+    for row in &mut orders.plant.catalog.sources {
+        row.whole_units = false;
+    }
+    let row = &mut orders.rows[1];
+    row.remaining_qty = units(90);
+    row.received_qty = units(0);
+    row.start_qty = Some(units(100));
+    let progress = &mut orders.progress[1];
+    progress.started = true;
+    progress.start_qty = units(100);
+    for part in &mut progress.parts {
+        part.total_qty = units(100);
+        part.open_qty = units(100);
+    }
+    progress.operations[0].posted_loss = units(0);
+    progress.operations[0].operation_yield_pct = units(90);
+    progress.operations[0].finished = true;
+    let mut job = orders.pumps();
+    // A new factory order has no postings from before the trial.
+    for op in &mut job.operations {
+        op.opening = None;
+    }
+    job.operations.push(job.operations[1].clone());
+    job.operations[0].scrapped = units(10);
+    job.operations[1].operation_yield_pct = Some(Decimal::new(66_666667, 6));
+    assert_eq!(job.expected_units(0), units(100));
+    assert_eq!(job.expected_units(1), units(90));
+    assert_eq!((job.expected_units(2) * units(360)).ceil(), units(21600));
+}
+
+#[test]
+fn exact_bench_delivers_surplus() {
+    let mut orders = Orders::new();
+    orders.plant.opening.sales = vec![sale("1", &orders.pump, 90, 9)];
+    orders.rows[1].remaining_qty = units(90);
+    orders.rows[1].start_qty = Some(units(100));
+    let progress = &mut orders.progress[1];
+    progress.start_qty = units(100);
+    progress.operations[0].finished = true;
+    progress.operations[0].operation_yield_pct = units(90);
+    for line in &mut progress.parts {
+        line.open_qty = Decimal::ZERO;
+        line.total_qty = units(100);
+        line.used_qty = units(100);
+    }
+    orders.pumps();
+    let result = orders.plant.run(&Options {
+        days: 12,
+        ..Options::default()
+    });
+    let (_, _, job, good) = result
+        .log
+        .finished
+        .iter()
+        .find(|r| *r.2.node == orders.pump)
+        .unwrap();
+    assert_eq!(
+        (job.operations[1].scrapped, *good),
+        (Decimal::ZERO, units(100))
+    );
+    // Ninety went to the sale. The ten extra are free.
+    assert_eq!(result.world.stock().balance(&orders.pump).free(), units(10));
 }

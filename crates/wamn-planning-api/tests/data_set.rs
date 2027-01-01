@@ -83,6 +83,7 @@ async fn document(pool: &PgPool) -> TestResult<Value> {
                 LEFT JOIN bom_revision r ON r.id = w.bom_revision_id),
             'work_order_operation', (SELECT json_agg(json_build_object('work_order', w.number,
                     'line_number', o.line_number, 'status', s.code, 'quantity', o.quantity,
+                    'operation_yield_pct', o.operation_yield_pct,
                     'work_center', json_build_object('site_location', l.number, 'number', c.number),
                     'bom_operation', b.number, 'planned_start_at', o.planned_start_at)
                     ORDER BY o.id)
@@ -97,7 +98,7 @@ async fn document(pool: &PgPool) -> TestResult<Value> {
                     'expected_quantity', p.expected_quantity,
                     'consumed_quantity', p.consumed_quantity,
                     'quantity_per_unit', p.quantity_per_unit,
-                    'scrap_allowance_rate', p.scrap_allowance_rate,
+                    'component_yield_pct', p.component_yield_pct, 'variable_consumption', p.variable_consumption,
                     'bom_operation_line', b.number) ORDER BY p.id)
                 FROM work_order_operation_line p
                 JOIN work_order_operation o ON o.id = p.work_order_operation_id
@@ -965,7 +966,7 @@ async fn a_work_order_of_a_file_starts_with_the_units_that_are_left(pool: PgPool
     // One motor is built, and its parts are used.
     sqlx::raw_sql(
         "UPDATE work_order SET number = 'W-1', built_quantity = 1, planned_end_at = NULL;
-         UPDATE work_order_operation_line l SET consumed_quantity = l.expected_quantity / w.quantity
+         UPDATE work_order_operation_line l SET consumed_quantity = l.expected_quantity * 100 / (l.component_yield_pct * w.quantity)
              FROM work_order_operation o JOIN work_order w ON w.id = o.work_order_id
              WHERE o.id = l.work_order_operation_id;",
     )

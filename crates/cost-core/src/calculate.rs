@@ -325,12 +325,12 @@ impl<'a> Check<'a> {
         unrated: &mut BTreeMap<&'a ExtKey, (OperationRef, SiteRef)>,
     ) {
         let phantom = self.routes.is_phantom(item);
-        let percent = source.yield_pct;
+        let percent = source.item_yield();
         if percent <= Decimal::ZERO || percent > Decimal::ONE_HUNDRED {
-            let reason = "needs yield_pct above 0 and at most 100";
+            let reason = "needs operation_yield_pct above 0 and at most 100";
             self.add_source(CostFaultCode::InvalidSource, source, reason);
         } else if phantom && percent != Decimal::ONE_HUNDRED {
-            let reason = "belongs to a phantom and needs yield_pct 100";
+            let reason = "belongs to a phantom and needs operation_yield_pct 100";
             self.add_source(CostFaultCode::InvalidSource, source, reason);
         }
         if positive(source.parent_stock_rate).is_none() {
@@ -346,7 +346,7 @@ impl<'a> Check<'a> {
             let child = node(&line.component_item_id, &source.site_location_id);
             if line.quantity_per_unit <= Decimal::ZERO
                 || line.comp_rate <= Decimal::ZERO
-                || line.scrap_allowance_rate < Decimal::ZERO
+                || !mrp_core::qty::valid_yield(line.component_yield_pct)
             {
                 self.component(item, line);
             }
@@ -523,7 +523,7 @@ impl Calculation<'_> {
                 } else {
                     self.operations(source)?
                 };
-                let cost = good_unit(&parts, &operations, source.yield_pct)?;
+                let cost = good_unit(&parts, &operations, source.item_yield())?;
                 (cost, parts, operations)
             }
         };
@@ -547,17 +547,18 @@ impl Calculation<'_> {
         let revision = self.routes.revision(source).ok_or(Stop::Missing)?;
         let stock_rate = source.parent_stock_rate.ok_or(Stop::Missing)?;
         for line in &revision.components {
-            let extend = |basis, allowance| {
+            let extend = |basis, component_yield_pct| {
                 component_basis(
                     basis,
                     line.quantity_per_unit,
                     line.comp_rate,
                     stock_rate,
-                    allowance,
+                    component_yield_pct,
                 )
             };
-            let gross = extend(gross, line.scrap_allowance_rate)?;
-            let net = extend(net, Decimal::ZERO)?;
+            let pct = source.input_pct(line.operation_index);
+            let gross = extend(gross.at_step(pct)?, line.component_yield_pct)?;
+            let net = extend(net.at_step(pct)?, Decimal::ONE_HUNDRED)?;
             let child = node(&line.component_item_id, &source.site_location_id);
             path.push(line.durable_key.clone());
             if self.routes.is_phantom(&child) {
@@ -583,13 +584,15 @@ impl Calculation<'_> {
         let operations = self.input.operations.get(&revision.id);
         let operations = operations.filter(|o| !o.is_empty()).ok_or(Stop::Missing)?;
         let lot = positive(self.input.standard_lots.get(&source.id).copied());
-        let costed = |operation: &RawOperation| {
+        let costed = |(index, operation): (usize, &RawOperation)| {
+            let input_rate = source.input_pct(index) / Decimal::ONE_HUNDRED;
             let setup_s = nonnegative(operation.setup_s)?;
             if setup_s > Decimal::ZERO {
                 lot?;
             }
             let rate = self.input.rates.get(&operation.work_center_id)?;
             Some(OperationCost {
+                input_rate,
                 bom_operation_id: operation.id.clone(),
                 work_center_id: operation.work_center_id.clone(),
                 setup_s,
@@ -601,6 +604,7 @@ impl Calculation<'_> {
         };
         operations
             .iter()
+            .enumerate()
             .map(|operation| costed(operation).ok_or(Stop::Missing))
             .collect()
     }
@@ -649,7 +653,10 @@ fn hourly(operations: &[OperationCost], rate: fn(&OperationCost) -> Decimal) -> 
     for operation in operations {
         let rate = rate(operation);
         setup = setup.checked_add(operation.setup_s.checked_mul(rate)?)?;
-        run = run.checked_add(rate.checked_div(operation.run_rate)?)?;
+        run = run.checked_add(
+            rate.checked_mul(operation.input_rate)?
+                .checked_div(operation.run_rate)?,
+        )?;
         lot = operation.standard_lot_qty;
     }
     // Without a lot there is no setup, because the checks require one.

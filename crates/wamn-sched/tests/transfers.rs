@@ -240,7 +240,7 @@ impl Shop {
         }
         let assembly = dest.item("assembly").await?;
         let bom = dest.bom("assembly-route", assembly).await?;
-        dest.component(bom, 1, part, 1, 0).await?;
+        dest.component(bom, 1, part, 1, 100).await?;
         dest.make(assembly, bom, 1).await?;
         takes(pool, bom.operation, 1).await?;
         let sale = dest.sales_order("sale").await?;

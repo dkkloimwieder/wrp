@@ -34,6 +34,7 @@ pub(super) struct Step {
     pub(super) setup_s: Decimal,
     /// Started units of one hour.
     pub(super) run_rate: Decimal,
+    pub(super) input_rate: Decimal,
 }
 
 /// An item at a site with the rules for its orders.
@@ -152,6 +153,7 @@ impl Factory {
                         center: *center,
                         setup_s: row.setup_s,
                         run_rate: row.run_rate,
+                        input_rate: row.input_rate,
                     }
                 }));
             }

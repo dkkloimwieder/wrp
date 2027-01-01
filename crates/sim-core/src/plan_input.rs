@@ -373,7 +373,12 @@ impl<'a> PlanInput<'a> {
                     .as_ref()
                     .and_then(|rows| rows.get(index))
                     .map_or(&empty, |b| &b.days);
-                let open_s = open_s(operation, step, operation.open_units(job.units()), now)?;
+                let open_s = open_s(
+                    operation,
+                    step,
+                    operation.open_units(job.expected_units(index)),
+                    now,
+                )?;
                 let (open_s, days) = match self.work_dates {
                     ReleasedWorkDates::Planned => (open_s, Cow::Borrowed(booked)),
                     ReleasedWorkDates::Schedule => {
@@ -669,7 +674,15 @@ impl<'a> PlanInput<'a> {
             self.processing_days(&job.node),
         )?;
         row.mrp_dates = job.mrp_dates;
-        row.start_qty = Some(job.units()).filter(|units| *units != job.quantity);
+        // A fractional intermediate loss changes work time, not the whole starts of a job.
+        let starts = if !job.units().fract().is_zero()
+            && self.factory.whole_items.contains(&job.node.item_id)
+        {
+            job.start_qty
+        } else {
+            job.units()
+        };
+        row.start_qty = Some(starts).filter(|units| *units != job.quantity);
         row.started = job.started_before || job.lines.iter().any(has_units);
         row.wanted_date = job.wanted_date;
         row.start_date = Some(job.release_date);
@@ -868,7 +881,12 @@ fn existing_order(
 ) -> Result<ExistingOrder, SimError> {
     let mut operations = Vec::new();
     for (index, (operation, step)) in job.operations.iter().zip(route).enumerate() {
-        let remaining_s = open_s(operation, step, operation.open_units(job.units()), now)?;
+        let remaining_s = open_s(
+            operation,
+            step,
+            operation.open_units(job.expected_units(index)),
+            now,
+        )?;
         if remaining_s > 0 {
             if let Some(op) = job.booked.as_ref().and_then(|booked| booked.get(index)) {
                 days.push(op.days.clone());

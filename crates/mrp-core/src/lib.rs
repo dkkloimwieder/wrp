@@ -24,6 +24,7 @@ mod ids;
 pub mod lot_sizing;
 mod net;
 pub use net::shared;
+pub mod open_job;
 mod pages;
 pub mod pooling;
 mod propagate;

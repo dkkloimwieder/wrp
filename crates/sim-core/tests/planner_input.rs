@@ -292,7 +292,7 @@ fn part_use_follows_the_units_and_phantoms_without_the_allowance() {
         policy.phantom = true;
     }
     for bom in &mut plant.catalog.boms {
-        bom.components[0].scrap_allowance_rate = decimal("0.1");
+        bom.components[0].component_yield_pct = decimal("90.909091");
         // The parts are counted in packs of four.
         bom.components[0].comp_rate = units(4);
     }
@@ -1126,5 +1126,63 @@ fn booked_station_hours() {
     assert_eq!(
         booked(&run, 1),
         BTreeMap::from([(("press".into(), date(1)), 4 * HOUR)])
+    );
+}
+
+#[test]
+fn m4_running_press_keeps_the_bench_at_nineteen_hours() {
+    let mut b = PlantBuilder::new(60);
+    let a = b.item("A");
+    for name in ["M1", "M2"] {
+        b.station(name, &a.site_location_id, ALL_DAY, &[]);
+    }
+    b.make(
+        &a,
+        1,
+        vec![step(10, "M1", 0, 72000), step(20, "M2", 0, 68400)],
+        &[],
+    );
+    let mut plant = b.build(Opening {
+        sales: vec![sale("1", &a, 171, 2)],
+        ..Opening::default()
+    });
+    plant.catalog.sources[0].operation_yields = vec![units(95), units(90)];
+    with_capacity(&mut plant, &[("M1", 0, 10), ("M2", 0, 10)]);
+    let events = random(&Events {
+        run_time_pct: Some(times("3")),
+        ..Events::default()
+    });
+    let run = plant.run(&Options {
+        days: 4,
+        events: Some(&events),
+        ..Options::default()
+    });
+    let plan = run
+        .plans
+        .iter()
+        .find(|p| {
+            p.sched_input()
+                .orders
+                .iter()
+                .any(|o| o.operations.len() == 1)
+        })
+        .unwrap();
+    let order = plan
+        .sched_input()
+        .orders
+        .iter()
+        .find(|o| o.operations.len() == 1)
+        .unwrap();
+    assert_eq!(order.operations[0].remaining_qty, units(190));
+    let cap = plan.input.capacity.as_ref().unwrap();
+    assert!(
+        cap.existing_orders
+            .iter()
+            .flat_map(|o| &o.operations)
+            .any(|op| op.remaining_s == 68400)
+            || cap
+                .stored_operations
+                .iter()
+                .any(|op| op.days.values().sum::<i64>() == 68400)
     );
 }

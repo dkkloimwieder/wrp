@@ -38,6 +38,7 @@ pub(super) async fn load(
     options: &ExtractOptions,
     timezone: &str,
     snapshot_date: NaiveDate,
+    progress: &crate::progress::Progress,
     mut work: Option<&mut PublishedWork>,
 ) -> Result<Schedule, Error> {
     let mut schedule = Schedule::new();
@@ -53,6 +54,7 @@ pub(super) async fn load(
     .await?
     .flatten();
     let Some(run) = run else { return Ok(schedule) };
+    let (ids, inputs, open, bad) = progress.columns();
     let rows = sqlx::query_as::<
         _,
         (
@@ -68,7 +70,7 @@ pub(super) async fn load(
         ),
     >(concat!(
         include_str!("capacity_steps.sql"),
-        include_str!("operation_progress.sql"),
+        ", progress AS (SELECT * FROM unnest($5::uuid[],$6::numeric[],$7::numeric[],$8::bool[]) AS p(work_operation_id,target_base,remaining,bad_unit))",
         include_str!("published_slots.sql"),
         include_str!("capacity_stations.sql"),
         include_str!("shift_dates.sql"),
@@ -81,7 +83,7 @@ pub(super) async fn load(
     .bind(timezone)
     .bind(options.snapshot_at)
     .bind(run)
-    .bind(snapshot_date)
+    .bind(snapshot_date).bind(ids).bind(inputs).bind(open).bind(bad)
     .fetch_all(db)
     .await?;
     for (id, operation, start, finish, day, seconds, line, from, to) in rows {

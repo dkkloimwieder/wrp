@@ -80,16 +80,16 @@ BEGIN
            (SELECT id FROM bom_revision_status WHERE code = 'active')
     FROM (VALUES (pump_rev, pump_bom), (rotor_rev, rotor_bom)) revs(rev, bill)
     JOIN bom b ON b.id = bill;
-    INSERT INTO bom_operation (id, bom_revision_id, line_number, number, work_center_id, type_id, status_id)
-    SELECT op, r.id, 10, r.number || '-10', w.id,
+    INSERT INTO bom_operation (id, bom_revision_id, line_number, number, operation_yield_pct, work_center_id, type_id, status_id)
+    SELECT op, r.id, 10, r.number || '-10', 100, w.id,
            (SELECT id FROM bom_operation_type WHERE code = 'standard'),
            (SELECT id FROM bom_operation_status WHERE code = 'active')
     FROM (VALUES (assembly, pump_rev, 'ASSY'), (machining, rotor_rev, 'MACH')) ops(op, rev, center)
     JOIN bom_revision r ON r.id = rev
     JOIN work_center w ON w.site_location_id = plant AND w.number = center;
     INSERT INTO bom_operation_line (bom_operation_id, line_number, number, item_id,
-                                   quantity_per_unit, uom_id, type_id, status_id, requirement_id)
-    SELECT o.id, seq, o.number || '-' || seq, part, qty, each_unit,
+                                   quantity_per_unit, component_yield_pct, variable_consumption, uom_id, type_id, status_id, requirement_id)
+    SELECT o.id, seq, o.number || '-' || seq, part, qty, 100, false, each_unit,
            (SELECT id FROM bom_operation_line_type WHERE code = 'input'),
            (SELECT id FROM bom_operation_line_status WHERE code = 'active'),
            (SELECT id FROM operation_requirement WHERE code = 'material')

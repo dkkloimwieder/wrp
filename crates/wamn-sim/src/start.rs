@@ -597,6 +597,17 @@ async fn read(
         };
         let made_items = item_settings::made_items(&costed, &standard)?;
         let factory = Arc::new(FactoryData {
+            component_yields: costed
+                .boms
+                .iter()
+                .flat_map(|b| &b.components)
+                .map(|l| (l.bom_operation_line_id.clone(), l.component_yield_pct))
+                .collect(),
+            operation_yields: costed
+                .sources
+                .iter()
+                .map(|s| (s.id.clone(), s.operation_yields.clone()))
+                .collect(),
             clock,
             schedule,
             routes,

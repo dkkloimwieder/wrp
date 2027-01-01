@@ -131,12 +131,12 @@ fn stock_groups_follow_the_preferred_source() {
     let [a, b, e, f] = ["A", "B", "E", "F"].map(|name| c.plan.item(name));
     let route = [("W", "0", "1")];
     // A is sold and also used in B. F is used only by the second source of B.
-    c.made(&a, &[(&p, "10", "0")], &route, "1", "100", 1);
-    c.made(&f, &[(&p, "100", "0")], &route, "1", "100", 1);
-    c.made(&b, &[(&a, "100", "0")], &route, "1", "100", 1);
-    c.made(&b, &[(&f, "1", "0")], &route, "1", "100", 2);
+    c.made(&a, &[(&p, "10", "100")], &route, "1", "100", 1);
+    c.made(&f, &[(&p, "100", "100")], &route, "1", "100", 1);
+    c.made(&b, &[(&a, "100", "100")], &route, "1", "100", 1);
+    c.made(&b, &[(&f, "1", "100")], &route, "1", "100", 2);
     // E can be made, but it is normally bought.
-    c.made(&e, &[(&p, "1", "0")], &route, "1", "100", 2);
+    c.made(&e, &[(&p, "1", "100")], &route, "1", "100", 2);
     c.plan.buy(&e, 1);
     c.price(&e, "10000");
     let site = c.site.clone();
@@ -187,7 +187,7 @@ impl TwoOrders {
         let p = c.bought("P", "4");
         let a = c.plan.item("A");
         // 1 P for 4, half a setup for 40 and an hour of run for 80 make 124.
-        let source = c.made(&a, &[(&p, "1", "0")], &[("W", "1", "1")], "2", "100", 1);
+        let source = c.made(&a, &[(&p, "1", "100")], &[("W", "1", "1")], "2", "100", 1);
         let (basis, clock) = c.basis(0, 6);
         Self {
             basis,
@@ -299,7 +299,7 @@ fn hours_and_load_stop_at_both_ends() {
     let p = c.bought("P", "4");
     let a = c.plan.item("A");
     let route = [("Cut", "1", "1"), ("Weld", "1", "1")];
-    let source = c.made(&a, &[(&p, "1", "0")], &route, "1", "100", 1);
+    let source = c.made(&a, &[(&p, "1", "100")], &route, "1", "100", 1);
     // Days 1 and 2 count.
     let (basis, clock) = c.basis(1, 2);
     let stations = ["Cut", "Cut 2", "Weld", "Idle"];

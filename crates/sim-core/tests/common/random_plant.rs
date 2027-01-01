@@ -197,7 +197,16 @@ pub fn whole_plant(seed: u64) -> (Plant, Options<'static>) {
     }
     for source in &mut plant.catalog.sources {
         if source.source_type == SourceType::Make {
-            source.yield_pct = units([100, 99, 95, 80][c.below(4) as usize]);
+            let steps = source
+                .bom_revision_id
+                .as_ref()
+                .and_then(|id| plant.routes.operations.get(id))
+                .copied()
+                .unwrap_or(1);
+            source.operation_yields = vec![units(100); steps.saturating_sub(1)];
+            source
+                .operation_yields
+                .push(units([100, 99, 95, 80][c.below(4) as usize]));
         }
         source.max_order_qty = [None, Some(5), Some(20)][c.below(3) as usize].map(units);
         source.order_multiple = c.one_in(2).then(|| units(3));
@@ -208,7 +217,10 @@ pub fn whole_plant(seed: u64) -> (Plant, Options<'static>) {
         .iter_mut()
         .flat_map(|bom| &mut bom.components)
     {
-        line.scrap_allowance_rate = Decimal::new([0, 2, 10][c.below(3) as usize], 2);
+        line.component_yield_pct = Decimal::new(
+            [100_000_000, 98_039_216, 90_909_091][c.below(3) as usize],
+            6,
+        );
     }
     for sale in &mut plant.opening.sales {
         sale.quantity = units(1);
@@ -255,7 +267,9 @@ pub fn with_capacity(plant: &mut Plant) {
             };
             // A fixed time counts as setup, and then the units take almost no time.
             let (fixed_s, run_rate) = match step.run_duration {
-                RunDuration::RatePerHour(rate) => (0, rate),
+                RunDuration::RatePerHour(rate) | RunDuration::ConvertedRate { rate, .. } => {
+                    (0, rate)
+                }
                 RunDuration::FixedSeconds(seconds) => (seconds, units(1_000_000_000)),
             };
             CapacityOperation {

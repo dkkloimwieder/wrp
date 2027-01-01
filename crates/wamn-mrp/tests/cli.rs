@@ -157,8 +157,8 @@ async fn convert_reports_the_frozen_phantom_leaf_and_fallback_operation(
         },
     )
     .await?;
-    f.component(pump_bom, 1, kit, 1, 0).await?;
-    let leaf = f.component(kit_bom, 1, bolt, 1, 0).await?;
+    f.component(pump_bom, 1, kit, 1, 100).await?;
+    let leaf = f.component(kit_bom, 1, bolt, 1, 100).await?;
     f.make(pump, pump_bom, 1).await?;
     f.make(kit, kit_bom, 1).await?;
     f.buy(bolt, 1).await?;

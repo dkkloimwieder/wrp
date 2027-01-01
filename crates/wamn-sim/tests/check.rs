@@ -873,7 +873,8 @@ async fn a_change_that_breaks_whole_units_fails_its_policy_and_names_the_items(
     // One started pump with a yield of 99 percent gives no good one.
     sqlx::raw_sql(
         "UPDATE unit_of_measure_type SET whole_units = true;
-         UPDATE item_source s SET max_order_qty = 1, yield_pct = 100 FROM item i
+         UPDATE bom_operation SET operation_yield_pct = 100;
+         UPDATE item_source s SET max_order_qty = 1 FROM item i
              WHERE i.id = s.item_id AND i.number = 'test-pump';",
     )
     .execute(&pool)

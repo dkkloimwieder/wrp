@@ -78,19 +78,19 @@ impl Fixture {
         })
     }
 
-    /// Adds a material input with its per-unit quantity and fractional scrap allowance.
+    /// Adds a material input with its quantity and component yield.
     pub async fn component(
         &self,
         bom: Bom,
         line: i32,
         item: Uuid,
         per_unit: impl Into<Decimal>,
-        scrap: impl Into<Decimal>,
+        component_yield_pct: impl Into<Decimal>,
     ) -> Result<Uuid> {
         sqlx::query_scalar(
             "INSERT INTO bom_operation_line
                  (bom_operation_id, line_number, number, item_id, quantity_per_unit, uom_id,
-                  scrap_allowance_rate,
+                  component_yield_pct,
                   type_id, status_id, requirement_id)
              SELECT id, $2, number || '-' || $2::int, $3, $4, $5, $6,
                     (SELECT id FROM bom_operation_line_type WHERE code = 'input'),
@@ -103,7 +103,7 @@ impl Fixture {
         .bind(item)
         .bind(per_unit.into())
         .bind(self.uom)
-        .bind(scrap.into())
+        .bind(component_yield_pct.into())
         .fetch_one(&self.pool)
         .await
     }
@@ -168,12 +168,12 @@ impl Fixture {
         item: Uuid,
         expected: impl Into<Decimal>,
         consumed: impl Into<Decimal>,
-        scrap: impl Into<Decimal>,
+        component_yield_pct: impl Into<Decimal>,
     ) -> Result<Uuid> {
         sqlx::query_scalar(
             "INSERT INTO work_order_operation_line
                  (work_order_operation_id, line_number, number, item_id, demand_pool_id, uom_id,
-                  expected_quantity, consumed_quantity, scrap_allowance_rate,
+                  expected_quantity, consumed_quantity, component_yield_pct,
                   type_id, status_id, requirement_id)
              SELECT id, $2, number || '-' || $2::int, $3, $4, $5, $6, $7, $8,
                     (SELECT id FROM work_order_operation_line_type WHERE code = 'input'),
@@ -188,7 +188,7 @@ impl Fixture {
         .bind(self.uom)
         .bind(expected.into())
         .bind(consumed.into())
-        .bind(scrap.into())
+        .bind(component_yield_pct.into())
         .bind(self.order_status)
         .fetch_one(&self.pool)
         .await
@@ -208,7 +208,7 @@ impl Fixture {
                 motor,
                 Decimal::new(1_000_001, 6),
                 0,
-                Decimal::new(1, 1),
+                Decimal::new(90_909_091, 6),
             )
             .await?;
         let gross = Decimal::new(1_100_001, 6);

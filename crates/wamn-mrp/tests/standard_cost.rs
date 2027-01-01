@@ -67,7 +67,7 @@ async fn shop(pool: &PgPool) -> Result<Shop> {
     rates(pool, f.site.work_center, "30", "50").await?;
     let item = f.item("item").await?;
     let bom = f.bom("item", item).await?;
-    f.component(bom, 10, part, 2, 0).await?;
+    f.component(bom, 10, part, 2, 100).await?;
     let source = make(&f, item, bom).await?;
     Ok(Shop {
         f,
@@ -125,9 +125,7 @@ async fn calculation_stores_one_row_for_each_item_and_site(pool: PgPool) -> Resu
     let pack = s.f.item("pack").await?;
     let bom = there.bom("pack", pack).await?;
     there.uom = there.case;
-    there
-        .component(bom, 10, s.item, 1, Decimal::new(25, 2))
-        .await?;
+    there.component(bom, 10, s.item, 1, 80).await?;
     make(&there, pack, bom).await?;
     rates(&pool, second.work_center, "27", "46").await?;
 
@@ -162,7 +160,7 @@ async fn calculation_stores_one_row_for_each_item_and_site(pool: PgPool) -> Resu
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_16_the_yield_of_the_source_divides_the_stored_values(pool: PgPool) -> Result<()> {
     let s = shop(&pool).await?;
-    sqlx::query("UPDATE item_source SET yield_pct = 80 WHERE id = $1")
+    sqlx::query("UPDATE bom_operation SET operation_yield_pct = 80 WHERE bom_revision_id=(SELECT bom_revision_id FROM item_source WHERE id=$1)")
         .bind(s.source)
         .execute(&pool)
         .await?;
@@ -191,7 +189,7 @@ async fn row_21_all_errors_come_together_and_nothing_is_stored(pool: PgPool) -> 
     let [one, two] = [s.f.item("one").await?, s.f.item("two").await?];
     for (label, parent, child) in [("one", one, two), ("two", two, one)] {
         let bom = s.f.bom(label, parent).await?;
-        s.f.component(bom, 10, child, 1, 0).await?;
+        s.f.component(bom, 10, child, 1, 100).await?;
         make(&s.f, parent, bom).await?;
     }
     let error = calculate_standard_costs(&pool, Some(day(0)))
@@ -346,7 +344,7 @@ async fn the_cost_date_selects_sources_and_revisions(pool: PgPool) -> Result<()>
     .bind(revision)
     .fetch_one(&pool)
     .await?;
-    s.f.component(Bom { operation, ..s.bom }, 10, s.part, 3, 0)
+    s.f.component(Bom { operation, ..s.bom }, 10, s.part, 3, 100)
         .await?;
     sqlx::query("UPDATE item_source SET bom_revision_id = NULL WHERE id = $1")
         .bind(s.source)

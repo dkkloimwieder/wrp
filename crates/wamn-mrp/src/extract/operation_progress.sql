@@ -1,43 +1,26 @@
--- Both schedulers supply one row per operation in steps. Aggregate all
--- completion quantities in base units before subtracting progress.
--- Operations process the units started, including scrap. Built units are good
--- units, so convert them first. Truncate, because the rest must not be too small.
--- Units lost before an operation never reach it. Units lost at this operation or later
--- count as processed. steps gives both numbers in the unit of the order. The two add up to
--- all lost units.
-, amounts AS (
-    SELECT s.work_operation_id, a.quantity_type, a.qty, a.source
-    FROM steps s CROSS JOIN LATERAL (VALUES
-        ('target', coalesce(s.target, s.start_qty),
-         CASE WHEN s.target IS NULL THEN s.order_unit ELSE s.unit END),
-        ('built', coalesce(trunc(s.built_quantity * (s.start_qty - s.scrapped_before - s.scrapped_from)
-                                 / nullif(s.quantity, 0), 6),
-                           s.built_quantity) + s.scrapped_from, s.order_unit)
-    ) AS a(quantity_type, qty, source)
-    UNION ALL
-    -- Orders without scrap get no row here.
-    SELECT work_operation_id, 'before', scrapped_before, order_unit FROM steps WHERE scrapped_before > 0
-    UNION ALL
-    SELECT s.work_operation_id, 'completed', e.completed_quantity, e.uom_id
-    FROM steps s JOIN production_execution_operation e
-      ON e.work_order_operation_id = s.work_operation_id
-), converted AS (
-    SELECT a.work_operation_id, a.quantity_type,
-           CASE WHEN a.quantity_type = 'completed' AND a.source IS NOT NULL
-                     AND u.uom_type_id <> s.uom_type_id THEN u.code END AS bad_execution_unit,
-           CASE WHEN a.quantity_type <> 'completed' OR u.uom_type_id = s.uom_type_id
-                THEN a.qty * u.conversion_rate END AS qty
-    FROM amounts a JOIN steps s USING (work_operation_id)
-    JOIN unit_of_measure u ON u.id = coalesce(a.source, s.unit)
-), progress AS (
-    SELECT work_operation_id,
-           max(qty) FILTER (WHERE quantity_type = 'target') AS target_base,
-           coalesce(max(qty) FILTER (WHERE quantity_type = 'before'), 0) AS before_base,
-           coalesce(array_agg(bad_execution_unit ORDER BY bad_execution_unit)
-               FILTER (WHERE bad_execution_unit IS NOT NULL), '{}') AS bad_execution_units,
-           greatest(0, max(qty) FILTER (WHERE quantity_type = 'target')
-               - coalesce(max(qty) FILTER (WHERE quantity_type = 'before'), 0)
-               - greatest(max(qty) FILTER (WHERE quantity_type = 'built'),
-                          sum(qty) FILTER (WHERE quantity_type = 'completed'))) AS remaining
-    FROM converted GROUP BY work_operation_id
-)
+-- Read stored facts in base units. Keep every operation, including closed
+-- operations and running work that has no place in a new schedule.
+SELECT w.id AS job,w.number AS order_number, o.id,o.number AS name, w.start_qty*u.conversion_rate AS started,
+       w.quantity*u.conversion_rate AS promised, w.built_quantity*u.conversion_rate AS built,
+       u.conversion_rate AS rate, y.whole_units AS whole,
+       o.operation_yield_pct AS yield_pct, o.scrapped_quantity*u.conversion_rate AS scrap,
+       NOT os.open AS finished, CASE WHEN t.uom_type_id=i.uom_type_id THEN o.quantity*t.conversion_rate END AS target,
+       coalesce(e.completed,0) AS completed, coalesce(e.bad,'{}') AS bad
+FROM work_order w JOIN work_order_status ws ON ws.id=w.status_id
+JOIN item i ON i.id=w.item_id JOIN unit_of_measure_type y ON y.id=i.uom_type_id
+JOIN unit_of_measure wu ON wu.id=w.uom_id
+CROSS JOIN LATERAL (SELECT CASE WHEN wu.uom_type_id=i.uom_type_id THEN wu.conversion_rate ELSE 1 END AS conversion_rate) u
+JOIN work_order_operation o ON o.work_order_id=w.id
+JOIN work_order_operation_status os ON os.id=o.status_id
+JOIN unit_of_measure t ON t.id=coalesce(o.uom_id,w.uom_id)
+LEFT JOIN (
+    SELECT ex.work_order_operation_id,
+           sum(ex.completed_quantity*eu.conversion_rate) FILTER (WHERE eu.uom_type_id=ei.uom_type_id) AS completed,
+           array_agg(eu.code) FILTER (WHERE ex.uom_id IS NOT NULL AND eu.uom_type_id<>ei.uom_type_id) AS bad
+    FROM production_execution_operation ex
+    JOIN work_order_operation eo ON eo.id=ex.work_order_operation_id
+    JOIN work_order ew ON ew.id=eo.work_order_id JOIN item ei ON ei.id=ew.item_id
+    JOIN unit_of_measure eu ON eu.id=coalesce(ex.uom_id,eo.uom_id,ew.uom_id)
+    GROUP BY ex.work_order_operation_id
+) e ON e.work_order_operation_id=o.id
+WHERE ws.open ORDER BY w.id,o.line_number

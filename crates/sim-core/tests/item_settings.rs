@@ -118,10 +118,10 @@ fn shop(change: impl FnOnce(&mut Plant)) -> Shop {
         }
     }
     let boms = &mut plant.catalog.boms;
-    boms[0].components[1].scrap_allowance_rate = dec("0.03");
+    boms[0].components[1].component_yield_pct = dec("97.087379");
     let sources = plant.catalog.sources.iter_mut();
     for source in sources.filter(|source| source.source_type == SourceType::Make) {
-        source.yield_pct = units(if source.item_id.0 == "pump" { 90 } else { 100 });
+        source.operation_yields = vec![units(if source.item_id.0 == "pump" { 90 } else { 100 })];
     }
     change(&mut plant);
     Shop {
@@ -210,7 +210,7 @@ fn an_entry_of_an_item_wins_over_its_group() {
     assert_eq!(changed.item("frame").combine_days, 5);
     // The allowance belongs to the parent item, so the lines of the pump change.
     let lines = &changed.inputs.snapshot.boms[0].components;
-    assert_eq!(lines[1].scrap_allowance_rate, dec("0.07"));
+    assert_eq!(lines[1].component_yield_pct, dec("93.457944"));
 }
 
 #[test]
@@ -577,7 +577,7 @@ fn the_planner_assumes_another_yield_allowance_and_forecast() {
     let yields = |changed: &Changed| {
         let sources = changed.inputs.snapshot.sources.iter();
         let makes = sources.filter(|source| source.source_type == SourceType::Make);
-        makes.map(|source| source.yield_pct).collect::<Vec<_>>()
+        makes.map(|source| source.item_yield()).collect::<Vec<_>>()
     };
     let down = change(
         &shop.plant,
@@ -596,7 +596,7 @@ fn the_planner_assumes_another_yield_allowance_and_forecast() {
     assert_eq!(yields(&group), [units(90), dec("75.5")]);
     // Every other source keeps its yield of 100.
     let mut others = down.inputs.snapshot.sources.iter();
-    assert!(others.all(|s| s.source_type == SourceType::Make || s.yield_pct == units(100)));
+    assert!(others.all(|s| s.source_type == SourceType::Make || s.item_yield() == units(100)));
 
     let rates = |changed: &Changed| {
         let lines = changed
@@ -606,7 +606,7 @@ fn the_planner_assumes_another_yield_allowance_and_forecast() {
             .iter()
             .flat_map(|bom| &bom.components);
         lines
-            .map(|line| line.scrap_allowance_rate)
+            .map(|line| (units(100) / line.component_yield_pct - units(1)).round_dp(6))
             .collect::<Vec<_>>()
     };
     let zero = Decimal::ZERO;
@@ -649,7 +649,7 @@ fn the_planner_assumes_another_yield_allowance_and_forecast() {
 }
 
 fn shop_with_allowance_of_the_frame() -> Shop {
-    shop(|plant| plant.catalog.boms[0].components[0].scrap_allowance_rate = dec("0.07"))
+    shop(|plant| plant.catalog.boms[0].components[0].component_yield_pct = dec("93.457944"))
 }
 
 // Test 28 b of the scrap design.
@@ -703,7 +703,7 @@ fn row_28_the_preferred_source_decides_what_is_made() {
         .flat_map(|bom| &bom.components);
     assert!(
         lines
-            .map(|line| line.scrap_allowance_rate)
+            .map(|line| (units(100) / line.component_yield_pct - units(1)).round_dp(6))
             .eq([dec("0.05"); 3])
     );
 }
@@ -1034,10 +1034,11 @@ fn calculated_quantities_warn_about_small_part_needs_of_whole_items() {
             for item in items {
                 plant.make_whole(&ExtKey((*item).into()));
             }
-            plant.catalog.boms[0].components[1].scrap_allowance_rate = dec(allowance);
+            plant.catalog.boms[0].components[1].component_yield_pct =
+                (units(100) / (units(1) + dec(allowance))).round_dp(6);
             for source in &mut plant.catalog.sources {
                 if source.item_id.0 == "pump" {
-                    source.yield_pct = yield_pct.into();
+                    source.operation_yields = vec![yield_pct.into()];
                 }
             }
         })
@@ -1095,7 +1096,7 @@ fn calculated_quantities_warn_about_small_part_needs_of_whole_items() {
     let more = json!({"safety_stock_days": {"set": 3}, "scrap_allowance_pct": {"set": "2"}});
     assert_eq!(warning(&frames, more), None);
     // So the policy cannot remove its stored allowance.
-    frames.plant.catalog.boms[0].components[0].scrap_allowance_rate = dec("0.07");
+    frames.plant.catalog.boms[0].components[0].component_yield_pct = dec("93.457944");
     let none = json!({"safety_stock_days": {"set": 3}, "scrap_allowance_pct": {"set": "0"}});
     assert_eq!(warning(&frames, none), with("1 item", "frame at site"));
 

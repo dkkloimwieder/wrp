@@ -112,7 +112,7 @@ async fn inputs(
              SELECT r.*, row_number() OVER (PARTITION BY demand_planned_order_id ORDER BY id) AS line_number
              FROM leaves r WHERE demand_planned_order_id IS NOT NULL
          ), ",include_str!("material/operations.sql"),", components AS (
-             SELECT c.id, c.order_type, c.converted_work_order_id, c.converted_transfer_order_id, l.line_number, l.item_id, l.bom_operation_line_id,
+             SELECT c.id, c.order_type, c.converted_work_order_id, c.converted_transfer_order_id, l.line_number, l.item_id, l.bom_operation_line_id,l.consuming_operation_id,
                     coalesce(r.id, p.id) AS comparison_id,
                     coalesce(leaf.id, r.id, p.id) AS need_id
              FROM mrp_firm_planned_order c
@@ -128,30 +128,7 @@ async fn inputs(
                     CASE WHEN n.id IS NOT NULL THEN coalesce(leaf.id, r.id, c.need_id) END AS need_id,
                     CASE WHEN q.remaining > n.required_qty
                          THEN ROW(trim_scale(q.remaining)::text, trim_scale(n.required_qty)::text) END AS growth
-             FROM work_order_operation_line l
-             JOIN work_order_operation o ON o.id = l.work_order_operation_id
-             JOIN work_order w ON w.id = o.work_order_id
-             JOIN work_order_operation_line_type t ON t.id = l.type_id
-             JOIN work_order_operation_line_status s ON s.id = l.status_id
-             LEFT JOIN item i ON i.id = l.item_id
-             LEFT JOIN unit_of_measure u ON u.id = l.uom_id AND u.uom_type_id = i.uom_type_id
-             CROSS JOIN LATERAL (
-                 -- OFFSET 0 keeps one result for each row. Without it, PostgreSQL calls open_part_need
-                 -- for each line or repeats this sum. Most orders have no scrap.
-                 SELECT CASE WHEN w.scrapped_quantity > 0 THEN (
-                            SELECT coalesce(sum(b.scrapped_quantity), 0) FROM work_order_operation b
-                            WHERE b.work_order_id = w.id AND b.line_number < o.line_number)
-                        ELSE 0 END AS scrapped_before OFFSET 0
-             ) lost
-             CROSS JOIN LATERAL (SELECT l.expected_quantity * (1 + l.scrap_allowance_rate) AS gross) g
-             LEFT JOIN unit_of_measure_type y ON y.id = u.uom_type_id
-             CROSS JOIN LATERAL (
-                 -- MRP reads the same need, also after a loss at an earlier operation.
-                 SELECT open_part_need(l.expected_quantity, l.quantity_per_unit, l.scrap_allowance_rate,
-                                       l.consumed_quantity, u.conversion_rate, y.whole_units, w.start_qty,
-                                       lost.scrapped_before) AS remaining
-             ) q
-             -- Compare the line itself, but keep every material leaf for coverage.
+",include_str!("material/open_parts.sql"),"             -- Compare the line itself, but keep every material leaf for coverage.
              LEFT JOIN needs r ON r.demand_work_order_operation_line_id = l.id AND r.parent_requirement_id IS NULL
              LEFT JOIN leaves leaf ON leaf.demand_work_order_operation_line_id = l.id
              LEFT JOIN components c ON c.converted_work_order_id = o.work_order_id
@@ -161,7 +138,7 @@ async fn inputs(
                               LEFT JOIN bom_operation_line b ON b.id = c.bom_operation_line_id
                                    AND b.bom_operation_id = step.bom_operation_id
                               WHERE step.work_order_id = c.converted_work_order_id
-                              ORDER BY b.id NULLS LAST, step.line_number LIMIT 1)
+                              ORDER BY (step.bom_operation_id=c.consuming_operation_id) DESC NULLS LAST,b.id NULLS LAST, step.line_number LIMIT 1)
              LEFT JOIN needs n ON n.id = coalesce(r.id, c.comparison_id)
                   AND n.item_id = l.item_id AND n.demand_pool_id = l.demand_pool_id
              WHERE o.id = ANY($3) AND t.code = 'input' AND s.open
@@ -170,7 +147,7 @@ async fn inputs(
                AND (q.remaining IS DISTINCT FROM 0
                     OR open_need(g.gross * u.conversion_rate, y.whole_units) = 0)
              UNION ALL
-             SELECT 'firm_planned_order', c.id, b.bom_operation_id,
+             SELECT 'firm_planned_order', c.id, coalesce(c.consuming_operation_id,b.bom_operation_id),
                     c.id || '/' || c.line_number, c.item_id, c.need_id, NULL::record
              FROM components c LEFT JOIN bom_operation_line b ON b.id = c.bom_operation_line_id
              WHERE c.order_type = 'work' AND c.converted_work_order_id IS NULL
@@ -665,21 +642,21 @@ async fn warn_missing_operations(
         .collect();
     let rows = sqlx::query(
         "WITH parts AS (
-            SELECT false AS firm, p.id, p.bom_revision_id, r.bom_operation_line_id, r.item_id
+            SELECT false AS firm, p.id, p.bom_revision_id, r.bom_operation_line_id, r.item_id,NULL::uuid AS owner
             FROM mrp_requirement r JOIN mrp_planned_order p
               ON p.mrp_run_id=r.mrp_run_id AND p.id=r.demand_planned_order_id
             WHERE r.mrp_run_id=$1 AND r.bom_operation_line_id IS NOT NULL
               -- The kit operation owns all phantom children, as in material/operations.sql.
               AND r.parent_requirement_id IS NULL
             UNION ALL
-            SELECT true, f.id, f.bom_revision_id, l.bom_operation_line_id, l.item_id
+            SELECT true, f.id, f.bom_revision_id, l.bom_operation_line_id, l.item_id,l.consuming_operation_id
             FROM mrp_firm_planned_order f JOIN mrp_firm_planned_order_line l ON l.firm_planned_order_id=f.id
             WHERE f.status='firmed' AND l.bom_operation_line_id IS NOT NULL
         )
         SELECT p.firm,p.id,i.number AS item,l.number AS line,o.number AS operation,o.line_number
         FROM parts p LEFT JOIN bom_operation_line l ON l.id=p.bom_operation_line_id
         JOIN item i ON i.id=p.item_id
-        LEFT JOIN bom_operation o ON o.id=l.bom_operation_id
+        LEFT JOIN bom_operation o ON o.id=coalesce(p.owner,l.bom_operation_id)
         LEFT JOIN bom_operation_status s ON s.id=o.status_id
         WHERE s.code IS DISTINCT FROM 'active' OR o.bom_revision_id IS DISTINCT FROM p.bom_revision_id
         ORDER BY p.firm,p.id,o.line_number,l.number,i.number")

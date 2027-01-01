@@ -30,6 +30,10 @@ use crate::{SimError, conditions, error, item_settings};
 /// Data of the factory that every policy shares.
 #[derive(Debug, Clone)]
 pub struct FactoryData {
+    /// Component yields before policy changes.
+    pub component_yields: BTreeMap<ExtKey, Decimal>,
+    /// Operation yields by source before policy changes.
+    pub operation_yields: BTreeMap<ExtKey, Vec<Decimal>>,
     /// Dates of the run and its extra days, past the horizon of the last plan.
     pub clock: SimClock,
     /// Calendars, stations and routes in seconds of the run.

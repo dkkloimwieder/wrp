@@ -199,11 +199,11 @@ async fn unknown_records_and_invalid_keys_are_reported(pool: PgPool) -> Result<(
         ("work-center", capacity(true, Value::Null)),
         (
             "bom-operation",
-            json!({"setup_time":null,"run_rate":"1","work_center_id":none,"optional":false}),
+            json!({"setup_time":null,"run_rate":"1","work_center_id":none,"optional":false,"operation_yield_pct":"100"}),
         ),
         (
             "bom-operation-line",
-            json!({"quantity_per_unit":"1","scrap_allowance_rate":"0"}),
+            json!({"quantity_per_unit":"1","component_yield_pct":"100","variable_consumption":false}),
         ),
         (
             "sched-resource",
@@ -414,7 +414,13 @@ async fn a_routing_step_changes_the_next_plan_and_schedule(pool: PgPool) -> Resu
     }
     let mut next = only(
         &step,
-        &["setup_time", "run_rate", "work_center_id", "optional"],
+        &[
+            "setup_time",
+            "run_rate",
+            "work_center_id",
+            "optional",
+            "operation_yield_pct",
+        ],
     );
     next["setup_time"] = json!("1800");
     next["run_rate"] = json!("30");
@@ -496,9 +502,9 @@ async fn a_component_line_changes_the_next_requirement(pool: PgPool) -> Result<(
     for (field, value, text) in [
         ("quantity_per_unit", json!("-1"), "nonnegative"),
         ("quantity_per_unit", json!("0.0000001"), "numeric(18,6)"),
-        ("scrap_allowance_rate", json!("-0.1"), "nonnegative"),
-        ("scrap_allowance_rate", json!("10"), "numeric(7,6)"),
-        ("scrap_allowance_rate", Value::Null, "decimal string"),
+        ("component_yield_pct", json!("-0.1"), "above 0"),
+        ("component_yield_pct", json!("101"), "at most 100"),
+        ("component_yield_pct", Value::Null, "decimal string"),
         // Planning needs a positive quantity for each input.
         ("quantity_per_unit", json!("0"), "quantity_per_unit"),
         ("quantity_per_unit", Value::Null, "quantity_per_unit"),
@@ -526,9 +532,10 @@ async fn a_component_line_changes_the_next_requirement(pool: PgPool) -> Result<(
     };
     let first = need(&plan(&pool).await?)?;
     assert!(first > 0.0);
-    let next = json!({"quantity_per_unit":"4","scrap_allowance_rate":"0.5"});
+    let next =
+        json!({"quantity_per_unit":"3","component_yield_pct":"50","variable_consumption":true});
     let saved = put(&pool, &path, next.clone(), 200).await?;
-    assert_eq!(saved["scrap_allowance_rate"], "0.5");
+    assert_eq!(saved["component_yield_pct"], "50");
     unchanged(&pool, "bom_operation_line", &others, &bearing).await?;
     assert_eq!(need(&plan(&pool).await?)?, first * 3.0);
 
@@ -538,7 +545,8 @@ async fn a_component_line_changes_the_next_requirement(pool: PgPool) -> Result<(
         .execute(&pool)
         .await?;
     put(&pool, &path, next, 200).await?;
-    let bad = json!({"quantity_per_unit":"0","scrap_allowance_rate":"0"});
+    let bad =
+        json!({"quantity_per_unit":"0","component_yield_pct":"100","variable_consumption":false});
     let error = put(&pool, &path, bad, 422).await?;
     names(
         &error,

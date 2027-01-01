@@ -99,7 +99,7 @@ async fn a_simulation_result_can_have_the_scrapped_value_and_the_reduced_orders(
 struct Need {
     expected: &'static str,
     per_unit: Option<&'static str>,
-    allowance: &'static str,
+    component_yield_pct: &'static str,
     consumed: &'static str,
     rate: &'static str,
     whole: bool,
@@ -111,7 +111,7 @@ struct Need {
 const NEED: Need = Need {
     expected: "204",
     per_unit: None,
-    allowance: "0",
+    component_yield_pct: "100",
     consumed: "0",
     rate: "1",
     whole: true,
@@ -122,9 +122,9 @@ const NEED: Need = Need {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_need_of_fewer_units_rounds_up_once(pool: PgPool) -> TestResult {
-    let two_percent = Need {
-        expected: "200",
-        allowance: "0.02",
+    let adjusted = Need {
+        expected: "163.2",
+        component_yield_pct: "80",
         scrapped: 8,
         ..NEED
     };
@@ -153,22 +153,22 @@ async fn the_need_of_fewer_units_rounds_up_once(pool: PgPool) -> TestResult {
     let cases = [
         Need {
             left: "188",
-            ..two_percent
+            ..adjusted
         },
         Need {
             left: "187.68",
             whole: false,
-            ..two_percent
+            ..adjusted
         },
         Need {
             left: "88",
             consumed: "100",
-            ..two_percent
+            ..adjusted
         },
         Need {
             left: "0",
             consumed: "190",
-            ..two_percent
+            ..adjusted
         },
         Need { left: "1", ..half },
         // Without the ratio of the BOM, the rounded need gives one part more.
@@ -210,7 +210,7 @@ async fn the_need_of_fewer_units_rounds_up_once(pool: PgPool) -> TestResult {
         // Without a loss, the need is the one of today, also if nothing is left.
         Need {
             expected: "4",
-            allowance: "0.02",
+            component_yield_pct: "98.039216",
             consumed: "2",
             left: "3",
             ..NEED
@@ -228,7 +228,7 @@ async fn the_need_of_fewer_units_rounds_up_once(pool: PgPool) -> TestResult {
             sqlx::query_scalar("SELECT open_part_need($1, $2, $3, $4, $5, $6, $7, $8)")
                 .bind(dec(n.expected))
                 .bind(n.per_unit.map(dec))
-                .bind(dec(n.allowance))
+                .bind(dec(n.component_yield_pct))
                 .bind(dec(n.consumed))
                 .bind(dec(n.rate))
                 .bind(n.whole)
@@ -247,7 +247,7 @@ async fn the_need_of_fewer_units_rounds_up_once(pool: PgPool) -> TestResult {
         (None, Some(1), 5),
     ] {
         let left: Option<Decimal> = sqlx::query_scalar(
-            "SELECT open_part_need($1::int, 1, 0, 0, $2::int, true, 5, $3::int)",
+            "SELECT open_part_need($1::int, 1, 100, 0, $2::int, true, 5, $3::int)",
         )
         .bind(expected)
         .bind(rate)
@@ -345,7 +345,7 @@ impl Plant {
         let motor = self.f.item("motor").await?;
         let line = self
             .f
-            .work_order_input(operation, 1, motor, 200, 0, dec("0.02"))
+            .work_order_input(operation, 1, motor, 200, 0, Decimal::new(98_039_216, 6))
             .await?;
         Ok((motor, line))
     }
@@ -545,7 +545,7 @@ async fn later_operations_need_parts_for_the_units_left(pool: PgPool) -> TestRes
     .await?;
     let grease = kilograms.item("grease").await?;
     let greases = kilograms
-        .work_order_input(p.paint, 2, grease, 200, 0, dec("0.02"))
+        .work_order_input(p.paint, 2, grease, dec("163.2"), 0, 80)
         .await?;
     assert_eq!(need(&pool, motors).await?, Some(204.into()));
     // The lost units of the last operation used their parts.
@@ -563,7 +563,7 @@ async fn later_operations_need_parts_for_the_units_left(pool: PgPool) -> TestRes
 async fn used_parts_count_against_the_smaller_need(pool: PgPool) -> TestResult {
     let p = plant(&pool, 100, 100).await?;
     let motor = p.f.item("motor").await?;
-    let line = p.f.work_order_input(p.paint, 1, motor, 200, 0, 0).await?;
+    let line = p.f.work_order_input(p.paint, 1, motor, 200, 0, 100).await?;
     let stock = p.f.stock("motors", motor, 200).await?;
     post_build(&pool, p.build(50, vec![p.uses(line, &stock, 100)])).await?;
     post_scrap(&pool, p.scrap(p.job, 8)).await?;
@@ -579,8 +579,8 @@ async fn used_parts_count_against_the_smaller_need(pool: PgPool) -> TestResult {
 async fn reservations_above_the_smaller_need_become_free(pool: PgPool) -> TestResult {
     let p = plant(&pool, 100, 100).await?;
     let motor = p.f.item("motor").await?;
-    let line = p.f.work_order_input(p.paint, 1, motor, 200, 0, 0).await?;
-    let cutting = p.f.work_order_input(p.job, 1, motor, 100, 0, 0).await?;
+    let line = p.f.work_order_input(p.paint, 1, motor, 200, 0, 100).await?;
+    let cutting = p.f.work_order_input(p.job, 1, motor, 100, 0, 100).await?;
     let stock = p.f.stock("motors", motor, 250).await?;
     let po = p.f.purchase_order("PO").await?;
     let purchase = p.f.purchase_line(po, 1, motor, 50, 0, 2).await?;
@@ -619,7 +619,7 @@ async fn reservations_above_the_smaller_need_become_free(pool: PgPool) -> TestRe
 async fn a_partly_used_reservation_keeps_what_it_used(pool: PgPool) -> TestResult {
     let p = plant(&pool, 100, 100).await?;
     let motor = p.f.item("motor").await?;
-    let line = p.f.work_order_input(p.paint, 1, motor, 100, 0, 0).await?;
+    let line = p.f.work_order_input(p.paint, 1, motor, 100, 0, 100).await?;
     let stock = p.f.stock("motors", motor, 100).await?;
     let allocation = p.f.allocation("parts").await?;
     let lock =
@@ -653,7 +653,7 @@ async fn a_partly_used_reservation_keeps_what_it_used(pool: PgPool) -> TestResul
 async fn a_reservation_in_cartons_keeps_whole_cartons(pool: PgPool) -> TestResult {
     let p = plant(&pool, 100, 100).await?;
     let motor = p.f.item("motor").await?;
-    let line = p.f.work_order_input(p.paint, 1, motor, 192, 0, 0).await?;
+    let line = p.f.work_order_input(p.paint, 1, motor, 192, 0, 100).await?;
     let stock = p.f.stock("motors", motor, 200).await?;
     let mut cartons = p.f.clone();
     cartons.uom = p.f.case;
@@ -720,7 +720,7 @@ async fn balance(pool: &PgPool, stock: &str) -> sqlx::Result<Decimal> {
 async fn an_order_without_units_closes_and_frees_everything(pool: PgPool) -> TestResult {
     let p = plant(&pool, 100, 95).await?;
     let motor = p.f.item("motor").await?;
-    let line = p.f.work_order_input(p.paint, 1, motor, 100, 0, 0).await?;
+    let line = p.f.work_order_input(p.paint, 1, motor, 100, 0, 100).await?;
     let stock = p.f.stock("motors", motor, 100).await?;
     let sale = p.f.sales_order("SO").await?;
     let sale = p.f.sales_line(sale, 1, p.pump, 95, 0, 5).await?;
@@ -756,9 +756,9 @@ async fn motors(pool: &PgPool) -> TestResult<(Plant, Uuid, Uuid, String)> {
     let wire = p.f.item("wire").await?;
     p.f.buy(wire, 1).await?;
     let bom = p.f.bom("motor", p.pump).await?;
-    p.f.component(bom, 1, wire, 1, 0).await?;
+    p.f.component(bom, 1, wire, 1, 100).await?;
     p.f.make(p.pump, bom, 2).await?;
-    let line = p.f.work_order_input(p.job, 1, wire, 100, 0, 0).await?;
+    let line = p.f.work_order_input(p.job, 1, wire, 100, 0, 100).await?;
     let stock = p.f.stock("wires", wire, 100).await?;
     let sale = p.f.sales_order("SO").await?;
     p.f.sales_line(sale, 1, p.pump, 100, 0, 20).await?;
@@ -1041,20 +1041,20 @@ async fn case_bom(pool: &PgPool) -> TestResult<(Fixture, Bom, Uuid)> {
         .await?;
     let bom = f.bom("pump", pump).await?;
     f.make(pump, bom, 2).await?;
-    let part = async |label: &str, line, quantity: i32, allowance| {
+    let part = async |label: &str, line, quantity: i32, pct| {
         let item = f.item(label).await?;
         f.buy(item, 1).await?;
-        f.component(bom, line, item, quantity, allowance).await?;
+        f.component(bom, line, item, quantity, pct).await?;
         Ok::<_, sqlx::Error>(item)
     };
-    part("motor", 1, 12, dec("0.02")).await?;
-    part("bracket", 2, 6, Decimal::ZERO).await?;
-    part("bolt", 3, 4, Decimal::ZERO).await?;
+    part("motor", 1, 12, dec("98.039216")).await?;
+    part("bracket", 2, 6, Decimal::ONE_HUNDRED).await?;
+    part("bolt", 3, 4, Decimal::ONE_HUNDRED).await?;
     let mut cases = f.clone();
     cases.uom = f.case;
     let screw = f.item("screw").await?;
     f.buy(screw, 1).await?;
-    cases.component(bom, 4, screw, 1, 0).await?;
+    cases.component(bom, 4, screw, 1, 100).await?;
     let kit = f.item("kit").await?;
     let phantom = Policy {
         phantom: true,
@@ -1063,10 +1063,10 @@ async fn case_bom(pool: &PgPool) -> TestResult<(Fixture, Bom, Uuid)> {
     f.policy(kit, phantom).await?;
     let kit_bom = f.bom("kit", kit).await?;
     f.make(kit, kit_bom, 1).await?;
-    f.component(bom, 5, kit, 12, 0).await?;
+    f.component(bom, 5, kit, 12, 100).await?;
     let seal = f.item("seal").await?;
     f.buy(seal, 1).await?;
-    f.component(kit_bom, 1, seal, 2, 0).await?;
+    f.component(kit_bom, 1, seal, 2, 100).await?;
     let sale = f.sales_order("sale").await?;
     f.sales_line(sale, 1, pump, 60, 0, 10).await?;
     planned(pool).await?;
@@ -1104,7 +1104,7 @@ async fn conversion_keeps_the_exact_ratio_of_each_part(pool: PgPool) -> TestResu
             // A third has no exact decimal number.
             ratio("bolt", "20", None),
             ratio("bracket", "30", Some("0.5")),
-            ratio("motor", "62", Some("1.02")),
+            ratio("motor", "60", Some("1")),
             ratio("screw", "60", Some("1")),
             // The line below a phantom belongs to another BOM.
             ratio("seal", "120", None),
@@ -1157,7 +1157,7 @@ async fn conversion_keeps_the_exact_ratio_of_each_part(pool: PgPool) -> TestResu
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn conversion_leaves_out_the_ratio_of_a_changed_bom(pool: PgPool) -> TestResult {
+async fn conversion_keeps_the_frozen_ratio_after_a_bom_change(pool: PgPool) -> TestResult {
     let (_, bom, firm) = case_bom(&pool).await?;
     sqlx::query(
         "UPDATE bom_operation_line SET quantity_per_unit = 24
@@ -1169,7 +1169,7 @@ async fn conversion_leaves_out_the_ratio_of_a_changed_bom(pool: PgPool) -> TestR
     convert_firm_planned_order(&pool, firm).await?;
     let stored = ratios(&pool).await?;
     assert_eq!(stored[1], ratio("bracket", "30", Some("0.5")));
-    assert_eq!(stored[2], ratio("motor", "62", None));
+    assert_eq!(stored[2], ratio("motor", "60", Some("1")));
     Ok(())
 }
 
@@ -1232,7 +1232,7 @@ async fn a_posting_that_waited_sees_that_the_order_closed(pool: PgPool) -> TestR
 async fn losses_and_receipts_of_the_same_part_do_not_stop(pool: PgPool) -> TestResult {
     let p = plant(&pool, 100, 100).await?;
     let motor = p.f.item("motor").await?;
-    let line = p.f.work_order_input(p.paint, 1, motor, 100, 0, 0).await?;
+    let line = p.f.work_order_input(p.paint, 1, motor, 100, 0, 100).await?;
     let po = p.f.purchase_order("PO").await?;
     let purchase = p.f.purchase_line(po, 1, motor, 100, 0, 2).await?;
     let allocation = p.f.allocation("parts").await?;
@@ -1282,8 +1282,8 @@ async fn losses_and_builds_of_jobs_that_supply_each_other_do_not_stop(pool: PgPo
     let f = &p.f;
     let motor = f.item("motor").await?;
     let other = f.work_order("other", motor, 100, 0, 0, 4).await?;
-    let motors = f.work_order_input(p.paint, 1, motor, 100, 0, 0).await?;
-    let pumps = f.work_order_input(other, 1, p.pump, 100, 0, 0).await?;
+    let motors = f.work_order_input(p.paint, 1, motor, 100, 0, 100).await?;
+    let pumps = f.work_order_input(other, 1, p.pump, 100, 0, 100).await?;
     let motor_stock = f.stock("motors", motor, 1000).await?;
     let pump_stock = f.stock("pumps", p.pump, 1000).await?;
     let allocation = f.allocation("both").await?;
@@ -1391,7 +1391,8 @@ async fn a_stored_allowance_counts_for_a_made_part(pool: PgPool) -> TestResult {
     let pump = f.item("pump").await?;
     let motor = f.item("motor").await?;
     let bom = f.bom("pump", pump).await?;
-    f.component(bom, 1, motor, 1, dec("0.1")).await?;
+    f.component(bom, 1, motor, 1, Decimal::new(90_909_091, 6))
+        .await?;
     f.make(pump, bom, 1).await?;
     f.make(motor, f.bom("motor", motor).await?, 1).await?;
     let sale = f.sales_order("sale").await?;
@@ -1408,8 +1409,8 @@ async fn a_stored_allowance_counts_for_a_made_part(pool: PgPool) -> TestResult {
 async fn reserved_for_the_next_operation(pool: &PgPool) -> TestResult<(Plant, Uuid, String, Uuid)> {
     let p = plant(pool, 100, 100).await?;
     let motor = p.f.item("motor").await?;
-    let first = p.f.work_order_input(p.job, 1, motor, 100, 0, 0).await?;
-    let second = p.f.work_order_input(p.paint, 1, motor, 100, 0, 0).await?;
+    let first = p.f.work_order_input(p.job, 1, motor, 100, 0, 100).await?;
+    let second = p.f.work_order_input(p.paint, 1, motor, 100, 0, 100).await?;
     let stock = p.f.stock("motors", motor, 100).await?;
     let allocation = p.f.allocation("parts").await?;
     let (supply, demand) = (Supply::Inventory(&stock), Demand::WorkInput(second));
@@ -1453,7 +1454,7 @@ async fn a_loss_uses_only_the_parts_that_it_makes_free(pool: PgPool) -> TestResu
 async fn pieces_keep_what_whole_cartons_cannot_hold(pool: PgPool) -> TestResult {
     let p = plant(&pool, 96, 96).await?;
     let motor = p.f.item("motor").await?;
-    let line = p.f.work_order_input(p.paint, 1, motor, 192, 0, 0).await?;
+    let line = p.f.work_order_input(p.paint, 1, motor, 192, 0, 100).await?;
     let stock = p.f.stock("motors", motor, 200).await?;
     let allocation = p.f.allocation("parts").await?;
     let (supply, demand) = (Supply::Inventory(&stock), Demand::WorkInput(line));
