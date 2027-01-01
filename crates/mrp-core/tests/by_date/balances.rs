@@ -3,7 +3,8 @@
 use super::{Features, plant, with_orders};
 use chrono::NaiveDate;
 use mrp_core::{
-    DemandRef, OrderType, PlanningMethod, PlanningResult, PlanningSnapshot, PoolNodeKey, plan,
+    DemandRef, ItemPlanningPolicy, ItemSource, LotSizingRule, OrderType, PlanningMethod,
+    PlanningResult, PlanningSnapshot, PoolNodeKey, TriggerType, plan,
 };
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
@@ -96,8 +97,73 @@ fn check_inputs(s: &PlanningSnapshot, result: &PlanningResult, totals: &mut [usi
     }
 }
 
+// Lot limits count starts. Compare the result in good units.
+fn refill_total(gap: Decimal, p: &ItemPlanningPolicy, source: &ItemSource) -> Decimal {
+    if gap <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    let unit = if p.whole_units {
+        Decimal::ONE
+    } else {
+        Decimal::new(1, 6)
+    };
+    let step = source.order_multiple.unwrap_or(unit);
+    let up = |q: Decimal| (q / step).ceil() * step;
+    let low = up(source.min_order_qty).max(step);
+    let high = source.max_order_qty.map(|q| (q / step).floor() * step);
+    let good = |starts: Decimal| {
+        let units = starts * source.yield_pct / Decimal::from(100) / unit;
+        if p.whole_units {
+            units.floor() * unit
+        } else {
+            units.ceil() * unit
+        }
+    };
+    let fixed = p.lot_sizing_rule == LotSizingRule::Foq;
+    let target = if fixed {
+        p.fixed_order_qty.unwrap()
+    } else {
+        gap * Decimal::from(100) / source.yield_pct
+    };
+    let starts = up(target);
+    let lots = high.map_or(Decimal::ONE, |cap| (starts / cap).ceil());
+    let total = starts.max(lots * low);
+    let batch = if p.whole_units && !fixed {
+        let count = high.map_or(Decimal::ONE, |cap| (gap / good(cap)).ceil());
+        let mut supplied = count * good(low);
+        for _ in 0..usize::try_from(count).unwrap() {
+            if supplied >= gap {
+                break;
+            }
+            let needed = gap - supplied + good(low);
+            let qty = up(needed * Decimal::from(100) / source.yield_pct);
+            supplied += good(high.map_or(qty, |cap| qty.min(cap))) - good(low);
+        }
+        supplied
+    } else if fixed || source.order_multiple.is_some() {
+        let mut remaining = total;
+        let mut supplied = Decimal::ZERO;
+        for left in (0..usize::try_from(lots).unwrap()).rev() {
+            let available = remaining - Decimal::from(left) * low;
+            let qty = high.map_or(available, |cap| available.min(cap));
+            supplied += good(qty);
+            remaining -= qty;
+        }
+        supplied
+    } else {
+        good(total).max(lots * good(low))
+    };
+    if fixed {
+        (gap / batch).ceil() * batch
+    } else {
+        batch
+    }
+}
+
 #[derive(Default, Debug)]
 struct Day {
+    receipts: Decimal,
+    refill: Decimal,
     lots: Vec<Decimal>,
     needs: Decimal,
 }
@@ -105,6 +171,7 @@ struct Day {
 #[derive(Default, Debug)]
 struct Counts {
     items: usize,
+    after_today: usize,
     phantoms: usize,
     reorder: usize,
     days: usize,
@@ -113,11 +180,12 @@ struct Counts {
     short: usize,
     together: usize,
     alone: usize,
+    refills: usize,
+    split_refills: usize,
 }
 
 fn balances(seed: u64, s: &PlanningSnapshot, result: &PlanningResult, counts: &mut Counts) {
     assert!(s.blocked_inventory.is_empty() && s.hard_allocations.is_empty());
-    assert_eq!(s.open_order_tolerance_days, None);
     assert!(
         result
             .requirements
@@ -153,6 +221,7 @@ fn balances(seed: u64, s: &PlanningSnapshot, result: &PlanningResult, counts: &m
         };
         let mut events = BTreeMap::<NaiveDate, Day>::new();
         events.entry(s.snapshot_date).or_default();
+        let mut refills = Vec::new();
         for lot in result.planned_orders_for_node(&node) {
             let due = lot.mrp_due_date.unwrap();
             counts.past += usize::from(due < s.snapshot_date);
@@ -161,7 +230,13 @@ fn balances(seed: u64, s: &PlanningSnapshot, result: &PlanningResult, counts: &m
                 OrderType::Work => 1,
                 OrderType::Transfer => 2,
             }] += 1;
-            events.entry(due).or_default().lots.push(lot.quantity);
+            let row = events.entry(due).or_default();
+            if due == s.snapshot_date && lot.trigger_type == TriggerType::SafetyStockRefill {
+                row.refill += lot.quantity;
+                refills.push(lot);
+            } else {
+                row.lots.push(lot.quantity);
+            }
         }
         for r in result.requirements.iter().filter(|r| r.node == node) {
             let date = match r.demand {
@@ -177,20 +252,23 @@ fn balances(seed: u64, s: &PlanningSnapshot, result: &PlanningResult, counts: &m
             assert!(opening.hard_inventory.is_empty() && opening.expiring.is_empty());
             stock += opening.free_qty;
         }
-        // Empty tolerance counts the full open quantity from the start.
-        let orders: Decimal = s
-            .supplies
-            .iter()
-            .filter(|row| row.node == node)
-            .map(|row| row.remaining_qty)
-            .sum();
+        let mut orders = Decimal::ZERO;
+        for order in s.supplies.iter().filter(|row| row.node == node) {
+            if let Some(days) = s.open_order_tolerance_days {
+                let date = order.available_date.unwrap() - chrono::Days::new(days.into());
+                counts.after_today += usize::from(date > s.snapshot_date);
+                events.entry(date).or_default().receipts += order.remaining_qty;
+            } else {
+                orders += order.remaining_qty;
+            }
+        }
         // Walk backwards from the final balance. Each event represents all
         // days up to (but excluding) the next event.
         let mut balance = stock
             + orders
             + events
                 .values()
-                .map(|r| r.lots.iter().sum::<Decimal>() - r.needs)
+                .map(|r| r.receipts + r.refill + r.lots.iter().sum::<Decimal>() - r.needs)
                 .sum::<Decimal>();
         let mut end = s.calc_horizon_date.succ_opt().unwrap();
         let mut minimum = Decimal::MAX;
@@ -208,8 +286,34 @@ fn balances(seed: u64, s: &PlanningSnapshot, result: &PlanningResult, counts: &m
             }
             minimum = minimum.min(balance);
             let closing = balance;
-            balance -= row.lots.iter().sum::<Decimal>();
-            if !row.lots.is_empty() {
+            balance -= row.refill + row.lots.iter().sum::<Decimal>();
+            if date == s.snapshot_date
+                && let Some(first) = refills.first()
+            {
+                counts.refills += refills.len();
+                counts.split_refills += usize::from(refills.len() > 1);
+                let source = s
+                    .sources
+                    .iter()
+                    .find(|src| src.id == first.item_source_id)
+                    .unwrap();
+                let gap = p.safety_stock_qty - (balance + row.needs);
+                let expected = refill_total(gap, p, source);
+                if gap <= Decimal::ZERO || row.refill != expected {
+                    counts.alone += 1;
+                    eprintln!(
+                        "seed {seed} item {} gap {gap} expected {expected} actual {} count {} min {} max {:?} multiple {:?} yield {}",
+                        p.item_id.0,
+                        row.refill,
+                        refills.len(),
+                        source.min_order_qty,
+                        source.max_order_qty,
+                        source.order_multiple,
+                        source.yield_pct
+                    );
+                }
+            }
+            if !row.lots.is_empty() || !row.refill.is_zero() {
                 counts.together += usize::from(balance >= p.safety_stock_qty);
                 counts.alone += row
                     .lots
@@ -219,7 +323,7 @@ fn balances(seed: u64, s: &PlanningSnapshot, result: &PlanningResult, counts: &m
                 // Earlier lots include this due date with all its receipts.
                 minimum = closing;
             }
-            balance += row.needs;
+            balance += row.needs - row.receipts;
             end = date;
         }
         if before != (counts.short, counts.together, counts.alone) {
@@ -231,12 +335,22 @@ fn balances(seed: u64, s: &PlanningSnapshot, result: &PlanningResult, counts: &m
     }
 }
 
-fn audit(plants: fn(u64) -> PlanningSnapshot, capacity: bool) {
+fn audit(plants: fn(u64) -> PlanningSnapshot, capacity: bool, tolerance: Option<u32>) {
+    let mut affected = 0;
     let mut totals = [0; 3];
     let mut all_past = 0;
     let mut counts = Counts::default();
     for seed in 0..100 {
         let mut s = plants(seed);
+        s.open_order_tolerance_days = tolerance;
+        if let Some(days) = tolerance {
+            let cutoff = s.snapshot_date + chrono::Days::new(days.into());
+            affected += s
+                .supplies
+                .iter()
+                .filter(|r| r.available_date.unwrap() > cutoff)
+                .count();
+        }
         if !capacity {
             s.capacity = None;
         }
@@ -259,7 +373,12 @@ fn audit(plants: fn(u64) -> PlanningSnapshot, capacity: bool) {
         check_inputs(&s, &result, &mut totals);
         balances(seed, &s, &result, &mut counts);
     }
-    eprintln!("All orders {totals:?}, {all_past} past, balance checks {counts:?}");
+    if tolerance.is_some() {
+        assert!(counts.after_today > 0);
+    }
+    eprintln!(
+        "{affected} affected, all orders {totals:?}, {all_past} past, balance checks {counts:?}"
+    );
     assert!(totals.iter().chain(&counts.lots).all(|&n| n > 0));
     assert_eq!((counts.short, counts.together, counts.alone), (0, 0, 0));
 }
@@ -287,17 +406,37 @@ fn set_b(seed: u64) -> PlanningSnapshot {
 
 #[test]
 fn shortage_plants() {
-    audit(set_a, false);
+    audit(set_a, false, None);
 }
 #[test]
 fn shortage_plants_with_capacity() {
-    audit(set_a, true);
+    audit(set_a, true, None);
 }
 #[test]
 fn plants_with_orders() {
-    audit(set_b, false);
+    audit(set_b, false, None);
 }
 #[test]
 fn plants_with_orders_and_capacity() {
-    audit(set_b, true);
+    audit(set_b, true, None);
+}
+
+#[test]
+fn tolerance_0() {
+    audit(set_b, false, Some(0));
+}
+
+#[test]
+fn tolerance_0_with_capacity() {
+    audit(set_b, true, Some(0));
+}
+
+#[test]
+fn tolerance_5() {
+    audit(set_b, false, Some(5));
+}
+
+#[test]
+fn tolerance_5_with_capacity() {
+    audit(set_b, true, Some(5));
 }
