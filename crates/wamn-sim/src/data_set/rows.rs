@@ -190,6 +190,7 @@ struct Item {
 
 /// The records of the catalog that the rows name.
 pub(super) struct Known {
+    sales_date_field: String,
     timezone: String,
     pool: String,
     /// Subsidiary of each site.
@@ -210,8 +211,8 @@ pub(super) struct Known {
 
 impl Known {
     pub(super) async fn read(db: &mut PgConnection) -> Result<Self, Error> {
-        let (timezone, pool) = sqlx::query_as(
-            "SELECT s.timezone, p.number FROM system_setting s, demand_pool p
+        let (timezone, pool, sales_date_field) = sqlx::query_as(
+            "SELECT s.timezone, p.number, s.sales_date || '_at' FROM system_setting s, demand_pool p
              WHERE s.singleton_key AND p.is_default",
         )
         .fetch_one(&mut *db)
@@ -272,6 +273,7 @@ impl Known {
         .await?;
         Ok(Self {
             timezone,
+            sales_date_field,
             pool,
             sites: sites.into_iter().collect(),
             items: items
@@ -827,7 +829,13 @@ pub(super) fn complete(
             sites.extend(text(row, "site_location").or_else(|| checker.site(table, row)));
             if checker.is_open_sale(table, row) {
                 summary.has_orders = true;
-                let field = ["scheduled_at", "promised_at", "requested_at"];
+                // Use the original date even when the planning zone skipped that day.
+                let field = [
+                    "scheduled_at",
+                    &known.sales_date_field,
+                    "promised_at",
+                    "requested_at",
+                ];
                 let field = field.into_iter().find_map(|field| text(row, field));
                 days.extend(field.and_then(|text| times.get(text)?.1));
             }

@@ -556,6 +556,7 @@ fn summary() -> Value {
         "start_date":date("First simulated date."),
         "counted_from":date("First date whose results count."),
         "end_date":date("First date after the counted days. The extra days start here."),
+        "sales_date":{"type":"string","enum":["promised","requested"]},
         "timezone":{"type":["string","null"],"description":"Planning time zone of the run."},
         "warm_up_days":setting,"days":setting,
         "max_extra_days":{"type":["integer","null"],"description":"Null for a run from before the extra days. Such a run ended with its counted days."},

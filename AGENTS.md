@@ -247,7 +247,7 @@ The repository separates planning, database access, and migrations.
   A view or an SQL function never sees a temporary table. Do not read orders or stock through one in the start of a run.
   `data_set/rows.rs` fills the omitted values and has the checks that a foreign key makes for live rows, because a temporary table has none. The position of a table in `TABLES` there is a part of the IDs, so add a table only at the end.
   A new generator needs an entry in `GENERATORS` of `sim-core/src/settings/start.rs`, its own place in the registry, a value in each preset and its own name for the draw. It must not change the rows of the others.
-  `wamn_mrp::Rows` replaces stored rows in an extraction. Only the simulation uses it, and its default is the stored rows. If a new query reads orders or stock, check it against `Rows`.
+  `wamn_mrp::Rows` replaces stored rows in an extraction. The simulation can supply generated rows. Shared scheduling uses the default to read live rows. The saved sales date choice is separate from `Rows`. If a new query reads orders or stock, check it against `Rows`.
   `tests/generated.rs` runs generated rows and the same rows in the tables. Both results must stay equal.
 - `crates/wamn-sim/src/start.rs` reads and checks the start data of a simulation. `crates/sim-core/src/planner.rs` gives both planners the state of the simulated factory.
   Do not repeat a rule of `wamn-mrp` or `wamn-sched` there. Move such a rule to `mrp-core` or `sched-core`. The `row_23` and `row_24` tests compare both paths.
@@ -368,6 +368,11 @@ The repository separates planning, database access, and migrations.
   Reserve shared stops only for duplicate weeks. Charge temporary order events to their own recording before allocation.
   Use day_starts.sql for the first instant of each date. A skipped date has zero seconds in the daily arrays.
   Check saved units across policies for `distance_to_best`. Hidden trials set class limits but do not add answer groups.
+
+- `migrations/0046_sales_date.sql` adds `sales_date` to `system_setting` and `mrp_run`.
+  Use `sales_line_date` for sales lines. Releases keep `scheduled_at`.
+  Fixed links use stored MRP need dates. Shared scheduling reads live dates with the sales date choice of the published MRP run.
+  A simulation saves one choice for all policies.
 
 ### Scheduling milestone 3
 

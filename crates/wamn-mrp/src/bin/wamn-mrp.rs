@@ -26,6 +26,11 @@ struct Cli {
 enum Command {
     /// Firm work starting within this many days, or all scheduled work.
     SetFirmWindowDays { days: String },
+    /// Choose the preferred date of a sale.
+    SetSalesDate {
+        #[arg(value_parser=["promised","requested"])]
+        date: String,
+    },
     /// Choose how schedules use MRP assignments.
     SetSupplyLinks {
         #[arg(value_parser=["shared","fixed"])]
@@ -202,6 +207,13 @@ async fn main() -> Result<()> {
                 .execute(&pool)
                 .await?;
             println!("Maximum plan rows  {limit}");
+        }
+        Command::SetSalesDate { date } => {
+            sqlx::query("UPDATE system_setting SET sales_date=$1 WHERE singleton_key")
+                .bind(&date)
+                .execute(&pool)
+                .await?;
+            println!("Sales date  {date}");
         }
         Command::SetSupplyLinks { links } => {
             sqlx::query("UPDATE system_setting SET supply_links=$1 WHERE singleton_key")

@@ -50,11 +50,13 @@ pub(super) async fn load(
     known: &BTreeSet<TransferRef>,
 ) -> Result<Vec<MaterialRow>, Error> {
     let mut options = wamn_mrp::extract::ExtractOptions::new(clock.snapshot_at);
-    options.forecast_scenario =
-        sqlx::query_scalar("SELECT forecast_scenario FROM mrp_run WHERE id=$1")
+    // Read live dates with the preference of the published plan.
+    let (scenario, sales_date): (String, String) =
+        sqlx::query_as("SELECT forecast_scenario, sales_date FROM mrp_run WHERE id=$1")
             .bind(run)
             .fetch_one(&mut *db)
             .await?;
+    options.forecast_scenario = scenario;
     options.read_through = Some(
         sqlx::query_scalar(concat!(
             "SELECT ",
@@ -82,7 +84,7 @@ pub(super) async fn load(
             _ => None,
         })
         .collect::<Result<_, _>>()?;
-    let live = wamn_mrp::extract::schedule_material(db, &options, &jobs, &ejected)
+    let live = wamn_mrp::extract::schedule_material(db, &options, &sales_date, &jobs, &ejected)
         .await
         .map_err(|e| error::invalid_result(e.to_string()))?;
     let snapshot = &live;

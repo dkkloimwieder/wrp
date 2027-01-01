@@ -695,7 +695,9 @@ async fn by_need(
          LEFT JOIN transfer_order x ON x.id = t.transfer_order_id
          WHERE l.id = ANY($2)
          ORDER BY p.scheduled_at, p.release_number, p.id,
-                  (COALESCE(r.scheduled_at, s.promised_at, s.requested_at, x.dispatch_at,
+                  (COALESCE(r.scheduled_at,
+                            sales_line_date((SELECT sales_date FROM system_setting WHERE singleton_key),
+                                            s.promised_at, s.requested_at), x.dispatch_at,
                             o.planned_start_at, w.planned_start_at, $1::timestamptz)
                    AT TIME ZONE $3::text)::date,
                   l.created_at, l.id"

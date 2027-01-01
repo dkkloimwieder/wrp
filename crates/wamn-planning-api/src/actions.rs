@@ -133,6 +133,8 @@ pub(crate) struct Capacity {
     firm_window_days: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     open_order_tolerance_days: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    sales_date: Option<Value>,
     capacity_period_days: Option<i32>,
     combine_start: Option<String>,
     supply_links: Option<sched_core::shared::SupplyLinks>,
@@ -216,6 +218,13 @@ pub(crate) async fn capacity(
     ) {
         return Err(invalid("combine_start must be first_need or fixed."));
     }
+    let sales_date = match &input.sales_date {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some(date @ ("promised" | "requested")) => Some(date),
+            _ => return Err(invalid("sales_date must be promised or requested.")),
+        },
+    };
     type SavedCapacity = (
         Decimal,
         i32,
@@ -226,8 +235,9 @@ pub(crate) async fn capacity(
         i32,
         String,
         String,
+        String,
     );
-    let (saved, days, max_plan_rows, combined, window, tolerance, period, start, links): SavedCapacity =
+    let (saved, days, max_plan_rows, combined, window, tolerance, period, start, links, sales_date): SavedCapacity =
         sqlx::query_as(
             "UPDATE system_setting SET plan_capacity=$1, capacity_limit_pct=$2,
              capacity_buffer_days=coalesce($3,capacity_buffer_days),
@@ -236,10 +246,11 @@ pub(crate) async fn capacity(
              firm_window_days=CASE WHEN $8 THEN $9 ELSE firm_window_days END,
              open_order_tolerance_days=CASE WHEN $14 THEN $10 ELSE open_order_tolerance_days END,
              capacity_period_days=coalesce($11,capacity_period_days),
-             combine_start=coalesce($12,combine_start), supply_links=coalesce($13,supply_links)
+             combine_start=coalesce($12,combine_start), supply_links=coalesce($13,supply_links),
+             sales_date=coalesce($15,sales_date)
          WHERE singleton_key
          RETURNING capacity_limit_pct, capacity_buffer_days, max_plan_rows, combine_days,
-                   firm_window_days, open_order_tolerance_days, capacity_period_days, combine_start, supply_links",
+                   firm_window_days, open_order_tolerance_days, capacity_period_days, combine_start, supply_links, sales_date",
         )
         .bind(input.plan_capacity)
         .bind(limit)
@@ -255,6 +266,7 @@ pub(crate) async fn capacity(
         .bind(input.combine_start)
         .bind(input.supply_links.map(|v| v.code()))
         .bind(input.open_order_tolerance_days.is_some())
+        .bind(sales_date)
         .fetch_one(&pool)
         .await?;
     Ok(Json(json!({
@@ -265,7 +277,7 @@ pub(crate) async fn capacity(
         "combine_days": combined,
         "firm_window_days":window,"open_order_tolerance_days":tolerance,
         "capacity_period_days":period,"combine_start":start,
-        "supply_links": links,
+        "supply_links": links, "sales_date": sales_date,
     })))
 }
 

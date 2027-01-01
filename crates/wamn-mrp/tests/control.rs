@@ -504,3 +504,21 @@ async fn ten_contenders_have_one_winner_and_gapless_retries(pool: PgPool) -> Tes
     assert_eq!(counter(&pool).await?, 10);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn failure_before_extraction_keeps_the_admitted_sales_date(pool: PgPool) -> TestResult {
+    sqlx::query("UPDATE system_setting SET sales_date='requested'")
+        .execute(&pool)
+        .await?;
+    let mut run = admit(&pool, &options(RunType::Authoritative)).await?;
+    sqlx::query("UPDATE system_setting SET sales_date='promised'")
+        .execute(&pool)
+        .await?;
+    fail(&pool, &mut run, "before extraction").await?;
+    let saved: String = sqlx::query_scalar("SELECT sales_date FROM mrp_run WHERE id=$1")
+        .bind(run.run_id())
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(saved, "requested");
+    Ok(())
+}

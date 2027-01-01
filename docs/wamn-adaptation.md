@@ -8,6 +8,7 @@ The first external review keeps PostgreSQL 19 because WAMN main targets PostgreS
 ## Replace the operational tables
 
 WAMN replaces the stand-ins in [migration 0001](../migrations/0001_wamn_base_standin.sql) and [migration 0003](../migrations/0003_sched_base_standin.sql), including their local lookups, seed rows, sequences and triggers.
+Keep both `sales_date` columns and their checks from [migration 0046](../migrations/0046_sales_date.sql). Keep `sales_line_date` for sales lines. The default is `promised`. The other choice is `requested`.
 Keep the MRP tables from [migration 0002](../migrations/0002_wamn_mrp.sql) and the scheduling tables from [migration 0004](../migrations/0004_wamn_sched.sql).
 Keep the `sched_run.max_days_early` column and both constraints from [migration 0008](../migrations/0008_max_days_early.sql).
 Keep `sched_run.material_scope` and both checks from [migration 0009](../migrations/0009_material_scope.sql).

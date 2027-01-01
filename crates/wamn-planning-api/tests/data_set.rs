@@ -1025,3 +1025,51 @@ async fn a_work_order_of_a_file_starts_with_the_units_that_are_left(pool: PgPool
     assert!(warnings.contains("W-1"), "{warnings}");
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn sales_date_of_a_set_is_chosen_again_at_start(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    let order = f.west.sales_order("pump").await?;
+    f.west.sales_line(order, 1, f.pump, 1, 0, 6).await?;
+    let mut rows = document(&pool).await?;
+    rows["sales_order_line"][0]["requested_at"] = json!("2026-01-09");
+    sqlx::query("UPDATE system_setting SET sales_date='requested'")
+        .execute(&pool)
+        .await?;
+    let set = call(
+        &pool,
+        "POST",
+        SET,
+        &json!({"name":"sales","rows":rows}),
+        201,
+    )
+    .await?;
+    assert_eq!(set["first_need_date"], "2026-01-09");
+    let input = with_set(&set["id"]);
+    let checked = call(&pool, "POST", CHECK, &input, 200).await?;
+    assert_eq!(checked["orders"]["first_need_date"], "2026-01-09");
+    sqlx::query("UPDATE system_setting SET sales_date='promised'")
+        .execute(&pool)
+        .await?;
+    let checked = call(&pool, "POST", CHECK, &input, 200).await?;
+    assert_eq!(checked["orders"]["first_need_date"], "2026-01-11");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn preview_keeps_the_calendar_date_skipped_in_apia(pool: PgPool) -> TestResult {
+    let demo: Value = serde_json::from_str(include_str!("../../../examples/demo.json"))?;
+    call(&pool, "POST", IMPORT, &demo, 200).await?;
+    sqlx::query("UPDATE system_setting SET timezone='Pacific/Apia'")
+        .execute(&pool)
+        .await?;
+    let set = json!({"name":"Apia","rows":{
+        "sales_order":[{"number":"S1","customer":"DEMO-C","site_location":"DC"}],
+        "sales_order_line":[{"sales_order":"S1","line_number":1,"item":"PUMP",
+            "ordered_quantity":10,"promised_at":"2011-12-30"}]
+    }});
+    let preview = call(&pool, "POST", SET, &set, 201).await?;
+    assert_eq!(preview["first_need_date"], "2011-12-30");
+    assert_eq!(preview["last_need_date"], "2011-12-30");
+    Ok(())
+}

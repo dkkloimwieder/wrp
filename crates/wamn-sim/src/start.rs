@@ -271,6 +271,7 @@ struct Long {
 
 /// Rows that a run uses in place of those of the database.
 struct Given {
+    sales_date: String,
     rows: Rows,
     /// The generated stock. It needs the first extraction.
     stock: Vec<OpeningStock>,
@@ -345,6 +346,7 @@ async fn read(
     };
     let sales = orders.as_ref().map(|orders| Arc::clone(&orders.sales));
     let mut given = Given {
+        sales_date: complete.sales_date.clone(),
         rows: given::rows(&settings, sales),
         stock: Vec::new(),
     };
@@ -1281,7 +1283,8 @@ async fn read_long(
     let mut options = group.settings.options(start_at, given.rows.clone());
     options.read_through = days.last().map(|(_, shown)| *shown).max(through);
     loop {
-        let (mut read, hours) = wamn_mrp::extract::extract_with_work(db, &options).await?;
+        let (mut read, hours) =
+            wamn_mrp::extract::extract_with_work(db, &options, &given.sales_date).await?;
         if options.rows.without_stock {
             read.snapshot.opening_stock.clone_from(&given.stock);
         }
@@ -1977,7 +1980,7 @@ pub(crate) async fn sales_details(db: &mut PgConnection) -> Result<SalesDetails,
          JOIN sales_order h ON h.id = l.sales_order_id
          JOIN sales_order_status hs ON hs.id = h.status_id
          JOIN sales_order_line_status ls ON ls.id = l.status_id
-         WHERE hs.open AND ls.open AND coalesce(l.promised_at, l.requested_at) IS NULL",
+         WHERE hs.open AND ls.open AND l.promised_at IS NULL AND l.requested_at IS NULL",
     )
     .fetch_all(db)
     .await?;

@@ -2012,3 +2012,21 @@ async fn wait_for_locks(pool: &PgPool, expected: i64) -> TestResult {
     .await??;
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rollover_uses_the_requested_sales_date(pool: PgPool) -> TestResult {
+    let p = purchase(&pool).await?;
+    let first = p.reserve(10, 5, 10, None).await?;
+    p.reserve(20, 5, 12, None).await?;
+    sqlx::query("UPDATE sales_order_line SET promised_at=$1 WHERE line_number=10")
+        .bind(at(14))
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE system_setting SET sales_date='requested'")
+        .execute(&pool)
+        .await?;
+    let result = receive_po_line(&pool, p.receipt(5)).await?;
+    assert_eq!(result.rolled.len(), 1);
+    assert_eq!(result.rolled[0].inbound_id, first);
+    Ok(())
+}

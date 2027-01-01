@@ -1583,6 +1583,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0038](migrations/0038_simulation_metric_facts.sql) saves historical units, types, demand, rates, shared stops and recording keys.
 - [0040](migrations/0040_simulation_center_details.sql) saves daily gaps, waits and stops in open time.
 - [0041](migrations/0041_simulation_purchase_cost_days.sql) saves daily purchases, job differences and losses.
+- [0046](migrations/0046_sales_date.sql) adds the sales date choice to the system and each MRP run.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.
@@ -1671,6 +1672,9 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   `expiring_stock` gives the last usable day and unused quantity. This includes phantom pools.
   Lot lines never receive `excess_within_horizon`, `cancel` or `decrease_qty`.
 - Orders. A scheduled release sets a date for part of an order line. Extraction reconciles all releases against the open line total and keeps any remainder on the line.
+- Sales dates. The system setting `sales_date` defaults to `promised`. Run `wamn-mrp set-sales-date requested` to use the customer request or `wamn-mrp set-sales-date promised` to use the promise. The API accepts the same values at `PUT /api/setting/capacity`. A full reset restores `promised`.
+  If one date is missing, use the other. With neither date, plan open demand for today and warn. Releases keep their scheduled dates. Purchases keep their own rule.
+  MRP saves the choice and uses it for demand and forecast consumption. Fixed links use the need dates of the published plan. Shared scheduling uses the choice saved in that plan and reads current sales dates. An edit can change the date. An undated sale uses the day of the schedule snapshot. Each simulation saves one choice at start for all policies and measures lateness against those dates.
 - Receipt progress. Each receipt carries `received_qty` in base units. Count purchases once across lines and releases, built output for work orders and units already dispatched for transfers awaiting dispatch. Only a work order with built output or consumed input has `started = true`.
 - Reservations. A hard allocation reserves supply for specific demand. Even during inspection or a delivery delay, active and unexpired reservations take precedence.
 - Future reservations. Extraction records receipt units reserved for demand outside the calculation horizon in `withheld_qty` and excludes them from `remaining_qty`. Reservations for retained demand stay in hard allocations.
@@ -2067,7 +2071,7 @@ The MRP document or an explicit user decision sets these rules.
 | No. | Default | Behavior | Affects |
 | ---: | --- | --- | --- |
 | 1 | Demand priority | Extraction assigns external demand priority zero. After hard reservations, the planner sorts by need date, ascending priority and stable identity. | allocation |
-| 2 | Date sources | Releases use `scheduled_at`, lines prefer `promised_at` over `requested_at`, and jobs prefer `planned_end_at` over `required_completion_at`. Transfers use `dispatch_at` and `delivery_at`. Work inputs use the operation start, then the job start. For undated demand, extraction uses Day 0 and reservation rollover uses the local posting date. | dates, coverage, allocation |
+| 2 | Date sources | Releases use `scheduled_at`, sales lines follow `sales_date` and fall back to the other date, purchase lines prefer `promised_at` over `requested_at`, and jobs prefer `planned_end_at` over `required_completion_at`. Transfers use `dispatch_at` and `delivery_at`. Work inputs use the operation start, then the job start. For undated demand, extraction uses Day 0 and reservation rollover uses the local posting date. | dates, coverage, allocation |
 | 3 | Overdue supply | Each open receipt past its date counts on Day 0, with a `late_component` message. Only a receipt without a date counts as uncertain. Reservations remain, but free uncertain units neither prevent replacement nor increase inventory position. | dates, coverage, allocation, quantities |
 | 4 | Base units | Extraction converts quantities to the family base unit before aggregation. Allocations require compatible units and exact conversion, including both the transferred quantity and the remainder of a split reservation. | quantities, allocation |
 | 5 | Posting scope | `ops.rs` updates balances and reservations directly in one transaction per purchase receipt or build. At adoption, WAMN supplies the posting commands and inventory history. | quantities, allocation |

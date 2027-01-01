@@ -16125,6 +16125,13 @@
           "plan_capacity": {
             "type": "boolean"
           },
+          "sales_date": {
+            "enum": [
+              "promised",
+              "requested"
+            ],
+            "type": "string"
+          },
           "simulation": {
             "type": "boolean"
           },
@@ -16168,6 +16175,7 @@
           "id",
           "open_order_tolerance_days",
           "plan_capacity",
+          "sales_date",
           "simulation",
           "snapshot_at",
           "snapshot_uri",
@@ -20243,6 +20251,13 @@
           "plan_capacity": {
             "type": "boolean"
           },
+          "sales_date": {
+            "enum": [
+              "promised",
+              "requested"
+            ],
+            "type": "string"
+          },
           "singleton_key": {
             "type": "boolean"
           },
@@ -20268,6 +20283,7 @@
           "max_plan_rows",
           "open_order_tolerance_days",
           "plan_capacity",
+          "sales_date",
           "singleton_key",
           "supply_links",
           "timezone"
@@ -25714,6 +25730,7 @@
         ],
         "system_setting": [
           "combine_start",
+          "sales_date",
           "supply_links",
           "timezone"
         ],
@@ -29399,6 +29416,7 @@
           "engine_version",
           "error_message",
           "forecast_scenario",
+          "sales_date",
           "snapshot_uri",
           "status",
           "subsidiary.number",
@@ -31991,6 +32009,7 @@
           "engine_version",
           "error_message",
           "forecast_scenario",
+          "sales_date",
           "snapshot_uri",
           "status",
           "subsidiary.number",
@@ -35576,6 +35595,14 @@
                   "plan_capacity": {
                     "type": "boolean"
                   },
+                  "sales_date": {
+                    "description": "Preferred sales line date. Omit to keep the current setting.",
+                    "enum": [
+                      "promised",
+                      "requested"
+                    ],
+                    "type": "string"
+                  },
                   "supply_links": {
                     "enum": [
                       "shared",
@@ -35661,6 +35688,14 @@
                     "plan_capacity": {
                       "type": "boolean"
                     },
+                    "sales_date": {
+                      "description": "Preferred sales line date. Omit to keep the current setting.",
+                      "enum": [
+                        "promised",
+                        "requested"
+                      ],
+                      "type": "string"
+                    },
                     "supply_links": {
                       "enum": [
                         "shared",
@@ -35679,6 +35714,7 @@
                     "max_plan_rows",
                     "open_order_tolerance_days",
                     "plan_capacity",
+                    "sales_date",
                     "supply_links"
                   ],
                   "type": "object"
@@ -36344,6 +36380,13 @@
                             "minimum": 0,
                             "type": "integer"
                           },
+                          "sales_date": {
+                            "enum": [
+                              "promised",
+                              "requested"
+                            ],
+                            "type": "string"
+                          },
                           "seed": {
                             "type": [
                               "integer",
@@ -36446,6 +36489,7 @@
                           "remaining_seconds",
                           "replans_done",
                           "replans_total",
+                          "sales_date",
                           "seed",
                           "start_date",
                           "start_preset",
@@ -44051,6 +44095,13 @@
                       "minimum": 0,
                       "type": "integer"
                     },
+                    "sales_date": {
+                      "enum": [
+                        "promised",
+                        "requested"
+                      ],
+                      "type": "string"
+                    },
                     "seed": {
                       "type": [
                         "integer",
@@ -44194,6 +44245,7 @@
                     "remaining_seconds",
                     "replans_done",
                     "replans_total",
+                    "sales_date",
                     "seed",
                     "settings",
                     "short_production",

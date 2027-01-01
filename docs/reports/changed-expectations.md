@@ -166,3 +166,10 @@ These changes compare with `a057772`. With capacity off, a lot's MRP start canno
 | Same test (release) | 38511 lots, 55 decreases, 5439480609563888248 | 38226 lots, 55 decreases, 15359709805194380373 | Same rule across 200 plants. |
 | `default_plan_digests` | 13484483150210204483, 13200587712302910974 | 6150294441070626383, 13200587712302910974 | Only the first plan has capacity off. |
 | `capacity_01_old_snapshots_and_disabled_plans` | 11261730869910750757 | 10788164239427819417 | The checksum includes MRP starts. In the original 1000 snapshots with capacity off, 1643 lots across 311 seeds started after required release in MRP. All were POQ splits with index above 1. |
+
+## Sales dates
+
+Only two lists of simulation settings changed. No expected number changed.
+
+* `crates/wamn-sim/tests/launch.rs` in `stored_settings_have_every_value_that_the_run_uses` now expects `sales_date` to be `promised` on a new run with the defaults.
+* `crates/wamn-sim/tests/store.rs` in `a_finished_run_reads_back_every_value` now expects `sales_date` to be `promised` when an old run has no stored choice.

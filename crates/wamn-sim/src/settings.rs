@@ -90,6 +90,8 @@ pub struct CompleteSettings {
     pub test: Option<Value>,
     /// The planning time zone. The start data must have the same one.
     pub timezone: String,
+    /// Preferred sales line date for all policies.
+    pub sales_date: String,
 }
 
 struct Field {
@@ -812,17 +814,8 @@ pub(crate) async fn complete(
     // Not every caller gets its settings from parse_settings.
     settings.run.validate(processors())?;
     let mut tx = start_read::open(pool, &settings.run).await?;
-    let (
-        timezone,
-        plan_capacity,
-        limit,
-        buffer,
-        combine_days,
-        holding_cost_pct,
-        tolerance,
-        period,
-        start,
-    ): (
+    type SystemSettings = (
+        String,
         String,
         bool,
         Decimal,
@@ -832,8 +825,20 @@ pub(crate) async fn complete(
         Option<i32>,
         i32,
         String,
-    ) = sqlx::query_as(
-        "SELECT timezone, plan_capacity, capacity_limit_pct, capacity_buffer_days, combine_days,
+    );
+    let (
+        timezone,
+        sales_date,
+        plan_capacity,
+        limit,
+        buffer,
+        combine_days,
+        holding_cost_pct,
+        tolerance,
+        period,
+        start,
+    ): SystemSettings = sqlx::query_as(
+        "SELECT timezone, sales_date, plan_capacity, capacity_limit_pct, capacity_buffer_days, combine_days,
                 holding_cost_pct, open_order_tolerance_days, capacity_period_days, combine_start
          FROM system_setting WHERE singleton_key",
     )
@@ -921,6 +926,7 @@ pub(crate) async fn complete(
                 data_sets: Vec::new(),
                 test,
                 timezone,
+                sales_date,
             },
             warm_up_omitted: warm_up_omitted && !is_state,
             origins,
@@ -930,7 +936,8 @@ pub(crate) async fn complete(
 }
 
 // These fields are results of the start. A new start does not accept them.
-const ADDED: [&str; 9] = [
+const ADDED: [&str; 10] = [
+    "sales_date",
     "timezone",
     "counted_from",
     "end_date",
@@ -973,6 +980,7 @@ pub(crate) fn document(settings: &CompleteSettings) -> Result<Value, Error> {
         document["test"] = test.clone();
     }
     document["note"] = json!(settings.note);
+    document["sales_date"] = json!(settings.sales_date);
     document["timezone"] = json!(settings.timezone);
     document["counted_from"] = json!(run.counted_from());
     document["end_date"] = json!(run.end_date());
@@ -1017,6 +1025,7 @@ mod tests {
             data_sets: Vec::new(),
             test: None,
             timezone: "UTC".into(),
+            sales_date: "promised".into(),
         };
         let stored = document(&settings).unwrap();
         let rows = stored["condition_matrix"].as_array().unwrap().iter();

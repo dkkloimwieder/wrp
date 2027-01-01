@@ -150,6 +150,7 @@ pub struct Extracted {
 pub(crate) struct UsedSettings {
     pub(crate) plan_capacity: bool,
     pub(crate) combine_days: Option<u32>,
+    pub(crate) sales_date: &'static str,
     pub(crate) tolerance: Option<i32>,
     pub(crate) period: i32,
     pub(crate) start: &'static str,
@@ -360,9 +361,20 @@ struct WorkHours<'a> {
 pub async fn extract_with_work(
     db: &mut PgConnection,
     options: &ExtractOptions,
+    sales_date: &str,
 ) -> Result<(Extracted, OpeningHours), Error> {
     let mut work = OpeningHours::default();
-    let (data, _) = read_inputs(db, options, &mut None, None, Some(&mut work)).await?;
+    let (data, _) = read_inputs(
+        db,
+        options,
+        &mut None,
+        None,
+        Some(Consumer::Simulation {
+            work: &mut work,
+            sales_date,
+        }),
+    )
+    .await?;
     Ok((data, work))
 }
 
@@ -373,42 +385,57 @@ pub async fn extract_with_work(
 pub async fn schedule_material(
     db: &mut PgConnection,
     options: &ExtractOptions,
+    sales_date: &str,
     scheduled: &BTreeSet<Uuid>,
     ejected: &BTreeSet<Uuid>,
 ) -> Result<PlanningSnapshot, Error> {
     let mut options = options.clone();
     options.plan_capacity = Some(false);
-    Ok(read_rows(
+    Ok(read_inputs(
         db,
         &options,
         &mut None,
         None,
-        None,
-        Some((scheduled, ejected)),
+        Some(Consumer::Schedule {
+            scheduled,
+            ejected,
+            sales_date,
+        }),
     )
     .await?
     .0
     .snapshot)
 }
 
+// Only these readers have a sales date choice from an earlier snapshot.
+enum Consumer<'a> {
+    Simulation {
+        work: &'a mut OpeningHours,
+        sales_date: &'a str,
+    },
+    Schedule {
+        scheduled: &'a BTreeSet<Uuid>,
+        ejected: &'a BTreeSet<Uuid>,
+        sales_date: &'a str,
+    },
+}
+
 async fn read_inputs(
     db: &mut PgConnection,
     options: &ExtractOptions,
     used: &mut Option<UsedSettings>,
-    editing: Option<&mut catalog::Faults>,
-    work: Option<&mut OpeningHours>,
-) -> Result<(Extracted, Option<String>), Error> {
-    read_rows(db, options, used, editing, work, None).await
-}
-
-async fn read_rows(
-    db: &mut sqlx::PgConnection,
-    options: &ExtractOptions,
-    used: &mut Option<UsedSettings>,
     mut editing: Option<&mut catalog::Faults>,
-    mut work: Option<&mut OpeningHours>,
-    scheduled: Option<(&BTreeSet<Uuid>, &BTreeSet<Uuid>)>,
+    consumer: Option<Consumer<'_>>,
 ) -> Result<(Extracted, Option<String>), Error> {
+    let (mut work, scheduled, saved_sales_date) = match consumer {
+        None => (None, None, None),
+        Some(Consumer::Simulation { work, sales_date }) => (Some(work), None, Some(sales_date)),
+        Some(Consumer::Schedule {
+            scheduled,
+            ejected,
+            sales_date,
+        }) => (None, Some((scheduled, ejected)), Some(sales_date)),
+    };
     if let Some(limit) = options.capacity_limit_pct
         && !(Decimal::ONE..=Decimal::ONE_HUNDRED).contains(&limit)
     {
@@ -426,11 +453,12 @@ async fn read_rows(
         tolerance,
         period,
         start,
-    ) = sqlx::query_as::<_, (i64, Uuid, String, Option<String>, i32, Option<i64>, Option<i32>, Option<i32>, i32, String)>(
+        sales_date,
+    ) = sqlx::query_as::<_, (i64, Uuid, String, Option<String>, i32, Option<i64>, Option<i32>, Option<i32>, i32, String, String)>(
         "SELECT c.last_firming_seq, p.id, s.timezone,
                 CASE WHEN coalesce($1, s.plan_capacity) THEN trim_scale(s.capacity_limit_pct)::text END,
                 s.capacity_buffer_days, s.max_plan_rows, s.combine_days,
-                s.open_order_tolerance_days, s.capacity_period_days, s.combine_start
+                s.open_order_tolerance_days, s.capacity_period_days, s.combine_start, s.sales_date
          FROM mrp_planning_control c JOIN system_setting s USING (singleton_key)
          CROSS JOIN demand_pool p
          WHERE c.singleton_key AND p.is_default
@@ -456,7 +484,13 @@ async fn read_rows(
         "first_need" => ("first_need", mrp_core::CombineStart::FirstNeed),
         _ => return Err(error::unknown("combine_start", start)),
     };
+    let sales_date = match saved_sales_date.unwrap_or(&sales_date) {
+        "promised" => "promised",
+        "requested" => "requested",
+        other => return Err(error::unknown("sales_date", other.to_owned())),
+    };
     *used = Some(UsedSettings {
+        sales_date,
         tolerance,
         period,
         start,
@@ -588,7 +622,15 @@ async fn read_rows(
         }
     } else {
         pending_inputs = work_orders::load(db, &timezone, &mut rows, scheduled).await?;
-        releases = orders::load(db, &timezone, options, &mut rows, &mut data.warnings).await?;
+        releases = orders::load(
+            db,
+            &timezone,
+            sales_date,
+            options,
+            &mut rows,
+            &mut data.warnings,
+        )
+        .await?;
         transfers::load(db, &timezone, &mut rows, &mut data.warnings).await?;
         firm_planned_orders::load(db, &mut rows).await?;
     }

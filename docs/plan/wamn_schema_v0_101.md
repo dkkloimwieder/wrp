@@ -700,7 +700,7 @@ Sold item, ordered/fulfilled quantities, price, and delivery dates.
 | `uom_id` | uuid FK → unit_of_measure.id | Sole line UOM for quantity and price |
 | `unit_price?` | numeric | Price per one line UOM |
 | `requested_at?` | timestamptz | Customer-requested delivery time |
-| `promised_at?` | timestamptz | Seller-committed delivery |
+| `promised_at?` | timestamptz | Seller-committed delivery. The system setting `sales_date` selects the promise or the request for planning. |
 | `closed_at?` | timestamptz | Line closure |
 
 **Note:** UQ `(sales_order_id, line_number)`.

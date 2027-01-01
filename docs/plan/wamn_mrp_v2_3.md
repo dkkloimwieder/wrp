@@ -140,8 +140,14 @@ Migration 0012 adds `combine_days` to `system_setting` and `mrp_run`. The number
 Migration 0013 adds the inputs and the result of the standard cost (section 4.6). MRP does not read them.
 Migration 0020 adds `whole_units` to `unit_of_measure_type` for items that nobody can split (section 4.1).
 Migration 0021 adds `scrapped_quantity` to `work_order` and `work_order_operation` (section 4.2).
+Migration 0046 adds `sales_date` to `system_setting` and `mrp_run`. Each run saves the choice used for extraction. Older runs used `promised`.
+The function `sales_line_date` selects the preferred timestamp or the other one if the preferred one is missing.
 
 ```sql
+ALTER TABLE system_setting
+    ADD COLUMN sales_date text NOT NULL DEFAULT 'promised'
+        CHECK (sales_date IN ('promised', 'requested'));
+
 ALTER TABLE system_setting
     ADD COLUMN plan_capacity boolean NOT NULL DEFAULT false,
     ADD COLUMN capacity_limit_pct numeric NOT NULL DEFAULT 90
@@ -440,6 +446,7 @@ CREATE TABLE mrp_run (
     display_horizon_days  integer NOT NULL DEFAULT 180 CHECK (display_horizon_days > 0),
     calc_horizon_date     date NOT NULL,
     forecast_scenario     text NOT NULL DEFAULT 'baseline',
+    sales_date            text NOT NULL DEFAULT 'promised' CHECK (sales_date IN ('promised', 'requested')),
     simulation            boolean NOT NULL DEFAULT false,
     plan_capacity         boolean NOT NULL DEFAULT false,  -- effective run setting
     combine_days          integer CHECK (combine_days >= 0), -- effective run setting, NULL = policy of each item
@@ -977,8 +984,9 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
      to get `received_qty`. For the residual line, set `received_qty` to the part of
      `purchase_order_line.received_quantity` left after all release assignments.
    * Attribute cumulative sales fulfillment once to closed releases first, then open releases, in schedule order within each group, then to the line remainder.
-   * For forecast consumption, use the release date for each release.
-     For the line remainder, use `promised_at`, then `requested_at` if the promise date is missing.
+   * Use the same sales date for demand, forecast consumption and the order of allocation by need.
+     Each release uses `scheduled_at`. For the line remainder, `system_setting.sales_date` selects `promised_at` with `promised` (default) or `requested_at` with `requested`. If one date is missing, use the other.
+     Store the choice in `mrp_run.sales_date`. Older runs used `promised`. Purchases still use the promise first.
      If both dates are missing, use `snapshot_date` for the open quantity and warn that MRP plans it for today. Name the order, line and item.
      Use that date for fulfilled units only if the header and line are open and the line has no releases.
      A release of any status prevents this fallback for fulfilled units.

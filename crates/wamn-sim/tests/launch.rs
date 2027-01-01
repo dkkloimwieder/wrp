@@ -96,6 +96,7 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
     });
     assert_eq!(record.start_settings(), expected);
     let mut stored = expected.clone();
+    stored["sales_date"] = json!("promised");
     stored["timezone"] = json!("America/New_York");
     stored["counted_from"] = json!(day(5));
     stored["end_date"] = json!(day(15));
