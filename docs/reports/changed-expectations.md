@@ -152,3 +152,17 @@ These changes supersede the earlier sales results above.
 | `days_without_recordings_use_first_midnight` | 24 hours at run start | 25 hours | A run on November 3 in Havana includes both midnight hours. |
 | `repeated_monday_preserves_weekly_gap` | 7,200 and 3,600 seconds | 3,600 and 7,200 seconds | The first Monday midnight starts the new week. |
 | `a_plan_can_start_in_each_pass_of_a_repeated_midnight_hour` | Second pass starts 30 minutes before the snapshot. First dispatch and arrival at 01:00 UTC. | Second pass starts 90 minutes before the snapshot. First dispatch at 00:30 UTC and arrival at 01:30 UTC. | Both passes share the first midnight. Transit preserves local time. |
+
+## Material dates without capacity (wrp-bog)
+
+These changes compare with `a057772`. With capacity off, a lot's MRP start cannot fall after its required release. A split POQ lot can cover a later need while keeping the schedule of the first need.
+
+| Test | Before | After | Rule |
+|---|---|---|---|
+| `poq_split_ranks_the_parent_refill_between_two_sales_by_its_actual_peg`, renamed `poq_split_gives_parts_to_both_sales_before_the_parent_refill` | B to lots 1 and 2. Sales covered 1 and 0. | B to lots 1 and 3. Sales covered 1 and 1. | All three MRP starts are D0. Both sales take parts before the refill. |
+| `plans_without_capacity_and_late_orders_keep_their_digest` (debug) | 11644 lots, 1270678623107816865 | 11543 lots, 17614844887257236139 | Earlier part needs change which shortages share lots. |
+| Same test (release) | 113106 lots, 2150636309374643790 | 112542 lots, 16823005732192863461 | Same rule across 1000 plants. |
+| `advice_with_fractions_keeps_its_digest` (debug) | 7748 lots, 13 decreases, 13283839204715676519 | 7723 lots, 13 decreases, 16781428711517890495 | Earlier part needs change lots. The number of decreases stays the same. |
+| Same test (release) | 38511 lots, 55 decreases, 5439480609563888248 | 38226 lots, 55 decreases, 15359709805194380373 | Same rule across 200 plants. |
+| `default_plan_digests` | 13484483150210204483, 13200587712302910974 | 6150294441070626383, 13200587712302910974 | Only the first plan has capacity off. |
+| `capacity_01_old_snapshots_and_disabled_plans` | 11261730869910750757 | 10788164239427819417 | The checksum includes MRP starts. In the original 1000 snapshots with capacity off, 1643 lots across 311 seeds started after required release in MRP. All were POQ splits with index above 1. |

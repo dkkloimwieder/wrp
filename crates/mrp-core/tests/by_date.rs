@@ -74,9 +74,9 @@ fn plans_without_capacity_and_late_orders_keep_their_digest() {
     let mut digest = 0xcbf2_9ce4_8422_2325_u64;
     let mut lots = 0;
     let (plants, expected) = if cfg!(debug_assertions) {
-        (100, (11_644, 1_270_678_623_107_816_865))
+        (100, (11_543, 17_614_844_887_257_236_139))
     } else {
-        (1000, (113_106, 2_150_636_309_374_643_790))
+        (1000, (112_542, 16_823_005_732_192_863_461))
     };
     for seed in 0..plants {
         let sets = [
@@ -150,9 +150,9 @@ fn advice_with_fractions_keeps_its_digest() {
         s
     });
     let expected = if cfg!(debug_assertions) {
-        (7_748, 13, 13_283_839_204_715_676_519)
+        (7_723, 13, 16_781_428_711_517_890_495)
     } else {
-        (38_511, 55, 5_439_480_609_563_888_248)
+        (38_226, 55, 15_359_709_805_194_380_373)
     };
     assert_eq!(plan_digest(plants), expected);
 }
@@ -242,4 +242,80 @@ fn with_free_hours_no_item_is_later_or_lower_than_without_capacity() {
         worse.len(),
         worse.join("\n")
     );
+}
+
+#[test]
+fn shortage_parts_arrive_by_release_without_capacity() {
+    use mrp_core::{EnabledSupply, SupplyRef, TriggerType};
+    use std::collections::BTreeMap;
+
+    let mut links = 0;
+    let mut past = 0;
+    let mut fenced = 0;
+    let mut later_source = 0;
+    let mut failures = Vec::new();
+    for seed in 0..100 {
+        let mut s = plant(
+            seed,
+            Features(if seed % 2 == 0 { "psltv" } else { "psltvf" }),
+        );
+        s.capacity = None;
+        let result = plan(&s).unwrap();
+        let orders: BTreeMap<_, _> = result.planned_orders.iter().map(|o| (o.id, o)).collect();
+        let needs: BTreeMap<_, _> = result.requirements.iter().map(|r| (r.id, r)).collect();
+        for peg in &result.peggings {
+            let Some(EnabledSupply::PlannedOrder(parent)) =
+                needs[&peg.requirement_id].enables_supply
+            else {
+                continue;
+            };
+            let SupplyRef::Planned(id) = peg.supply else {
+                continue;
+            };
+            let part = orders[&id];
+            if part.trigger_type != TriggerType::MrpShortage {
+                continue;
+            }
+            links += 1;
+            let release = orders[&parent].release_date;
+            if part.available_date <= release {
+                continue;
+            }
+            let policy = s
+                .policies
+                .iter()
+                .find(|p| {
+                    p.item_id == part.node.item_id
+                        && p.site_location_id == part.node.site_location_id
+                })
+                .unwrap();
+            if part.required_release_date < s.snapshot_date {
+                past += 1;
+            } else if part.required_release_date
+                < s.snapshot_date + chrono::Days::new(policy.planning_time_fence_days.into())
+            {
+                fenced += 1;
+            } else if s
+                .sources
+                .iter()
+                .filter(|src| {
+                    src.item_id == part.node.item_id
+                        && src.site_location_id == part.node.site_location_id
+                })
+                .all(|src| src.effective_date > Some(release))
+            {
+                later_source += 1;
+            } else {
+                failures.push(format!(
+                    "seed {seed}, parent {parent:?} released {release}, part {part:?}"
+                ));
+            }
+        }
+    }
+    eprintln!(
+        "{links} links, {past} before today, {fenced} inside fence, {later_source} later source, {} unexplained",
+        failures.len()
+    );
+    assert!(links > 0);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

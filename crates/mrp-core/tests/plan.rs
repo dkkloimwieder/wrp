@@ -1101,8 +1101,7 @@ fn poq_keeps_a_parent_refill_behind_customer_demand_for_components() -> Result<(
 }
 
 #[test]
-fn poq_split_ranks_the_parent_refill_between_two_sales_by_its_actual_peg() -> Result<(), PlanError>
-{
+fn poq_split_gives_parts_to_both_sales_before_the_parent_refill() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let parent = b.item("P");
     let item = b.item("A");
@@ -1133,6 +1132,7 @@ fn poq_split_ranks_the_parent_refill_between_two_sales_by_its_actual_peg() -> Re
     assert_eq!(lots.len(), 3);
     let reserve = DemandRef::PlannedWorkOrder(refill.id);
     for (lot, demand) in lots.iter().zip([&first, &reserve, &second]) {
+        assert_eq!(lot.mrp_start_date, Some(day(0)));
         assert_eq!(lot.quantity, Decimal::ONE);
         let row = result.requirement(demand).expect("missing A demand");
         assert_eq!(
@@ -1140,15 +1140,16 @@ fn poq_split_ranks_the_parent_refill_between_two_sales_by_its_actual_peg() -> Re
             Some(&SupplyRef::Planned(lot.id))
         );
     }
-    for (sale, covered) in [(&first, Decimal::ONE), (&second, Decimal::ZERO)] {
+    for sale in [&first, &second] {
         let row = result.requirement(sale).expect("missing sale");
         assert_eq!(
-            row.covered_on_time_qty, covered,
+            row.covered_on_time_qty,
+            Decimal::ONE,
             "sale due {}",
             row.need_date
         );
     }
-    for (lot, expected) in lots.iter().zip([Some(&stock), Some(&stock), None]) {
+    for (lot, expected) in lots.iter().zip([Some(&stock), None, Some(&stock)]) {
         let input = result
             .requirement(&DemandRef::PlannedWorkOrder(lot.id))
             .expect("missing B demand");

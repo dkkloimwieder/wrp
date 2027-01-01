@@ -1141,6 +1141,9 @@ use the earliest usable receipt first. This date order says which demand the
 order covers. With a tolerance, rank an open order by its expected arrival
 minus the tolerance, even when the tolerance is zero.
 Use `mrp_start_date` to calculate material quantities.
+With capacity off, first set the schedule of the lot. Then take the earlier
+of `mrp_start_date` and `required_release_date` as its MRP start.
+Keep `mrp_due_date` unchanged.
 Use the scheduled need date to check whether a lot is still usable.
 
 **Hours by date.** Publishing a schedule firms planned work in the same transaction.
