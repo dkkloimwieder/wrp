@@ -246,10 +246,22 @@ fn with_free_hours_no_item_is_later_or_lower_than_without_capacity() {
 
 #[test]
 fn shortage_parts_arrive_by_release_without_capacity() {
-    use mrp_core::{EnabledSupply, SupplyRef, TriggerType};
+    check_shortage_parts(false);
+}
+
+#[test]
+fn shortage_bought_parts_arrive_by_release_with_capacity() {
+    check_shortage_parts(true);
+}
+
+fn check_shortage_parts(with_capacity: bool) {
+    use mrp_core::{EnabledSupply, OrderType, SupplyRef, TriggerType};
     use std::collections::BTreeMap;
 
     let mut links = 0;
+    let mut bought = 0;
+    let mut transferred = 0;
+    let mut made = 0;
     let mut past = 0;
     let mut fenced = 0;
     let mut later_source = 0;
@@ -259,8 +271,21 @@ fn shortage_parts_arrive_by_release_without_capacity() {
             seed,
             Features(if seed % 2 == 0 { "psltv" } else { "psltvf" }),
         );
-        s.capacity = None;
+        if with_capacity {
+            assert!(s.capacity.is_some(), "seed {seed}");
+        } else {
+            s.capacity = None;
+        }
         let result = plan(&s).unwrap();
+        if with_capacity {
+            assert!(
+                result
+                    .planned_order_loads
+                    .iter()
+                    .any(|load| load.load_s > 0),
+                "no hours booked for seed {seed}"
+            );
+        }
         let orders: BTreeMap<_, _> = result.planned_orders.iter().map(|o| (o.id, o)).collect();
         let needs: BTreeMap<_, _> = result.requirements.iter().map(|r| (r.id, r)).collect();
         for peg in &result.peggings {
@@ -275,6 +300,17 @@ fn shortage_parts_arrive_by_release_without_capacity() {
             let part = orders[&id];
             if part.trigger_type != TriggerType::MrpShortage {
                 continue;
+            }
+            match part.order_type {
+                OrderType::Purchase => bought += 1,
+                OrderType::Transfer => transferred += 1,
+                OrderType::Work => {
+                    made += 1;
+                    if with_capacity {
+                        // Limited hours can delay a made part.
+                        continue;
+                    }
+                }
             }
             links += 1;
             let release = orders[&parent].release_date;
@@ -312,6 +348,7 @@ fn shortage_parts_arrive_by_release_without_capacity() {
             }
         }
     }
+    eprintln!("capacity {with_capacity}, {bought} bought, {transferred} transferred, {made} made");
     eprintln!(
         "{links} links, {past} before today, {fenced} inside fence, {later_source} later source, {} unexplained",
         failures.len()
