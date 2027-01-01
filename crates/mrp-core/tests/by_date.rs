@@ -359,3 +359,6 @@ fn check_shortage_parts(with_capacity: bool) {
 
 #[path = "by_date/balances.rs"]
 mod balances;
+
+#[path = "by_date/promise.rs"]
+mod promise;
