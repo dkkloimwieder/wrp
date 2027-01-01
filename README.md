@@ -487,6 +487,8 @@ The stored item data, the standard costs and the stock values do not change. Eac
 }}
 ```
 
+With capacity planning on, a later plan can start a job earlier, and `order_early_days` helps protect the job by ordering its bought parts in advance.
+
 `check` shows the number of changed items and the average before and after. The [simulation document](docs/plan/wamn_sim_v0_1.md#item-settings) lists all settings and rules.
 
 Scrap can occur at each operation of a job. The planned loss is used first. Later operations then need less time and fewer parts.
