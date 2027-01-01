@@ -44,6 +44,25 @@ fn check(s: &PlanningSnapshot, expected: &[(&PoolNodeKey, OrderType, &[Lot])]) -
     actual.sort();
     wanted.sort();
     assert_eq!(actual, wanted, "all planned lots");
+    for lot in result
+        .planned_orders
+        .iter()
+        .filter(|o| o.order_type == Transfer)
+    {
+        let demand = mrp_core::DemandRef::PlannedTransferOrder(lot.id);
+        let origin = PoolNodeKey {
+            site_location_id: lot.src_site_location_id.clone().unwrap(),
+            ..lot.node.clone()
+        };
+        let needs: Vec<_> = result
+            .requirements_for_demand(&demand)
+            .map(|r| (&r.node, r.required_qty, r.need_date))
+            .collect();
+        assert_eq!(
+            needs,
+            [(&origin, lot.quantity, lot.mrp_start_date.unwrap())]
+        );
+    }
     result
 }
 
@@ -312,10 +331,42 @@ fn open_order(b: &mut SnapshotBuilder, kind: OrderType, main: &PoolNodeKey, gear
     };
 }
 
-fn run_case(case: Case, kind: OrderType, with_bolts: bool) {
+fn weekday_lots(case: Case, kind: OrderType) -> (Lots, Lots) {
+    use Case::*;
+    match case {
+        Open => (&[(2, 8, 10), (6, 9, 12)], &[(11, 4, 9)]),
+        FixedQty => (&[(8, 8, 10), (8, 9, 12)], &[(16, 3, 8), (16, 4, 9)]),
+        Period => (
+            &[(10, 8, 10), (4, 8, 13), (5, 14, 16)],
+            &[(28, 3, 8), (10, 9, 14)],
+        ),
+        Minimum => (&[(12, 8, 10), (8, 9, 12)], &[(24, 3, 8), (16, 4, 9)]),
+        Reserve => (&[(5, 8, 10)], &[(10, 3, 8)]),
+        FirstNeed => (&[(8, 8, 10), (4, 16, 18)], &[(16, 3, 8), (8, 11, 16)]),
+        FixedWeek if kind == Transfer => (&[(4, 8, 10), (8, 11, 14)], &[]),
+        FixedWeek => (&[(4, 8, 10), (8, 10, 14)], &[(8, 3, 8), (16, 7, 10)]),
+    }
+}
+
+fn snapshot(b: SnapshotBuilder, weekdays: bool) -> PlanningSnapshot {
+    let mut s = b.build();
+    if weekdays {
+        for calendar in &mut s.calendars {
+            calendar.workday_mask = 31;
+        }
+    }
+    s
+}
+
+fn run_case(case: Case, kind: OrderType, with_bolts: bool, weekdays: bool) {
     use Case::*;
     use mrp_core::{CombineStart, LotSizingRule, SafetyStockPolicy};
     let (sales, lots, purchases) = table(case);
+    let (lots, purchases) = if weekdays {
+        weekday_lots(case, kind)
+    } else {
+        (lots, purchases)
+    };
     let mut b = SnapshotBuilder::default();
     let (main, gear, bolt) = gear_source(&mut b, kind, with_bolts);
     if let Some(part) = &bolt {
@@ -334,7 +385,7 @@ fn run_case(case: Case, kind: OrderType, with_bolts: bool) {
     for &(qty, date) in sales {
         b.sale(&gear, qty, date);
     }
-    let mut s = b.build();
+    let mut s = snapshot(b, weekdays);
     s.open_order_tolerance_days = Some(0);
     let gear_index = s
         .policies
@@ -394,74 +445,152 @@ fn run_case(case: Case, kind: OrderType, with_bolts: bool) {
 }
 
 macro_rules! cases {
-    ($name:ident, $case:ident) => {
+    ($name:ident, $case:ident, $weekdays:literal) => {
         mod $name {
             use super::*;
             #[test]
             fn purchase() {
-                run_case(Case::$case, Purchase, false);
+                run_case(Case::$case, Purchase, false, $weekdays);
             }
             #[test]
             fn work() {
-                run_case(Case::$case, Work, false);
+                run_case(Case::$case, Work, false, $weekdays);
             }
             #[test]
             fn transfer() {
-                run_case(Case::$case, Transfer, false);
+                run_case(Case::$case, Transfer, false, $weekdays);
             }
             #[test]
             fn g_work_and_purchase() {
-                run_case(Case::$case, Work, true);
+                run_case(Case::$case, Work, true, $weekdays);
             }
         }
     };
 }
 
-cases!(a, Open);
-cases!(b, FixedQty);
-cases!(c, Period);
-cases!(d, Minimum);
-cases!(e, Reserve);
-cases!(f_first_need, FirstNeed);
-cases!(f_fixed, FixedWeek);
+cases!(a, Open, false);
+cases!(b, FixedQty, false);
+cases!(c, Period, false);
+cases!(d, Minimum, false);
+cases!(e, Reserve, false);
+cases!(f_first_need, FirstNeed, false);
+cases!(f_fixed, FixedWeek, false);
 
-fn transfer_gears(kind: OrderType, with_bolts: bool) {
+mod weekdays {
+    use super::*;
+    cases!(a, Open, true);
+    cases!(b, FixedQty, true);
+    cases!(c, Period, true);
+    cases!(d, Minimum, true);
+    cases!(e, Reserve, true);
+    cases!(f_first_need, FirstNeed, true);
+    cases!(f_fixed, FixedWeek, true);
+    #[test]
+    fn h_transfer_and_work() {
+        transfer_gears(Work, false, true);
+    }
+    #[test]
+    fn i_transfer_and_purchase() {
+        transfer_gears(Purchase, false, true);
+    }
+    #[test]
+    fn j_transfer_work_and_purchase() {
+        transfer_gears(Work, true, true);
+    }
+    #[test]
+    fn k_transfer_parts() {
+        transfer_parts(true);
+    }
+    #[test]
+    fn l_shared_part() {
+        shared_part(true);
+    }
+    #[test]
+    fn m_yield() {
+        gear_yield(true);
+    }
+    #[test]
+    fn n_east_open_daily() {
+        let mut b = SnapshotBuilder::default();
+        let gear = b.item("gear");
+        let far = east(&mut b, "gear");
+        make_gear(&mut b, &gear, None);
+        b.transfer(&far, &gear.site_location_id, 2);
+        b.sale(&far, 5, 14);
+        let mut s = b.build();
+        s.calendars[0].workday_mask = 31;
+        check(
+            &s,
+            &[
+                (&far, Transfer, &[(5, 11, 14)]),
+                (&gear, Work, &[(5, 9, 11)]),
+            ],
+        );
+    }
+}
+
+fn transfer_gears(kind: OrderType, with_bolts: bool, weekdays: bool) {
     let mut b = SnapshotBuilder::default();
     let gear = b.item("gear");
     let far = east(&mut b, "gear");
     let bolt = with_bolts.then(|| b.item("bolt"));
-    let mut expected = vec![(&far, Transfer, &[(5, 8, 12)][..])];
+    let transfer: Lots = if weekdays {
+        &[(5, 7, 12)]
+    } else {
+        &[(5, 8, 12)]
+    };
+    let mut expected = vec![(&far, Transfer, transfer)];
     b.transfer(&far, &gear.site_location_id, 4);
     b.sale(&far, 5, 12);
     if kind == Purchase {
         b.buy(&gear, 3);
-        expected.push((&gear, Purchase, &[(5, 5, 8)]));
+        expected.push((
+            &gear,
+            Purchase,
+            if weekdays { &[(5, 2, 7)] } else { &[(5, 5, 8)] },
+        ));
     } else {
         make_gear(&mut b, &gear, bolt.as_ref());
-        expected.push((&gear, Work, &[(5, 6, 8)]));
+        expected.push((
+            &gear,
+            Work,
+            if weekdays { &[(5, 3, 7)] } else { &[(5, 6, 8)] },
+        ));
     }
     if let Some(part) = &bolt {
         b.buy(part, 3);
-        expected.push((part, Purchase, &[(10, 3, 6)]));
+        expected.push((
+            part,
+            Purchase,
+            if weekdays {
+                &[(10, 0, 3)]
+            } else {
+                &[(10, 3, 6)]
+            },
+        ));
     }
-    check(&b.build(), &expected);
+    check(&snapshot(b, weekdays), &expected);
 }
 
 #[test]
 fn h_transfer_and_work() {
-    transfer_gears(Work, false);
+    transfer_gears(Work, false, false);
 }
 #[test]
 fn i_transfer_and_purchase() {
-    transfer_gears(Purchase, false);
+    transfer_gears(Purchase, false, false);
 }
 #[test]
 fn j_transfer_work_and_purchase() {
-    transfer_gears(Work, true);
+    transfer_gears(Work, true, false);
 }
 
 #[test]
 fn k_transfer_parts() {
+    transfer_parts(false);
+}
+
+fn transfer_parts(weekdays: bool) {
     let mut b = SnapshotBuilder::default();
     let bolt = b.item("bolt");
     let gear = east(&mut b, "gear");
@@ -471,17 +600,45 @@ fn k_transfer_parts() {
     make_gear(&mut b, &gear, Some(&far));
     b.sale(&gear, 5, 12);
     check(
-        &b.build(),
+        &snapshot(b, weekdays),
         &[
-            (&gear, Work, &[(5, 10, 12)]),
-            (&far, Transfer, &[(10, 9, 10)]),
-            (&bolt, Purchase, &[(10, 6, 9)]),
+            (
+                &gear,
+                Work,
+                if weekdays {
+                    &[(5, 9, 12)]
+                } else {
+                    &[(5, 10, 12)]
+                },
+            ),
+            (
+                &far,
+                Transfer,
+                if weekdays {
+                    &[(10, 8, 9)]
+                } else {
+                    &[(10, 9, 10)]
+                },
+            ),
+            (
+                &bolt,
+                Purchase,
+                if weekdays {
+                    &[(10, 3, 8)]
+                } else {
+                    &[(10, 6, 9)]
+                },
+            ),
         ],
     );
 }
 
 #[test]
 fn l_shared_part() {
+    shared_part(false);
+}
+
+fn shared_part(weekdays: bool) {
     let mut b = SnapshotBuilder::default();
     let [pump, gear, bolt] = ["pump", "gear", "bolt"].map(|name| b.item(name));
     let parts = b.bom(&pump);
@@ -492,30 +649,50 @@ fn l_shared_part() {
     b.buy(&bolt, 3);
     b.sale(&pump, 4, 10);
     check(
-        &b.build(),
+        &snapshot(b, weekdays),
         &[
             (&pump, Work, &[(4, 9, 10)]),
             (&gear, Work, &[(4, 7, 9)]),
-            (&bolt, Purchase, &[(8, 4, 7), (12, 6, 9)]),
+            (
+                &bolt,
+                Purchase,
+                if weekdays {
+                    &[(8, 2, 7), (12, 4, 9)]
+                } else {
+                    &[(8, 4, 7), (12, 6, 9)]
+                },
+            ),
         ],
     );
 }
 
 #[test]
 fn m_yield() {
+    gear_yield(false);
+}
+
+fn gear_yield(weekdays: bool) {
     let mut b = SnapshotBuilder::default();
     let gear = b.item("gear");
     let bolt = b.item("bolt");
     make_gear(&mut b, &gear, Some(&bolt));
     b.buy(&bolt, 3);
     b.sale(&gear, 8, 10);
-    let mut s = b.build();
+    let mut s = snapshot(b, weekdays);
     s.sources[0].yield_pct = 80.into();
     let result = check(
         &s,
         &[
             (&gear, Work, &[(8, 8, 10)]),
-            (&bolt, Purchase, &[(20, 5, 8)]),
+            (
+                &bolt,
+                Purchase,
+                if weekdays {
+                    &[(20, 3, 8)]
+                } else {
+                    &[(20, 5, 8)]
+                },
+            ),
         ],
     );
     assert_eq!(
@@ -599,3 +776,42 @@ reorder_case!(reorder_at_point, 9, Some((1, 0)), false, Some(12));
 reorder_case!(reorder_above, 9, Some((6, 10)), false, None);
 reorder_case!(reorder_fixed, 5, Some((6, 10)), true, Some(10));
 reorder_case!(reorder_open, 5, None, false, None);
+
+fn tolerance(kind: OrderType, days: Option<u32>, lot: Lot) {
+    let mut b = SnapshotBuilder::default();
+    let (main, gear, _) = gear_source(&mut b, kind, false);
+    match kind {
+        Purchase => b.po(&gear, 10, 12),
+        Work => b.work_order(&gear, 10, 10, 12, Some(2)),
+        Transfer => b.transfer_in_transit("line", &gear, &main.site_location_id, 10, 12),
+    };
+    b.sale(&gear, 6, 8);
+    b.sale(&gear, 6, 14);
+    let mut s = b.build();
+    s.open_order_tolerance_days = days;
+    check(&s, &[(&gear, kind, &[lot])]);
+}
+
+macro_rules! tolerance_cases {
+    ($name:ident,$days:expr,$lot:expr) => {
+        mod $name {
+            use super::*;
+            #[test]
+            fn purchase() {
+                tolerance(Purchase, $days, $lot);
+            }
+            #[test]
+            fn work() {
+                tolerance(Work, $days, $lot);
+            }
+            #[test]
+            fn transfer() {
+                tolerance(Transfer, $days, $lot);
+            }
+        }
+    };
+}
+tolerance_cases!(tolerance_none, None, (2, 12, 14));
+tolerance_cases!(tolerance_zero, Some(0), (6, 6, 8));
+tolerance_cases!(tolerance_three, Some(3), (6, 6, 8));
+tolerance_cases!(tolerance_four, Some(4), (2, 12, 14));
