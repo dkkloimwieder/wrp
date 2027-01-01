@@ -413,6 +413,7 @@ fn summary(record: &RunRecord) -> Map<String, Value> {
         ("counted_from", settings["counted_from"].clone()),
         ("end_date", settings["end_date"].clone()),
         ("timezone", settings["timezone"].clone()),
+        ("sales_date", settings["sales_date"].clone()),
         ("warm_up_days", settings["warm_up_days"].clone()),
         ("days", settings["days"].clone()),
         ("max_extra_days", settings["max_extra_days"].clone()),

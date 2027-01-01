@@ -785,3 +785,16 @@ async fn standard_cost_prints_all_errors_or_the_number_of_items(pool: PgPool) ->
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn set_sales_date(pool: PgPool) -> Result<()> {
+    failure(&pool, &["set-sales-date", "other"])?;
+    for date in ["requested", "promised"] {
+        success(&pool, &["set-sales-date", date])?;
+        let saved: String = sqlx::query_scalar("SELECT sales_date FROM system_setting")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(saved, date);
+    }
+    Ok(())
+}

@@ -182,9 +182,9 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     }
 
     let mut tx = conn.begin().await?;
-    let (admission_seq, base_firming_seq, timezone) = if simulation {
+    let (admission_seq, base_firming_seq, timezone, sales_date) = if simulation {
         sqlx::query_as(
-            "SELECT 0::bigint, last_firming_seq, timezone
+            "SELECT 0::bigint, last_firming_seq, timezone, sales_date
              FROM mrp_planning_control JOIN system_setting USING (singleton_key)
              WHERE singleton_key",
         )
@@ -198,11 +198,11 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     sqlx::query(concat!(
         "INSERT INTO mrp_run
             (id, subsidiary_id, admission_seq, base_firming_seq, status, engine_version,
-             snapshot_at, display_horizon_days, calc_horizon_date, forecast_scenario, simulation)
+             snapshot_at, display_horizon_days, calc_horizon_date, forecast_scenario, simulation, sales_date)
          VALUES ($1, $2, $3, $4, 'running', $5, $6, $7,
                  ",
         crate::planning_date_sql!("$6", "$8::text"),
-        " + $7, $9, $10)"
+        " + $7, $9, $10, $11)"
     ))
     .bind(run_id)
     .bind(extract.scope_subsidiary_id)
@@ -214,6 +214,7 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     .bind(&timezone)
     .bind(&extract.forecast_scenario)
     .bind(simulation)
+    .bind(sales_date)
     .execute(&mut *tx)
     .await
     .map_err(
@@ -236,11 +237,11 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     })
 }
 
-async fn admit_authoritative(db: &mut PgConnection) -> Result<(i64, i64, String), Error> {
+async fn admit_authoritative(db: &mut PgConnection) -> Result<(i64, i64, String, String), Error> {
     let admission = sqlx::query_as(
         "UPDATE mrp_planning_control c SET next_admission_seq = next_admission_seq + 1
          FROM system_setting s WHERE c.singleton_key AND s.singleton_key
-         RETURNING next_admission_seq, last_firming_seq, s.timezone",
+         RETURNING next_admission_seq, last_firming_seq, s.timezone, s.sales_date",
     )
     .fetch_one(&mut *db)
     .await?;
@@ -320,7 +321,7 @@ pub(crate) async fn record_snapshot(
     write()?;
     sqlx::query(
         "UPDATE mrp_run SET base_firming_seq = $2, calc_horizon_date = $3, snapshot_uri = $4,
-             plan_capacity = $5, combine_days = $6, open_order_tolerance_days=$7, capacity_period_days=$8, combine_start=$9
+             plan_capacity = $5, combine_days = $6, open_order_tolerance_days=$7, capacity_period_days=$8, combine_start=$9, sales_date=coalesce($10,sales_date)
          WHERE id = $1",
     )
     .bind(run.run_id)
@@ -332,6 +333,7 @@ pub(crate) async fn record_snapshot(
     .bind(run.used.and_then(|s| s.tolerance))
     .bind(run.used.map(|s| s.period))
     .bind(run.used.map(|s| s.start))
+    .bind(run.used.map(|s| s.sales_date))
     .execute(&mut *tx)
     .await?;
     // An uncertain commit must allow neither a different snapshot nor persistence.
@@ -364,7 +366,7 @@ pub async fn fail(pool: &PgPool, run: &mut RunHandle, message: &str) -> Result<(
     sqlx::query(
         "UPDATE mrp_run SET status = 'failed', error_message = $2, completed_at = now(),
              plan_capacity = coalesce($3, plan_capacity),
-             combine_days = coalesce($4, combine_days),open_order_tolerance_days=$5, capacity_period_days=$6, combine_start=$7
+             combine_days = coalesce($4, combine_days),open_order_tolerance_days=$5, capacity_period_days=$6, combine_start=$7, sales_date=coalesce($8,sales_date)
          WHERE id = $1",
     )
     .bind(run.run_id)
@@ -374,6 +376,7 @@ pub async fn fail(pool: &PgPool, run: &mut RunHandle, message: &str) -> Result<(
     .bind(run.used.and_then(|s| s.tolerance))
     .bind(run.used.map(|s| s.period))
     .bind(run.used.map(|s| s.start))
+    .bind(run.used.map(|s| s.sales_date))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

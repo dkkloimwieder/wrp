@@ -745,3 +745,45 @@ async fn casey_shared_sale(pool: PgPool) -> Result<()> {
     assert_eq!(actual, (start + TimeDelta::hours(2), 3600));
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn late_sale_keeps_the_sales_date_of_published_mrp(pool: PgPool) -> Result<()> {
+    let example = Example::new(&pool).await?;
+    sqlx::query("UPDATE sales_order_line SET promised_at=$1 WHERE id=$2")
+        .bind(hour(3, 10))
+        .bind(example.lines[0])
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE system_setting SET sales_date='requested'")
+        .execute(&pool)
+        .await?;
+    let published = wamn_mrp::run(
+        &pool,
+        &wamn_mrp::RunOptions {
+            extract: wamn_mrp::ExtractOptions::new(common::snapshot_at()),
+            run_type: wamn_mrp::RunType::Authoritative,
+            snapshot_uri: None,
+        },
+    )
+    .await?;
+    sqlx::query("UPDATE system_setting SET sales_date='promised'")
+        .execute(&pool)
+        .await?;
+    let mut options = example.options();
+    options.extract.mrp_run_id = Some(published.run_id);
+    use sched_core::shared::SupplyLinks;
+    for links in [SupplyLinks::Shared, SupplyLinks::Fixed] {
+        options.extract.supply_links = Some(links);
+        let id = run(&pool, &options).await?.run_id;
+        let row: (NaiveDate, i32) = sqlx::query_as(
+            "SELECT need_date, late_days::int FROM sched_sale
+             WHERE sched_run_id=$1 AND sales_order_line_id=$2",
+        )
+        .bind(id)
+        .bind(example.lines[0])
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(row, (hour(0, 6).date_naive(), 1), "{links:?}");
+    }
+    Ok(())
+}

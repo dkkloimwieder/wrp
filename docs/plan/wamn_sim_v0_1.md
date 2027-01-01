@@ -116,6 +116,8 @@ The POST requests to `/api/simulation/run`, `/api/simulation/check`, `/api/simul
 - The old setting `stock_items` has no effect. A start accepts it, so old clients and copies of old runs still work.
 - `forecast_scenario` must name a scenario with at least one forecast row. Only `baseline` can have none.
 - The run stores the settings with a value for every default. It also stores the planning time zone, the first counted date and the end date.
+  The run saves `system_setting.sales_date` at start. All policies use this choice for sales, forecast consumption and lateness. A later change has no effect. Older runs used `promised`.
+  Uploaded orders use the same rule as live orders. Generated sales have one date.
   A later change of the system settings has no effect on the run.
 - If the planning time zone changes between the start and the read of the start data, the run fails.
 

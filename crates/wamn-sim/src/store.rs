@@ -423,10 +423,16 @@ fn run_record(row: &PgRow) -> sqlx::Result<RunRecord> {
     let start_data: Option<String> = row.try_get("start_data")?;
     let start_data = start_data.map(|text| serde_json::from_str(&text));
     let start_data = start_data.transpose();
+    let mut settings: Value = serde_json::from_str(&settings).map_err(decode)?;
+    if let Some(fields) = settings.as_object_mut() {
+        fields
+            .entry("sales_date")
+            .or_insert_with(|| Value::from("promised"));
+    }
     Ok(RunRecord {
         id: row.try_get("id")?,
         engine_version: row.try_get("engine_version")?,
-        settings: serde_json::from_str(&settings).map_err(decode)?,
+        settings,
         status: row.try_get("status")?,
         trials_total: count(row, "trials_total")?,
         trials_done: count(row, "trials_done")?,

@@ -40,6 +40,7 @@ into UTC [start_at, end_at) intervals      SchedError>
 * **No Cross-Engine Control Lock:** `wamn-sched` coordinates its own authoritative runs via `sched_planning_control`. It never locks `mrp_planning_control` (full cross-command lock alignment across all WAMN writers remains a platform integration prerequisite matching `docs/wamn-adaptation.md`).
 
 * **Planning time zone.** MRP and scheduling share `system_setting.timezone`. The scheduler records the zone each run used in `sched_run.planning_timezone`.
+* **Sales dates.** Fixed links measure lateness against the need dates stored by MRP. Shared scheduling reads live sales lines and releases with the `sales_date` choice of the published MRP run. An edit can change the date. An undated sale uses the day of the schedule snapshot. A change to the system setting alone has no effect.
 
 * **Order sources.** A run can schedule work orders without an MRP run. With an MRP run, the extractor also reads two types of advisory orders for work. It takes firm planned orders from all runs and unclaimed planned orders from the selected run.
   With an MRP run, it also reads the transfers that await dispatch (§2, point 11).

@@ -55,6 +55,7 @@ pub(super) struct Releases {
 pub(super) async fn load(
     db: &mut PgConnection,
     timezone: &str,
+    sales_date: &str,
     options: &ExtractOptions,
     out: &mut Occurrences<'_>,
     warnings: &mut Vec<String>,
@@ -73,7 +74,7 @@ pub(super) async fn load(
              CROSS JOIN LATERAL (
                  SELECT NULL::uuid AS release_id,
                         coalesce(
-                            (coalesce(l.promised_at, l.requested_at) AT TIME ZONE $1::text)::date,
+                            (sales_line_date($6, l.promised_at, l.requested_at) AT TIME ZONE $1::text)::date,
                             CASE WHEN hs.open AND ls.open AND NOT EXISTS (
                                 SELECT 1 FROM sales_order_line_release r
                                 WHERE r.sales_order_line_id = l.id
@@ -114,7 +115,7 @@ pub(super) async fn load(
              UNION ALL
              SELECT false, NULL, h.number, l.line_number, l.id, l.item_id, h.site_location_id, l.demand_pool_id, l.uom_id,
                     CASE WHEN hs.open AND ls.open THEN l.ordered_quantity ELSE 0 END,
-                    l.fulfilled_quantity, coalesce(l.promised_at, l.requested_at), NULL,
+                    l.fulfilled_quantity, sales_line_date($6, l.promised_at, l.requested_at), NULL,
                     NULL, NULL, NULL
              FROM sales_order_line l
              JOIN sales_order h ON h.id = l.sales_order_id
@@ -183,6 +184,7 @@ pub(super) async fn load(
     .bind(out.snapshot.calc_horizon_date)
     .bind(options.scope_subsidiary_id)
     .bind(out.snapshot.snapshot_date)
+    .bind(sales_date)
     .fetch_all(db)
     .await?;
 

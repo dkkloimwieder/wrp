@@ -1152,3 +1152,33 @@ async fn midnight_skipped_first_date(pool: PgPool) -> TestResult {
     assert_eq!(seconds, [0, 86400]);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn sales_date_at_start_sets_lateness_for_every_policy(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    let order = f.west.sales_order("pump").await?;
+    f.west.sales_line(order, 1, f.pump, 1, 0, 0).await?;
+    sqlx::query("UPDATE sales_order_line SET promised_at='2026-01-19T00:00Z'")
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE system_setting SET sales_date='requested'")
+        .execute(&pool)
+        .await?;
+    let started = begin(&pool, settings(20, &["one", "two"])).await?;
+    let id = started.run_id();
+    sqlx::query("UPDATE system_setting SET sales_date='promised'")
+        .execute(&pool)
+        .await?;
+    started.complete(|_| {}).await?;
+    let rows: Vec<(chrono::NaiveDate, bool)> =
+        sqlx::query_as("SELECT need_date,days_late[1]>0 FROM sim_line_result WHERE sim_run_id=$1")
+            .bind(id)
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(rows, [(day(0), true); 2]);
+    assert_eq!(
+        wamn_sim::read_record(&pool, id).await?.settings["sales_date"],
+        "requested"
+    );
+    Ok(())
+}

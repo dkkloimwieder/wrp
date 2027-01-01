@@ -32,7 +32,9 @@ async fn a_finished_run_reads_back_every_value(pool: PgPool) -> TestResult {
     let stored = read_run(&pool, id).await?;
     assert_eq!(stored.results.as_ref(), Some(&expected.cases));
     let record = &stored.record;
-    assert_eq!(record.settings, new_run().settings);
+    let mut expected_settings = new_run().settings;
+    expected_settings["sales_date"] = json!("promised");
+    assert_eq!(record.settings, expected_settings);
     assert_eq!(record.status, RunStatus::Completed);
     assert_eq!((record.trials_done, record.trials_total), (4, 4));
     assert_eq!((record.replans_done, record.replans_total), (40, 40));

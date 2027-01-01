@@ -361,3 +361,16 @@ async fn an_order_action_after_a_clear_finds_no_order(pool: PgPool) -> Result<()
     assert!(next["admission_seq"].as_i64() > run["admission_seq"].as_i64());
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn total_reset_restores_the_promised_sales_date(pool: PgPool) -> Result<()> {
+    sqlx::query("UPDATE system_setting SET sales_date='requested'")
+        .execute(&pool)
+        .await?;
+    preview_and_clear(&pool, &json!({"clear":"everything"})).await?;
+    let saved: String = sqlx::query_scalar("SELECT sales_date FROM system_setting")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(saved, "promised");
+    Ok(())
+}

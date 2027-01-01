@@ -149,3 +149,32 @@ async fn the_setting_saves_scheduling_and_netting_defaults(pool: PgPool) -> Resu
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn sales_date_is_checked_and_saved(pool: PgPool) -> Result<()> {
+    assert_eq!(set(&pool, None, 200).await?["sales_date"], "promised");
+    for (date, status) in [
+        (json!("requested"), 200),
+        (json!("other"), 422),
+        (Value::Null, 422),
+        (json!(1), 422),
+        (json!("promised"), 200),
+    ] {
+        let body = json!({"plan_capacity":false,"capacity_limit_pct":90,"sales_date":date});
+        let response = call(&pool, "PUT", SETTING, &serde_json::to_vec(&body)?, status).await?;
+        if status == 200 {
+            assert_eq!(response["sales_date"], date);
+            assert_eq!(
+                get(&pool, "/api/catalog").await?["system_setting"][0]["sales_date"],
+                date
+            );
+        } else {
+            assert_eq!(
+                response["message"],
+                "sales_date must be promised or requested."
+            );
+            assert_eq!(set(&pool, None, 200).await?["sales_date"], "requested");
+        }
+    }
+    Ok(())
+}
