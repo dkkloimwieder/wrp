@@ -375,6 +375,11 @@ The repository separates planning, database access, and migrations.
   Fixed links use stored MRP need dates. Shared scheduling reads live dates with the sales date choice of the published MRP run.
   A simulation saves one choice for all policies.
 
+- `migrations/0047_operation_yields.sql` stores operation and component yields.
+  Save the route in `mrp_run_operation` and line settings in `mrp_run_component` once per run.
+  Firm orders use their own operations and lines even after the original run or a component disappears.
+  In the simulation, use the saved firm lines for the job and its parts.
+
 ### Scheduling milestone 3
 
 `wamn-sched run` publishes a finite schedule without changing work orders or their operations.

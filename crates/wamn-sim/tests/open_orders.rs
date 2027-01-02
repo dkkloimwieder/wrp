@@ -445,8 +445,7 @@ async fn compare_jobs(pool: &PgPool, whole: bool) -> TestResult {
       scrapped_quantity=CASE WHEN line_number=10 THEN $5 ELSE 0 END,
       status_id=CASE WHEN line_number=10 AND $6 THEN (SELECT id FROM work_order_operation_status WHERE code='closed') ELSE status_id END
       WHERE work_order_id=$1").bind(job).bind(starts).bind(press).bind(bench).bind(loss).bind(state=="closed").execute(pool).await?;
-        sqlx::query("UPDATE work_order_operation_line l SET expected_quantity=part_balance(l.ratio_numerator*$2,l.ratio_denominator,$3)
-     FROM work_order_operation o WHERE o.id=l.work_order_operation_id AND o.work_order_id=$1").bind(job).bind(starts).bind(whole).execute(pool).await?;
+        resize_inputs(pool, job, starts, whole, None).await?;
         jobs.push((job, starts, press, bench, loss, built, state));
     }
     sqlx::query("UPDATE unit_of_measure_type SET whole_units=$1")
@@ -663,5 +662,30 @@ async fn firm_parts_keep_their_quantity(pool: PgPool) -> TestResult {
     assert_eq!(job.quantity, 10.into());
     assert_eq!(job.lines[0].node.item_id, ExtKey(f.bolt.to_string()));
     assert_eq!(job.lines[0].needed, 20.into());
+    Ok(())
+}
+
+async fn resize_inputs(
+    pool: &PgPool,
+    job: Uuid,
+    start: Decimal,
+    whole: bool,
+    extra: Option<Uuid>,
+) -> TestResult {
+    let rows:Vec<(Uuid,Uuid,Decimal,Decimal)>=sqlx::query_as("SELECT l.id,l.item_id,trim_scale(coalesce(l.ratio_numerator,1)),trim_scale(coalesce(l.ratio_denominator,1))
+        FROM work_order_operation_line l JOIN work_order_operation o ON o.id=l.work_order_operation_id WHERE o.work_order_id=$1").bind(job).fetch_all(pool).await?;
+    for (id, item, n, d) in rows {
+        let total = mrp_core::qty::part_need(start, n, d, Decimal::ONE, whole)?;
+        let extra = if Some(item) == extra {
+            Decimal::TWO
+        } else {
+            Decimal::ZERO
+        };
+        sqlx::query("UPDATE work_order_operation_line SET expected_quantity=$2 WHERE id=$1")
+            .bind(id)
+            .bind(total + extra)
+            .execute(pool)
+            .await?;
+    }
     Ok(())
 }

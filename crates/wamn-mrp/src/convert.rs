@@ -24,6 +24,7 @@
 
 use chrono::NaiveDate;
 use mrp_core::{Calendar, CalendarDef, OrderType, schedule};
+use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -193,12 +194,7 @@ async fn receipt_details(db: &mut PgConnection, id: Uuid) -> Result<ReceiptDetai
     }
     let row: Receipt = sqlx::query_as(
         "SELECT u.id AS uom_id, c.site_location_id, c.receipt_date, c.available_date,
-                coalesce((SELECT min(r.need_date) FROM mrp_supply s
-                 JOIN mrp_pegging g ON g.mrp_run_id = s.mrp_run_id AND g.supply_id = s.id
-                 JOIN mrp_requirement r ON r.mrp_run_id = g.mrp_run_id AND r.id = g.requirement_id
-                 WHERE s.mrp_run_id = c.origin_run_id
-                   AND s.planned_order_id = c.origin_planned_order_id),
-                         c.mrp_due_date) AS first_need,
+                coalesce(c.first_need_date,c.mrp_due_date) AS first_need,
                 coalesce(p.gr_processing_days, 0) AS gr_processing_days,
                 cal.id AS calendar_id, cal.workday_mask,
                 ARRAY(SELECT (e.exception_date, e.working_day) FROM calendar_exception e
@@ -368,54 +364,46 @@ async fn copy_operations(
     id: Uuid,
     job: Uuid,
 ) -> Result<Vec<FallbackAssignment>, Error> {
+    // Read all saved ratios together. Round the net total only once.
+    let rows:Vec<(Uuid,Decimal,Decimal,Decimal,bool)>=sqlx::query_as(
+        "SELECT l.id,f.start_qty,trim_scale(l.ratio_numerator),trim_scale(l.ratio_denominator),y.whole_units
+         FROM mrp_firm_planned_order_line l JOIN mrp_firm_planned_order f ON f.id=l.firm_planned_order_id
+         JOIN item i ON i.id=l.item_id JOIN unit_of_measure_type y ON y.id=i.uom_type_id
+         WHERE f.id=$1 AND l.ratio_numerator IS NOT NULL"
+    ).bind(id).fetch_all(&mut *db).await?;
+    let mut ids = Vec::new();
+    let mut totals = Vec::new();
+    let mut rates = Vec::new();
+    for (line, start, n, d, whole) in rows {
+        ids.push(line);
+        totals.push(mrp_core::qty::part_need(start, n, d, Decimal::ONE, whole)?);
+        rates.push(
+            n.checked_div(d)
+                .map(|r| r.round_dp(6))
+                .filter(|r| r.checked_mul(d) == Some(n)),
+        );
+    }
     // Resolve lineage once for both operation dates and input ownership. Only
     // the route comes from the BOM. Section 4.1 gives all inputs of a lot the
     // same need date, which extraction reads from their operation's start.
     type CopyResult = (bool, bool, bool, Vec<(Uuid, i32, i32)>);
     let (has_operations, missing_unit, changed_route, assignments): CopyResult = sqlx::query_as(concat!(
         "WITH route AS (
-             SELECT o.*, coalesce((f.route_yields->'steps'->>(row_number() OVER (ORDER BY o.line_number)::int - 1))::numeric,100) AS saved_pct
-             FROM bom_operation o JOIN mrp_firm_planned_order f ON f.id=$1
+             SELECT o.*,coalesce(y.operation_yield_pct,100) AS saved_pct
+             FROM bom_operation o LEFT JOIN mrp_firm_operation y ON y.firm_planned_order_id=$1 AND y.bom_operation_id=o.id
              JOIN bom_operation_status s ON s.id = o.status_id
              JOIN work_order w ON w.bom_revision_id = o.bom_revision_id
              WHERE w.id = $2 AND s.code = 'active'
          ), inputs AS (
-             SELECT l.*, b.id AS source_line_id, f.route_yields->b.id::text AS settings,
-                    (f.route_yields->>'stock')::numeric AS saved_stock,
-                    (f.route_yields->l.id::text->>'numerator')::numeric AS numerator,
-                    (f.route_yields->l.id::text->>'denominator')::numeric AS denominator,
-                    coalesce((SELECT id FROM route WHERE id=coalesce(l.consuming_operation_id,
-                             (f.route_yields->b.id::text->>'operation')::uuid)),b.bom_operation_id,
+             SELECT l.*, b.id AS source_line_id,
+                    coalesce((SELECT id FROM route WHERE id=l.consuming_operation_id AND (l.from_phantom OR b.id IS NOT NULL)),b.bom_operation_id,
                              (SELECT id FROM route ORDER BY line_number LIMIT 1)) AS operation_id
-             FROM mrp_firm_planned_order_line l JOIN mrp_firm_planned_order f ON f.id=l.firm_planned_order_id
+             FROM mrp_firm_planned_order_line l
              LEFT JOIN (bom_operation_line b JOIN route r ON r.id = b.bom_operation_id)
                ON b.id = l.bom_operation_line_id
              WHERE l.firm_planned_order_id = $1 AND l.line_type = 'component'
          ), ratios AS (
-             SELECT l.id, need.parts AS numerator, coalesce(l.saved_stock,stock.conversion_rate) AS denominator,
-                    CASE WHEN ratio.per_unit * coalesce(l.saved_stock,stock.conversion_rate) = need.parts THEN ratio.per_unit END AS per_unit,
-                    part_balance(need.parts * w.start_qty, coalesce(l.saved_stock,stock.conversion_rate), y.whole_units) AS expected
-             FROM inputs l JOIN bom_operation_line b ON b.id = l.source_line_id AND (b.item_id = l.item_id OR l.settings IS NOT NULL)
-             JOIN unit_of_measure u ON u.id = b.uom_id
-             JOIN item part ON part.id = l.item_id
-             JOIN unit_of_measure_type y ON y.id = part.uom_type_id
-             JOIN work_order w ON w.id = $2 JOIN item made ON made.id = w.item_id
-             JOIN unit_of_measure stock ON stock.id = made.stock_uom_id
-             CROSS JOIN LATERAL (
-                 SELECT coalesce((l.settings->>'rate')::numeric * (l.settings->>'conversion')::numeric,b.quantity_per_unit * u.conversion_rate) AS parts
-             ) need
-             CROSS JOIN LATERAL (
-                 SELECT round(need.parts / coalesce(l.saved_stock,stock.conversion_rate), 6) AS per_unit
-             ) ratio
-             WHERE l.settings IS NOT NULL OR
-                 part_balance(need.parts * w.start_qty,coalesce(l.saved_stock,stock.conversion_rate),y.whole_units) = l.quantity
-             UNION ALL
-             SELECT l.id, l.numerator,l.denominator,NULL,
-                    part_balance(l.numerator * w.start_qty,l.denominator,y.whole_units)
-             FROM inputs l JOIN route r ON r.id=l.operation_id
-             JOIN work_order w ON w.id=$2 JOIN item i ON i.id=l.item_id
-             JOIN unit_of_measure_type y ON y.id=i.uom_type_id
-             WHERE l.source_line_id IS NULL AND l.denominator > 0
+             SELECT * FROM unnest($3::uuid[],$4::numeric[],$5::numeric[]) r(id,expected,per_unit)
          ), operations AS (
              INSERT INTO work_order_operation
                  (work_order_id, line_number, number, bom_operation_id, optional, operation_yield_pct,
@@ -436,8 +424,8 @@ async fn copy_operations(
                   expected_quantity, quantity_per_unit, ratio_numerator, ratio_denominator, component_yield_pct, variable_consumption, bom_operation_line_id, type_id, status_id,
                   requirement_id)
              SELECT o.id, l.line_number, o.number || '-' || l.line_number,
-                    l.item_id, l.demand_pool_id, u.id, coalesce(ratios.expected,l.quantity), ratios.per_unit, ratios.numerator, ratios.denominator,
-                    coalesce((l.settings->>'pct')::numeric,100), coalesce((l.settings->>'variable')::boolean,false), l.source_line_id,
+                    l.item_id, l.demand_pool_id, u.id, coalesce(ratios.expected,l.quantity), CASE WHEN l.source_line_id IS NOT NULL THEN ratios.per_unit END,l.ratio_numerator,l.ratio_denominator,
+                    l.component_yield_pct,l.variable_consumption, l.source_line_id,
                     (SELECT id FROM work_order_operation_line_type WHERE code = 'input'),
                     (SELECT id FROM work_order_operation_line_status WHERE code = 'open'),
                     (SELECT id FROM operation_requirement WHERE code = 'material')
@@ -449,14 +437,15 @@ async fn copy_operations(
          )
          SELECT EXISTS (SELECT FROM operations),
                 EXISTS (SELECT FROM components WHERE uom_id IS NULL),
-                (SELECT coalesce(route_yields->'ids' <> to_jsonb(ARRAY(SELECT id FROM route ORDER BY line_number)),false)
-                 FROM mrp_firm_planned_order WHERE id=$1),
+                EXISTS(SELECT FROM mrp_firm_operation WHERE firm_planned_order_id=$1)
+                  AND ARRAY(SELECT bom_operation_id FROM mrp_firm_operation WHERE firm_planned_order_id=$1 ORDER BY position)
+                      <> ARRAY(SELECT id FROM route ORDER BY line_number),
                 ARRAY(SELECT (l.id, l.line_number, o.line_number)
                       FROM inputs l JOIN operations o ON o.bom_operation_id = l.operation_id
                       WHERE l.source_line_id IS NULL ORDER BY l.line_number)"),
     )
     .bind(id)
-    .bind(job)
+    .bind(job).bind(ids).bind(totals).bind(rates)
     .fetch_one(db)
     .await?;
     if changed_route {

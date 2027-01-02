@@ -10,6 +10,7 @@ mod firm_planned_orders;
 mod forecasts;
 mod horizon;
 mod master;
+pub(crate) use master::component_settings;
 mod published;
 pub use master::cost::{cost_input, cost_snapshot};
 pub use published::{PublishedOperation, PublishedWork};

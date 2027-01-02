@@ -37,6 +37,11 @@ const LEFT_OUT: &[(&str, &str)] = &[
     ("item_standard_cost", "material_cost"),
     ("item_standard_cost", "overhead_cost"),
     ("item_standard_cost", "total_cost"),
+    ("mrp_firm_operation", "operation_yield_pct"),
+    ("mrp_firm_operation", "input_pct"),
+    ("mrp_firm_planned_order_line", "component_yield_pct"),
+    ("mrp_firm_planned_order_line", "ratio_numerator"),
+    ("mrp_firm_planned_order_line", "ratio_denominator"),
     ("purchase_order_line", "unit_price"),
     ("sales_order_line", "unit_price"),
     ("system_setting", "capacity_limit_pct"),
@@ -89,7 +94,7 @@ async fn each_numeric_column_is_checked_or_left_out_on_purpose(pool: PgPool) -> 
             let output = ["mrp_", "sched_", "sim_"]
                 .iter()
                 .any(|p| table.starts_with(p));
-            !output || table.starts_with("mrp_firm_planned_order")
+            !output || table.starts_with("mrp_firm_")
         })
         .collect();
     let checked: BTreeSet<_> = whole_units::columns().collect();

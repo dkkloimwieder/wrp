@@ -2289,7 +2289,11 @@ async fn m4_schedule_uses_twenty_and_nineteen_hours(pool: PgPool) -> TestResult 
     sqlx::raw_sql(r#"UPDATE bom_operation SET run_rate=10,operation_yield_pct=95;
         INSERT INTO bom_operation(bom_revision_id,line_number,number,work_center_id,type_id,status_id,run_rate,operation_yield_pct)
         SELECT bom_revision_id,20,'bench',work_center_id,type_id,status_id,10,90 FROM bom_operation;
-        UPDATE mrp_planned_order SET quantity=171,start_qty=200,route_yields='{"inputs":[100,95],"steps":[95,90]}'"#).execute(&pool).await?;
+        UPDATE mrp_planned_order SET quantity=171,start_qty=200;
+        INSERT INTO mrp_run_operation
+        SELECT p.mrp_run_id,o.bom_revision_id,o.id,row_number() OVER (ORDER BY o.line_number),o.operation_yield_pct,
+               CASE WHEN o.line_number=20 THEN 95 ELSE 100 END
+        FROM mrp_planned_order p JOIN bom_operation o ON o.bom_revision_id=p.bom_revision_id"#).execute(&pool).await?;
     job.publish_mrp().await?;
     let data = job.read().await?;
     let order = data

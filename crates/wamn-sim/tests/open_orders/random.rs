@@ -86,6 +86,7 @@ use sim_core::{
 
 #[derive(Default)]
 struct Receipts {
+    starts: BTreeMap<JobId, Job>,
     jobs: BTreeMap<JobId, (Decimal, Job)>,
     parts: BTreeMap<JobId, BTreeMap<String, Decimal>>,
 }
@@ -97,6 +98,9 @@ impl Observer for Receipts {
         operation: usize,
         scope: sched_core::material::MaterialScope,
     ) -> Result<Vec<usize>, SimError> {
+        self.starts
+            .entry(id)
+            .or_insert_with(|| world.jobs()[&id].clone());
         let taken = world.take_parts(id, operation, scope, |node, qty| {
             *self
                 .parts
@@ -123,6 +127,12 @@ impl Observer for Receipts {
 }
 
 fn finish(data: &sim_core::input::StartData) -> TestResult<Receipts> {
+    finish_on(data, &[data.settings.start_date])
+}
+fn finish_on(
+    data: &sim_core::input::StartData,
+    dates: &[chrono::NaiveDate],
+) -> TestResult<Receipts> {
     let case = &data.cases[0];
     let inputs = data.inputs(case)?;
     let factory = data.factory_of(case);
@@ -140,7 +150,7 @@ fn finish(data: &sim_core::input::StartData) -> TestResult<Receipts> {
     let trial = TrialPlan {
         scope: policy.material_scope,
         release: &ReleaseRule::new(policy, &inputs.snapshot),
-        replan_dates: &[settings.start_date],
+        replan_dates: dates,
         schedule_dates: &[],
         counted_from: settings.counted_from().ok_or("start")?,
         end_date: settings.end_date().ok_or("end")?,
@@ -333,11 +343,10 @@ async fn compare(pool: PgPool, len: usize, whole: bool, plain: bool) -> TestResu
         }
         let promised = started - loss - if surplus { Decimal::TEN } else { Decimal::ZERO };
         sqlx::query("UPDATE work_order SET start_qty=$2,quantity=$5,scrapped_quantity=$3,built_quantity=$4 WHERE id=$1").bind(id).bind(started).bind(loss).bind(built).bind(promised).execute(&pool).await?;
-        sqlx::query("UPDATE work_order_operation_line l SET expected_quantity=part_balance(coalesce(l.ratio_numerator,1)*$2,coalesce(l.ratio_denominator,1),$3)+CASE WHEN l.item_id=$4 AND $5 THEN 2 ELSE 0 END
-    FROM work_order_operation o WHERE o.id=l.work_order_operation_id AND o.work_order_id=$1").bind(id).bind(started).bind(whole).bind(f.shell).bind(k%5==0).execute(&pool).await?;
+        resize_inputs(&pool, id, started, whole, (k % 5 == 0).then_some(f.shell)).await?;
         if k % 4 == 1 {
-            sqlx::query("UPDATE work_order_operation_line l SET ratio_numerator=NULL,ratio_denominator=NULL,quantity_per_unit=0.3,expected_quantity=part_balance($2*0.3,1,$3)
-            FROM work_order_operation o WHERE o.id=l.work_order_operation_id AND o.work_order_id=$1 AND l.item_id=$4").bind(id).bind(started).bind(whole).bind(f.motor).execute(&pool).await?;
+            sqlx::query("UPDATE work_order_operation_line l SET ratio_numerator=NULL,ratio_denominator=NULL,quantity_per_unit=0.3,expected_quantity=$2
+            FROM work_order_operation o WHERE o.id=l.work_order_operation_id AND o.work_order_id=$1 AND l.item_id=$3").bind(id).bind(round(started*Decimal::new(3,1),whole)).bind(f.motor).execute(&pool).await?;
         }
         if k % 6 == 2 {
             sqlx::query("UPDATE work_order_operation_line l SET expected_quantity=0 FROM work_order_operation o WHERE o.id=l.work_order_operation_id AND o.work_order_id=$1 AND l.item_id=$2").bind(id).bind(f.motor).execute(&pool).await?;
@@ -828,3 +837,101 @@ async fn one_start_at_a_third(pool: PgPool) -> TestResult {
 }
 mod during;
 pub(super) mod owner;
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn firm_order_keeps_removed_cover(pool: PgPool) -> TestResult {
+    use factory::mrp::manufacturing::Bom;
+    let f = Factory::new(&pool, "UTC").await?;
+    let cover = f.slow;
+    let washer = f.shell;
+    let (id,revision,operation)=sqlx::query_as("SELECT r.bom_id,r.id,o.id FROM bom_operation_line l JOIN bom_operation o ON o.id=l.bom_operation_id JOIN bom_revision r ON r.id=o.bom_revision_id WHERE l.item_id=$1").bind(cover).fetch_one(&pool).await?;
+    let bom = Bom {
+        id,
+        revision,
+        operation,
+    };
+    f.west.component(bom, 2, f.bolt, 2, 100).await?;
+    let items = [f.bolt, cover, washer];
+    for (label, item) in ["bolts", "covers", "washers"].into_iter().zip(items) {
+        f.west.stock(label, item, 100).await?;
+    }
+    let sale = f.west.sales_order("valves").await?;
+    f.west.sales_line(sale, 1, f.valve, 10, 0, 9).await?;
+    let first = planned(&pool, f.valve, 1).await?[0];
+    wamn_mrp::firm_planned_order(&pool, first).await?;
+    sqlx::query("DELETE FROM bom_operation_line WHERE item_id=$1")
+        .bind(cover)
+        .execute(&pool)
+        .await?;
+    f.west.component(bom, 3, washer, 1, 100).await?;
+    f.west.sales_line(sale, 2, f.valve, 10, 0, 18).await?;
+    let second = planned(&pool, f.valve, 1).await?[0];
+    let run: Uuid = sqlx::query_scalar("SELECT mrp_run_id FROM mrp_planned_order WHERE id=$1")
+        .bind(second)
+        .fetch_one(&pool)
+        .await?;
+    let mut mrp = [[Decimal::ZERO; 3]; 2];
+    let mut schedule = mrp;
+    let mut needs = mrp;
+    let mut used = mrp;
+    let rows:Vec<(bool,Uuid,Decimal)>=sqlx::query_as("SELECT demand_firm_planned_order_line_id IS NULL,item_id,required_qty FROM mrp_requirement WHERE mrp_run_id=$1 AND item_id=ANY($2)").bind(run).bind(items.as_slice()).fetch_all(&pool).await?;
+    for (new, item, n) in rows {
+        mrp[usize::from(new)][items.iter().position(|i| *i == item).ok_or("part")?] += n;
+    }
+    let at = factory::mrp::snapshot_at();
+    let policy = &short().policies[0];
+    let options = wamn_sched::ExtractOptions {
+        snapshot_at: at,
+        horizon_end_at: at + chrono::Duration::days(40),
+        capacity_mode: sched_core::CapacityMode::Finite,
+        direction: sched_core::Direction::Forward,
+        material_mode: sched_core::MaterialConstraintMode::On,
+        supply_links: Some(sched_core::shared::SupplyLinks::Shared),
+        material_scope: policy.material_scope,
+        max_days_early: policy.max_days_early,
+        priority_policy: sched_core::PriorityPolicy::DueDate,
+        fail_fast: true,
+        mrp_run_id: Some(run),
+    };
+    for p in wamn_sched::extract(&pool, &options).await?.snapshot.pools {
+        if let Some(i) = items.iter().position(|id| id.to_string() == p.item_id.0) {
+            for (node, n) in p.needs {
+                if let sched_core::NodeKey::Operation(op) = node {
+                    schedule[usize::from(matches!(
+                        op.order_ref,
+                        sched_core::OrderRef::PlannedOrder(_)
+                    ))][i] += n;
+                }
+            }
+        }
+    }
+    let data = start_data(&pool, &prepare(&pool, short()).await?).await?;
+    let log = finish_on(
+        &data,
+        &data
+            .settings
+            .replan_dates(&data.settings.policies[0])
+            .collect::<Vec<_>>(),
+    )?;
+    for (id, job) in &log.starts {
+        if job.node.item_id.0 != f.valve.to_string() {
+            continue;
+        }
+        let k = usize::try_from(job.count - 1)?;
+        for (i, item) in items.iter().enumerate() {
+            needs[k][i] = job
+                .lines
+                .iter()
+                .filter(|l| l.node.item_id.0 == item.to_string())
+                .map(|l| l.planned)
+                .sum();
+            used[k][i] = log.parts[id]
+                .get(&item.to_string())
+                .copied()
+                .unwrap_or_default();
+        }
+    }
+    let expected = [[20, 10, 0], [20, 0, 10]].map(|r| r.map(Decimal::from));
+    assert_eq!([mrp, schedule, needs, used], [expected; 4]);
+    Ok(())
+}

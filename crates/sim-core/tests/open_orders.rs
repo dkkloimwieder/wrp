@@ -147,7 +147,7 @@ fn untouched(plant: &Plant, node: &PoolNodeKey) -> WorkProgress {
         from_bom: None,
         frozen_ids: Vec::new(),
         frozen: Vec::new(),
-        frozen_parts: BTreeMap::new(),
+        firm_lines: Vec::new(),
         operations: operations.collect(),
         parts: parts.collect(),
         stored: BTreeMap::new(),
@@ -425,10 +425,35 @@ fn firm_bench_needs_two_hundred_covers() {
     line.component_yield_pct = units(80);
     orders.progress[1] = WorkProgress {
         frozen: vec![units(95), units(90)],
-        frozen_parts: BTreeMap::from([(id, units(95))]),
+        firm_lines: orders.progress[1]
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| sim_core::open_orders::FirmLine {
+                id: p.bom_operation_line_id.clone().unwrap(),
+                operation: orders.progress[1].operations[i].bom_operation_id.clone(),
+                node: p.node.clone(),
+                date: p.need_date,
+                quantity: units(200),
+                factors: Some(sim_core::engine::PartUse {
+                    numerator: units(1),
+                    denominator: units(1),
+                    yield_factor: if i == 1 {
+                        units(95) / units(100)
+                    } else {
+                        units(1)
+                    },
+                }),
+            })
+            .collect(),
         ..Default::default()
     };
-    assert_eq!(orders.pumps().lines[1].needed, units(200));
+    let job = orders.pumps();
+    let cover = &job.lines[1];
+    assert_eq!(cover.needed, units(200));
+    let factors = cover.factors.as_ref().unwrap();
+    assert_eq!(factors.need(units(190), true).unwrap(), units(200));
+    assert_eq!(factors.need(units(171), true).unwrap(), units(180));
 }
 
 #[test]

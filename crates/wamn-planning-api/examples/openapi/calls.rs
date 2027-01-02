@@ -363,10 +363,11 @@ fn bulk_order(summary: &str, filters: Value, action: &BulkAction<'_>) -> Value {
 fn orders(paths: &mut Value, schemas: &mut Value, columns: &TableColumns) {
     let mut firm = schemas["mrp_firm_planned_order"]["properties"].clone();
     if let Some(fields) = firm.as_object_mut() {
-        // Only the table has the dates that a clear fills.
+        // Ranking fields and first dates belong to the table.
+        fields.remove("origin_split_index");
+        fields.remove("origin_admission_seq");
         fields.remove("first_need_date");
         fields.remove("refill_date");
-        fields.remove("route_yields");
     }
     firm["origin_snapshot_at"] = json!({"type":["string","null"],"format":"date-time"});
     firm["created"] = json!({"type":"boolean","description":"True if this call firmed the planned order. This includes an order that was cancelled before."});

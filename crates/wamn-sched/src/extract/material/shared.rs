@@ -104,8 +104,8 @@ pub(super) async fn load(
             .await?
             .into_iter()
             .collect();
-    let bom: BTreeMap<String, Uuid> =
-        sqlx::query_as("SELECT id::text,bom_operation_id FROM bom_operation_line")
+    let firm_steps: BTreeMap<String, Uuid> =
+        sqlx::query_as("SELECT l.id::text,coalesce(l.consuming_operation_id,b.bom_operation_id) FROM mrp_firm_planned_order_line l LEFT JOIN bom_operation_line b ON b.id=l.bom_operation_line_id WHERE coalesce(l.consuming_operation_id,b.bom_operation_id) IS NOT NULL")
             .fetch_all(&mut *db)
             .await?
             .into_iter()
@@ -287,7 +287,10 @@ pub(super) async fn load(
                 (DemandRef::TransferOrderLine(id), _) => {
                     Consumer::Transfer(TransferRef::TransferOrderLine(ExtKey(id.0.clone())))
                 }
-                (_, Some(EnabledSupply::FirmPlannedOrder(id))) => {
+                (
+                    DemandRef::FirmPlannedOrderLine(line),
+                    Some(EnabledSupply::FirmPlannedOrder(id)),
+                ) => {
                     let id = ExtKey(id.0);
                     let trip = TransferRef::FirmPlannedOrder(id.clone());
                     if known.contains(&trip) {
@@ -295,8 +298,7 @@ pub(super) async fn load(
                     } else {
                         Consumer::Order(
                             OrderRef::FirmPlannedOrder(id),
-                            r.bom_operation_line_id
-                                .and_then(|l| bom.get(&l.0).copied().map(key)),
+                            firm_steps.get(&line.0).copied().map(key),
                         )
                     }
                 }

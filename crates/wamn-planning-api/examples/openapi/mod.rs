@@ -59,7 +59,7 @@ fn nullable(mut schema: Value) -> Value {
     schema
 }
 
-fn column(field: &str, ty: &str) -> Result<Value> {
+fn column(ty: &str) -> Result<Value> {
     Ok(match ty {
         "text" => json!({"type":"string"}),
         "boolean" => json!({"type":"boolean"}),
@@ -73,29 +73,6 @@ fn column(field: &str, ty: &str) -> Result<Value> {
         "numeric" => {
             json!({"type":"string","description":"Decimal without trailing fractional zeros."})
         }
-        "jsonb" if field == "route_yields" => json!({
-            "type":"object",
-            "description":"Frozen operation and input percentages in route order. Component settings use their BOM line IDs. Missing percentages mean 100.",
-            "properties":{
-                "stock":{"type":"string"},
-                "ids":{"type":"array","items":{"type":"string","format":"uuid"}},
-                "steps":{"type":"array","items":{"type":"string"}},
-                "inputs":{"type":"array","items":{"type":"string"}}
-            },
-            "additionalProperties":{
-                "type":"object",
-                "properties":{
-                    "numerator":{"type":"string"},
-                    "denominator":{"type":"string"},
-                    "operation":{"type":["string","null"]},
-                    "stock":{"type":["string","null"]},
-                    "pct":{"type":"string"},
-                    "variable":{"type":"boolean"},
-                    "rate":{"type":"string"},
-                    "conversion":{"type":"string"}
-                }
-            }
-        }),
         "jsonb" => array(reference("SimulationWorkCenterHours")),
         _ => bail!("Unknown read column type {ty}."),
     })
@@ -500,7 +477,7 @@ async fn read_row(db: &mut PgConnection, name: &str) -> Result<(Value, ColumnTyp
         let field: String = row.try_get("attname")?;
         let ty: &str = row.try_get("ty")?;
         types.insert(field.clone(), ty.to_owned());
-        let schema = fields.entry(&field).or_insert(column(&field, ty)?);
+        let schema = fields.entry(&field).or_insert(column(ty)?);
         // PostgreSQL rewrites a simple IN list as equality with ANY.
         if let Some(rule) = row.try_get::<Option<String>, _>("rule")?
             && let Some(values) = rule
@@ -517,7 +494,7 @@ async fn read_row(db: &mut PgConnection, name: &str) -> Result<(Value, ColumnTyp
     ensure!(!fields.is_empty(), "Missing columns for {name}.");
     if tables::mrp_load(name) {
         for label in ["work_center.number", "work_center.name"] {
-            fields.insert(label.into(), column(label, "text")?);
+            fields.insert(label.into(), column("text")?);
         }
     }
     for &(field, text) in notes(name) {

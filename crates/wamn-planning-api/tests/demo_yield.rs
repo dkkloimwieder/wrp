@@ -167,9 +167,9 @@ async fn a_plan_of_the_catalog_starts_whole_units(pool: PgPool) -> Result<()> {
     let (work, fractions, covered, more): (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT count(*) FILTER (WHERE order_type = 'work'),
                 count(*) FILTER (WHERE start_qty <> trunc(start_qty) OR quantity <> trunc(quantity)),
-                count(*) FILTER (WHERE order_type = 'work' AND quantity = floor(start_qty * (route_yields->'inputs'->>-1)::numeric * 0.0095)),
+                count(*) FILTER (WHERE order_type = 'work' AND quantity = floor(start_qty * (SELECT input_pct FROM mrp_run_operation o WHERE o.mrp_run_id=p.mrp_run_id AND o.bom_revision_id=p.bom_revision_id ORDER BY position DESC LIMIT 1) * 0.0095)),
                 (SELECT count(*) FROM mrp_requirement WHERE required_qty <> trunc(required_qty))
-         FROM mrp_planned_order",
+         FROM mrp_planned_order p",
     )
     .fetch_one(&pool)
     .await?;

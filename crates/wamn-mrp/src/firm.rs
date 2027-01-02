@@ -18,7 +18,7 @@ pub struct FirmPlannedOrder {
     pub id: Uuid,
     /// Run that planned this lot.
     pub origin_run_id: Uuid,
-    /// Snapshot instant of the originating run, absent if the run was removed.
+    /// Snapshot instant of the originating run, absent for an older claim without a saved date.
     pub origin_snapshot_at: Option<DateTime<Utc>>,
     /// Original planned order ID.
     pub origin_planned_order_id: Uuid,
@@ -114,8 +114,8 @@ pub async fn firm_in_transaction(
     ids: &[Uuid],
 ) -> Result<Vec<FirmPlannedOrder>, Error> {
     let mut orders = sqlx::query_as::<_, FirmPlannedOrder>(
-        "SELECT c.*, r.snapshot_at AS origin_snapshot_at, false AS created
-         FROM mrp_firm_planned_order c LEFT JOIN mrp_run r ON r.id = c.origin_run_id
+        "SELECT c.*, false AS created
+         FROM mrp_firm_planned_order c
          WHERE c.origin_planned_order_id = ANY($1) ORDER BY c.id FOR NO KEY UPDATE OF c",
     )
     .bind(ids)
@@ -153,16 +153,25 @@ pub async fn firm_in_transaction(
         "INSERT INTO mrp_firm_planned_order (
              id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
              item_source_id, order_type, intercompany, vendor_id, src_site_location_id,
-             bom_id, bom_revision_id, quantity, start_qty, route_yields, release_date, receipt_date, available_date,
-             mrp_start_date, mrp_due_date)
+             bom_id, bom_revision_id, quantity, start_qty, release_date, receipt_date, available_date,
+             mrp_start_date, mrp_due_date,origin_snapshot_at,origin_split_index,origin_admission_seq,first_need_date,refill_date)
          SELECT uuidv7(), mrp_run_id, id, item_id, site_location_id, demand_pool_id,
                 item_source_id, order_type, intercompany, vendor_id, src_site_location_id,
-                bom_id, bom_revision_id, quantity, start_qty, route_yields, release_date, receipt_date, available_date,
-                coalesce(mrp_start_date,release_date), coalesce(mrp_due_date,available_date)
-         FROM mrp_planned_order WHERE id = ANY($1) AND mrp_run_id = $2 ORDER BY id
+                bom_id, bom_revision_id, quantity, start_qty, release_date, receipt_date, available_date,
+                coalesce(mrp_start_date,release_date), coalesce(mrp_due_date,available_date),
+                (SELECT snapshot_at FROM mrp_run WHERE id=$2),split_index,
+                (SELECT admission_seq FROM mrp_run WHERE id=$2),
+                (SELECT min(r.need_date) FROM mrp_supply s
+                 JOIN mrp_pegging g ON g.mrp_run_id=s.mrp_run_id AND g.supply_id=s.id
+                 JOIN mrp_requirement r ON r.mrp_run_id=g.mrp_run_id AND r.id=g.requirement_id
+                 WHERE s.mrp_run_id=$2 AND s.planned_order_id=p.id),
+                CASE WHEN trigger_type='safety_stock_refill' THEN (
+                    SELECT min(m.suggested_date) FROM mrp_supply s JOIN mrp_action_message m
+                    ON m.mrp_run_id=s.mrp_run_id AND m.supply_id=s.id
+                    WHERE s.mrp_run_id=$2 AND s.planned_order_id=p.id AND m.action_type='capacity_delay') END
+         FROM mrp_planned_order p WHERE id = ANY($1) AND mrp_run_id = $2 ORDER BY id
          ON CONFLICT (origin_planned_order_id) DO NOTHING
-         RETURNING *, (SELECT snapshot_at FROM mrp_run WHERE id = $2) AS origin_snapshot_at,
-                   true AS created",
+         RETURNING *, true AS created",
     )
     .bind(&ids)
     .bind(authority)
@@ -174,6 +183,17 @@ pub async fn firm_in_transaction(
         .map(|o| o.id)
         .collect();
     if !fresh.is_empty() {
+        sqlx::query(
+            "INSERT INTO mrp_firm_operation
+            (firm_planned_order_id,bom_operation_id,position,operation_yield_pct,input_pct)
+            SELECT f.id,o.bom_operation_id,o.position,o.operation_yield_pct,o.input_pct
+            FROM mrp_firm_planned_order f JOIN mrp_run_operation o
+              ON o.mrp_run_id=f.origin_run_id AND o.bom_revision_id=f.bom_revision_id
+            WHERE f.id=ANY($1)",
+        )
+        .bind(&fresh)
+        .execute(&mut *db)
+        .await?;
         freeze_lines(db, &fresh).await?;
         // Re-firming reuses the original rows. Older plans can have overlapping
         // estimates for past-due lots, which do not reserve capacity.
@@ -192,15 +212,16 @@ pub async fn firm_in_transaction(
     }
     let mut changed = new;
     if changed.len() < ids.len() {
-        changed.extend(sqlx::query_as::<_, FirmPlannedOrder>(
-            "UPDATE mrp_firm_planned_order SET status='firmed'
+        changed.extend(
+            sqlx::query_as::<_, FirmPlannedOrder>(
+                "UPDATE mrp_firm_planned_order SET status='firmed'
              WHERE origin_planned_order_id=ANY($1) AND status='cancelled'
-             RETURNING *, (SELECT snapshot_at FROM mrp_run WHERE id=$2) AS origin_snapshot_at, true AS created"
-        )
-        .bind(&ids)
-        .bind(authority)
-        .fetch_all(&mut *db)
-        .await?);
+             RETURNING *, true AS created",
+            )
+            .bind(&ids)
+            .fetch_all(&mut *db)
+            .await?,
+        );
     }
     let firm_ids: Vec<_> = changed.iter().map(|o| o.id).collect();
     whole_units::check_firm_orders(db, &firm_ids).await?;
@@ -210,31 +231,56 @@ pub async fn firm_in_transaction(
 }
 
 async fn freeze_lines(db: &mut PgConnection, ids: &[Uuid]) -> Result<(), Error> {
+    // Ordinary lines have no saved rate. Keep a live rate only if it
+    // still explains the planned quantity.
+    let candidates: Vec<(Uuid, Decimal, Decimal, Decimal, bool, Decimal)> = sqlx::query_as(
+        "SELECT r.id,o.start_qty,b.quantity_per_unit*u.conversion_rate,
+                coalesce(o.parent_stock_rate,1),y.whole_units,r.required_qty
+         FROM mrp_firm_planned_order f
+         JOIN mrp_planned_order o ON o.mrp_run_id=f.origin_run_id AND o.id=f.origin_planned_order_id
+         JOIN mrp_requirement r ON r.mrp_run_id=o.mrp_run_id AND r.demand_planned_order_id=o.id
+         JOIN bom_operation_line b ON b.id=r.bom_operation_line_id AND b.item_id=r.item_id
+         JOIN unit_of_measure u ON u.id=b.uom_id
+         JOIN item i ON i.id=r.item_id JOIN unit_of_measure_type y ON y.id=i.uom_type_id
+         WHERE f.id=ANY($1) AND o.order_type='work' AND r.parent_requirement_id IS NULL
+           AND NOT EXISTS (SELECT FROM mrp_run_component c WHERE c.mrp_run_id=r.mrp_run_id
+                           AND c.bom_operation_line_id=b.id)",
+    )
+    .bind(ids)
+    .fetch_all(&mut *db)
+    .await?;
+    let mut matching = Vec::new();
+    for (id, start, n, d, whole, planned) in candidates {
+        if mrp_core::qty::part_need(start, n, d, Decimal::ONE, whole).ok() == Some(planned) {
+            matching.push(id);
+        }
+    }
     // Phantom expansion preserves the enabled lot at every depth. Exclude
     // intermediaries using only that lot's lineage, even if the BOM has changed.
     // An empty expansion has no children, no pegs and zero uncovered_qty.
     // A real leaf has a peg in this run or a positive uncovered_qty.
     sqlx::query(
         "WITH RECURSIVE inputs AS (
-             SELECT r.*, o.order_type, f.id AS firm_id,
-                    f.route_yields->r.bom_operation_line_id::text AS settings,
-                    (f.route_yields->>'stock')::numeric AS stock FROM mrp_requirement r
+             SELECT r.*, o.order_type, f.id AS firm_id,coalesce(o.parent_stock_rate,1) AS parent_rate,
+                    coalesce(c.consuming_operation_id,b.bom_operation_id) AS operation_id,
+                    coalesce(c.quantity_per_unit*c.conversion_rate,CASE WHEN r.id=ANY($2) THEN b.quantity_per_unit*u.conversion_rate END) AS rate,
+                    coalesce(c.component_yield_pct,100) AS pct,coalesce(c.variable_consumption,false) AS variable,
+                    c.component_stock_rate AS stock
+             FROM mrp_requirement r
+             LEFT JOIN mrp_run_component c ON c.mrp_run_id=r.mrp_run_id AND c.bom_operation_line_id=r.bom_operation_line_id
+             LEFT JOIN bom_operation_line b ON b.id=r.bom_operation_line_id AND b.item_id=r.item_id
+             LEFT JOIN unit_of_measure u ON u.id=b.uom_id
              JOIN mrp_supply s ON s.mrp_run_id = r.mrp_run_id AND s.id = r.enables_supply_id
              JOIN mrp_planned_order o ON o.mrp_run_id = r.mrp_run_id AND o.id = r.demand_planned_order_id
              JOIN mrp_firm_planned_order f ON f.origin_run_id=s.mrp_run_id AND f.origin_planned_order_id=s.planned_order_id
              WHERE f.id=ANY($1)
          ), owners AS (
-             SELECT i.firm_id,i.id,coalesce((i.settings->>'operation')::uuid,b.bom_operation_id) AS bom_operation_id,
-                    (i.settings->>'rate')::numeric * (i.settings->>'conversion')::numeric AS numerator,
-                    i.stock * (i.settings->>'pct')::numeric * 0.01 AS denominator,
-                    (i.settings->>'stock')::numeric AS stock
-             FROM inputs i LEFT JOIN bom_operation_line b ON b.id=i.bom_operation_line_id
-             WHERE i.parent_requirement_id IS NULL
+             SELECT i.firm_id,i.id,i.operation_id AS bom_operation_id,
+                    i.rate AS numerator,i.parent_rate AS denominator,i.stock,i.pct
+             FROM inputs i WHERE i.parent_requirement_id IS NULL
              UNION ALL
-             SELECT i.firm_id,i.id,o.bom_operation_id,
-                    o.numerator * (i.settings->>'rate')::numeric * (i.settings->>'conversion')::numeric,
-                    o.denominator * o.stock * (i.settings->>'pct')::numeric * 0.01,
-                    (i.settings->>'stock')::numeric
+             SELECT i.firm_id,i.id,o.bom_operation_id,o.numerator*i.rate,
+                    o.denominator*o.stock*o.pct*0.01,i.stock,i.pct
              FROM owners o JOIN inputs i ON i.parent_requirement_id=o.id AND i.firm_id=o.firm_id
          ), leaves AS (
          SELECT uuidv7() AS line_id, r.firm_id, row_number() OVER (PARTITION BY r.firm_id ORDER BY r.id),
@@ -243,7 +289,7 @@ async fn freeze_lines(db: &mut PgConnection, ids: &[Uuid]) -> Result<(), Error> 
                     WHEN 'transfer' THEN 'transfer_dispatch'
                 END AS case_type,
                 r.item_id, r.site_location_id, r.demand_pool_id, r.bom_operation_line_id,
-                r.required_qty, r.need_date, CASE WHEN r.parent_requirement_id IS NOT NULL THEN owner.bom_operation_id END AS consumer,
+                r.required_qty, r.need_date, owner.bom_operation_id AS consumer,r.pct,r.variable,r.parent_requirement_id IS NOT NULL AS phantom,
                 owner.numerator,owner.denominator
          FROM inputs r LEFT JOIN owners owner ON owner.id=r.id AND owner.firm_id=r.firm_id
          WHERE NOT EXISTS (SELECT 1 FROM inputs child WHERE child.firm_id = r.firm_id AND child.parent_requirement_id = r.id)
@@ -251,22 +297,17 @@ async fn freeze_lines(db: &mut PgConnection, ids: &[Uuid]) -> Result<(), Error> 
                SELECT 1 FROM mrp_pegging p
                WHERE p.mrp_run_id = r.mrp_run_id AND p.requirement_id = r.id
            ))
-         ), factors AS (
-             SELECT firm_id,jsonb_object_agg(line_id::text,jsonb_build_object(
-                    'numerator',numerator::text,'denominator',denominator::text)) AS ratios
-             FROM leaves WHERE consumer IS NOT NULL AND denominator>0 AND numerator IS NOT NULL
-             GROUP BY firm_id
-         ), saved AS (
-             UPDATE mrp_firm_planned_order f SET route_yields=f.route_yields || factors.ratios
-             FROM factors WHERE f.id=factors.firm_id
          )
          INSERT INTO mrp_firm_planned_order_line (
              id, firm_planned_order_id, line_number, line_type, item_id, site_location_id,
-             demand_pool_id, bom_operation_line_id, quantity, need_date, consuming_operation_id)
+             demand_pool_id, bom_operation_line_id, quantity, need_date, consuming_operation_id,from_phantom,component_yield_pct,variable_consumption,ratio_numerator,ratio_denominator)
          SELECT line_id,firm_id,row_number,case_type,item_id,site_location_id,demand_pool_id,
-                bom_operation_line_id,required_qty,need_date,consumer FROM leaves",
+                bom_operation_line_id,required_qty,need_date,consumer,phantom,pct,variable,
+                CASE WHEN denominator>0 THEN numerator END,
+                CASE WHEN numerator IS NOT NULL AND denominator>0 THEN denominator END FROM leaves",
     )
     .bind(ids)
+    .bind(matching)
     .execute(db)
     .await?;
     Ok(())

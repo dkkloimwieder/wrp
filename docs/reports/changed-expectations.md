@@ -255,3 +255,12 @@ With the press closed and 10 lost, the next operation starts with 90 actual unit
 90 × 0.66666667 = 60.0000003. At 360 seconds per unit the duration is
 21,600.000108 seconds, which rounds up to 21,601. The former expectation of
 21,600 for the posted loss kept the press in the planned product.
+
+## Split keys after firming
+
+In `wamn-sched/tests/extract_advisory.rs`, `split_keys_follow_split_index_after_swapping_ids`
+used to change firm keys when the original plan changed. A firm order now keeps its own
+split index. For two lots of 2, index 1 has the plain key and index 2 adds `#2`.
+Changing the plan to 3 − 1 = 2 and 3 − 2 = 1 swaps the planned keys.
+After firming, the same edit leaves both firm keys in place. Swapping the saved
+firm indices swaps the two firm keys.

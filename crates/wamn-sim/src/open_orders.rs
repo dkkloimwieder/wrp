@@ -126,23 +126,58 @@ pub(crate) async fn read(
         };
         progress.insert(key(row.id), order);
     }
-    let firm=sqlx::query_as::<_,(Uuid,Vec<Decimal>,Vec<(String,Decimal)>,Vec<Uuid>)>(
-        "SELECT id,ARRAY(SELECT value::numeric FROM jsonb_array_elements_text(route_yields->'steps')),ARRAY(SELECT (key,(value->>'pct')::numeric) FROM jsonb_each(route_yields) WHERE value ? 'pct'),ARRAY(SELECT value::uuid FROM jsonb_array_elements_text(route_yields->'ids'))
-         FROM mrp_firm_planned_order WHERE status='firmed' AND order_type='work' AND route_yields <> '{}'"
+    let firm = sqlx::query_as::<_, (Uuid, Uuid, Decimal)>(
+        "SELECT f.id,o.bom_operation_id,o.operation_yield_pct
+         FROM mrp_firm_planned_order f JOIN mrp_firm_operation o ON o.firm_planned_order_id=f.id
+         WHERE f.status='firmed' ORDER BY f.id,o.position",
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    for (id, op, pct) in firm {
+        let order = progress.entry(key(id)).or_default();
+        order.frozen.push(pct);
+        order.frozen_ids.push(key(op));
+    }
+    #[derive(sqlx::FromRow)]
+    struct Saved {
+        id: Uuid,
+        firm_planned_order_id: Uuid,
+        consuming_operation_id: Option<Uuid>,
+        item_id: Uuid,
+        site_location_id: Uuid,
+        demand_pool_id: Uuid,
+        need_date: NaiveDate,
+        quantity: Decimal,
+        numerator: Option<Decimal>,
+        denominator: Option<Decimal>,
+        component_yield_pct: Decimal,
+    }
+    let saved=sqlx::query_as::<_,Saved>(
+        "SELECT l.*,trim_scale(l.ratio_numerator) AS numerator,trim_scale(l.ratio_denominator) AS denominator
+         FROM mrp_firm_planned_order f JOIN mrp_firm_planned_order_line l ON l.firm_planned_order_id=f.id
+         WHERE f.status='firmed' AND l.line_type='component' ORDER BY f.id,l.line_number"
     ).fetch_all(&mut *db).await?;
-    for (id, frozen, parts, ids) in firm {
-        progress.insert(
-            key(id),
-            WorkProgress {
-                frozen,
-                frozen_ids: ids.into_iter().map(key).collect(),
-                frozen_parts: parts
-                    .into_iter()
-                    .map(|(id, pct)| (ExtKey(id), pct))
-                    .collect(),
-                ..WorkProgress::default()
+    for line in saved {
+        let order = progress.entry(key(line.firm_planned_order_id)).or_default();
+        order.firm_lines.push(sim_core::open_orders::FirmLine {
+            id: key(line.id),
+            operation: line.consuming_operation_id.map(key),
+            node: PoolNodeKey {
+                item_id: key(line.item_id),
+                site_location_id: key(line.site_location_id),
+                demand_pool_id: key(line.demand_pool_id),
             },
-        );
+            date: line.need_date,
+            quantity: line.quantity,
+            factors: line
+                .numerator
+                .zip(line.denominator)
+                .map(|(numerator, denominator)| sim_core::engine::PartUse {
+                    numerator,
+                    denominator,
+                    yield_factor: line.component_yield_pct / Decimal::ONE_HUNDRED,
+                }),
+        });
     }
     let progress_rows = wamn_mrp::progress::Progress::read(db).await?;
     let operations: Vec<Operation> = sqlx::query_as(

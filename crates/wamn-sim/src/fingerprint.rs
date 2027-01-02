@@ -131,6 +131,7 @@ const PARTS: &[(&str, &[&str])] = &[
         "open_orders",
         &[
             "mrp_firm_planned_order",
+            "mrp_firm_operation",
             "mrp_firm_planned_order_line",
             "mrp_firm_planned_order_load",
             "sched_order",

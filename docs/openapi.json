@@ -1527,6 +1527,12 @@
             },
             "type": "array"
           },
+          "mrp_firm_operation": {
+            "items": {
+              "$ref": "#/components/schemas/mrp_firm_operation"
+            },
+            "type": "array"
+          },
           "mrp_firm_planned_order": {
             "items": {
               "$ref": "#/components/schemas/mrp_firm_planned_order"
@@ -1585,6 +1591,20 @@
             },
             "type": "array"
           },
+          "mrp_run_component": {
+            "description": "Rows for the selected run only.",
+            "items": {
+              "$ref": "#/components/schemas/mrp_run_component"
+            },
+            "type": "array"
+          },
+          "mrp_run_operation": {
+            "description": "Rows for the selected run only.",
+            "items": {
+              "$ref": "#/components/schemas/mrp_run_operation"
+            },
+            "type": "array"
+          },
           "mrp_supply": {
             "description": "Rows for the selected run only.",
             "items": {
@@ -1596,6 +1616,7 @@
         "required": [
           "mrp_action_message",
           "mrp_capacity_load",
+          "mrp_firm_operation",
           "mrp_firm_planned_order",
           "mrp_firm_planned_order_line",
           "mrp_firm_planned_order_load",
@@ -1605,6 +1626,8 @@
           "mrp_planning_control",
           "mrp_requirement",
           "mrp_run",
+          "mrp_run_component",
+          "mrp_run_operation",
           "mrp_supply"
         ],
         "type": "object"
@@ -1956,6 +1979,13 @@
             ],
             "type": "string"
           },
+          "parent_stock_rate": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "past_due": {
             "type": "boolean"
           },
@@ -1981,69 +2011,6 @@
           "required_release_date": {
             "format": "date",
             "type": "string"
-          },
-          "route_yields": {
-            "additionalProperties": {
-              "properties": {
-                "conversion": {
-                  "type": "string"
-                },
-                "denominator": {
-                  "type": "string"
-                },
-                "numerator": {
-                  "type": "string"
-                },
-                "operation": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "pct": {
-                  "type": "string"
-                },
-                "rate": {
-                  "type": "string"
-                },
-                "stock": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "variable": {
-                  "type": "boolean"
-                }
-              },
-              "type": "object"
-            },
-            "description": "Frozen operation and input percentages in route order. Component settings use their BOM line IDs. Missing percentages mean 100.",
-            "properties": {
-              "ids": {
-                "items": {
-                  "format": "uuid",
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "inputs": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "steps": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "stock": {
-                "type": "string"
-              }
-            },
-            "type": "object"
           },
           "site_location_id": {
             "format": "uuid",
@@ -2100,13 +2067,13 @@
           "mrp_run_id",
           "mrp_start_date",
           "order_type",
+          "parent_stock_rate",
           "past_due",
           "projected_available_date",
           "quantity",
           "receipt_date",
           "release_date",
           "required_release_date",
-          "route_yields",
           "site_location_id",
           "split_index",
           "src_site_location_id",
@@ -15422,6 +15389,38 @@
         ],
         "type": "object"
       },
+      "mrp_firm_operation": {
+        "additionalProperties": false,
+        "properties": {
+          "bom_operation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "firm_planned_order_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "input_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "operation_yield_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "position": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bom_operation_id",
+          "firm_planned_order_id",
+          "input_pct",
+          "operation_yield_pct",
+          "position"
+        ],
+        "type": "object"
+      },
       "mrp_firm_planned_order": {
         "additionalProperties": false,
         "properties": {
@@ -15514,6 +15513,12 @@
             ],
             "type": "string"
           },
+          "origin_admission_seq": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "origin_planned_order_id": {
             "format": "uuid",
             "type": "string"
@@ -15521,6 +15526,19 @@
           "origin_run_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "origin_snapshot_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "origin_split_index": {
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "quantity": {
             "description": "Decimal without trailing fractional zeros.",
@@ -15540,69 +15558,6 @@
           "release_date": {
             "format": "date",
             "type": "string"
-          },
-          "route_yields": {
-            "additionalProperties": {
-              "properties": {
-                "conversion": {
-                  "type": "string"
-                },
-                "denominator": {
-                  "type": "string"
-                },
-                "numerator": {
-                  "type": "string"
-                },
-                "operation": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "pct": {
-                  "type": "string"
-                },
-                "rate": {
-                  "type": "string"
-                },
-                "stock": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "variable": {
-                  "type": "boolean"
-                }
-              },
-              "type": "object"
-            },
-            "description": "Frozen operation and input percentages in route order. Component settings use their BOM line IDs. Missing percentages mean 100.",
-            "properties": {
-              "ids": {
-                "items": {
-                  "format": "uuid",
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "inputs": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "steps": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "stock": {
-                "type": "string"
-              }
-            },
-            "type": "object"
           },
           "site_location_id": {
             "format": "uuid",
@@ -15651,13 +15606,15 @@
           "mrp_due_date",
           "mrp_start_date",
           "order_type",
+          "origin_admission_seq",
           "origin_planned_order_id",
           "origin_run_id",
+          "origin_snapshot_at",
+          "origin_split_index",
           "quantity",
           "receipt_date",
           "refill_date",
           "release_date",
-          "route_yields",
           "site_location_id",
           "src_site_location_id",
           "start_qty",
@@ -15676,6 +15633,10 @@
               "null"
             ]
           },
+          "component_yield_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
           "consuming_operation_id": {
             "format": "uuid",
             "type": [
@@ -15690,6 +15651,9 @@
           "firm_planned_order_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "from_phantom": {
+            "type": "boolean"
           },
           "id": {
             "format": "uuid",
@@ -15717,23 +15681,45 @@
             "description": "Decimal without trailing fractional zeros.",
             "type": "string"
           },
+          "ratio_denominator": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ratio_numerator": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "site_location_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "variable_consumption": {
+            "type": "boolean"
           }
         },
         "required": [
           "bom_operation_line_id",
+          "component_yield_pct",
           "consuming_operation_id",
           "demand_pool_id",
           "firm_planned_order_id",
+          "from_phantom",
           "id",
           "item_id",
           "line_number",
           "line_type",
           "need_date",
           "quantity",
-          "site_location_id"
+          "ratio_denominator",
+          "ratio_numerator",
+          "site_location_id",
+          "variable_consumption"
         ],
         "type": "object"
       },
@@ -15910,6 +15896,13 @@
             ],
             "type": "string"
           },
+          "parent_stock_rate": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "past_due": {
             "type": "boolean"
           },
@@ -15935,69 +15928,6 @@
           "required_release_date": {
             "format": "date",
             "type": "string"
-          },
-          "route_yields": {
-            "additionalProperties": {
-              "properties": {
-                "conversion": {
-                  "type": "string"
-                },
-                "denominator": {
-                  "type": "string"
-                },
-                "numerator": {
-                  "type": "string"
-                },
-                "operation": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "pct": {
-                  "type": "string"
-                },
-                "rate": {
-                  "type": "string"
-                },
-                "stock": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "variable": {
-                  "type": "boolean"
-                }
-              },
-              "type": "object"
-            },
-            "description": "Frozen operation and input percentages in route order. Component settings use their BOM line IDs. Missing percentages mean 100.",
-            "properties": {
-              "ids": {
-                "items": {
-                  "format": "uuid",
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "inputs": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "steps": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "stock": {
-                "type": "string"
-              }
-            },
-            "type": "object"
           },
           "site_location_id": {
             "format": "uuid",
@@ -16046,13 +15976,13 @@
           "mrp_run_id",
           "mrp_start_date",
           "order_type",
+          "parent_stock_rate",
           "past_due",
           "projected_available_date",
           "quantity",
           "receipt_date",
           "release_date",
           "required_release_date",
-          "route_yields",
           "site_location_id",
           "split_index",
           "src_site_location_id",
@@ -16417,6 +16347,98 @@
           "started_at",
           "status",
           "subsidiary_id"
+        ],
+        "type": "object"
+      },
+      "mrp_run_component": {
+        "additionalProperties": false,
+        "properties": {
+          "bom_operation_line_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "bom_revision_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "component_stock_rate": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "component_yield_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "consuming_operation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "conversion_rate": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "mrp_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "quantity_per_unit": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "variable_consumption": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "bom_operation_line_id",
+          "bom_revision_id",
+          "component_stock_rate",
+          "component_yield_pct",
+          "consuming_operation_id",
+          "conversion_rate",
+          "mrp_run_id",
+          "quantity_per_unit",
+          "variable_consumption"
+        ],
+        "type": "object"
+      },
+      "mrp_run_operation": {
+        "additionalProperties": false,
+        "properties": {
+          "bom_operation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "bom_revision_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "input_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "mrp_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "operation_yield_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "position": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bom_operation_id",
+          "bom_revision_id",
+          "input_pct",
+          "mrp_run_id",
+          "operation_yield_pct",
+          "position"
         ],
         "type": "object"
       },
@@ -29110,7 +29132,7 @@
       "get": {
         "parameters": [
           {
-            "description": "Only for mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message, mrp_planned_order_load, mrp_capacity_load. Defaults to the authoritative run. Without one, no rows match.",
+            "description": "Only for mrp_run_operation, mrp_run_component, mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message, mrp_planned_order_load, mrp_capacity_load. Defaults to the authoritative run. Without one, no rows match.",
             "in": "query",
             "name": "run",
             "schema": {
@@ -29260,9 +29282,12 @@
             "enum": [
               "mrp_planning_control",
               "mrp_firm_planned_order",
+              "mrp_firm_operation",
               "mrp_firm_planned_order_line",
               "mrp_firm_planned_order_load",
               "mrp_run",
+              "mrp_run_operation",
+              "mrp_run_component",
               "mrp_planned_order",
               "mrp_supply",
               "mrp_requirement",
@@ -29337,7 +29362,7 @@
                   "limit": false,
                   "offset": false,
                   "run": {
-                    "description": "Only for mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message, mrp_planned_order_load, mrp_capacity_load. Defaults to the authoritative run. Without one, no rows match.",
+                    "description": "Only for mrp_run_operation, mrp_run_component, mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message, mrp_planned_order_load, mrp_capacity_load. Defaults to the authoritative run. Without one, no rows match.",
                     "format": "uuid",
                     "type": "string"
                   },
@@ -29499,6 +29524,7 @@
           "work_center.number",
           "work_center.name"
         ],
+        "mrp_firm_operation": [],
         "mrp_firm_planned_order": [
           "item.number",
           "item.base_uom.code",
@@ -29557,6 +29583,8 @@
         "mrp_run": [
           "subsidiary.number"
         ],
+        "mrp_run_component": [],
+        "mrp_run_operation": [],
         "mrp_supply": [
           "item.number",
           "item.base_uom.code",
@@ -29583,6 +29611,9 @@
         "mrp_capacity_load": [
           "work_center.number",
           "work_center.name"
+        ],
+        "mrp_firm_operation": [
+          "bom_operation.number"
         ],
         "mrp_firm_planned_order": [
           "order_type",
@@ -29682,6 +29713,14 @@
           "subsidiary.number",
           "subsidiary.name"
         ],
+        "mrp_run_component": [
+          "bom_operation_line.number",
+          "bom_revision.number"
+        ],
+        "mrp_run_operation": [
+          "bom_operation.number",
+          "bom_revision.number"
+        ],
         "mrp_supply": [
           "inventory_id",
           "lot_id",
@@ -29713,6 +29752,9 @@
         "mrp_capacity_load": [
           "work_center.number",
           "work_center.name"
+        ],
+        "mrp_firm_operation": [
+          "bom_operation.number"
         ],
         "mrp_firm_planned_order": [
           "bom.number",
@@ -29799,6 +29841,14 @@
         "mrp_run": [
           "subsidiary.number",
           "subsidiary.name"
+        ],
+        "mrp_run_component": [
+          "bom_operation_line.number",
+          "bom_revision.number"
+        ],
+        "mrp_run_operation": [
+          "bom_operation.number",
+          "bom_revision.number"
         ],
         "mrp_supply": [
           "demand_pool.number",
@@ -29924,11 +29974,50 @@
                           "order_type": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
+                          "origin_admission_seq": {
+                            "$ref": "#/components/schemas/OrderIntegerFilter"
+                          },
+                          "origin_admission_seq_from": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
+                          },
+                          "origin_admission_seq_to": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
+                          },
                           "origin_planned_order_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
                           "origin_run_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "origin_snapshot_at": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "origin_snapshot_at_from": {
+                            "type": "string"
+                          },
+                          "origin_snapshot_at_to": {
+                            "type": "string"
+                          },
+                          "origin_split_index": {
+                            "$ref": "#/components/schemas/OrderIntegerFilter"
+                          },
+                          "origin_split_index_from": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
+                          },
+                          "origin_split_index_to": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
                           },
                           "quantity": {
                             "$ref": "#/components/schemas/OrderNumberFilter"
@@ -29971,9 +30060,6 @@
                           },
                           "release_date_to": {
                             "type": "string"
-                          },
-                          "route_yields": {
-                            "$ref": "#/components/schemas/OrderStringFilter"
                           },
                           "search": {
                             "description": "Case-insensitive literal substring. Specify search_in for these order tables.",
@@ -30414,11 +30500,50 @@
                           "order_type": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
+                          "origin_admission_seq": {
+                            "$ref": "#/components/schemas/OrderIntegerFilter"
+                          },
+                          "origin_admission_seq_from": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
+                          },
+                          "origin_admission_seq_to": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
+                          },
                           "origin_planned_order_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
                           "origin_run_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "origin_snapshot_at": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "origin_snapshot_at_from": {
+                            "type": "string"
+                          },
+                          "origin_snapshot_at_to": {
+                            "type": "string"
+                          },
+                          "origin_split_index": {
+                            "$ref": "#/components/schemas/OrderIntegerFilter"
+                          },
+                          "origin_split_index_from": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
+                          },
+                          "origin_split_index_to": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
                           },
                           "quantity": {
                             "$ref": "#/components/schemas/OrderNumberFilter"
@@ -30461,9 +30586,6 @@
                           },
                           "release_date_to": {
                             "type": "string"
-                          },
-                          "route_yields": {
-                            "$ref": "#/components/schemas/OrderStringFilter"
                           },
                           "search": {
                             "description": "Case-insensitive literal substring. Specify search_in for these order tables.",
@@ -30978,6 +31100,21 @@
                           "order_type": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
+                          "parent_stock_rate": {
+                            "$ref": "#/components/schemas/OrderNumberFilter"
+                          },
+                          "parent_stock_rate_from": {
+                            "type": [
+                              "string",
+                              "number"
+                            ]
+                          },
+                          "parent_stock_rate_to": {
+                            "type": [
+                              "string",
+                              "number"
+                            ]
+                          },
                           "past_due": {
                             "$ref": "#/components/schemas/OrderBooleanFilter"
                           },
@@ -31031,9 +31168,6 @@
                           },
                           "required_release_date_to": {
                             "type": "string"
-                          },
-                          "route_yields": {
-                            "$ref": "#/components/schemas/OrderStringFilter"
                           },
                           "search": {
                             "description": "Case-insensitive literal substring. Specify search_in for these order tables.",
@@ -31817,9 +31951,12 @@
               "enum": [
                 "mrp_planning_control",
                 "mrp_firm_planned_order",
+                "mrp_firm_operation",
                 "mrp_firm_planned_order_line",
                 "mrp_firm_planned_order_load",
                 "mrp_run",
+                "mrp_run_operation",
+                "mrp_run_component",
                 "mrp_planned_order",
                 "mrp_supply",
                 "mrp_requirement",
@@ -31832,7 +31969,7 @@
             }
           },
           {
-            "description": "Only for mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message, mrp_planned_order_load, mrp_capacity_load. Defaults to the authoritative run. Without one, no rows match.",
+            "description": "Only for mrp_run_operation, mrp_run_component, mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message, mrp_planned_order_load, mrp_capacity_load. Defaults to the authoritative run. Without one, no rows match.",
             "in": "query",
             "name": "run",
             "schema": {
@@ -31938,6 +32075,9 @@
                             "$ref": "#/components/schemas/mrp_firm_planned_order"
                           },
                           {
+                            "$ref": "#/components/schemas/mrp_firm_operation"
+                          },
+                          {
                             "$ref": "#/components/schemas/mrp_firm_planned_order_line"
                           },
                           {
@@ -31945,6 +32085,12 @@
                           },
                           {
                             "$ref": "#/components/schemas/mrp_run"
+                          },
+                          {
+                            "$ref": "#/components/schemas/mrp_run_operation"
+                          },
+                          {
+                            "$ref": "#/components/schemas/mrp_run_component"
                           },
                           {
                             "$ref": "#/components/schemas/PlannedOrderRow"
@@ -32068,6 +32214,9 @@
           "work_center.number",
           "work_center.name"
         ],
+        "mrp_firm_operation": [
+          "bom_operation.number"
+        ],
         "mrp_firm_planned_order": [
           "bom.number",
           "bom.name",
@@ -32154,6 +32303,14 @@
           "subsidiary.number",
           "subsidiary.name"
         ],
+        "mrp_run_component": [
+          "bom_operation_line.number",
+          "bom_revision.number"
+        ],
+        "mrp_run_operation": [
+          "bom_operation.number",
+          "bom_revision.number"
+        ],
         "mrp_supply": [
           "demand_pool.number",
           "demand_pool.name",
@@ -32185,6 +32342,9 @@
         "mrp_capacity_load": [
           "work_center.number",
           "work_center.name"
+        ],
+        "mrp_firm_operation": [
+          "bom_operation.number"
         ],
         "mrp_firm_planned_order": [
           "order_type",
@@ -32283,6 +32443,14 @@
           "status",
           "subsidiary.number",
           "subsidiary.name"
+        ],
+        "mrp_run_component": [
+          "bom_operation_line.number",
+          "bom_revision.number"
+        ],
+        "mrp_run_operation": [
+          "bom_operation.number",
+          "bom_revision.number"
         ],
         "mrp_supply": [
           "inventory_id",

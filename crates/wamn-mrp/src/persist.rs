@@ -43,14 +43,11 @@ const BATCH_SIZE: usize = 10_000;
 
 // Use one column list for both directions. Transpose complete rows into typed
 // arrays together so UNNEST never pads a shorter column with NULLs.
-macro_rules! ledger {
-    ($row:ident, $table:literal, $columns:tt) => {
-        ledger!($row, $table, "id", $columns);
-    };
-    ($row:ident, $table:literal, $order:literal, { $($column:ident: $ty:ty),+ $(,)? }) => {
-        #[derive(Default, sqlx::FromRow)]
-        struct $row {
-            $($column: $ty),+
+macro_rules! insert_rows {
+    ($row:ident, $table:literal, { $($column:ident: $ty:ty),+ $(,)? }) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Default, sqlx::FromRow)]
+        pub(crate) struct $row {
+            $(pub(crate) $column: $ty),+
         }
 
         impl $row {
@@ -86,6 +83,36 @@ macro_rules! ledger {
                 Ok(total)
             }
 
+        }
+    };
+}
+
+insert_rows!(RunOperation, "mrp_run_operation", {
+    bom_revision_id: Uuid,
+    bom_operation_id: Uuid,
+    position: i32,
+    operation_yield_pct: Decimal,
+    input_pct: Decimal,
+});
+
+insert_rows!(RunComponent, "mrp_run_component", {
+    bom_revision_id: Uuid,
+    bom_operation_line_id: Uuid,
+    consuming_operation_id: Uuid,
+    quantity_per_unit: Decimal,
+    conversion_rate: Decimal,
+    component_stock_rate: Option<Decimal>,
+    component_yield_pct: Decimal,
+    variable_consumption: bool,
+});
+
+macro_rules! ledger {
+    ($row:ident, $table:literal, $columns:tt) => {
+        ledger!($row, $table, "id", $columns);
+    };
+    ($row:ident, $table:literal, $order:literal, { $($column:ident: $ty:ty),+ $(,)? }) => {
+        insert_rows!($row, $table, { $($column: $ty),+ });
+        impl $row {
             async fn load(db: &mut PgConnection, run: Uuid) -> Result<Vec<Self>, Error> {
                 Ok(sqlx::query_as(concat!(
                     "SELECT ", stringify!($($column),+), " FROM ", $table,
@@ -111,7 +138,7 @@ ledger!(Order, "mrp_planned_order", {
     split_index: i32,
     quantity: Decimal,
     start_qty: Decimal,
-    route_yields: serde_json::Value,
+    parent_stock_rate: Option<Decimal>,
     required_release_date: NaiveDate,
     release_date: NaiveDate,
     receipt_date: NaiveDate,
@@ -556,7 +583,7 @@ pub(crate) fn check_quantity(column: &str, value: Decimal) -> Result<(), Error> 
 // resulting coverage buckets still add up. Check the whole plan first.
 fn validate_result(
     result: &Plan<'_>,
-    routes: &BTreeMap<ExtKey, serde_json::Value>,
+    routes: &BTreeMap<ExtKey, Vec<RunOperation>>,
     capacity: Option<&mrp_core::CapacityInput>,
     today: NaiveDate,
     weekly: bool,
@@ -587,8 +614,8 @@ fn validate_result(
                     let pct = order
                         .bom_revision_id
                         .and_then(|id| routes.get(id))
-                        .and_then(|r| r["inputs"][index].as_str())
-                        .and_then(|s| s.parse::<Decimal>().ok())
+                        .and_then(|r| r.get(index))
+                        .map(|op| op.input_pct)
                         .unwrap_or(Decimal::ONE_HUNDRED);
                     remaining.insert(
                         (order.id, &op.bom_operation_id, &op.work_center_id),
@@ -832,7 +859,7 @@ fn order(r: PlannedOrderView<'_>, orders: &Index<Uuid>) -> Result<Order, Error> 
             .map_err(|_| error::invalid_result("split index exceeds PostgreSQL integer range"))?,
         quantity: r.quantity,
         start_qty: r.start_qty,
-        route_yields: serde_json::json!({}),
+        parent_stock_rate: None,
         required_release_date: r.required_release_date,
         release_date: r.release_date,
         receipt_date: r.receipt_date,
@@ -992,7 +1019,7 @@ pub(crate) async fn persist_in_batches(
         .await?;
     control::lock_running(&mut tx, run_id).await?;
     let mut stage = run.stage.lock().await;
-    let (capacity, today, routes, phantom_lines, stock_rates) = match &*stage {
+    let (capacity, today, routes, components, stock_rates) = match &*stage {
         RunStage::Admitted | RunStage::SnapshotCommitPending => {
             return Err(error::invalid_result("run snapshot metadata is not final"));
         }
@@ -1001,21 +1028,17 @@ pub(crate) async fn persist_in_batches(
             capacity,
             today,
             routes,
-            phantom_lines,
+            components,
             stock_rates,
-        } => (
-            capacity.as_deref(),
-            *today,
-            routes,
-            phantom_lines,
-            stock_rates,
-        ),
+        } => (capacity.as_deref(), *today, routes, components, stock_rates),
     };
     // A retry after a successful commit would assign fresh UUIDs and silently
     // double the quantities. Check under the same run lock as the inserts.
     let populated: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM mrp_planned_order WHERE mrp_run_id = $1)
              OR EXISTS (SELECT FROM mrp_supply WHERE mrp_run_id = $1)
+             OR EXISTS (SELECT FROM mrp_run_operation WHERE mrp_run_id = $1)
+             OR EXISTS (SELECT FROM mrp_run_component WHERE mrp_run_id = $1)
              OR EXISTS (SELECT FROM mrp_requirement WHERE mrp_run_id = $1)
              OR EXISTS (SELECT FROM mrp_action_message WHERE mrp_run_id = $1)",
     )
@@ -1050,31 +1073,37 @@ pub(crate) async fn persist_in_batches(
     let positions = parents_first(&result)?;
 
     let planned_orders = {
-        let mut paths = BTreeMap::<_, Vec<_>>::new();
-        if !phantom_lines.is_empty() {
-            for need in result.requirements() {
-                if need.parent_requirement_id.is_some()
-                    && let DemandRef::PlannedWorkOrder(id) = *need.demand
-                    && let Some(line) = need.bom_operation_line_id
-                    && let Some(settings) = phantom_lines.get(line)
-                {
-                    paths.entry(id).or_default().push((line, settings));
-                }
-            }
-        }
+        let revisions: BTreeSet<_> = result
+            .planned_orders()
+            .filter_map(|r| r.bom_revision_id)
+            .collect();
+        let mut steps = revisions
+            .iter()
+            .filter_map(|id| routes.get(*id))
+            .flatten()
+            .cloned()
+            .map(Ok)
+            .collect::<Vec<_>>()
+            .into_iter();
+        RunOperation::insert(&mut tx, run_id, &mut steps, batch_size).await?;
+        let lines: BTreeSet<_> = result
+            .requirements()
+            .filter(|r| matches!(*r.demand, DemandRef::PlannedWorkOrder(_)))
+            .filter_map(|r| r.bom_operation_line_id)
+            .collect();
+        let mut parts = lines
+            .iter()
+            .filter_map(|id| components.get(*id))
+            .cloned()
+            .map(Ok)
+            .collect::<Vec<_>>()
+            .into_iter();
+        RunComponent::insert(&mut tx, run_id, &mut parts, batch_size).await?;
         let mut rows = result.planned_orders().map(|r| {
-            let data = r.bom_revision_id.and_then(|id| routes.get(id));
-            let id = r.id;
-            let rate = stock_rates.get(&r.node.item_id);
+            let rate = stock_rates.get(&r.node.item_id).copied();
             let mut row = order(r, &orders)?;
-            if let Some(data) = data {
-                row.route_yields = data.clone();
-                row.route_yields["stock"] = serde_json::json!(rate);
-                if let Some(lines) = paths.remove(&id) {
-                    for (line, settings) in lines {
-                        row.route_yields[&line.0] = settings.clone();
-                    }
-                }
+            if row.order_type == "work" {
+                row.parent_stock_rate = rate.filter(|r| *r != Decimal::ONE);
             }
             Ok(row)
         });

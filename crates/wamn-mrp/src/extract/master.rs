@@ -396,27 +396,62 @@ pub(super) async fn load_routes(
                 id
             });
     }
+    let settings: BTreeSet<_> = {
+        let save = component_settings(snapshot);
+        snapshot
+            .boms
+            .iter()
+            .filter(|bom| bom.components.iter().any(|line| save(bom, line)))
+            .map(|bom| bom.id.clone())
+            .collect()
+    };
     load_yields(
         db,
         &mut snapshot.sources,
         selected.values().copied().collect(),
+        &settings,
     )
     .await?;
     snapshot.boms.retain(|r| selected.contains_key(&r.id));
     Ok(selected.into_values().collect())
 }
 
+// Ordinary routes need no operation IDs unless they have a loss.
+pub(crate) fn component_settings(
+    snapshot: &PlanningSnapshot,
+) -> impl Fn(&BomRevisionDef, &BomComponentLine) -> bool {
+    let kits: BTreeSet<_> = snapshot
+        .policies
+        .iter()
+        .filter(|p| p.phantom)
+        .map(|p| (&p.item_id, &p.site_location_id))
+        .collect();
+    let kit_routes: BTreeSet<_> = snapshot
+        .sources
+        .iter()
+        .filter(|s| kits.contains(&(&s.item_id, &s.site_location_id)))
+        .filter_map(|s| s.bom_revision_id.as_ref())
+        .collect();
+    move |bom, line| {
+        line.variable_consumption
+            || line.component_yield_pct != Decimal::ONE_HUNDRED
+            || kit_routes.contains(&bom.id)
+            || kits.contains(&(&line.component_item_id, &bom.site_location_id))
+    }
+}
+
 async fn load_yields(
     db: &mut PgConnection,
     sources: &mut [ItemSource],
     ids: Vec<Uuid>,
+    settings: &BTreeSet<ExtKey>,
 ) -> Result<(), Error> {
     // Unrated operations also affect the units of later steps.
     let routes = sqlx::query_as::<_, (Uuid, Vec<Decimal>, Vec<Uuid>)>(
         "SELECT o.bom_revision_id, array_agg(o.operation_yield_pct ORDER BY o.line_number),array_agg(o.id ORDER BY o.line_number)
          FROM bom_operation o JOIN bom_operation_status s ON s.id=o.status_id
          WHERE s.code='active' AND o.bom_revision_id=ANY($1)
-         GROUP BY o.bom_revision_id HAVING min(o.operation_yield_pct)<100",
+         GROUP BY o.bom_revision_id",
     )
     .bind(ids)
     .fetch_all(&mut *db)
@@ -431,12 +466,14 @@ async fn load_yields(
         })
         .collect();
     for source in sources {
-        if let Some((steps, ids)) = source
-            .bom_revision_id
-            .as_ref()
-            .and_then(|id| routes.get(id))
+        if let Some(id) = &source.bom_revision_id
+            && let Some((steps, ids)) = routes.get(id)
         {
-            source.operation_yields.clone_from(steps);
+            if steps.iter().any(|p| *p < Decimal::ONE_HUNDRED) {
+                source.operation_yields.clone_from(steps);
+            } else if !settings.contains(id) {
+                continue;
+            }
             source.operation_ids.clone_from(ids);
         }
     }

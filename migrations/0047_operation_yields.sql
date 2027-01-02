@@ -29,20 +29,79 @@ ALTER TABLE work_order_operation_line DROP COLUMN scrap_allowance_rate,
     CHECK (component_yield_pct > 0 AND component_yield_pct <= 100 AND scale(component_yield_pct) <= 6),
     ADD COLUMN variable_consumption boolean NOT NULL DEFAULT false;
 
-ALTER TABLE mrp_planned_order ADD COLUMN route_yields jsonb NOT NULL DEFAULT '{}';
-ALTER TABLE mrp_firm_planned_order ADD COLUMN route_yields jsonb NOT NULL DEFAULT '{}';
-
 ALTER TABLE work_order_operation_line
     ADD COLUMN ratio_numerator numeric,
     ADD COLUMN ratio_denominator numeric,
     ADD CHECK ((ratio_numerator IS NULL AND ratio_denominator IS NULL) OR
         (ratio_numerator IS NOT NULL AND ratio_numerator >= 0 AND ratio_denominator IS NOT NULL AND ratio_denominator > 0));
-ALTER TABLE mrp_firm_planned_order_line ADD COLUMN consuming_operation_id uuid;
 
--- Exact division keeps a small positive remainder even on a large order.
-CREATE FUNCTION part_balance(amount numeric, divisor numeric, whole_units boolean) RETURNS numeric
-    LANGUAGE sql IMMUTABLE PARALLEL SAFE
-    RETURN CASE WHEN whole_units THEN div(amount, divisor) + sign(mod(amount, divisor))
-        ELSE div(amount * 1000000 + divisor * 0.5, divisor) * 0.000001 END;
+-- Operation and line IDs describe the snapshot. A later catalog edit may remove them.
+CREATE TABLE mrp_run_operation (
+    mrp_run_id uuid NOT NULL REFERENCES mrp_run(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    bom_revision_id uuid NOT NULL REFERENCES bom_revision(id),
+    bom_operation_id uuid NOT NULL,
+    position integer NOT NULL CHECK (position > 0),
+    operation_yield_pct numeric NOT NULL CHECK (operation_yield_pct > 0 AND operation_yield_pct <= 100 AND scale(operation_yield_pct) <= 6),
+    input_pct numeric NOT NULL CHECK (input_pct > 0 AND input_pct <= 100 AND scale(input_pct) <= 6),
+    PRIMARY KEY (mrp_run_id, bom_revision_id, position),
+    UNIQUE (mrp_run_id, bom_operation_id)
+);
+
+CREATE TABLE mrp_run_component (
+    mrp_run_id uuid NOT NULL REFERENCES mrp_run(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    bom_revision_id uuid NOT NULL REFERENCES bom_revision(id),
+    bom_operation_line_id uuid NOT NULL,
+    consuming_operation_id uuid NOT NULL,
+    quantity_per_unit numeric NOT NULL CHECK (quantity_per_unit > 0 AND quantity_per_unit < 'Infinity'),
+    conversion_rate numeric NOT NULL CHECK (conversion_rate > 0 AND conversion_rate < 'Infinity'),
+    component_stock_rate numeric CHECK (component_stock_rate > 0 AND component_stock_rate < 'Infinity'),
+    component_yield_pct numeric NOT NULL CHECK (component_yield_pct > 0 AND component_yield_pct <= 100 AND scale(component_yield_pct) <= 6),
+    variable_consumption boolean NOT NULL,
+    PRIMARY KEY (mrp_run_id, bom_operation_line_id)
+);
+
+CREATE TABLE mrp_firm_operation (
+    firm_planned_order_id uuid NOT NULL REFERENCES mrp_firm_planned_order(id) ON DELETE CASCADE,
+    bom_operation_id uuid NOT NULL,
+    position integer NOT NULL CHECK (position > 0),
+    operation_yield_pct numeric NOT NULL CHECK (operation_yield_pct > 0 AND operation_yield_pct <= 100 AND scale(operation_yield_pct) <= 6),
+    input_pct numeric NOT NULL CHECK (input_pct > 0 AND input_pct <= 100 AND scale(input_pct) <= 6),
+    PRIMARY KEY (firm_planned_order_id, position),
+    UNIQUE (firm_planned_order_id, bom_operation_id)
+);
+
+ALTER TABLE mrp_planned_order ADD COLUMN parent_stock_rate numeric CHECK (parent_stock_rate > 0 AND parent_stock_rate < 'Infinity');
+
+ALTER TABLE mrp_firm_planned_order
+    ADD COLUMN origin_snapshot_at timestamptz,
+    ADD COLUMN origin_split_index integer,
+    ADD COLUMN origin_admission_seq bigint;
+COMMENT ON COLUMN mrp_firm_planned_order.first_need_date IS 'Earliest pegged need at firming.';
+COMMENT ON COLUMN mrp_firm_planned_order.refill_date IS 'Day of a late safety stock refill at firming.';
+
+ALTER TABLE mrp_firm_planned_order_line
+    ADD COLUMN consuming_operation_id uuid,
+    ADD COLUMN from_phantom boolean NOT NULL DEFAULT false,
+    ADD COLUMN component_yield_pct numeric NOT NULL DEFAULT 100
+        CHECK (component_yield_pct > 0 AND component_yield_pct <= 100 AND scale(component_yield_pct) <= 6),
+    ADD COLUMN variable_consumption boolean NOT NULL DEFAULT false,
+    ADD COLUMN ratio_numerator numeric,
+    ADD COLUMN ratio_denominator numeric,
+    ADD CHECK ((ratio_numerator IS NULL AND ratio_denominator IS NULL) OR
+        (ratio_numerator IS NOT NULL AND ratio_numerator >= 0 AND ratio_denominator IS NOT NULL AND ratio_denominator > 0));
+
+CREATE TRIGGER mrp_run_operation_write_guard
+    BEFORE UPDATE OR DELETE ON mrp_run_operation
+    FOR EACH ROW EXECUTE FUNCTION guard_mrp_output();
+CREATE TRIGGER mrp_run_operation_insert_guard
+    AFTER INSERT ON mrp_run_operation REFERENCING NEW TABLE AS inserted
+    FOR EACH STATEMENT EXECUTE FUNCTION guard_mrp_output_insert();
+
+CREATE TRIGGER mrp_run_component_write_guard
+    BEFORE UPDATE OR DELETE ON mrp_run_component
+    FOR EACH ROW EXECUTE FUNCTION guard_mrp_output();
+CREATE TRIGGER mrp_run_component_insert_guard
+    AFTER INSERT ON mrp_run_component REFERENCING NEW TABLE AS inserted
+    FOR EACH STATEMENT EXECUTE FUNCTION guard_mrp_output_insert();
 
 DROP FUNCTION open_part_need(numeric,numeric,numeric,numeric,numeric,boolean,numeric,numeric);
