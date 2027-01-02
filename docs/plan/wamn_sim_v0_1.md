@@ -494,14 +494,13 @@ The simulation starts with the open orders of the database or of the data set. T
 - The parts that the order took for the units that are left and the work on them are in the opening value at standard cost. If the order loses all its units, this value is a loss.
 - Goods in transit arrive on the delivery date. Goods past this date arrive on the start date. The value is the standard cost.
 - The units of a transfer that did not leave yet are a released transfer with its dispatch date.
-- A firm planned order starts as a released order with all parts and operations of the BOM. A released job has no early start limit.
+- A firm planned order starts as a released order with its saved parts and operations. A released job has no early start limit.
 - The simulation does not keep reservations. The reserved units are free. One warning gives the number of the firm planned orders and of the reservations.
 - A work order that has all its good units starts no job. A warning names it.
 
-An open work order needs an operation, and the simulation calculates with the values of the BOM. So these values of the order must be those of the BOM of the make source:
+An open work order needs the operations of the make source in route order. Open operations must agree with the BOM on work centers, setup times and run rates. An operation without a setup time and a run rate gets those of the BOM. The order must not have its own scheduling values.
 
-- The operations with their work centers, setup times and run rates. An operation without a setup time and a run rate gets those of the BOM. The order must not have its own scheduling values.
-- The parts with their need for all units started. A difference of up to 0.1 percent is possible, because a line can be rounded.
+Each input line gives the part, operation, quantity and ratio. A change to the BOM leaves those lines intact. The simulation uses the posted losses and issues of the order. Only a work order from a CSV file takes its parts from the current BOM.
 
 A transfer needs a transfer source of its item. As in MRP, a source counts only if it is valid on the start date. If none is, the first later one counts. The error names each other order with its reason.
 The extraction of MRP checks the orders first, so an error of MRP can come before these reasons.

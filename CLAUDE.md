@@ -313,7 +313,7 @@ The repository separates planning, database access, and migrations.
   Save routes with losses in `mrp_run_operation`. Save every input line of a planned job in `mrp_run_component` once per run, including lines through phantoms.
   If a part has no saved row, refuse firming and ask for a new MRP run.
   Firm orders use their own operations and lines even after the original run or a component disappears.
-  In the simulation, use the saved firm lines for the job and its parts.
+  In the simulation, load firm orders and work orders from their own input lines. Only CSV work orders take parts from the current BOM.
   Use `mrp_firm_operation` for the saved steps and `mrp_core::open_job` for the forecast.
   Limit an open loss to posted loss plus unprocessed units. Extra good units become free at receipt.
   Policy settings `operation_yield_pct` and `component_yield_pct` affect only planning and need no events.

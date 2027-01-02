@@ -321,9 +321,9 @@ async fn an_order_with_its_own_values_has_a_name_and_a_reason(pool: PgPool) -> T
     assert_eq!(
         messages,
         [
-            "5 open work orders cannot start the simulation: W1 (its operation 20 has another run \
+            "4 open work orders cannot start the simulation: W1 (its operation 20 has another run \
              rate than the BOM), W2 (its operation 10 has another setup time than the BOM), W3 \
-             (its operation 10 has another work center than the BOM), W4 (it does not have the part test-motor of the BOM), W5 (it has no operations)."
+             (its operation 10 has another work center than the BOM), W5 (it has no operations)."
         ]
     );
     sqlx::query(
@@ -690,25 +690,33 @@ async fn resize_inputs(
     Ok(())
 }
 
-#[sqlx::test(migrations = "../../migrations")]
-async fn cover_deleted_before_firming_stays_at_the_bench(pool: PgPool) -> TestResult {
-    let f = Factory::new(&pool, "UTC").await?;
-    let press = f.pump_bom.operation;
+async fn press_and_bench(
+    pool: &PgPool,
+    bolts_last: bool,
+) -> TestResult<(Factory, Uuid, Uuid, Uuid)> {
+    let f = Factory::new(pool, "UTC").await?;
     let bench = f.second_operation;
     let cover = f.slow;
     sqlx::query("UPDATE item_source SET max_order_qty=NULL WHERE item_id=$1")
         .bind(f.pump)
-        .execute(&pool)
+        .execute(pool)
         .await?;
     sqlx::query("UPDATE bom_operation SET operation_yield_pct=100 WHERE id=$1")
         .bind(bench)
-        .execute(&pool)
+        .execute(pool)
         .await?;
     sqlx::query("DELETE FROM bom_operation_line WHERE id=ANY($1)")
         .bind(f.pump_lines.as_slice())
-        .execute(&pool)
+        .execute(pool)
         .await?;
-    f.west.component(f.pump_bom, 1, f.bolt, 2, 100).await?;
+    let (first, second) = if bolts_last {
+        ((cover, 1), (f.bolt, 2))
+    } else {
+        ((f.bolt, 2), (cover, 1))
+    };
+    f.west
+        .component(f.pump_bom, 1, first.0, first.1, 100)
+        .await?;
     let line = f
         .west
         .component(
@@ -717,8 +725,8 @@ async fn cover_deleted_before_firming_stays_at_the_bench(pool: PgPool) -> TestRe
                 ..f.pump_bom
             },
             1,
-            cover,
-            1,
+            second.0,
+            second.1,
             100,
         )
         .await?;
@@ -726,23 +734,15 @@ async fn cover_deleted_before_firming_stays_at_the_bench(pool: PgPool) -> TestRe
     f.west.stock("covers", cover, 100).await?;
     let sale = f.west.sales_order("pumps").await?;
     f.west.sales_line(sale, 1, f.pump, 10, 0, 9).await?;
-    let order = planned(&pool, f.pump, 1).await?[0];
-    sqlx::query("DELETE FROM bom_operation_line WHERE id=$1")
-        .bind(line)
-        .execute(&pool)
-        .await?;
-    let firm = wamn_mrp::firm_planned_order(&pool, order).await?;
-    type Input = (Uuid, Option<Uuid>, Decimal);
-    let frozen: Vec<Input> = sqlx::query_as(
-        "SELECT item_id,consuming_operation_id,quantity
-         FROM mrp_firm_planned_order_line WHERE firm_planned_order_id=$1",
-    )
-    .bind(firm.id)
-    .fetch_all(&pool)
-    .await?;
-    planned(&pool, f.pump, 0).await?;
+    let order = planned(pool, f.pump, 1).await?[0];
+    Ok((f, sale, order, line))
+}
+
+type Input = (Uuid, Option<Uuid>, Decimal);
+
+async fn scheduled_inputs(pool: &PgPool) -> TestResult<Vec<Input>> {
     let run: Uuid = sqlx::query_scalar("SELECT authoritative_run_id FROM mrp_planning_control")
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await?;
     let at = factory::mrp::snapshot_at();
     let policy = &short().policies[0];
@@ -760,13 +760,34 @@ async fn cover_deleted_before_firming_stays_at_the_bench(pool: PgPool) -> TestRe
         mrp_run_id: Some(run),
     };
     let mut scheduled = Vec::new();
-    for p in wamn_sched::extract(&pool, &options).await?.snapshot.pools {
+    for p in wamn_sched::extract(pool, &options).await?.snapshot.pools {
         for (node, n) in p.needs {
             if let sched_core::NodeKey::Operation(op) = node {
                 scheduled.push((p.item_id.0.parse()?, Some(op.op_id.0.parse()?), n));
             }
         }
     }
+    Ok(scheduled)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn cover_deleted_before_firming_stays_at_the_bench(pool: PgPool) -> TestResult {
+    let (f, _, order, line) = press_and_bench(&pool, false).await?;
+    let (press, bench, cover) = (f.pump_bom.operation, f.second_operation, f.slow);
+    sqlx::query("DELETE FROM bom_operation_line WHERE id=$1")
+        .bind(line)
+        .execute(&pool)
+        .await?;
+    let firm = wamn_mrp::firm_planned_order(&pool, order).await?;
+    let frozen: Vec<Input> = sqlx::query_as(
+        "SELECT item_id,consuming_operation_id,quantity
+         FROM mrp_firm_planned_order_line WHERE firm_planned_order_id=$1",
+    )
+    .bind(firm.id)
+    .fetch_all(&pool)
+    .await?;
+    planned(&pool, f.pump, 0).await?;
+    let scheduled = scheduled_inputs(&pool).await?;
     let data = start_data(&pool, &prepare(&pool, short()).await?).await?;
     let mut simulated = Vec::new();
     for l in &data.bases[0].opening.jobs[0].1.lines {
@@ -798,5 +819,158 @@ async fn cover_deleted_before_firming_stays_at_the_bench(pool: PgPool) -> TestRe
         job.fallback_assignments
     );
     assert!(job.fallback_assignments.is_empty());
+    Ok(())
+}
+
+async fn remove_bench_input(pool: &PgPool, line: Uuid) -> TestResult {
+    // The optional reference must be clear before the catalog line can go.
+    sqlx::query(
+        "UPDATE work_order_operation_line SET bom_operation_line_id=NULL
+         WHERE bom_operation_line_id=$1",
+    )
+    .bind(line)
+    .execute(pool)
+    .await?;
+    sqlx::query("DELETE FROM bom_operation_line WHERE id=$1")
+        .bind(line)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn own_parts_after_conversion(pool: PgPool) -> TestResult {
+    let (f, sale, first, line) = press_and_bench(&pool, false).await?;
+    let work = converted(&pool, first, "first").await?;
+    remove_bench_input(&pool, line).await?;
+    let washer = f.shell;
+    sqlx::query("UPDATE item SET unit_cost=8 WHERE id=$1")
+        .bind(f.slow)
+        .execute(&pool)
+        .await?;
+    f.west
+        .component(
+            factory::mrp::manufacturing::Bom {
+                operation: f.second_operation,
+                ..f.pump_bom
+            },
+            1,
+            washer,
+            1,
+            100,
+        )
+        .await?;
+    f.west.stock("washers", washer, 100).await?;
+    f.west.sales_line(sale, 2, f.pump, 10, 0, 18).await?;
+    let next = planned(&pool, f.pump, 1).await?[0];
+    let needs: Vec<(bool, Uuid, Decimal)> = sqlx::query_as(
+        "SELECT demand_work_order_operation_line_id IS NOT NULL,item_id,required_qty
+         FROM mrp_requirement WHERE item_id=ANY($1) AND mrp_run_id =
+             (SELECT mrp_run_id FROM mrp_planned_order WHERE id=$2)",
+    )
+    .bind(&[f.bolt, f.slow, washer][..])
+    .bind(next)
+    .fetch_all(&pool)
+    .await?;
+    let items = [f.bolt, f.slow, washer];
+    let expected = [[20, 10, 0], [20, 0, 10]].map(|row| row.map(Decimal::from));
+    assert_eq!(
+        [true, false].map(|old| items.map(|id| needs
+            .iter()
+            .filter(|r| r.0 == old && r.1 == id)
+            .map(|r| r.2)
+            .sum::<Decimal>())),
+        expected
+    );
+    wamn_mrp::firm_planned_order(&pool, next).await?;
+    let data = start_data(&pool, &prepare(&pool, short()).await?).await?;
+    let mut jobs = data.bases[0].opening.jobs.iter().collect::<Vec<_>>();
+    jobs.sort_by_key(|(key, _)| *key != format!("order:{work}"));
+    assert_eq!(jobs.len(), 2);
+    for ((_, job), row) in jobs.into_iter().zip(expected) {
+        assert_eq!(job.quantity, 10.into());
+        assert_eq!(
+            items.map(|id| job
+                .lines
+                .iter()
+                .filter(|l| l.node.item_id.0 == id.to_string())
+                .map(|l| l.needed)
+                .sum::<Decimal>()),
+            row
+        );
+    }
+    let mut settings = short();
+    settings.warm_up_days = 0;
+    let run = start_run(&pool, settings.into()).await?;
+    let id = run.run_id();
+    run.complete(|_| {}).await?;
+    // Ten covers cost 8 each. The current BOM allows 4 each for washers.
+    let cost: (Decimal, Decimal, Decimal) = sqlx::query_as(
+        "SELECT units, cause_material, cause_parts_cost FROM sim_item_cost
+         WHERE sim_run_id=$1 AND item_id=$2",
+    )
+    .bind(id)
+    .bind(f.pump)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(cost, (20.into(), 40.into(), Decimal::ZERO));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn own_parts_after_press_loss(pool: PgPool) -> TestResult {
+    let (f, _, first, line) = press_and_bench(&pool, true).await?;
+    let work = converted(&pool, first, "press").await?;
+    // The finished press used all 10 covers and lost 2 units.
+    // The bench needs 8 times 2 bolts. With 5 issued, 11 are open.
+    sqlx::query("UPDATE work_order SET quantity=8,scrapped_quantity=2 WHERE id=$1")
+        .bind(work)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "UPDATE work_order_operation SET scrapped_quantity=2,
+             status_id=(SELECT id FROM work_order_operation_status WHERE code='closed')
+         WHERE work_order_id=$1 AND line_number=10",
+    )
+    .bind(work)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "UPDATE work_order_operation_line
+         SET consumed_quantity=CASE WHEN item_id=$1 THEN 5 ELSE 10 END",
+    )
+    .bind(f.bolt)
+    .execute(&pool)
+    .await?;
+    remove_bench_input(&pool, line).await?;
+    sqlx::query("UPDATE sales_order_line SET ordered_quantity=8")
+        .execute(&pool)
+        .await?;
+    planned(&pool, f.pump, 0).await?;
+    let mrp: Vec<(Uuid, Decimal)> = sqlx::query_as(
+        "SELECT item_id, required_qty FROM mrp_requirement
+         WHERE demand_work_order_operation_line_id IS NOT NULL
+           AND mrp_run_id=(SELECT authoritative_run_id FROM mrp_planning_control)",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(mrp, [(f.bolt, 11.into())]);
+    let scheduled = scheduled_inputs(&pool).await?;
+    assert_eq!(
+        scheduled.iter().map(|r| (r.0, r.2)).collect::<Vec<_>>(),
+        mrp
+    );
+    let data = start_data(&pool, &prepare(&pool, short()).await?).await?;
+    let job = &data.bases[0].opening.jobs[0].1;
+    assert_eq!(job.step(0).open, Decimal::ZERO);
+    assert_eq!(job.step(1).open, 8.into());
+    assert_eq!(
+        job.lines
+            .iter()
+            .filter(|l| !l.needed.is_zero())
+            .map(|l| (l.node.item_id.0.clone(), l.operation, l.needed, l.before))
+            .collect::<Vec<_>>(),
+        [(f.bolt.to_string(), 1, 11.into(), 5.into())]
+    );
     Ok(())
 }

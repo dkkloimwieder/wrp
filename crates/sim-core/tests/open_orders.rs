@@ -123,17 +123,19 @@ fn untouched(plant: &Plant, node: &PoolNodeKey) -> WorkProgress {
         difference: None,
     });
     let parts = bom.unwrap().components.iter().map(|line| PartProgress {
-        variable: line.variable_consumption,
+        id: line.bom_operation_line_id.clone(),
         stored: None,
-
-        component_yield_pct: units(100),
-        item: line.component_item_id.0.clone(),
+        factors: Some(sim_core::engine::PartUse {
+            numerator: Decimal::ONE,
+            denominator: Decimal::ONE,
+            variable: line.variable_consumption,
+            yield_factor: Decimal::ONE,
+        }),
         node: PoolNodeKey {
             item_id: line.component_item_id.clone(),
             ..node.clone()
         },
-        operation: 0,
-        bom_operation_line_id: Some(line.bom_operation_line_id.clone()),
+        operation: Some(ExtKey(route[0].op_id.0.clone())),
         need_date: date(0),
         open_qty: units(5),
         used_qty: Decimal::ZERO,
@@ -148,7 +150,6 @@ fn untouched(plant: &Plant, node: &PoolNodeKey) -> WorkProgress {
         from_bom: None,
         frozen_ids: Vec::new(),
         frozen: Vec::new(),
-        firm_lines: Vec::new(),
         operations: operations.collect(),
         parts: parts.collect(),
         stored: BTreeMap::new(),
@@ -410,10 +411,7 @@ fn firm_bench_needs_two_hundred_covers() {
     row.firm_planned_order_type = Some(mrp_core::OrderType::Work);
     row.remaining_qty = units(171);
     row.start_qty = Some(units(200));
-    let id = orders.progress[1].parts[1]
-        .bom_operation_line_id
-        .clone()
-        .unwrap();
+    let id = orders.progress[1].parts[1].id.clone();
     orders.plant.routes.lines.get_mut(&id).unwrap().operation = 1;
     let line = orders
         .plant
@@ -426,16 +424,19 @@ fn firm_bench_needs_two_hundred_covers() {
     line.component_yield_pct = units(80);
     orders.progress[1] = WorkProgress {
         frozen: vec![units(95), units(90)],
-        firm_lines: orders.progress[1]
+        parts: orders.progress[1]
             .parts
             .iter()
             .enumerate()
-            .map(|(i, p)| sim_core::open_orders::FirmLine {
-                id: p.bom_operation_line_id.clone().unwrap(),
+            .map(|(i, p)| PartProgress {
+                id: p.id.clone(),
                 operation: orders.progress[1].operations[i].bom_operation_id.clone(),
                 node: p.node.clone(),
-                date: p.need_date,
-                quantity: units(200),
+                need_date: p.need_date,
+                open_qty: units(200),
+                total_qty: units(200),
+                used_qty: Decimal::ZERO,
+                stored: None,
                 factors: Some(sim_core::engine::PartUse {
                     numerator: units(1),
                     denominator: units(1),
@@ -470,13 +471,13 @@ fn open_bench_uses_the_units_expected_at_the_bench() {
         line.total_qty = units(200);
     }
     let line = &mut order.parts[1];
-    line.component_yield_pct = units(95);
-    line.operation = 1;
+    line.factors.as_mut().unwrap().yield_factor = Decimal::new(95, 2);
+    line.operation = order.operations[1].bom_operation_id.clone();
     orders
         .plant
         .routes
         .lines
-        .get_mut(line.bom_operation_line_id.as_ref().unwrap())
+        .get_mut(&line.id)
         .unwrap()
         .operation = 1;
     order.operations[0].operation_yield_pct = units(95);

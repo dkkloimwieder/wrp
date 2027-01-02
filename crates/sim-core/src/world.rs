@@ -421,7 +421,7 @@ pub struct JobLine {
     pub node: Arc<PoolNodeKey>,
     /// Position of the operation that uses the part.
     pub operation: usize,
-    /// BOM line keys from the job to the part, one for each level.
+    /// Saved order line key or BOM line keys from the job to the part.
     pub path: Vec<Arc<str>>,
     /// Date on which MRP needed the part when it planned the job, which never changes.
     pub need_date: NaiveDate,

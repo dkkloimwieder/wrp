@@ -316,3 +316,7 @@ Four scheduling tests built planned inputs without saved component rows. Their f
 * `step_20_the_first_slot_firms_work_with_an_undated_second_part`
 
 The plant fixture in `sim-core` now includes one operation ID per active step. In `wamn-sim/tests/plan_changes.rs`, the comparisons `the_description_of_case_a_equals_its_database` through `the_description_of_case_d_equals_its_database` and `a_description_without_whole_units_equals_its_database` still compare the complete snapshot. Case A has 2 made items, B has 4, and C and D each have 2 made frame parts, 2 made motor parts and 3 finished items. Each has one step, so the totals are 2, 4, 7 and 7 IDs. The transfer in D adds none. Fractional units in A leave the count at 2.
+
+## Work orders keep their own parts
+
+In `wamn-sim/tests/open_orders.rs`, `an_order_with_its_own_values_has_a_name_and_a_reason` deletes the motor input of W4. Its order now has zero motor lines, so it needs zero motors and can start. W6 can still bypass its last operation. Of six orders, only four fail. W1 has another rate, W2 another setup time, W3 another work center and W5 no operations.

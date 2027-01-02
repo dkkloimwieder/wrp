@@ -32,8 +32,6 @@ pub struct WorkProgress {
     pub frozen: Vec<Decimal>,
     /// IDs of the saved steps in order.
     pub frozen_ids: Vec<ExtKey>,
-    /// Saved material lines of a firm order.
-    pub firm_lines: Vec<FirmLine>,
     /// Whether the scheduler sees work or material consumption before the trial.
     pub started: bool,
     /// Valid booked days by BOM operation for work without a slot.
@@ -89,23 +87,19 @@ pub struct OperationProgress {
     pub difference: Option<String>,
 }
 
-/// One part of an open work order.
+/// One saved input of a work order or firm planned order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartProgress {
-    /// Stored switch for changes to the quantity.
-    pub variable: bool,
-    /// Stored quantities of a converted part.
-    pub stored: Option<mrp_core::open_job::Part>,
-    /// Component yield copied at conversion.
-    pub component_yield_pct: Decimal,
-    /// Number of the item.
-    pub item: String,
-    /// Item, site and pool of the part.
+    /// Identity of the order line.
+    pub id: ExtKey,
+    /// Operation that takes the part. A firm line can omit it.
+    pub operation: Option<ExtKey>,
+    /// Source of the material.
     pub node: PoolNodeKey,
-    /// Position of its operation in the order.
-    pub operation: usize,
-    /// BOM line. A part of a phantom has none.
-    pub bom_operation_line_id: Option<ExtKey>,
+    /// Exact factors for changes in the units reaching the operation.
+    pub factors: Option<crate::engine::PartUse>,
+    /// Original quantities for rounding after issues.
+    pub stored: Option<mrp_core::open_job::Part>,
     /// Date on which the order needs the part.
     pub need_date: NaiveDate,
     /// Base units that the order still takes.
@@ -141,23 +135,6 @@ struct Leaf<'a> {
     item: &'a ExtKey,
     operation: usize,
     lines: Vec<&'a ExtKey>,
-}
-
-/// A component as it was saved at firming.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FirmLine {
-    /// Stable line identity.
-    pub id: ExtKey,
-    /// Operation that consumes the component.
-    pub operation: Option<ExtKey>,
-    /// Source of the material.
-    pub node: PoolNodeKey,
-    /// Saved material date.
-    pub date: NaiveDate,
-    /// Rounded need including losses.
-    pub quantity: Decimal,
-    /// Exact factors to use after a change in the units reaching this step.
-    pub factors: Option<crate::engine::PartUse>,
 }
 
 struct Loader<'a> {
@@ -364,7 +341,9 @@ impl<'a> Loader<'a> {
         let route = self.shop.route(revision)?;
         let mut leaves = Vec::new();
         let frozen = row.supply_type == SupplyType::FirmPlannedOrder;
-        if !frozen && let Err(reason) = self.leaves(revision, None, &mut Vec::new(), &mut leaves) {
+        if order.from_bom.is_some()
+            && let Err(reason) = self.leaves(revision, None, &mut Vec::new(), &mut leaves)
+        {
             return Ok(Err(reason));
         }
         let whole = |item: &ExtKey| self.factory.whole_items.contains(item);
@@ -491,8 +470,8 @@ impl<'a> Loader<'a> {
         let release_date = row
             .start_date
             .unwrap_or_else(|| self.factory.clock.start_date());
-        let mut lines = Vec::with_capacity(leaves.len() + order.firm_lines.len());
-        for line in &order.firm_lines {
+        let mut lines = Vec::with_capacity(leaves.len() + order.parts.len());
+        for line in &order.parts {
             let position = match &line.operation {
                 Some(id) => match route.iter().position(|op| op.op_id.0 == id.0) {
                     Some(i) => i,
@@ -504,135 +483,87 @@ impl<'a> Loader<'a> {
                 return Ok(Err("it has no operation for its part".into()));
             };
             let factors = line.factors.unwrap_or(crate::engine::PartUse {
-                numerator: line.quantity,
+                numerator: line.open_qty,
                 denominator: at_step.material_input,
                 variable: false,
                 yield_factor: Decimal::ONE,
             });
-            lines.push(JobLine {
-                node: Arc::new(line.node.clone()),
-                operation: position,
-                path: vec![Arc::from(line.id.0.as_str())],
-                need_date: line.date,
-                factors: Some(factors),
-                stored: None,
-                planned: line.quantity,
-                needed: line.quantity,
-                issued: Decimal::ZERO,
-                before: Decimal::ZERO,
-                units: Decimal::ZERO,
-                taken: false,
-                value: Decimal::ZERO,
-            });
-        }
-        let mut parts: Vec<_> = order.parts.iter().map(Some).collect();
-        for leaf in &leaves {
-            let place = parts.iter().position(|part| {
-                part.is_some_and(
-                    |part| match (&leaf.lines[..], &part.bom_operation_line_id) {
-                        ([line], Some(id)) => *line == id,
-                        // A conversion can put the part of a phantom at another operation.
-                        ([_, ..], None) => leaf.lines.len() > 1 && part.node.item_id == *leaf.item,
-                        (lines, Some(id)) => lines.last() == Some(&id),
-                        ([], None) => false,
-                    },
-                )
-            });
-            let part = place.and_then(|place| parts.get_mut(place)?.take());
-            let names = &self.factory.names.items;
-            let name = names.get(leaf.item).map_or(leaf.item.0.as_str(), |n| n);
-            if part.is_none() && !is_firm {
-                return Ok(Err(format!("it does not have the part {name} of the BOM")));
-            }
-            let path: Vec<Arc<str>> = leaf.lines.iter().map(|id| self.line_key(id)).collect();
-            let position = part.map_or(leaf.operation, |line| line.operation);
-            let at_operation = input(position);
-            let stored = part.and_then(|p| p.stored);
-            let start = order.start_qty;
-            let part_use = if let Some(stored) = stored {
-                let (numerator, denominator) = stored.factors(start);
-                crate::engine::PartUse {
-                    numerator,
-                    denominator,
-                    variable: part.is_some_and(|p| p.variable),
-                    yield_factor: stored.pct / Decimal::ONE_HUNDRED,
-                }
-            } else {
-                let mut factors = self.shop.part_use(&source.id, &path)?;
-                if path.len() == 1
-                    && let Some(line) = part
-                {
-                    factors.variable = line.variable;
-                    factors.yield_factor = line.component_yield_pct / Decimal::ONE_HUNDRED;
-                }
-                factors
-            };
-            let planned = if let Some(stored) = stored {
-                stored.gross(start, at_operation)
-            } else {
-                part_use.need(at_operation, whole(leaf.item))?
-            };
-            let needed = part.map_or(planned, |part| part.open_qty);
+            let needed = line.open_qty;
+            let mut planned = needed;
             let mut before = Decimal::ZERO;
-            if let Some(part) = part {
-                let at_step = work
-                    .steps
-                    .get(position)
-                    .map_or(order.start_qty, |s| s.material_input);
-                let total = if let Some(stored) = part.stored {
-                    stored.gross(order.start_qty, at_step)
-                } else {
-                    part_use.need(at_step, whole(leaf.item))?
+            if !frozen {
+                let gross = |input| match line.stored {
+                    Some(part) => Ok(part.gross(order.start_qty, input)),
+                    None => factors.need(input, whole(&line.node.item_id)),
                 };
-                let own = if whole(leaf.item) {
-                    part.total_qty.ceil()
-                } else {
-                    part.total_qty
-                };
-                // The quantity of a line can have fewer decimal places than the BOM.
-                let limit = (total / Decimal::ONE_THOUSAND).max(Decimal::new(2, 6));
-                if part.stored.is_none() && !needed.is_zero() && (own - total).abs() > limit {
-                    return Ok(Err(format!(
-                        "its part {name} has another need than in the BOM"
-                    )));
+                planned = gross(at_step.units)?;
+                let total = gross(at_step.material_input)?;
+                // For inputs without postings, check the total against the supplied ratio.
+                if line.stored.is_none() && !needed.is_zero() {
+                    let own = if whole(&line.node.item_id) {
+                        line.total_qty.ceil()
+                    } else {
+                        line.total_qty
+                    };
+                    let limit = (total / Decimal::ONE_THOUSAND).max(Decimal::new(2, 6));
+                    if (own - total).abs() > limit {
+                        let item = &line.node.item_id;
+                        let name = self
+                            .factory
+                            .names
+                            .items
+                            .get(item)
+                            .map_or(item.0.as_str(), |n| n);
+                        return Ok(Err(format!(
+                            "its part {name} has another need than in the BOM"
+                        )));
+                    }
                 }
-                // The built and the lost units used their parts first.
-                let left = part.used_qty - (total - planned).max(Decimal::ZERO);
+                // Built and lost units used their parts first.
+                let left = line.used_qty - (total - planned).max(Decimal::ZERO);
                 before = left.min(planned - needed).max(Decimal::ZERO);
             }
-            let own = PoolNodeKey {
-                item_id: leaf.item.clone(),
-                ..node.clone()
-            };
+            let taken = !frozen && needed.is_zero();
             lines.push(JobLine {
-                stored: part
-                    .and_then(|p| p.stored)
-                    .map(|p| (position, order.start_qty, p)),
-                factors: Some(part_use),
-                node: Arc::new(part.map_or(own, |part| part.node.clone())),
-                operation: part
-                    .map_or(leaf.operation, |part| part.operation)
-                    .max(first),
-                path,
-                need_date: part.map_or(release_date, |part| part.need_date),
-                issued: Decimal::ZERO,
+                node: Arc::new(line.node.clone()),
+                operation: position.max(first),
+                path: vec![Arc::from(line.id.0.as_str())],
+                need_date: line.need_date,
+                factors: Some(factors),
+                stored: line.stored.map(|part| (position, order.start_qty, part)),
                 planned: planned.max(needed),
                 needed,
+                issued: Decimal::ZERO,
                 before,
-                units: if needed.is_zero() {
-                    units
-                } else {
-                    Decimal::ZERO
-                },
-                taken: needed.is_zero(),
+                units: if taken { units } else { Decimal::ZERO },
+                taken,
                 value: Decimal::ZERO,
             });
         }
-        if let Some(part) = parts.into_iter().flatten().next() {
-            return Ok(Err(format!(
-                "its part {} is not a line of the BOM",
-                part.item
-            )));
+        // Only a CSV order has no lines of its own.
+        for leaf in leaves {
+            let path: Vec<_> = leaf.lines.iter().map(|id| self.line_key(id)).collect();
+            let factors = self.shop.part_use(&source.id, &path)?;
+            let needed = factors.need(input(leaf.operation), whole(leaf.item))?;
+            let taken = needed.is_zero();
+            lines.push(JobLine {
+                node: Arc::new(PoolNodeKey {
+                    item_id: leaf.item.clone(),
+                    ..node.clone()
+                }),
+                operation: leaf.operation.max(first),
+                path,
+                need_date: release_date,
+                factors: Some(factors),
+                stored: None,
+                planned: needed,
+                needed,
+                issued: Decimal::ZERO,
+                before: Decimal::ZERO,
+                units: if taken { units } else { Decimal::ZERO },
+                taken,
+                value: Decimal::ZERO,
+            });
         }
         let mut operations = Vec::with_capacity(route.len());
         for (index, step) in route.iter().enumerate() {

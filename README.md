@@ -437,7 +437,7 @@ cargo run --release -p wamn-sim -- run --input crates/wamn-sim/examples/no-event
 
 A simulation needs a catalog with [costs and rates](#calculate-the-standard-cost).
 The run does not start if the database has usable stock with an expiration date or a setup matrix, if it uses these rows. The message gives the number of each.
-Open work orders continue with the units, operations and parts that are left. Goods in transit arrive on their delivery date, and late goods arrive on the start date. Firm planned orders start as released orders, and the simulation does not keep reservations.
+Open work orders continue with the units, operations and parts that are left. Work orders and firm orders keep their own input lines when the BOM changes. Goods in transit arrive on their delivery date, and late goods arrive on the start date. Firm planned orders start as released orders, and the simulation does not keep reservations.
 [Generated orders and stock](#generated-orders-and-stock) leave out all these rows.
 The message names each order that cannot start with its reason, for example a work order without a completion date.
 Other problems need the complete data, for example a missing price or an open purchase without a receipt date. They end the run as `failed` before its first trial. The message names at most ten records for each type of problem and gives the number of the others.

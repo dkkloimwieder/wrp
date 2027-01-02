@@ -64,11 +64,10 @@ struct Operation {
 struct Part {
     work_order_id: Uuid,
     operation_id: Uuid,
-    item: String,
+    id: Uuid,
     item_id: Uuid,
     site_location_id: Uuid,
     demand_pool_id: Uuid,
-    bom_operation_line_id: Option<Uuid>,
     need_date: NaiveDate,
 }
 
@@ -160,7 +159,7 @@ pub(crate) async fn read(
     ).fetch_all(&mut *db).await?;
     for line in saved {
         let order = progress.entry(key(line.firm_planned_order_id)).or_default();
-        order.firm_lines.push(sim_core::open_orders::FirmLine {
+        order.parts.push(PartProgress {
             id: key(line.id),
             operation: line.consuming_operation_id.map(key),
             node: PoolNodeKey {
@@ -168,8 +167,11 @@ pub(crate) async fn read(
                 site_location_id: key(line.site_location_id),
                 demand_pool_id: key(line.demand_pool_id),
             },
-            date: line.need_date,
-            quantity: line.quantity,
+            need_date: line.need_date,
+            open_qty: line.quantity,
+            total_qty: line.quantity,
+            used_qty: Decimal::ZERO,
+            stored: None,
             factors: line
                 .numerator
                 .zip(line.denominator)
@@ -259,18 +261,22 @@ pub(crate) async fn read(
             } else {
                 Decimal::ZERO
             };
+            let (numerator, denominator) = part.factors(order.start_qty);
             order.parts.push(PartProgress {
-                variable: line.row.try_get("variable_consumption")?,
+                id: key(row.id),
+                factors: Some(sim_core::engine::PartUse {
+                    numerator,
+                    denominator,
+                    variable: line.row.try_get("variable_consumption")?,
+                    yield_factor: part.pct / Decimal::ONE_HUNDRED,
+                }),
                 stored: Some(part),
-                component_yield_pct: part.pct,
-                item: row.item,
                 node: PoolNodeKey {
                     item_id: key(row.item_id),
                     site_location_id: key(row.site_location_id),
                     demand_pool_id: key(row.demand_pool_id),
                 },
-                operation: index,
-                bom_operation_line_id: row.bom_operation_line_id.map(key),
+                operation: order.operations[index].bom_operation_id.clone(),
                 need_date: row.need_date,
                 open_qty: open,
                 used_qty: part.used,
