@@ -379,7 +379,8 @@ The repository separates planning, database access, and migrations.
   A simulation saves one choice for all policies.
 
 - `migrations/0047_operation_yields.sql` stores operation and component yields.
-  Save the route in `mrp_run_operation` and line settings in `mrp_run_component` once per run.
+  Save routes with losses in `mrp_run_operation`. Save every input line of a planned job in `mrp_run_component` once per run, including lines through phantoms.
+  If a part has no saved row, refuse firming and ask for a new MRP run.
   Firm orders use their own operations and lines even after the original run or a component disappears.
   In the simulation, use the saved firm lines for the job and its parts.
   Use `mrp_firm_operation` for the saved steps and `mrp_core::open_job` for the forecast.

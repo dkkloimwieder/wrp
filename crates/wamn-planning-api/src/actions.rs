@@ -64,6 +64,7 @@ impl From<wamn_mrp::Error> for Error {
             run_deleted()
         } else if error.is_run_in_progress()
             || error.is_stale_planned_order()
+            || error.is_missing_run_component()
             || error.is_cancelled_firm_planned_order()
             || error.is_fractional_plan()
         {

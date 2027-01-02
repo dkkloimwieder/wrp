@@ -869,3 +869,83 @@ async fn an_old_plan_with_fractions_cannot_be_firmed_for_whole_items(pool: PgPoo
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn published_plan_without_a_saved_part_requires_another_run(pool: PgPool) -> TestResult {
+    let a = assembly(&pool).await?;
+    let mut candidate = admit(&pool, &options(RunType::Authoritative)).await?;
+    let data = extract_for_run(&pool, &candidate).await?;
+    persist(&pool, &candidate, &plan(&data.snapshot)?).await?;
+    // Publish an older plan with the original BOM still intact.
+    sqlx::query("DELETE FROM mrp_run_component WHERE mrp_run_id=$1 AND bom_operation_line_id=$2")
+        .bind(candidate.run_id())
+        .bind(a.motor_line)
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        publish(&pool, &mut candidate).await?,
+        PublishOutcome::Published
+    );
+    let order = planned_order(&pool, candidate.run_id(), a.product).await?;
+    let before = totals(&pool).await?;
+    let error = firm_planned_order(&pool, order).await.unwrap_err();
+    assert!(error.to_string().contains("MRP must run again"), "{error}");
+    assert_eq!(totals(&pool).await?, before);
+    let purchase = planned_order(&pool, candidate.run_id(), a.motor).await?;
+    assert!(firm_planned_order(&pool, purchase).await?.created);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_lots_share_the_original_component_without_changing_the_plan(
+    pool: PgPool,
+) -> TestResult {
+    let a = assembly(&pool).await?;
+    let sale = a.f.sales_order("later").await?;
+    a.f.sales_line(sale, 1, a.product, 5, 0, 20).await?;
+    let mut candidate = admit(&pool, &options(RunType::Authoritative)).await?;
+    let mut data = extract_for_run(&pool, &candidate).await?;
+    let result = plan(&data.snapshot)?;
+    for source in &mut data.snapshot.sources {
+        source.operation_ids.clear();
+    }
+    assert_eq!(result, plan(&data.snapshot)?);
+    sqlx::query("UPDATE bom_operation_line SET quantity_per_unit=9 WHERE id=$1")
+        .bind(a.motor_line)
+        .execute(&pool)
+        .await?;
+    persist(&pool, &candidate, &result).await?;
+    let run = candidate.run_id();
+    assert_eq!(
+        publish(&pool, &mut candidate).await?,
+        PublishOutcome::Published
+    );
+    let rows: Vec<(Uuid, Uuid, Decimal)> = sqlx::query_as(
+        "SELECT bom_operation_line_id, consuming_operation_id, quantity_per_unit
+         FROM mrp_run_component WHERE mrp_run_id=$1",
+    )
+    .bind(run)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(rows, [(a.motor_line, a.bom.operation, 2.into())]);
+    let orders: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM mrp_planned_order WHERE mrp_run_id=$1 AND item_id=$2 ORDER BY receipt_date",
+    )
+    .bind(run)
+    .bind(a.product)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(orders.len(), 2);
+    for (order, quantity) in orders.into_iter().zip([20, 10]) {
+        let firm = firm_planned_order(&pool, order).await?;
+        let row: (Uuid, Decimal, Decimal) = sqlx::query_as(
+            "SELECT consuming_operation_id,quantity,ratio_numerator/ratio_denominator
+             FROM mrp_firm_planned_order_line WHERE firm_planned_order_id=$1",
+        )
+        .bind(firm.id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(row, (a.bom.operation, quantity.into(), 2.into()));
+    }
+    Ok(())
+}

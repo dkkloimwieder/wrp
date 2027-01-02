@@ -86,7 +86,8 @@ pub struct FirmPlannedOrder {
 /// A first claim or a new firming can fail with [an unknown ID](Error::is_unknown_id) or
 /// [a stale planned order](Error::is_stale_planned_order). It also fails with
 /// [a fractional plan](Error::is_fractional_plan) if the item or one of its parts got whole
-/// units after the run. Database failures also propagate.
+/// units after the run. The first claim requires a saved component for each work order part.
+/// Database failures also propagate.
 pub async fn firm_planned_order(
     pool: &PgPool,
     planned_order_id: Uuid,
@@ -231,29 +232,20 @@ pub async fn firm_in_transaction(
 }
 
 async fn freeze_lines(db: &mut PgConnection, ids: &[Uuid]) -> Result<(), Error> {
-    // Ordinary lines have no saved rate. Keep a live rate only if it
-    // still explains the planned quantity.
-    let candidates: Vec<(Uuid, Decimal, Decimal, Decimal, bool, Decimal)> = sqlx::query_as(
-        "SELECT r.id,o.start_qty,b.quantity_per_unit*u.conversion_rate,
-                coalesce(o.parent_stock_rate,1),y.whole_units,r.required_qty
-         FROM mrp_firm_planned_order f
-         JOIN mrp_planned_order o ON o.mrp_run_id=f.origin_run_id AND o.id=f.origin_planned_order_id
-         JOIN mrp_requirement r ON r.mrp_run_id=o.mrp_run_id AND r.demand_planned_order_id=o.id
-         JOIN bom_operation_line b ON b.id=r.bom_operation_line_id AND b.item_id=r.item_id
-         JOIN unit_of_measure u ON u.id=b.uom_id
-         JOIN item i ON i.id=r.item_id JOIN unit_of_measure_type y ON y.id=i.uom_type_id
-         WHERE f.id=ANY($1) AND o.order_type='work' AND r.parent_requirement_id IS NULL
+    let missing: Option<Uuid> = sqlx::query_scalar(
+        "SELECT f.origin_planned_order_id FROM mrp_firm_planned_order f
+         JOIN mrp_supply s ON s.mrp_run_id=f.origin_run_id AND s.planned_order_id=f.origin_planned_order_id
+         JOIN mrp_requirement r ON r.mrp_run_id=s.mrp_run_id AND r.enables_supply_id=s.id
+         WHERE f.id=ANY($1) AND f.order_type='work'
            AND NOT EXISTS (SELECT FROM mrp_run_component c WHERE c.mrp_run_id=r.mrp_run_id
-                           AND c.bom_operation_line_id=b.id)",
+                           AND c.bom_operation_line_id=r.bom_operation_line_id)
+         ORDER BY f.origin_planned_order_id LIMIT 1",
     )
     .bind(ids)
-    .fetch_all(&mut *db)
+    .fetch_optional(&mut *db)
     .await?;
-    let mut matching = Vec::new();
-    for (id, start, n, d, whole, planned) in candidates {
-        if mrp_core::qty::part_need(start, n, d, Decimal::ONE, whole).ok() == Some(planned) {
-            matching.push(id);
-        }
+    if let Some(id) = missing {
+        return Err(error::missing_run_component(id));
     }
     // Phantom expansion preserves the enabled lot at every depth. Exclude
     // intermediaries using only that lot's lineage, even if the BOM has changed.
@@ -262,14 +254,12 @@ async fn freeze_lines(db: &mut PgConnection, ids: &[Uuid]) -> Result<(), Error> 
     sqlx::query(
         "WITH RECURSIVE inputs AS (
              SELECT r.*, o.order_type, f.id AS firm_id,coalesce(o.parent_stock_rate,1) AS parent_rate,
-                    coalesce(c.consuming_operation_id,b.bom_operation_id) AS operation_id,
-                    coalesce(c.quantity_per_unit*c.conversion_rate,CASE WHEN r.id=ANY($2) THEN b.quantity_per_unit*u.conversion_rate END) AS rate,
+                    c.consuming_operation_id AS operation_id,
+                    c.quantity_per_unit*c.conversion_rate AS rate,
                     coalesce(c.component_yield_pct,100) AS pct,coalesce(c.variable_consumption,false) AS variable,
                     c.component_stock_rate AS stock
              FROM mrp_requirement r
              LEFT JOIN mrp_run_component c ON c.mrp_run_id=r.mrp_run_id AND c.bom_operation_line_id=r.bom_operation_line_id
-             LEFT JOIN bom_operation_line b ON b.id=r.bom_operation_line_id AND b.item_id=r.item_id
-             LEFT JOIN unit_of_measure u ON u.id=b.uom_id
              JOIN mrp_supply s ON s.mrp_run_id = r.mrp_run_id AND s.id = r.enables_supply_id
              JOIN mrp_planned_order o ON o.mrp_run_id = r.mrp_run_id AND o.id = r.demand_planned_order_id
              JOIN mrp_firm_planned_order f ON f.origin_run_id=s.mrp_run_id AND f.origin_planned_order_id=s.planned_order_id
@@ -307,7 +297,6 @@ async fn freeze_lines(db: &mut PgConnection, ids: &[Uuid]) -> Result<(), Error> 
                 CASE WHEN numerator IS NOT NULL AND denominator>0 THEN denominator END FROM leaves",
     )
     .bind(ids)
-    .bind(matching)
     .execute(db)
     .await?;
     Ok(())

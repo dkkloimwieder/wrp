@@ -39,6 +39,8 @@ enum ErrorType {
     RunTypeMismatch(Uuid, &'static str),
     #[error("cannot schedule from MRP run {0} with status {1}")]
     UnusableMrpRun(Uuid, String),
+    #[error("{0}")]
+    IncompletePlan(Box<wamn_mrp::Error>),
     #[error("order {0}: {1}")]
     MissingBomOperation(String, String),
     #[error("{0} {1} has no active calendar")]
@@ -110,6 +112,10 @@ pub(crate) fn wrong_run_type(id: Uuid, expected: RunType) -> Error {
         RunType::Simulation => "a simulation",
     };
     capture(ErrorType::RunTypeMismatch(id, expected))
+}
+
+pub(crate) fn incomplete_plan(error: wamn_mrp::Error) -> Error {
+    capture(ErrorType::IncompletePlan(Box::new(error)))
 }
 
 pub(crate) fn unusable_mrp_run(id: Uuid, status: String) -> Error {
@@ -224,7 +230,10 @@ impl Error {
 
     /// Returns whether the selected MRP run cannot supply this schedule.
     pub fn is_unusable_mrp_run(&self) -> bool {
-        matches!(self.error_type, ErrorType::UnusableMrpRun(..))
+        matches!(
+            self.error_type,
+            ErrorType::UnusableMrpRun(..) | ErrorType::IncompletePlan(_)
+        )
     }
 
     /// Returns whether the selected MRP run does not exist.

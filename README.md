@@ -1596,7 +1596,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0040](migrations/0040_simulation_center_details.sql) saves daily gaps, waits and stops in open time.
 - [0041](migrations/0041_simulation_purchase_cost_days.sql) saves daily purchases, job differences and losses.
 - [0046](migrations/0046_sales_date.sql) adds the sales date choice to the system and each MRP run.
-* Migration 0047 stores each active route in `mrp_run_operation` and its lines in `mrp_run_component` once per revision and run. A firm order keeps `mrp_firm_operation` and its own `mrp_firm_planned_order_line` rows. Keep the operation order, both yields, the switch and the exact line ratio through conversion. Use these copies even after a BOM edit.
+* Migration 0047 stores routes with losses in `mrp_run_operation`. MRP saves each input line of a planned job once per run in `mrp_run_component`, including phantom lines and lines with 100 percent yield. Firming uses the saved operation and ratio. If any part lacks a saved row, run MRP again before firming. A firm order keeps `mrp_firm_operation` and its own `mrp_firm_planned_order_line` rows. Keep the operation order, both yields, the switch and the exact line ratio through conversion. Use these copies even after a BOM edit.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

@@ -303,3 +303,16 @@ The following fixtures keep their original checks.
 * In the database comparison of row 23 each operation gets its own yield. Two operations at 80 give 64 percent, and two at 95 give 90.25. Component settings are 90 and 98. The generated sales comparison enables variable use and gives the pump steps 90 percent, so the change of 50 through 150 percent gives 15 through 25 percent loss per step.
 * The example and its checks use 98 usable parts per 100 and change the expected loss from 98 through 102 percent of its value. The sorted keys in `check.rs` now start with component yield.
 * The complete suite also checks scrap in `charts.rs` and `extra_days.rs`. At 100 percent yield the scrap value is always zero. The chart comparison now loses 5 percent per step before the draw. The extra days and runner comparisons use yield 80 and changes of 50 through 250 percent on runs with losses. All original checks on values and counts remain.
+
+## Saved component operations
+
+In `wamn-mrp/tests/extract_master.rs`, `duration_falls_back_for_the_whole_revision_with_a_missing_rate` starts with one operation. Adding the active finish operation gives 1 + 1 = 2 ordered IDs, even after its rate is removed. With both rates, (1/10 + 1/20) × 7/24 = 0.04375 days per unit. Without the second rate, the whole route uses the original lead time of 5 days. The complete plan stays equal.
+
+Four scheduling tests built planned inputs without saved component rows. Their fixtures now save the part and its operation before publication. The planned lot starts 2 units and needs 1 part per input, so each saved quantity per unit is 1 / 2 = 0.5. All dates, quantities, slots and firm counts stay the same.
+
+* `planned_order_follows_firming_and_conversion_on_both_sides`
+* `before_release_the_first_step_can_wait_for_the_second_receipt`
+* `after_release_the_first_step_can_wait_for_the_second_receipt`
+* `step_20_the_first_slot_firms_work_with_an_undated_second_part`
+
+The plant fixture in `sim-core` now includes one operation ID per active step. In `wamn-sim/tests/plan_changes.rs`, the comparisons `the_description_of_case_a_equals_its_database` through `the_description_of_case_d_equals_its_database` and `a_description_without_whole_units_equals_its_database` still compare the complete snapshot. Case A has 2 made items, B has 4, and C and D each have 2 made frame parts, 2 made motor parts and 3 finished items. Each has one step, so the totals are 2, 4, 7 and 7 IDs. The transfer in D adds none. Fractional units in A leave the count at 2.

@@ -294,7 +294,9 @@ pub(crate) async fn finish(
             let orders = wamn_mrp::firm::firm_in_transaction(&mut tx, authority, &ids)
                 .await
                 .map_err(|e| {
-                    if e.is_stale_planned_order() {
+                    if e.is_missing_run_component() {
+                        error::incomplete_plan(e)
+                    } else if e.is_stale_planned_order() {
                         error::invalid_result("The MRP plan changed. Run the scheduler again.")
                     } else {
                         error::invalid_result(e.to_string())

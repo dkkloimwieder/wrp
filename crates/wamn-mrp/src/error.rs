@@ -21,6 +21,8 @@ enum ErrorType {
     InvalidResult(String),
     #[error("planned order {0} does not belong to the authoritative run")]
     StalePlannedOrder(uuid::Uuid),
+    #[error("planned order {0} has a part without a saved operation. MRP must run again.")]
+    MissingRunComponent(uuid::Uuid),
     #[error("firm planned order {0} is cancelled")]
     CancelledFirmPlannedOrder(uuid::Uuid),
     #[error("firm planned order {0} requires an active BOM site association")]
@@ -115,6 +117,10 @@ pub(crate) fn flow(detail: impl fmt::Display) -> Error {
 
 pub(crate) fn invalid_result(detail: impl Into<String>) -> Error {
     capture(ErrorType::InvalidResult(detail.into()))
+}
+
+pub(crate) fn missing_run_component(id: uuid::Uuid) -> Error {
+    capture(ErrorType::MissingRunComponent(id))
 }
 
 pub(crate) fn stale_planned_order(id: uuid::Uuid) -> Error {
@@ -311,6 +317,10 @@ impl Error {
     /// Returns whether a planning result could not be mapped to or from ledger rows.
     pub fn is_invalid_result(&self) -> bool {
         matches!(self.error_type, ErrorType::InvalidResult(_))
+    }
+    /// Returns whether firming needs a part that the run did not save.
+    pub fn is_missing_run_component(&self) -> bool {
+        matches!(self.error_type, ErrorType::MissingRunComponent(_))
     }
     /// Returns whether an unclaimed planned order belongs to a non-authoritative run.
     pub fn is_stale_planned_order(&self) -> bool {

@@ -357,14 +357,12 @@ pub(crate) async fn record_snapshot(
         .iter()
         .filter_map(|s| Some((s.item_id.clone(), s.parent_stock_rate?)))
         .collect::<std::collections::BTreeMap<_, _>>();
-    let save = crate::extract::component_settings(&extracted.snapshot);
     for bom in &extracted.snapshot.boms {
         let Some(source) = sources.get(&bom.id) else {
             continue;
         };
-        let loss = !source.operation_yields.is_empty();
         let revision = uuid(&bom.id)?;
-        if loss {
+        if !source.operation_yields.is_empty() {
             let mut rows = Vec::new();
             for (index, (id, pct)) in source
                 .operation_ids
@@ -384,25 +382,23 @@ pub(crate) async fn record_snapshot(
             routes.insert(bom.id.clone(), rows);
         }
         for line in &bom.components {
-            if loss || save(bom, line) {
-                let operation = source
-                    .operation_ids
-                    .get(line.operation_index)
-                    .ok_or_else(|| error::invalid_result("missing component operation"))?;
-                components.insert(
-                    line.bom_operation_line_id.clone(),
-                    RunComponent {
-                        bom_revision_id: revision,
-                        bom_operation_line_id: uuid(&line.bom_operation_line_id)?,
-                        consuming_operation_id: uuid(operation)?,
-                        quantity_per_unit: line.quantity_per_unit,
-                        conversion_rate: line.comp_rate,
-                        component_stock_rate: stock_rates.get(&line.component_item_id).copied(),
-                        component_yield_pct: line.component_yield_pct,
-                        variable_consumption: line.variable_consumption,
-                    },
-                );
-            }
+            let operation = source
+                .operation_ids
+                .get(line.operation_index)
+                .ok_or_else(|| error::invalid_result("missing component operation"))?;
+            components.insert(
+                line.bom_operation_line_id.clone(),
+                RunComponent {
+                    bom_revision_id: revision,
+                    bom_operation_line_id: uuid(&line.bom_operation_line_id)?,
+                    consuming_operation_id: uuid(operation)?,
+                    quantity_per_unit: line.quantity_per_unit,
+                    conversion_rate: line.comp_rate,
+                    component_stock_rate: stock_rates.get(&line.component_item_id).copied(),
+                    component_yield_pct: line.component_yield_pct,
+                    variable_consumption: line.variable_consumption,
+                },
+            );
         }
     }
     *stage = RunStage::SnapshotRecorded {

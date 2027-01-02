@@ -697,7 +697,12 @@ impl PlantSpec {
             lead_time_days: good.lead_days,
             lead_time_fixed_days: make.then_some(Decimal::ZERO),
             lead_time_per_unit_days: self.days_per_unit(good),
-            operation_ids: Vec::new(),
+            operation_ids: match &good.supply {
+                Supply::Make { steps, .. } => (0..steps.len())
+                    .map(|step| key(Row::Operation, part_of(n, step)))
+                    .collect(),
+                _ => Vec::new(),
+            },
             operation_yields: good.operation_yields(),
             min_order_qty: Decimal::ZERO,
             max_order_qty: good.lot.map(Decimal::from),

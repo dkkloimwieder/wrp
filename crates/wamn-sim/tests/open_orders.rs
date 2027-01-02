@@ -689,3 +689,114 @@ async fn resize_inputs(
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn cover_deleted_before_firming_stays_at_the_bench(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    let press = f.pump_bom.operation;
+    let bench = f.second_operation;
+    let cover = f.slow;
+    sqlx::query("UPDATE item_source SET max_order_qty=NULL WHERE item_id=$1")
+        .bind(f.pump)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE bom_operation SET operation_yield_pct=100 WHERE id=$1")
+        .bind(bench)
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM bom_operation_line WHERE id=ANY($1)")
+        .bind(f.pump_lines.as_slice())
+        .execute(&pool)
+        .await?;
+    f.west.component(f.pump_bom, 1, f.bolt, 2, 100).await?;
+    let line = f
+        .west
+        .component(
+            factory::mrp::manufacturing::Bom {
+                operation: bench,
+                ..f.pump_bom
+            },
+            1,
+            cover,
+            1,
+            100,
+        )
+        .await?;
+    f.west.stock("bolts", f.bolt, 100).await?;
+    f.west.stock("covers", cover, 100).await?;
+    let sale = f.west.sales_order("pumps").await?;
+    f.west.sales_line(sale, 1, f.pump, 10, 0, 9).await?;
+    let order = planned(&pool, f.pump, 1).await?[0];
+    sqlx::query("DELETE FROM bom_operation_line WHERE id=$1")
+        .bind(line)
+        .execute(&pool)
+        .await?;
+    let firm = wamn_mrp::firm_planned_order(&pool, order).await?;
+    type Input = (Uuid, Option<Uuid>, Decimal);
+    let frozen: Vec<Input> = sqlx::query_as(
+        "SELECT item_id,consuming_operation_id,quantity
+         FROM mrp_firm_planned_order_line WHERE firm_planned_order_id=$1",
+    )
+    .bind(firm.id)
+    .fetch_all(&pool)
+    .await?;
+    planned(&pool, f.pump, 0).await?;
+    let run: Uuid = sqlx::query_scalar("SELECT authoritative_run_id FROM mrp_planning_control")
+        .fetch_one(&pool)
+        .await?;
+    let at = factory::mrp::snapshot_at();
+    let policy = &short().policies[0];
+    let options = wamn_sched::ExtractOptions {
+        snapshot_at: at,
+        horizon_end_at: at + chrono::Duration::days(40),
+        capacity_mode: sched_core::CapacityMode::Finite,
+        direction: sched_core::Direction::Forward,
+        material_mode: sched_core::MaterialConstraintMode::On,
+        supply_links: Some(sched_core::shared::SupplyLinks::Shared),
+        material_scope: policy.material_scope,
+        max_days_early: policy.max_days_early,
+        priority_policy: sched_core::PriorityPolicy::DueDate,
+        fail_fast: true,
+        mrp_run_id: Some(run),
+    };
+    let mut scheduled = Vec::new();
+    for p in wamn_sched::extract(&pool, &options).await?.snapshot.pools {
+        for (node, n) in p.needs {
+            if let sched_core::NodeKey::Operation(op) = node {
+                scheduled.push((p.item_id.0.parse()?, Some(op.op_id.0.parse()?), n));
+            }
+        }
+    }
+    let data = start_data(&pool, &prepare(&pool, short()).await?).await?;
+    let mut simulated = Vec::new();
+    for l in &data.bases[0].opening.jobs[0].1.lines {
+        simulated.push((
+            l.node.item_id.0.parse()?,
+            Some([press, bench][l.operation]),
+            l.needed,
+        ));
+    }
+    let job = wamn_mrp::convert_firm_planned_order(&pool, firm.id).await?;
+    let work: Vec<Input> = sqlx::query_as(
+        "SELECT l.item_id,o.bom_operation_id,l.expected_quantity
+         FROM work_order_operation o JOIN work_order_operation_line l ON l.work_order_operation_id=o.id
+         WHERE o.work_order_id=$1",
+    ).bind(job.order_id).fetch_all(&pool).await?;
+    let mut expected = vec![
+        (f.bolt, Some(press), Decimal::from(20)),
+        (cover, Some(bench), Decimal::from(10)),
+    ];
+    expected.sort();
+    let mut actual = [frozen, scheduled, simulated, work];
+    for rows in &mut actual {
+        rows.sort();
+    }
+    assert_eq!(
+        actual,
+        std::array::from_fn(|_| expected.clone()),
+        "press {press}, bench {bench}, fallbacks {:?}",
+        job.fallback_assignments
+    );
+    assert!(job.fallback_assignments.is_empty());
+    Ok(())
+}

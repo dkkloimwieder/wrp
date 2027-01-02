@@ -249,7 +249,6 @@ impl PlanningSettings {
 /// One extraction for all planning days of its policies.
 struct Group {
     settings: PlanningSettings,
-    keep_operations: bool,
     days: BTreeSet<NaiveDate>,
     /// First date after the counted days.
     end_date: NaiveDate,
@@ -361,17 +360,10 @@ async fn read(
         if index == groups.len() {
             groups.push(Group {
                 settings: planning,
-                keep_operations: false,
                 days: BTreeSet::new(),
                 end_date: settings.end_date().unwrap_or(settings.start_date),
             });
         }
-        let items = &policy.item_settings;
-        groups[index].keep_operations |= items.operation_yield_pct.is_some()
-            || items
-                .items
-                .iter()
-                .any(|entry| entry.operation_yield_pct.is_some());
         groups[index].days.extend(settings.replan_dates(policy));
         group_of.push(index);
     }
@@ -1302,13 +1294,8 @@ async fn read_long(
     let mut options = group.settings.options(start_at, given.rows.clone());
     options.read_through = days.last().map(|(_, shown)| *shown).max(through);
     loop {
-        let (mut read, hours) = wamn_mrp::extract::extract_with_work(
-            db,
-            &options,
-            &given.sales_date,
-            group.keep_operations,
-        )
-        .await?;
+        let (mut read, hours) =
+            wamn_mrp::extract::extract_with_work(db, &options, &given.sales_date).await?;
         if options.rows.without_stock {
             read.snapshot.opening_stock.clone_from(&given.stock);
         }

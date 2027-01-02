@@ -1086,18 +1086,27 @@ pub(crate) async fn persist_in_batches(
             .collect::<Vec<_>>()
             .into_iter();
         RunOperation::insert(&mut tx, run_id, &mut steps, batch_size).await?;
-        let lines: BTreeSet<_> = result
-            .requirements()
-            .filter(|r| matches!(*r.demand, DemandRef::PlannedWorkOrder(_)))
-            .filter_map(|r| r.bom_operation_line_id)
-            .collect();
-        let mut parts = lines
-            .iter()
-            .filter_map(|id| components.get(*id))
+        // A phantom revision appears only through its requirements. Keep the
+        // whole revision even when one of its parts rounded to zero.
+        let mut used = revisions
+            .into_iter()
+            .map(uuid)
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        used.extend(
+            result
+                .requirements()
+                .filter(|r| {
+                    r.parent_requirement_id.is_some()
+                        && matches!(*r.demand, DemandRef::PlannedWorkOrder(_))
+                })
+                .filter_map(|r| components.get(r.bom_operation_line_id?))
+                .map(|part| part.bom_revision_id),
+        );
+        let mut parts = components
+            .values()
+            .filter(|part| used.contains(&part.bom_revision_id))
             .cloned()
-            .map(Ok)
-            .collect::<Vec<_>>()
-            .into_iter();
+            .map(Ok);
         RunComponent::insert(&mut tx, run_id, &mut parts, batch_size).await?;
         let mut rows = result.planned_orders().map(|r| {
             let rate = stock_rates.get(&r.node.item_id).copied();

@@ -79,7 +79,7 @@ MRP estimates lead time for each lot from its quantity. With no active operation
 
 Migration 0047 refuses a nonzero stored allowance, a source yield below 100, an order with status `firmed` or an existing simulation run. Converted and cancelled orders can stay. It converts no old values. Both new yields default to 100 and must be above zero through 100 with up to six decimal places. Copy the operation yield to each work order operation and the component yield and switch to each work order line.
 
-Migration 0047 stores each active route in `mrp_run_operation` and its lines in `mrp_run_component` once per revision and run. A firm order keeps `mrp_firm_operation` and its own `mrp_firm_planned_order_line` rows. Keep the operation order, both yields, the switch and the exact line ratio through conversion. Use these copies even after a BOM edit.
+Migration 0047 stores routes with losses in `mrp_run_operation`. MRP saves each input line of a planned job once per run in `mrp_run_component`, including phantom lines and lines with 100 percent yield. Firming uses the saved operation and ratio. If any part lacks a saved row, run MRP again before firming. A firm order keeps `mrp_firm_operation` and its own `mrp_firm_planned_order_line` rows. Keep the operation order, both yields, the switch and the exact line ratio through conversion. Use these copies even after a BOM edit.
 
 | Column | Type | Meaning |
 | --- | --- | --- |

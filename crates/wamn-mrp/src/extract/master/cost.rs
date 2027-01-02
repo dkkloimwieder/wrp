@@ -48,14 +48,7 @@ pub async fn cost_snapshot(
                 components: Vec::new(),
             });
     }
-    super::load_yields(
-        db,
-        &mut sources,
-        revisions.keys().copied().collect(),
-        &Default::default(),
-        false,
-    )
-    .await?;
+    super::load_yields(db, &mut sources, revisions.keys().copied().collect()).await?;
     load_components(db, &mut revisions, true).await?;
     Ok(PlanningSnapshot {
         open_order_tolerance_days: None,

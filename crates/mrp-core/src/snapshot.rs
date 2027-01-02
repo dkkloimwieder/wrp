@@ -380,7 +380,7 @@ pub struct ItemSource {
     /// Run time per base unit started in producing site working days.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_time_per_unit_days: Option<Decimal>,
-    /// Ordered operation IDs for a route with loss or saved component settings.
+    /// Active operation IDs in route order when available.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub operation_ids: Vec<ExtKey>,
     /// Operation percentages in route order.

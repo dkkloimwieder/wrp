@@ -64,11 +64,8 @@ async fn plan(pool: &PgPool) -> Result<Value> {
     post(pool, MRP, json!({"snapshot_at": SNAPSHOT}), 200).await
 }
 
-#[sqlx::test(migrations = "../../migrations")]
-async fn converted_work_order_and_its_operations_appear_in_the_schedule(
-    pool: PgPool,
-) -> Result<()> {
-    demo(&pool).await?;
+async fn scheduled_demo(pool: &PgPool) -> Result<()> {
+    demo(pool).await?;
     // The MRP demo has no scheduling resources or run rates.
     let resources = ["ASSY", "MACH"].map(|center| {
         json!({
@@ -76,7 +73,7 @@ async fn converted_work_order_and_its_operations_appear_in_the_schedule(
             "work_center":{"site_location":"PLANT","number":center}, "shift_calendar":"DAY"
         })
     });
-    post(&pool, "/api/import", json!({
+    post(pool, "/api/import", json!({
         "shift_calendar":[{"code":"DAY","name":"Day shift"}],
         "shift_calendar_window":[{"shift_calendar":"DAY","weekday":0,"start_time":"08:00","end_time":"16:00"}],
         "sched_resource":resources,
@@ -85,6 +82,67 @@ async fn converted_work_order_and_its_operations_appear_in_the_schedule(
             {"bom_operation":"BOM-ROTOR-PLANT-A-10","fixed_run_s":600}
         ]
     }), 200).await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn missing_component_stops_single_bulk_and_schedule_firming(pool: PgPool) -> Result<()> {
+    use wamn_mrp::test_util::{PublishOutcome, admit, extract_for_run, persist, publish};
+
+    scheduled_demo(&pool).await?;
+    sqlx::query("UPDATE system_setting SET firm_window_days=NULL")
+        .execute(&pool)
+        .await?;
+    let options = wamn_mrp::RunOptions {
+        extract: wamn_mrp::ExtractOptions::new(SNAPSHOT.parse()?),
+        run_type: wamn_mrp::RunType::Authoritative,
+        snapshot_uri: None,
+    };
+    let mut run = admit(&pool, &options).await?;
+    let data = extract_for_run(&pool, &run).await?;
+    persist(&pool, &run, &mrp_core::plan(&data.snapshot)?).await?;
+    let (id, line): (String,Uuid) = sqlx::query_as(
+        "SELECT demand_planned_order_id::text,bom_operation_line_id FROM mrp_requirement
+         WHERE mrp_run_id=$1 AND demand_planned_order_id IS NOT NULL AND bom_operation_line_id IS NOT NULL
+         ORDER BY id LIMIT 1"
+    ).bind(run.run_id()).fetch_one(&pool).await?;
+    sqlx::query("DELETE FROM mrp_run_component WHERE mrp_run_id=$1 AND bom_operation_line_id=$2")
+        .bind(run.run_id())
+        .bind(line)
+        .execute(&pool)
+        .await?;
+    assert_eq!(publish(&pool, &mut run).await?, PublishOutcome::Published);
+
+    let single = post(&pool, &firm(&id), json!({}), 409).await?;
+    assert!(
+        single["message"]
+            .as_str()
+            .context("message")?
+            .contains("MRP must run again")
+    );
+    let bulk = post(
+        &pool,
+        "/api/mrp/planned-order/firm",
+        json!({"ids":[id]}),
+        200,
+    )
+    .await?;
+    assert_eq!(bulk["failed"], 1);
+    assert_eq!(bulk["failures"][0]["message"], single["message"]);
+    let schedule = post(&pool, SCHEDULE, json!({"snapshot_at": SNAPSHOT}), 409).await?;
+    assert_eq!(schedule["message"], single["message"]);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mrp_firm_planned_order")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(count, 0);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn converted_work_order_and_its_operations_appear_in_the_schedule(
+    pool: PgPool,
+) -> Result<()> {
+    scheduled_demo(&pool).await?;
     let first = plan(&pool).await?;
     assert_eq!(first["status"], "published");
     assert_eq!(first["admission_seq"], 1);

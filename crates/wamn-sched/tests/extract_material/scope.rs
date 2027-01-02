@@ -145,21 +145,8 @@ async fn planned(pool: &PgPool) -> TestResult<(Job, Uuid, Uuid)> {
     ).execute(pool).await?;
     let stock = job.f.item("stock").await?;
     let raw = job.f.item("raw").await?;
-    let first = job.planned_input(planned, stock).await?;
-    let second = job.planned_input(planned, raw).await?;
-    for (line, item, need) in [(10, stock, first), (20, raw, second)] {
-        sqlx::query(
-            "WITH component AS (
-                INSERT INTO bom_operation_line (bom_operation_id, line_number, number, item_id,
-                    quantity_per_unit, uom_id, type_id, status_id)
-                SELECT id, 1, number || '-1', $2, 1, $3,
-                       (SELECT id FROM bom_operation_line_type WHERE code = 'input'),
-                       (SELECT id FROM bom_operation_line_status WHERE code = 'active')
-                FROM bom_operation WHERE line_number = $1 RETURNING id
-             )
-             UPDATE mrp_requirement SET bom_operation_line_id = component.id FROM component WHERE mrp_requirement.id = $4"
-        ).bind(line).bind(item).bind(job.f.uom).bind(need).execute(pool).await?;
-    }
+    let first = job.saved_input(planned, stock, 10).await?;
+    let second = job.saved_input(planned, raw, 20).await?;
     job.peg(first, "inventory", None, None, false).await?;
     Ok((Job { part: raw, ..job }, planned, second))
 }

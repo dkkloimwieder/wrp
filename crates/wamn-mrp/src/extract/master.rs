@@ -324,7 +324,6 @@ pub(super) async fn load_routes(
     snapshot: &mut PlanningSnapshot,
     combine_days: Option<u32>,
     mut editing: Option<&mut super::catalog::Faults>,
-    keep_operations: bool,
 ) -> Result<Vec<Uuid>, Error> {
     let start = snapshot.snapshot_date;
     // The caller can ask for a longer range than the routes need.
@@ -397,57 +396,20 @@ pub(super) async fn load_routes(
                 id
             });
     }
-    let settings: BTreeSet<_> = {
-        let save = component_settings(snapshot);
-        snapshot
-            .boms
-            .iter()
-            .filter(|bom| bom.components.iter().any(|line| save(bom, line)))
-            .map(|bom| bom.id.clone())
-            .collect()
-    };
     load_yields(
         db,
         &mut snapshot.sources,
         selected.values().copied().collect(),
-        &settings,
-        keep_operations,
     )
     .await?;
     snapshot.boms.retain(|r| selected.contains_key(&r.id));
     Ok(selected.into_values().collect())
 }
 
-// Ordinary routes need no operation IDs unless they have a loss.
-pub(crate) fn component_settings(
-    snapshot: &PlanningSnapshot,
-) -> impl Fn(&BomRevisionDef, &BomComponentLine) -> bool {
-    let kits: BTreeSet<_> = snapshot
-        .policies
-        .iter()
-        .filter(|p| p.phantom)
-        .map(|p| (&p.item_id, &p.site_location_id))
-        .collect();
-    let kit_routes: BTreeSet<_> = snapshot
-        .sources
-        .iter()
-        .filter(|s| kits.contains(&(&s.item_id, &s.site_location_id)))
-        .filter_map(|s| s.bom_revision_id.as_ref())
-        .collect();
-    move |bom, line| {
-        line.variable_consumption
-            || line.component_yield_pct != Decimal::ONE_HUNDRED
-            || kit_routes.contains(&bom.id)
-            || kits.contains(&(&line.component_item_id, &bom.site_location_id))
-    }
-}
-
 async fn load_yields(
     db: &mut PgConnection,
     sources: &mut [ItemSource],
     ids: Vec<Uuid>,
-    settings: &BTreeSet<ExtKey>,
-    keep_operations: bool,
 ) -> Result<(), Error> {
     // Unrated operations also affect the units of later steps.
     let routes = sqlx::query_as::<_, (Uuid, Vec<Decimal>, Vec<Uuid>)>(
@@ -474,10 +436,7 @@ async fn load_yields(
         {
             if steps.iter().any(|p| *p < Decimal::ONE_HUNDRED) {
                 source.operation_yields.clone_from(steps);
-            } else if !keep_operations && !settings.contains(id) {
-                continue;
             }
-            // A simulation policy can change even a route with no stored loss.
             source.operation_ids.clone_from(ids);
         }
     }

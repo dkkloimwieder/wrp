@@ -192,6 +192,38 @@ impl Job {
         .await
     }
 
+    async fn saved_input(&self, order: Uuid, item: Uuid, step: i32) -> sqlx::Result<Uuid> {
+        let need = self.planned_input(order, item).await?;
+        // Two units of the job need one part together.
+        sqlx::query(
+            "WITH component AS (
+                INSERT INTO bom_operation_line (bom_operation_id, line_number, number, item_id,
+                    quantity_per_unit, uom_id, type_id, status_id)
+                SELECT id, 1, number || '-1', $2, 0.5, $3,
+                       (SELECT id FROM bom_operation_line_type WHERE code = 'input'),
+                       (SELECT id FROM bom_operation_line_status WHERE code = 'active')
+                FROM bom_operation WHERE line_number = $1 RETURNING *
+             ), saved AS (
+                INSERT INTO mrp_run_component (mrp_run_id,bom_revision_id,bom_operation_line_id,
+                    consuming_operation_id,quantity_per_unit,conversion_rate,component_stock_rate,
+                    component_yield_pct,variable_consumption)
+                SELECT $5,o.bom_revision_id,c.id,o.id,c.quantity_per_unit,1,1,100,false
+                FROM component c JOIN bom_operation o ON o.id=c.bom_operation_id
+                RETURNING bom_operation_line_id
+             )
+             UPDATE mrp_requirement SET bom_operation_line_id=saved.bom_operation_line_id
+             FROM saved WHERE mrp_run_id=$5 AND id=$4",
+        )
+        .bind(step)
+        .bind(item)
+        .bind(self.f.uom)
+        .bind(need)
+        .bind(self.run)
+        .execute(&self.f.pool)
+        .await?;
+        Ok(need)
+    }
+
     async fn publish_mrp(&self) -> sqlx::Result<()> {
         sqlx::query("UPDATE mrp_run SET status = 'published' WHERE id = $1")
             .bind(self.run)
@@ -1135,7 +1167,7 @@ async fn planned_order_follows_firming_and_conversion_on_both_sides(pool: PgPool
     )
     .await?;
     let need = job
-        .planned_input(planned_order, job.f.item("raw").await?)
+        .saved_input(planned_order, job.f.item("raw").await?, 10)
         .await?;
     job.peg(
         need,

@@ -545,6 +545,7 @@ async fn duration_falls_back_for_the_whole_revision_with_a_missing_rate(
     let sale = f.sales_order("sale").await?;
     f.sales_line(sale, 1, item, 10, 0, 15).await?;
     let before = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(before.sources[0].operation_ids, [key(bom.operation)]);
     let original_plan = plan(&before)?;
     assert_eq!(original_plan.planned_orders.len(), 1);
 
@@ -569,13 +570,17 @@ async fn duration_falls_back_for_the_whole_revision_with_a_missing_rate(
         rated.sources[0].lead_time_per_unit_days,
         Some("0.04375".parse()?)
     );
-    sqlx::query("UPDATE bom_operation SET run_rate = NULL WHERE number = 'finish'")
-        .execute(&pool)
-        .await?;
+    let finish = sqlx::query_scalar(
+        "UPDATE bom_operation SET run_rate = NULL WHERE number = 'finish' RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
     let after = extract(&pool, &options()).await?.snapshot;
     assert_eq!(after.sources[0].lead_time_fixed_days, None);
     assert_eq!(after.sources[0].lead_time_per_unit_days, None);
-    assert_eq!(after, before);
+    let mut expected = before;
+    expected.sources[0].operation_ids.push(key(finish));
+    assert_eq!(after, expected);
     assert_eq!(plan(&after)?, original_plan);
     let number: String =
         sqlx::query_scalar("UPDATE bom_operation SET run_rate = 0 WHERE id = $1 RETURNING number")
