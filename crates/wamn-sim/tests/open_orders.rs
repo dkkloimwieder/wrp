@@ -462,6 +462,23 @@ async fn compare_jobs(pool: &PgPool, whole: bool) -> TestResult {
  JOIN work_order_operation o ON o.work_order_id=w.id WHERE w.number='J1' AND o.line_number=10").execute(pool).await?;
     let data = start_data(pool, &prepare(pool, short()).await?).await?;
     let progress = wamn_mrp::progress::Progress::read(&mut *pool.acquire().await?).await?;
+    use sqlx::Row as _;
+    let mut balances = std::collections::BTreeMap::<Uuid, _>::new();
+    for line in progress
+        .parts(
+            &mut *pool.acquire().await?,
+            "UTC",
+            chrono::NaiveDate::default(),
+        )
+        .await?
+    {
+        if line.row.try_get::<Uuid, _>("item_id")? == f.bolt {
+            balances.insert(
+                line.row.try_get("work_order_id")?,
+                line.quantity.ok_or("missing balance")?,
+            );
+        }
+    }
     for (id, starts, press, bench, loss, built, state) in jobs {
         let job = &data.bases[0]
             .opening
@@ -497,21 +514,16 @@ async fn compare_jobs(pool: &PgPool, whole: bool) -> TestResult {
             (left, input, waiting)
         );
         assert_eq!(job.step(0).open, observed.steps[0].open);
-        let sql:(Decimal,Decimal,Decimal,Decimal)=sqlx::query_as(
-        "WITH results AS (SELECT w.start_qty-lost.before AS input,w.built_quantity,
-        open_part_need(l.expected_quantity,l.quantity_per_unit,l.component_yield_pct,0,1,$2,w.start_qty,lost.before,l.ratio_numerator,l.ratio_denominator) AS need,
-        w.start_qty-route_loss(w.start_qty,ARRAY[CASE WHEN ps.open THEN a.operation_yield_pct ELSE 100 END,b.operation_yield_pct],ARRAY[a.scrapped_quantity,b.scrapped_quantity]) AS good
-        FROM work_order w
-        JOIN work_order_operation b ON b.work_order_id=w.id AND b.line_number=20
-        JOIN work_order_operation a ON a.work_order_id=w.id AND a.line_number=10
-        JOIN work_order_operation_status ps ON ps.id=a.status_id
-        JOIN work_order_operation_line l ON l.work_order_operation_id=b.id
-        CROSS JOIN LATERAL (SELECT route_loss(w.start_qty,ARRAY[CASE WHEN ps.open THEN a.operation_yield_pct ELSE 100 END],ARRAY[a.scrapped_quantity]) AS before) lost
-        WHERE w.id=$1 AND l.bom_operation_line_id IS NULL)
-        SELECT input,input-trunc(built_quantity*input/receipt,6),need,receipt
-        FROM results CROSS JOIN LATERAL (SELECT CASE WHEN $2 THEN floor(good) ELSE ceil(good*1000000)/1000000 END AS receipt) q")
-        .bind(id).bind(whole).fetch_one(pool).await?;
-        assert_eq!(sql, (input, waiting, need, output));
+        let step = observed.steps[1];
+        assert_eq!(
+            (
+                step.material_input,
+                step.units,
+                balances[&id],
+                step.receipt.ok_or("missing receipt")? + built
+            ),
+            (input, waiting, need, output)
+        );
         let bolts = job
             .lines
             .iter()
@@ -528,11 +540,11 @@ async fn compare_jobs(pool: &PgPool, whole: bool) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn fractional_open_jobs_match_sql(pool: PgPool) -> TestResult {
+async fn fractional_open_jobs_match_extraction(pool: PgPool) -> TestResult {
     compare_jobs(&pool, false).await
 }
 #[sqlx::test(migrations = "../../migrations")]
-async fn whole_open_jobs_match_sql(pool: PgPool) -> TestResult {
+async fn whole_open_jobs_match_extraction(pool: PgPool) -> TestResult {
     compare_jobs(&pool, true).await
 }
 

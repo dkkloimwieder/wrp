@@ -62,24 +62,14 @@ struct Operation {
 
 #[derive(sqlx::FromRow)]
 struct Part {
-    per_unit: Option<Decimal>,
-    numerator: Option<Decimal>,
-    denominator: Option<Decimal>,
-    whole: bool,
-    active: bool,
-    expected: Decimal,
-    rate: Decimal,
-    component_yield_pct: Decimal,
     work_order_id: Uuid,
-    operation: i64,
+    operation_id: Uuid,
     item: String,
     item_id: Uuid,
     site_location_id: Uuid,
     demand_pool_id: Uuid,
     bom_operation_line_id: Option<Uuid>,
     need_date: NaiveDate,
-
-    used_qty: Decimal,
 }
 
 fn key(id: Uuid) -> ExtKey {
@@ -208,59 +198,33 @@ pub(crate) async fn read(
             });
         }
     }
-    let parts: Vec<Part> = sqlx::query_as(
-        "SELECT o.work_order_id, o.place - 1 AS operation, l.component_yield_pct,
-                l.quantity_per_unit AS per_unit,trim_scale(l.ratio_numerator) AS numerator,trim_scale(l.ratio_denominator) AS denominator, i.number AS item, l.item_id,
-                w.site_location_id, l.demand_pool_id, l.bom_operation_line_id,
-                coalesce(f.mrp_start_date,f.release_date,(coalesce(o.planned_start_at,w.planned_start_at) AT TIME ZONE $1)::date,$2::date) AS need_date,
-                l.consumed_quantity * u.conversion_rate AS used_qty,
-                coalesce(l.expected_quantity,0)*u.conversion_rate AS expected,
-                y.whole_units AS whole,u.conversion_rate AS rate,os.open AND ls.open AS active
-         FROM (SELECT o.id, o.work_order_id,o.planned_start_at,o.status_id,
-                      row_number() OVER (PARTITION BY o.work_order_id ORDER BY o.line_number) AS place
-               FROM work_order_operation o) o
-         JOIN work_order w ON w.id = o.work_order_id
-         JOIN work_order_status ws ON ws.id = w.status_id
-         JOIN work_order_operation_line l ON l.work_order_operation_id = o.id
-         JOIN work_order_operation_line_type t ON t.id = l.type_id
-         JOIN item i ON i.id = l.item_id
-         JOIN unit_of_measure u ON u.id = coalesce(l.uom_id, i.stock_uom_id)
-         JOIN unit_of_measure_type y ON y.id=i.uom_type_id
-         JOIN work_order_operation_status os ON os.id=o.status_id
-         JOIN work_order_operation_line_status ls ON ls.id=l.status_id
-         LEFT JOIN mrp_firm_planned_order f ON f.converted_work_order_id=w.id
-         WHERE ws.open AND w.quantity > w.built_quantity AND t.code = 'input'
-         ORDER BY o.work_order_id, o.place, l.line_number"
-    )
-    .bind(timezone)
-    .bind(start)
-    .fetch_all(&mut *db)
-    .await?;
-    for row in parts {
+    use sqlx::{FromRow as _, Row as _};
+    let positions: BTreeMap<_, _> = progress_rows
+        .jobs
+        .values()
+        .flat_map(|job| {
+            job.ids
+                .iter()
+                .enumerate()
+                .map(|(position, &id)| (id, position))
+        })
+        .collect();
+    for line in progress_rows.parts(db, timezone, start).await? {
+        if line.row.try_get::<Option<Uuid>, _>("item_id")?.is_none() {
+            continue;
+        }
+        let row = Part::from_row(&line.row)?;
         if let Some(order) = progress.get_mut(&key(row.work_order_id)) {
-            let index = usize::try_from(row.operation).unwrap_or(usize::MAX);
-            let job = &progress_rows.jobs[&row.work_order_id];
-            let input = job.work.steps[index].material_input;
-            let part = mrp_core::open_job::Part {
-                whole: row.whole,
-                per_unit: row.per_unit.map(|n| (n * row.rate, job.facts.rate)),
-                line_rate: row.rate,
-                pct: row.component_yield_pct,
-                expected: row.expected,
-                used: row.used_qty,
-                ratio: row
-                    .numerator
-                    .zip(row.denominator)
-                    .map(|(n, d)| (n * row.rate, d * job.facts.rate)),
-            };
-            let open = if row.active {
-                part.balance(job.facts.started, input)
+            let index = positions[&row.operation_id];
+            let part = line.part.ok_or(sqlx::Error::RowNotFound)?;
+            let open = if line.row.try_get::<bool, _>("active")? {
+                line.quantity.unwrap_or_default()
             } else {
                 Decimal::ZERO
             };
             order.parts.push(PartProgress {
                 stored: Some(part),
-                component_yield_pct: row.component_yield_pct,
+                component_yield_pct: part.pct,
                 item: row.item,
                 node: PoolNodeKey {
                     item_id: key(row.item_id),
@@ -271,8 +235,8 @@ pub(crate) async fn read(
                 bom_operation_line_id: row.bom_operation_line_id.map(key),
                 need_date: row.need_date,
                 open_qty: open,
-                used_qty: row.used_qty,
-                total_qty: open + row.used_qty,
+                used_qty: part.used,
+                total_qty: open + part.used,
             });
         }
     }

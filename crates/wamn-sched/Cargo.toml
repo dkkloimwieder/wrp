@@ -20,6 +20,8 @@ tokio = { workspace = true, features = ["macros", "rt"] }
 uuid.workspace = true
 
 [dev-dependencies]
+log = "0.4"
+tracing = { version = "0.1", features = ["log"], default-features = false }
 mrp-core = { workspace = true, features = ["test-util"] }
 sched-core = { workspace = true, features = ["test-util"] }
 wamn-mrp = { workspace = true, features = ["test-util"] }

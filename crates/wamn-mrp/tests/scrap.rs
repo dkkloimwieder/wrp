@@ -207,6 +207,15 @@ async fn the_need_of_fewer_units_rounds_up_once(pool: PgPool) -> TestResult {
             left: "0.666667",
             ..NEED
         },
+        // The manual total still needs five parts before the two issues.
+        Need {
+            expected: "4",
+            start: 0,
+            component_yield_pct: "80",
+            consumed: "2",
+            left: "3",
+            ..NEED
+        },
         // Without a loss, the need is the one of today, also if nothing is left.
         Need {
             expected: "4",
@@ -223,20 +232,49 @@ async fn the_need_of_fewer_units_rounds_up_once(pool: PgPool) -> TestResult {
             ..NEED
         },
     ];
+    let p = plant(&pool, 100, 100).await?;
+    let item = p.f.item("motor").await?;
+    p.f.work_order_input(p.paint, 1, item, 1, 0, 100).await?;
+    let mut db = pool.acquire().await?;
     for (i, n) in cases.iter().enumerate() {
-        let left: Decimal =
-            sqlx::query_scalar("SELECT open_part_need($1, $2, $3, $4, $5, $6, $7, $8)")
-                .bind(dec(n.expected))
-                .bind(n.per_unit.map(dec))
-                .bind(dec(n.component_yield_pct))
-                .bind(dec(n.consumed))
-                .bind(dec(n.rate))
-                .bind(n.whole)
-                .bind(Decimal::from(n.start))
-                .bind(Decimal::from(n.scrapped))
-                .fetch_one(&pool)
-                .await?;
-        assert_eq!(left, dec(n.left), "case {i}");
+        sqlx::query("UPDATE unit_of_measure_type SET whole_units=$1")
+            .bind(n.whole)
+            .execute(&mut *db)
+            .await?;
+        sqlx::query("UPDATE work_order SET start_qty=$1,quantity=$1-$2,scrapped_quantity=$2")
+            .bind(Decimal::from(n.start))
+            .bind(Decimal::from(n.scrapped))
+            .execute(&mut *db)
+            .await?;
+        sqlx::query("UPDATE work_order_operation SET scrapped_quantity=$1 WHERE id=$2")
+            .bind(Decimal::from(n.scrapped))
+            .bind(p.job.operation)
+            .execute(&mut *db)
+            .await?;
+        sqlx::query(
+            "UPDATE work_order_operation_line SET expected_quantity=$1,quantity_per_unit=$2,
+            component_yield_pct=$3,consumed_quantity=$4,uom_id=$5",
+        )
+        .bind(dec(n.expected))
+        .bind(n.per_unit.map(dec))
+        .bind(dec(n.component_yield_pct))
+        .bind(dec(n.consumed))
+        .bind(if n.rate == "12" { p.f.case } else { p.f.uom })
+        .execute(&mut *db)
+        .await?;
+        let progress = wamn_mrp::progress::Progress::read(&mut db).await?;
+        let rows = progress.parts(&mut db, "UTC", at(0).date_naive()).await?;
+        let part = rows[0].part.ok_or("missing component")?;
+        assert_eq!(part.line_rate, dec(n.rate));
+        assert_eq!(
+            rows[0].quantity,
+            Some(dec(n.left).max(Decimal::ZERO)),
+            "case {i}"
+        );
+        if dec(n.left) < Decimal::ZERO {
+            assert_eq!(part.expected - part.used, dec(n.left));
+            assert!(!rows[0].open);
+        }
     }
     // An unknown unit or quantity stays unknown. Zero would hide the error of the line.
     for (expected, rate, scrapped) in [
@@ -246,14 +284,19 @@ async fn the_need_of_fewer_units_rounds_up_once(pool: PgPool) -> TestResult {
         (None, Some(1), 1),
         (None, Some(1), 5),
     ] {
-        let left: Option<Decimal> = sqlx::query_scalar(
-            "SELECT open_part_need($1::int, 1, 100, 0, $2::int, true, 5, $3::int)",
-        )
-        .bind(expected)
-        .bind(rate)
-        .bind(scrapped)
-        .fetch_one(&pool)
-        .await?;
+        sqlx::query("UPDATE work_order_operation SET scrapped_quantity=$1 WHERE id=$2")
+            .bind(Decimal::from(scrapped))
+            .bind(p.job.operation)
+            .execute(&mut *db)
+            .await?;
+        sqlx::query("UPDATE work_order SET start_qty=5,quantity=5-$1,scrapped_quantity=$1")
+            .bind(Decimal::from(scrapped))
+            .execute(&mut *db)
+            .await?;
+        sqlx::query("UPDATE work_order_operation_line SET expected_quantity=$1,uom_id=$2,quantity_per_unit=1,consumed_quantity=0")
+            .bind(expected.map(Decimal::from)).bind(rate.map(|_|p.f.uom)).execute(&mut *db).await?;
+        let progress = wamn_mrp::progress::Progress::read(&mut db).await?;
+        let left = progress.parts(&mut db, "UTC", at(0).date_naive()).await?[0].quantity;
         assert_eq!(left, None);
     }
     Ok(())
@@ -674,6 +717,29 @@ async fn a_reservation_in_cartons_keeps_whole_cartons(pool: PgPool) -> TestResul
     assert_eq!(reserved(&pool, lock).await?, active(1));
     post_scrap(&pool, p.scrap(p.job, 1)).await?;
     assert_eq!(reserved(&pool, lock).await?.0, "cancelled");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reservation_on_both_sides_is_freed_only_once(pool: PgPool) -> TestResult {
+    let p = plant(&pool, 100, 100).await?;
+    let line =
+        p.f.work_order_input(p.paint, 1, p.pump, 100, 0, 100)
+            .await?;
+    let allocation = p.f.allocation("pumps").await?;
+    let lock =
+        p.f.lock(
+            allocation,
+            1,
+            p.pump,
+            Supply::Work(p.job.id),
+            Demand::WorkInput(line),
+            100,
+        )
+        .await?;
+    let outcome = post_scrap(&pool, p.scrap(p.job, 8)).await?;
+    assert_eq!(freed(&outcome), [(lock, 8.into())]);
+    assert_eq!(reserved(&pool, lock).await?, active(92));
     Ok(())
 }
 
@@ -1475,18 +1541,19 @@ async fn pieces_keep_what_whole_cartons_cannot_hold(pool: PgPool) -> TestResult 
 // PostgreSQL calls a function for each line if it cannot put its text into the statement.
 // Then MRP reads the needs of all jobs five times slower, also without any scrap.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_statement_of_the_open_needs_contains_the_formula(pool: PgPool) -> TestResult {
+async fn the_statement_reads_input_facts_without_per_line_functions(pool: PgPool) -> TestResult {
     let plan: Vec<String> = sqlx::query_scalar(concat!(
         "EXPLAIN (VERBOSE) ",
-        include_str!("../src/extract/open_inputs.sql"),
-        "SELECT * FROM open_inputs ORDER BY id"
+        include_str!("../src/extract/open_inputs.sql")
     ))
     .bind("UTC")
     .bind(at(0).date_naive())
+    .bind(None::<Uuid>)
     .fetch_all(&pool)
     .await?;
     let calls = |name: &str| plan.iter().filter(|line| line.contains(name)).count();
-    assert!(calls("scrapped_quantity") > 0);
+    assert!(calls("component_yield_pct") > 0);
+    assert_eq!(calls("route_loss("), 0);
     assert_eq!((calls("open_part_need("), calls("open_need(")), (0, 0));
     Ok(())
 }

@@ -759,18 +759,26 @@ impl<'a> Shop<'a> {
 
     /// Open needs of an order: line number of the operation, input line, item, site and units.
     async fn open_parts(&self, order: Uuid) -> TestResult<Vec<(i32, Uuid, Uuid, Uuid, Decimal)>> {
-        let rows = sqlx::query_as(
-            "SELECT o.line_number, l.id, l.item_id, w.site_location_id,
-                    open_part_need(l.expected_quantity, l.quantity_per_unit, l.component_yield_pct,
-                                   l.consumed_quantity, 1, y.whole_units, w.start_qty,
-                                   (SELECT coalesce(sum(b.scrapped_quantity), 0) FROM work_order_operation b
-                                    WHERE b.work_order_id = w.id AND b.line_number < o.line_number))
-             FROM work_order w JOIN work_order_operation o ON o.work_order_id = w.id
-             JOIN work_order_operation_line l ON l.work_order_operation_id = o.id
-             JOIN item i ON i.id = l.item_id JOIN unit_of_measure_type y ON y.id = i.uom_type_id
-             WHERE w.id = $1 AND l.consumed_quantity = 0 ORDER BY o.line_number, l.line_number",
-        );
-        Ok(rows.bind(order).fetch_all(self.pool).await?)
+        use sqlx::Row as _;
+        let mut db = self.pool.acquire().await?;
+        let progress = wamn_mrp::progress::Progress::read_order(&mut db, order).await?;
+        let mut rows = Vec::new();
+        for line in progress
+            .parts(&mut db, "UTC", chrono::NaiveDate::default())
+            .await?
+        {
+            let r = line.row;
+            if r.try_get::<Decimal, _>("consumed_quantity")?.is_zero() {
+                rows.push((
+                    r.try_get("operation_number")?,
+                    r.try_get("id")?,
+                    r.try_get("item_id")?,
+                    r.try_get("site_location_id")?,
+                    line.quantity.ok_or("missing need")?,
+                ));
+            }
+        }
+        Ok(rows)
     }
 
     /// Posts lost units and compares the order and its open needs with the simulation.

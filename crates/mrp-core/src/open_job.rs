@@ -211,16 +211,19 @@ impl Part {
     }
     /// Subtract issues before the only rounding of the remaining need.
     pub fn balance(&self, start: Decimal, input: Decimal) -> Decimal {
-        if start.is_zero() {
-            return Decimal::ZERO;
-        }
         if input == start
             && self.pct == Decimal::ONE_HUNDRED
             && !self.ratio.is_some_and(|r| self.factors(start) == r)
         {
             return self.round(qty::in_work(self.expected, self.used));
         }
-        let (n, d) = self.factors(start);
+        // Without a start quantity a manual total still applies in full.
+        let (input, n, d) = if start.is_zero() {
+            (Decimal::ONE, self.expected, Decimal::ONE)
+        } else {
+            let (n, d) = self.factors(start);
+            (input, n, d)
+        };
         let divisor = d * self.pct;
         self.round(
             (input * n * Decimal::ONE_HUNDRED - self.used * divisor).max(Decimal::ZERO) / divisor,

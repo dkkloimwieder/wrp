@@ -21,6 +21,7 @@ LEFT JOIN (
     JOIN work_order_operation eo ON eo.id=ex.work_order_operation_id
     JOIN work_order ew ON ew.id=eo.work_order_id JOIN item ei ON ei.id=ew.item_id
     JOIN unit_of_measure eu ON eu.id=coalesce(ex.uom_id,eo.uom_id,ew.uom_id)
+    WHERE $1::uuid IS NULL OR ew.id=$1
     GROUP BY ex.work_order_operation_id
 ) e ON e.work_order_operation_id=o.id
-WHERE ws.open ORDER BY w.id,o.line_number
+WHERE ($1::uuid IS NULL AND ws.open) OR w.id=$1 ORDER BY w.id,o.line_number

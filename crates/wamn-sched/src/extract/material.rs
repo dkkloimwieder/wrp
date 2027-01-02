@@ -87,7 +87,29 @@ async fn inputs(
     run: Uuid,
     timezone: &str,
     consumers: &Consumers,
+    work: &wamn_mrp::progress::Progress,
+    clock: Clock,
 ) -> Result<Vec<Input>, sqlx::Error> {
+    use rust_decimal::Decimal;
+    let steps: BTreeSet<_> = consumers.work_steps.iter().copied().collect();
+    let mut lines = Vec::<Uuid>::new();
+    let mut quantities = Vec::new();
+    for input in work
+        .parts(db, timezone, clock.snapshot_at.date_naive())
+        .await?
+    {
+        if input.open
+            && steps.contains(&input.row.try_get::<Uuid, _>("operation_id")?)
+            && input.row.try_get::<Option<Uuid>, _>("item_id")?.is_some()
+            && input
+                .row
+                .try_get::<Option<Decimal>, _>("expected_quantity")?
+                .is_some()
+        {
+            lines.push(input.row.try_get("id")?);
+            quantities.push(input.quantity);
+        }
+    }
     sqlx::query_as(concat!(
         "WITH RECURSIVE needs AS (
              -- MRP counts uncertain pegs as uncovered. For scheduled supplies
@@ -128,7 +150,10 @@ async fn inputs(
                     CASE WHEN n.id IS NOT NULL THEN coalesce(leaf.id, r.id, c.need_id) END AS need_id,
                     CASE WHEN q.remaining > n.required_qty
                          THEN ROW(trim_scale(q.remaining)::text, trim_scale(n.required_qty)::text) END AS growth
-",include_str!("material/open_parts.sql"),"             -- Compare the line itself, but keep every material leaf for coverage.
+             FROM unnest($3::uuid[],$7::numeric[]) q(id,remaining)
+             JOIN work_order_operation_line l ON l.id=q.id
+             JOIN work_order_operation o ON o.id=l.work_order_operation_id
+             -- Compare the line itself, but keep every material leaf for coverage.
              LEFT JOIN needs r ON r.demand_work_order_operation_line_id = l.id AND r.parent_requirement_id IS NULL
              LEFT JOIN leaves leaf ON leaf.demand_work_order_operation_line_id = l.id
              LEFT JOIN components c ON c.converted_work_order_id = o.work_order_id
@@ -141,11 +166,6 @@ async fn inputs(
                               ORDER BY (step.bom_operation_id=c.consuming_operation_id) DESC NULLS LAST,b.id NULLS LAST, step.line_number LIMIT 1)
              LEFT JOIN needs n ON n.id = coalesce(r.id, c.comparison_id)
                   AND n.item_id = l.item_id AND n.demand_pool_id = l.demand_pool_id
-             WHERE o.id = ANY($3) AND t.code = 'input' AND s.open
-               AND l.item_id IS NOT NULL AND g.gross > l.consumed_quantity
-               -- Match MRP. Only a representable gross can be exhausted by rounding.
-               AND (q.remaining IS DISTINCT FROM 0
-                    OR open_need(g.gross * u.conversion_rate, y.whole_units) = 0)
              UNION ALL
              SELECT 'firm_planned_order', c.id, coalesce(c.consuming_operation_id,b.bom_operation_id),
                     c.id || '/' || c.line_number, c.item_id, c.need_id, NULL::record
@@ -291,10 +311,13 @@ async fn inputs(
     ))
     .bind(run)
     .bind(timezone)
-    .bind(&consumers.work_steps)
+    .bind(lines)
     .bind(&consumers.planned_transfers)
     .bind(&consumers.firm_planned_transfers)
     .bind(&consumers.transfer_lines)
+    .bind(quantities)
+    // Plan for the current array size. A generic plan assumes a small batch.
+    .persistent(false)
     .fetch_all(db)
     .await
 }
@@ -411,6 +434,7 @@ pub(super) async fn load(
     mrp_run_id: Uuid,
     options: &super::ExtractOptions,
     data: &mut Extracted,
+    work: &wamn_mrp::progress::Progress,
 ) -> Result<(), Error> {
     let scope = options.material_scope;
     let fail_fast = options.fail_fast;
@@ -482,11 +506,18 @@ pub(super) async fn load(
                 sales::load(db, clock, mrp_run_id, &data.planning_timezone, &known).await?;
         }
         let mut items = BTreeMap::new();
-        inputs(db, mrp_run_id, &data.planning_timezone, &consumers)
-            .await?
-            .into_iter()
-            .map(|input| input.row(clock, &known, &mut items))
-            .collect::<Result<Vec<_>, _>>()?
+        inputs(
+            db,
+            mrp_run_id,
+            &data.planning_timezone,
+            &consumers,
+            work,
+            clock,
+        )
+        .await?
+        .into_iter()
+        .map(|input| input.row(clock, &known, &mut items))
+        .collect::<Result<Vec<_>, _>>()?
     };
     warn_missing_operations(db, mrp_run_id, data).await?;
     let mut links = resolve(&mut data.snapshot, rows, &context);

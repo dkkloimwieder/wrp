@@ -31,6 +31,7 @@ pub(super) struct Input {
     bom_operation_line_id: Option<Uuid>,
     uom_id: Option<Uuid>,
     pub(super) need_date: NaiveDate,
+    #[sqlx(skip)]
     quantity: Option<Decimal>,
     referenced: bool,
 }
@@ -45,11 +46,10 @@ struct Output {
     site_location_id: Uuid,
     demand_pool_id: Uuid,
     bom_id: Option<Uuid>,
-    remaining: Decimal,
+    scrapped_quantity: Decimal,
 
     built_quantity: Decimal,
     quantity: Decimal,
-    // Units started without the lost ones.
     start_qty: Decimal,
     uom_id: Uuid,
     conversion_rate: Option<Decimal>,
@@ -68,13 +68,14 @@ pub(super) async fn load(
 ) -> Result<Vec<Input>, Error> {
     let mut pending = Vec::new();
     let (scheduled, ejected) = scheduled.unzip();
-    let jobs_with_inputs = load_inputs(db, timezone, out, &mut pending, scheduled).await?;
+    let jobs_with_inputs =
+        load_inputs(db, timezone, out, &mut pending, scheduled, progress).await?;
     let rows = sqlx::query_as::<_, Output>(
         "SELECT coalesce(f.mrp_start_date, f.release_date) AS mrp_start,
                 coalesce(f.mrp_due_date, f.available_date) AS mrp_due,
                 w.id, w.number, w.item_id, w.site_location_id, w.demand_pool_id, w.uom_id, w.bom_id,
-                greatest(0,w.quantity - w.built_quantity) AS remaining, w.built_quantity,
-                w.quantity, w.start_qty - w.scrapped_quantity AS start_qty, u.conversion_rate,
+                w.scrapped_quantity, w.built_quantity,
+                w.quantity, w.start_qty, u.conversion_rate,
                 w.built_quantity = 0 AND w.scrapped_quantity = 0 AND NOT EXISTS (
                     SELECT 1 FROM work_order_operation o
                     JOIN work_order_operation_line l ON l.work_order_operation_id = o.id
@@ -106,7 +107,7 @@ pub(super) async fn load(
     for row in rows {
         // Core requires each input to name an existing supply. A job with
         // no output left can still have material to consume.
-        if row.remaining.is_zero() && !jobs_with_inputs.contains(&row.id) {
+        if row.quantity <= row.built_quantity && !jobs_with_inputs.contains(&row.id) {
             continue;
         }
         let rate = row
@@ -147,7 +148,10 @@ pub(super) async fn load(
         supply.wanted_date = before(row.required_completion_date, row.planned_end_date);
         supply.bom_id = row.bom_id.map(key);
         supply.received_qty = built;
-        let start_qty = base_quantity(row.start_qty, rate)?;
+        let start_qty = base_quantity(
+            mrp_core::qty::in_work(row.start_qty, row.scrapped_quantity),
+            rate,
+        )?;
         if start_qty != good {
             supply.start_qty = Some(start_qty);
         }
@@ -265,17 +269,21 @@ pub(super) async fn undated_faults(
     snapshot: &PlanningSnapshot,
     faults: &mut Vec<super::CatalogFault>,
 ) -> Result<(), Error> {
-    let jobs = sqlx::query_scalar(concat!(
-        include_str!("open_inputs.sql"),
+    let progress = crate::progress::Progress::read(db).await?;
+    let mut ids = Vec::<Uuid>::new();
+    for input in progress.parts(db, timezone, snapshot.snapshot_date).await? {
+        if input.open
+            && input.row.try_get::<NaiveDate, _>("need_date")? <= snapshot.calc_horizon_date
+        {
+            ids.push(input.row.try_get("work_order_id")?);
+        }
+    }
+    let jobs = sqlx::query_scalar(
         "SELECT w.id FROM work_order w JOIN work_order_status s ON s.id = w.status_id
          WHERE s.open AND (w.planned_start_at IS NULL OR w.planned_end_at IS NULL)
-           AND (w.quantity > w.built_quantity OR w.id IN (
-               SELECT work_order_id FROM open_inputs WHERE need_date <= $3
-           ))"
-    ))
-    .bind(timezone)
-    .bind(snapshot.snapshot_date)
-    .bind(snapshot.calc_horizon_date)
+           AND (w.quantity > w.built_quantity OR w.id=ANY($1))",
+    )
+    .bind(ids)
     .fetch_all(&mut *db)
     .await?;
     let rows = undated_operations(db, jobs).await?;
@@ -378,20 +386,21 @@ async fn load_inputs(
     out: &mut Occurrences<'_>,
     pending: &mut Vec<Input>,
     scheduled: Option<&BTreeSet<Uuid>>,
+    progress: &crate::progress::Progress,
 ) -> Result<BTreeSet<Uuid>, Error> {
-    // Physical issues already include scrap. Subtract them from gross demand
-    // in the line unit, then round only the final base-unit requirement.
-    let rows = sqlx::query(concat!(
-        include_str!("open_inputs.sql"),
-        "SELECT * FROM open_inputs ORDER BY id"
-    ))
-    .bind(timezone)
-    .bind(out.snapshot.snapshot_date)
-    .fetch_all(db)
-    .await?;
-
+    let mut rows = Vec::new();
+    for input in progress
+        .parts(db, timezone, out.snapshot.snapshot_date)
+        .await?
+    {
+        if input.open {
+            rows.push((input.row.try_get::<Uuid, _>("id")?, input));
+        }
+    }
+    rows.sort_unstable_by_key(|r| r.0);
     let mut jobs_with_inputs = BTreeSet::new();
-    for row in rows {
+    for (_, input) in rows {
+        let row = input.row;
         if let Some(jobs) = scheduled {
             let id = row.try_get("work_order_id")?;
             if !jobs.contains(&id) {
@@ -404,7 +413,8 @@ async fn load_inputs(
                 "input {line} has positive quantity_per_unit but no expected_quantity"
             )));
         }
-        let row = Input::from_row(&row)?;
+        let mut row = Input::from_row(&row)?;
+        row.quantity = input.quantity;
         if scheduled.is_some() || row.need_date <= out.snapshot.calc_horizon_date {
             jobs_with_inputs.insert(row.work_order_id);
         } else if !row.referenced || row.quantity == Some(Decimal::ZERO) {

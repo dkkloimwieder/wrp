@@ -93,7 +93,7 @@ pub(super) async fn load(
     routes: &Routes,
     fail_fast: bool,
     data: &mut Extracted,
-) -> Result<(), Error> {
+) -> Result<wamn_mrp::progress::Progress, Error> {
     let work = wamn_mrp::progress::Progress::read_with(
         db,
         |name, _| error::quantity(name),
@@ -200,5 +200,5 @@ pub(super) async fn load(
     if let Some(order) = current {
         data.push(order, faults)?;
     }
-    Ok(())
+    Ok(work)
 }

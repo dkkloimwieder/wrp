@@ -285,7 +285,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0019_sched_explanation.sql` adds six tables with the explanation of a finite schedule and `explained` with the numbers of holders to `sched_run`. Keep these tables out of `SCHEDULING_RESULTS`, because the read of a whole run has a limit of rows.
 - `migrations/0020_whole_units.sql` adds `whole_units` to `unit_of_measure_type` and the SQL function `open_need`.
 - `migrations/0021_scrap.sql` adds `scrapped_quantity` to work orders and their operations, two results to `sim_result` and the SQL function `open_part_need`.
-  Use `open_part_need` for each open need of a job line, not `open_need`. Give its argument `scrapped_before` as a plain column from a `LATERAL` part with `OFFSET 0`. Otherwise PostgreSQL calls it for each line.
+  Migration 0047 drops `open_part_need`. Read job inputs with `wamn_mrp::progress::Progress::parts`.
   `start_qty` never changes. The units in work are `start_qty - scrapped_quantity`.
 - `migrations/0022_saved_stopped.sql` adds `saved_stopped` to `sched_run`. It is true if the limit of the explanation left some large holders without saved values.
 - `migrations/0023_simulation_order_numbers.sql` adds the numbers of the order and of the line to `sim_line_result`.

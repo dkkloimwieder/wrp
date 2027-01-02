@@ -427,7 +427,24 @@ async fn compare(pool: PgPool, len: usize, whole: bool, plain: bool) -> TestResu
     let seconds=sqlx::query_as::<_,(Uuid,i32,i32)>("SELECT coalesce(j.work_order_id,j.firm_planned_order_id),o.line_number,o.run_s FROM sched_operation_schedule o JOIN sched_order j ON j.id=o.sched_order_id WHERE o.sched_run_id=$1 AND j.planned_order_id IS NULL").bind(schedule_id).fetch_all(&pool).await?;
     let capacity = db.capacity.as_ref().ok_or("no MRP capacity")?;
     let progress = wamn_mrp::progress::Progress::read(&mut *pool.acquire().await?).await?;
-    let material:Vec<(Uuid,Uuid,Decimal)>=sqlx::query_as(concat!("SELECT w.id,l.item_id,q.remaining ",include_str!("../../../wamn-sched/src/extract/material/open_parts.sql")," JOIN work_order_operation_status os ON os.id=o.status_id WHERE os.open AND s.open AND g.gross>l.consumed_quantity AND q.remaining>0")).fetch_all(&pool).await?;
+    use sqlx::Row as _;
+    let mut material = Vec::<(Uuid, Uuid, Decimal)>::new();
+    for line in progress
+        .parts(
+            &mut *pool.acquire().await?,
+            "UTC",
+            chrono::NaiveDate::default(),
+        )
+        .await?
+    {
+        if line.open {
+            material.push((
+                line.row.try_get("work_order_id")?,
+                line.row.try_get("item_id")?,
+                line.quantity.ok_or("invalid quantity")?,
+            ));
+        }
+    }
     let mut opening = data.bases[0].opening.jobs.iter().collect::<Vec<_>>();
     opening.sort_by_key(|r| &r.0);
     assert_eq!(opening.len(), 30);
