@@ -642,6 +642,12 @@ async fn end_revisions(pool: &PgPool, end: i32) -> sqlx::Result<()> {
 async fn the_example_with_events_plans_a_loss_in_two_policies(pool: PgPool) -> TestResult {
     let f = Factory::new(&pool, "UTC").await?;
     f.demand().await?;
+    sqlx::query("UPDATE bom_operation o SET operation_yield_pct = 99
+         WHERE NOT EXISTS (SELECT FROM item_source s JOIN item_planning_policy p USING (item_id, site_location_id)
+                           WHERE s.bom_revision_id = o.bom_revision_id AND p.phantom)").execute(&pool).await?;
+    sqlx::query("UPDATE bom_operation_line SET component_yield_pct = 98")
+        .execute(&pool)
+        .await?;
     let settings: Value = serde_json::from_str(include_str!("../examples/events.json"))?;
     let answer = check_settings(&pool, &settings).await?;
     assert!(answer.can_start, "{:?}", answer.errors);
@@ -658,13 +664,12 @@ async fn the_example_with_events_plans_a_loss_in_two_policies(pool: PgPool) -> T
         rows.dedup();
         rows
     };
-    let all = [
-        ("component_yield_pct", true),
-        ("operation_yield_pct", true),
-        ("order_early_days", true),
-    ];
-    assert_eq!((changed(0), changed(1)), (all.to_vec(), all.to_vec()));
-    assert_eq!(changed(2), []);
+    assert_eq!(changed(0), [("order_early_days", true)]);
+    assert_eq!(changed(1), [("order_early_days", true)]);
+    assert_eq!(
+        changed(2),
+        [("component_yield_pct", true), ("operation_yield_pct", true)]
+    );
     Ok(())
 }
 

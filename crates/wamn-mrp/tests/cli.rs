@@ -173,9 +173,9 @@ async fn convert_reports_the_frozen_phantom_leaf_and_fallback_operation(
             .await?;
     let firm_planned_order = id(&success(&pool, &["firm", &planned_order.to_string()])?)?;
     let frozen: Uuid = sqlx::query_scalar(
-        "SELECT id FROM mrp_firm_planned_order_line
+        "UPDATE mrp_firm_planned_order_line SET consuming_operation_id = NULL
          WHERE firm_planned_order_id = $1 AND line_number = 1
-         AND bom_operation_line_id = $2 AND quantity = 1",
+         AND bom_operation_line_id = $2 AND quantity = 1 RETURNING id",
     )
     .bind(firm_planned_order)
     .bind(leaf)

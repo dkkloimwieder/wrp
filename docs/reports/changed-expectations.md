@@ -202,7 +202,21 @@ The ledger examples keep 2.04 parts exactly by using 1.632 / 0.8. The file compa
 The conversion test for a phantom leaf now checks operation 10 instead of 5.
 The pump uses the kit at operation 10. Each of 10 pumps needs 3 kits with 4 bolts each.
 All 120 bolts stay there. Operation 5 is the first step and needs no bolts.
-The assignment for the leaf reports operation 10.
+In `phantom_leaf_keeps_the_consuming_operation_without_foreign_revision_lineage`,
+operation 10 is saved, so conversion no longer reports a fallback.
+
+`deleted_source_line_keeps_the_frozen_input_on_the_first_operation` used to place
+10 × 2 = 20 motors at operation 5 after the line disappeared and report a fallback.
+Its replacement `deleted_cover_stays_at_the_bench` firms both operations before the edit.
+At 100 percent yield the press gets 10 × 2 = 20 bolts and the bench keeps 10 × 1 = 10 covers.
+Only the reference to the removed line disappears. Neither part needs a fallback.
+
+`missing_saved_operations_fall_back_to_the_first_operation` checks 10 × 2 = 20
+and 10 × 3 = 30 motors at operation 5 with both notices. One saved operation is
+missing and the other is outside the route. The CLI test
+`convert_reports_the_frozen_phantom_leaf_and_fallback_operation` and the API test
+`conversion_reports_dates_and_fallbacks_only_on_creation` now clear the saved
+operation to exercise a real fallback. Both still check operation 10 and a silent retry.
 
 In `a_run_continues_the_open_orders`, the 5 pumps need 4 bolts each.
 All 20 bolts move from step index 0 to index 1 with the kit.

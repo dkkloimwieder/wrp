@@ -1,4 +1,4 @@
-LOCK TABLE item_source, bom_operation_line, work_order_operation_line, sim_run IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE item_source, bom_operation_line, work_order_operation_line, mrp_firm_planned_order, sim_run IN ACCESS EXCLUSIVE MODE;
 
 DO $$
 BEGIN
@@ -8,6 +8,9 @@ BEGIN
     END IF;
     IF EXISTS (SELECT FROM item_source WHERE yield_pct <> 100) THEN
         RAISE EXCEPTION 'Cannot replace a source yield below 100';
+    END IF;
+    IF EXISTS (SELECT FROM mrp_firm_planned_order WHERE status = 'firmed') THEN
+        RAISE EXCEPTION 'Cannot change yields because existing firmed orders lack saved operations and quantities per unit';
     END IF;
     IF EXISTS (SELECT FROM sim_run) THEN
         RAISE EXCEPTION 'Cannot change yields while simulation runs exist';

@@ -415,9 +415,18 @@ The command reads `DATABASE_URL` or accepts `--database-url`.
 There are three example files. All their numbers are invented.
 
 - [no-events.json](crates/wamn-sim/examples/no-events.json) has one trial without random events. Its two policies compare a window of 7 days with one of 30 days for combined needs.
-- [events.json](crates/wamn-sim/examples/events.json) has 20 trials with station stops, late orders, scrap and other events. It has the same two policies, but they plan operation yield 99, component yield 98 and purchases 5 days early. Random scrap varies from minus 2 to plus 2 percent of the stored loss.
-  Its third policy `no planned loss` is the first one without these three values. It shows their effect.
+- [events.json](crates/wamn-sim/examples/events.json) has 20 trials with station stops, late orders, scrap and other events. The first two policies use the catalog yields and plan purchases 5 days early.
+  The third policy, `no planned loss`, sets both planning yields to 100 and leaves purchase dates unchanged.
+  All three factories use the stored yields. Random scrap varies from minus 50 to plus 50 percent of the stored operation loss.
+  `variable_consumption_pct` changes only lines with `variable_consumption` turned on. The demo catalog has none.
 - [generated.json](crates/wamn-sim/examples/generated.json) makes its own sales orders and its own stock, so the database needs only a catalog with costs and at least one active customer. See [Generated orders and stock](#generated-orders-and-stock).
+
+For `events.json`, create the catalog in an empty demo database before adding demand.
+
+```bash
+api=http://127.0.0.1:7820/api
+curl -fsS "$api/demo/catalog?items=300&operation_yield_pct=99&component_yield_pct=98" | curl -fsS --json @- "$api/import" | jq '.item'
+```
 
 A policy can set `operation_yield_pct` and `component_yield_pct` for its planner without events. The factory keeps the stored yields.
 The files name no priority rule, so they use the default of the simulation.
@@ -2108,7 +2117,7 @@ The MRP document or an explicit user decision sets these rules.
 | 25 | Simulation status | Successful simulations finish as `completed`. Only authoritative candidates that fail the publication conditions get `stale`. | none |
 | 26 | Run admission | A dedicated connection holds the session advisory lock for one authoritative run. The next authoritative admission or timezone change marks abandoned authoritative runs `failed`. | none |
 | 27 | Site approval | Work conversion requires active site approval for the frozen BOM revision and retains the frozen inputs. If approval lapses, the firm planned order stays `firmed` for retry. | firm planned orders, quantities |
-| 28 | Operation assignment | Conversion copies active operations, including optional ones, and assigns unmatched inputs such as phantom leaves to the first active operation. At creation, it reports each fallback with the frozen firm planned order line ID, line number and operation number. | firm planned orders, dates |
+| 28 | Operation assignment | Conversion copies active operations, including optional ones. Keep the saved operation even if the BOM line is gone. If no operation was saved or it is no longer active on the route, use the first active operation and report the fallback. At creation, it reports each fallback with the frozen firm planned order line ID, line number and operation number. | firm planned orders, dates |
 | 29 | Intercompany transfers | For transfers between subsidiaries, conversion creates one transfer order. The firm planned order retains the intercompany flag, and both the catalog and the stand-in omit it from `transfer_order`. | firm planned orders |
 | 30 | Order availability | Unstarted work orders keep their full planned interval. If either planned date is missing, MRP can estimate the duration when every open operation has a rate. Firm planned orders keep frozen receiving time. If current processing changes availability at conversion, the command reports the frozen and new dates. | dates, coverage, firm planned orders |
 | 31 | Planning timezone | `system_setting.timezone` defaults to UTC. `set-timezone` fails during an authoritative MRP run. After publication, a timezone change affects later reads and conversions of frozen dates. | dates, firm planned orders |

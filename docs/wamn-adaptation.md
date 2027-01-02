@@ -77,7 +77,7 @@ MRP estimates lead time for each lot from its quantity. With no active operation
 
 ### Planned yield
 
-Migration 0047 refuses a nonzero stored allowance, a source yield below 100 or an existing simulation run. It converts no old values. Both new yields default to 100 and must be above zero through 100 with up to six decimal places. Copy the operation yield to each work order operation and the component yield and switch to each work order line.
+Migration 0047 refuses a nonzero stored allowance, a source yield below 100, an order with status `firmed` or an existing simulation run. Converted and cancelled orders can stay. It converts no old values. Both new yields default to 100 and must be above zero through 100 with up to six decimal places. Copy the operation yield to each work order operation and the component yield and switch to each work order line.
 
 Migration 0047 stores each active route in `mrp_run_operation` and its lines in `mrp_run_component` once per revision and run. A firm order keeps `mrp_firm_operation` and its own `mrp_firm_planned_order_line` rows. Keep the operation order, both yields, the switch and the exact line ratio through conversion. Use these copies even after a BOM edit.
 
@@ -516,7 +516,7 @@ During an authoritative run, `set-timezone` fails because it requests the same a
 Simulations can run concurrently. After publication, conversion uses the current timezone to map frozen dates to local midnight.
 
 Preserve the frozen manufacturing revision and input quantities. Require active site approval and enforce work center site membership.
-If a frozen input lacks a matching source line, assign it to the first active operation. Keep its frozen line number.
+Keep the saved operation even if the BOM line is gone. If no operation was saved or it is no longer active on the route, use the first active operation and report the fallback. Keep its frozen line number.
 The firm planned order line retains the original BOM reference. The work order input has no BOM
 reference in this case.
 When conversion creates the order, report each fallback with its frozen line ID, line number and

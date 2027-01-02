@@ -46,7 +46,7 @@ fn both_example_files_are_valid_and_say_that_their_numbers_are_invented() {
             "setup_time_pct": range("-20", "50"),
             "run_time_pct": range("-10", "25"),
             "variable_consumption_pct": range("0", "4"),
-            "random_scrap_pct": range("-2", "2"),
+            "random_scrap_pct": range("-50", "50"),
             "late_purchases": late("20", "15"),
             "late_transfers": late("10", "5"),
             "station_stops": [{
@@ -56,10 +56,7 @@ fn both_example_files_are_valid_and_say_that_their_numbers_are_invented() {
             "vendor_performance": [], "vendor_outages": []
         })
     );
-    // The planned loss is the mean of the scrap and of the part use.
     let planned = json!({
-        "operation_yield_pct": {"set": "99"},
-        "component_yield_pct": {"set": "98"},
         "order_early_days": {"purchased": {"set": 5}}
     });
     let [base, combined, plain] = &random.run.policies[..] else {
@@ -69,18 +66,23 @@ fn both_example_files_are_valid_and_say_that_their_numbers_are_invented() {
         let items = serde_json::to_value(&policy.item_settings).unwrap();
         assert_eq!(items, planned, "{}", policy.name);
     }
-    // The third policy shows the effect of the three values, so nothing else differs.
+    assert_eq!(
+        serde_json::to_value(&plain.item_settings).unwrap(),
+        json!({
+            "operation_yield_pct": {"set": "100"},
+            "component_yield_pct": {"set": "100"}
+        })
+    );
     let without_items = |policy: &Policy| Policy {
         item_settings: ItemSettings::default(),
         ..policy.clone()
     };
     let renamed = Policy {
         name: plain.name.clone(),
-        ..without_items(base)
+        item_settings: plain.item_settings.clone(),
+        ..base.clone()
     };
     assert_eq!((plain.name.as_str(), plain), ("no planned loss", &renamed));
-    // The other file has no events, so it cannot plan a loss. Only this, the events and the
-    // trials differ in the first two policies.
     let expected = [without_items(base), without_items(combined)];
     assert_eq!(quiet.run.policies, expected);
 }

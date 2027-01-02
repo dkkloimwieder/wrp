@@ -783,7 +783,7 @@ With `long_tail`, the first days are the most common ones and the last day is ra
 
 - Open hours of a stop come from the calendar of the station. An idle station stops too.
 - A stopped operation continues after the repair, without a new setup.
-* The example uses minus 2 to plus 2 percent of planned loss.
+* In `events.json`, random scrap varies from minus 50 to plus 50 percent of the stored operation loss.
 - For an item with whole units, the use is a whole number: the whole part, and one more unit with a probability equal to the fraction. 4.08 motors are 5 with a probability of 8 percent, and else 4.
 - The change 0 also draws. A job of 3 units with 0.5 brackets each uses 1 or 2 brackets. Without the event it takes its planned 2.
 - If the assigned and free units do not cover the real part use, the job is real. With `allow_short_production` it runs fewer units, see section 6. Without it, the operation takes nothing and waits, and the next MRP orders the missing units.

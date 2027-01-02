@@ -1391,9 +1391,8 @@ each week. Keep dates within a period that has enough hours.
      Set `status = 'converted'` and store the header ID in `converted_purchase_order_id`, `converted_work_order_id`
      or `converted_transfer_order_id` to match the order type. Increment `last_firming_seq`.
      In `wamn_mrp`, `FirmPlannedOrder` exposes these three fields as `Option<Uuid>`. Only the matching field has a value after conversion.
-     * Assign phantom leaves to the operation that uses the phantom. Assign unmatched frozen inputs to the first active operation.
-       Retain traceability to the frozen firm planned order line and disclose the fallback
-       assignment. At adoption, WAMN must enforce work-center site membership.
+     * Assign phantom leaves to the operation that uses the phantom. Keep the saved operation even if the BOM line is gone. If no operation was saved or it is no longer active on the route, use the first active operation and report the fallback.
+       Retain traceability to the frozen firm planned order line. At adoption, WAMN must enforce work-center site membership.
      * Keep the exact numerator and denominator of the part requirement even when all yields are 100 percent. A direct input can also show a rounded `quantity_per_unit`.
        Use the exact ratio while it reproduces the stored expected total after rounding. A manual change to that total takes precedence.
      * Preserve frozen receiving time where available. If operational processing changes availability at conversion, report the frozen and new availability dates to the planner.

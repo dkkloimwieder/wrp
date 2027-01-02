@@ -798,22 +798,7 @@ async fn phantom_leaf_keeps_the_consuming_operation_without_foreign_revision_lin
     assert_eq!(inputs.len(), 2);
     assert!(inputs.contains(&(bom.operation, bolt, 120.into(), None)));
     assert!(inputs.contains(&(bom.operation, motor, 20.into(), Some(motor_line))));
-    let (firm_planned_order_line_id, line_number) = sqlx::query_as(
-        "SELECT id, line_number FROM mrp_firm_planned_order_line
-         WHERE firm_planned_order_id = $1 AND item_id = $2",
-    )
-    .bind(c.id)
-    .bind(bolt)
-    .fetch_one(&pool)
-    .await?;
-    assert_eq!(
-        job.fallback_assignments,
-        [FallbackAssignment {
-            firm_planned_order_line_id,
-            line_number,
-            operation_number: 10
-        }]
-    );
+    assert!(job.fallback_assignments.is_empty());
 
     let retry = convert_firm_planned_order(&pool, c.id).await?;
     assert_eq!(retry.order_id, job.order_id);
@@ -823,33 +808,83 @@ async fn phantom_leaf_keeps_the_consuming_operation_without_foreign_revision_lin
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn deleted_source_line_keeps_the_frozen_input_on_the_first_operation(
-    pool: PgPool,
-) -> TestResult {
-    let (f, c, motor, line) = assembly(&pool).await?;
-    let (first, _) = add_cutting(&f, c.bom_revision_id.ok_or("missing revision")?).await?;
+async fn deleted_cover_stays_at_the_bench(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let product = f.item("product").await?;
+    let bolt = f.item("bolt").await?;
+    let cover = f.item("cover").await?;
+    f.buy(bolt, 1).await?;
+    f.buy(cover, 1).await?;
+    let bom = f.bom("product", product).await?;
+    let bench = bom.operation;
+    let (press, _) = add_cutting(&f, bom.revision).await?;
+    let press_bom = common::manufacturing::Bom {
+        operation: press,
+        ..bom
+    };
+    let bolts = f.component(press_bom, 1, bolt, 2, 100).await?;
+    let covers = f.component(bom, 1, cover, 1, 100).await?;
+    f.make(product, bom, 3).await?;
+    let order = firm(&f, product, &options()).await?;
     sqlx::query("DELETE FROM bom_operation_line WHERE id = $1")
-        .bind(line)
+        .bind(covers)
         .execute(&pool)
         .await?;
+    let job = convert_firm_planned_order(&pool, order.id).await?;
+    assert_eq!(
+        converted_inputs(&pool, job.order_id).await?,
+        [
+            (press, bolt, 20.into(), Some(bolts)),
+            (bench, cover, 10.into(), None),
+        ]
+    );
+    assert!(job.fallback_assignments.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn missing_saved_operations_fall_back_to_the_first_operation(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let pump = f.item("pump").await?;
+    let motor = f.item("motor").await?;
+    f.buy(motor, 1).await?;
+    let bom = f.bom("pump", pump).await?;
+    let (first, _) = add_cutting(&f, bom.revision).await?;
+    f.component(bom, 1, motor, 2, 100).await?;
+    f.component(bom, 2, motor, 3, 100).await?;
+    f.make(pump, bom, 3).await?;
+    let c = firm(&f, pump, &options()).await?;
+    let mut lines: Vec<(i32, Uuid)> = sqlx::query_as(
+        "UPDATE mrp_firm_planned_order_line SET consuming_operation_id =
+            CASE WHEN line_number = 2 THEN gen_random_uuid() END
+         WHERE firm_planned_order_id = $1 RETURNING line_number, id",
+    )
+    .bind(c.id)
+    .fetch_all(&pool)
+    .await?;
+    lines.sort_unstable();
     let job = convert_firm_planned_order(&pool, c.id).await?;
     assert_eq!(
         converted_inputs(&pool, job.order_id).await?,
-        [(first, motor, 20.into(), None)]
+        [
+            (first, motor, 20.into(), None),
+            (first, motor, 30.into(), None),
+        ]
     );
-    let frozen = sqlx::query_scalar(
-        "SELECT id FROM mrp_firm_planned_order_line WHERE firm_planned_order_id = $1",
-    )
-    .bind(c.id)
-    .fetch_one(&pool)
-    .await?;
     assert_eq!(
         job.fallback_assignments,
-        [FallbackAssignment {
-            firm_planned_order_line_id: frozen,
-            line_number: 1,
-            operation_number: 5
-        }]
+        [
+            FallbackAssignment {
+                firm_planned_order_line_id: lines[0].1,
+                line_number: 1,
+                operation_number: 5
+            },
+            FallbackAssignment {
+                firm_planned_order_line_id: lines[1].1,
+                line_number: 2,
+                operation_number: 5
+            },
+        ]
     );
     Ok(())
 }

@@ -19,8 +19,9 @@
 //!   quantities include loss. A direct line keeps the quantity before loss and its yield.
 //!   Only exact ratios fit in six places. A phantom leaf keeps its gross quantity.
 //! - Copy the selected revision's active operations, including optional ones.
-//!   Inputs without a source in that route go under the first operation
-//!   with no source reference. Operations without inputs start at release.
+//!   Keep the saved operation even if the source line is gone. Report a fallback
+//!   to the first operation only if the saved operation is absent from the route.
+//!   Operations without inputs start at release.
 
 use chrono::NaiveDate;
 use mrp_core::{Calendar, CalendarDef, OrderType, schedule};
@@ -39,7 +40,7 @@ pub struct AvailabilityChange {
     pub operational_date: NaiveDate,
 }
 
-/// A frozen input without a direct BOM line on the route.
+/// A frozen input without a saved operation on the route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FallbackAssignment {
     /// Identifier of the frozen firm planned order line.
@@ -61,7 +62,7 @@ pub struct ConvertedOrder {
     pub created: bool,
     /// Change in availability at creation. Absent for unchanged dates and retries.
     pub availability_change: Option<AvailabilityChange>,
-    /// Unmatched inputs assigned by this call, in frozen line order. Empty on retries.
+    /// Fallbacks made by this call, in frozen line order. Empty on retries.
     pub fallback_assignments: Vec<FallbackAssignment>,
 }
 
@@ -396,11 +397,12 @@ async fn copy_operations(
              WHERE w.id = $2 AND s.code = 'active'
          ), inputs AS (
              SELECT l.*, b.id AS source_line_id,
-                    coalesce((SELECT id FROM route WHERE id=l.consuming_operation_id AND (l.from_phantom OR b.id IS NOT NULL)),b.bom_operation_id,
+                    r.id IS NULL AS fallback,
+                    coalesce(r.id,
                              (SELECT id FROM route ORDER BY line_number LIMIT 1)) AS operation_id
              FROM mrp_firm_planned_order_line l
-             LEFT JOIN (bom_operation_line b JOIN route r ON r.id = b.bom_operation_id)
-               ON b.id = l.bom_operation_line_id
+             LEFT JOIN route r ON r.id = l.consuming_operation_id
+             LEFT JOIN bom_operation_line b ON b.id = l.bom_operation_line_id AND b.bom_operation_id = r.id
              WHERE l.firm_planned_order_id = $1 AND l.line_type = 'component'
          ), ratios AS (
              SELECT * FROM unnest($3::uuid[],$4::numeric[],$5::numeric[]) r(id,expected,per_unit)
@@ -442,7 +444,7 @@ async fn copy_operations(
                       <> ARRAY(SELECT id FROM route ORDER BY line_number),
                 ARRAY(SELECT (l.id, l.line_number, o.line_number)
                       FROM inputs l JOIN operations o ON o.bom_operation_id = l.operation_id
-                      WHERE l.source_line_id IS NULL ORDER BY l.line_number)"),
+                      WHERE l.fallback ORDER BY l.line_number)"),
     )
     .bind(id)
     .bind(job).bind(ids).bind(totals).bind(rates)

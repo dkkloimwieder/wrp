@@ -629,11 +629,12 @@ async fn m5_whole_parts(pool: PgPool) -> Result<()> {
 }
 
 #[sqlx::test(migrations = false)]
-async fn migration_refuses_each_old_loss_and_any_run(pool: PgPool) -> Result<()> {
+async fn migration_refuses_old_losses_firmed_orders_and_runs(pool: PgPool) -> Result<()> {
     sqlx::raw_sql(
         "CREATE TABLE bom_operation_line(scrap_allowance_rate numeric);
         CREATE TABLE work_order_operation_line(scrap_allowance_rate numeric);
         CREATE TABLE item_source(yield_pct numeric);
+        CREATE TABLE mrp_firm_planned_order(status text);
         CREATE TABLE sim_run(id int)",
     )
     .execute(&pool)
@@ -648,6 +649,10 @@ async fn migration_refuses_each_old_loss_and_any_run(pool: PgPool) -> Result<()>
             "nonzero scrap",
         ),
         ("INSERT INTO item_source VALUES (90)", "source yield"),
+        (
+            "INSERT INTO mrp_firm_planned_order VALUES ('firmed')",
+            "firmed orders lack saved operations",
+        ),
         ("INSERT INTO sim_run VALUES (1)", "simulation runs"),
     ] {
         let mut tx = pool.begin().await?;
@@ -663,6 +668,17 @@ async fn migration_refuses_each_old_loss_and_any_run(pool: PgPool) -> Result<()>
         assert!(error.to_string().contains(reason), "{error}");
         tx.rollback().await?;
     }
+    let mut tx = pool.begin().await?;
+    sqlx::query("INSERT INTO mrp_firm_planned_order VALUES ('converted'), ('cancelled')")
+        .execute(&mut *tx)
+        .await?;
+    let (checks, _) = include_str!("../../../migrations/0047_operation_yields.sql")
+        .split_once("ALTER TABLE item_source")
+        .context("missing migration checks")?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(checks))
+        .execute(&mut *tx)
+        .await?;
+    tx.rollback().await?;
     Ok(())
 }
 
@@ -770,6 +786,7 @@ fn lock_before_inspection() {
         "item_source",
         "bom_operation_line",
         "work_order_operation_line",
+        "mrp_firm_planned_order",
         "sim_run",
     ] {
         assert!(before.contains(table));
