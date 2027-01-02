@@ -158,6 +158,7 @@ The specification lives in `docs/plan/`.
 `wamn_schema_v0_101.md` defines the base catalog and the operational tables that the engine reads.
 `wamn_sched_v0_8.md` defines production scheduling and the scheduling tables.
 `wamn_sim_v0_1.md` defines the factory simulation, its formulas and its limits.
+`wamn_promise_v0_1.md` defines available and capable to promise.
 
 The MRP engine has three stages with a strict boundary.
 
@@ -184,6 +185,7 @@ The repository separates planning, database access, and migrations.
   Keep the usual source choice for the group. POQ has its own rule.
   For POQ, reserve the minimum of each lot before calculating the first delivery date.
   Check dated generator loads by day, including the needs of parts.
+- `crates/mrp-core/src/promise.rs` checks stock and tries sales on copies of the snapshot.
 - `crates/mrp-core/src/pooling.rs` decides which items get the grouping window of a run. The extraction and the item settings of the simulation use this one rule.
 - `crates/wamn-mrp/` is the Postgres layer and the `wamn-mrp` command.
 - `crates/wamn-mrp/src/whole_units.rs` lists the stored quantities of items. Add each new column with a quantity of an item there, or to the list of columns that its test leaves out.

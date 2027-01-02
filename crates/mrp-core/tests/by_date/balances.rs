@@ -383,7 +383,7 @@ fn audit(plants: fn(u64) -> PlanningSnapshot, capacity: bool, tolerance: Option<
     assert_eq!((counts.short, counts.together, counts.alone), (0, 0, 0));
 }
 
-fn set_a(seed: u64) -> PlanningSnapshot {
+pub(super) fn set_a(seed: u64) -> PlanningSnapshot {
     plant(
         seed,
         Features(if seed.is_multiple_of(2) {
@@ -394,7 +394,7 @@ fn set_a(seed: u64) -> PlanningSnapshot {
     )
 }
 
-fn set_b(seed: u64) -> PlanningSnapshot {
+pub(super) fn set_b(seed: u64) -> PlanningSnapshot {
     let sets = [
         "pslt", "psltv", "slty", "lz", "psltf", "sltrk", "pltvLk", "",
     ];

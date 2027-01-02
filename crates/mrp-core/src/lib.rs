@@ -27,6 +27,7 @@ pub use net::shared;
 pub mod open_job;
 mod pages;
 pub mod pooling;
+pub mod promise;
 mod propagate;
 pub mod qty;
 mod result;
