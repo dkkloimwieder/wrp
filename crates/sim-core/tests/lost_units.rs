@@ -357,8 +357,9 @@ fn a_start_with_fewer_parts_leaves_no_tiny_orders() {
         if whole {
             all_whole(&mut plant, &[&a, &p]);
         }
+        plant.catalog.boms[0].components[0].variable_consumption = true;
         let more = Events {
-            part_use_pct: Some(Range::normal(units(3), units(3))),
+            variable_consumption_pct: Some(Range::normal(units(3), units(3))),
             ..Events::default()
         };
         let events = RandomEvents::new(Trial { seed: 1, number: 1 }, &more).unwrap();
@@ -1122,7 +1123,7 @@ fn check_new_orders(run: &Run, name: &str) -> usize {
 #[test]
 fn a_chain_in_kilograms_makes_all_its_sales() {
     let scrap = Events {
-        assembly_scrap_pct: Some(Range::normal(units(0), units(4))),
+        random_scrap_pct: Some(Range::normal(units(0), units(4))),
         ..Events::default()
     };
     for ratio in ["0.001", "0.1", "0.25", "0.4"].map(decimal) {
@@ -1144,6 +1145,12 @@ fn a_chain_in_kilograms_makes_all_its_sales() {
                 ],
                 ..Opening::default()
             });
+            let mut plant = plant;
+            for source in &mut plant.catalog.sources {
+                if source.bom_revision_id.is_some() {
+                    source.operation_yields = vec![units(98)];
+                }
+            }
             let trial = Trial { seed, number: 1 };
             let events = RandomEvents::new(trial, &scrap).unwrap();
             let options = Options {

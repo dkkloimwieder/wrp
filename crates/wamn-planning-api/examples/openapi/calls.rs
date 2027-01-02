@@ -1279,7 +1279,7 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     }, {
         "in":"query","name":"component_yield_pct",
         "schema":{"type":"string","default":"100"},
-        "description":"Extra share of each BOM line with a bought component in percent, as a decimal number above 0 and at most 100 with up to six decimal places."
+        "description":"Usable share of each BOM line in percent, as a decimal number above 0 and at most 100 with up to six decimal places."
     }, {
         "in":"query","name":"vendors",
         "schema":{"type":"string","enum":["equal","varied"],"default":"equal"},

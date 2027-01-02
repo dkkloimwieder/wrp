@@ -313,8 +313,8 @@ fn a_canceled_order_frees_part_of_a_shared_day() -> TestResult {
 fn row_13_nothing_changes_without_a_lost_unit() -> TestResult {
     let zero = || Some(Range::normal(Decimal::ZERO, Decimal::ZERO));
     let events = Events {
-        part_use_pct: zero(),
-        assembly_scrap_pct: zero(),
+        variable_consumption_pct: zero(),
+        random_scrap_pct: zero(),
         ..Events::default()
     };
     let events = RandomEvents::new(Trial { seed: 1, number: 1 }, &events)?;

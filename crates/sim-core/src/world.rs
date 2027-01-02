@@ -24,8 +24,8 @@ use crate::stock::{Issue, Receipt, Stock, add};
 use crate::{SimError, error};
 
 mod short;
-pub(crate) use short::largest_units;
 pub use short::{LossEffects, LostUnits, PartNeeds};
+pub(crate) use short::{job_need, largest_units};
 
 /// Hours that MRP booked for one operation of a lot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -425,7 +425,7 @@ pub struct JobLine {
     pub path: Vec<Arc<str>>,
     /// Date on which MRP needed the part when it planned the job, which never changes.
     pub need_date: NaiveDate,
-    /// Units with allowance for all units that the plan wanted to start.
+    /// Units including component loss for all units that the plan wanted to start.
     pub planned: Decimal,
     /// Units issued during the trial, including parts taken in advance.
     pub issued: Decimal,
@@ -734,8 +734,23 @@ impl World {
             step.yield_pct = planner.operation_yield(&job.item_source_id, i);
         }
         job.set_work(job.facts.forecast()?);
-        for line in &mut job.lines {
-            line.factors = Some(planner.part_use(&job.item_source_id, &line.path)?);
+        let mut changed = Vec::new();
+        for (index, line) in job.lines.iter_mut().enumerate() {
+            let part = planner.part_use(&job.item_source_id, &line.path)?;
+            line.factors = Some(part);
+            let input = found(
+                job.operations[line.operation].work,
+                "operation",
+                line.operation,
+            )
+            .units;
+            let need = part.need(input, whole.contains(&line.node.item_id))?;
+            if need != line.needed {
+                changed.push((index, need));
+            }
+        }
+        for (index, need) in changed {
+            self.set_needed(id, index, need)?;
         }
         Ok(())
     }

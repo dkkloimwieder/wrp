@@ -356,8 +356,8 @@ fn stored_settings() -> Value {
     let mut events = nullable(object(
         json!({
             "station_stops":stops,"setup_time_factor":range,"run_time_factor":range,
-            "late_purchases":late,"late_transfers":late,"part_use_factor":range,
-            "assembly_scrap_pct":range
+            "late_purchases":late,"late_transfers":late,"variable_consumption_pct":range,
+            "random_scrap_pct":range
         }),
         &[],
     ));

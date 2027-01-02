@@ -30,7 +30,7 @@ fn faults(document: &Value) -> Vec<String> {
 
 fn planner_events() -> Value {
     let range = json!([{"low": "1", "high": "2"}]);
-    json!({"assembly_scrap_pct": range, "part_use_pct": range})
+    json!({"random_scrap_pct": range, "variable_consumption_pct": range})
 }
 
 // Test 9 of the order.
@@ -123,8 +123,8 @@ fn every_wrong_change_is_named_by_its_path() {
         "reorder_point_qty": {},
         "max_stock_qty": {"set": "1", "purchased": {"set": "1"}},
         "order_early_days": {"assembly": {"set": 3}},
-        "planned_yield_pct": "90",
-        "scrap_allowance_pct": {"percent": "1000.5"},
+        "operation_yield_pct": "90",
+        "component_yield_pct": {"percent": "1000.5"},
         "planning_method": {"set": "mrp"},
         "forecast_qty": {"set": "5"}
     });
@@ -157,10 +157,10 @@ fn every_wrong_change_is_named_by_its_path() {
                 "unsupported_mode {place}.order_early_days.assembly supports only purchased items"
             ),
             format!(
-                "invalid_setting {place}.planned_yield_pct must be an object with set or percent"
+                "invalid_setting {place}.operation_yield_pct must be an object with set or percent"
             ),
             format!(
-                "invalid_setting {place}.scrap_allowance_pct.percent must be from -100 to 1000"
+                "invalid_setting {place}.component_yield_pct.percent must be from -99.9999 to 1000"
             ),
             format!("invalid_setting {place}.planning_method.set must be one of: rop"),
             format!("unsupported_mode {place}.forecast_qty.set supports only percent"),
@@ -198,18 +198,16 @@ fn conditions_have_their_own_fields_and_no_groups() {
 
 // Test 5 of the order.
 #[test]
-fn a_missing_event_is_a_fault_and_a_wrong_event_is_not_a_missing_one() {
+fn a_yield_needs_no_event_and_a_wrong_event_is_a_fault() {
     let mut document = small();
-    document["policies"][0]["item_settings"] = json!({"planned_yield_pct": {"set": "90"}});
-    let missing = "missing_event policies[0].item_settings.planned_yield_pct \
-                   needs at least one variant of the event Scrap of assemblies";
-    assert_eq!(faults(&document), [missing]);
+    document["policies"][0]["item_settings"] = json!({"operation_yield_pct": {"set": "90"}});
+    assert!(faults(&document).is_empty());
     document["event_variants"] = planner_events();
     assert_eq!(faults(&document), Vec::<String>::new());
-    document["event_variants"]["assembly_scrap_pct"] = json!({"low": "1"});
+    document["event_variants"]["random_scrap_pct"] = json!({"low": "1"});
     assert_eq!(
         faults(&document),
-        ["invalid_setting event_variants.assembly_scrap_pct must be a list"]
+        ["invalid_setting event_variants.random_scrap_pct must be a list"]
     );
     document["event_variants"] = json!("many");
     assert_eq!(
@@ -522,11 +520,9 @@ fn the_reader_accepts_each_choice_of_the_settings_list() {
 }
 
 #[test]
-fn a_wrong_value_hides_only_the_missing_event_of_its_own_list() {
+fn a_wrong_event_gives_only_its_own_error() {
     let mut document = small();
-    document["policies"][0]["item_settings"] = json!({"planned_yield_pct": {"set": "95"}});
-    let missing = "missing_event policies[0].item_settings.planned_yield_pct \
-                   needs at least one variant of the event Scrap of assemblies";
+    document["policies"][0]["item_settings"] = json!({"operation_yield_pct": {"set": "95"}});
     for run_time in [
         json!([{"low": 1, "high": "5"}]),
         json!([{"low": "1", "high": "5", "distribution": "x"}]),
@@ -534,11 +530,11 @@ fn a_wrong_value_hides_only_the_missing_event_of_its_own_list() {
     ] {
         document["event_variants"] = json!({"run_time_pct": run_time});
         let found = faults(&document);
-        assert_eq!(found.len(), 2, "{found:?}");
-        assert_eq!(found[1], missing);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("run_time_pct"));
     }
     // Nobody knows whether these lists have a variant.
-    for events in [json!("many"), json!({"assembly_scrap_pct": "many"})] {
+    for events in [json!("many"), json!({"random_scrap_pct": "many"})] {
         document["event_variants"] = events;
         assert_eq!(faults(&document).len(), 1);
     }
@@ -550,8 +546,8 @@ fn a_wrong_distribution_does_not_hide_the_order_of_the_range() {
     let late = json!({"percent": "1", "days": {"low": "9", "high": "5"}, "distribution": "x"});
     let mut document = small();
     document["event_variants"] = json!({
-        "setup_time_pct": [range], "run_time_pct": [range], "part_use_pct": [range],
-        "assembly_scrap_pct": [range], "late_purchases": [late], "late_transfers": [late],
+        "setup_time_pct": [range], "run_time_pct": [range], "variable_consumption_pct": [range],
+        "random_scrap_pct": [range], "late_purchases": [late], "late_transfers": [late],
         "station_stops": [{"mean_open_hours": "1", "repair_hours": {"low": "9", "high": "5"},
                            "distribution": "x"}]
     });

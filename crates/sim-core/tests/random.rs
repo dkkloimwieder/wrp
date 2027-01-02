@@ -60,7 +60,7 @@ fn stored_keys_keep_their_values() {
     };
     let mut part = draw(
         other,
-        EventType::PartUse,
+        EventType::Reserved6,
         &["PUMP", "EAST", "line 7"],
         3,
         -1,
@@ -89,8 +89,8 @@ fn every_event_type_keeps_its_own_value() {
         EventType::RunTime,
         EventType::PurchaseDelay,
         EventType::TransferDelay,
-        EventType::PartUse,
-        EventType::Scrap,
+        EventType::Reserved6,
+        EventType::Reserved7,
         EventType::SalesQuantity,
         EventType::Generated,
     ]
@@ -116,7 +116,7 @@ fn every_event_type_keeps_its_own_value() {
 
 #[test]
 fn row_36_same_key_gives_same_value_in_any_call_order() {
-    let value = |count| draw(TRIAL, EventType::Scrap, &["PUMP", "EAST"], count, 0).next_u64();
+    let value = |count| draw(TRIAL, EventType::Reserved7, &["PUMP", "EAST"], count, 0).next_u64();
     let forward: Vec<_> = (1..=1000).map(value).collect();
     let mut backward: Vec<_> = (1..=1000).rev().map(value).collect();
     backward.reverse();
@@ -125,7 +125,7 @@ fn row_36_same_key_gives_same_value_in_any_call_order() {
 
 #[test]
 fn row_36_each_part_of_the_key_changes_the_value() {
-    let base = (TRIAL, EventType::Scrap, ["PUMP", "EAST"], 1, 0);
+    let base = (TRIAL, EventType::Reserved7, ["PUMP", "EAST"], 1, 0);
     let value = |(trial, event, texts, count, part): (Trial, EventType, [&str; 2], u32, i32)| {
         draw(trial, event, &texts, count, part).next_u64()
     };
@@ -134,7 +134,7 @@ fn row_36_each_part_of_the_key_changes_the_value() {
     let others = [
         (seed, base.1, base.2, 1, 0),
         (number, base.1, base.2, 1, 0),
-        (TRIAL, EventType::PartUse, base.2, 1, 0),
+        (TRIAL, EventType::Reserved6, base.2, 1, 0),
         (TRIAL, base.1, ["VALVE", "EAST"], 1, 0),
         (TRIAL, base.1, ["PUMP", "WEST"], 1, 0),
         (TRIAL, base.1, ["EAST", "PUMP"], 1, 0),
@@ -153,7 +153,7 @@ fn row_36_each_part_of_the_key_changes_the_value() {
 #[test]
 fn neighboring_keys_are_independent() {
     let texts = ["PUMP", "EAST"];
-    let scrap = |trial, count, part| first(trial, EventType::Scrap, &texts, count, part);
+    let scrap = |trial, count, part| first(trial, EventType::Reserved7, &texts, count, part);
     let checks: [(&str, &PairOf); 7] = [
         ("count", &|n| (scrap(TRIAL, n, 0), scrap(TRIAL, n + 1, 0))),
         ("part", &|n| (scrap(TRIAL, n, 0), scrap(TRIAL, n, 1))),
@@ -173,12 +173,12 @@ fn neighboring_keys_are_independent() {
         ("item", &|n| {
             let item = |number: u32| {
                 let name = format!("D10-S{number:06}");
-                first(TRIAL, EventType::Scrap, &[&name, "EAST"], 1, 0)
+                first(TRIAL, EventType::Reserved7, &[&name, "EAST"], 1, 0)
             };
             (item(n), item(n + 1))
         }),
         ("site", &|n| {
-            let site = |name| first(TRIAL, EventType::Scrap, &["PUMP", name], n, 0);
+            let site = |name| first(TRIAL, EventType::Reserved7, &["PUMP", name], n, 0);
             (site("S1"), site("S2"))
         }),
     ];
@@ -204,7 +204,7 @@ fn successive_values_of_one_key_are_independent() {
 fn fractions_fill_the_unit_interval_evenly() {
     let mut buckets = [0_u32; 20];
     for n in 0..DRAWS {
-        let fraction = draw(TRIAL, EventType::Scrap, &["PUMP", "EAST"], n, 0).fraction();
+        let fraction = draw(TRIAL, EventType::Reserved7, &["PUMP", "EAST"], n, 0).fraction();
         assert!(fraction < 1 << 53);
         buckets[usize::try_from((fraction * 20) >> 53).unwrap()] += 1;
     }
@@ -242,7 +242,7 @@ fn row_43_mean_of_each_triangular_range() {
         let mut below = 0;
         let mut sum = 0;
         for n in 0..DRAWS {
-            let value = draw(TRIAL, EventType::Scrap, &["PUMP", "EAST"], n, 0)
+            let value = draw(TRIAL, EventType::Reserved7, &["PUMP", "EAST"], n, 0)
                 .triangular(low, likely, high);
             assert!((low..=high).contains(&value));
             sum += value;
@@ -316,7 +316,7 @@ fn row_43_each_distribution_has_its_mean_and_its_spread() {
         let (low, high) = (1_000_000, 24_000_000);
         let values: Vec<_> = (0..DRAWS)
             .map(|n| {
-                draw(TRIAL, EventType::Scrap, &["PUMP", "EAST"], n, 0).ranged(
+                draw(TRIAL, EventType::Reserved7, &["PUMP", "EAST"], n, 0).ranged(
                     distribution,
                     low,
                     high,

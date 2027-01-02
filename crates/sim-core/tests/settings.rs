@@ -59,7 +59,7 @@ fn json_of_the_order_is_read_with_its_defaults() -> serde_json::Result<()> {
                 "station_stops": [{"mean_open_hours": "200", "repair_hours": {"low": "1", "high": "24"}, "distribution": "even"}],
                 "run_time_pct": [{"low": "-10", "high": "25"}, {"low": "0", "high": "5", "distribution": "long_tail"}],
                 "late_purchases": [{"percent": "20", "days": {"low": "1", "high": "15"}}],
-                "assembly_scrap_pct": []
+                "random_scrap_pct": []
             }
         }"#,
     )?;
@@ -87,7 +87,7 @@ fn json_of_the_order_is_read_with_its_defaults() -> serde_json::Result<()> {
     let repair = events.station_stops[0].repair_hours;
     assert_eq!(repair.distribution, Distribution::Even);
     assert_eq!(events.late_purchases[0].days, range("1", "15"));
-    assert!(events.late_transfers.is_empty() && events.assembly_scrap_pct.is_empty());
+    assert!(events.late_transfers.is_empty() && events.random_scrap_pct.is_empty());
 
     let text = serde_json::to_string(&settings)?;
     assert_eq!(serde_json::from_str::<RunSettings>(&text)?, settings);
@@ -175,7 +175,7 @@ fn every_fault_is_in_one_error() {
         s.policies[0].forecast_scenario = " ".into();
         s.policies.push(Policy::new("other"));
         s.policies[1].capacity_limit_pct = Some(number("0"));
-        s.event_variants.assembly_scrap_pct = vec![range("0", "101")];
+        s.event_variants.random_scrap_pct = vec![range("0", "1001")];
     });
     assert_eq!(
         found,
@@ -188,7 +188,7 @@ fn every_fault_is_in_one_error() {
             "policies[0].max_days_early: must be at least -1",
             "policies[0].forecast_scenario: must not be empty",
             "policies[1].capacity_limit_pct: must be from 1 to 100",
-            "event_variants.assembly_scrap_pct[0].high: must be from 0 to 100",
+            "event_variants.random_scrap_pct[0].high: must be from -100 to 1000",
         ]
     );
 }

@@ -19,8 +19,8 @@
       "material_scope": "operation",
       "forecast_scenario": "baseline",
       "item_settings": {
-        "planned_yield_pct": {"set": "99"},
-        "scrap_allowance_pct": {"set": "2"},
+        "operation_yield_pct": {"set": "99"},
+        "component_yield_pct": {"set": "98"},
         "order_early_days": {"purchased": {"set": 5}}
       }
     },
@@ -37,8 +37,8 @@
       "material_scope": "operation",
       "forecast_scenario": "baseline",
       "item_settings": {
-        "planned_yield_pct": {"set": "99"},
-        "scrap_allowance_pct": {"set": "2"},
+        "operation_yield_pct": {"set": "99"},
+        "component_yield_pct": {"set": "98"},
         "order_early_days": {"purchased": {"set": 5}}
       }
     },
@@ -59,8 +59,8 @@
   "event_variants": {
     "setup_time_pct": [{"low": "-20", "high": "50"}],
     "run_time_pct": [{"low": "-10", "high": "25"}],
-    "part_use_pct": [{"low": "0", "high": "4"}],
-    "assembly_scrap_pct": [{"low": "0", "high": "2"}],
+    "variable_consumption_pct": [{"low": "0", "high": "4"}],
+    "random_scrap_pct": [{"low": "-2", "high": "2"}],
     "late_purchases": [
       {"percent": "20", "days": {"low": "1", "high": "15"}, "distribution": "long_tail"}
     ],

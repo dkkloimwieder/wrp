@@ -150,6 +150,7 @@ pub(crate) async fn read(
         quantity: Decimal,
         numerator: Option<Decimal>,
         denominator: Option<Decimal>,
+        variable_consumption: bool,
         component_yield_pct: Decimal,
     }
     let saved=sqlx::query_as::<_,Saved>(
@@ -175,6 +176,7 @@ pub(crate) async fn read(
                 .map(|(numerator, denominator)| sim_core::engine::PartUse {
                     numerator,
                     denominator,
+                    variable: line.variable_consumption,
                     yield_factor: line.component_yield_pct / Decimal::ONE_HUNDRED,
                 }),
         });
@@ -258,6 +260,7 @@ pub(crate) async fn read(
                 Decimal::ZERO
             };
             order.parts.push(PartProgress {
+                variable: line.row.try_get("variable_consumption")?,
                 stored: Some(part),
                 component_yield_pct: part.pct,
                 item: row.item,

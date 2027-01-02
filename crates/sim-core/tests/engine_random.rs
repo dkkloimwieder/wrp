@@ -476,14 +476,15 @@ fn the_ledger_books_every_event_of_the_engine_without_a_loss_of_money() {
 #[test]
 fn row_14_units_and_costs_balance_with_scrap_and_extra_use() {
     let losses = Events {
-        part_use_pct: Some(Range::normal(units(0), units(30))),
-        assembly_scrap_pct: Some(Range::normal(units(0), units(40))),
+        variable_consumption_pct: Some(Range::normal(units(0), units(30))),
+        random_scrap_pct: Some(Range::normal(units(50), units(250))),
         ..Events::default()
     };
     let (mut scrapped, mut extra, mut reduced) = (Decimal::ZERO, 0, [0; 2]);
     for seed in 0..12 {
         let events = RandomEvents::new(Trial { seed, number: 1 }, &losses).unwrap();
         for (mut plant, mut options) in [plant(seed), whole_plant(seed)] {
+            common::random_plant::stress(&mut plant);
             options.events = Some(&events);
             if seed % 3 == 0 {
                 with_capacity(&mut plant);
@@ -617,8 +618,8 @@ fn row_34_events_that_are_off_change_nothing() {
         late_purchases: Some(none),
         late_transfers: Some(none),
         // These plants have no scrap allowance and a yield of 100 percent.
-        part_use_pct: Some(fixed(Decimal::ZERO)),
-        assembly_scrap_pct: Some(fixed(Decimal::ZERO)),
+        variable_consumption_pct: Some(fixed(Decimal::ZERO)),
+        random_scrap_pct: Some(fixed(Decimal::ZERO)),
         ..Events::default()
     };
     for seed in 0..40 {

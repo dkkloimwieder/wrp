@@ -684,7 +684,6 @@ impl RunSettings {
         }
     }
 
-    // A planner that expects scrap or extra parts makes no sense without the real event.
     fn check_needed_events(&self, faults: &mut Faults) {
         for (index, policy) in self.policies.iter().enumerate() {
             for key in policy.item_settings.keys() {

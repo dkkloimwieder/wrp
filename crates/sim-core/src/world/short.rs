@@ -286,6 +286,18 @@ fn last_started(job: &Job) -> Option<usize> {
 }
 
 impl Job {
+    fn limit_claims(&mut self, id: JobId, effects: &mut LossEffects, fallen: &mut Fallen) {
+        let (total, claimable) = self.after_loss();
+        if total < self.facts.promised {
+            let supply = SupplyKey::Job(id);
+            fallen.push_back((supply, claimable));
+            if !self.loss_counted {
+                effects.reduced.push(supply);
+                self.loss_counted = true;
+            }
+        }
+    }
+
     // Forecast a candidate size before committing a reduction.
     pub(crate) fn with_units(&self, units: Decimal) -> Result<mrp_core::open_job::Work, SimError> {
         let mut facts = self.facts.clone();
@@ -300,7 +312,7 @@ impl Job {
 }
 
 // Try the same posting that reduce_job would make.
-fn job_need(
+pub(crate) fn job_need(
     job: &Job,
     key: NeedKey,
     units: Decimal,
@@ -421,7 +433,9 @@ impl World {
         &mut self,
         id: JobId,
         index: usize,
-    ) -> Result<Decimal, SimError> {
+        short: bool,
+        needs: &impl PartNeeds,
+    ) -> Result<LossEffects, SimError> {
         let job = found(self.jobs.get_mut(&id), "job", id);
         let step = job.step(index);
         let lost = step.loss.min(job.units());
@@ -438,7 +452,17 @@ impl World {
             done: step.units,
             ..step
         });
-        Ok(lost)
+        let mut effects = LossEffects::default();
+        if !lost.is_zero() {
+            effects.scrapped.push((id, lost));
+            // A policy can promise more than the stored yields deliver.
+            if job.quantity + job.facts.built < job.facts.promised {
+                let mut fallen = Fallen::new();
+                job.limit_claims(id, &mut effects, &mut fallen);
+                self.spread(fallen, short, needs, &mut effects)?;
+            }
+        }
+        Ok(effects)
     }
 
     /// Posts an actual loss, including zero at completion.
@@ -706,6 +730,7 @@ impl World {
         let part = PartUse {
             numerator: need.open(),
             denominator: row.quantity,
+            variable: false,
             yield_factor: Decimal::ONE,
         };
         part.need(units, needs.is_whole(&need.node().item_id))
@@ -832,15 +857,7 @@ impl World {
         for &(i, _) in &rows {
             job.lines[i].taken = false;
         }
-        let (total, claimable) = job.after_loss();
-        if total < job.facts.promised {
-            let supply = SupplyKey::Job(id);
-            fallen.push_back((supply, claimable));
-            if !job.loss_counted {
-                effects.reduced.push(supply);
-                job.loss_counted = true;
-            }
-        }
+        job.limit_claims(id, effects, fallen);
         job.set_work(work);
         for (index, need) in rows {
             effects.freed.extend(self.change_need(id, index, need)?);

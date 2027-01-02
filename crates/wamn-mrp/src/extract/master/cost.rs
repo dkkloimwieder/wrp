@@ -53,6 +53,7 @@ pub async fn cost_snapshot(
         &mut sources,
         revisions.keys().copied().collect(),
         &Default::default(),
+        false,
     )
     .await?;
     load_components(db, &mut revisions, true).await?;

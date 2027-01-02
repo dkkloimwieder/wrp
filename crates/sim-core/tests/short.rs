@@ -54,6 +54,7 @@ impl PartNeeds for Ratios {
         let part = PartUse {
             numerator: self.0[&part.item_id.0],
             denominator: Decimal::ONE,
+            variable: false,
             yield_factor: Decimal::ONE,
         };
         part.need(units, true)
@@ -888,13 +889,15 @@ fn more_use(
     for item in [&a, &p] {
         plant.make_whole(&item.item_id);
     }
+    plant.catalog.boms[0].components[0].variable_consumption = true;
     plant.catalog.boms[0].components[0].component_yield_pct = decimal("98.039216");
     (plant, [a, p])
 }
 
 fn three_percent_more() -> Events {
     Events {
-        part_use_pct: Some(fixed(3)),
+        variable_consumption_pct: Some(fixed(3)),
+        random_scrap_pct: Some(fixed(-100)),
         ..Events::default()
     }
 }
@@ -995,6 +998,7 @@ fn row_25a_a_try_that_does_not_start_changes_nothing() {
     for item in [&a, &c, &p] {
         plant.make_whole(&item.item_id);
     }
+    plant.catalog.boms[1].components[0].variable_consumption = true;
     plant.catalog.boms[1].components[0].component_yield_pct = decimal("98.039216");
     let events = Events {
         run_time_pct: Some(fixed(30)),
@@ -1079,8 +1083,9 @@ fn row_25a_a_start_can_cancel_another_order_that_is_due() {
     for item in [&gate, &a, &p] {
         plant.make_whole(&item.item_id);
     }
+    plant.catalog.boms[1].components[0].variable_consumption = true;
     let events = Events {
-        part_use_pct: Some(fixed(100)),
+        variable_consumption_pct: Some(fixed(100)),
         late_purchases: Some(LateVariant {
             percent: Decimal::ONE_HUNDRED,
             days: fixed(1),
@@ -1347,8 +1352,8 @@ fn with_stock_rules(plant: &mut Plant, seed: u64) {
 #[test]
 fn row_18_late_goods_never_make_an_order_smaller() {
     let nothing_lost = Events {
-        assembly_scrap_pct: Some(fixed(0)),
-        part_use_pct: Some(fixed(0)),
+        random_scrap_pct: Some(fixed(-100)),
+        variable_consumption_pct: None,
         ..all_events()
     };
     let mut late = 0;
@@ -1399,7 +1404,11 @@ fn runs_with_losses(seeds: u64, mut check: impl FnMut(u64, bool, &Plant, &Run)) 
         if seed % 4 > 1 {
             with_capacity(&mut plant);
         }
-        let events = RandomEvents::new(Trial { seed, number: 1 }, &all_events()).unwrap();
+        let events = RandomEvents::new(
+            Trial { seed, number: 1 },
+            &common::random_plant::stress(&mut plant),
+        )
+        .unwrap();
         options.events = Some(&events);
         for short_production in [false, true] {
             let run = plant.run(&Options {
@@ -1543,8 +1552,12 @@ impl<P: Planner> Planner for Backward<P> {
 fn row_34_the_order_of_the_rows_changes_no_run() {
     let mut reduced = 0;
     for seed in 0..20 {
-        let (plant, mut options) = whole_plant(seed);
-        let events = RandomEvents::new(Trial { seed, number: 1 }, &all_events()).unwrap();
+        let (mut plant, mut options) = whole_plant(seed);
+        let events = RandomEvents::new(
+            Trial { seed, number: 1 },
+            &common::random_plant::stress(&mut plant),
+        )
+        .unwrap();
         options.events = Some(&events);
         options.short_production = true;
         assert_eq!(options.days, DAYS);

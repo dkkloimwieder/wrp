@@ -642,15 +642,23 @@ fn short_production_changes_only_the_runs_with_lost_units() {
         settings
     };
     let calm = || EventVariants {
-        assembly_scrap_pct: Vec::new(),
-        part_use_pct: Vec::new(),
+        random_scrap_pct: Vec::new(),
+        variable_consumption_pct: Vec::new(),
         ..all_variants()
     };
     let (mut short_orders, mut waiting_orders) = (0, 0);
     for seed in 0..3 {
-        let (plant, _) = plant(seed);
+        let (mut plant, _) = plant(seed);
+        let events = common::random_plant::stress(&mut plant);
         for losses in [false, true] {
-            let settings = policies(if losses { all_variants() } else { calm() });
+            let settings = policies(if losses {
+                EventVariants {
+                    random_scrap_pct: events.random_scrap_pct.into_iter().collect(),
+                    ..all_variants()
+                }
+            } else {
+                calm()
+            });
             let basis = plant.costs(&settings);
             let mut data = plant.start(settings, basis);
             let result = with_threads(&mut data, 1);

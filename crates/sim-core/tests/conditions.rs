@@ -816,11 +816,15 @@ fn a_job_gets_its_place_although_an_unknown_sale_can_take_the_same_free_units() 
         sales: vec![sale("a", &a, 10, 4), sale("new", &p, 2, 6)],
         ..Opening::default()
     });
+    let mut plant = plant;
+    for line in &mut plant.catalog.boms[0].components {
+        line.variable_consumption = true;
+    }
     // The job needs 12 units of each part and not 10. Two units of P are free from the
     // start, and two units of Q arrive on day 3.
     let more = Range::normal(units(20), units(20));
     let events = Events {
-        part_use_pct: Some(more),
+        variable_consumption_pct: Some(more),
         ..Events::default()
     };
     let events = RandomEvents::new(Trial { seed: 1, number: 1 }, &events).unwrap();
@@ -963,7 +967,8 @@ fn an_unknown_sale_changes_nothing_before_its_need_date_also_with_losses() {
     let (mut reduced, mut taken) = (0, 0);
     for seed in 0..100 {
         let (mut plant, options) = random_plant::whole_plant(seed);
-        let events = RandomEvents::new(Trial { seed, number: 1 }, &random_plant::all_events());
+        let events =
+            RandomEvents::new(Trial { seed, number: 1 }, &random_plant::stress(&mut plant));
         let events = events.unwrap();
         let options = Options {
             replan_days: 7,
@@ -1000,8 +1005,8 @@ fn an_unknown_sale_changes_nothing_before_its_need_date_also_with_losses() {
 fn a_sale_that_becomes_known_makes_no_order_smaller_without_a_loss() {
     // Late goods and stops move the work, but no unit is lost.
     let events = Events {
-        assembly_scrap_pct: None,
-        part_use_pct: None,
+        random_scrap_pct: None,
+        variable_consumption_pct: None,
         ..random_plant::all_events()
     };
     let mut orders = 0;

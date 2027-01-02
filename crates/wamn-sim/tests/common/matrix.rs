@@ -23,7 +23,7 @@ pub fn matrix_run() -> NewRun {
                 {"name": "slow", "supplier_lead_time_days": {"percent": "20"}}
             ],
             "event_variants": {
-                "setup_time_pct": [], "part_use_pct": [], "assembly_scrap_pct": [],
+                "setup_time_pct": [], "variable_consumption_pct": [], "random_scrap_pct": [],
                 "late_purchases": [], "late_transfers": [], "station_stops": [],
                 "run_time_pct": [{"low": "0", "high": "5", "distribution": "normal"}]
             },

@@ -5,7 +5,7 @@ SELECT w.number AS order_number, o.line_number AS operation_number, l.line_numbe
        coalesce(f.mrp_start_date,f.release_date,(coalesce(o.planned_start_at, w.planned_start_at)
                  AT TIME ZONE $1::text)::date, $2::date) AS need_date,
        o.id AS operation_id, i.number AS item, os.open AND ls.open AS active,
-       l.expected_quantity, l.quantity_per_unit, l.component_yield_pct,
+       l.expected_quantity, l.quantity_per_unit, l.component_yield_pct, l.variable_consumption,
        trim_scale(l.ratio_numerator) AS numerator, trim_scale(l.ratio_denominator) AS denominator,
        CASE WHEN l.expected_quantity IS NULL AND l.quantity_per_unit > 0
             THEN l.number END AS ratio_line,

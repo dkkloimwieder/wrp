@@ -123,6 +123,7 @@ fn untouched(plant: &Plant, node: &PoolNodeKey) -> WorkProgress {
         difference: None,
     });
     let parts = bom.unwrap().components.iter().map(|line| PartProgress {
+        variable: line.variable_consumption,
         stored: None,
 
         component_yield_pct: units(100),
@@ -438,6 +439,7 @@ fn firm_bench_needs_two_hundred_covers() {
                 factors: Some(sim_core::engine::PartUse {
                     numerator: units(1),
                     denominator: units(1),
+                    variable: false,
                     yield_factor: if i == 1 {
                         units(95) / units(100)
                     } else {

@@ -39,8 +39,8 @@ use sched_core::{
 use crate::assign::NewPlan;
 use crate::calendar::SimClock;
 use crate::events::{
-    self, ChangeRange, EventError, LateOrders, MeanHours, OrderKey, Percent, PercentRange, Range,
-    StationStops, TransferKey, VendorDelay, VendorOutages,
+    self, ChangeRange, EventError, LateOrders, MeanHours, OrderKey, Percent, Range, StationStops,
+    TransferKey, VendorDelay, VendorOutages,
 };
 use crate::ids::{JobId, NeedKey, PurchaseId, SaleId, SupplyKey, TransferId, WorkRef};
 use crate::item_check::OrderBook;
@@ -72,6 +72,8 @@ pub struct PartUse {
     pub denominator: Decimal,
     /// Product of the component yields along this path as a fraction.
     pub yield_factor: Decimal,
+    /// Whether the base quantity may vary.
+    pub variable: bool,
 }
 
 impl PartUse {
@@ -471,8 +473,7 @@ pub struct TrialPlan<'a> {
 
 /// The random events of one trial with checked settings.
 ///
-/// An absent event never happens. It is not the same as a change of zero,
-/// because the planned number of parts contains the scrap allowance.
+/// Without an event the factory uses the stored yields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RandomEvents {
     trial: Trial,
@@ -482,7 +483,7 @@ pub struct RandomEvents {
     purchases: Option<LateOrders>,
     transfers: Option<LateOrders>,
     parts: Option<ChangeRange>,
-    scrap: Option<PercentRange>,
+    scrap: Option<ChangeRange>,
     vendor_performance: bool,
     outages: Option<VendorOutages>,
     vendors: Arc<VendorData>,
@@ -572,10 +573,6 @@ impl RandomEvents {
         let outages = events
             .vendor_outages
             .map(|row| outages(row).map_err(wrong(EventKey::VendorOutages)));
-        let scrap = events.assembly_scrap_pct.map(|row| {
-            PercentRange::new(row.low, row.high, row.distribution)
-                .map_err(wrong(EventKey::AssemblyScrapPct))
-        });
         Ok(Self {
             trial,
             stops: stops.transpose()?,
@@ -583,8 +580,11 @@ impl RandomEvents {
             run: change(EventKey::RunTimePct, events.run_time_pct)?,
             purchases: late(EventKey::LatePurchases, events.late_purchases)?,
             transfers: late(EventKey::LateTransfers, events.late_transfers)?,
-            parts: change(EventKey::PartUsePct, events.part_use_pct)?,
-            scrap: scrap.transpose()?,
+            parts: change(
+                EventKey::VariableConsumptionPct,
+                events.variable_consumption_pct,
+            )?,
+            scrap: change(EventKey::RandomScrapPct, events.random_scrap_pct)?,
             vendor_performance: events.vendor_performance,
             outages: outages.transpose()?,
             vendors: Arc::default(),
@@ -690,19 +690,16 @@ impl RandomEvents {
         let Some(range) = self.scrap else {
             return Ok(Decimal::ZERO);
         };
-        let count = u32::try_from(job.operations.len()).ok();
-        let ends = u32::try_from(operation).ok().zip(count);
-        let units = ends.and_then(|(before, count)| {
-            let until = |operation| {
-                let started = job.start_qty;
-                events::scrap_until(self.trial, key, started, range, operation, count)
-            };
-            until(before + 1)?.checked_sub(if before == 0 {
-                Decimal::ZERO
-            } else {
-                until(before)?
-            })
-        });
+        let step = job.step(operation);
+        let units = events::operation_loss(
+            self.trial,
+            key,
+            i32::try_from(operation).map_err(|_| error::arithmetic_overflow("operation"))?,
+            range,
+            (step.units - step.done).min(job.units()),
+            job.facts.steps[operation].yield_pct,
+            job.facts.whole,
+        );
         units.ok_or_else(|| error::arithmetic_overflow("number of scrapped units"))
     }
 }
@@ -939,7 +936,6 @@ struct Engine<'a, P> {
     processing_days: &'a BTreeMap<NodeKey, u32>,
     names: &'a Names,
     whole_items: &'a BTreeSet<ExtKey>,
-    made_items: &'a BTreeSet<NodeKey>,
     scope: MaterialScope,
     release: &'a ReleaseRule,
     random: Option<&'a RandomEvents>,
@@ -1003,7 +999,7 @@ impl<'a, P: Planner> Engine<'a, P> {
             processing_days,
             names,
             whole_items,
-            made_items,
+            made_items: _,
         } = *factory;
         let midnight = |date| Ok::<_, SimError>(clock.day(date)?.first_midnight_at);
         // Results end at the first one, as in [crate::basis::Period].
@@ -1067,7 +1063,6 @@ impl<'a, P: Planner> Engine<'a, P> {
             processing_days,
             names,
             whole_items,
-            made_items,
             scope: trial.scope,
             release: trial.release,
             random: trial.events,
@@ -1895,10 +1890,11 @@ impl<'a, P: Planner> Engine<'a, P> {
                 .scrap(id, operation, lost, self.short_production, &needs)?;
             self.follow_loss(now, effects)?;
         } else {
-            let lost = self.world.complete_as_planned(id, operation)?;
-            if !lost.is_zero() {
-                self.observer.scrapped(&self.world, id, lost)?;
-            }
+            let needs = needs_of(self.planner, self.whole_items);
+            let effects =
+                self.world
+                    .complete_as_planned(id, operation, self.short_production, &needs)?;
+            self.follow_loss(now, effects)?;
         }
         if is_last || self.world.jobs()[&id].units().is_zero() {
             return self.close_job(now, id);
@@ -2117,8 +2113,10 @@ impl<'a, P: Planner> Engine<'a, P> {
         };
         // With variable consumption the real requirement can be smaller
         // than the planned one. Check it when the operation tries to start.
-        let actual =
-            self.world.assignments().shared() && self.random.is_some_and(|r| r.parts.is_some());
+        let actual = self.world.assignments().shared()
+            && self
+                .random
+                .is_some_and(|r| r.parts.is_some() || r.scrap.is_some());
         if !actual && !self.has_parts(work, operation, check)? {
             return Ok(false);
         }
@@ -2555,7 +2553,10 @@ impl<'a, P: Planner> Engine<'a, P> {
         operation: usize,
         units: Decimal,
     ) -> Result<Option<Vec<(usize, Decimal)>>, SimError> {
-        let Some((trial, range)) = self.random.and_then(|r| Some((r.trial, r.parts?))) else {
+        let Some(random) = self
+            .random
+            .filter(|r| r.parts.is_some() || r.scrap.is_some())
+        else {
             return Ok(None);
         };
         let job = &self.world.jobs()[&id];
@@ -2571,32 +2572,42 @@ impl<'a, P: Planner> Engine<'a, P> {
                 None => self.planner.part_use(&job.item_source_id, &line.path)?,
             };
             let whole = self.whole_items.contains(&line.node.item_id);
-            let used = if self.is_made(&line.node) {
-                // The loss of a made part is its own scrap, so its use has no change.
-                let part = PartUse {
-                    yield_factor: Decimal::ONE,
-                    ..part
+            let variable = random.parts.filter(|_| part.variable);
+            let scrap = random.scrap.filter(|_| part.yield_factor != Decimal::ONE);
+            if variable.is_none() && scrap.is_none() {
+                let need = if units == job.units() {
+                    line.needed
+                } else {
+                    crate::world::job_need(
+                        job,
+                        key,
+                        units,
+                        &needs_of(self.planner, self.whole_items),
+                    )?
                 };
-                part.need(units, whole)?
+                parts.push((index, need));
+                continue;
+            }
+            let path: Vec<_> = line.path.iter().map(|key| &**key).collect();
+            let input = if units == job.units() {
+                job.step(line.operation).units
             } else {
-                let path: Vec<_> = line.path.iter().map(|key| &**key).collect();
-                let units = units.checked_mul(part.numerator);
-                let used = units.and_then(|units| {
-                    events::used_units(trial, order, &path, range, units, part.denominator, whole)
-                });
-                used.ok_or_else(|| error::arithmetic_overflow("number of used parts"))?
+                job.with_units(units)?.steps[line.operation].units
             };
+            let used = events::material(
+                random.trial,
+                order,
+                &path,
+                part,
+                input,
+                (variable, scrap),
+                whole,
+            )
+            .ok_or_else(|| error::arithmetic_overflow("number of used parts"))?;
             // The parts from before the start are in this number.
             parts.push((index, (used - line.before - line.issued).max(Decimal::ZERO)));
         }
         Ok(Some(parts))
-    }
-
-    fn is_made(&self, node: &PoolNodeKey) -> bool {
-        self.made_items.contains(&NodeKey {
-            item_id: node.item_id.clone(),
-            site_location_id: node.site_location_id.clone(),
-        })
     }
 
     fn order_key(&self, node: &PoolNodeKey, number: u32) -> Result<OrderKey<'a>, SimError> {

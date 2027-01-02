@@ -264,3 +264,23 @@ split index. For two lots of 2, index 1 has the plain key and index 2 adds `#2`.
 Changing the plan to 3 − 1 = 2 and 3 − 2 = 1 swaps the planned keys.
 After firming, the same edit leaves both firm keys in place. Swapping the saved
 firm indices swaps the two firm keys.
+
+## Simulation of operation and component yields
+
+The tests in `case_settings.rs` of both simulation crates now accept two yield settings and no events. Both settings have values from 0.000001 through 100. A change of minus 100 percent would give zero, so the minimum change is minus 99.9999. The range test in `settings.rs` uses 1001 as the first whole change above 1000. The matrix displays a change of 3 as +3 percent.
+
+In `item_settings.rs`, a setting of 7 now gives a yield of 7. For the finished item the three line yields are 100, 97.087379 and 100. Their mean rounds to 99.029126. Raising each by half caps all three at 100. Setting 10 gives 10 on all four lines across both products. The three lines of row 28 all get 5. A made frame with yield 2 now gives the same warning about rounding as a bought part. Setting 100 removes the loss. A shared revision still needs one common value. The error for a bolt now names Operation yield.
+
+In `planner_input.rs`, the two yields of 90.909091 percent each give 80 / 0.90909091 / 0.90909091 = 96.8 after rounding. A change of 25 percent gives 121. In `scrap.rs` row 28, ten parts at 83.333333 percent give 12. Changing the base by half gives 15 / 0.83333333 = 18 after rounding. With the switch off the made part stays at 12.
+
+In `events.rs` row 10 each operation gets its own draw. One unit at yield 66.666667 has about one chance in three of being lost at each operation it reaches. A 5 percent loss on 10.51 gives 0.5255. On 0.01 and 0.009999 it gives 0.0005 after six places. A change of 100 percent doubles a loss of half to all units. For the fixed keys, the consumption draw gives 1 + 0.029608 = 1.029608. The operation draw gives 12.5 times 0.065 times 0.849021 = 0.689830 after rounding.
+
+The following fixtures keep their original checks.
+
+* In `engine.rs` rows 39 and 40 the test posts losses of 3 and 10 on 10, leaving 7 and 0. In `scrap_costs.rs` the comparison with no planned loss posts one actual lost unit on the first job of each product. Its lost work and parts still explain the difference.
+* In `short.rs` row 25 the base is 100. A change of 3 percent and a scrap change of minus 100 percent give 103. Row 18 removes all planned losses and has no variable use. The rows that test variable use in the engine, condition, cost, lost unit and planner tests now enable it on the relevant lines.
+* In `daily_details.rs` a loss of half doubled gives no output. A loss of one quarter doubled loses half the work at the first step. Half of 155 is 77.50.
+* Random balance and shortage tests use losses on routes with a yield below 100. A yield of 80 and changes of 50 through 250 percent give losses of 30 through 70 percent. The early loss test goes through 500 percent to include complete loss. The kilogram chain uses 98 percent and a change up to 4 percent, so the loss reaches 2.08 percent.
+* In the database comparison of row 23 each operation gets its own yield. Two operations at 80 give 64 percent, and two at 95 give 90.25. Component settings are 90 and 98. The generated sales comparison enables variable use and gives the pump steps 90 percent, so the change of 50 through 150 percent gives 15 through 25 percent loss per step.
+* The example and its checks use 98 usable parts per 100 and change the expected loss from 98 through 102 percent of its value. The sorted keys in `check.rs` now start with component yield.
+* The complete suite also checks scrap in `charts.rs` and `extra_days.rs`. At 100 percent yield the scrap value is always zero. The chart comparison now loses 5 percent per step before the draw. The extra days and runner comparisons use yield 80 and changes of 50 through 250 percent on runs with losses. All original checks on values and counts remain.

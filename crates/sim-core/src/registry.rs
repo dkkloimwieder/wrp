@@ -438,7 +438,7 @@ const fn rate(row: Setting, min: Option<Decimal>) -> Setting {
         value_type: ValueType::Decimal,
         min,
         max: HUNDRED,
-        decimal_places: Some(PERCENT_PLACES),
+        decimal_places: Some(QUANTITY_PLACES),
         ..row
     }
 }
@@ -803,36 +803,30 @@ pub const SETTINGS: &[Setting] = &[
             None,
         )
     },
-    Setting {
-        needs_event: Some(EventKey::AssemblyScrapPct),
-        ..modes(
-            rate(
-                items(
-                    "planned_yield_pct",
-                    "Planned yield",
-                    "Good units that the plan expects from 100 started units.",
-                ),
-                smallest(PERCENT_PLACES),
+    modes(
+        rate(
+            items(
+                "operation_yield_pct",
+                "Operation yield",
+                "Good units per 100 units at each operation in the plan. The factory keeps the stored yield.",
             ),
-            BOTH,
-            ABOVE_ZERO,
-        )
-    },
-    Setting {
-        needs_event: Some(EventKey::PartUsePct),
-        ..modes(
-            rate(
-                items(
-                    "scrap_allowance_pct",
-                    "Scrap allowance",
-                    "Extra bought parts that the plan adds, in percent. Made parts have none, because the planned yield covers their loss. The group is the one of the parent item.",
-                ),
-                whole(0),
+            smallest(QUANTITY_PLACES),
+        ),
+        BOTH,
+        ABOVE_ZERO,
+    ),
+    modes(
+        rate(
+            items(
+                "component_yield_pct",
+                "Component yield",
+                "Usable parts per 100 on each BOM line in the plan. Use the group of the parent item. The factory keeps the stored yield.",
             ),
-            BOTH,
-            TO_ZERO,
-        )
-    },
+            smallest(QUANTITY_PLACES),
+        ),
+        BOTH,
+        ABOVE_ZERO,
+    ),
     Setting {
         value_type: ValueType::Choice,
         choices: Some(&[choice("rop", "Reorder point")]),
@@ -1332,23 +1326,23 @@ pub const EVENTS: &[EventSetting] = &[
         ],
     ),
     event_setting(
-        EventKey::PartUsePct,
-        "Random use of parts",
-        "A job uses more or fewer bought parts than the BOM quantity without its scrap allowance. Made parts have no such change, because their loss is their own scrap.",
-        "One value for each bought part of a job. 0 is the BOM quantity without the allowance, and 3 is 3 % more. The type of the distribution decides which values are common.",
+        EventKey::VariableConsumptionPct,
+        "Variable consumption",
+        "Change the quantity on BOM lines with variable consumption.",
+        "Draw once per enabled line of each job before applying the component yield.",
         &[
             value("low", "From", SettingUnit::PercentChange, TO_MINUS_100, 4),
             value("high", "To", SettingUnit::PercentChange, TO_MINUS_100, 4),
         ],
     ),
     event_setting(
-        EventKey::AssemblyScrapPct,
-        "Scrap of assemblies",
-        "A job loses a part of its started units. This replaces the planned yield.",
-        "One value for each job. 0 means no loss, also if the plan expects one. The type of the distribution decides which values are common.",
+        EventKey::RandomScrapPct,
+        "Random scrap",
+        "Change the planned loss as a percent of that loss.",
+        "Draw once per operation and once per BOM line of each job. Zero keeps the expected loss. A yield of 100 gives no loss.",
         &[
-            value("low", "From", SettingUnit::Percent, SHARE, 6),
-            value("high", "To", SettingUnit::Percent, SHARE, 6),
+            value("low", "From", SettingUnit::PercentChange, TO_MINUS_100, 4),
+            value("high", "To", SettingUnit::PercentChange, TO_MINUS_100, 4),
         ],
     ),
     event_setting(

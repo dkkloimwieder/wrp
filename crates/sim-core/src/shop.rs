@@ -110,6 +110,7 @@ struct Part<'a> {
     quantity: Decimal,
     /// Share of the component that survives use.
     yield_factor: Decimal,
+    variable: bool,
 }
 
 /// Routes, stations and BOM lines by their identifiers.
@@ -153,6 +154,7 @@ impl<'a> Shop<'a> {
                     item: line.component_item_id.0.as_str(),
                     site: bom.site_location_id.0.as_str(),
                     quantity: multiply(line.quantity_per_unit, line.comp_rate)?,
+                    variable: line.variable_consumption,
                     yield_factor: factory
                         .component_yields
                         .get(id)
@@ -263,6 +265,10 @@ impl<'a> Shop<'a> {
         Ok(PartUse {
             numerator,
             denominator,
+            variable: path
+                .last()
+                .and_then(|key| self.parts.get(&**key))
+                .is_some_and(|p| p.variable),
             yield_factor,
         })
     }

@@ -659,9 +659,9 @@ async fn the_example_with_events_plans_a_loss_in_two_policies(pool: PgPool) -> T
         rows
     };
     let all = [
+        ("component_yield_pct", true),
+        ("operation_yield_pct", true),
         ("order_early_days", true),
-        ("planned_yield_pct", true),
-        ("scrap_allowance_pct", true),
     ];
     assert_eq!((changed(0), changed(1)), (all.to_vec(), all.to_vec()));
     assert_eq!(changed(2), []);
@@ -880,9 +880,9 @@ async fn a_change_that_breaks_whole_units_fails_its_policy_and_names_the_items(
     .execute(&pool)
     .await?;
     let mut settings = document(4);
-    settings["event_variants"] = json!({"assembly_scrap_pct": [{"low": "0", "high": "2"}]});
+    settings["event_variants"] = json!({"random_scrap_pct": [{"low": "0", "high": "2"}]});
     settings["vary"] = json!([
-        {"place": "item_settings", "setting": "planned_yield_pct", "values": [{"set": "99"}]},
+        {"place": "item_settings", "setting": "operation_yield_pct", "values": [{"set": "99"}]},
         {"place": "item_settings", "setting": "safety_stock_qty", "group": "finished",
          "values": [{"set": "10.5"}, {"set": "10"}]}
     ]);

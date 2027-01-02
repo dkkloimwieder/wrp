@@ -324,6 +324,7 @@ pub(super) async fn load_routes(
     snapshot: &mut PlanningSnapshot,
     combine_days: Option<u32>,
     mut editing: Option<&mut super::catalog::Faults>,
+    keep_operations: bool,
 ) -> Result<Vec<Uuid>, Error> {
     let start = snapshot.snapshot_date;
     // The caller can ask for a longer range than the routes need.
@@ -410,6 +411,7 @@ pub(super) async fn load_routes(
         &mut snapshot.sources,
         selected.values().copied().collect(),
         &settings,
+        keep_operations,
     )
     .await?;
     snapshot.boms.retain(|r| selected.contains_key(&r.id));
@@ -445,6 +447,7 @@ async fn load_yields(
     sources: &mut [ItemSource],
     ids: Vec<Uuid>,
     settings: &BTreeSet<ExtKey>,
+    keep_operations: bool,
 ) -> Result<(), Error> {
     // Unrated operations also affect the units of later steps.
     let routes = sqlx::query_as::<_, (Uuid, Vec<Decimal>, Vec<Uuid>)>(
@@ -471,9 +474,10 @@ async fn load_yields(
         {
             if steps.iter().any(|p| *p < Decimal::ONE_HUNDRED) {
                 source.operation_yields.clone_from(steps);
-            } else if !settings.contains(id) {
+            } else if !keep_operations && !settings.contains(id) {
                 continue;
             }
+            // A simulation policy can change even a route with no stored loss.
             source.operation_ids.clone_from(ids);
         }
     }

@@ -168,12 +168,12 @@ pub struct ItemSettings {
     /// Working days that a purchase arrives before its need.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order_early_days: ItemChanges<u32>,
-    /// Good units that the plan expects from 100 started units.
+    /// Good units per 100 at each operation in the plan.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub planned_yield_pct: ItemChanges<Decimal>,
-    /// Extra parts that the plan adds, in percent.
+    pub operation_yield_pct: ItemChanges<Decimal>,
+    /// Usable parts per 100 at each line in the plan.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub scrap_allowance_pct: ItemChanges<Decimal>,
+    pub component_yield_pct: ItemChanges<Decimal>,
     /// Method that MRP uses for purchased items.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planning_method: ItemChanges<PlanningChoice>,
@@ -211,9 +211,9 @@ pub struct ItemEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order_early_days: Option<Change<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub planned_yield_pct: Option<Change<Decimal>>,
+    pub operation_yield_pct: Option<Change<Decimal>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scrap_allowance_pct: Option<Change<Decimal>>,
+    pub component_yield_pct: Option<Change<Decimal>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planning_method: Option<Change<PlanningChoice>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -234,8 +234,8 @@ impl ItemEntry {
             reorder_point_qty,
             max_stock_qty,
             order_early_days,
-            planned_yield_pct,
-            scrap_allowance_pct,
+            operation_yield_pct,
+            component_yield_pct,
             planning_method,
             forecast_qty,
         } = self;
@@ -247,10 +247,13 @@ impl ItemEntry {
             ("reorder_point_qty", reorder_point_qty.as_ref().map(plain)),
             ("max_stock_qty", max_stock_qty.as_ref().map(plain)),
             ("order_early_days", order_early_days.as_ref().map(plain)),
-            ("planned_yield_pct", planned_yield_pct.as_ref().map(plain)),
             (
-                "scrap_allowance_pct",
-                scrap_allowance_pct.as_ref().map(plain),
+                "operation_yield_pct",
+                operation_yield_pct.as_ref().map(plain),
+            ),
+            (
+                "component_yield_pct",
+                component_yield_pct.as_ref().map(plain),
             ),
             ("planning_method", planning_method.as_ref().map(plain)),
             ("forecast_qty", forecast_qty.as_ref().map(plain)),
@@ -306,8 +309,8 @@ impl ItemSettings {
             reorder_point_qty,
             max_stock_qty,
             order_early_days,
-            planned_yield_pct,
-            scrap_allowance_pct,
+            operation_yield_pct,
+            component_yield_pct,
             planning_method,
             forecast_qty,
             items: _,
@@ -320,8 +323,8 @@ impl ItemSettings {
             ("reorder_point_qty", entries(reorder_point_qty)),
             ("max_stock_qty", entries(max_stock_qty)),
             ("order_early_days", entries(order_early_days)),
-            ("planned_yield_pct", entries(planned_yield_pct)),
-            ("scrap_allowance_pct", entries(scrap_allowance_pct)),
+            ("operation_yield_pct", entries(operation_yield_pct)),
+            ("component_yield_pct", entries(component_yield_pct)),
             ("planning_method", entries(planning_method)),
             ("forecast_qty", entries(forecast_qty)),
         ];

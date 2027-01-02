@@ -98,13 +98,16 @@ fn extra_days_change_only_the_shipments_of_the_due_lines() {
     let (mut lost, mut reduced) = (Decimal::ZERO, 0);
     let mut last_runs = 0;
     for seed in 0..16 {
-        let (plant, _) = plant(seed);
+        let (mut plant, _) = plant(seed);
         let mut settings = settings(DAYS - 2, &["daily", "every fifth day", "changed"]);
         settings.warm_up_days = 2;
         settings.trials = 3;
         settings.seed = seed;
         if seed % 2 == 0 {
+            let events = common::random_plant::stress(&mut plant);
             settings.event_variants = all_variants();
+            settings.event_variants.random_scrap_pct =
+                events.random_scrap_pct.into_iter().collect();
         }
         settings.policies[1].replan_days = 5;
         settings.policies[2].item_settings = ItemSettings {

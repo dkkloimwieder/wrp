@@ -198,7 +198,7 @@ pub(crate) struct SourceBasis {
 pub(crate) struct MakeBasis {
     /// Good units for one started unit.
     pub(crate) yield_rate: Decimal,
-    /// Parts with allowance at standard cost.
+    /// Parts including component loss at standard cost.
     pub(crate) parts: Decimal,
     /// Share of the setup in a standard lot.
     pub(crate) setup: Decimal,

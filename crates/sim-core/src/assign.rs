@@ -865,7 +865,7 @@ pub struct LotLine {
     pub path: Vec<Arc<str>>,
     /// Date on which the lot needs the part.
     pub need_date: NaiveDate,
-    /// Planned units with allowance.
+    /// Planned units including component loss.
     pub quantity: Decimal,
 }
 

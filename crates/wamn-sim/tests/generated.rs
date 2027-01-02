@@ -36,7 +36,7 @@ fn document(fields: Value) -> Value {
         ],
         "event_variants": {
             "setup_time_pct": range("-20", "50"), "run_time_pct": range("-10", "25"),
-            "part_use_pct": range("0", "5"), "assembly_scrap_pct": range("0", "13"),
+            "variable_consumption_pct": range("0", "5"), "random_scrap_pct": range("0", "13"),
             "late_purchases": [{"percent": "20", "days": {"low": "1", "high": "15"}}],
             "late_transfers": [{"percent": "10", "days": {"low": "1", "high": "5"}}],
             "station_stops": [{"mean_open_hours": "40", "repair_hours": {"low": "1", "high": "24"}}]
@@ -927,7 +927,15 @@ async fn conditions_change_generated_sales_as_live_ones(pool: PgPool) -> TestRes
     sqlx::query("UPDATE unit_of_measure_type SET whole_units = true")
         .execute(&pool)
         .await?;
+    sqlx::raw_sql(
+        "UPDATE bom_operation SET operation_yield_pct=90 WHERE bom_revision_id IN
+         (SELECT s.bom_revision_id FROM item_source s JOIN item i ON i.id=s.item_id WHERE i.number='test-pump');
+        UPDATE bom_operation_line SET variable_consumption=true",
+    )
+    .execute(&pool)
+    .await?;
     let mut own = generated("generated", small(json!({})));
+    own["event_variants"]["random_scrap_pct"] = json!([{"low":"50","high":"150"}]);
     own["policies"][1] = json!({
         "name": "waits", "display_horizon_days": DISPLAY, "plan_capacity": false,
         "combine_days": "item", "allow_short_production": false

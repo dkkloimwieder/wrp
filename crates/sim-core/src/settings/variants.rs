@@ -221,10 +221,10 @@ pub struct EventVariants {
     pub setup_time_pct: Vec<Range>,
     /// Percent change of the run time of each operation.
     pub run_time_pct: Vec<Range>,
-    /// Percent change of the BOM quantity without its allowance.
-    pub part_use_pct: Vec<Range>,
-    /// Percent of the started units that a lot loses.
-    pub assembly_scrap_pct: Vec<Range>,
+    /// Percent change of the quantity on each enabled BOM line.
+    pub variable_consumption_pct: Vec<Range>,
+    /// Percent change of the planned loss at each operation and line.
+    pub random_scrap_pct: Vec<Range>,
     /// Purchases that arrive after their promised date.
     pub late_purchases: Vec<LateVariant>,
     /// Transfers that arrive after their promised date.
@@ -247,9 +247,9 @@ pub enum EventKey {
     /// Run time of an operation.
     RunTimePct,
     /// Quantity of a part.
-    PartUsePct,
-    /// Lost units of a lot.
-    AssemblyScrapPct,
+    VariableConsumptionPct,
+    /// Percent change of operation and component loss.
+    RandomScrapPct,
     /// Late purchases.
     LatePurchases,
     /// Late transfers.
@@ -267,8 +267,8 @@ impl EventKey {
     pub const ALL: [Self; 9] = [
         Self::SetupTimePct,
         Self::RunTimePct,
-        Self::PartUsePct,
-        Self::AssemblyScrapPct,
+        Self::VariableConsumptionPct,
+        Self::RandomScrapPct,
         Self::LatePurchases,
         Self::LateTransfers,
         Self::StationStops,
@@ -282,8 +282,8 @@ impl EventKey {
         match self {
             Self::SetupTimePct => "setup_time_pct",
             Self::RunTimePct => "run_time_pct",
-            Self::PartUsePct => "part_use_pct",
-            Self::AssemblyScrapPct => "assembly_scrap_pct",
+            Self::VariableConsumptionPct => "variable_consumption_pct",
+            Self::RandomScrapPct => "random_scrap_pct",
             Self::LatePurchases => "late_purchases",
             Self::LateTransfers => "late_transfers",
             Self::StationStops => "station_stops",
@@ -305,10 +305,10 @@ pub struct Events {
     pub setup_time_pct: Option<Range>,
     /// Percent change of the run time of each operation.
     pub run_time_pct: Option<Range>,
-    /// Percent change of the BOM quantity without its allowance.
-    pub part_use_pct: Option<Range>,
-    /// Percent of the started units that a lot loses.
-    pub assembly_scrap_pct: Option<Range>,
+    /// Percent change of the quantity on each enabled BOM line.
+    pub variable_consumption_pct: Option<Range>,
+    /// Percent change of the planned loss at each operation and line.
+    pub random_scrap_pct: Option<Range>,
     /// Purchases that arrive after their promised date.
     pub late_purchases: Option<LateVariant>,
     /// Transfers that arrive after their promised date.
@@ -328,8 +328,8 @@ impl EventVariants {
         match event {
             EventKey::SetupTimePct => self.setup_time_pct.len(),
             EventKey::RunTimePct => self.run_time_pct.len(),
-            EventKey::PartUsePct => self.part_use_pct.len(),
-            EventKey::AssemblyScrapPct => self.assembly_scrap_pct.len(),
+            EventKey::VariableConsumptionPct => self.variable_consumption_pct.len(),
+            EventKey::RandomScrapPct => self.random_scrap_pct.len(),
             EventKey::LatePurchases => self.late_purchases.len(),
             EventKey::LateTransfers => self.late_transfers.len(),
             EventKey::StationStops => self.station_stops.len(),
@@ -352,8 +352,11 @@ impl EventVariants {
         Events {
             setup_time_pct: pick(&self.setup_time_pct, number(EventKey::SetupTimePct)),
             run_time_pct: pick(&self.run_time_pct, number(EventKey::RunTimePct)),
-            part_use_pct: pick(&self.part_use_pct, number(EventKey::PartUsePct)),
-            assembly_scrap_pct: pick(&self.assembly_scrap_pct, number(EventKey::AssemblyScrapPct)),
+            variable_consumption_pct: pick(
+                &self.variable_consumption_pct,
+                number(EventKey::VariableConsumptionPct),
+            ),
+            random_scrap_pct: pick(&self.random_scrap_pct, number(EventKey::RandomScrapPct)),
             late_purchases: pick(&self.late_purchases, number(EventKey::LatePurchases)),
             late_transfers: pick(&self.late_transfers, number(EventKey::LateTransfers)),
             station_stops: pick(&self.station_stops, number(EventKey::StationStops)),
@@ -377,8 +380,8 @@ impl EventVariants {
         let Self {
             setup_time_pct,
             run_time_pct,
-            part_use_pct,
-            assembly_scrap_pct,
+            variable_consumption_pct,
+            random_scrap_pct,
             late_purchases,
             late_transfers,
             station_stops,
@@ -387,8 +390,12 @@ impl EventVariants {
         } = self;
         check(EventKey::SetupTimePct, setup_time_pct, faults);
         check(EventKey::RunTimePct, run_time_pct, faults);
-        check(EventKey::PartUsePct, part_use_pct, faults);
-        check(EventKey::AssemblyScrapPct, assembly_scrap_pct, faults);
+        check(
+            EventKey::VariableConsumptionPct,
+            variable_consumption_pct,
+            faults,
+        );
+        check(EventKey::RandomScrapPct, random_scrap_pct, faults);
         check(EventKey::LatePurchases, late_purchases, faults);
         check(EventKey::LateTransfers, late_transfers, faults);
         check(EventKey::StationStops, station_stops, faults);

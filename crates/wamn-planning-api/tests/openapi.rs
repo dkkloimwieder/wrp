@@ -1014,8 +1014,8 @@ async fn the_detail_of_an_old_run_matches_the_document(pool: PgPool) -> fake::Te
     // An old run stored every event, and an event that was off had the value null.
     let mut old = json!({
         "station_stops": null, "setup_time_factor": null, "run_time_factor": null,
-        "late_purchases": null, "late_transfers": null, "part_use_factor": null,
-        "assembly_scrap_pct": null
+        "late_purchases": null, "late_transfers": null, "variable_consumption_pct": null,
+        "random_scrap_pct": null
     });
     for factor in [
         Value::Null,

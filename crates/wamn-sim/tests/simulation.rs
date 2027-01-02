@@ -36,8 +36,8 @@ fn events() -> EventVariants {
     EventVariants {
         setup_time_pct: vec![range("-20", "50")],
         run_time_pct: vec![range("-10", "25")],
-        part_use_pct: vec![range("0", "5")],
-        assembly_scrap_pct: vec![range("0", "13")],
+        variable_consumption_pct: vec![range("0", "5")],
+        random_scrap_pct: vec![range("0", "13")],
         late_purchases: vec![late(20, range("1", "15"))],
         late_transfers: vec![late(10, range("1", "5"))],
         station_stops: vec![StopVariant {

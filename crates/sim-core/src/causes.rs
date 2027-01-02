@@ -6,7 +6,7 @@
 //! ```text
 //! lot size   = setup cost used - S * setup cost of one unit in a standard lot
 //! run time   = run cost used - S * run cost of one unit at the rate
-//! material   = (parts used - S * parts with allowance) * standard cost of the parts
+//! material   = (parts used - S * parts including component loss) * standard cost of the parts
 //! scrap      = (S * Y - G) * Cu
 //! source     = G * (Cu - Cp)
 //! parts cost = cost of the parts used - their standard cost

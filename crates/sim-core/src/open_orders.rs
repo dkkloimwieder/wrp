@@ -92,6 +92,8 @@ pub struct OperationProgress {
 /// One part of an open work order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartProgress {
+    /// Stored switch for changes to the quantity.
+    pub variable: bool,
     /// Stored quantities of a converted part.
     pub stored: Option<mrp_core::open_job::Part>,
     /// Component yield copied at conversion.
@@ -504,6 +506,7 @@ impl<'a> Loader<'a> {
             let factors = line.factors.unwrap_or(crate::engine::PartUse {
                 numerator: line.quantity,
                 denominator: at_step.material_input,
+                variable: false,
                 yield_factor: Decimal::ONE,
             });
             lines.push(JobLine {
@@ -551,6 +554,7 @@ impl<'a> Loader<'a> {
                 crate::engine::PartUse {
                     numerator,
                     denominator,
+                    variable: part.is_some_and(|p| p.variable),
                     yield_factor: stored.pct / Decimal::ONE_HUNDRED,
                 }
             } else {
@@ -558,6 +562,7 @@ impl<'a> Loader<'a> {
                 if path.len() == 1
                     && let Some(line) = part
                 {
+                    factors.variable = line.variable;
                     factors.yield_factor = line.component_yield_pct / Decimal::ONE_HUNDRED;
                 }
                 factors

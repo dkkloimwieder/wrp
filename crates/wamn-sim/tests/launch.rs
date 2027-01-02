@@ -25,7 +25,7 @@ fn document() -> Value {
             "plan_capacity": false, "capacity_limit_pct": "85.50", "capacity_buffer_days": 0,
             "max_days_early": -1, "material_scope": "order", "priority_policy": "critical_ratio"
         }],
-        "event_variants": {"part_use_pct": [{"low": "0", "high": "5"}]}
+        "event_variants": {"variable_consumption_pct": [{"low": "0", "high": "5"}]}
     })
 }
 
@@ -89,8 +89,8 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
         "conditions": [{"name": "stored data"}],
         "event_variants": {
             "setup_time_pct": [], "run_time_pct": [],
-            "part_use_pct": [{"low": "0", "high": "5", "distribution": "normal"}],
-            "assembly_scrap_pct": [], "late_purchases": [], "late_transfers": [],
+            "variable_consumption_pct": [{"low": "0", "high": "5", "distribution": "normal"}],
+            "random_scrap_pct": [], "late_purchases": [], "late_transfers": [],
             "station_stops": [], "vendor_performance": [], "vendor_outages": []
         }
     });
@@ -104,7 +104,7 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
     // Only the first policy left its release window out.
     stored["from_default"] = json!([["release_days"], []]);
     stored["condition_matrix"] = json!([
-        {"name": "stored data", "condition": 1, "event_variants": {"part_use_pct": 1}}
+        {"name": "stored data", "condition": 1, "event_variants": {"variable_consumption_pct": 1}}
     ]);
     stored["start_from_default"] = json!(["stock_from"]);
     stored["data_sets"] = json!([]);

@@ -38,7 +38,7 @@ async fn daily_sums_per_trial(pool: PgPool) -> TestResult {
         percent: 100.into(),
         days: Range::normal(2.into(), 5.into()),
     }];
-    r.event_variants.assembly_scrap_pct = vec![Range::normal(5.into(), 20.into())];
+    r.event_variants.random_scrap_pct = vec![Range::normal(5.into(), 20.into())];
     let mut previous = None;
     for _ in 0..2 {
         let run = wamn_sim::start_run(&pool, r.clone().into()).await?;
