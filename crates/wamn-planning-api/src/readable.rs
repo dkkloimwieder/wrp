@@ -278,6 +278,9 @@ fn parent_keys(out: &mut Vec<Field>, table: &str, column: &str) {
                     "_id"
                 );
                 const LINE_ITEM: &str = concat!("LEFT JOIN item i ON i.id=", $line, ".item_id");
+                if $line == "sales_order_line" {
+                    keys!(out, $line, $line, ["firmed_at"], LINE);
+                }
                 keys!(
                     out,
                     $line,

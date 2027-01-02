@@ -47,6 +47,8 @@ enum ErrorType {
     Unknown(&'static str, String),
     #[error("{0} is not open")]
     Closed(&'static str),
+    #[error("sales line {0} needs a promised date")]
+    MissingPromise(uuid::Uuid),
     #[error("unit does not belong to the item's quantity family{0}")]
     WrongUom(String),
     #[error("location is outside the site or unsuitable for stock")]
@@ -173,6 +175,10 @@ pub(crate) fn snapshot_already_recorded(id: uuid::Uuid) -> Error {
 
 pub(crate) fn unknown(entity: &'static str, id: impl fmt::Display) -> Error {
     capture(ErrorType::Unknown(entity, id.to_string()))
+}
+
+pub(crate) fn missing_promise(id: uuid::Uuid) -> Error {
+    capture(ErrorType::MissingPromise(id))
 }
 
 pub(crate) fn closed(entity: &'static str) -> Error {
@@ -389,6 +395,10 @@ impl Error {
     /// Returns whether a document or line was not open for posting.
     pub fn is_closed(&self) -> bool {
         matches!(self.error_type, ErrorType::Closed(_))
+    }
+    /// Returns whether a sales line lacked a promised date.
+    pub fn is_missing_promise(&self) -> bool {
+        matches!(self.error_type, ErrorType::MissingPromise(_))
     }
     /// Returns whether a quantity used an incompatible unit.
     pub fn is_wrong_uom(&self) -> bool {

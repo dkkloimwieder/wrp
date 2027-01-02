@@ -114,3 +114,129 @@ async fn same_day_forecast_includes_shipped_units(pool: PgPool) -> Result<()> {
     check(&pool, "promised", &[(10, 8, 10)]).await?;
     check(&pool, "requested", &[]).await
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn firm_promise_overrides_requested_date(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let gear = f.item("gear").await?;
+    let bolt = f.item("bolt").await?;
+    let bom = f.bom("gear", gear).await?;
+    f.make(gear, bom, 1).await?;
+    f.buy(bolt, 3).await?;
+    f.component(bom, 1, bolt, 2, 100).await?;
+    f.stock("bolts", bolt, 100).await?;
+    sqlx::raw_sql(
+        "INSERT INTO shift_calendar VALUES (uuidv7(),'day','Day');
+         INSERT INTO work_center_shift_calendar SELECT w.id,c.id FROM work_center w CROSS JOIN shift_calendar c;
+         INSERT INTO shift_calendar_window SELECT uuidv7(),id,d,'08:00','16:00',NULL
+         FROM shift_calendar CROSS JOIN generate_series(0,6) d;
+         UPDATE bom_operation SET run_rate=0.5,setup_time=0;
+         UPDATE system_setting SET plan_capacity=true,capacity_limit_pct=100;"
+    ).execute(&pool).await?;
+    let order = f.sales_order("sale").await?;
+    let line = f.sales_line(order, 1, gear, 4, 0, 0).await?;
+    sqlx::query("UPDATE sales_order_line SET requested_at=$1, promised_at=$2")
+        .bind(at(0))
+        .bind(at(2))
+        .execute(&pool)
+        .await?;
+    wamn_mrp::sales::firm(&pool, &[line], &[]).await?;
+    check_need(&pool, 2).await?;
+    wamn_mrp::sales::unfirm(&pool, &[line], &[]).await?;
+    check_need(&pool, 0).await
+}
+
+async fn check_need(pool: &PgPool, expected: i32) -> Result<()> {
+    sqlx::query("UPDATE system_setting SET sales_date='requested'")
+        .execute(pool)
+        .await?;
+    let id = run(
+        pool,
+        &RunOptions {
+            run_type: RunType::Simulation,
+            extract: ExtractOptions::new(snapshot_at()),
+            snapshot_uri: None,
+        },
+    )
+    .await?
+    .run_id;
+    let dates: Vec<NaiveDate> = sqlx::query_scalar(
+        "SELECT need_date FROM mrp_requirement
+         WHERE mrp_run_id=$1 AND demand_sales_order_line_id IS NOT NULL",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(dates, [day(expected)]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn firm_lines_and_releases_change_together(pool: PgPool) -> Result<()> {
+    use mrp_core::{DemandRef, ExtKey};
+    use wamn_mrp::sales::{firm, unfirm};
+
+    let (f, _, line) = gear(&pool).await?;
+    let release = f.sales_release(line, 1, 4, 12).await?;
+    let read = || async { wamn_mrp::extract(&pool, &ExtractOptions::new(snapshot_at())).await };
+    let before = read().await?;
+    assert!(before.firm_sales.is_empty());
+    assert!(
+        firm(&pool, &[line], &[Uuid::nil()])
+            .await
+            .unwrap_err()
+            .is_unknown_id()
+    );
+    assert_eq!(read().await?, before);
+    firm(&pool, &[line], &[release]).await?;
+    let after = read().await?;
+    assert_eq!(after.snapshot, before.snapshot);
+    assert_eq!(after.base_firming_seq, before.base_firming_seq + 1);
+    let released = DemandRef::SalesOrderLineRelease(ExtKey(release.to_string()));
+    assert_eq!(
+        after.firm_sales,
+        [
+            DemandRef::SalesOrderLine(ExtKey(line.to_string())),
+            released.clone()
+        ]
+        .into()
+    );
+    let mut bytes = Vec::new();
+    wamn_mrp::snapshot_file::write(&mut bytes, &after)?;
+    assert_eq!(
+        wamn_mrp::snapshot_file::read(bytes.as_slice())?.firm_sales,
+        after.firm_sales
+    );
+    firm(&pool, &[line], &[release]).await?;
+    assert_eq!(read().await?, after);
+    unfirm(&pool, &[line], &[release]).await?;
+    assert!(read().await?.firm_sales.is_empty());
+    sqlx::query("UPDATE sales_order_line SET promised_at=NULL")
+        .execute(&pool)
+        .await?;
+    assert!(
+        firm(&pool, &[line], &[release])
+            .await
+            .unwrap_err()
+            .is_missing_promise()
+    );
+    assert!(read().await?.firm_sales.is_empty());
+    firm(&pool, &[], &[release]).await?;
+    let only = read().await?;
+    assert_eq!(only.firm_sales, [released.clone()].into());
+    assert!(
+        only.snapshot
+            .demands
+            .iter()
+            .any(|d| d.demand == released && d.need_date == day(12))
+    );
+    sqlx::query("UPDATE sales_order_line_release SET status_id=(SELECT id FROM sales_order_line_release_status WHERE code='closed')").execute(&pool).await?;
+    assert!(
+        unfirm(&pool, &[], &[release])
+            .await
+            .unwrap_err()
+            .is_closed()
+    );
+    assert!(read().await?.firm_sales.is_empty());
+    Ok(())
+}

@@ -1074,3 +1074,29 @@ async fn preview_keeps_the_calendar_date_skipped_in_apia(pool: PgPool) -> TestRe
     assert_eq!(preview["last_need_date"], "2011-12-30");
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn firm_sale_in_a_set_keeps_its_promise(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    let order = f.west.sales_order("pump").await?;
+    f.west.sales_line(order, 1, f.pump, 1, 0, 6).await?;
+    let mut rows = document(&pool).await?;
+    rows["sales_order_line"][0]["requested_at"] = json!("2026-01-09");
+    rows["sales_order_line"][0]["firmed_at"] = json!("2026-01-05");
+    sqlx::query("UPDATE system_setting SET sales_date='requested'")
+        .execute(&pool)
+        .await?;
+    let set = call(&pool, "POST", SET, &json!({"name":"firm","rows":rows}), 201).await?;
+    assert_eq!(set["first_need_date"], "2026-01-11");
+    let input = with_set(&set["id"]);
+    let checked = call(&pool, "POST", CHECK, &input, 200).await?;
+    assert_eq!(checked["orders"]["first_need_date"], "2026-01-11");
+    let done = run(&pool, &input).await?;
+    let need: chrono::NaiveDate =
+        sqlx::query_scalar("SELECT need_date FROM sim_line_result WHERE sim_run_id=$1::text::uuid")
+            .bind(done["id"].as_str().context("run")?)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(need.to_string(), "2026-01-11");
+    Ok(())
+}

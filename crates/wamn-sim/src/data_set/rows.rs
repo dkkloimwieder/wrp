@@ -56,7 +56,8 @@ const QUANTITIES: [&str; 10] = [
 ];
 
 /// Fields with a time. A date alone means the begin of this day in the planning time zone.
-const TIMES: [&str; 11] = [
+const TIMES: [&str; 12] = [
+    "firmed_at",
     "promised_at",
     "requested_at",
     "scheduled_at",
@@ -190,7 +191,6 @@ struct Item {
 
 /// The records of the catalog that the rows name.
 pub(super) struct Known {
-    sales_date_field: String,
     timezone: String,
     pool: String,
     /// Subsidiary of each site.
@@ -211,8 +211,8 @@ pub(super) struct Known {
 
 impl Known {
     pub(super) async fn read(db: &mut PgConnection) -> Result<Self, Error> {
-        let (timezone, pool, sales_date_field) = sqlx::query_as(
-            "SELECT s.timezone, p.number, s.sales_date || '_at' FROM system_setting s, demand_pool p
+        let (timezone, pool) = sqlx::query_as(
+            "SELECT s.timezone, p.number FROM system_setting s, demand_pool p
              WHERE s.singleton_key AND p.is_default",
         )
         .fetch_one(&mut *db)
@@ -273,7 +273,6 @@ impl Known {
         .await?;
         Ok(Self {
             timezone,
-            sales_date_field,
             pool,
             sites: sites.into_iter().collect(),
             items: items
@@ -789,12 +788,13 @@ fn filled_fields(table: &str) -> &'static [&'static str] {
 }
 
 /// Fills the omitted values of a document and checks what the import does not find.
-pub(super) fn complete(
+pub(super) async fn complete(
+    db: &mut PgConnection,
     set: Uuid,
     document: &Map<String, Value>,
     known: &Known,
     times: &Times,
-) -> Completed {
+) -> Result<Completed, Error> {
     let checker = Checker::new(document, known, times);
     let mut done = Completed {
         document: Map::new(),
@@ -805,7 +805,10 @@ pub(super) fn complete(
         faults: Vec::new(),
     };
     let summary = &mut done.summary;
-    let (mut items, mut sites, mut days) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut items, mut sites) = (BTreeSet::new(), BTreeSet::new());
+    let mut promised = Vec::new();
+    let mut requested = Vec::new();
+    let mut firm = Vec::new();
     for (table, value) in document {
         if !TABLES.contains(&&**table) {
             let message = format!("A data set cannot have the table {table} yet.");
@@ -830,14 +833,11 @@ pub(super) fn complete(
             if checker.is_open_sale(table, row) {
                 summary.has_orders = true;
                 // Use the original date even when the planning zone skipped that day.
-                let field = [
-                    "scheduled_at",
-                    &known.sales_date_field,
-                    "promised_at",
-                    "requested_at",
-                ];
-                let field = field.into_iter().find_map(|field| text(row, field));
-                days.extend(field.and_then(|text| times.get(text)?.1));
+                let day = |field| times.get(text(row, field)?)?.1;
+                let scheduled = day("scheduled_at");
+                promised.push(scheduled.or_else(|| day("promised_at")));
+                requested.push(scheduled.or_else(|| day("requested_at")));
+                firm.push(is_given(row, "firmed_at"));
             }
             if checker.has_effect(table, row) {
                 match table.as_str() {
@@ -881,9 +881,19 @@ pub(super) fn complete(
     summary.transfer_lines = count("transfer_order_line");
     summary.work_orders = count("work_order");
     (summary.items, summary.sites) = (items.len(), sites.len());
-    summary.first_need_date = days.first().copied();
-    summary.last_need_date = days.last().copied();
-    done
+    (summary.first_need_date, summary.last_need_date) = sqlx::query_as(
+        "SELECT min(day), max(day) FROM (
+             SELECT sales_line_date(sales_date, p, r, CASE WHEN firm THEN now() END) AS day
+             FROM system_setting, unnest($1::date[], $2::date[], $3::bool[]) d(p,r,firm)
+             WHERE singleton_key
+         ) sales",
+    )
+    .bind(promised)
+    .bind(requested)
+    .bind(firm)
+    .fetch_one(db)
+    .await?;
+    Ok(done)
 }
 
 impl Completed {

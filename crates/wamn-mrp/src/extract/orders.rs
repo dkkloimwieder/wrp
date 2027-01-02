@@ -29,6 +29,8 @@ struct ScheduleRow {
     conversion_rate: Option<Decimal>,
     line_open: Option<Decimal>,
     cumulative: Decimal,
+    line_firm: bool,
+    release_firm: bool,
     line_eligible: bool,
     release_eligible: bool,
     line_date: Option<NaiveDate>,
@@ -74,7 +76,7 @@ pub(super) async fn load(
              CROSS JOIN LATERAL (
                  SELECT NULL::uuid AS release_id,
                         coalesce(
-                            (sales_line_date($6, l.promised_at, l.requested_at) AT TIME ZONE $1::text)::date,
+                            (sales_line_date($6, l.promised_at, l.requested_at, l.firmed_at) AT TIME ZONE $1::text)::date,
                             CASE WHEN hs.open AND ls.open AND NOT EXISTS (
                                 SELECT 1 FROM sales_order_line_release r
                                 WHERE r.sales_order_line_id = l.id
@@ -104,7 +106,7 @@ pub(super) async fn load(
                         SELECT 1 FROM mrp_firm_planned_order c
                         WHERE c.converted_purchase_order_id = h.id
                     ) THEN h.issued_at END AS start_at,
-                    h.vendor_id, cal.id AS vendor_calendar_id
+                    h.vendor_id, cal.id AS vendor_calendar_id, false AS firm
              FROM purchase_order_line l
              JOIN purchase_order h ON h.id = l.purchase_order_id
              JOIN purchase_order_status hs ON hs.id = h.status_id
@@ -115,8 +117,8 @@ pub(super) async fn load(
              UNION ALL
              SELECT false, NULL, h.number, l.line_number, l.id, l.item_id, h.site_location_id, l.demand_pool_id, l.uom_id,
                     CASE WHEN hs.open AND ls.open THEN l.ordered_quantity ELSE 0 END,
-                    l.fulfilled_quantity, sales_line_date($6, l.promised_at, l.requested_at), NULL,
-                    NULL, NULL, NULL
+                    l.fulfilled_quantity, sales_line_date($6, l.promised_at, l.requested_at, l.firmed_at), NULL,
+                    NULL, NULL, NULL, l.firmed_at IS NOT NULL
              FROM sales_order_line l
              JOIN sales_order h ON h.id = l.sales_order_id
              JOIN sales_order_status hs ON hs.id = h.status_id
@@ -143,14 +145,14 @@ pub(super) async fn load(
          ), releases AS (
              SELECT true AS purchase, r.purchase_order_line_id AS line_id, r.id, r.release_number,
                     r.scheduled_at, r.quantity, s.open, s.closed, n.named_base, n.invalid_receipt,
-                    n.mismatched_receipt_lines
+                    n.mismatched_receipt_lines, false AS firm
              FROM purchase_order_line_release r
              JOIN purchase_order_line_release_status s ON s.id = r.status_id
              LEFT JOIN named n ON n.release_id = r.id
              WHERE s.open OR s.closed OR n.release_id IS NOT NULL
              UNION ALL
              SELECT false, r.sales_order_line_id, r.id, r.release_number,
-                    r.scheduled_at, r.quantity, s.open, s.closed, 0, false, NULL
+                    r.scheduled_at, r.quantity, s.open, s.closed, 0, false, NULL, r.firmed_at IS NOT NULL
              FROM sales_order_line_release r
              JOIN sales_order_line_release_status s ON s.id = r.status_id
              WHERE s.open OR s.closed
@@ -159,6 +161,7 @@ pub(super) async fn load(
                 coalesce(f.mrp_due_date, f.available_date) AS mrp_due,
                 i.number AS item_number, l.purchase, l.order_key, l.line_number, r.release_number, l.line_id, l.item_id, l.site_location_id, l.demand_pool_id,
                 l.vendor_id, l.vendor_calendar_id, u.conversion_rate, l.cumulative,
+                l.firm AS line_firm, coalesce(r.firm, false) AS release_firm,
                 a.line_id IS NOT NULL AS line_eligible, b.release_id IS NOT NULL AS release_eligible,
                 CASE WHEN l.ordered_quantity IS NOT NULL
                      THEN greatest(0, l.ordered_quantity - l.cumulative) END AS line_open,
@@ -362,12 +365,16 @@ fn emit(
         supply.vendor_calendar_id = line.vendor_calendar_id.map(key);
         out.supplies.push(supply);
     } else {
+        let (demand, firm) = match release {
+            Some(id) => (DemandRef::SalesOrderLineRelease(key(id)), line.release_firm),
+            None => (DemandRef::SalesOrderLine(key(line.line_id)), line.line_firm),
+        };
+        if firm && quantity > Decimal::ZERO {
+            out.firm_sales.insert(demand.clone());
+        }
         out.push_demand(DemandOccurrence {
             durable_key,
-            demand: match release {
-                Some(id) => DemandRef::SalesOrderLineRelease(key(id)),
-                None => DemandRef::SalesOrderLine(key(line.line_id)),
-            },
+            demand,
             node,
             need_date: date.unwrap_or(out.snapshot.snapshot_date),
             quantity,

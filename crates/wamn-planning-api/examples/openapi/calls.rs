@@ -1225,7 +1225,7 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     capacity["open_order_tolerance_days"] = json!({"type":["integer","null"],"minimum":0,"maximum":i32::MAX,"description":"Count open orders up to this many days late. Zero means on time. Null counts every order from the first day."});
     capacity["capacity_period_days"] = json!({"type":"integer","enum":[1,7]});
     capacity["combine_start"] = json!({"type":"string","enum":["first_need","fixed"]});
-    capacity["sales_date"] = json!({"type":"string","enum":["promised","requested"],"description":"Preferred sales line date. Omit to keep the current setting."});
+    capacity["sales_date"] = json!({"type":"string","enum":["promised","requested"],"description":"Preferred sales line date. Firm lines always use the promise. Omit to keep the current setting."});
     capacity["supply_links"] = json!({"type":"string","enum":["shared","fixed"]});
     let mut saved = capacity.clone();
     saved["capacity_buffer_days"] = json!({"type":"integer","minimum":0,"maximum":i32::MAX});

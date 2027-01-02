@@ -133,6 +133,7 @@ fn replay_preserves_the_missing_route_error() -> TestResult {
     let part = builder.item("part");
     builder.sale(&part, 1, 1);
     let input = Extracted {
+        firm_sales: Default::default(),
         snapshot: builder.build(),
         base_firming_seq: 0,
         combine_days: None,
@@ -166,6 +167,7 @@ fn replay_preserves_fulfilled_sales_and_residual_forecast() -> TestResult {
     snapshot.demands[0].fulfilled_qty = Decimal::new(125, 2);
     snapshot.demands[1].durable_key = "forecast:baseline/2026-01-06".into();
     let input = Extracted {
+        firm_sales: Default::default(),
         snapshot,
         base_firming_seq: 0,
         combine_days: None,
@@ -194,6 +196,7 @@ fn version_two_preserves_exact_quantities_and_dates_and_omits_warnings() -> Test
     let date = NaiveDate::from_ymd_opt(1996, 2, 29).ok_or("invalid fixture date")?;
     snapshot.demands[0].need_date = date;
     let input = Extracted {
+        firm_sales: Default::default(),
         snapshot,
         base_firming_seq: 17,
         combine_days: None,
@@ -226,6 +229,7 @@ fn rejects_json_numbers_for_decimal_quantities() -> TestResult {
     builder.buy(&part, 1);
     builder.sale(&part, Decimal::new(999_999_999_999_999_999, 6), 1);
     let input = Extracted {
+        firm_sales: Default::default(),
         snapshot: builder.build(),
         base_firming_seq: 0,
         combine_days: None,
@@ -286,6 +290,7 @@ fn reader_and_writer_failures_are_reported_as_io_errors() {
     }
     assert!(snapshot_file::read(BrokenReader).is_err_and(|e| e.is_snapshot_io()));
     let input = Extracted {
+        firm_sales: Default::default(),
         snapshot: SnapshotBuilder::default().build(),
         base_firming_seq: 0,
         combine_days: None,

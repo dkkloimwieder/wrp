@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use mrp_core::{
-    Calendar, DemandOccurrence, ExtKey, PlanningSnapshot, PoolNodeKey, SupplyOccurrence,
+    Calendar, DemandOccurrence, DemandRef, ExtKey, PlanningSnapshot, PoolNodeKey, SupplyOccurrence,
     SupplyType, schedule,
 };
 use rust_decimal::Decimal;
@@ -137,6 +137,8 @@ impl ExtractOptions {
 pub struct Extracted {
     /// Normalized inputs for the planning engine.
     pub snapshot: PlanningSnapshot,
+    /// Open firm sales for capable to promise. MRP gives them no priority.
+    pub firm_sales: BTreeSet<DemandRef>,
     /// Firming counter observed by this transaction.
     pub base_firming_seq: i64,
     /// Days of needs combined for made items, or None for the policy of each item.
@@ -178,6 +180,7 @@ struct Occurrences<'a> {
     supplies: Vec<SupplyOccurrence>,
     demands: Vec<DemandOccurrence>,
     future_demands: Vec<DemandOccurrence>,
+    firm_sales: BTreeSet<DemandRef>,
 }
 
 impl<'a> Occurrences<'a> {
@@ -199,6 +202,7 @@ impl<'a> Occurrences<'a> {
             supplies: Vec::new(),
             demands: Vec::new(),
             future_demands: Vec::new(),
+            firm_sales: BTreeSet::new(),
         })
     }
 
@@ -551,6 +555,7 @@ async fn read_inputs(
     if catalog_only {
         return Ok((
             Extracted {
+                firm_sales: BTreeSet::new(),
                 snapshot,
                 base_firming_seq,
                 combine_days,
@@ -612,6 +617,7 @@ async fn read_inputs(
         capacity::check(&replenishing, input, missing_orders, &mut warnings)?;
     }
     let mut data = Extracted {
+        firm_sales: BTreeSet::new(),
         snapshot,
         base_firming_seq,
         combine_days,
@@ -648,6 +654,7 @@ async fn read_inputs(
         future_demands,
         ..
     } = rows;
+    let mut firm_sales = rows.firm_sales;
     data.snapshot.supplies = supplies;
     data.snapshot.demands = demands;
     // Collect independently of reservation retention and forecast matching.
@@ -703,6 +710,15 @@ async fn read_inputs(
         &mut candidates,
     )
     .await?;
+    // CTP can only protect sales retained by the forecast window.
+    if !firm_sales.is_empty() {
+        data.firm_sales = data
+            .snapshot
+            .demands
+            .iter()
+            .filter_map(|row| firm_sales.take(&row.demand))
+            .collect();
+    }
     horizon::warnings(&data.snapshot, &estimates, &candidates, &mut data.warnings)?;
     Ok((data, capacity_limit_pct))
 }

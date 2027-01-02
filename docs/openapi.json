@@ -12630,6 +12630,13 @@
               "null"
             ]
           },
+          "firmed_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "fulfilled_quantity": {
             "description": "Use a decimal string to preserve precision.",
             "type": [
@@ -12711,6 +12718,13 @@
           }
         ],
         "properties": {
+          "firmed_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "issued_at": {
             "format": "date-time",
             "type": [
@@ -17455,6 +17469,13 @@
               "null"
             ]
           },
+          "firmed_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "fulfilled_quantity": {
             "description": "Decimal without trailing fractional zeros.",
             "type": "string"
@@ -17518,6 +17539,7 @@
           "customer_item_number",
           "demand_pool_id",
           "description",
+          "firmed_at",
           "fulfilled_quantity",
           "id",
           "item_id",
@@ -17536,6 +17558,13 @@
       "sales_order_line_release": {
         "additionalProperties": false,
         "properties": {
+          "firmed_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -17586,6 +17615,7 @@
           }
         },
         "required": [
+          "firmed_at",
           "id",
           "issued_at",
           "number",
@@ -33036,6 +33066,7 @@
           "uom.code"
         ],
         "sales_order_line_release": [
+          "sales_order_line.firmed_at",
           "sales_order_line.line_number",
           "sales_order_line.promised_at",
           "sales_order_line.requested_at",
@@ -36033,7 +36064,7 @@
                     "type": "boolean"
                   },
                   "sales_date": {
-                    "description": "Preferred sales line date. Omit to keep the current setting.",
+                    "description": "Preferred sales line date. Firm lines always use the promise. Omit to keep the current setting.",
                     "enum": [
                       "promised",
                       "requested"
@@ -36126,7 +36157,7 @@
                       "type": "boolean"
                     },
                     "sales_date": {
-                      "description": "Preferred sales line date. Omit to keep the current setting.",
+                      "description": "Preferred sales line date. Firm lines always use the promise. Omit to keep the current setting.",
                       "enum": [
                         "promised",
                         "requested"
@@ -40068,7 +40099,7 @@
                         "type": "string"
                       },
                       "sales": {
-                        "description": "Required columns: sales_order, line_number, customer, site_location, item, ordered_quantity, promised_at. Optional: uom, fulfilled_quantity, status. Each line is one order line and repeats the customer and the site of its order.",
+                        "description": "Required columns: sales_order, line_number, customer, site_location, item, ordered_quantity, promised_at. Optional: uom, fulfilled_quantity, requested_at, firmed_at, status. Each line is one order line and repeats the customer and the site of its order.",
                         "examples": [
                           "sales_order,line_number,customer,site_location,item,ordered_quantity,fulfilled_quantity,promised_at,status\nSO-1001,1,DEMO-C,DC,PUMP,12,4,2026-01-20,open\nSO-1002,1,DEMO-C,DC,PUMP,5,0,2026-02-03,open\nSO-0990,1,DEMO-C,DC,PUMP,8,3,2025-12-15,cancelled\n"
                         ],

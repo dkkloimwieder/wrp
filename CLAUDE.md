@@ -320,6 +320,11 @@ The repository separates planning, database access, and migrations.
   Apply `variable_consumption_pct` first on enabled lines, then `random_scrap_pct` to stored losses.
   Draw separately for each operation and line. Round once at the end.
 
+- `migrations/0048_firm_sales.sql` adds `firmed_at` to sales lines and releases.
+  A firm line always uses its promise. A release keeps its scheduled date.
+  Keep `Extracted::firm_sales` beside the snapshot for CTP. Give no priority to firm sales in MRP.
+  Lock planning control, orders, lines and releases in that order. Unfirm a line before editing its protected values.
+
 ### Scheduling milestone 3
 
 `wamn-sched run` publishes a finite schedule without changing work orders or their operations.

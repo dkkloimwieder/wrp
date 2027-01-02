@@ -205,7 +205,13 @@ pub(crate) async fn fingerprint(
             let filter = if matches!(*table, "sched_order" | "sched_operation_schedule" | "sched_resource_booking") {
                 " WHERE t.sched_run_id = (SELECT authoritative_run_id FROM sched_planning_control WHERE singleton_key AND to_regclass('pg_temp.work_order') IS NULL)"
             } else { "" };
-            format!("SELECT md5('{table}' || t::text) COLLATE \"C\" AS row FROM {table} t{filter}")
+            // Omit the last empty field for sales that predate firming.
+            let row = match *table {
+                "sales_order_line" | "sales_order_line_release" =>
+                    "CASE WHEN t.firmed_at IS NULL THEN left(t::text, -2) || ')' ELSE t::text END",
+                _ => "t::text",
+            };
+            format!("SELECT md5('{table}' || {row}) COLLATE \"C\" AS row FROM {table} t{filter}")
         });
         let rows = rows.collect::<Vec<_>>().join(" UNION ALL ");
         let query = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(

@@ -1,8 +1,9 @@
 //! Optional versioned JSON snapshots for replay with [mrp_core::plan].
 
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 
-use mrp_core::{PlanningResult, PlanningSnapshot};
+use mrp_core::{DemandRef, PlanningResult, PlanningSnapshot};
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Extracted, error};
@@ -21,6 +22,8 @@ struct Document<T> {
     // The policies in the snapshot already include this setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     combine_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    firm_sales: BTreeSet<DemandRef>,
     snapshot: T,
 }
 
@@ -36,6 +39,7 @@ pub fn write(mut writer: impl Write, extracted: &Extracted) -> Result<(), Error>
         format_version: FORMAT_VERSION,
         base_firming_seq: extracted.base_firming_seq,
         combine_days: extracted.combine_days,
+        firm_sales: extracted.firm_sales.clone(),
         snapshot: &extracted.snapshot,
     };
     serde_json::to_writer(&mut writer, &document).map_err(error::snapshot_json)?;
@@ -61,6 +65,7 @@ pub fn read(mut reader: impl Read) -> Result<Extracted, Error> {
     let document: Document<PlanningSnapshot> =
         serde_json::from_slice(&bytes).map_err(error::snapshot_json)?;
     Ok(Extracted {
+        firm_sales: document.firm_sales,
         base_firming_seq: document.base_firming_seq,
         combine_days: document.combine_days,
         snapshot: document.snapshot,

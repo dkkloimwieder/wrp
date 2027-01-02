@@ -293,7 +293,9 @@ pub(crate) async fn merge(
                 .into()
             },
             |c| {
-                if let Some(reason) = yield_reason {
+                if c == "firm_sale_unchanged" {
+                    info.message().to_owned()
+                } else if let Some(reason) = yield_reason {
                     format!("The yield {reason}.")
                 } else if let Some((_, reason)) = vendor_reason(c) {
                     reason.into()

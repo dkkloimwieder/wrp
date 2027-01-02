@@ -258,7 +258,7 @@ pub(crate) async fn fill(
 ) -> Result<(Summary, FromBom, Vec<RowFault>), Error> {
     let known = Known::read(db).await?;
     let times = rows::times(db, &source.document, &known).await?;
-    let mut done = rows::complete(source.id, &source.document, &known, &times);
+    let mut done = rows::complete(db, source.id, &source.document, &known, &times).await?;
     let document = std::mem::take(&mut done.document);
     let filled: Vec<_> = document.keys().cloned().collect();
     let id = |table: &str, row| done.id(table, row);

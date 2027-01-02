@@ -700,7 +700,8 @@ Sold item, ordered/fulfilled quantities, price, and delivery dates.
 | `uom_id` | uuid FK → unit_of_measure.id | Sole line UOM for quantity and price |
 | `unit_price?` | numeric | Price per one line UOM |
 | `requested_at?` | timestamptz | Customer-requested delivery time |
-| `promised_at?` | timestamptz | Seller-committed delivery. The system setting `sales_date` selects the promise or the request for planning. |
+| `promised_at?` | timestamptz | Seller-committed delivery. A firm line always uses this date. Otherwise `sales_date` selects the promise or the request. |
+| `firmed_at?` | timestamptz | Time of firming. Requires `promised_at`. |
 | `closed_at?` | timestamptz | Line closure |
 
 **Note:** UQ `(sales_order_id, line_number)`.
@@ -719,6 +720,7 @@ Dated scheduled quantity for one sales-order line.
 | `type_id` | integer FK → sales_order_line_release_type.id | Release classification; vocabulary deferred |
 | `status_id` | integer FK → sales_order_line_release_status.id | Release lifecycle |
 | `scheduled_at` | timestamptz | Scheduled delivery/fulfillment date/time |
+| `firmed_at?` | timestamptz | Time of firming at the scheduled date. |
 | `window_end_at?` | timestamptz | Optional end of delivery window |
 | `quantity` | numeric | Scheduled requirement quantity, using the parent SO line's `uom_id` |
 | `issued_at?` | timestamptz | Time this particular release was issued |

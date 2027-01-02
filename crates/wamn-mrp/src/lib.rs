@@ -10,6 +10,7 @@ pub mod ops;
 pub mod persist;
 pub mod progress;
 mod run;
+pub mod sales;
 pub mod snapshot_file;
 mod standard_cost;
 pub mod undo;

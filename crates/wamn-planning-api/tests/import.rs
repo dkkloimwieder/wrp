@@ -980,3 +980,42 @@ async fn a_bad_number_does_not_hide_a_failed_quantity_check(pool: PgPool) -> Res
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn firm_line_refuses_a_new_promise(pool: PgPool) -> Result<()> {
+    send(&pool, demo()?, 200).await?;
+    sqlx::query("UPDATE sales_order_line SET firmed_at=now() WHERE number='DEMO-SO1-1'")
+        .execute(&pool)
+        .await?;
+    let result = send(&pool,json!({"sales_order_line":[{"sales_order":"DEMO-SO1","line_number":1,"promised_at":"2026-01-09T00:00Z"}]}),422).await?;
+    let message = result["errors"][0]["message"].as_str().context("message")?;
+    assert!(
+        message.contains("DEMO-SO1") && message.contains("line 1"),
+        "{message}"
+    );
+    send(&pool, demo()?, 200).await?;
+    for change in [
+        json!({"item":"ROTOR"}),
+        json!({"ordered_quantity":3,"firmed_at":null}),
+        json!({"promised_at":null}),
+    ] {
+        let mut row = change;
+        row["number"] = json!("DEMO-SO1-1");
+        let error = send(&pool, json!({"sales_order_line":[row]}), 422).await?;
+        assert!(
+            error["errors"][0]["message"]
+                .as_str()
+                .context("message")?
+                .contains("DEMO-SO1, line 1")
+        );
+    }
+    send(
+        &pool,
+        json!({"sales_order_line":[{"number":"DEMO-SO1-1","status":"closed"}]}),
+        200,
+    )
+    .await?;
+    let unchanged:bool=sqlx::query_scalar("SELECT firmed_at IS NOT NULL AND promised_at='2026-01-08T00:00Z' AND ordered_quantity=2 FROM sales_order_line WHERE number='DEMO-SO1-1'").fetch_one(&pool).await?;
+    assert!(unchanged);
+    Ok(())
+}

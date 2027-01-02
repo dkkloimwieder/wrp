@@ -71,6 +71,59 @@ A gear takes 2 hours on the press and 2 bolts. One station has 8 hours each day 
 |u|Kit of one gear and one bolt, only gear in stock, sell one D0|D3|
 |v|Gear minimum 10, lead 2 days, no stock of either item, flexible sale 4 D1, sell 6 D20|D20, no extra gear order|
 
-## Later steps
+## Firm sales
 
-Add firmed_at to sales lines and releases. A firm line always uses promised_at regardless of sales_date. Then add the API, acceptance, demo data, simulation and net change planning.
+A user can firm or unfirm sales lines and releases together. Save all changes or none.
+Reject unknown or closed sales. A firm line needs a promised date.
+Store the time of firming in `firmed_at`. Clear it to unfirm.
+Use `sales_line_date` for each line. While firm, its date is always `promised_at`, even when `sales_date` is requested.
+A release keeps `scheduled_at` and can be firm only at that date.
+Return the firm sales beside the snapshot for CTP. Saved plans keep their dates.
+MRP gives firm sales no priority. Firming a sale leaves its jobs alone.
+
+To change the item, pool, unit, quantity or promised date of a firm line, unfirm it first.
+Refuse an import that changes any of these values and name the order and line numbers.
+Accept the same values and allow closing. A clear removes firm sales too.
+
+## Check and accept
+
+Check new lines with item, site, quantity and date, or existing open lines.
+For an existing line use the open quantity and requested date, falling back to the promised date.
+Refuse firm lines and explain why a line with releases cannot take a new date.
+Remove all existing lines in the request and their reservations before checking any line.
+Put them back one at a time in request order, each with its reservations.
+Use normal MRP settings with capacity always on. Keep the daily CTP search.
+Return the requested date, free units then and the offer or reason for each line.
+Report calculations, elapsed time and skipped firm sales for the request. A check writes nothing.
+
+Accept only existing lines. With a date, try just that date and return HTTP 409 if it fails.
+Otherwise take the first good date. Save `promised_at` and `firmed_at` together for every line or save nothing.
+Lock planning control and then the lines before saving. If the firming counter or a line has changed since extraction, return HTTP 409 without writing.
+Allow only one check or acceptance per database at a time. Return HTTP 409 to a second request.
+Keep no state after the response.
+
+## Interfaces and demo
+
+Document POST actions `/api/promise/check`, `/api/promise/accept`, `/api/promise/firm` and `/api/promise/unfirm` in OpenAPI.
+Show `firmed_at` on reads of lines and releases.
+Provide the same actions under `wamn-mrp promise`.
+The command `wamn-mrp promise open` takes open lines without a promise that are not firm.
+Read one snapshot, process orders by number and save each order separately.
+If any line lacks an offer, leave the order unchanged and list it.
+Demo sales should set only `requested_at` and leave `promised_at` null. The demo instructions then run `wamn-mrp promise open`.
+
+## Hand cases for stored promises
+
+Use the gear above with 2 hours and 2 bolts per gear, one press open 8 hours every day at 100 percent load, 100 bolts and no gears unless stated.
+
+|Case|Action|Result|
+|---|---|---|
+|A|Accept 4 gears for D0, then 4 more for D0|First firm D1, second firm D2, first stays D1|
+|B|Request D0, promise D2, firm with sales_date requested|MRP needs D2, then D0 after unfirming|
+|C|Check 4 for D0, then accept another 4 for D1|First offer D1, accepting it at D1 now returns 409 and writes nothing|
+|D|Run open for two orders of 4 each for D0|D1 and D2, both firm|
+|E|One order for 4 gears and an item without stock or a rated route|No offer for that item, nothing saved for the order|
+|F|Stock 10 gears, reserve 4 for a line of 4, firm sale of 6 D0|Check the reserved line for D0 gives D0|
+|G|Turn plan_capacity off, request 4 for D0|D1|
+|H|Import a different promised_at for a firm line|Refused|
+|I|Check a date|No row in any table changes|

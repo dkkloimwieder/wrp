@@ -1170,7 +1170,7 @@ fn upload() -> Value {
     let csv = with_note(
         nullable(object(
             json!({
-                "sales":file("Required columns: sales_order, line_number, customer, site_location, item, ordered_quantity, promised_at. Optional: uom, fulfilled_quantity, status. Each line is one order line and repeats the customer and the site of its order.", include_str!("../../../../examples/data-set/sales.csv")),
+                "sales":file("Required columns: sales_order, line_number, customer, site_location, item, ordered_quantity, promised_at. Optional: uom, fulfilled_quantity, requested_at, firmed_at, status. Each line is one order line and repeats the customer and the site of its order.", include_str!("../../../../examples/data-set/sales.csv")),
                 "forecasts":file("Required columns: item, site_location, bucket_date, quantity. Optional: uom, scenario.", include_str!("../../../../examples/data-set/forecasts.csv")),
                 "purchases":file("Required columns: purchase_order, line_number, vendor, site_location, item, ordered_quantity, promised_at. Optional: uom, received_quantity, requested_at, status. Each line is one order line and repeats the vendor and the site of its order.", include_str!("../../../../examples/data-set/purchases.csv")),
                 "stock":file("Required columns: item, site_location, quantity. Optional: uom, status. Several lines of one item and site add up.", include_str!("../../../../examples/data-set/stock.csv")),

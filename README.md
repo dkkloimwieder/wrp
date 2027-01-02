@@ -1224,7 +1224,7 @@ The holding cost is a percent of the stock value for one year. The default of 20
 A data set has orders and stock that exist only for simulations. It never changes the live tables, and MRP does not see it.
 Upload CSV files with the numbers of your items, sites, customers and vendors. The examples in [examples/data-set](examples/data-set/) fit the [small demo](examples/demo.json). Copy them and replace the rows:
 
-`sales.csv`, one line for each order line:
+`sales.csv` has one row per order line. Optional columns include `requested_at` and `firmed_at`.
 
 ```csv
 sales_order,line_number,customer,site_location,item,ordered_quantity,fulfilled_quantity,promised_at,status
@@ -1598,6 +1598,8 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0046](migrations/0046_sales_date.sql) adds the sales date choice to the system and each MRP run.
 * Migration 0047 stores routes with losses in `mrp_run_operation`. MRP saves each input line of a planned job once per run in `mrp_run_component`, including phantom lines and lines with 100 percent yield. Firming uses the saved operation and ratio. If any part lacks a saved row, run MRP again before firming. A firm order keeps `mrp_firm_operation` and its own `mrp_firm_planned_order_line` rows. Keep the operation order, both yields, the switch and the exact line ratio through conversion. Use these copies even after a BOM edit.
 
+* [0048](migrations/0048_firm_sales.sql) adds `firmed_at` to sales lines and releases.
+
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.
 The frozen fields on planned orders and firm planned orders must match the order type.
@@ -1686,7 +1688,9 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   Lot lines never receive `excess_within_horizon`, `cancel` or `decrease_qty`.
 - Orders. A scheduled release sets a date for part of an order line. Extraction reconciles all releases against the open line total and keeps any remainder on the line.
 - Sales dates. The system setting `sales_date` defaults to `promised`. Run `wamn-mrp set-sales-date requested` to use the customer request or `wamn-mrp set-sales-date promised` to use the promise. The API accepts the same values at `PUT /api/setting/capacity`. A full reset restores `promised`.
-  If one date is missing, use the other. With neither date, plan open demand for today and warn. Releases keep their scheduled dates. Purchases keep their own rule.
+  A firm line always uses its promise. Use `wamn_mrp::sales::firm` and `wamn_mrp::sales::unfirm` with line and release IDs. Each call changes all selected sales together and leaves jobs alone.
+  Unfirm a line before changing its item, pool, unit, ordered quantity or promise. Closing it is allowed.
+  For other lines, if one date is missing, use the other. With neither date, plan open demand for today and warn. Releases keep their scheduled dates. Purchases keep their own rule.
   MRP saves the choice and uses it for demand and forecast consumption. Fixed links use the need dates of the published plan. Shared scheduling uses the choice saved in that plan and reads current sales dates. An edit can change the date. An undated sale uses the day of the schedule snapshot. Each simulation saves one choice at start for all policies and measures lateness against those dates.
 - Receipt progress. Each receipt carries `received_qty` in base units. Count purchases once across lines and releases, built output for work orders and units already dispatched for transfers awaiting dispatch. Only a work order with built output or consumed input has `started = true`.
 - Reservations. A hard allocation reserves supply for specific demand. Even during inspection or a delivery delay, active and unexpired reservations take precedence.
@@ -2089,7 +2093,7 @@ The MRP document or an explicit user decision sets these rules.
 | No. | Default | Behavior | Affects |
 | ---: | --- | --- | --- |
 | 1 | Demand priority | Extraction assigns external demand priority zero. After hard reservations, the planner sorts by need date, ascending priority and stable identity. | allocation |
-| 2 | Date sources | Releases use `scheduled_at`, sales lines follow `sales_date` and fall back to the other date, purchase lines prefer `promised_at` over `requested_at`, and jobs prefer `planned_end_at` over `required_completion_at`. Transfers use `dispatch_at` and `delivery_at`. Work inputs use the operation start, then the job start. For undated demand, extraction uses Day 0 and reservation rollover uses the local posting date. | dates, coverage, allocation |
+| 2 | Date sources | Releases use `scheduled_at`, firm sales lines use `promised_at`, other sales lines follow `sales_date` and fall back to the other date, purchase lines prefer `promised_at` over `requested_at`, and jobs prefer `planned_end_at` over `required_completion_at`. Transfers use `dispatch_at` and `delivery_at`. Work inputs use the operation start, then the job start. For undated demand, extraction uses Day 0 and reservation rollover uses the local posting date. | dates, coverage, allocation |
 | 3 | Overdue supply | Each open receipt past its date counts on Day 0, with a `late_component` message. Only a receipt without a date counts as uncertain. Reservations remain, but free uncertain units neither prevent replacement nor increase inventory position. | dates, coverage, allocation, quantities |
 | 4 | Base units | Extraction converts quantities to the family base unit before aggregation. Allocations require compatible units and exact conversion, including both the transferred quantity and the remainder of a split reservation. | quantities, allocation |
 | 5 | Posting scope | `ops.rs` updates balances and reservations directly in one transaction per purchase receipt or build. At adoption, WAMN supplies the posting commands and inventory history. | quantities, allocation |
