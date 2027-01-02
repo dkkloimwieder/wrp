@@ -276,13 +276,21 @@ impl Job {
         mrp_core::qty::in_work(self.start_qty, self.scrapped())
     }
 
+    /// Order total and remaining claims including postings before the trial.
+    fn after_loss(&self) -> (Decimal, Decimal) {
+        let scrap = self.facts.steps.iter().map(|s| s.scrap).sum();
+        mrp_core::qty::after_loss(
+            self.facts.promised,
+            self.facts.started,
+            scrap,
+            self.facts.built,
+        )
+    }
+
     /// Order header after posting actual scrap, before forecasting later losses.
     #[cfg(feature = "test-util")]
     pub fn order_quantity(&self) -> Decimal {
-        let scrap = self.facts.steps.iter().map(|s| s.scrap).sum();
-        self.facts
-            .promised
-            .min(mrp_core::qty::in_work(self.facts.started, scrap))
+        self.after_loss().0
     }
 
     /// Current forecast of work at an operation.
@@ -1694,7 +1702,18 @@ impl World {
             );
         }
         for (supply, claims) in self.assignments.coming() {
-            let result = self.claimed(supply, claims);
+            // A plan assigns the forecast, including receipt rounding.
+            // Until the next plan, real units can still cover a larger claim.
+            let result = self.claimed(supply, claims).map(|(forecast, claimed)| {
+                let available = match supply {
+                    SupplyKey::Job(id) if claimed > forecast => self
+                        .jobs
+                        .get(&id)
+                        .map_or(forecast, |job| job.after_loss().1.max(forecast)),
+                    _ => forecast,
+                };
+                (available, claimed)
+            });
             // A finished job can have fewer good units than its needs expect.
             let short =
                 matches!(supply, SupplyKey::Job(_)) && self.processing.contains_key(&supply);

@@ -443,7 +443,7 @@ impl World {
 
     /// Posts an actual loss, including zero at completion.
     ///
-    /// The forecast can rise or fall. A smaller receipt cuts the last claims.
+    /// Only a real shortage cuts the last claims.
     /// With short production the orders behind these claims can shrink too.
     ///
     /// # Errors
@@ -832,14 +832,14 @@ impl World {
         for &(i, _) in &rows {
             job.lines[i].taken = false;
         }
-        if work.good < job.quantity {
+        let (total, claimable) = job.after_loss();
+        if total < job.facts.promised {
             let supply = SupplyKey::Job(id);
-            fallen.push_back((supply, work.good));
-        }
-        // A temporary forecast shortfall alone does not cut the order total.
-        if !job.loss_counted && job.units() < job.facts.promised - job.facts.built {
-            effects.reduced.push(SupplyKey::Job(id));
-            job.loss_counted = true;
+            fallen.push_back((supply, claimable));
+            if !job.loss_counted {
+                effects.reduced.push(supply);
+                job.loss_counted = true;
+            }
         }
         job.set_work(work);
         for (index, need) in rows {

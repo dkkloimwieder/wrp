@@ -2,6 +2,7 @@
 use super::*;
 use sim_core::{
     engine::{Loss, RandomEvents},
+    ids::SupplyKey,
     random::Trial,
     settings::{Events, ReleasedWorkDates},
 };
@@ -10,9 +11,13 @@ struct Capture {
     after: usize,
     now: SchedTime,
     states: BTreeMap<JobId, (SchedTime, World)>,
+    reduced: Vec<SupplyKey>,
     log: Receipts,
 }
 impl Observer for Capture {
+    fn reduced(&mut self, order: SupplyKey) {
+        self.reduced.push(order);
+    }
     fn advance(&mut self, now: SchedTime) -> Result<(), SimError> {
         self.now = now;
         Ok(())
@@ -48,6 +53,14 @@ fn factory_run(
     id: JobId,
     units: Decimal,
 ) -> TestResult<Capture> {
+    forced(data, after, id, &[(after, units)])
+}
+fn forced(
+    data: &sim_core::input::StartData,
+    after: usize,
+    id: JobId,
+    losses: &[(usize, Decimal)],
+) -> TestResult<Capture> {
     let case = &data.cases[0];
     let inputs = data.inputs(case)?;
     let factory = data.factory_of(case);
@@ -57,16 +70,18 @@ fn factory_run(
         PolicyPlanner::new(factory, &inputs, &case.horizons, Some(11), policy, &watch)?;
     let world = World::new(inputs.opening.clone())?;
     let job = &world.jobs()[&id];
-    let events =
-        RandomEvents::new(Trial { seed: 1, number: 1 }, &Events::default())?.with_losses(vec![
-            Loss {
+    let events = RandomEvents::new(Trial { seed: 1, number: 1 }, &Events::default())?.with_losses(
+        losses
+            .iter()
+            .map(|&(operation, units)| Loss {
                 item: factory.names.items[&job.node.item_id].clone(),
                 site: factory.names.sites[&job.node.site_location_id].clone(),
                 job: job.count,
-                operation: after,
+                operation,
                 units,
-            },
-        ]);
+            })
+            .collect(),
+    );
     let start = data.settings.start_date;
     let end = start + chrono::Duration::days(7);
     let trial = TrialPlan {
@@ -84,6 +99,7 @@ fn factory_run(
         after,
         now: SchedTime(0),
         states: BTreeMap::new(),
+        reduced: Vec::new(),
         log: Receipts::default(),
     };
     simulate(&factory.factory(), &trial, world, &mut planner, &mut log)?;
@@ -362,4 +378,252 @@ async fn whole_losses(pool: PgPool) -> TestResult {
 #[sqlx::test(migrations = "../../migrations")]
 async fn fractional_losses(pool: PgPool) -> TestResult {
     compare_losses(pool, false).await
+}
+
+async fn family(pool: &PgPool, done: bool) -> TestResult<(Factory, Uuid, Uuid)> {
+    let f = setup(pool, true).await?;
+    sqlx::query(
+        "UPDATE bom_operation SET operation_yield_pct=CASE WHEN id=$1 THEN 80 ELSE 100 END",
+    )
+    .bind(f.second_operation)
+    .execute(pool)
+    .await?;
+    sqlx::query("UPDATE bom_operation_line SET item_id=$1 WHERE item_id=$2")
+        .bind(f.pump)
+        .bind(f.slow)
+        .execute(pool)
+        .await?;
+    if done {
+        sqlx::query("INSERT INTO bom_operation (bom_revision_id,line_number,number,work_center_id,type_id,status_id,run_rate,setup_time)
+        SELECT bom_revision_id,1,'first',work_center_id,type_id,status_id,3600,0 FROM bom_operation WHERE id IN (SELECT bom_operation_id FROM bom_operation_line WHERE item_id=$1)").bind(f.pump).execute(pool).await?;
+    }
+    let sale = f.west.sales_order("parent").await?;
+    f.west.sales_line(sale, 1, f.valve, 8, 0, 10).await?;
+    let parent = converted(pool, planned(pool, f.valve, 1).await?[0], "parent").await?;
+    if done {
+        sqlx::query("UPDATE work_order_operation SET status_id=(SELECT id FROM work_order_operation_status WHERE code='closed') WHERE work_order_id=$1 AND line_number=1").bind(parent).execute(pool).await?;
+    }
+    let child = converted(pool, planned(pool, f.pump, 1).await?[0], "child").await?;
+    Ok((f, child, parent))
+}
+
+async fn family_start(pool: &PgPool) -> TestResult<sim_core::input::StartData> {
+    let mut settings = short();
+    settings.policies[0].allow_short_production = Some(true);
+    Ok(start_data(pool, &prepare(pool, settings).await?).await?)
+}
+
+fn pair(data: &sim_core::input::StartData, f: &Factory) -> TestResult<(JobId, JobId)> {
+    let world = World::new(data.inputs(&data.cases[0])?.opening.clone())?;
+    let find = |item: Uuid| {
+        world
+            .jobs()
+            .iter()
+            .find(|(_, job)| job.node.item_id.0 == item.to_string())
+            .map(|(&id, _)| id)
+            .ok_or("job")
+    };
+    Ok((find(f.pump)?, find(f.valve)?))
+}
+
+async fn check_family(
+    pool: PgPool,
+    done: bool,
+    press: i32,
+    bench: i32,
+    want: [i32; 5],
+) -> TestResult {
+    let (f, _, _) = family(&pool, done).await?;
+    let data = family_start(&pool).await?;
+    let (child, parent) = pair(&data, &f)?;
+    let run = forced(&data, 0, child, &[(0, press.into()), (1, bench.into())])?;
+    let world = &run.states[&child].1;
+    let job = &world.jobs()[&child];
+    assert_eq!(
+        (job.facts.promised, job.facts.started),
+        (8.into(), 10.into())
+    );
+    let above = &world.jobs()[&parent];
+    if done {
+        assert!(above.facts.steps[0].finished);
+    }
+    let claimed: Decimal = world
+        .assignments()
+        .claims(SupplyKey::Job(child))
+        .iter()
+        .map(|c| c.quantity)
+        .sum();
+    let (made, last) = &run.log.jobs[&parent];
+    let got = [
+        above.units(),
+        claimed,
+        run.log.jobs[&child].0,
+        *made,
+        last.scrapped(),
+    ];
+    if want[3] == 8 {
+        assert!(run.reduced.is_empty());
+    } else {
+        assert_eq!(run.reduced, [SupplyKey::Job(child), SupplyKey::Job(parent)]);
+    }
+    let forecast = Decimal::from(if press == 3 { 5 } else { 7 });
+    assert_eq!(job.quantity, forecast);
+    let (plan, _) = again(&data, run.states[&child].clone())?;
+    let supply: Decimal = plan
+        .supplies
+        .iter()
+        .filter(|s| s.id == child.key())
+        .map(|s| s.remaining_qty)
+        .sum();
+    assert_eq!(supply, forecast);
+    assert_eq!(got, want.map(Decimal::from));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn family_r(pool: PgPool) -> TestResult {
+    check_family(pool, false, 1, 1, [8, 8, 8, 8, 0]).await
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn family_s(pool: PgPool) -> TestResult {
+    check_family(pool, false, 1, 2, [8, 8, 7, 7, 0]).await
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn family_t(pool: PgPool) -> TestResult {
+    check_family(pool, false, 3, 0, [7, 7, 7, 7, 0]).await
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn family_r_started(pool: PgPool) -> TestResult {
+    check_family(pool, true, 1, 1, [8, 8, 8, 8, 0]).await
+}
+
+async fn compare_claims(pool: PgPool, whole: bool, sale_day: i32, trip_day: i32) -> TestResult {
+    use sim_core::ids::NeedKey;
+    use wamn_mrp::ops::{PostScrap, post_scrap};
+    let (f, child, parent) = family(&pool, false).await?;
+    sqlx::query("UPDATE unit_of_measure_type SET whole_units=$1")
+        .bind(whole)
+        .execute(&pool)
+        .await?;
+    let sale = f.west.sales_order("direct").await?;
+    let direct = f.west.sales_line(sale, 1, f.pump, 2, 0, sale_day).await?;
+    f.east.policy(f.pump, Policy::default()).await?;
+    f.east.transfer(f.pump, f.west.site.id, 1).await?;
+    let trip = f
+        .east
+        .transfer_order("send", f.west.site.id, trip_day, trip_day + 1)
+        .await?;
+    let send = f.east.transfer_line(trip, 1, f.pump, 2, 0, 0).await?;
+    let part:Uuid=sqlx::query_scalar("SELECT l.id FROM work_order_operation_line l JOIN work_order_operation o ON o.id=l.work_order_operation_id WHERE l.item_id=$1 AND o.work_order_id=$2").bind(f.pump).bind(parent).fetch_one(&pool).await?;
+    let press: Uuid = sqlx::query_scalar(
+        "SELECT id FROM work_order_operation WHERE work_order_id=$1 AND line_number=10",
+    )
+    .bind(child)
+    .fetch_one(&pool)
+    .await?;
+    // Start twenty and expect sixteen at the bench and twelve at delivery.
+    sqlx::query("UPDATE work_order SET quantity=12,start_qty=20 WHERE id=$1")
+        .bind(child)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE work_order_operation SET quantity=20,operation_yield_pct=CASE WHEN line_number=10 THEN 80 ELSE 75 END WHERE work_order_id=$1").bind(child).execute(&pool).await?;
+    resize_inputs(&pool, child, 20.into(), whole, None).await?;
+    let allocation = f.west.allocation("claims").await?;
+    for (i, need, n) in [
+        (1, Demand::WorkInput(part), 8),
+        (2, Demand::Sales(direct, None), 2),
+        (3, Demand::Transfer(send), 2),
+    ] {
+        f.west
+            .lock(allocation, i, f.pump, Supply::Work(child), need, n)
+            .await?;
+    }
+    let data = family_start(&pool).await?;
+    let (id, above) = pair(&data, &f)?;
+    let mut rng = StdRng::seed_from_u64(771 + u64::from(whole));
+    for i in 0..24 {
+        let delta = if whole {
+            Decimal::from(rng.random_range(1..=3))
+        } else {
+            Decimal::new(rng.random_range(1..3000), 3)
+        };
+        let loss = match i % 4 {
+            0 => Decimal::from(4) - delta,
+            1 => Decimal::from(4),
+            2 => Decimal::from(4) + delta,
+            _ => Decimal::from(8) + delta,
+        };
+        let run = factory_run(&data, 0, id, loss)?;
+        let world = &run.states[&id].1;
+        assert_eq!(world.jobs()[&id].operations[0].scrapped, loss);
+        let mut got = [Decimal::ZERO; 3];
+        for claim in world.assignments().claims(SupplyKey::Job(id)) {
+            let k = match claim.need {
+                NeedKey::JobLine(job, _) if job == above => 0,
+                NeedKey::Sale(..) => 1,
+                NeedKey::Transfer(..) => 2,
+                _ => return Err("unexpected claim".into()),
+            };
+            got[k] += claim.quantity;
+        }
+        sqlx::query("UPDATE work_order SET quantity=12,scrapped_quantity=0 WHERE id=$1")
+            .bind(child)
+            .execute(&pool)
+            .await?;
+        sqlx::query("UPDATE work_order_operation SET scrapped_quantity=0 WHERE id=$1")
+            .bind(press)
+            .execute(&pool)
+            .await?;
+        sqlx::query("UPDATE allocation_line SET quantity=CASE WHEN line_number=1 THEN 8 ELSE 2 END,status_id=(SELECT id FROM allocation_line_status WHERE code='active') WHERE allocation_id=$1").bind(allocation).execute(&pool).await?;
+        let posted = post_scrap(
+            &pool,
+            PostScrap {
+                work_order_id: child,
+                operation_id: press,
+                quantity: loss,
+                uom_id: f.west.uom,
+                scrapped_at: factory::mrp::snapshot_at(),
+                consumptions: vec![],
+            },
+        )
+        .await?;
+        let kept:Vec<Decimal>=sqlx::query_scalar("SELECT CASE WHEN s.code='active' THEN l.quantity ELSE 0 END FROM allocation_line l JOIN allocation_line_status s ON s.id=l.status_id WHERE l.allocation_id=$1 ORDER BY l.line_number").bind(allocation).fetch_all(&pool).await?;
+        assert_eq!(got.as_slice(), kept, "sample {i} loss {loss}");
+        assert_eq!(world.jobs()[&id].order_quantity(), posted.quantity);
+        // Each parent unit and transfer unit needs exactly one child.
+        assert_eq!(world.jobs()[&above].units(), kept[0]);
+        let sent: Decimal = world.ordered().values().map(|row| row.quantity).sum();
+        assert_eq!(sent, kept[2]);
+        assert_eq!(
+            world
+                .sales()
+                .iter()
+                .find(|s| s.order.line.0 == direct.to_string())
+                .ok_or("sale")?
+                .order
+                .quantity,
+            Decimal::TWO
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn whole_claims(pool: PgPool) -> TestResult {
+    compare_claims(pool, true, 2, 3).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn fractional_claims(pool: PgPool) -> TestResult {
+    compare_claims(pool, false, 2, 3).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn transfer_last_claims(pool: PgPool) -> TestResult {
+    compare_claims(pool, true, 2, 14).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn sale_last_claims(pool: PgPool) -> TestResult {
+    compare_claims(pool, false, 11, 3).await
 }

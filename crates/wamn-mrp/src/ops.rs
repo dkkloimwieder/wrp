@@ -972,15 +972,10 @@ pub async fn post_scrap(pool: &PgPool, request: PostScrap) -> Result<ScrapOutcom
     }
     let mut changes = BTreeMap::new();
     let mut freed = free_inputs(&mut tx, order.id, &inputs, units.closed, at, &mut changes).await?;
-    let output = if units.closed {
-        Decimal::ZERO
-    } else {
-        units
-            .quantity
-            .checked_sub(units.built_quantity)
-            .and_then(|n| n.max(Decimal::ZERO).checked_mul(order_rate))
-            .ok_or_else(error::quantity)?
-    };
+    let output = units
+        .claimable
+        .checked_mul(order_rate)
+        .ok_or_else(error::quantity)?;
     freed.extend(free_output(&mut tx, order.id, output, at, &mut changes).await?);
     if !changes.is_empty() {
         let (ids, kept): (Vec<_>, Vec<_>) = changes.into_iter().unzip();
@@ -1076,11 +1071,10 @@ async fn lock_stock(db: &mut PgConnection, stock: &[String]) -> Result<(), Error
 }
 
 /// Quantities of a work order after a loss, in the unit of the order.
-#[derive(FromRow)]
 struct UnitsLeft {
     quantity: Decimal,
     scrapped_quantity: Decimal,
-    built_quantity: Decimal,
+    claimable: Decimal,
     closed: bool,
 }
 
@@ -1101,7 +1095,9 @@ async fn lose_units(
     if lost > process {
         return Err(error::scrap_above_process(&order.number, lost, process));
     }
-    Ok(sqlx::query_as(
+    let scrapped_quantity = scrapped + lost;
+    let (total, claimable) = qty::after_loss(quantity, start, scrapped_quantity, built);
+    sqlx::query(
         "WITH posted AS (
              UPDATE work_order_operation SET scrapped_quantity = scrapped_quantity + $2 WHERE id = $4
          )
@@ -1109,15 +1105,21 @@ async fn lose_units(
              quantity = $5,
              status_id = CASE WHEN $3 THEN (SELECT id FROM work_order_status WHERE code = 'closed')
                               ELSE status_id END
-         WHERE id = $1 RETURNING quantity, scrapped_quantity, built_quantity, $3 AS closed",
+         WHERE id = $1",
     )
     .bind(order.id)
     .bind(lost)
     .bind(lost == process)
     .bind(operation)
-    .bind(quantity.min(remaining-lost))
-    .fetch_one(db)
-    .await?)
+    .bind(total)
+    .execute(db)
+    .await?;
+    Ok(UnitsLeft {
+        quantity: total,
+        scrapped_quantity,
+        claimable,
+        closed: lost == process,
+    })
 }
 
 // Free what the inputs of a work order do not need any more. Coming orders lose their

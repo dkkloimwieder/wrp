@@ -17,6 +17,18 @@ pub fn in_work(start: Decimal, posted: Decimal) -> Decimal {
     (start - posted).max(Decimal::ZERO)
 }
 
+/// Returns the order total and the units still available for claims.
+/// Only posted losses and receipts count here.
+pub fn after_loss(
+    ordered: Decimal,
+    started: Decimal,
+    lost: Decimal,
+    received: Decimal,
+) -> (Decimal, Decimal) {
+    let total = ordered.min(in_work(started, lost));
+    (total, in_work(total, received))
+}
+
 /// Input at an operation before any of its own loss.
 pub fn at_operation(start: Decimal, prefix: Decimal) -> Decimal {
     start * (prefix / Decimal::ONE_HUNDRED)
@@ -600,6 +612,25 @@ mod tests {
     const ONE: Decimal = Decimal::ONE;
     const ZERO: Decimal = Decimal::ZERO;
     const ONE_HUNDRED: Decimal = Decimal::ONE_HUNDRED;
+
+    #[test]
+    fn claims_exclude_receipts_after_capping_the_order() {
+        let ordered = Decimal::from(8);
+        let started = Decimal::TEN;
+        let built = Decimal::from(3);
+        assert_eq!(
+            after_loss(ordered, started, ONE, built),
+            (ordered, Decimal::from(5))
+        );
+        assert_eq!(
+            after_loss(ordered, started, Decimal::new(325, 2), built),
+            (Decimal::new(675, 2), Decimal::new(375, 2))
+        );
+        assert_eq!(
+            after_loss(ordered, started, Decimal::from(7), built),
+            (built, ZERO)
+        );
+    }
 
     #[test]
     fn component_rounds_half_up_at_six_places() -> Result<(), PlanError> {

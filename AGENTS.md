@@ -259,6 +259,7 @@ The repository separates planning, database access, and migrations.
   If you add a step, give it a rule in `normal_end`. An earlier input must never give a later end.
 - `crates/sim-core/src/world/short.rs` has the rules for lost units. Only a lost unit can make a real order smaller, never a late date.
   Read the units in work with `Job::units()`. Use `Job::step` for the forecast from `mrp_core::open_job`.
+  Use `mrp_core::qty::after_loss` for claims. A lower forecast alone never cuts a claim or a parent order.
   After a real loss, refresh the forecast even if the loss is zero. A later operation can need more parts.
   `FactoryData.whole_items` has the items with whole units and `FactoryData.made_items` the items that a site makes. A new calculation of a quantity must keep whole items whole. The `Log` of the sim-core tests checks it.
 - `crates/sim-core/src/fixture/plant.rs` describes small plants for the simulation and for a database, and `fixture/changes.rs` compares two MRP runs of a plant.
