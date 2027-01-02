@@ -73,7 +73,6 @@ fn column(ty: &str) -> Result<Value> {
         "numeric" => {
             json!({"type":"string","description":"Decimal without trailing fractional zeros."})
         }
-        // Only the results of a simulation have a JSON column.
         "jsonb" => array(reference("SimulationWorkCenterHours")),
         _ => bail!("Unknown read column type {ty}."),
     })
@@ -559,7 +558,7 @@ fn import_key(table: &catalog::Table, key: &catalog::Unique) -> Value {
 }
 
 const CONDITION: &str = "Number of the condition from 1. A condition is one entry of the world outside of the policies with one variant of each random event. Each policy runs in each condition. A run without a list of conditions and without several variants of an event has only number 1.";
-const YIELD: &str = "Good units per 100 units started, as a decimal string above 0 and at most 100. Up to six decimal places. Only a make source can differ from 100. Use 100 for phantom items.";
+const YIELD: &str = "Good units per 100 units started, as a decimal string above 0 and at most 100. Up to six decimal places. Use 100 for phantom items.";
 
 fn import_row(name: &str, tables: &BTreeMap<String, catalog::Table>, read: &Value) -> Value {
     let table = &tables[name];
@@ -597,7 +596,14 @@ fn import_row(name: &str, tables: &BTreeMap<String, catalog::Table>, read: &Valu
             schema["description"] = json!(
                 "Units that this operation lost, in the unit of the work order and not in the unit of the operation. Use a decimal string to preserve precision. A new row without this field gets 0. An existing row keeps its value."
             );
-        } else if (name, field) == ("item_source", "yield_pct") {
+        } else if field == "variable_consumption" {
+            schema["description"] =
+                json!("Allow variable consumption in the simulation. Defaults to false.");
+        } else if field == "component_yield_pct" {
+            schema["description"] = json!(
+                "Usable percentage of the component. Above 0 and at most 100 with up to six decimal places. Defaults to 100."
+            );
+        } else if field == "operation_yield_pct" {
             schema["description"] = json!(format!(
                 "{YIELD} Use a decimal string to preserve precision. A new row without this field gets 100. An existing row keeps its value."
             ));

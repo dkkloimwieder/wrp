@@ -32,7 +32,24 @@ pub(crate) fn check_run(order_key: &str, op: &SchedOperation) -> Result<(), Sche
     if op.remaining_qty < Decimal::ZERO {
         return Err(invalid_run(order_key, op, "remaining quantity is negative"));
     }
-    if let RunDuration::RatePerHour(rate) = op.run_duration {
+    if let RunDuration::ConvertedRate {
+        base_units,
+        conversion,
+        ..
+    } = op.run_duration
+        && (base_units <= Decimal::ZERO
+            || conversion <= Decimal::ZERO
+            || op.remaining_qty.is_zero())
+    {
+        return Err(invalid_run(
+            order_key,
+            op,
+            "converted work and unit rate must be positive",
+        ));
+    }
+    if let RunDuration::RatePerHour(rate) | RunDuration::ConvertedRate { rate, .. } =
+        op.run_duration
+    {
         if rate.normalize().scale() > 6 {
             return Err(invalid_run(
                 order_key,
@@ -65,10 +82,15 @@ pub fn run_s(
     efficiency_factor: Decimal,
 ) -> Result<u64, SchedError> {
     check_run(order_key, op)?;
-    let rate = match op.run_duration {
+    let (units, rate, conversion) = match op.run_duration {
         RunDuration::FixedSeconds(seconds) => return Ok(seconds),
         RunDuration::RatePerHour(_) if op.remaining_qty.is_zero() => return Ok(0),
-        RunDuration::RatePerHour(rate) => rate,
+        RunDuration::RatePerHour(rate) => (op.remaining_qty, rate, Decimal::ONE),
+        RunDuration::ConvertedRate {
+            rate,
+            conversion,
+            base_units,
+        } => (base_units, rate, conversion),
     };
 
     let overflow = || {
@@ -78,8 +100,10 @@ pub fn run_s(
             "run duration product exceeds Decimal precision",
         )
     };
-    let numerator = exact_product(op.remaining_qty, Decimal::from(3600)).ok_or_else(overflow)?;
-    let denominator = exact_product(rate, efficiency_factor).ok_or_else(overflow)?;
+    let numerator = exact_product(units, Decimal::from(3600)).ok_or_else(overflow)?;
+    let denominator = exact_product(rate, conversion)
+        .and_then(|r| exact_product(r, efficiency_factor))
+        .ok_or_else(overflow)?;
     ceil_ratio(numerator, denominator)
         .ok_or_else(|| invalid_run(order_key, op, "run seconds exceed u64"))
 }
@@ -224,6 +248,14 @@ mod tests {
         let mut op = operation("cut", 1, saw, run.clone());
         op.remaining_qty = qty;
         super::run_s("parts", &op, super::efficiency("saw", factor)?)
+    }
+
+    #[test]
+    fn m4_each_step_uses_its_own_input() -> Result<(), SchedError> {
+        let rate = RunDuration::RatePerHour(Decimal::TEN);
+        assert_eq!(run_s(Decimal::from(200), &rate, ONE)?, 72_000);
+        assert_eq!(run_s(Decimal::from(190), &rate, ONE)?, 68_400);
+        Ok(())
     }
 
     #[test]

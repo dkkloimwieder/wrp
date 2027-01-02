@@ -218,7 +218,7 @@ async fn phantom_component_production_is_indirect(pool: PgPool) -> Result {
     let bom = f.bom("kit", kit).await?;
     f.make(kit, bom, 0).await?;
     let part = f.item("part").await?;
-    f.component(bom, 10, part, 1, 0).await?;
+    f.component(bom, 10, part, 1, 100).await?;
     f.make(part, f.bom("part", part).await?, 1).await?;
     f.sales_line(f.sales_order("sale").await?, 1, kit, 1, 0, 3)
         .await?;

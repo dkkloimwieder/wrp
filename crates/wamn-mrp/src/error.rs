@@ -77,6 +77,8 @@ enum ErrorType {
     InvalidDuration(String, uuid::Uuid, &'static str),
     #[error("work center {0} has zero capacity for the entire week")]
     ZeroCapacity(String),
+    #[error("work order {0} has invalid progress ({1})")]
+    WorkOrderFault(String, String),
     #[error("invalid {0} {1} in the extraction options")]
     InvalidOption(&'static str, String),
     #[error("planning horizon is out of range")]
@@ -260,6 +262,10 @@ pub(crate) fn invalid_duration(operation: &str, center: uuid::Uuid, reason: &'st
     capture(ErrorType::InvalidDuration(operation.into(), center, reason))
 }
 
+pub(crate) fn work_order_fault(order: &str, reason: String) -> Error {
+    capture(ErrorType::WorkOrderFault(order.to_owned(), reason))
+}
+
 pub(crate) fn invalid_option(field: &'static str, value: impl fmt::Display) -> Error {
     capture(ErrorType::InvalidOption(field, value.to_string()))
 }
@@ -408,7 +414,10 @@ impl Error {
     }
     /// Returns whether a quantity was invalid or outside the supported precision.
     pub fn is_invalid_quantity(&self) -> bool {
-        matches!(self.error_type, ErrorType::Quantity(_))
+        matches!(
+            self.error_type,
+            ErrorType::Quantity(_) | ErrorType::WorkOrderFault(..)
+        )
     }
     /// Returns whether a posting had a fraction of a unit for an item with whole units.
     pub fn is_fraction(&self) -> bool {

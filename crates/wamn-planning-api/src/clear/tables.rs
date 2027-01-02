@@ -160,8 +160,12 @@ mod tests {
     #[test]
     fn a_clear_of_orders_deletes_the_rows_of_each_table() {
         let sql = include_str!("delete.sql");
-        // These two follow their firm order.
-        let children = ["mrp_firm_planned_order_line", "mrp_firm_planned_order_load"];
+        // These rows follow their firm order.
+        let children = [
+            "mrp_firm_operation",
+            "mrp_firm_planned_order_line",
+            "mrp_firm_planned_order_load",
+        ];
         for table in ORDERS.iter().chain(STOCK) {
             let deletes = sql.contains(&format!("DELETE FROM {table} "));
             assert_ne!(deletes, children.contains(table), "{table}");

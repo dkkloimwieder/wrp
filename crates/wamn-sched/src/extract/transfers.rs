@@ -57,12 +57,11 @@ async fn rows(
              SELECT 'firm_planned_transfer' AS transfer_type, id, item_id, src_site_location_id,
                     site_location_id AS dst_site_location_id, demand_pool_id, release_date, receipt_date,
                     quantity, origin_run_id, origin_planned_order_id,
-                    (SELECT p.split_index FROM mrp_planned_order p
-                     WHERE p.mrp_run_id = f.origin_run_id AND p.id = f.origin_planned_order_id) AS split_index
+                    f.origin_split_index AS split_index,f.origin_admission_seq AS admission_seq
              FROM mrp_firm_planned_order f WHERE status = 'firmed' AND order_type = 'transfer'
              UNION ALL
              SELECT 'planned_transfer', id, item_id, src_site_location_id, site_location_id, demand_pool_id,
-                    release_date, receipt_date, quantity, mrp_run_id, id, split_index
+                    release_date, receipt_date, quantity, mrp_run_id, id, split_index,(SELECT admission_seq FROM mrp_run WHERE id=$1)
              FROM mrp_planned_order p
              WHERE mrp_run_id = $1 AND order_type = 'transfer'
                AND NOT EXISTS (SELECT 1 FROM mrp_firm_planned_order c
@@ -77,9 +76,9 @@ async fn rows(
                          THEN a.receipt_date - a.release_date END AS transit_days,
                     a.quantity, NULL::text AS bad_unit,
                     row_number() OVER (
-                        ORDER BY a.split_index, origin.admission_seq, a.origin_run_id, a.origin_planned_order_id
+                        ORDER BY a.split_index, a.admission_seq, a.origin_run_id, a.origin_planned_order_id
                     ) AS rank
-             FROM advisory a LEFT JOIN mrp_run origin ON origin.id = a.origin_run_id
+             FROM advisory a
              UNION ALL
              SELECT 'transfer', l.id, l.item_id, h.src_site_location_id, h.dst_site_location_id,
                     l.demand_pool_id, l.number, d.dispatch_at, d.delivery_at,

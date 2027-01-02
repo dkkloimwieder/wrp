@@ -731,3 +731,47 @@ mod review {
         offer(c);
     }
 }
+
+fn gears_with_loss(bolts: i32) -> Case {
+    let mut c = gears(0, bolts, 100, &[], false, false);
+    for policy in &mut c.s.policies {
+        policy.whole_units = true;
+    }
+    for source in &mut c.s.sources {
+        source.whole_units = true;
+    }
+    let make = &mut c.s.sources[1];
+    make.operation_ids = vec![ExtKey("form".into())];
+    make.operation_yields = vec![80.into()];
+    c.s.boms[0].components[0].component_yield_pct = 80.into();
+    c
+}
+
+#[test]
+fn atp_open_and_planned_gears_with_loss() {
+    let mut c = gears_with_loss(30);
+    let mut b = SnapshotBuilder::default();
+    let bolt = b.item("bolt");
+    // The open job starts five and delivers four. Its input is already
+    // gross in the snapshot. Ten bolts divided by 0.8 rounds up to 13.
+    let job = b.work_order(&c.n, 4, 2, 4, Some(2));
+    b.work_order_input(&job, &bolt, 13, 2);
+    let extra = b.build();
+    c.s.supplies = extra.supplies;
+    c.s.supplies[0].start_qty = Some(5.into());
+    c.s.demands = extra.demands;
+    available(&c.s, &c.n, false, &[(0, 0), (4, 4)]);
+    // The sale needs a second identical lot. Only its 13 bolts are optional.
+    c.s.demands.extend(c.lines(8, 10, 1));
+    available(&c.s, &bolt, false, &[(0, 17)]);
+    available(&c.s, &bolt, true, &[(0, 4)]);
+    available(&c.s, &c.n, true, &[(0, 0)]);
+}
+
+#[test]
+fn ctp_four_gears_need_thirteen_bolts_and_ten_hours() {
+    // Five starts require ten hours on a press with eight hours per day.
+    // With twelve bolts the last bolt must arrive on day three first.
+    gears_with_loss(13).check(4, 0, &[Ok(2)], Some(0));
+    gears_with_loss(12).check(4, 0, &[Ok(5)], Some(0));
+}

@@ -437,3 +437,33 @@ async fn lost_units_leave_the_same_work_as_in_mrp(pool: PgPool) -> TestResult {
     assert_eq!(left().await?, (92.into(), expected));
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn exact_bench_seconds(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    f.work_order("WO", f.item("part").await?, 1, 0, 0, 2)
+        .await?;
+    SchedFixture { base: &f }
+        .group("group", Some(f.site.work_center))
+        .await?;
+    sqlx::raw_sql("UPDATE work_order_operation SET run_rate=1,operation_yield_pct=33.333333;
+ INSERT INTO work_order_operation(work_order_id,line_number,number,work_center_id,type_id,status_id,run_rate)
+ SELECT work_order_id,20,'bench',work_center_id,type_id,status_id,1 FROM work_order_operation").execute(&pool).await?;
+    let s = read(&f).await?;
+    assert_eq!(
+        sched_core::run_s("WO", &s.snapshot.orders[0].operations[1], Decimal::ONE)?,
+        1200
+    );
+    // A case has twelve units. The displayed balance of 0.027778 cases
+    // would take 101 seconds, but the unrounded work takes 100.
+    sqlx::query("UPDATE work_order_operation SET uom_id=$1 WHERE line_number=20")
+        .bind(f.case)
+        .execute(&pool)
+        .await?;
+    let s = read(&f).await?;
+    assert_eq!(
+        sched_core::run_s("WO", &s.snapshot.orders[0].operations[1], Decimal::ONE)?,
+        100
+    );
+    Ok(())
+}

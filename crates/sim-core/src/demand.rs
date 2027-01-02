@@ -90,7 +90,7 @@ enum Passes {
 #[derive(Debug, Clone)]
 struct PartNeed {
     position: usize,
-    /// Units for one started unit, with the allowance.
+    /// Units for one started unit, including component loss.
     quantity: Decimal,
     /// Whether the part keeps the pool of its parent.
     isolated: bool,
@@ -98,7 +98,7 @@ struct PartNeed {
 
 /// How the need of each item reaches its parts.
 ///
-/// The preferred source of each item passes its need on, with the stored yield and allowance.
+/// The preferred source of each item passes its need on, with the stored yields.
 /// A phantom gets no need, because its parts belong to its parent.
 #[derive(Debug, Clone, Default)]
 pub struct NeedPaths {
@@ -321,10 +321,10 @@ impl AverageDemand {
 /// The inputs have the changes of the condition and the stored item settings. The open
 /// sales with a need date in the simulated days count, warm-up included. A forecast does
 /// not count. The preferred source of each item passes its need on to the parts, with the
-/// stored yield and allowance.
+/// stored yields.
 ///
 /// The demand of an item is whole if its unit type has whole units. It is also whole if all
-/// its sales are whole, and each BOM uses whole units of it without the allowance.
+/// its sales are whole, and each BOM uses whole units of it before component loss.
 ///
 /// # Errors
 ///

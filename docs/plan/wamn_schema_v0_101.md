@@ -1075,6 +1075,7 @@ Planned operation within a BOM revision.
 | `line_number` | integer | Unique number within revision; ascending values define the strict operation prerequisite order |
 | `number` | text UQ | Parent `bom_revision` `number` + `line_number` (e.g. `BOM100-PLANT1-A-10`) |
 | `type_id` | integer FK → bom_operation_type.id | Operation classification |
+| `operation_yield_pct` | numeric NOT NULL DEFAULT 100 | Good share in percent, above 0 through 100 with up to six places |
 | `status_id` | integer FK → bom_operation_status.id | Planned operation status |
 | `optional` | boolean NOT NULL DEFAULT false | Whether this operation may be omitted or bypassed in a work order |
 | `work_center_id` | uuid FK → work_center.id | Required work center at the BOM revision's site |
@@ -1100,7 +1101,8 @@ Input, output, or resource requirement of a BOM operation.
 | `item_id?` | uuid FK → item.id | Input material or produced item |
 | `item_revision_id?` | uuid FK → item_revision.id | Optional item revision |
 | `quantity_per_unit?` | numeric | Standard input/output quantity per produced unit; interpreted for the selected item when planning a work order |
-| `scrap_allowance_rate` | numeric(7, 6) NOT NULL DEFAULT 0 | Expected scrap allowance markup (`>= 0`; $\text{gross} = \text{net} \times (1 + r)$) |
+| `component_yield_pct` | numeric NOT NULL DEFAULT 100 | Usable share in percent, above 0 through 100 with up to six places |
+| `variable_consumption` | boolean NOT NULL DEFAULT false | Allow variable use in the simulation |
 | `uom_id?` | uuid FK → unit_of_measure.id | Unit of requirement/output |
 | `inventory_type_id?` | integer FK → inventory_type.id | Stock/WIP classification when applicable |
 
@@ -1124,7 +1126,7 @@ Production order with primary product, quantity, and selected BOM.
 | `bom_id?` | uuid FK → bom.id | Selected reusable BOM, if planned from one |
 | `bom_revision_id?` | uuid FK → bom_revision.id | Selected site-specific BOM revision, if used |
 | `quantity` | numeric | Planned good units |
-| `start_qty` | numeric NOT NULL | Units started, at least `quantity`. The difference is the planned scrap. This quantity never changes. All operations process it, except for units that an earlier operation lost |
+| `start_qty` | numeric NOT NULL | Units started, at least `quantity`. The initial difference is planned loss. Starts stay fixed. Each operation works on the units left by earlier operations |
 | `scrapped_quantity` | numeric(18, 6) NOT NULL DEFAULT 0 | Units lost until now, in the unit of the order. The sum of the operations. `quantity <= start_qty - scrapped_quantity` |
 | `built_quantity` | numeric NOT NULL DEFAULT 0 | Cumulative posted `build.completed_quantity`, converted to the work-order UOM; excludes inactive output |
 | `uom_id` | uuid FK → unit_of_measure.id | Production quantity UOM; defaults from item stock UOM |
@@ -1147,6 +1149,7 @@ Planned operation directly owned by a work order.
 | `line_number` | integer | Unique number within work order; ascending values define the strict planned operation prerequisite order |
 | `number` | text UQ | Parent `work_order` `number` + `line_number` (e.g. `WO100-10`) |
 | `type_id` | integer FK → work_order_operation_type.id | Operation class |
+| `operation_yield_pct` | numeric NOT NULL DEFAULT 100 | Good share in percent, above 0 through 100 with up to six places |
 | `status_id` | integer FK → work_order_operation_status.id | Planned operation lifecycle |
 | `optional` | boolean NOT NULL DEFAULT false | Whether this planned operation can be bypassed; initialized from BOM when generated |
 | `work_center_id` | uuid FK → work_center.id | Planned work center |
@@ -1180,8 +1183,10 @@ Planned input, output, or resource requirement of a WO operation.
 | `demand_pool_id` | uuid FK → demand_pool.id | Ownership pool (defaults to `'common'`) |
 | `expected_quantity?` | numeric | Expected absolute quantity |
 | `consumed_quantity` | numeric NOT NULL DEFAULT 0 | Command-maintained cumulative issued/consumed quantity in line UOM |
-| `quantity_per_unit?` | numeric | Need of one started unit with the allowance, in the unit of the line. Conversion fills it if six decimal places are exact |
-| `scrap_allowance_rate` | numeric(7, 6) NOT NULL DEFAULT 0 | Expected scrap allowance markup (`>= 0`; $\text{gross} = \text{net} \times (1 + r)$) |
+| `quantity_per_unit?` | numeric | Need for one arriving unit before component loss |
+| `ratio_numerator?`, `ratio_denominator?` | numeric | Exact ratio saved at conversion |
+| `component_yield_pct` | numeric NOT NULL DEFAULT 100 | Usable share in percent, above 0 through 100 with up to six places |
+| `variable_consumption` | boolean NOT NULL DEFAULT false | Allow variable use in the simulation |
 | `uom_id?` | uuid FK → unit_of_measure.id | Unit |
 | `inventory_type_id?` | integer FK → inventory_type.id | Output/input stock/WIP class where applicable |
 | `bom_operation_line_id?` | uuid FK → bom_operation_line.id | Optional originating BOM requirement/output line; NULL for unplanned lines |

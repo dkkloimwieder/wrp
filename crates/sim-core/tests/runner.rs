@@ -153,7 +153,14 @@ fn row_31_the_differences_explain_the_cost_of_random_plants() {
         let (mut plant, _) = plant(seed);
         let makes = plant.catalog.sources.iter_mut();
         for source in makes.filter(|s| s.source_type == SourceType::Make) {
-            source.yield_pct = units(80);
+            let steps = source
+                .bom_revision_id
+                .as_ref()
+                .and_then(|id| plant.routes.operations.get(id))
+                .copied()
+                .unwrap_or(1);
+            source.operation_yields = vec![units(100); steps.saturating_sub(1)];
+            source.operation_yields.push(units(80));
         }
         let mut data = start(&plant, 2);
         let result = with_threads(&mut data, 4);
@@ -207,11 +214,11 @@ fn row_31_a_second_source_with_another_yield_and_two_levels() {
     for source in &mut plant.catalog.sources {
         if source.source_type == SourceType::Make {
             source.order_multiple = Some(Decimal::ONE);
-            source.yield_pct = units(95);
+            source.operation_yields = vec![units(95)];
             if source.item_id == b_item.item_id {
                 of_b += 1;
                 source.priority = of_b;
-                source.yield_pct = units(if of_b == 1 { 90 } else { 80 });
+                source.operation_yields = vec![units(if of_b == 1 { 90 } else { 80 })];
             }
         }
     }
@@ -635,15 +642,23 @@ fn short_production_changes_only_the_runs_with_lost_units() {
         settings
     };
     let calm = || EventVariants {
-        assembly_scrap_pct: Vec::new(),
-        part_use_pct: Vec::new(),
+        random_scrap_pct: Vec::new(),
+        variable_consumption_pct: Vec::new(),
         ..all_variants()
     };
     let (mut short_orders, mut waiting_orders) = (0, 0);
     for seed in 0..3 {
-        let (plant, _) = plant(seed);
+        let (mut plant, _) = plant(seed);
+        let events = common::random_plant::stress(&mut plant);
         for losses in [false, true] {
-            let settings = policies(if losses { all_variants() } else { calm() });
+            let settings = policies(if losses {
+                EventVariants {
+                    random_scrap_pct: events.random_scrap_pct.into_iter().collect(),
+                    ..all_variants()
+                }
+            } else {
+                calm()
+            });
             let basis = plant.costs(&settings);
             let mut data = plant.start(settings, basis);
             let result = with_threads(&mut data, 1);

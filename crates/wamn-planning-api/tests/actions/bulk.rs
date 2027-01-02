@@ -224,7 +224,8 @@ async fn conversion_reports_dates_and_fallbacks_only_on_creation(pool: PgPool) -
     )
     .execute(&pool)
     .await?;
-    sqlx::query("DELETE FROM bom_operation_line WHERE number='BOM-ROTOR-PLANT-A-10-1'")
+    sqlx::query("UPDATE mrp_firm_planned_order_line SET consuming_operation_id = NULL
+         WHERE bom_operation_line_id = (SELECT id FROM bom_operation_line WHERE number='BOM-ROTOR-PLANT-A-10-1')")
         .execute(&pool)
         .await?;
     let input = json!({"filters":{}});

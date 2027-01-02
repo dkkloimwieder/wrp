@@ -55,7 +55,7 @@ struct Operation {
     work_order_id: Uuid,
     line_number: i32,
     bom_operation_id: Option<Uuid>,
-    remaining: Decimal,
+
     skipped: bool,
     difference: Option<String>,
 }
@@ -63,16 +63,13 @@ struct Operation {
 #[derive(sqlx::FromRow)]
 struct Part {
     work_order_id: Uuid,
-    operation: i64,
+    operation_id: Uuid,
     item: String,
     item_id: Uuid,
     site_location_id: Uuid,
     demand_pool_id: Uuid,
     bom_operation_line_id: Option<Uuid>,
     need_date: NaiveDate,
-    open_qty: Decimal,
-    used_qty: Decimal,
-    total_qty: Decimal,
 }
 
 fn key(id: Uuid) -> ExtKey {
@@ -129,9 +126,64 @@ pub(crate) async fn read(
         };
         progress.insert(key(row.id), order);
     }
-    let operations: Vec<Operation> = sqlx::query_as(concat!(
-        "WITH steps AS (
-             SELECT o.work_order_id, o.line_number, o.bom_operation_id, os.open,
+    let firm = sqlx::query_as::<_, (Uuid, Uuid, Decimal)>(
+        "SELECT f.id,o.bom_operation_id,o.operation_yield_pct
+         FROM mrp_firm_planned_order f JOIN mrp_firm_operation o ON o.firm_planned_order_id=f.id
+         WHERE f.status='firmed' ORDER BY f.id,o.position",
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    for (id, op, pct) in firm {
+        let order = progress.entry(key(id)).or_default();
+        order.frozen.push(pct);
+        order.frozen_ids.push(key(op));
+    }
+    #[derive(sqlx::FromRow)]
+    struct Saved {
+        id: Uuid,
+        firm_planned_order_id: Uuid,
+        consuming_operation_id: Option<Uuid>,
+        item_id: Uuid,
+        site_location_id: Uuid,
+        demand_pool_id: Uuid,
+        need_date: NaiveDate,
+        quantity: Decimal,
+        numerator: Option<Decimal>,
+        denominator: Option<Decimal>,
+        variable_consumption: bool,
+        component_yield_pct: Decimal,
+    }
+    let saved=sqlx::query_as::<_,Saved>(
+        "SELECT l.*,trim_scale(l.ratio_numerator) AS numerator,trim_scale(l.ratio_denominator) AS denominator
+         FROM mrp_firm_planned_order f JOIN mrp_firm_planned_order_line l ON l.firm_planned_order_id=f.id
+         WHERE f.status='firmed' AND l.line_type='component' ORDER BY f.id,l.line_number"
+    ).fetch_all(&mut *db).await?;
+    for line in saved {
+        let order = progress.entry(key(line.firm_planned_order_id)).or_default();
+        order.firm_lines.push(sim_core::open_orders::FirmLine {
+            id: key(line.id),
+            operation: line.consuming_operation_id.map(key),
+            node: PoolNodeKey {
+                item_id: key(line.item_id),
+                site_location_id: key(line.site_location_id),
+                demand_pool_id: key(line.demand_pool_id),
+            },
+            date: line.need_date,
+            quantity: line.quantity,
+            factors: line
+                .numerator
+                .zip(line.denominator)
+                .map(|(numerator, denominator)| sim_core::engine::PartUse {
+                    numerator,
+                    denominator,
+                    variable: line.variable_consumption,
+                    yield_factor: line.component_yield_pct / Decimal::ONE_HUNDRED,
+                }),
+        });
+    }
+    let progress_rows = wamn_mrp::progress::Progress::read(db).await?;
+    let operations: Vec<Operation> = sqlx::query_as(
+        "SELECT o.work_order_id,o.line_number,o.bom_operation_id,
                     NOT os.open AND os.code <> 'closed' AS skipped,
                     -- An operation with neither value has the ones of the BOM. The scheduler
                     -- cuts and rounds them in this way.
@@ -141,89 +193,94 @@ pub(crate) async fn read(
                               AND ceil(coalesce(o.setup_time, 0)) <> ceil(coalesce(b.setup_time, 0))
                              THEN 'another setup time'
                          WHEN num_nonnulls(o.setup_time, o.run_rate) > 0
-                              AND trunc(o.run_rate, 6) IS DISTINCT FROM trunc(b.run_rate, 6)
+                              AND trunc(o.run_rate, 6) * ou.conversion_rate IS DISTINCT FROM trunc(b.run_rate, 6)
                              THEN 'another run rate'
                          WHEN EXISTS (SELECT FROM sched_work_order_operation_policy p
                                       WHERE p.work_order_operation_id = o.id)
                               OR EXISTS (SELECT FROM sched_work_order_operation_resource_req r
                                          WHERE r.work_order_operation_id = o.id)
-                             THEN 'other scheduling values' END AS difference,
-                    o.id AS work_operation_id, w.quantity, w.start_qty, w.built_quantity,
-                    w.uom_id AS order_unit, i.uom_type_id, o.quantity AS target,
-                    coalesce(o.uom_id, w.uom_id) AS unit,
-                    lost.scrapped_before, w.scrapped_quantity - lost.scrapped_before AS scrapped_from
+                             THEN 'other scheduling values' END AS difference
              FROM work_order w JOIN work_order_status ws ON ws.id = w.status_id
              JOIN item i ON i.id = w.item_id
              JOIN work_order_operation o ON o.work_order_id = w.id
              JOIN work_order_operation_status os ON os.id = o.status_id
+             JOIN unit_of_measure ou ON ou.id=coalesce(o.uom_id,w.uom_id)
              LEFT JOIN bom_operation b ON b.id = o.bom_operation_id
-             CROSS JOIN LATERAL (
-                 SELECT coalesce(sum(b.scrapped_quantity), 0) AS scrapped_before
-                 FROM work_order_operation b
-                 WHERE b.work_order_id = w.id AND b.line_number < o.line_number
-             ) lost
-             WHERE ws.open AND w.quantity > w.built_quantity
-         )",
-        include_str!("../../wamn-mrp/src/extract/operation_progress.sql"),
-        "SELECT s.work_order_id, s.line_number, s.bom_operation_id, s.skipped, s.difference,
-                CASE WHEN s.open THEN coalesce(p.remaining, 0) ELSE 0 END AS remaining
-         FROM steps s JOIN progress p USING (work_operation_id)
-         ORDER BY s.work_order_id, s.line_number"
-    ))
+             WHERE ws.open AND w.quantity>w.built_quantity
+             ORDER BY o.work_order_id,o.line_number",
+    )
     .fetch_all(&mut *db)
     .await?;
     for row in operations {
         if let Some(order) = progress.get_mut(&key(row.work_order_id)) {
+            let post = &progress_rows.jobs[&row.work_order_id].facts.steps[order.operations.len()];
             order.operations.push(OperationProgress {
+                operation_yield_pct: if post.finished {
+                    Decimal::ONE_HUNDRED
+                } else {
+                    post.yield_pct
+                },
+                posted_loss: if post.finished {
+                    Decimal::ZERO
+                } else {
+                    post.scrap
+                },
+                completed: post.completed,
+                finished: post.finished,
                 line_number: row.line_number,
                 bom_operation_id: row.bom_operation_id.map(key),
-                open_qty: row.remaining,
+
                 skipped: row.skipped,
                 difference: row.difference,
             });
         }
     }
-    let parts: Vec<Part> = sqlx::query_as(concat!(
-        include_str!("../../wamn-mrp/src/extract/open_inputs.sql"),
-        "SELECT o.work_order_id, o.place - 1 AS operation, i.number AS item, l.item_id,
-                w.site_location_id, l.demand_pool_id, l.bom_operation_line_id,
-                coalesce(n.need_date, $2::date) AS need_date, coalesce(n.quantity, 0) AS open_qty,
-                l.consumed_quantity * u.conversion_rate AS used_qty,
-                coalesce(l.expected_quantity * (1 + l.scrap_allowance_rate), l.consumed_quantity)
-                    * u.conversion_rate AS total_qty
-         FROM (SELECT o.id, o.work_order_id,
-                      row_number() OVER (PARTITION BY o.work_order_id ORDER BY o.line_number) AS place
-               FROM work_order_operation o) o
-         JOIN work_order w ON w.id = o.work_order_id
-         JOIN work_order_status ws ON ws.id = w.status_id
-         JOIN work_order_operation_line l ON l.work_order_operation_id = o.id
-         JOIN work_order_operation_line_type t ON t.id = l.type_id
-         JOIN item i ON i.id = l.item_id
-         JOIN unit_of_measure u ON u.id = coalesce(l.uom_id, i.stock_uom_id)
-         LEFT JOIN open_inputs n ON n.id = l.id
-         WHERE ws.open AND w.quantity > w.built_quantity AND t.code = 'input'
-         ORDER BY o.work_order_id, o.place, l.line_number"
-    ))
-    .bind(timezone)
-    .bind(start)
-    .fetch_all(&mut *db)
-    .await?;
-    for row in parts {
+    use sqlx::{FromRow as _, Row as _};
+    let positions: BTreeMap<_, _> = progress_rows
+        .jobs
+        .values()
+        .flat_map(|job| {
+            job.ids
+                .iter()
+                .enumerate()
+                .map(|(position, &id)| (id, position))
+        })
+        .collect();
+    for line in progress_rows.parts(db, timezone, start).await? {
+        if line.row.try_get::<Option<Uuid>, _>("item_id")?.is_none() {
+            continue;
+        }
+        let row = Part::from_row(&line.row)?;
         if let Some(order) = progress.get_mut(&key(row.work_order_id)) {
+            let index = positions[&row.operation_id];
+            let part = line.part.ok_or(sqlx::Error::RowNotFound)?;
+            let open = if line.row.try_get::<bool, _>("active")? {
+                line.quantity.unwrap_or_default()
+            } else {
+                Decimal::ZERO
+            };
             order.parts.push(PartProgress {
+                variable: line.row.try_get("variable_consumption")?,
+                stored: Some(part),
+                component_yield_pct: part.pct,
                 item: row.item,
                 node: PoolNodeKey {
                     item_id: key(row.item_id),
                     site_location_id: key(row.site_location_id),
                     demand_pool_id: key(row.demand_pool_id),
                 },
-                operation: usize::try_from(row.operation).unwrap_or(usize::MAX),
+                operation: index,
                 bom_operation_line_id: row.bom_operation_line_id.map(key),
                 need_date: row.need_date,
-                open_qty: row.open_qty,
-                used_qty: row.used_qty,
-                total_qty: row.total_qty,
+                open_qty: open,
+                used_qty: part.used,
+                total_qty: open + part.used,
             });
+        }
+    }
+    for (id, job) in progress_rows.jobs {
+        if let Some(order) = progress.get_mut(&key(id)) {
+            order.facts = Some(job.facts);
         }
     }
     Ok(OpenWork {

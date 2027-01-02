@@ -280,8 +280,8 @@ impl<'a> Shop<'a> {
             sqlx::query(
                 "INSERT INTO item_source (id, item_id, site_location_id, source_type, vendor_id, bom_id,
                      bom_revision_id, src_site_location_id, lead_time_days, max_order_qty,
-                     order_multiple, standard_lot_qty, yield_pct)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12)",
+                     order_multiple, standard_lot_qty)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11)",
             )
             .bind(key(Row::Source, n))
             .bind(item)
@@ -298,7 +298,6 @@ impl<'a> Shop<'a> {
             .bind(i32::try_from(good.lead_days)?)
             .bind(good.lot.map(units))
             .bind(good.lot.filter(|_| make).map(units))
-            .bind(units(good.yield_pct))
             .execute(self.pool)
             .await?;
         }
@@ -343,8 +342,8 @@ impl<'a> Shop<'a> {
         for (row, step) in steps.iter().enumerate() {
             sqlx::query(
                 "INSERT INTO bom_operation (id, bom_revision_id, line_number, number, work_center_id,
-                                            setup_time, run_rate, type_id, status_id)
-                 SELECT $1, $2, $3, $4, $5, 0, $6,
+                                            setup_time, run_rate, operation_yield_pct, type_id, status_id)
+                 SELECT $1, $2, $3, $4, $5, 0, $6, $7,
                         (SELECT id FROM bom_operation_type WHERE code = 'standard'), id
                  FROM bom_operation_status WHERE code = 'active'",
             )
@@ -354,13 +353,18 @@ impl<'a> Shop<'a> {
             .bind(self.plant.operation_number(n, row))
             .bind(key(Row::WorkCenter, step.station))
             .bind(step.rate)
+            .bind(if row + 1 == steps.len() {
+                units(good.last_step_pct)
+            } else {
+                Decimal::ONE_HUNDRED
+            })
             .execute(self.pool)
             .await?;
         }
         for (row, part) in parts.iter().enumerate() {
             sqlx::query(
                 "INSERT INTO bom_operation_line (id, bom_operation_id, line_number, number, item_id,
-                     quantity_per_unit, scrap_allowance_rate, uom_id, type_id, status_id, requirement_id)
+                     quantity_per_unit, component_yield_pct, uom_id, type_id, status_id, requirement_id)
                  SELECT $1, $2, $3, $4, $5, $6, $7, $8,
                         (SELECT id FROM bom_operation_line_type WHERE code = 'input'), id,
                         (SELECT id FROM operation_requirement WHERE code = 'material')
@@ -372,7 +376,7 @@ impl<'a> Shop<'a> {
             .bind(self.plant.line_number(n, row, part))
             .bind(key(Row::Item, self.plant.item(&part.item)))
             .bind(part.quantity)
-            .bind(part.allowance)
+            .bind(part.component_yield_pct)
             .bind(self.uom)
             .execute(self.pool)
             .await?;
@@ -755,18 +759,26 @@ impl<'a> Shop<'a> {
 
     /// Open needs of an order: line number of the operation, input line, item, site and units.
     async fn open_parts(&self, order: Uuid) -> TestResult<Vec<(i32, Uuid, Uuid, Uuid, Decimal)>> {
-        let rows = sqlx::query_as(
-            "SELECT o.line_number, l.id, l.item_id, w.site_location_id,
-                    open_part_need(l.expected_quantity, l.quantity_per_unit, l.scrap_allowance_rate,
-                                   l.consumed_quantity, 1, y.whole_units, w.start_qty,
-                                   (SELECT coalesce(sum(b.scrapped_quantity), 0) FROM work_order_operation b
-                                    WHERE b.work_order_id = w.id AND b.line_number < o.line_number))
-             FROM work_order w JOIN work_order_operation o ON o.work_order_id = w.id
-             JOIN work_order_operation_line l ON l.work_order_operation_id = o.id
-             JOIN item i ON i.id = l.item_id JOIN unit_of_measure_type y ON y.id = i.uom_type_id
-             WHERE w.id = $1 AND l.consumed_quantity = 0 ORDER BY o.line_number, l.line_number",
-        );
-        Ok(rows.bind(order).fetch_all(self.pool).await?)
+        use sqlx::Row as _;
+        let mut db = self.pool.acquire().await?;
+        let progress = wamn_mrp::progress::Progress::read_order(&mut db, order).await?;
+        let mut rows = Vec::new();
+        for line in progress
+            .parts(&mut db, "UTC", chrono::NaiveDate::default())
+            .await?
+        {
+            let r = line.row;
+            if r.try_get::<Decimal, _>("consumed_quantity")?.is_zero() {
+                rows.push((
+                    r.try_get("operation_number")?,
+                    r.try_get("id")?,
+                    r.try_get("item_id")?,
+                    r.try_get("site_location_id")?,
+                    line.quantity.ok_or("missing need")?,
+                ));
+            }
+        }
+        Ok(rows)
     }
 
     /// Posts lost units and compares the order and its open needs with the simulation.
@@ -1065,8 +1077,9 @@ impl Shop<'_> {
                     coalesce(f.item_source_id::text, '') AS source, w.quantity,
                     w.planned_start_at::date AS release_date, w.planned_end_at::date AS receipt_date,
                     w.required_completion_at AS due_at, 0 AS split_index,
-                    ARRAY(SELECT (c.number || '@' || l.number, sum(p.expected_quantity)::numeric)
+                    ARRAY(SELECT (c.number || '@' || l.number, sum(open_need(p.expected_quantity * 100 / p.component_yield_pct, y.whole_units))::numeric)
                           FROM work_order_operation_line p JOIN item c ON c.id = p.item_id
+                          JOIN unit_of_measure_type y ON y.id = c.uom_type_id
                           JOIN work_order_operation o ON o.id = p.work_order_operation_id
                           WHERE o.work_order_id = w.id GROUP BY c.number) AS parts,
                     '{}'::record[] AS hours

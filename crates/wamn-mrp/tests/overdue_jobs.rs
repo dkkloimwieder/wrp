@@ -31,7 +31,7 @@ async fn row_262_five_daily_runs_order_nothing_for_the_need_of_a_late_job(
     f.buy(motor, 2).await?;
     let pump = f.item("pump").await?;
     let bom = f.bom("pump", pump).await?;
-    f.component(bom, 1, motor, 1, 0).await?;
+    f.component(bom, 1, motor, 1, 100).await?;
     f.make(pump, bom, 2).await?;
     let sale = f.sales_order("sale").await?;
     f.sales_line(sale, 1, pump, 5, 0, 3).await?;

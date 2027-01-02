@@ -12,6 +12,7 @@ use chrono::{Days, NaiveDate};
 use rust_decimal::Decimal;
 
 pub(crate) struct Production<'a> {
+    pub source: &'a crate::ItemSource,
     pub input: &'a CapacityInput,
     pub route: &'a [CapacityOperation],
     pub snapshot: &'a PlanningSnapshot,
@@ -84,10 +85,14 @@ impl Production<'_> {
     fn steps(&self, start_qty: Decimal) -> Result<Vec<RemainingOperation>, PlanError> {
         self.route
             .iter()
-            .map(|op| {
+            .enumerate()
+            .map(|(i, op)| {
                 Ok(RemainingOperation {
                     work_center_id: op.work_center_id.clone(),
-                    remaining_s: op.required_s(start_qty)?,
+                    remaining_s: op.required_s(crate::qty::checked_mul(
+                        start_qty,
+                        self.source.input_pct(i) / Decimal::ONE_HUNDRED,
+                    )?)?,
                 })
             })
             .collect()

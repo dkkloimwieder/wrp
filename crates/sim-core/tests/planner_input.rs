@@ -108,11 +108,12 @@ fn an_open_job_past_its_date_keeps_it_with_the_time_that_it_needs() {
 #[test]
 fn a_job_that_did_not_start_does_not_get_a_second_lot() {
     let events = random(&Events {
-        part_use_pct: Some(times("1.5")),
+        variable_consumption_pct: Some(times("1.5")),
         ..Events::default()
     });
     for scope in [MaterialScope::Operation, MaterialScope::Order] {
-        let (plant, [a, p]) = one_job(10);
+        let (mut plant, [a, p]) = one_job(10);
+        plant.catalog.boms[0].components[0].variable_consumption = true;
         let run = plant.run(&Options {
             days: 9,
             scope,
@@ -274,7 +275,7 @@ fn only_a_job_or_an_ordered_transfer_of_a_random_plant_has_a_receipt_in_the_past
 }
 
 #[test]
-fn part_use_follows_the_units_and_phantoms_without_the_allowance() {
+fn part_use_follows_both_component_yields_below_a_phantom() {
     let mut b = PlantBuilder::new(60);
     let [a, kit, p] = ["A", "K", "P"].map(|name| b.item(name));
     b.station("M1", &a.site_location_id, ALL_DAY, &[]);
@@ -292,7 +293,8 @@ fn part_use_follows_the_units_and_phantoms_without_the_allowance() {
         policy.phantom = true;
     }
     for bom in &mut plant.catalog.boms {
-        bom.components[0].scrap_allowance_rate = decimal("0.1");
+        bom.components[0].variable_consumption = true;
+        bom.components[0].component_yield_pct = decimal("90.909091");
         // The parts are counted in packs of four.
         bom.components[0].comp_rate = units(4);
     }
@@ -304,10 +306,10 @@ fn part_use_follows_the_units_and_phantoms_without_the_allowance() {
         }
     }
     // 12 pieces are one dozen: 5 * 4 kits, which are 10 pairs with 2 * 4 parts each.
-    for (factor, used) in [(None, "96.8"), (Some("1"), "80"), (Some("1.25"), "100")] {
+    for (factor, used) in [(None, "96.8"), (Some("1"), "96.8"), (Some("1.25"), "121")] {
         let events = factor.map(|text| {
             random(&Events {
-                part_use_pct: Some(times(text)),
+                variable_consumption_pct: Some(times(text)),
                 ..Events::default()
             })
         });
@@ -1126,5 +1128,63 @@ fn booked_station_hours() {
     assert_eq!(
         booked(&run, 1),
         BTreeMap::from([(("press".into(), date(1)), 4 * HOUR)])
+    );
+}
+
+#[test]
+fn m4_running_press_keeps_the_bench_at_nineteen_hours() {
+    let mut b = PlantBuilder::new(60);
+    let a = b.item("A");
+    for name in ["M1", "M2"] {
+        b.station(name, &a.site_location_id, ALL_DAY, &[]);
+    }
+    b.make(
+        &a,
+        1,
+        vec![step(10, "M1", 0, 72000), step(20, "M2", 0, 68400)],
+        &[],
+    );
+    let mut plant = b.build(Opening {
+        sales: vec![sale("1", &a, 171, 2)],
+        ..Opening::default()
+    });
+    plant.catalog.sources[0].operation_yields = vec![units(95), units(90)];
+    with_capacity(&mut plant, &[("M1", 0, 10), ("M2", 0, 10)]);
+    let events = random(&Events {
+        run_time_pct: Some(times("3")),
+        ..Events::default()
+    });
+    let run = plant.run(&Options {
+        days: 4,
+        events: Some(&events),
+        ..Options::default()
+    });
+    let plan = run
+        .plans
+        .iter()
+        .find(|p| {
+            p.sched_input()
+                .orders
+                .iter()
+                .any(|o| o.operations.len() == 1)
+        })
+        .unwrap();
+    let order = plan
+        .sched_input()
+        .orders
+        .iter()
+        .find(|o| o.operations.len() == 1)
+        .unwrap();
+    assert_eq!(order.operations[0].remaining_qty, units(190));
+    let cap = plan.input.capacity.as_ref().unwrap();
+    assert!(
+        cap.existing_orders
+            .iter()
+            .flat_map(|o| &o.operations)
+            .any(|op| op.remaining_s == 68400)
+            || cap
+                .stored_operations
+                .iter()
+                .any(|op| op.days.values().sum::<i64>() == 68400)
     );
 }

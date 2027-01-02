@@ -72,7 +72,7 @@ pub struct Catalog {
     pub input: CostInput,
     pub site: ExtKey,
     changes: Vec<(ExtKey, Change)>,
-    allowances: Vec<(ExtKey, Decimal)>,
+    component_yields: Vec<(ExtKey, Decimal)>,
     pub stations: Vec<StationCalendar>,
     /// Last day of the cost interval, which starts on day 0.
     pub last_day: i32,
@@ -85,7 +85,7 @@ impl Catalog {
             input: CostInput::default(),
             site: key("site"),
             changes: Vec::new(),
-            allowances: Vec::new(),
+            component_yields: Vec::new(),
             stations: Vec::new(),
             last_day: 0,
         }
@@ -116,7 +116,7 @@ impl Catalog {
         });
     }
 
-    /// Adds a make source with a BOM of (part, units, allowance) and operations of
+    /// Adds a make source with a BOM of (part, units, pct) and operations of
     /// (work center, setup hours, units for each hour).
     pub fn made(
         &mut self,
@@ -128,9 +128,9 @@ impl Catalog {
         priority: u32,
     ) -> ExtKey {
         let revision = self.plan.bom(item);
-        for (part, quantity, allowance) in parts {
+        for (part, quantity, pct) in parts {
             let line = self.plan.component(&revision, part, d(quantity));
-            self.allowances.push((line, d(allowance)));
+            self.component_yields.push((line, d(pct)));
         }
         let rows = operations
             .iter()
@@ -153,7 +153,7 @@ impl Catalog {
             .standard_lots
             .insert(source.clone(), d(standard_lot));
         self.change(&source, move |s| {
-            s.yield_pct = d(yield_pct);
+            s.operation_yields = vec![d(yield_pct)];
             s.priority = priority;
         });
         source
@@ -177,10 +177,10 @@ impl Catalog {
             let source = snapshot.sources.iter_mut().find(|s| s.id == *id);
             change(source.unwrap());
         }
-        for (id, allowance) in &self.allowances {
+        for (id, pct) in &self.component_yields {
             let mut lines = snapshot.boms.iter_mut().flat_map(|bom| &mut bom.components);
             let line = lines.find(|line| line.bom_operation_line_id == *id);
-            line.unwrap().scrap_allowance_rate = *allowance;
+            line.unwrap().component_yield_pct = *pct;
         }
         let costs = standard_costs(&snapshot, &self.input).unwrap();
         (snapshot, costs, self.input, self.stations)

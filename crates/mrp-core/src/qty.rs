@@ -12,24 +12,159 @@ use crate::{PlanError, error};
 
 const REQUIREMENT_SCALE: u32 = 6;
 
+/// Units in work after actual losses.
+pub fn in_work(start: Decimal, posted: Decimal) -> Decimal {
+    (start - posted).max(Decimal::ZERO)
+}
+
+/// Returns the order total and the units still available for claims.
+/// Only posted losses and receipts count here.
+pub fn after_loss(
+    ordered: Decimal,
+    started: Decimal,
+    lost: Decimal,
+    received: Decimal,
+) -> (Decimal, Decimal) {
+    let total = ordered.min(in_work(started, lost));
+    (total, in_work(total, received))
+}
+
+/// Input at an operation before any of its own loss.
+pub fn at_operation(start: Decimal, prefix: Decimal) -> Decimal {
+    start * (prefix / Decimal::ONE_HUNDRED)
+}
+
+/// Units left after partial builds, in the unit of the order.
+///
+/// # Errors
+///
+/// Returns an error if the proportion is out of range.
+pub fn remaining_work(
+    input: Decimal,
+    remaining: Decimal,
+    good: Decimal,
+) -> Result<Decimal, PlanError> {
+    if input == good {
+        Ok(remaining)
+    } else if remaining == good {
+        Ok(input)
+    } else if remaining.is_zero() {
+        Ok(Decimal::ZERO)
+    } else {
+        ceil_ratio(remaining, input, good)
+    }
+}
+
+/// Input at a waiting step. Units already exclude posted losses.
+/// Restore them before applying the greater of planned and posted loss at each step.
+pub fn expected_units(
+    units: Decimal,
+    steps: impl Iterator<Item = (Decimal, Decimal)> + Clone,
+) -> Decimal {
+    let basis = units + steps.clone().map(|(_, loss)| loss).sum::<Decimal>();
+    operation_units(basis, steps.map(|(pct, lost)| (pct, lost, Decimal::ZERO)))
+        .last()
+        .unwrap_or(units)
+}
+
+/// Gross input at each operation followed by the final output.
+pub(crate) fn operation_units(
+    units: Decimal,
+    steps: impl Iterator<Item = (Decimal, Decimal, Decimal)>,
+) -> impl Iterator<Item = Decimal> {
+    let mut basis = units;
+    let mut pct = Decimal::ONE_HUNDRED;
+    let mut left = basis;
+    std::iter::once(units).chain(steps.map(move |(step, posted, completed)| {
+        pct = combined_yield(pct, step);
+        let expected = at_operation(basis, pct);
+        // Completed work includes posted scrap. Only unfinished units can
+        // contribute another loss. Restart the yield product at either bound.
+        let actual = in_work(left, posted);
+        let good = in_work(completed, posted).min(actual);
+        if expected < good || expected > actual {
+            basis = expected.clamp(good, actual);
+            pct = Decimal::ONE_HUNDRED;
+            left = basis;
+        } else {
+            left = expected;
+        }
+        left
+    }))
+}
+
+/// Round only at receipt, after conversion to base units.
+///
+/// # Errors
+///
+/// Returns an error if the ratio is invalid or the result is out of range.
+pub fn good_output(
+    units: Decimal,
+    numerator: Decimal,
+    denominator: Decimal,
+    whole: bool,
+) -> Result<Decimal, PlanError> {
+    let round = if whole { floor_ratio } else { ceil_ratio };
+    round(units, numerator, denominator)
+}
+
+/// Gross part need from the exact factors of a job line.
+///
+/// # Errors
+///
+/// Returns an error when precision cannot be preserved.
+pub fn part_need(
+    units: Decimal,
+    numerator: Decimal,
+    denominator: Decimal,
+    yield_factor: Decimal,
+    whole: bool,
+) -> Result<Decimal, PlanError> {
+    if units.is_zero() {
+        return Ok(Decimal::ZERO);
+    }
+    component_basis(
+        units.into(),
+        numerator,
+        Decimal::ONE,
+        checked_mul(denominator, yield_factor)?,
+        Decimal::ONE_HUNDRED,
+    )?
+    .required_or_smallest(whole)
+}
+
+/// Combine two percentages in route order.
+pub fn combined_yield(before: Decimal, step: Decimal) -> Decimal {
+    if !valid_yield(before) || !valid_yield(step) {
+        return Decimal::ZERO;
+    }
+    (before * step / Decimal::ONE_HUNDRED)
+        .round_dp_with_strategy(6, RoundingStrategy::MidpointAwayFromZero)
+}
+
+/// A yield is a positive percentage with at most six decimal places.
+pub fn valid_yield(value: Decimal) -> bool {
+    value > Decimal::ZERO && value <= Decimal::ONE_HUNDRED && value.scale() <= 6
+}
+
 /// Computes a component's gross base-unit requirement under MRP section 4.1.
 ///
 /// The parent quantity, line quantity and both conversion rates must be positive.
-/// Scrap is a nonnegative fractional allowance. The final requirement rounds
+/// Component yield is a percentage. The final requirement rounds
 /// half-up to six places. A positive requirement cannot vanish.
 pub fn component_requirement(
     parent_qty: Decimal,
     quantity_per_unit: Decimal,
     comp_rate: Decimal,
     parent_stock_rate: Decimal,
-    scrap_allowance_rate: Decimal,
+    component_yield_pct: Decimal,
 ) -> Result<Decimal, PlanError> {
     component_basis(
         parent_qty.into(),
         quantity_per_unit,
         comp_rate,
         parent_stock_rate,
-        scrap_allowance_rate,
+        component_yield_pct,
     )?
     .rounded()
 }
@@ -56,14 +191,14 @@ impl From<Decimal> for RequirementBasis {
 ///
 /// # Errors
 ///
-/// Rejects a scrap allowance below zero and any other value that is not positive.
+/// Rejects an invalid component yield and any other value that is not positive.
 /// Also fails if a product leaves the supported precision.
 pub fn component_basis(
     parent: RequirementBasis,
     quantity_per_unit: Decimal,
     comp_rate: Decimal,
     parent_stock_rate: Decimal,
-    scrap_allowance_rate: Decimal,
+    component_yield_pct: Decimal,
 ) -> Result<RequirementBasis, PlanError> {
     if parent_stock_rate.is_zero() {
         return Err(error::division_by_zero("parent_stock_rate"));
@@ -78,18 +213,20 @@ pub fn component_basis(
             return Err(error::invalid_quantity(field, value));
         }
     }
-    if scrap_allowance_rate < Decimal::ZERO {
+    if !valid_yield(component_yield_pct) {
         return Err(error::invalid_quantity(
-            "scrap_allowance_rate",
-            scrap_allowance_rate,
+            "component_yield_pct",
+            component_yield_pct,
         ));
     }
 
-    let allowance = checked_add(Decimal::ONE, scrap_allowance_rate)?;
     let (line_qty, line_inexact) = product_with_loss(parent.numerator, quantity_per_unit)?;
-    let (base_qty, base_inexact) = product_with_loss(line_qty, comp_rate)?;
-    let (numerator, scrap_inexact) = product_with_loss(base_qty, allowance)?;
-    let (denominator, stock_inexact) = product_with_loss(parent.denominator, parent_stock_rate)?;
+    let (numerator, base_inexact) = product_with_loss(line_qty, comp_rate)?;
+    let (stock, scrap_inexact) = product_with_loss(
+        parent_stock_rate,
+        component_yield_pct / Decimal::ONE_HUNDRED,
+    )?;
+    let (denominator, stock_inexact) = product_with_loss(parent.denominator, stock)?;
     let inexact = line_inexact || base_inexact || scrap_inexact || stock_inexact;
     let inexact_levels = parent
         .inexact_levels
@@ -103,6 +240,16 @@ pub fn component_basis(
 }
 
 impl RequirementBasis {
+    /// Scale by the share reaching this operation.
+    pub fn at_step(mut self, pct: Decimal) -> Result<Self, PlanError> {
+        if pct != Decimal::ONE_HUNDRED {
+            let (value, lost) = product_with_loss(self.numerator, pct / Decimal::ONE_HUNDRED)?;
+            self.numerator = value;
+            self.inexact_levels += u32::from(lost);
+        }
+        Ok(self)
+    }
+
     /// Divide the products without the rounding of a requirement.
     ///
     /// # Errors
@@ -467,6 +614,25 @@ mod tests {
     const ONE_HUNDRED: Decimal = Decimal::ONE_HUNDRED;
 
     #[test]
+    fn claims_exclude_receipts_after_capping_the_order() {
+        let ordered = Decimal::from(8);
+        let started = Decimal::TEN;
+        let built = Decimal::from(3);
+        assert_eq!(
+            after_loss(ordered, started, ONE, built),
+            (ordered, Decimal::from(5))
+        );
+        assert_eq!(
+            after_loss(ordered, started, Decimal::new(325, 2), built),
+            (Decimal::new(675, 2), Decimal::new(375, 2))
+        );
+        assert_eq!(
+            after_loss(ordered, started, Decimal::from(7), built),
+            (built, ZERO)
+        );
+    }
+
+    #[test]
     fn component_rounds_half_up_at_six_places() -> Result<(), PlanError> {
         for (input, expected) in [
             (12_345_664, 1_234_566),
@@ -474,7 +640,8 @@ mod tests {
             (12_345_666, 1_234_567),
             (5, 1),
         ] {
-            let qty = component_requirement(ONE, Decimal::new(input, 7), ONE, ONE, ZERO)?;
+            let qty =
+                component_requirement(ONE, Decimal::new(input, 7), ONE, ONE, Decimal::ONE_HUNDRED)?;
             assert_eq!(qty, Decimal::new(expected, 6));
         }
         Ok(())
@@ -487,7 +654,7 @@ mod tests {
             Decimal::new(333_333, 6),
             Decimal::new(22_046_226, 12),
             ONE,
-            Decimal::new(12_345, 6),
+            Decimal::new(98_780_554, 6),
         )?;
         assert_eq!(qty, Decimal::new(9_185, 6));
         Ok(())
@@ -501,7 +668,8 @@ mod tests {
         // The exact numerator is 0.0000005 - 2e-30, but Decimal stores 0.0000005.
         // The second divisor puts the stored quotient just off the midpoint.
         for stock in [ONE, Decimal::new(1_000_000_000_000_000_001, 18)] {
-            let err = component_requirement(parent, per_unit, rate, stock, ZERO).unwrap_err();
+            let err = component_requirement(parent, per_unit, rate, stock, Decimal::ONE_HUNDRED)
+                .unwrap_err();
             assert!(err.is_arithmetic_overflow());
         }
     }
@@ -514,7 +682,7 @@ mod tests {
             Decimal::new(499_999_999_999, 12),
             Decimal::new(1_000_000_000_002, 12),
             Decimal::new(4, 1),
-            ZERO,
+            Decimal::ONE_HUNDRED,
         )?;
         assert_eq!(qty, Decimal::new(1, 6));
         Ok(())
@@ -527,12 +695,12 @@ mod tests {
             Decimal::new(499_999_999_999, 12),
             Decimal::new(1_000_000_000_002, 12),
             Decimal::new(4, 1),
-            ZERO,
+            Decimal::ONE_HUNDRED,
         )?;
         assert_eq!(inner.rounded()?, Decimal::new(1, 6));
         // Doubling the inner quantity puts the stored result at 0.0000025,
         // but the exact result is smaller by 1e-29.
-        let leaf = component_basis(inner, Decimal::from(2), ONE, ONE, ZERO)?;
+        let leaf = component_basis(inner, Decimal::from(2), ONE, ONE, Decimal::ONE_HUNDRED)?;
         assert!(leaf.rounded().unwrap_err().is_arithmetic_overflow());
         Ok(())
     }
@@ -544,8 +712,13 @@ mod tests {
             ("1", 2),
             ("0.9999999999999999999999999999", 2),
         ] {
-            let qty =
-                component_requirement(ONE, Decimal::new(15, 7), ONE, rate.parse().unwrap(), ZERO)?;
+            let qty = component_requirement(
+                ONE,
+                Decimal::new(15, 7),
+                ONE,
+                rate.parse().unwrap(),
+                Decimal::ONE_HUNDRED,
+            )?;
             assert_eq!(qty, Decimal::new(expected, 6), "parent stock rate {rate}");
         }
         Ok(())
@@ -559,10 +732,11 @@ mod tests {
         let above = "0.0000000001000000000000000001".parse().unwrap();
         let below = "0.0000000000900000000000000001".parse().unwrap();
         assert_eq!(
-            component_requirement(above, per_unit, ONE, rate, ZERO)?,
+            component_requirement(above, per_unit, ONE, rate, Decimal::ONE_HUNDRED)?,
             per_unit
         );
-        let err = component_requirement(below, per_unit, ONE, rate, ZERO).unwrap_err();
+        let err =
+            component_requirement(below, per_unit, ONE, rate, Decimal::ONE_HUNDRED).unwrap_err();
         assert!(err.is_arithmetic_overflow());
         Ok(())
     }
@@ -574,25 +748,26 @@ mod tests {
             Decimal::new(125, 2),
             6.into(),
             4.into(),
-            Decimal::new(5, 2),
+            Decimal::new(95_238_095, 6),
         )?;
         assert_eq!(gross, Decimal::new(23_625, 3));
 
-        // The net 0.0000004 would vanish if rounded before the 25% allowance.
-        let tiny =
-            component_requirement(ONE, Decimal::new(4, 6), ONE, 10.into(), Decimal::new(25, 2))?;
+        // The net 0.0000004 would vanish if rounded before division by 0.8.
+        let tiny = component_requirement(ONE, Decimal::new(4, 6), ONE, 10.into(), 80.into())?;
         assert_eq!(tiny, Decimal::new(1, 6));
         Ok(())
     }
 
     #[test]
     fn positive_requirement_cannot_round_to_zero() {
-        let err = component_requirement(ONE, Decimal::new(49, 8), ONE, ONE, ZERO).unwrap_err();
+        let err = component_requirement(ONE, Decimal::new(49, 8), ONE, ONE, Decimal::ONE_HUNDRED)
+            .unwrap_err();
         assert!(err.is_requirement_rounded_to_zero());
 
         // Dividing by ten exhausts Decimal's scale just below the midpoint.
         let below = "0.0000049999999999999999999999".parse().unwrap();
-        let err = component_requirement(ONE, below, ONE, Decimal::TEN, ZERO).unwrap_err();
+        let err =
+            component_requirement(ONE, below, ONE, Decimal::TEN, Decimal::ONE_HUNDRED).unwrap_err();
         assert!(err.is_requirement_rounded_to_zero());
     }
 
@@ -600,12 +775,19 @@ mod tests {
     fn component_reports_overflow_even_if_dividing_first_would_fit() {
         let err = component_requirement(Decimal::MAX, ONE, ONE, 2.into(), ONE).unwrap_err();
         assert!(err.is_arithmetic_overflow());
-        let err =
-            component_requirement(Decimal::MAX, ONE, ONE, Decimal::new(1, 1), ZERO).unwrap_err();
+        let err = component_requirement(
+            Decimal::MAX,
+            ONE,
+            ONE,
+            Decimal::new(1, 1),
+            Decimal::ONE_HUNDRED,
+        )
+        .unwrap_err();
         assert!(err.is_arithmetic_overflow());
 
         // The half unit in MAX / 2 cannot be represented at this magnitude.
-        let err = component_requirement(Decimal::MAX, ONE, ONE, 2.into(), ZERO).unwrap_err();
+        let err = component_requirement(Decimal::MAX, ONE, ONE, 2.into(), Decimal::ONE_HUNDRED)
+            .unwrap_err();
         assert!(err.is_arithmetic_overflow());
     }
 
@@ -626,11 +808,22 @@ mod tests {
 
         let smallest = Decimal::new(1, 28);
         // Rounding the first product from 1.1e-28 to 1e-28 would yield 1 instead of 1.1.
-        let err =
-            component_requirement(smallest, Decimal::new(11, 1), ONE, smallest, ZERO).unwrap_err();
+        let err = component_requirement(
+            smallest,
+            Decimal::new(11, 1),
+            ONE,
+            smallest,
+            Decimal::ONE_HUNDRED,
+        )
+        .unwrap_err();
         assert!(err.is_arithmetic_overflow());
-        let exact =
-            component_requirement(Decimal::new(2, 28), Decimal::new(5, 1), ONE, smallest, ZERO)?;
+        let exact = component_requirement(
+            Decimal::new(2, 28),
+            Decimal::new(5, 1),
+            ONE,
+            smallest,
+            Decimal::ONE_HUNDRED,
+        )?;
         assert_eq!(exact, ONE);
         Ok(())
     }
@@ -638,7 +831,7 @@ mod tests {
     #[test]
     fn component_rejects_invalid_inputs() {
         assert!(
-            component_requirement(ONE, ONE, ONE, ZERO, ZERO)
+            component_requirement(ONE, ONE, ONE, ZERO, Decimal::ONE_HUNDRED)
                 .unwrap_err()
                 .is_division_by_zero()
         );
@@ -736,7 +929,7 @@ mod tests {
             numerator,
             ONE,
             denominator.parse().unwrap(),
-            ZERO,
+            Decimal::ONE_HUNDRED,
         )?
         .required(true)
     }
@@ -767,7 +960,13 @@ mod tests {
         let huge = whole_need("79228162514264337593543950335", "0.5").unwrap_err();
         assert!(huge.is_arithmetic_overflow());
         // Other items keep the rounding to six places.
-        let basis = component_basis(ONE.into(), Decimal::new(408, 2), ONE, ONE, ZERO)?;
+        let basis = component_basis(
+            ONE.into(),
+            Decimal::new(408, 2),
+            ONE,
+            ONE,
+            Decimal::ONE_HUNDRED,
+        )?;
         assert_eq!(basis.required(false)?, Decimal::new(408, 2));
         Ok(())
     }
@@ -777,13 +976,13 @@ mod tests {
         // The exact product is 1 - 1e-30, but Decimal stores 1.
         let per_unit = Decimal::new(999_999_999_999_999, 15);
         let rate = Decimal::new(1_000_000_000_000_001, 15);
-        let near = component_basis(ONE.into(), per_unit, rate, ONE, ZERO)?;
+        let near = component_basis(ONE.into(), per_unit, rate, ONE, Decimal::ONE_HUNDRED)?;
         assert!(near.required(true).unwrap_err().is_arithmetic_overflow());
         // Far from a whole number the lost digits do not matter.
-        let far = component_basis(near, Decimal::new(15, 1), ONE, ONE, ZERO)?;
+        let far = component_basis(near, Decimal::new(15, 1), ONE, ONE, Decimal::ONE_HUNDRED)?;
         assert_eq!(far.required(true)?, Decimal::TWO);
         // Nothing lies below a small need, so it is one unit.
-        let small = component_basis(near, Decimal::new(1, 9), ONE, ONE, ZERO)?;
+        let small = component_basis(near, Decimal::new(1, 9), ONE, ONE, Decimal::ONE_HUNDRED)?;
         assert_eq!(small.required(true)?, ONE);
         Ok(())
     }

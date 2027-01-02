@@ -45,8 +45,8 @@ fn both_example_files_are_valid_and_say_that_their_numbers_are_invented() {
         json!({
             "setup_time_pct": range("-20", "50"),
             "run_time_pct": range("-10", "25"),
-            "part_use_pct": range("0", "4"),
-            "assembly_scrap_pct": range("0", "2"),
+            "variable_consumption_pct": range("0", "4"),
+            "random_scrap_pct": range("-50", "50"),
             "late_purchases": late("20", "15"),
             "late_transfers": late("10", "5"),
             "station_stops": [{
@@ -56,10 +56,7 @@ fn both_example_files_are_valid_and_say_that_their_numbers_are_invented() {
             "vendor_performance": [], "vendor_outages": []
         })
     );
-    // The planned loss is the mean of the scrap and of the part use.
     let planned = json!({
-        "planned_yield_pct": {"set": "99"},
-        "scrap_allowance_pct": {"set": "2"},
         "order_early_days": {"purchased": {"set": 5}}
     });
     let [base, combined, plain] = &random.run.policies[..] else {
@@ -69,18 +66,23 @@ fn both_example_files_are_valid_and_say_that_their_numbers_are_invented() {
         let items = serde_json::to_value(&policy.item_settings).unwrap();
         assert_eq!(items, planned, "{}", policy.name);
     }
-    // The third policy shows the effect of the three values, so nothing else differs.
+    assert_eq!(
+        serde_json::to_value(&plain.item_settings).unwrap(),
+        json!({
+            "operation_yield_pct": {"set": "100"},
+            "component_yield_pct": {"set": "100"}
+        })
+    );
     let without_items = |policy: &Policy| Policy {
         item_settings: ItemSettings::default(),
         ..policy.clone()
     };
     let renamed = Policy {
         name: plain.name.clone(),
-        ..without_items(base)
+        item_settings: plain.item_settings.clone(),
+        ..base.clone()
     };
     assert_eq!((plain.name.as_str(), plain), ("no planned loss", &renamed));
-    // The other file has no events, so it cannot plan a loss. Only this, the events and the
-    // trials differ in the first two policies.
     let expected = [without_items(base), without_items(combined)];
     assert_eq!(quiet.run.policies, expected);
 }
@@ -252,7 +254,7 @@ fn wrong_types_and_wrong_values_are_reported_together() {
             "run_time_pct": [{"low": "2", "high": "x"}, {"low": "2", "high": "1"}],
             "setup_time_pct": [{"low": "2", "high": "3", "likely": "2"}],
             "late_purchases": [{"percent": "120", "days": {"low": "1"}, "distribution": "flat"}],
-            "assembly_scrap_pct": [{"low": "4", "high": "3"}, {"low": "1", "high": "2"},
+            "random_scrap_pct": [{"low": "4", "high": "3"}, {"low": "1", "high": "2"},
                                    {"low": "1.0", "high": "2.0"}],
             "late_transfers": {"percent": "5"},
             "run_time_factor": {}
@@ -288,8 +290,8 @@ fn wrong_types_and_wrong_values_are_reported_together() {
             "policies[1].name must differ from every other name",
             "policies[1].capacity_limit_pct must be from 1 to 100",
             "event_variants.run_time_pct[1] low must not be above high",
-            "event_variants.assembly_scrap_pct[0] low must not be above high",
-            "event_variants.assembly_scrap_pct[2] is equal to variant 2",
+            "event_variants.random_scrap_pct[0] low must not be above high",
+            "event_variants.random_scrap_pct[2] is equal to variant 2",
             "event_variants.late_purchases[0].percent must be from 0 to 100",
         ]
     );

@@ -1527,6 +1527,12 @@
             },
             "type": "array"
           },
+          "mrp_firm_operation": {
+            "items": {
+              "$ref": "#/components/schemas/mrp_firm_operation"
+            },
+            "type": "array"
+          },
           "mrp_firm_planned_order": {
             "items": {
               "$ref": "#/components/schemas/mrp_firm_planned_order"
@@ -1585,6 +1591,20 @@
             },
             "type": "array"
           },
+          "mrp_run_component": {
+            "description": "Rows for the selected run only.",
+            "items": {
+              "$ref": "#/components/schemas/mrp_run_component"
+            },
+            "type": "array"
+          },
+          "mrp_run_operation": {
+            "description": "Rows for the selected run only.",
+            "items": {
+              "$ref": "#/components/schemas/mrp_run_operation"
+            },
+            "type": "array"
+          },
           "mrp_supply": {
             "description": "Rows for the selected run only.",
             "items": {
@@ -1596,6 +1616,7 @@
         "required": [
           "mrp_action_message",
           "mrp_capacity_load",
+          "mrp_firm_operation",
           "mrp_firm_planned_order",
           "mrp_firm_planned_order_line",
           "mrp_firm_planned_order_load",
@@ -1605,6 +1626,8 @@
           "mrp_planning_control",
           "mrp_requirement",
           "mrp_run",
+          "mrp_run_component",
+          "mrp_run_operation",
           "mrp_supply"
         ],
         "type": "object"
@@ -1956,6 +1979,13 @@
             ],
             "type": "string"
           },
+          "parent_stock_rate": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "past_due": {
             "type": "boolean"
           },
@@ -2037,6 +2067,7 @@
           "mrp_run_id",
           "mrp_start_date",
           "order_type",
+          "parent_stock_rate",
           "past_due",
           "projected_available_date",
           "quantity",
@@ -3004,6 +3035,25 @@
       "SimulationItemChange": {
         "additionalProperties": false,
         "properties": {
+          "component_yield_pct": {
+            "additionalProperties": false,
+            "description": "Component yield. Usable parts per 100 on each BOM line in the plan. Use the group of the parent item. The factory keeps the stored yield.",
+            "properties": {
+              "percent": {
+                "description": "Decimal string.",
+                "type": "string"
+              },
+              "set": {
+                "description": "At least 0.000001 and at most 100.",
+                "type": "string"
+              }
+            },
+            "required": [],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "fixed_order_qty": {
             "additionalProperties": false,
             "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity.",
@@ -3061,6 +3111,25 @@
               "null"
             ]
           },
+          "operation_yield_pct": {
+            "additionalProperties": false,
+            "description": "Operation yield. Good units per 100 units at each operation in the plan. The factory keeps the stored yield.",
+            "properties": {
+              "percent": {
+                "description": "Decimal string.",
+                "type": "string"
+              },
+              "set": {
+                "description": "At least 0.000001 and at most 100.",
+                "type": "string"
+              }
+            },
+            "required": [],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "order_early_days": {
             "additionalProperties": false,
             "description": "Order early. Working days that a purchase arrives before its need.",
@@ -3087,25 +3156,6 @@
               "set": {
                 "description": "At least 1 and at most 366.",
                 "type": "integer"
-              }
-            },
-            "required": [],
-            "type": [
-              "object",
-              "null"
-            ]
-          },
-          "planned_yield_pct": {
-            "additionalProperties": false,
-            "description": "Planned yield. Good units that the plan expects from 100 started units.",
-            "properties": {
-              "percent": {
-                "description": "Decimal string.",
-                "type": "string"
-              },
-              "set": {
-                "description": "At least 0.0001 and at most 100.",
-                "type": "string"
               }
             },
             "required": [],
@@ -3175,25 +3225,6 @@
               },
               "set": {
                 "description": "At least 0.",
-                "type": "string"
-              }
-            },
-            "required": [],
-            "type": [
-              "object",
-              "null"
-            ]
-          },
-          "scrap_allowance_pct": {
-            "additionalProperties": false,
-            "description": "Scrap allowance. Extra bought parts that the plan adds, in percent. Made parts have none, because the planned yield covers their loss. The group is the one of the parent item.",
-            "properties": {
-              "percent": {
-                "description": "Decimal string.",
-                "type": "string"
-              },
-              "set": {
-                "description": "At least 0 and at most 100.",
                 "type": "string"
               }
             },
@@ -5863,44 +5894,6 @@
             "additionalProperties": false,
             "description": "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. With several variants, each combination of the variants of all events is one condition, and each policy runs in each condition. Policies multiplied by conditions is at most 1,000.",
             "properties": {
-              "assembly_scrap_pct": {
-                "description": "A job loses a part of its started units. This replaces the planned yield. One value for each job. 0 means no loss, also if the plan expects one. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
-                "items": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "distribution": {
-                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
-                      "enum": [
-                        "normal",
-                        "even",
-                        "long_tail",
-                        null
-                      ],
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "high": {
-                      "description": "To. Decimal string from 0 to 100 with at most 6 decimal places.",
-                      "type": "string"
-                    },
-                    "low": {
-                      "description": "From. Decimal string from 0 to 100 with at most 6 decimal places.",
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "high",
-                    "low"
-                  ],
-                  "type": "object"
-                },
-                "type": [
-                  "array",
-                  "null"
-                ]
-              },
               "late_purchases": {
                 "description": "A share of the purchases arrives late. The others arrive on the promised date. One value for each late purchase. Whole days, at least 1. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
                 "items": {
@@ -6005,8 +5998,8 @@
                   "null"
                 ]
               },
-              "part_use_pct": {
-                "description": "A job uses more or fewer bought parts than the BOM quantity without its scrap allowance. Made parts have no such change, because their loss is their own scrap. One value for each bought part of a job. 0 is the BOM quantity without the allowance, and 3 is 3 % more. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
+              "random_scrap_pct": {
+                "description": "Change the planned loss as a percent of that loss. Draw once per operation and once per BOM line of each job. Zero keeps the expected loss. A yield of 100 gives no loss. low is at most high. Two equal values are a fixed value.",
                 "items": {
                   "additionalProperties": false,
                   "properties": {
@@ -6163,6 +6156,44 @@
                   "required": [
                     "mean_open_hours",
                     "repair_hours"
+                  ],
+                  "type": "object"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "variable_consumption_pct": {
+                "description": "Change the quantity on BOM lines with variable consumption. Draw once per enabled line of each job before applying the component yield. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "high": {
+                      "description": "To. Decimal string from -100 to 1000 with at most 4 decimal places.",
+                      "type": "string"
+                    },
+                    "low": {
+                      "description": "From. Decimal string from -100 to 1000 with at most 4 decimal places.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "high",
+                    "low"
                   ],
                   "type": "object"
                 },
@@ -6635,6 +6666,70 @@
                   "additionalProperties": false,
                   "description": "Changes of the stored item settings that only the planner of this policy sees.",
                   "properties": {
+                    "component_yield_pct": {
+                      "additionalProperties": false,
+                      "description": "Component yield. Usable parts per 100 on each BOM line in the plan. Use the group of the parent item. The factory keeps the stored yield. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
+                      "properties": {
+                        "assembly": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "percent": {
+                              "description": "Decimal string.",
+                              "type": "string"
+                            },
+                            "set": {
+                              "description": "At least 0.000001 and at most 100.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "type": "object"
+                        },
+                        "finished": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "percent": {
+                              "description": "Decimal string.",
+                              "type": "string"
+                            },
+                            "set": {
+                              "description": "At least 0.000001 and at most 100.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "type": "object"
+                        },
+                        "percent": {
+                          "description": "Decimal string.",
+                          "type": "string"
+                        },
+                        "purchased": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "percent": {
+                              "description": "Decimal string.",
+                              "type": "string"
+                            },
+                            "set": {
+                              "description": "At least 0.000001 and at most 100.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "type": "object"
+                        },
+                        "set": {
+                          "description": "At least 0.000001 and at most 100.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
                     "fixed_order_qty": {
                       "additionalProperties": false,
                       "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
@@ -6821,6 +6916,70 @@
                         "null"
                       ]
                     },
+                    "operation_yield_pct": {
+                      "additionalProperties": false,
+                      "description": "Operation yield. Good units per 100 units at each operation in the plan. The factory keeps the stored yield. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
+                      "properties": {
+                        "assembly": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "percent": {
+                              "description": "Decimal string.",
+                              "type": "string"
+                            },
+                            "set": {
+                              "description": "At least 0.000001 and at most 100.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "type": "object"
+                        },
+                        "finished": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "percent": {
+                              "description": "Decimal string.",
+                              "type": "string"
+                            },
+                            "set": {
+                              "description": "At least 0.000001 and at most 100.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "type": "object"
+                        },
+                        "percent": {
+                          "description": "Decimal string.",
+                          "type": "string"
+                        },
+                        "purchased": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "percent": {
+                              "description": "Decimal string.",
+                              "type": "string"
+                            },
+                            "set": {
+                              "description": "At least 0.000001 and at most 100.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "type": "object"
+                        },
+                        "set": {
+                          "description": "At least 0.000001 and at most 100.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
                     "order_early_days": {
                       "additionalProperties": false,
                       "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group.",
@@ -6903,70 +7062,6 @@
                         "set": {
                           "description": "At least 1 and at most 366.",
                           "type": "integer"
-                        }
-                      },
-                      "required": [],
-                      "type": [
-                        "object",
-                        "null"
-                      ]
-                    },
-                    "planned_yield_pct": {
-                      "additionalProperties": false,
-                      "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Scrap of assemblies.",
-                      "properties": {
-                        "assembly": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "percent": {
-                              "description": "Decimal string.",
-                              "type": "string"
-                            },
-                            "set": {
-                              "description": "At least 0.0001 and at most 100.",
-                              "type": "string"
-                            }
-                          },
-                          "required": [],
-                          "type": "object"
-                        },
-                        "finished": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "percent": {
-                              "description": "Decimal string.",
-                              "type": "string"
-                            },
-                            "set": {
-                              "description": "At least 0.0001 and at most 100.",
-                              "type": "string"
-                            }
-                          },
-                          "required": [],
-                          "type": "object"
-                        },
-                        "percent": {
-                          "description": "Decimal string.",
-                          "type": "string"
-                        },
-                        "purchased": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "percent": {
-                              "description": "Decimal string.",
-                              "type": "string"
-                            },
-                            "set": {
-                              "description": "At least 0.0001 and at most 100.",
-                              "type": "string"
-                            }
-                          },
-                          "required": [],
-                          "type": "object"
-                        },
-                        "set": {
-                          "description": "At least 0.0001 and at most 100.",
-                          "type": "string"
                         }
                       },
                       "required": [],
@@ -7172,70 +7267,6 @@
                         },
                         "set": {
                           "description": "At least 0.",
-                          "type": "string"
-                        }
-                      },
-                      "required": [],
-                      "type": [
-                        "object",
-                        "null"
-                      ]
-                    },
-                    "scrap_allowance_pct": {
-                      "additionalProperties": false,
-                      "description": "Scrap allowance. Extra bought parts that the plan adds, in percent. Made parts have none, because the planned yield covers their loss. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
-                      "properties": {
-                        "assembly": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "percent": {
-                              "description": "Decimal string.",
-                              "type": "string"
-                            },
-                            "set": {
-                              "description": "At least 0 and at most 100.",
-                              "type": "string"
-                            }
-                          },
-                          "required": [],
-                          "type": "object"
-                        },
-                        "finished": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "percent": {
-                              "description": "Decimal string.",
-                              "type": "string"
-                            },
-                            "set": {
-                              "description": "At least 0 and at most 100.",
-                              "type": "string"
-                            }
-                          },
-                          "required": [],
-                          "type": "object"
-                        },
-                        "percent": {
-                          "description": "Decimal string.",
-                          "type": "string"
-                        },
-                        "purchased": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "percent": {
-                              "description": "Decimal string.",
-                              "type": "string"
-                            },
-                            "set": {
-                              "description": "At least 0 and at most 100.",
-                              "type": "string"
-                            }
-                          },
-                          "required": [],
-                          "type": "object"
-                        },
-                        "set": {
-                          "description": "At least 0 and at most 100.",
                           "type": "string"
                         }
                       },
@@ -7757,44 +7788,6 @@
             "additionalProperties": false,
             "description": "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. With several variants, each combination of the variants of all events is one condition, and each policy runs in each condition. Policies multiplied by conditions is at most 1,000.",
             "properties": {
-              "assembly_scrap_pct": {
-                "description": "A job loses a part of its started units. This replaces the planned yield. One value for each job. 0 means no loss, also if the plan expects one. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
-                "items": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "distribution": {
-                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
-                      "enum": [
-                        "normal",
-                        "even",
-                        "long_tail",
-                        null
-                      ],
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "high": {
-                      "description": "To. Decimal string from 0 to 100 with at most 6 decimal places.",
-                      "type": "string"
-                    },
-                    "low": {
-                      "description": "From. Decimal string from 0 to 100 with at most 6 decimal places.",
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "high",
-                    "low"
-                  ],
-                  "type": "object"
-                },
-                "type": [
-                  "array",
-                  "null"
-                ]
-              },
               "late_purchases": {
                 "description": "A share of the purchases arrives late. The others arrive on the promised date. One value for each late purchase. Whole days, at least 1. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
                 "items": {
@@ -7899,8 +7892,8 @@
                   "null"
                 ]
               },
-              "part_use_pct": {
-                "description": "A job uses more or fewer bought parts than the BOM quantity without its scrap allowance. Made parts have no such change, because their loss is their own scrap. One value for each bought part of a job. 0 is the BOM quantity without the allowance, and 3 is 3 % more. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
+              "random_scrap_pct": {
+                "description": "Change the planned loss as a percent of that loss. Draw once per operation and once per BOM line of each job. Zero keeps the expected loss. A yield of 100 gives no loss. low is at most high. Two equal values are a fixed value.",
                 "items": {
                   "additionalProperties": false,
                   "properties": {
@@ -8065,6 +8058,44 @@
                   "null"
                 ]
               },
+              "variable_consumption_pct": {
+                "description": "Change the quantity on BOM lines with variable consumption. Draw once per enabled line of each job before applying the component yield. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "high": {
+                      "description": "To. Decimal string from -100 to 1000 with at most 4 decimal places.",
+                      "type": "string"
+                    },
+                    "low": {
+                      "description": "From. Decimal string from -100 to 1000 with at most 4 decimal places.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "high",
+                    "low"
+                  ],
+                  "type": "object"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
               "vendor_outages": {
                 "description": "From time to time a vendor delivers nothing for some days. Goods that are due then arrive on the day after the outage. One value for each outage, in calendar days. Each vendor has its own outages, which are the same for all policies. The days between two outages are a mean, so short times are common and long ones are rare. The type of the distribution decides which lengths are common. low is at most high. Two equal values are a fixed value.",
                 "items": {
@@ -8142,32 +8173,6 @@
             "additionalProperties": false,
             "description": "Only in a run from before the variants. The old form of the random events with low, likely and high. A new start refuses it, so ask for new event_variants.",
             "properties": {
-              "assembly_scrap_pct": {
-                "additionalProperties": false,
-                "properties": {
-                  "high": {
-                    "description": "Decimal string.",
-                    "type": "string"
-                  },
-                  "likely": {
-                    "description": "Decimal string.",
-                    "type": "string"
-                  },
-                  "low": {
-                    "description": "Decimal string.",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "high",
-                  "likely",
-                  "low"
-                ],
-                "type": [
-                  "object",
-                  "null"
-                ]
-              },
               "late_purchases": {
                 "additionalProperties": false,
                 "properties": {
@@ -8248,7 +8253,7 @@
                   "null"
                 ]
               },
-              "part_use_factor": {
+              "random_scrap_pct": {
                 "additionalProperties": false,
                 "properties": {
                   "high": {
@@ -8360,6 +8365,32 @@
                 "required": [
                   "mean_open_hours",
                   "repair_hours"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "variable_consumption_pct": {
+                "additionalProperties": false,
+                "properties": {
+                  "high": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  },
+                  "likely": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  },
+                  "low": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "high",
+                  "likely",
+                  "low"
                 ],
                 "type": [
                   "object",
@@ -8764,6 +8795,70 @@
                   "additionalProperties": false,
                   "description": "Changes of the stored item settings that only the planner of this policy sees.",
                   "properties": {
+                    "component_yield_pct": {
+                      "additionalProperties": false,
+                      "description": "Component yield. Usable parts per 100 on each BOM line in the plan. Use the group of the parent item. The factory keeps the stored yield. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
+                      "properties": {
+                        "assembly": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "percent": {
+                              "description": "Decimal string.",
+                              "type": "string"
+                            },
+                            "set": {
+                              "description": "At least 0.000001 and at most 100.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "type": "object"
+                        },
+                        "finished": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "percent": {
+                              "description": "Decimal string.",
+                              "type": "string"
+                            },
+                            "set": {
+                              "description": "At least 0.000001 and at most 100.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "type": "object"
+                        },
+                        "percent": {
+                          "description": "Decimal string.",
+                          "type": "string"
+                        },
+                        "purchased": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "percent": {
+                              "description": "Decimal string.",
+                              "type": "string"
+                            },
+                            "set": {
+                              "description": "At least 0.000001 and at most 100.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "type": "object"
+                        },
+                        "set": {
+                          "description": "At least 0.000001 and at most 100.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
                     "fixed_order_qty": {
                       "additionalProperties": false,
                       "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
@@ -8950,6 +9045,70 @@
                         "null"
                       ]
                     },
+                    "operation_yield_pct": {
+                      "additionalProperties": false,
+                      "description": "Operation yield. Good units per 100 units at each operation in the plan. The factory keeps the stored yield. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
+                      "properties": {
+                        "assembly": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "percent": {
+                              "description": "Decimal string.",
+                              "type": "string"
+                            },
+                            "set": {
+                              "description": "At least 0.000001 and at most 100.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "type": "object"
+                        },
+                        "finished": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "percent": {
+                              "description": "Decimal string.",
+                              "type": "string"
+                            },
+                            "set": {
+                              "description": "At least 0.000001 and at most 100.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "type": "object"
+                        },
+                        "percent": {
+                          "description": "Decimal string.",
+                          "type": "string"
+                        },
+                        "purchased": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "percent": {
+                              "description": "Decimal string.",
+                              "type": "string"
+                            },
+                            "set": {
+                              "description": "At least 0.000001 and at most 100.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "type": "object"
+                        },
+                        "set": {
+                          "description": "At least 0.000001 and at most 100.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
                     "order_early_days": {
                       "additionalProperties": false,
                       "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group.",
@@ -9032,70 +9191,6 @@
                         "set": {
                           "description": "At least 1 and at most 366.",
                           "type": "integer"
-                        }
-                      },
-                      "required": [],
-                      "type": [
-                        "object",
-                        "null"
-                      ]
-                    },
-                    "planned_yield_pct": {
-                      "additionalProperties": false,
-                      "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Scrap of assemblies.",
-                      "properties": {
-                        "assembly": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "percent": {
-                              "description": "Decimal string.",
-                              "type": "string"
-                            },
-                            "set": {
-                              "description": "At least 0.0001 and at most 100.",
-                              "type": "string"
-                            }
-                          },
-                          "required": [],
-                          "type": "object"
-                        },
-                        "finished": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "percent": {
-                              "description": "Decimal string.",
-                              "type": "string"
-                            },
-                            "set": {
-                              "description": "At least 0.0001 and at most 100.",
-                              "type": "string"
-                            }
-                          },
-                          "required": [],
-                          "type": "object"
-                        },
-                        "percent": {
-                          "description": "Decimal string.",
-                          "type": "string"
-                        },
-                        "purchased": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "percent": {
-                              "description": "Decimal string.",
-                              "type": "string"
-                            },
-                            "set": {
-                              "description": "At least 0.0001 and at most 100.",
-                              "type": "string"
-                            }
-                          },
-                          "required": [],
-                          "type": "object"
-                        },
-                        "set": {
-                          "description": "At least 0.0001 and at most 100.",
-                          "type": "string"
                         }
                       },
                       "required": [],
@@ -9301,70 +9396,6 @@
                         },
                         "set": {
                           "description": "At least 0.",
-                          "type": "string"
-                        }
-                      },
-                      "required": [],
-                      "type": [
-                        "object",
-                        "null"
-                      ]
-                    },
-                    "scrap_allowance_pct": {
-                      "additionalProperties": false,
-                      "description": "Scrap allowance. Extra bought parts that the plan adds, in percent. Made parts have none, because the planned yield covers their loss. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
-                      "properties": {
-                        "assembly": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "percent": {
-                              "description": "Decimal string.",
-                              "type": "string"
-                            },
-                            "set": {
-                              "description": "At least 0 and at most 100.",
-                              "type": "string"
-                            }
-                          },
-                          "required": [],
-                          "type": "object"
-                        },
-                        "finished": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "percent": {
-                              "description": "Decimal string.",
-                              "type": "string"
-                            },
-                            "set": {
-                              "description": "At least 0 and at most 100.",
-                              "type": "string"
-                            }
-                          },
-                          "required": [],
-                          "type": "object"
-                        },
-                        "percent": {
-                          "description": "Decimal string.",
-                          "type": "string"
-                        },
-                        "purchased": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "percent": {
-                              "description": "Decimal string.",
-                              "type": "string"
-                            },
-                            "set": {
-                              "description": "At least 0 and at most 100.",
-                              "type": "string"
-                            }
-                          },
-                          "required": [],
-                          "type": "object"
-                        },
-                        "set": {
-                          "description": "At least 0 and at most 100.",
                           "type": "string"
                         }
                       },
@@ -10043,6 +10074,10 @@
           "number": {
             "type": "string"
           },
+          "operation_yield_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
           "optional": {
             "type": "boolean"
           },
@@ -10077,6 +10112,7 @@
           "line_number",
           "location_id",
           "number",
+          "operation_yield_pct",
           "optional",
           "run_rate",
           "setup_time",
@@ -10091,6 +10127,10 @@
         "properties": {
           "bom_operation_id": {
             "format": "uuid",
+            "type": "string"
+          },
+          "component_yield_pct": {
+            "description": "Decimal without trailing fractional zeros.",
             "type": "string"
           },
           "id": {
@@ -10136,10 +10176,6 @@
               "null"
             ]
           },
-          "scrap_allowance_rate": {
-            "description": "Decimal without trailing fractional zeros.",
-            "type": "string"
-          },
           "status_id": {
             "type": "integer"
           },
@@ -10152,10 +10188,14 @@
               "string",
               "null"
             ]
+          },
+          "variable_consumption": {
+            "type": "boolean"
           }
         },
         "required": [
           "bom_operation_id",
+          "component_yield_pct",
           "id",
           "inventory_type_id",
           "item_id",
@@ -10164,10 +10204,10 @@
           "quantity_per_unit",
           "requirement_id",
           "requirement_role",
-          "scrap_allowance_rate",
           "status_id",
           "type_id",
-          "uom_id"
+          "uom_id",
+          "variable_consumption"
         ],
         "type": "object"
       },
@@ -10982,6 +11022,13 @@
             "description": "Required for a new row.",
             "type": "string"
           },
+          "operation_yield_pct": {
+            "description": "Good units per 100 units started, as a decimal string above 0 and at most 100. Up to six decimal places. Use 100 for phantom items. Use a decimal string to preserve precision. A new row without this field gets 100. An existing row keeps its value.",
+            "type": [
+              "string",
+              "number"
+            ]
+          },
           "optional": {
             "type": "boolean"
           },
@@ -11050,6 +11097,13 @@
             "description": "Use bom_operation.number. Required for a new row.",
             "type": "string"
           },
+          "component_yield_pct": {
+            "description": "Usable percentage of the component. Above 0 and at most 100 with up to six decimal places. Defaults to 100.",
+            "type": [
+              "string",
+              "number"
+            ]
+          },
           "inventory_type": {
             "description": "Use inventory_type.code.",
             "type": [
@@ -11087,13 +11141,6 @@
               "null"
             ]
           },
-          "scrap_allowance_rate": {
-            "description": "Use a decimal string to preserve precision.",
-            "type": [
-              "string",
-              "number"
-            ]
-          },
           "status": {
             "description": "Use bom_operation_line_status.code. Required for a new row.",
             "type": "string"
@@ -11108,6 +11155,10 @@
               "string",
               "null"
             ]
+          },
+          "variable_consumption": {
+            "description": "Allow variable consumption in the simulation. Defaults to false.",
+            "type": "boolean"
           }
         },
         "required": [],
@@ -11863,13 +11914,6 @@
             "type": [
               "string",
               "null"
-            ]
-          },
-          "yield_pct": {
-            "description": "Good units per 100 units started, as a decimal string above 0 and at most 100. Up to six decimal places. Only a make source can differ from 100. Use 100 for phantom items. Use a decimal string to preserve precision. A new row without this field gets 100. An existing row keeps its value.",
-            "type": [
-              "string",
-              "number"
             ]
           }
         },
@@ -14162,6 +14206,13 @@
             "description": "Required for a new row.",
             "type": "string"
           },
+          "operation_yield_pct": {
+            "description": "Good units per 100 units started, as a decimal string above 0 and at most 100. Up to six decimal places. Use 100 for phantom items. Use a decimal string to preserve precision. A new row without this field gets 100. An existing row keeps its value.",
+            "type": [
+              "string",
+              "number"
+            ]
+          },
           "optional": {
             "type": "boolean"
           },
@@ -14273,6 +14324,13 @@
               "null"
             ]
           },
+          "component_yield_pct": {
+            "description": "Usable percentage of the component. Above 0 and at most 100 with up to six decimal places. Defaults to 100.",
+            "type": [
+              "string",
+              "number"
+            ]
+          },
           "consumed_quantity": {
             "description": "Use a decimal string to preserve precision.",
             "type": [
@@ -14322,18 +14380,27 @@
               "null"
             ]
           },
+          "ratio_denominator": {
+            "description": "Use a decimal string to preserve precision.",
+            "type": [
+              "string",
+              "number",
+              "null"
+            ]
+          },
+          "ratio_numerator": {
+            "description": "Use a decimal string to preserve precision.",
+            "type": [
+              "string",
+              "number",
+              "null"
+            ]
+          },
           "requirement": {
             "description": "Use operation_requirement.code.",
             "type": [
               "string",
               "null"
-            ]
-          },
-          "scrap_allowance_rate": {
-            "description": "Use a decimal string to preserve precision.",
-            "type": [
-              "string",
-              "number"
             ]
           },
           "status": {
@@ -14350,6 +14417,10 @@
               "string",
               "null"
             ]
+          },
+          "variable_consumption": {
+            "description": "Allow variable consumption in the simulation. Defaults to false.",
+            "type": "boolean"
           },
           "work_order_operation": {
             "description": "Use work_order_operation.number. Required for a new row.",
@@ -14868,10 +14939,6 @@
               "string",
               "null"
             ]
-          },
-          "yield_pct": {
-            "description": "Decimal without trailing fractional zeros.",
-            "type": "string"
           }
         },
         "required": [
@@ -14896,8 +14963,7 @@
           "src_site_location_id",
           "standard_lot_qty",
           "unit_cost",
-          "vendor_id",
-          "yield_pct"
+          "vendor_id"
         ],
         "type": "object"
       },
@@ -15323,6 +15389,38 @@
         ],
         "type": "object"
       },
+      "mrp_firm_operation": {
+        "additionalProperties": false,
+        "properties": {
+          "bom_operation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "firm_planned_order_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "input_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "operation_yield_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "position": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bom_operation_id",
+          "firm_planned_order_id",
+          "input_pct",
+          "operation_yield_pct",
+          "position"
+        ],
+        "type": "object"
+      },
       "mrp_firm_planned_order": {
         "additionalProperties": false,
         "properties": {
@@ -15415,6 +15513,12 @@
             ],
             "type": "string"
           },
+          "origin_admission_seq": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "origin_planned_order_id": {
             "format": "uuid",
             "type": "string"
@@ -15422,6 +15526,19 @@
           "origin_run_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "origin_snapshot_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "origin_split_index": {
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "quantity": {
             "description": "Decimal without trailing fractional zeros.",
@@ -15489,8 +15606,11 @@
           "mrp_due_date",
           "mrp_start_date",
           "order_type",
+          "origin_admission_seq",
           "origin_planned_order_id",
           "origin_run_id",
+          "origin_snapshot_at",
+          "origin_split_index",
           "quantity",
           "receipt_date",
           "refill_date",
@@ -15513,6 +15633,17 @@
               "null"
             ]
           },
+          "component_yield_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "consuming_operation_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "demand_pool_id": {
             "format": "uuid",
             "type": "string"
@@ -15520,6 +15651,9 @@
           "firm_planned_order_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "from_phantom": {
+            "type": "boolean"
           },
           "id": {
             "format": "uuid",
@@ -15547,22 +15681,45 @@
             "description": "Decimal without trailing fractional zeros.",
             "type": "string"
           },
+          "ratio_denominator": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ratio_numerator": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "site_location_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "variable_consumption": {
+            "type": "boolean"
           }
         },
         "required": [
           "bom_operation_line_id",
+          "component_yield_pct",
+          "consuming_operation_id",
           "demand_pool_id",
           "firm_planned_order_id",
+          "from_phantom",
           "id",
           "item_id",
           "line_number",
           "line_type",
           "need_date",
           "quantity",
-          "site_location_id"
+          "ratio_denominator",
+          "ratio_numerator",
+          "site_location_id",
+          "variable_consumption"
         ],
         "type": "object"
       },
@@ -15739,6 +15896,13 @@
             ],
             "type": "string"
           },
+          "parent_stock_rate": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "past_due": {
             "type": "boolean"
           },
@@ -15812,6 +15976,7 @@
           "mrp_run_id",
           "mrp_start_date",
           "order_type",
+          "parent_stock_rate",
           "past_due",
           "projected_available_date",
           "quantity",
@@ -16182,6 +16347,98 @@
           "started_at",
           "status",
           "subsidiary_id"
+        ],
+        "type": "object"
+      },
+      "mrp_run_component": {
+        "additionalProperties": false,
+        "properties": {
+          "bom_operation_line_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "bom_revision_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "component_stock_rate": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "component_yield_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "consuming_operation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "conversion_rate": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "mrp_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "quantity_per_unit": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "variable_consumption": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "bom_operation_line_id",
+          "bom_revision_id",
+          "component_stock_rate",
+          "component_yield_pct",
+          "consuming_operation_id",
+          "conversion_rate",
+          "mrp_run_id",
+          "quantity_per_unit",
+          "variable_consumption"
+        ],
+        "type": "object"
+      },
+      "mrp_run_operation": {
+        "additionalProperties": false,
+        "properties": {
+          "bom_operation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "bom_revision_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "input_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "mrp_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "operation_yield_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "position": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bom_operation_id",
+          "bom_revision_id",
+          "input_pct",
+          "mrp_run_id",
+          "operation_yield_pct",
+          "position"
         ],
         "type": "object"
       },
@@ -20972,6 +21229,10 @@
           "number": {
             "type": "string"
           },
+          "operation_yield_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
           "optional": {
             "type": "boolean"
           },
@@ -21042,6 +21303,7 @@
           "line_number",
           "location_id",
           "number",
+          "operation_yield_pct",
           "optional",
           "planned_end_at",
           "planned_start_at",
@@ -21066,6 +21328,10 @@
               "string",
               "null"
             ]
+          },
+          "component_yield_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
           },
           "consumed_quantity": {
             "description": "Decimal without trailing fractional zeros.",
@@ -21112,6 +21378,20 @@
               "null"
             ]
           },
+          "ratio_denominator": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ratio_numerator": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "requirement_id": {
             "format": "uuid",
             "type": [
@@ -21124,10 +21404,6 @@
               "string",
               "null"
             ]
-          },
-          "scrap_allowance_rate": {
-            "description": "Decimal without trailing fractional zeros.",
-            "type": "string"
           },
           "status_id": {
             "type": "integer"
@@ -21142,6 +21418,9 @@
               "null"
             ]
           },
+          "variable_consumption": {
+            "type": "boolean"
+          },
           "work_order_operation_id": {
             "format": "uuid",
             "type": "string"
@@ -21149,6 +21428,7 @@
         },
         "required": [
           "bom_operation_line_id",
+          "component_yield_pct",
           "consumed_quantity",
           "demand_pool_id",
           "expected_quantity",
@@ -21158,12 +21438,14 @@
           "line_number",
           "number",
           "quantity_per_unit",
+          "ratio_denominator",
+          "ratio_numerator",
           "requirement_id",
           "requirement_role",
-          "scrap_allowance_rate",
           "status_id",
           "type_id",
           "uom_id",
+          "variable_consumption",
           "work_order_operation_id"
         ],
         "type": "object"
@@ -21369,7 +21651,7 @@
         }
       ],
       "put": {
-        "description": "Send quantity_per_unit, scrap_allowance_rate, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity.",
+        "description": "Send quantity_per_unit, component_yield_pct, variable_consumption, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -21379,6 +21661,10 @@
                   "bom_operation_id": {
                     "description": "Read only. Omit it or send the stored value.",
                     "format": "uuid",
+                    "type": "string"
+                  },
+                  "component_yield_pct": {
+                    "description": "Percentage of parts usable, above 0 and at most 100, with up to six decimal places.",
                     "type": "string"
                   },
                   "id": {
@@ -21431,10 +21717,6 @@
                       "null"
                     ]
                   },
-                  "scrap_allowance_rate": {
-                    "description": "Extra share as a decimal string from 0 to 9.999999. For example, 0.05 adds 5 percent.",
-                    "type": "string"
-                  },
                   "status_id": {
                     "description": "Read only. Omit it or send the stored value.",
                     "type": "integer"
@@ -21450,11 +21732,16 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "variable_consumption": {
+                    "description": "The simulation can vary consumption of this line. The default is false.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
                   "quantity_per_unit",
-                  "scrap_allowance_rate"
+                  "component_yield_pct",
+                  "variable_consumption"
                 ],
                 "type": "object"
               }
@@ -21560,7 +21847,7 @@
         }
       ],
       "put": {
-        "description": "Send setup_time, run_rate, work_center_id, optional, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity. It also returns 422 if the next scheduling run would stop or would lose an active resource without a message. An active resource needs an active shift calendar with working time in the next 180 days.",
+        "description": "Send setup_time, run_rate, work_center_id, optional, operation_yield_pct, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity. It also returns 422 if the next scheduling run would stop or would lose an active resource without a message. An active resource needs an active shift calendar with working time in the next 180 days.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -21591,6 +21878,10 @@
                   },
                   "number": {
                     "description": "Read only. Omit it or send the stored value.",
+                    "type": "string"
+                  },
+                  "operation_yield_pct": {
+                    "description": "Good units per 100 units started, as a decimal string above 0 and at most 100. Up to six decimal places. Use 100 for phantom items.",
                     "type": "string"
                   },
                   "optional": {
@@ -21628,7 +21919,8 @@
                   "setup_time",
                   "run_rate",
                   "work_center_id",
-                  "optional"
+                  "optional",
+                  "operation_yield_pct"
                 ],
                 "type": "object"
               }
@@ -22687,10 +22979,6 @@
                       "string",
                       "null"
                     ]
-                  },
-                  "yield_pct": {
-                    "description": "Good units per 100 units started, as a decimal string above 0 and at most 100. Up to six decimal places. Only a make source can differ from 100. Use 100 for phantom items.",
-                    "type": "string"
                   }
                 },
                 "required": [
@@ -22714,8 +23002,7 @@
                   "src_site_location_id",
                   "standard_lot_qty",
                   "unit_cost",
-                  "vendor_id",
-                  "yield_pct"
+                  "vendor_id"
                 ],
                 "type": "object"
               }
@@ -23014,10 +23301,6 @@
                       "string",
                       "null"
                     ]
-                  },
-                  "yield_pct": {
-                    "description": "Good units per 100 units started, as a decimal string above 0 and at most 100. Up to six decimal places. Only a make source can differ from 100. Use 100 for phantom items.",
-                    "type": "string"
                   }
                 },
                 "required": [
@@ -23039,8 +23322,7 @@
                   "src_site_location_id",
                   "standard_lot_qty",
                   "unit_cost",
-                  "vendor_id",
-                  "yield_pct"
+                  "vendor_id"
                 ],
                 "type": "object"
               }
@@ -28141,20 +28423,20 @@
             }
           },
           {
-            "description": "Planned yield of every make source, as a decimal number above 0 and at most 100 with up to six decimal places. The unit type of the demo has whole units, so MRP rounds the units started up and the good units down. The value must leave one good unit in the largest order of each item. It must be at least 50 with max_order_factor 1 and at least 10 with max_order_factor 5. A lower value returns 422.",
+            "description": "Planned yield of every operation, as a decimal number above 0 and at most 100 with up to six decimal places. The unit type of the demo has whole units, so MRP rounds the units started up and the good units down. The value must leave one good unit in the largest order of each item. It must be at least 70.710678 with max_order_factor 1 and at least 31.622776 with max_order_factor 5. A lower value returns 422.",
             "in": "query",
-            "name": "yield_pct",
+            "name": "operation_yield_pct",
             "schema": {
               "default": "100",
               "type": "string"
             }
           },
           {
-            "description": "Extra share of each BOM line with a bought component in percent, as a decimal number from 0 to 100 with up to four decimal places.",
+            "description": "Usable share of each BOM line in percent, as a decimal number above 0 and at most 100 with up to six decimal places.",
             "in": "query",
-            "name": "scrap_allowance_pct",
+            "name": "component_yield_pct",
             "schema": {
-              "default": "0",
+              "default": "100",
               "type": "string"
             }
           },
@@ -28850,7 +29132,7 @@
       "get": {
         "parameters": [
           {
-            "description": "Only for mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message, mrp_planned_order_load, mrp_capacity_load. Defaults to the authoritative run. Without one, no rows match.",
+            "description": "Only for mrp_run_operation, mrp_run_component, mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message, mrp_planned_order_load, mrp_capacity_load. Defaults to the authoritative run. Without one, no rows match.",
             "in": "query",
             "name": "run",
             "schema": {
@@ -29000,9 +29282,12 @@
             "enum": [
               "mrp_planning_control",
               "mrp_firm_planned_order",
+              "mrp_firm_operation",
               "mrp_firm_planned_order_line",
               "mrp_firm_planned_order_load",
               "mrp_run",
+              "mrp_run_operation",
+              "mrp_run_component",
               "mrp_planned_order",
               "mrp_supply",
               "mrp_requirement",
@@ -29077,7 +29362,7 @@
                   "limit": false,
                   "offset": false,
                   "run": {
-                    "description": "Only for mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message, mrp_planned_order_load, mrp_capacity_load. Defaults to the authoritative run. Without one, no rows match.",
+                    "description": "Only for mrp_run_operation, mrp_run_component, mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message, mrp_planned_order_load, mrp_capacity_load. Defaults to the authoritative run. Without one, no rows match.",
                     "format": "uuid",
                     "type": "string"
                   },
@@ -29239,6 +29524,7 @@
           "work_center.number",
           "work_center.name"
         ],
+        "mrp_firm_operation": [],
         "mrp_firm_planned_order": [
           "item.number",
           "item.base_uom.code",
@@ -29297,6 +29583,8 @@
         "mrp_run": [
           "subsidiary.number"
         ],
+        "mrp_run_component": [],
+        "mrp_run_operation": [],
         "mrp_supply": [
           "item.number",
           "item.base_uom.code",
@@ -29323,6 +29611,9 @@
         "mrp_capacity_load": [
           "work_center.number",
           "work_center.name"
+        ],
+        "mrp_firm_operation": [
+          "bom_operation.number"
         ],
         "mrp_firm_planned_order": [
           "order_type",
@@ -29422,6 +29713,14 @@
           "subsidiary.number",
           "subsidiary.name"
         ],
+        "mrp_run_component": [
+          "bom_operation_line.number",
+          "bom_revision.number"
+        ],
+        "mrp_run_operation": [
+          "bom_operation.number",
+          "bom_revision.number"
+        ],
         "mrp_supply": [
           "inventory_id",
           "lot_id",
@@ -29453,6 +29752,9 @@
         "mrp_capacity_load": [
           "work_center.number",
           "work_center.name"
+        ],
+        "mrp_firm_operation": [
+          "bom_operation.number"
         ],
         "mrp_firm_planned_order": [
           "bom.number",
@@ -29539,6 +29841,14 @@
         "mrp_run": [
           "subsidiary.number",
           "subsidiary.name"
+        ],
+        "mrp_run_component": [
+          "bom_operation_line.number",
+          "bom_revision.number"
+        ],
+        "mrp_run_operation": [
+          "bom_operation.number",
+          "bom_revision.number"
         ],
         "mrp_supply": [
           "demand_pool.number",
@@ -29664,11 +29974,50 @@
                           "order_type": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
+                          "origin_admission_seq": {
+                            "$ref": "#/components/schemas/OrderIntegerFilter"
+                          },
+                          "origin_admission_seq_from": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
+                          },
+                          "origin_admission_seq_to": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
+                          },
                           "origin_planned_order_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
                           "origin_run_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "origin_snapshot_at": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "origin_snapshot_at_from": {
+                            "type": "string"
+                          },
+                          "origin_snapshot_at_to": {
+                            "type": "string"
+                          },
+                          "origin_split_index": {
+                            "$ref": "#/components/schemas/OrderIntegerFilter"
+                          },
+                          "origin_split_index_from": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
+                          },
+                          "origin_split_index_to": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
                           },
                           "quantity": {
                             "$ref": "#/components/schemas/OrderNumberFilter"
@@ -30151,11 +30500,50 @@
                           "order_type": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
+                          "origin_admission_seq": {
+                            "$ref": "#/components/schemas/OrderIntegerFilter"
+                          },
+                          "origin_admission_seq_from": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
+                          },
+                          "origin_admission_seq_to": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
+                          },
                           "origin_planned_order_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
                           "origin_run_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "origin_snapshot_at": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "origin_snapshot_at_from": {
+                            "type": "string"
+                          },
+                          "origin_snapshot_at_to": {
+                            "type": "string"
+                          },
+                          "origin_split_index": {
+                            "$ref": "#/components/schemas/OrderIntegerFilter"
+                          },
+                          "origin_split_index_from": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
+                          },
+                          "origin_split_index_to": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
                           },
                           "quantity": {
                             "$ref": "#/components/schemas/OrderNumberFilter"
@@ -30711,6 +31099,21 @@
                           },
                           "order_type": {
                             "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "parent_stock_rate": {
+                            "$ref": "#/components/schemas/OrderNumberFilter"
+                          },
+                          "parent_stock_rate_from": {
+                            "type": [
+                              "string",
+                              "number"
+                            ]
+                          },
+                          "parent_stock_rate_to": {
+                            "type": [
+                              "string",
+                              "number"
+                            ]
                           },
                           "past_due": {
                             "$ref": "#/components/schemas/OrderBooleanFilter"
@@ -31548,9 +31951,12 @@
               "enum": [
                 "mrp_planning_control",
                 "mrp_firm_planned_order",
+                "mrp_firm_operation",
                 "mrp_firm_planned_order_line",
                 "mrp_firm_planned_order_load",
                 "mrp_run",
+                "mrp_run_operation",
+                "mrp_run_component",
                 "mrp_planned_order",
                 "mrp_supply",
                 "mrp_requirement",
@@ -31563,7 +31969,7 @@
             }
           },
           {
-            "description": "Only for mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message, mrp_planned_order_load, mrp_capacity_load. Defaults to the authoritative run. Without one, no rows match.",
+            "description": "Only for mrp_run_operation, mrp_run_component, mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message, mrp_planned_order_load, mrp_capacity_load. Defaults to the authoritative run. Without one, no rows match.",
             "in": "query",
             "name": "run",
             "schema": {
@@ -31669,6 +32075,9 @@
                             "$ref": "#/components/schemas/mrp_firm_planned_order"
                           },
                           {
+                            "$ref": "#/components/schemas/mrp_firm_operation"
+                          },
+                          {
                             "$ref": "#/components/schemas/mrp_firm_planned_order_line"
                           },
                           {
@@ -31676,6 +32085,12 @@
                           },
                           {
                             "$ref": "#/components/schemas/mrp_run"
+                          },
+                          {
+                            "$ref": "#/components/schemas/mrp_run_operation"
+                          },
+                          {
+                            "$ref": "#/components/schemas/mrp_run_component"
                           },
                           {
                             "$ref": "#/components/schemas/PlannedOrderRow"
@@ -31799,6 +32214,9 @@
           "work_center.number",
           "work_center.name"
         ],
+        "mrp_firm_operation": [
+          "bom_operation.number"
+        ],
         "mrp_firm_planned_order": [
           "bom.number",
           "bom.name",
@@ -31885,6 +32303,14 @@
           "subsidiary.number",
           "subsidiary.name"
         ],
+        "mrp_run_component": [
+          "bom_operation_line.number",
+          "bom_revision.number"
+        ],
+        "mrp_run_operation": [
+          "bom_operation.number",
+          "bom_revision.number"
+        ],
         "mrp_supply": [
           "demand_pool.number",
           "demand_pool.name",
@@ -31916,6 +32342,9 @@
         "mrp_capacity_load": [
           "work_center.number",
           "work_center.name"
+        ],
+        "mrp_firm_operation": [
+          "bom_operation.number"
         ],
         "mrp_firm_planned_order": [
           "order_type",
@@ -32014,6 +32443,14 @@
           "status",
           "subsidiary.number",
           "subsidiary.name"
+        ],
+        "mrp_run_component": [
+          "bom_operation_line.number",
+          "bom_revision.number"
+        ],
+        "mrp_run_operation": [
+          "bom_operation.number",
+          "bom_revision.number"
         ],
         "mrp_supply": [
           "inventory_id",
@@ -36761,10 +37198,6 @@
                           "event_variants": {
                             "additionalProperties": false,
                             "properties": {
-                              "assembly_scrap_pct": {
-                                "minimum": 1,
-                                "type": "integer"
-                              },
                               "late_purchases": {
                                 "minimum": 1,
                                 "type": "integer"
@@ -36773,7 +37206,7 @@
                                 "minimum": 1,
                                 "type": "integer"
                               },
-                              "part_use_pct": {
+                              "random_scrap_pct": {
                                 "minimum": 1,
                                 "type": "integer"
                               },
@@ -36786,6 +37219,10 @@
                                 "type": "integer"
                               },
                               "station_stops": {
+                                "minimum": 1,
+                                "type": "integer"
+                              },
+                              "variable_consumption_pct": {
                                 "minimum": 1,
                                 "type": "integer"
                               },
@@ -37538,6 +37975,70 @@
                                   "null"
                                 ]
                               },
+                              "item_settings.component_yield_pct": {
+                                "additionalProperties": false,
+                                "description": "Component yield. Usable parts per 100 on each BOM line in the plan. Use the group of the parent item. The factory keeps the stored yield. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
+                                "properties": {
+                                  "assembly": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "finished": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "percent": {
+                                    "description": "Decimal string.",
+                                    "type": "string"
+                                  },
+                                  "purchased": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "set": {
+                                    "description": "At least 0.000001 and at most 100.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [],
+                                "type": [
+                                  "object",
+                                  "null"
+                                ]
+                              },
                               "item_settings.fixed_order_qty": {
                                 "additionalProperties": false,
                                 "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
@@ -37724,6 +38225,70 @@
                                   "null"
                                 ]
                               },
+                              "item_settings.operation_yield_pct": {
+                                "additionalProperties": false,
+                                "description": "Operation yield. Good units per 100 units at each operation in the plan. The factory keeps the stored yield. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
+                                "properties": {
+                                  "assembly": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "finished": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "percent": {
+                                    "description": "Decimal string.",
+                                    "type": "string"
+                                  },
+                                  "purchased": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "set": {
+                                    "description": "At least 0.000001 and at most 100.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [],
+                                "type": [
+                                  "object",
+                                  "null"
+                                ]
+                              },
                               "item_settings.order_early_days": {
                                 "additionalProperties": false,
                                 "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group.",
@@ -37806,70 +38371,6 @@
                                   "set": {
                                     "description": "At least 1 and at most 366.",
                                     "type": "integer"
-                                  }
-                                },
-                                "required": [],
-                                "type": [
-                                  "object",
-                                  "null"
-                                ]
-                              },
-                              "item_settings.planned_yield_pct": {
-                                "additionalProperties": false,
-                                "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Scrap of assemblies.",
-                                "properties": {
-                                  "assembly": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0.0001 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "finished": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0.0001 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "percent": {
-                                    "description": "Decimal string.",
-                                    "type": "string"
-                                  },
-                                  "purchased": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0.0001 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "set": {
-                                    "description": "At least 0.0001 and at most 100.",
-                                    "type": "string"
                                   }
                                 },
                                 "required": [],
@@ -38075,70 +38576,6 @@
                                   },
                                   "set": {
                                     "description": "At least 0.",
-                                    "type": "string"
-                                  }
-                                },
-                                "required": [],
-                                "type": [
-                                  "object",
-                                  "null"
-                                ]
-                              },
-                              "item_settings.scrap_allowance_pct": {
-                                "additionalProperties": false,
-                                "description": "Scrap allowance. Extra bought parts that the plan adds, in percent. Made parts have none, because the planned yield covers their loss. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
-                                "properties": {
-                                  "assembly": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "finished": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "percent": {
-                                    "description": "Decimal string.",
-                                    "type": "string"
-                                  },
-                                  "purchased": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "set": {
-                                    "description": "At least 0 and at most 100.",
                                     "type": "string"
                                   }
                                 },
@@ -38388,6 +38825,70 @@
                                 "additionalProperties": false,
                                 "description": "Changes of the stored item settings that only the planner of this policy sees.",
                                 "properties": {
+                                  "component_yield_pct": {
+                                    "additionalProperties": false,
+                                    "description": "Component yield. Usable parts per 100 on each BOM line in the plan. Use the group of the parent item. The factory keeps the stored yield. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
+                                    "properties": {
+                                      "assembly": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "finished": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "purchased": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": [
+                                      "object",
+                                      "null"
+                                    ]
+                                  },
                                   "fixed_order_qty": {
                                     "additionalProperties": false,
                                     "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
@@ -38574,6 +39075,70 @@
                                       "null"
                                     ]
                                   },
+                                  "operation_yield_pct": {
+                                    "additionalProperties": false,
+                                    "description": "Operation yield. Good units per 100 units at each operation in the plan. The factory keeps the stored yield. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
+                                    "properties": {
+                                      "assembly": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "finished": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "purchased": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": [
+                                      "object",
+                                      "null"
+                                    ]
+                                  },
                                   "order_early_days": {
                                     "additionalProperties": false,
                                     "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group.",
@@ -38656,70 +39221,6 @@
                                       "set": {
                                         "description": "At least 1 and at most 366.",
                                         "type": "integer"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": [
-                                      "object",
-                                      "null"
-                                    ]
-                                  },
-                                  "planned_yield_pct": {
-                                    "additionalProperties": false,
-                                    "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Scrap of assemblies.",
-                                    "properties": {
-                                      "assembly": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0.0001 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "finished": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0.0001 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "purchased": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0.0001 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "set": {
-                                        "description": "At least 0.0001 and at most 100.",
-                                        "type": "string"
                                       }
                                     },
                                     "required": [],
@@ -38925,70 +39426,6 @@
                                       },
                                       "set": {
                                         "description": "At least 0.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": [
-                                      "object",
-                                      "null"
-                                    ]
-                                  },
-                                  "scrap_allowance_pct": {
-                                    "additionalProperties": false,
-                                    "description": "Scrap allowance. Extra bought parts that the plan adds, in percent. Made parts have none, because the planned yield covers their loss. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
-                                    "properties": {
-                                      "assembly": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "finished": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "purchased": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "set": {
-                                        "description": "At least 0 and at most 100.",
                                         "type": "string"
                                       }
                                     },
@@ -41634,10 +42071,6 @@
                             "additionalProperties": false,
                             "description": "The number of the variant of each random event that is on, from 1. The values are in settings.event_variants.",
                             "properties": {
-                              "assembly_scrap_pct": {
-                                "minimum": 1,
-                                "type": "integer"
-                              },
                               "late_purchases": {
                                 "minimum": 1,
                                 "type": "integer"
@@ -41646,7 +42079,7 @@
                                 "minimum": 1,
                                 "type": "integer"
                               },
-                              "part_use_pct": {
+                              "random_scrap_pct": {
                                 "minimum": 1,
                                 "type": "integer"
                               },
@@ -41659,6 +42092,10 @@
                                 "type": "integer"
                               },
                               "station_stops": {
+                                "minimum": 1,
+                                "type": "integer"
+                              },
+                              "variable_consumption_pct": {
                                 "minimum": 1,
                                 "type": "integer"
                               },
@@ -42013,6 +42450,70 @@
                                   "null"
                                 ]
                               },
+                              "item_settings.component_yield_pct": {
+                                "additionalProperties": false,
+                                "description": "Component yield. Usable parts per 100 on each BOM line in the plan. Use the group of the parent item. The factory keeps the stored yield. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
+                                "properties": {
+                                  "assembly": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "finished": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "percent": {
+                                    "description": "Decimal string.",
+                                    "type": "string"
+                                  },
+                                  "purchased": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "set": {
+                                    "description": "At least 0.000001 and at most 100.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [],
+                                "type": [
+                                  "object",
+                                  "null"
+                                ]
+                              },
                               "item_settings.fixed_order_qty": {
                                 "additionalProperties": false,
                                 "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
@@ -42199,6 +42700,70 @@
                                   "null"
                                 ]
                               },
+                              "item_settings.operation_yield_pct": {
+                                "additionalProperties": false,
+                                "description": "Operation yield. Good units per 100 units at each operation in the plan. The factory keeps the stored yield. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
+                                "properties": {
+                                  "assembly": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "finished": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "percent": {
+                                    "description": "Decimal string.",
+                                    "type": "string"
+                                  },
+                                  "purchased": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "set": {
+                                    "description": "At least 0.000001 and at most 100.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [],
+                                "type": [
+                                  "object",
+                                  "null"
+                                ]
+                              },
                               "item_settings.order_early_days": {
                                 "additionalProperties": false,
                                 "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group.",
@@ -42281,70 +42846,6 @@
                                   "set": {
                                     "description": "At least 1 and at most 366.",
                                     "type": "integer"
-                                  }
-                                },
-                                "required": [],
-                                "type": [
-                                  "object",
-                                  "null"
-                                ]
-                              },
-                              "item_settings.planned_yield_pct": {
-                                "additionalProperties": false,
-                                "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Scrap of assemblies.",
-                                "properties": {
-                                  "assembly": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0.0001 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "finished": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0.0001 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "percent": {
-                                    "description": "Decimal string.",
-                                    "type": "string"
-                                  },
-                                  "purchased": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0.0001 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "set": {
-                                    "description": "At least 0.0001 and at most 100.",
-                                    "type": "string"
                                   }
                                 },
                                 "required": [],
@@ -42550,70 +43051,6 @@
                                   },
                                   "set": {
                                     "description": "At least 0.",
-                                    "type": "string"
-                                  }
-                                },
-                                "required": [],
-                                "type": [
-                                  "object",
-                                  "null"
-                                ]
-                              },
-                              "item_settings.scrap_allowance_pct": {
-                                "additionalProperties": false,
-                                "description": "Scrap allowance. Extra bought parts that the plan adds, in percent. Made parts have none, because the planned yield covers their loss. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
-                                "properties": {
-                                  "assembly": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "finished": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "percent": {
-                                    "description": "Decimal string.",
-                                    "type": "string"
-                                  },
-                                  "purchased": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "set": {
-                                    "description": "At least 0 and at most 100.",
                                     "type": "string"
                                   }
                                 },
@@ -43327,6 +43764,70 @@
                                 "additionalProperties": false,
                                 "description": "Changes of the stored item settings that only the planner of this policy sees.",
                                 "properties": {
+                                  "component_yield_pct": {
+                                    "additionalProperties": false,
+                                    "description": "Component yield. Usable parts per 100 on each BOM line in the plan. Use the group of the parent item. The factory keeps the stored yield. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
+                                    "properties": {
+                                      "assembly": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "finished": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "purchased": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": [
+                                      "object",
+                                      "null"
+                                    ]
+                                  },
                                   "fixed_order_qty": {
                                     "additionalProperties": false,
                                     "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
@@ -43513,6 +44014,70 @@
                                       "null"
                                     ]
                                   },
+                                  "operation_yield_pct": {
+                                    "additionalProperties": false,
+                                    "description": "Operation yield. Good units per 100 units at each operation in the plan. The factory keeps the stored yield. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
+                                    "properties": {
+                                      "assembly": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "finished": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "purchased": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": [
+                                      "object",
+                                      "null"
+                                    ]
+                                  },
                                   "order_early_days": {
                                     "additionalProperties": false,
                                     "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group.",
@@ -43595,70 +44160,6 @@
                                       "set": {
                                         "description": "At least 1 and at most 366.",
                                         "type": "integer"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": [
-                                      "object",
-                                      "null"
-                                    ]
-                                  },
-                                  "planned_yield_pct": {
-                                    "additionalProperties": false,
-                                    "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Scrap of assemblies.",
-                                    "properties": {
-                                      "assembly": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0.0001 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "finished": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0.0001 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "purchased": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0.0001 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "set": {
-                                        "description": "At least 0.0001 and at most 100.",
-                                        "type": "string"
                                       }
                                     },
                                     "required": [],
@@ -43864,70 +44365,6 @@
                                       },
                                       "set": {
                                         "description": "At least 0.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": [
-                                      "object",
-                                      "null"
-                                    ]
-                                  },
-                                  "scrap_allowance_pct": {
-                                    "additionalProperties": false,
-                                    "description": "Scrap allowance. Extra bought parts that the plan adds, in percent. Made parts have none, because the planned yield covers their loss. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
-                                    "properties": {
-                                      "assembly": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "finished": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "purchased": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "set": {
-                                        "description": "At least 0 and at most 100.",
                                         "type": "string"
                                       }
                                     },
@@ -47416,10 +47853,6 @@
                           "event_variants": {
                             "additionalProperties": false,
                             "properties": {
-                              "assembly_scrap_pct": {
-                                "minimum": 1,
-                                "type": "integer"
-                              },
                               "late_purchases": {
                                 "minimum": 1,
                                 "type": "integer"
@@ -47428,7 +47861,7 @@
                                 "minimum": 1,
                                 "type": "integer"
                               },
-                              "part_use_pct": {
+                              "random_scrap_pct": {
                                 "minimum": 1,
                                 "type": "integer"
                               },
@@ -47441,6 +47874,10 @@
                                 "type": "integer"
                               },
                               "station_stops": {
+                                "minimum": 1,
+                                "type": "integer"
+                              },
+                              "variable_consumption_pct": {
                                 "minimum": 1,
                                 "type": "integer"
                               },
@@ -48193,6 +48630,70 @@
                                   "null"
                                 ]
                               },
+                              "item_settings.component_yield_pct": {
+                                "additionalProperties": false,
+                                "description": "Component yield. Usable parts per 100 on each BOM line in the plan. Use the group of the parent item. The factory keeps the stored yield. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
+                                "properties": {
+                                  "assembly": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "finished": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "percent": {
+                                    "description": "Decimal string.",
+                                    "type": "string"
+                                  },
+                                  "purchased": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "set": {
+                                    "description": "At least 0.000001 and at most 100.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [],
+                                "type": [
+                                  "object",
+                                  "null"
+                                ]
+                              },
                               "item_settings.fixed_order_qty": {
                                 "additionalProperties": false,
                                 "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
@@ -48379,6 +48880,70 @@
                                   "null"
                                 ]
                               },
+                              "item_settings.operation_yield_pct": {
+                                "additionalProperties": false,
+                                "description": "Operation yield. Good units per 100 units at each operation in the plan. The factory keeps the stored yield. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
+                                "properties": {
+                                  "assembly": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "finished": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "percent": {
+                                    "description": "Decimal string.",
+                                    "type": "string"
+                                  },
+                                  "purchased": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": "object"
+                                  },
+                                  "set": {
+                                    "description": "At least 0.000001 and at most 100.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [],
+                                "type": [
+                                  "object",
+                                  "null"
+                                ]
+                              },
                               "item_settings.order_early_days": {
                                 "additionalProperties": false,
                                 "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group.",
@@ -48461,70 +49026,6 @@
                                   "set": {
                                     "description": "At least 1 and at most 366.",
                                     "type": "integer"
-                                  }
-                                },
-                                "required": [],
-                                "type": [
-                                  "object",
-                                  "null"
-                                ]
-                              },
-                              "item_settings.planned_yield_pct": {
-                                "additionalProperties": false,
-                                "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Scrap of assemblies.",
-                                "properties": {
-                                  "assembly": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0.0001 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "finished": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0.0001 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "percent": {
-                                    "description": "Decimal string.",
-                                    "type": "string"
-                                  },
-                                  "purchased": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0.0001 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "set": {
-                                    "description": "At least 0.0001 and at most 100.",
-                                    "type": "string"
                                   }
                                 },
                                 "required": [],
@@ -48730,70 +49231,6 @@
                                   },
                                   "set": {
                                     "description": "At least 0.",
-                                    "type": "string"
-                                  }
-                                },
-                                "required": [],
-                                "type": [
-                                  "object",
-                                  "null"
-                                ]
-                              },
-                              "item_settings.scrap_allowance_pct": {
-                                "additionalProperties": false,
-                                "description": "Scrap allowance. Extra bought parts that the plan adds, in percent. Made parts have none, because the planned yield covers their loss. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
-                                "properties": {
-                                  "assembly": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "finished": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "percent": {
-                                    "description": "Decimal string.",
-                                    "type": "string"
-                                  },
-                                  "purchased": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "set": {
-                                        "description": "At least 0 and at most 100.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": "object"
-                                  },
-                                  "set": {
-                                    "description": "At least 0 and at most 100.",
                                     "type": "string"
                                   }
                                 },
@@ -49043,6 +49480,70 @@
                                 "additionalProperties": false,
                                 "description": "Changes of the stored item settings that only the planner of this policy sees.",
                                 "properties": {
+                                  "component_yield_pct": {
+                                    "additionalProperties": false,
+                                    "description": "Component yield. Usable parts per 100 on each BOM line in the plan. Use the group of the parent item. The factory keeps the stored yield. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
+                                    "properties": {
+                                      "assembly": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "finished": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "purchased": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": [
+                                      "object",
+                                      "null"
+                                    ]
+                                  },
                                   "fixed_order_qty": {
                                     "additionalProperties": false,
                                     "description": "Fixed order quantity. Quantity of each order, for items with a fixed order quantity. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
@@ -49229,6 +49730,70 @@
                                       "null"
                                     ]
                                   },
+                                  "operation_yield_pct": {
+                                    "additionalProperties": false,
+                                    "description": "Operation yield. Good units per 100 units at each operation in the plan. The factory keeps the stored yield. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group.",
+                                    "properties": {
+                                      "assembly": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "finished": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "percent": {
+                                        "description": "Decimal string.",
+                                        "type": "string"
+                                      },
+                                      "purchased": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "percent": {
+                                            "description": "Decimal string.",
+                                            "type": "string"
+                                          },
+                                          "set": {
+                                            "description": "At least 0.000001 and at most 100.",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [],
+                                        "type": "object"
+                                      },
+                                      "set": {
+                                        "description": "At least 0.000001 and at most 100.",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [],
+                                    "type": [
+                                      "object",
+                                      "null"
+                                    ]
+                                  },
                                   "order_early_days": {
                                     "additionalProperties": false,
                                     "description": "Order early. Working days that a purchase arrives before its need. Either one change for all items or one change for each group.",
@@ -49311,70 +49876,6 @@
                                       "set": {
                                         "description": "At least 1 and at most 366.",
                                         "type": "integer"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": [
-                                      "object",
-                                      "null"
-                                    ]
-                                  },
-                                  "planned_yield_pct": {
-                                    "additionalProperties": false,
-                                    "description": "Planned yield. Good units that the plan expects from 100 started units. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Scrap of assemblies.",
-                                    "properties": {
-                                      "assembly": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0.0001 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "finished": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0.0001 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "purchased": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0.0001 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "set": {
-                                        "description": "At least 0.0001 and at most 100.",
-                                        "type": "string"
                                       }
                                     },
                                     "required": [],
@@ -49580,70 +50081,6 @@
                                       },
                                       "set": {
                                         "description": "At least 0.",
-                                        "type": "string"
-                                      }
-                                    },
-                                    "required": [],
-                                    "type": [
-                                      "object",
-                                      "null"
-                                    ]
-                                  },
-                                  "scrap_allowance_pct": {
-                                    "additionalProperties": false,
-                                    "description": "Scrap allowance. Extra bought parts that the plan adds, in percent. Made parts have none, because the planned yield covers their loss. The group is the one of the parent item. A change has exactly one of set and percent. percent is a change of the stored value. Either one change for all items or one change for each group. It needs at least one variant of the event Random use of parts.",
-                                    "properties": {
-                                      "assembly": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "finished": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "percent": {
-                                        "description": "Decimal string.",
-                                        "type": "string"
-                                      },
-                                      "purchased": {
-                                        "additionalProperties": false,
-                                        "properties": {
-                                          "percent": {
-                                            "description": "Decimal string.",
-                                            "type": "string"
-                                          },
-                                          "set": {
-                                            "description": "At least 0 and at most 100.",
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [],
-                                        "type": "object"
-                                      },
-                                      "set": {
-                                        "description": "At least 0 and at most 100.",
                                         "type": "string"
                                       }
                                     },

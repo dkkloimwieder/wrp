@@ -16,7 +16,7 @@ use sched_core::{
 
 use crate::engine::PartUse;
 use crate::input::{FactoryData, PlanningInputs};
-use crate::stock::{add, multiply, subtract};
+use crate::stock::multiply;
 use crate::world::{Job, OperationStatus};
 use crate::{SimError, error};
 
@@ -25,14 +25,14 @@ use crate::{SimError, error};
 /// As in the scheduler of the database, the passive times are those of the operations with
 /// work: the time after one of them and the time before the next one.
 pub(crate) fn job_route<'a>(route: &'a [SchedOperation], job: &Job) -> Cow<'a, [SchedOperation]> {
-    let units = job.units();
-    if !job.operations.iter().any(|row| row.is_passed(units)) {
+    let passed: Vec<_> = job.operations.iter().map(|row| row.is_passed()).collect();
+    if !passed.contains(&true) {
         return Cow::Borrowed(route);
     }
     let mut route = route.to_vec();
     let mut after = None;
-    for (step, row) in route.iter_mut().zip(&job.operations) {
-        if row.is_passed(units) {
+    for (step, pass) in route.iter_mut().zip(&passed) {
+        if *pass {
             step.base_setup_s = 0;
             step.run_duration = RunDuration::FixedSeconds(0);
             step.queue_s = 0;
@@ -45,11 +45,6 @@ pub(crate) fn job_route<'a>(route: &'a [SchedOperation], job: &Job) -> Cow<'a, [
         }
     }
     // Only the last of these operations in a row keeps the passive time.
-    let passed: Vec<_> = job
-        .operations
-        .iter()
-        .map(|row| row.is_passed(units))
-        .collect();
     for index in 1..route.len().min(passed.len()) {
         if passed[index] {
             (route[index - 1].move_s, route[index - 1].wait_s) = (0, 0);
@@ -113,8 +108,9 @@ struct Part<'a> {
     site: &'a str,
     /// Base units of the part for one stock unit of the parent.
     quantity: Decimal,
-    /// Scrap allowance of the line, as the planner of this policy uses it.
-    allowance: Decimal,
+    /// Share of the component that survives use.
+    yield_factor: Decimal,
+    variable: bool,
 }
 
 /// Routes, stations and BOM lines by their identifiers.
@@ -158,7 +154,13 @@ impl<'a> Shop<'a> {
                     item: line.component_item_id.0.as_str(),
                     site: bom.site_location_id.0.as_str(),
                     quantity: multiply(line.quantity_per_unit, line.comp_rate)?,
-                    allowance: line.scrap_allowance_rate,
+                    variable: line.variable_consumption,
+                    yield_factor: factory
+                        .component_yields
+                        .get(id)
+                        .copied()
+                        .unwrap_or(line.component_yield_pct)
+                        / Decimal::ONE_HUNDRED,
                 };
                 if parts.insert(key, part).is_some() {
                     return Err(error::invalid_start(format!(
@@ -249,11 +251,11 @@ impl<'a> Shop<'a> {
         let unknown = || error::invalid_plan(format!("the BOM has no part {path:?}"));
         let rate = self.source_rates.get(source.0.as_str());
         let mut denominator = *rate.ok_or_else(unknown)?;
-        let (mut numerator, mut gross) = (Decimal::ONE, Decimal::ONE);
+        let (mut numerator, mut yield_factor) = (Decimal::ONE, Decimal::ONE);
         for (index, key) in path.iter().enumerate() {
             let part = self.parts.get(&**key).ok_or_else(unknown)?;
             numerator = multiply(numerator, part.quantity)?;
-            gross = multiply(gross, add(Decimal::ONE, part.allowance)?)?;
+            yield_factor = multiply(yield_factor, part.yield_factor)?;
             if index + 1 < path.len() {
                 // The part is a phantom, and its own lines follow.
                 let rate = self.item_rates.get(&(part.item, part.site));
@@ -263,7 +265,11 @@ impl<'a> Shop<'a> {
         Ok(PartUse {
             numerator,
             denominator,
-            allowance: subtract(gross, Decimal::ONE)?,
+            variable: path
+                .last()
+                .and_then(|key| self.parts.get(&**key))
+                .is_some_and(|p| p.variable),
+            yield_factor,
         })
     }
 
@@ -466,7 +472,7 @@ impl<'a> Shop<'a> {
                         Some(step) => step.clone(),
                         None => self.step(&job.bom_revision_id, index)?.clone(),
                     };
-                    step.remaining_qty = operation.open_units(job.units());
+                    step.remaining_qty = job.step(index).open;
                     self.first_end(&step, start)?
                 }
             };

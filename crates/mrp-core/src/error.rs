@@ -115,7 +115,7 @@ pub(crate) fn no_good_unit(
         "{}an order that starts {} gives no whole good unit at a yield of {} percent",
         batch.unwrap_or_default(),
         start.normalize(),
-        source.yield_pct.normalize()
+        source.item_yield().normalize()
     );
     capture(ErrorType::NoGoodUnit {
         source_id: source.id.clone(),

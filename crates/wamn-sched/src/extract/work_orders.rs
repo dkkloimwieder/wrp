@@ -53,8 +53,7 @@ async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgR
                     o.planned_start_at::text AS raw_start,
                     CASE WHEN o.setup_time < 0 THEN -1 ELSE ceil(o.setup_time) END AS setup_s,
                     trunc(o.run_rate, 6) AS run_rate, o.planned_start_at,
-                    o.quantity AS target, coalesce(o.uom_id, w.uom_id) AS unit,
-                    lost.scrapped_before, w.scrapped_quantity - lost.scrapped_before AS scrapped_from
+                    o.quantity AS target, coalesce(o.uom_id, w.uom_id) AS unit
              FROM work_order w
              JOIN work_order_status ws ON ws.id = w.status_id
              JOIN item i ON i.id = w.item_id
@@ -63,14 +62,6 @@ async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgR
              JOIN unit_of_measure wu ON wu.id = w.uom_id
              LEFT JOIN unit_of_measure ou ON ou.id = o.uom_id
              JOIN work_center c ON c.id = o.work_center_id
-             CROSS JOIN LATERAL (
-                 -- OFFSET 0 keeps one result for each row, so PostgreSQL does not repeat this sum.
-                 -- Most orders have no scrap.
-                 SELECT CASE WHEN w.scrapped_quantity > 0 THEN (
-                            SELECT coalesce(sum(b.scrapped_quantity), 0) FROM work_order_operation b
-                            WHERE b.work_order_id = w.id AND b.line_number < o.line_number)
-                        ELSE 0 END AS scrapped_before OFFSET 0
-             ) lost
              WHERE ws.open AND os.open AND NOT EXISTS (
                  SELECT FROM production_execution_operation e
                  JOIN production_execution h ON h.id = e.production_execution_id
@@ -78,8 +69,7 @@ async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgR
                    AND h.ended_at IS NULL AND e.ended_at IS NULL AND e.started_at <= $1
              )
          )",
-        include_str!("../../../wamn-mrp/src/extract/operation_progress.sql"),
-        "SELECT s.*, p.bad_execution_units,
+        "SELECT s.*, t.conversion_rate,
                 ARRAY(
                     SELECT (l.number, l.quantity_per_unit::text) FROM work_order_operation_line l
                     JOIN work_order_operation_line_type t ON t.id = l.type_id
@@ -88,11 +78,8 @@ async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgR
                       AND t.code = 'input' AND ls.open
                       AND l.expected_quantity IS NULL AND l.quantity_per_unit > 0
                     ORDER BY l.line_number
-                ) AS ratio_lines,
-                (div(n, t.conversion_rate) + sign(mod(n, t.conversion_rate))) * 0.000001 AS remaining
-         FROM steps s JOIN progress p USING (work_operation_id)
-         JOIN unit_of_measure t ON t.id = s.unit
-         CROSS JOIN LATERAL (SELECT p.remaining * 1000000 AS n) scaled
+                ) AS ratio_lines
+         FROM steps s JOIN unit_of_measure t ON t.id = s.unit
          ORDER BY s.work_order_id, s.line_number"
     ))
     .bind(clock.snapshot_at)
@@ -106,7 +93,13 @@ pub(super) async fn load(
     routes: &Routes,
     fail_fast: bool,
     data: &mut Extracted,
-) -> Result<(), Error> {
+) -> Result<wamn_mrp::progress::Progress, Error> {
+    let work = wamn_mrp::progress::Progress::read_with(
+        db,
+        |name, _| error::quantity(name),
+        |order, reason| error::invalid_duration(order, "route", reason),
+    )
+    .await?;
     let rows = open_steps(db, clock).await?;
     let mut current: Option<SchedOrder> = None;
     let mut faults = Faults::default();
@@ -114,21 +107,27 @@ pub(super) async fn load(
         let id: Uuid = row.try_get("work_order_id")?;
         let number: &str = row.try_get("number")?;
         let op: &str = row.try_get("operation_number")?;
-        let bad_execution_units: Vec<String> = row.try_get("bad_execution_units")?;
+        let (step, bad_execution_units) =
+            &work.steps[&row.try_get::<Uuid, _>("work_operation_id")?];
         let bad_order_unit: Option<&str> = row.try_get("bad_order_unit")?;
         let bad_op_unit: Option<&str> = row.try_get("bad_op_unit")?;
-        let remaining = if bad_order_unit.is_some()
-            || bad_op_unit.is_some()
-            || !bad_execution_units.is_empty()
-        {
-            Decimal::ZERO
-        } else {
-            let remaining: Decimal = row.try_get("remaining").map_err(|_| error::quantity(op))?;
-            if remaining.is_zero() {
-                continue;
-            }
-            remaining
-        };
+        let (remaining, conversion) =
+            if bad_order_unit.is_some() || bad_op_unit.is_some() || !bad_execution_units.is_empty()
+            {
+                (Decimal::ZERO, Decimal::ONE)
+            } else {
+                let conversion: Decimal = row.try_get("conversion_rate")?;
+                let remaining = if conversion == Decimal::ONE {
+                    step.open
+                } else {
+                    mrp_core::qty::ceil_ratio(step.open, Decimal::ONE, conversion)
+                        .map_err(|_| error::quantity(op))?
+                };
+                if remaining.is_zero() {
+                    continue;
+                }
+                (remaining, conversion)
+            };
         let order_ref = OrderRef::WorkOrder(key(id));
         if let Some(order) = current.take_if(|order| order.order_ref != order_ref) {
             data.push(order, std::mem::take(&mut faults))?;
@@ -184,12 +183,22 @@ pub(super) async fn load(
             }
         };
         let start = timestamp(&row, clock, "planned_start_at", &mut faults)?;
-        let operation =
+        let mut operation =
             routes.operation(&row, &order.durable_key, remaining, start, &mut faults)?;
+        if remaining > Decimal::ZERO
+            && remaining.checked_mul(conversion) != Some(step.open)
+            && let sched_core::RunDuration::RatePerHour(rate) = operation.run_duration
+        {
+            operation.run_duration = sched_core::RunDuration::ConvertedRate {
+                rate,
+                conversion,
+                base_units: step.open,
+            };
+        }
         order.operations.push(operation);
     }
     if let Some(order) = current {
         data.push(order, faults)?;
     }
-    Ok(())
+    Ok(work)
 }

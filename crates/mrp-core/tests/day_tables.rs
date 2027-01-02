@@ -679,7 +679,7 @@ fn gear_yield(weekdays: bool) {
     b.buy(&bolt, 3);
     b.sale(&gear, 8, 10);
     let mut s = snapshot(b, weekdays);
-    s.sources[0].yield_pct = 80.into();
+    s.sources[0].operation_yields = vec![80.into()];
     let result = check(
         &s,
         &[

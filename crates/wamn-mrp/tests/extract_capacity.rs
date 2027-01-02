@@ -951,7 +951,7 @@ async fn a_need_that_hours_moved_gives_a_message_and_no_second_purchase(
         .await?;
     let wire = f.item("wire").await?;
     f.buy(wire, 1).await?;
-    f.component(bom, 1, wire, 1, 0).await?;
+    f.component(bom, 1, wire, 1, 100).await?;
     let shaft = f.item("shaft").await?;
     let other = f.bom("shaft route", shaft).await?;
     f.make(shaft, other, 2).await?;
@@ -1923,7 +1923,7 @@ async fn replan_commitment(
     } else {
         let part = f.item("part").await?;
         f.buy(part, 0).await?;
-        f.component(bom, 1, part, 1, 0).await?;
+        f.component(bom, 1, part, 1, 100).await?;
         if matches!(case, HorizonCase::Stocked) {
             f.stock("stock", part, 16).await?;
         }
@@ -2032,7 +2032,7 @@ async fn distant_job(pool: PgPool, capacity: bool, policy: HorizonPolicy) -> Res
     assembly_policy(&pool, policy).await?;
     let part = f.item("part").await?;
     f.buy(part, 0).await?;
-    f.component(bom, 1, part, 1, 0).await?;
+    f.component(bom, 1, part, 1, 100).await?;
     f.stock("stock", part, 16).await?;
     let sale = f
         .sales_line(f.sales_order("sale").await?, 1, item, 16, 0, 1)
@@ -2301,7 +2301,7 @@ async fn row_11_horizon_keeps_open_inputs_through_two_jobs(pool: PgPool) -> Resu
     f.buy(raw, 0).await?;
     let assembly = f.work_order("assembly", item, 16, 0, 4, 7).await?;
     let supplier = f.work_order("supplier", part, 16, 0, 3, 4).await?;
-    let line = f.work_order_input(assembly, 1, part, 16, 0, 0).await?;
+    let line = f.work_order_input(assembly, 1, part, 16, 0, 100).await?;
     f.lock(
         f.allocation("part").await?,
         1,
@@ -2311,7 +2311,7 @@ async fn row_11_horizon_keeps_open_inputs_through_two_jobs(pool: PgPool) -> Resu
         16,
     )
     .await?;
-    f.work_order_input(supplier, 1, raw, 16, 5, 0).await?;
+    f.work_order_input(supplier, 1, raw, 16, 5, 100).await?;
     let data = extract(&pool, &short_run(true).extract).await?;
     let result = plan(&data.snapshot)?;
     assert_eq!(result.requirements.len(), 2);
@@ -2379,7 +2379,7 @@ async fn row_11_horizon_reserved_output_keeps_its_inputs(pool: PgPool) -> Result
     let part = f.item("part").await?;
     f.buy(part, 0).await?;
     let job = f.work_order("assembly", item, 16, 0, 3, 4).await?;
-    f.work_order_input(job, 1, part, 16, 0, 0).await?;
+    f.work_order_input(job, 1, part, 16, 0, 100).await?;
     let sale = f
         .sales_line(f.sales_order("sale").await?, 1, item, 16, 0, 7)
         .await?;
@@ -2412,9 +2412,9 @@ async fn row_11_horizon_converted_transfer_supplies_planned_subassembly(
     let parent = f.item("parent").await?;
     f.buy(parent, 0).await?;
     let assembly = f.work_order("assembly", parent, 16, 0, 4, 7).await?;
-    f.work_order_input(assembly, 1, part, 16, 0, 0).await?;
+    f.work_order_input(assembly, 1, part, 16, 0, 100).await?;
     let raw = f.item("raw").await?;
-    f.component(bom, 1, raw, 1, 0).await?;
+    f.component(bom, 1, raw, 1, 100).await?;
     let mut origin = f.clone();
     origin.site = f.site("origin", f.site.subsidiary, 31).await?;
     origin.policy(raw, Default::default()).await?;
@@ -2466,7 +2466,7 @@ async fn row_12_horizon_refill_ignores_expiry_after_the_horizon(pool: PgPool) ->
     let parent = f.item("parent").await?;
     f.buy(parent, 0).await?;
     let job = f.work_order("assembly", parent, 1, 0, 3, 4).await?;
-    f.work_order_input(job, 1, item, 1, 0, 0).await?;
+    f.work_order_input(job, 1, item, 1, 0, 100).await?;
     let po = f.purchase_order("supply").await?;
     f.purchase_line(po, 1, item, 9, 0, 3).await?;
     f.purchase_line(po, 2, item, 16, 0, 9).await?;

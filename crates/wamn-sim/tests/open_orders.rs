@@ -85,7 +85,7 @@ async fn a_run_continues_the_open_orders(pool: PgPool) -> TestResult {
     sqlx::raw_sql(
         "UPDATE work_order_operation SET quantity = 5;
          UPDATE work_order_operation_line l SET expected_quantity =
-                 5 * b.quantity_per_unit * (1 + b.scrap_allowance_rate)
+                 5 * b.quantity_per_unit
              FROM bom_operation_line b WHERE b.id = l.bom_operation_line_id;
          UPDATE work_order_operation_line SET expected_quantity = 20
              WHERE bom_operation_line_id IS NULL;
@@ -155,7 +155,7 @@ async fn a_run_continues_the_open_orders(pool: PgPool) -> TestResult {
     assert_eq!(states(first), [(true, zero), (true, zero)]);
     assert_eq!(states(second), [(false, 5.into()), (true, zero)]);
     assert_eq!(states(third), [(true, 2.into()), (true, zero)]);
-    // A conversion puts the parts of a phantom at the first operation.
+    // The second operation consumes the kit and its bolts.
     let bolts = |job: &Job| {
         let line = job
             .lines
@@ -163,13 +163,14 @@ async fn a_run_continues_the_open_orders(pool: PgPool) -> TestResult {
             .find(|line| line.node.item_id == ExtKey(f.bolt.to_string()));
         line.map(|line| (line.operation, line.needed))
     };
-    assert_eq!(bolts(first), Some((0, 20.into())));
+    assert_eq!(bolts(first), Some((1, 20.into())));
     assert!(first.lines.iter().all(|line| !line.taken));
     let taken: Vec<_> = second.lines.iter().map(|line| line.taken).collect();
-    assert_eq!(taken, [true, true, false]);
-    // The order took six units of both parts, but needs only 5.1 shells.
+    assert_eq!(taken, [true, false, false]);
+    // The first step took six shells and needs only 5.1. The bolts still wait.
     let before: Vec<_> = second.lines.iter().map(|line| line.before).collect();
-    assert_eq!(before, [Decimal::new(51, 1), 6.into(), zero]);
+    assert_eq!(before, [Decimal::new(51, 1), zero, zero]);
+    assert_eq!(bolts(second), Some((1, 20.into())));
 
     let nodes = base.opening.transfers.iter();
     let mut moving: Vec<_> = nodes
@@ -296,8 +297,7 @@ async fn an_order_with_its_own_values_has_a_name_and_a_reason(pool: PgPool) -> T
          UPDATE work_order_operation o SET work_center_id =
                  (SELECT id FROM work_center WHERE number = 'test-press')
              FROM steps s WHERE s.id = o.id AND s.number = 'W3' AND s.line_number = 10;
-         UPDATE work_order_operation_line l SET expected_quantity = 1
-             FROM steps s, item i WHERE s.id = l.work_order_operation_id AND i.id = l.item_id
+         DELETE FROM work_order_operation_line l USING steps s, item i WHERE s.id = l.work_order_operation_id AND i.id = l.item_id
                AND s.number = 'W4' AND i.number = 'test-motor';
          DELETE FROM work_order_operation_line l USING steps s
              WHERE s.id = l.work_order_operation_id AND s.number = 'W5';
@@ -323,8 +323,7 @@ async fn an_order_with_its_own_values_has_a_name_and_a_reason(pool: PgPool) -> T
         [
             "5 open work orders cannot start the simulation: W1 (its operation 20 has another run \
              rate than the BOM), W2 (its operation 10 has another setup time than the BOM), W3 \
-             (its operation 10 has another work center than the BOM), W4 (its part test-motor has \
-             another need than in the BOM), W5 (it has no operations)."
+             (its operation 10 has another work center than the BOM), W4 (it does not have the part test-motor of the BOM), W5 (it has no operations)."
         ]
     );
     sqlx::query(
@@ -339,7 +338,7 @@ async fn an_order_with_its_own_values_has_a_name_and_a_reason(pool: PgPool) -> T
         return Err("not one job".into());
     };
     assert!(job.operations.iter().all(|row| row.before_s == (0, 0)));
-    assert_eq!(job.operations[1].open_units(job.units()), Decimal::ZERO);
+    assert_eq!(job.step(1).open, Decimal::ZERO);
     start_run(&pool, short().into())
         .await?
         .complete(|_| {})
@@ -373,5 +372,320 @@ async fn an_imported_partial_operation_counts_as_started(pool: PgPool) -> TestRe
     assert_eq!(job.operations[0].done_qty, Decimal::ONE);
     assert_eq!(job.operations[0].status, OperationStatus::Waiting);
     assert!(job.started_before);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn converted_kit_keeps_its_ratio(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    sqlx::query("UPDATE bom_operation_line SET quantity_per_unit=1,component_yield_pct=CASE WHEN item_id=$1 THEN 80 ELSE 100 END WHERE item_id IN ($1,$2)").bind(f.kit).bind(f.bolt).execute(&pool).await?;
+    let id = planned(&pool, f.pump, 1).await?[0];
+    converted(&pool, id, "kit").await?;
+    sqlx::raw_sql("UPDATE bom_operation_line SET component_yield_pct=100;
+ UPDATE work_order SET start_qty=100,quantity=90;
+ UPDATE work_order_operation SET quantity=100;
+ UPDATE work_order_operation_line SET expected_quantity=CASE WHEN bom_operation_line_id IS NULL THEN 125 ELSE 100 END").execute(&pool).await?;
+    let data = start_data(&pool, &prepare(&pool, short()).await?).await?;
+    let job = &data.bases[0].opening.jobs[0].1;
+    let leaf = job
+        .lines
+        .iter()
+        .find(|line| line.node.item_id.0 == f.bolt.to_string())
+        .ok_or("missing bolt")?;
+    assert_eq!(leaf.needed, Decimal::from(125));
+    Ok(())
+}
+
+// Compare two groups of ten real orders with the SQL used by the schedulers.
+async fn compare_jobs(pool: &PgPool, whole: bool) -> TestResult {
+    use factory::decimal;
+    use mrp_core::qty;
+    let f = Factory::new(pool, "UTC").await?;
+    let sale = f.west.sales_order("route").await?;
+    f.west.sales_line(sale, 1, f.pump, 60, 0, 10).await?;
+    sqlx::query("UPDATE bom_operation_line SET quantity_per_unit=1,component_yield_pct=CASE WHEN item_id=$1 THEN 80 ELSE 100 END WHERE item_id IN ($1,$2)").bind(f.kit).bind(f.bolt).execute(pool).await?;
+    let partial = if whole { 4 } else { 5 };
+    // Starts, press yield, bench yield, press loss, built units and press state.
+    let rows = [
+        ("100", "90", "100", partial, 45, "open"),
+        ("100", "90", "100", 0, 0, "running"),
+        ("100", "90", "100", 10, 0, "open"),
+        ("100", "90", "90", 15, 0, "open"),
+        ("200", "95", "90", 20, 81, "closed"),
+        ("200", "95", "90", 8, 0, "closed"),
+        ("100", "90", "33.333333", 0, 0, "open"),
+        ("12", "95", "90", 0, 0, "open"),
+        ("100", "100", "100", 0, 50, "open"),
+        (
+            if whole { "20" } else { "10.526316" },
+            "95",
+            "100",
+            0,
+            0,
+            "open",
+        ),
+    ];
+    let ids = planned(pool, f.pump, rows.len()).await?;
+    let mut jobs = Vec::new();
+    for (index, (id, (starts, press, bench, loss, built, state))) in
+        ids.into_iter().zip(rows).enumerate()
+    {
+        let job = converted(pool, id, &format!("J{index}")).await?;
+        let (starts, press, bench, loss, built) = (
+            decimal(starts),
+            decimal(press),
+            decimal(bench),
+            Decimal::from(loss),
+            Decimal::from(built),
+        );
+        sqlx::query("UPDATE work_order SET start_qty=$2,quantity=$2-$3,scrapped_quantity=$3,built_quantity=$4 WHERE id=$1")
+     .bind(job).bind(starts).bind(loss).bind(built).execute(pool).await?;
+        sqlx::query("UPDATE work_order_operation SET quantity=$2,operation_yield_pct=CASE WHEN line_number=10 THEN $3 ELSE $4 END,
+      scrapped_quantity=CASE WHEN line_number=10 THEN $5 ELSE 0 END,
+      status_id=CASE WHEN line_number=10 AND $6 THEN (SELECT id FROM work_order_operation_status WHERE code='closed') ELSE status_id END
+      WHERE work_order_id=$1").bind(job).bind(starts).bind(press).bind(bench).bind(loss).bind(state=="closed").execute(pool).await?;
+        resize_inputs(pool, job, starts, whole, None).await?;
+        jobs.push((job, starts, press, bench, loss, built, state));
+    }
+    sqlx::query("UPDATE unit_of_measure_type SET whole_units=$1")
+        .bind(whole)
+        .execute(pool)
+        .await?;
+    sqlx::raw_sql("UPDATE bom_operation_line SET component_yield_pct=100;
+ UPDATE bom_operation SET operation_yield_pct=100;
+ INSERT INTO production_execution(number,site_location_id,started_at)
+ SELECT 'exec',site_location_id,'2026-01-02' FROM work_order WHERE number='J1';
+ INSERT INTO production_execution_operation(production_execution_id,line_number,number,work_order_operation_id,work_center_id,started_at,completed_quantity,uom_id)
+ SELECT e.id,1,'press',o.id,o.work_center_id,e.started_at,2,w.uom_id FROM production_execution e CROSS JOIN work_order w
+ JOIN work_order_operation o ON o.work_order_id=w.id WHERE w.number='J1' AND o.line_number=10").execute(pool).await?;
+    let data = start_data(pool, &prepare(pool, short()).await?).await?;
+    let progress = wamn_mrp::progress::Progress::read(&mut *pool.acquire().await?).await?;
+    use sqlx::Row as _;
+    let mut balances = std::collections::BTreeMap::<Uuid, _>::new();
+    for line in progress
+        .parts(
+            &mut *pool.acquire().await?,
+            "UTC",
+            chrono::NaiveDate::default(),
+        )
+        .await?
+    {
+        if line.row.try_get::<Uuid, _>("item_id")? == f.bolt {
+            balances.insert(
+                line.row.try_get("work_order_id")?,
+                line.quantity.ok_or("missing balance")?,
+            );
+        }
+    }
+    for (id, starts, press, bench, loss, built, state) in jobs {
+        let job = &data.bases[0]
+            .opening
+            .jobs
+            .iter()
+            .find(|(key, _)| *key == format!("order:{id}"))
+            .ok_or("missing job")?
+            .1;
+        let press = if state == "closed" {
+            Decimal::ONE_HUNDRED
+        } else {
+            press
+        };
+        let net = qty::in_work(starts, loss);
+        let input = qty::expected_units(net, [(press, loss)].into_iter());
+        let output = qty::good_output(
+            qty::expected_units(net, [(press, loss), (bench, Decimal::ZERO)].into_iter()),
+            Decimal::ONE,
+            Decimal::ONE,
+            whole,
+        )?;
+        let left = output - built;
+        let work = qty::remaining_work(net, left, output)?;
+        let waiting = qty::remaining_work(input, left, output)?;
+        let need = qty::part_need(input, Decimal::ONE, decimal("0.8"), Decimal::ONE, whole)?;
+        let observed = &progress.jobs[&id].work;
+        assert_eq!(
+            (
+                observed.good,
+                observed.steps[1].input,
+                observed.steps[1].open
+            ),
+            (left, input, waiting)
+        );
+        assert_eq!(job.step(0).open, observed.steps[0].open);
+        let step = observed.steps[1];
+        assert_eq!(
+            (
+                step.material_input,
+                step.units,
+                balances[&id],
+                step.receipt.ok_or("missing receipt")? + built
+            ),
+            (input, waiting, need, output)
+        );
+        let bolts = job
+            .lines
+            .iter()
+            .find(|l| l.node.item_id.0 == f.bolt.to_string())
+            .ok_or("missing bolts")?;
+        assert_eq!(
+            (job.start_qty, job.step(1).units, job.quantity, bolts.needed),
+            (work, waiting, left, need),
+            "{id}"
+        );
+        assert_eq!(job.operations[1].done_qty, Decimal::ZERO);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn fractional_open_jobs_match_extraction(pool: PgPool) -> TestResult {
+    compare_jobs(&pool, false).await
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn whole_open_jobs_match_extraction(pool: PgPool) -> TestResult {
+    compare_jobs(&pool, true).await
+}
+
+#[path = "open_orders/random.rs"]
+mod random;
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn exact_per_unit(pool: PgPool) -> TestResult {
+    random::owner::part_case(&pool, 4, 1).await
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn exact_target(pool: PgPool) -> TestResult {
+    random::owner::part_case(&pool, 100, 100).await
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn exact_zero(pool: PgPool) -> TestResult {
+    random::owner::part_case(&pool, 10, 0).await
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn exact_product_fault(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let id = planned(&pool, f.pump, 1).await?[0];
+    converted(&pool, id, "tiny").await?;
+    sqlx::query("UPDATE work_order_operation SET operation_yield_pct=0.001")
+        .execute(&pool)
+        .await?;
+    let e = wamn_mrp::extract(
+        &pool,
+        &wamn_mrp::ExtractOptions::new(factory::mrp::snapshot_at()),
+    )
+    .await
+    .err()
+    .ok_or("accepted zero yield")?;
+    assert!(
+        e.to_string().contains("tiny") && e.to_string().contains("yield"),
+        "{e}"
+    );
+    let at = factory::mrp::snapshot_at();
+    let settings = prepare(&pool, short()).await?;
+    let policy = &short().policies[0];
+    let options = wamn_sched::ExtractOptions {
+        snapshot_at: at,
+        horizon_end_at: at + chrono::Duration::days(40),
+        capacity_mode: sched_core::CapacityMode::Finite,
+        direction: sched_core::Direction::Forward,
+        material_mode: sched_core::MaterialConstraintMode::Off,
+        supply_links: Some(policy.supply_links),
+        material_scope: policy.material_scope,
+        max_days_early: 0,
+        priority_policy: sched_core::PriorityPolicy::DueDate,
+        fail_fast: true,
+        mrp_run_id: None,
+    };
+    for message in [
+        wamn_sched::run(
+            &pool,
+            &wamn_sched::RunOptions {
+                extract: options,
+                run_type: wamn_sched::RunType::Simulation,
+            },
+        )
+        .await
+        .err()
+        .ok_or("schedule accepted zero yield")?
+        .to_string(),
+        start_data(&pool, &settings)
+            .await
+            .err()
+            .ok_or("factory accepted zero yield")?
+            .to_string(),
+    ] {
+        assert!(
+            message.contains("tiny") && message.contains("yield"),
+            "{message}"
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn firm_parts_keep_their_quantity(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    let line: Uuid = sqlx::query_scalar(
+        "UPDATE bom_operation_line SET item_id=$1, quantity_per_unit=2 WHERE item_id=$2 RETURNING id",
+    )
+    .bind(f.bolt)
+    .bind(f.slow)
+    .fetch_one(&pool)
+    .await?;
+    let sale = f.west.sales_order("valves").await?;
+    f.west.sales_line(sale, 1, f.valve, 10, 0, 9).await?;
+    let first = planned(&pool, f.valve, 1).await?[0];
+    wamn_mrp::firm_planned_order(&pool, first).await?;
+
+    sqlx::query("UPDATE bom_operation_line SET quantity_per_unit=3 WHERE id=$1")
+        .bind(line)
+        .execute(&pool)
+        .await?;
+    f.west.sales_line(sale, 2, f.valve, 10, 0, 18).await?;
+    let next = planned(&pool, f.valve, 1).await?[0];
+    let needs: Vec<(bool, Decimal)> = sqlx::query_as(
+        "SELECT demand_firm_planned_order_line_id IS NOT NULL AS firm, required_qty
+         FROM mrp_requirement WHERE item_id=$1 AND mrp_run_id =
+             (SELECT mrp_run_id FROM mrp_planned_order WHERE id=$2)
+         ORDER BY firm DESC",
+    )
+    .bind(f.bolt)
+    .bind(next)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(needs, [(true, 20.into()), (false, 30.into())]);
+
+    let data = start_data(&pool, &prepare(&pool, short()).await?).await?;
+    let job = &data.bases[0].opening.jobs[0].1;
+    assert_eq!(job.quantity, 10.into());
+    assert_eq!(job.lines[0].node.item_id, ExtKey(f.bolt.to_string()));
+    assert_eq!(job.lines[0].needed, 20.into());
+    Ok(())
+}
+
+async fn resize_inputs(
+    pool: &PgPool,
+    job: Uuid,
+    start: Decimal,
+    whole: bool,
+    extra: Option<Uuid>,
+) -> TestResult {
+    let rows:Vec<(Uuid,Uuid,Decimal,Decimal)>=sqlx::query_as("SELECT l.id,l.item_id,trim_scale(coalesce(l.ratio_numerator,1)),trim_scale(coalesce(l.ratio_denominator,1))
+        FROM work_order_operation_line l JOIN work_order_operation o ON o.id=l.work_order_operation_id WHERE o.work_order_id=$1").bind(job).fetch_all(pool).await?;
+    for (id, item, n, d) in rows {
+        let total = mrp_core::qty::part_need(start, n, d, Decimal::ONE, whole)?;
+        let extra = if Some(item) == extra {
+            Decimal::TWO
+        } else {
+            Decimal::ZERO
+        };
+        sqlx::query("UPDATE work_order_operation_line SET expected_quantity=$2 WHERE id=$1")
+            .bind(id)
+            .bind(total + extra)
+            .execute(pool)
+            .await?;
+    }
     Ok(())
 }

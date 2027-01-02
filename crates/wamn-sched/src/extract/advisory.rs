@@ -31,6 +31,8 @@ struct Advisory {
     due_at: Option<DateTime<Utc>>,
     quantity: Option<Decimal>,
     // Fail fast reports the first bad column, so keep this field after quantity.
+    inputs: Vec<Decimal>,
+    ids: Vec<Uuid>,
     start_qty: Option<Decimal>,
     raw_release_date: String,
     raw_receipt_date: String,
@@ -106,8 +108,8 @@ async fn late_orders(
                     NULL::date AS stored_need
              FROM mrp_planned_order WHERE mrp_run_id = $1 AND order_type = 'work'
              UNION ALL
-             SELECT id, origin_run_id, origin_planned_order_id, site_location_id,
-                    receipt_date, available_date, mrp_due_date
+             SELECT id, NULL::uuid, NULL::uuid, site_location_id,
+                    receipt_date, available_date, coalesce(first_need_date,mrp_due_date)
              FROM mrp_firm_planned_order WHERE status = 'firmed' AND order_type = 'work'
          ), needs AS (
              SELECT w.id, min(r.need_date) AS first_need FROM work w
@@ -152,38 +154,46 @@ pub(super) async fn load(
         "WITH advisory AS (
              SELECT 'firm_planned_order' AS order_type, f.id, f.item_id, f.site_location_id, f.demand_pool_id,
                     f.release_date, f.receipt_date, f.quantity, f.start_qty, f.bom_revision_id,
-                    f.origin_run_id, f.origin_planned_order_id, p.split_index
+                    f.origin_run_id, f.origin_planned_order_id, f.origin_split_index AS split_index,f.origin_admission_seq AS admission_seq
              FROM mrp_firm_planned_order f
-             LEFT JOIN mrp_planned_order p ON p.mrp_run_id = f.origin_run_id AND p.id = f.origin_planned_order_id
              WHERE f.status = 'firmed' AND f.order_type = 'work'
              UNION ALL
              SELECT 'planned', id, item_id, site_location_id, demand_pool_id,
-                    release_date, receipt_date, quantity, start_qty, bom_revision_id, mrp_run_id, id, split_index
+                    release_date, receipt_date, quantity, start_qty, bom_revision_id, mrp_run_id, id, split_index,(SELECT admission_seq FROM mrp_run WHERE id=$1)
              FROM mrp_planned_order p
              WHERE mrp_run_id = $1 AND order_type = 'work'
                AND NOT EXISTS (SELECT 1 FROM mrp_firm_planned_order c
                                WHERE c.origin_run_id = p.mrp_run_id AND c.origin_planned_order_id = p.id)
          ), headers AS (
-             SELECT order_type, id, item_id, site_location_id, demand_pool_id, bom_revision_id, split_index,
-                    origin_run_id, origin_planned_order_id,
+             SELECT coalesce(y.ids,'{}') AS ids,coalesce(y.inputs,'{}') AS inputs, order_type, id, item_id, site_location_id, demand_pool_id, bom_revision_id, split_index,
+                    origin_run_id, origin_planned_order_id,admission_seq,
                     CASE WHEN $3 OR isfinite(release_date) THEN release_date END AS release_date,
                     CASE WHEN $3 OR isfinite(receipt_date) THEN receipt_date END AS receipt_date,
                     CASE WHEN $3 OR abs(quantity) < 'Infinity' THEN quantity END AS quantity,
                     CASE WHEN $3 OR abs(start_qty) < 'Infinity' THEN start_qty END AS start_qty,
                     release_date::text AS raw_release_date, receipt_date::text AS raw_receipt_date,
                     quantity::text AS raw_quantity, start_qty::text AS raw_start_qty
-             FROM advisory
+             FROM advisory a LEFT JOIN LATERAL (
+                 SELECT array_agg(bom_operation_id ORDER BY position) AS ids,
+                        array_agg(input_pct ORDER BY position) AS inputs
+                 FROM (
+                     SELECT position,bom_operation_id,input_pct FROM mrp_firm_operation
+                     WHERE a.order_type='firm_planned_order' AND firm_planned_order_id=a.id
+                     UNION ALL
+                     SELECT position,bom_operation_id,input_pct FROM mrp_run_operation
+                     WHERE a.order_type='planned' AND mrp_run_id=$1 AND bom_revision_id=a.bom_revision_id
+                 ) steps
+             ) y ON true
          )
          SELECT a.*, i.number AS item_number, l.number AS site_number, p.number AS pool_number,
                 b.number AS bom_number,
                 row_number() OVER (
-                    ORDER BY a.split_index, origin.admission_seq, a.origin_run_id, a.origin_planned_order_id
+                    ORDER BY a.split_index, a.admission_seq, a.origin_run_id, a.origin_planned_order_id
                 ) AS rank,
                 ", wamn_mrp::day_start_sql!("a.release_date - nullif($4::integer, -1)", "$2"), " AS earliest_start_at,
                 ", wamn_mrp::day_start_sql!("coalesce(due.due_date, a.receipt_date)", "$2"), " AS due_at
          FROM headers a JOIN item i ON i.id = a.item_id
          LEFT JOIN unnest($5::uuid[], $6::date[]) due(id, due_date) ON due.id = a.id
-         LEFT JOIN mrp_run origin ON origin.id = a.origin_run_id
          JOIN bom_revision r ON r.id = a.bom_revision_id
          JOIN bom b ON b.id = r.bom_id
          JOIN location l ON l.id = a.site_location_id
@@ -255,7 +265,23 @@ pub(super) async fn load(
         // Operations process every unit started, including the later scrap.
         let start_qty = row.start_qty.unwrap_or_default();
         let mut operations = Vec::new();
-        for step in steps {
+        for (index, step) in steps.iter().enumerate() {
+            let id: Uuid = step.try_get("bom_operation_id")?;
+            if !row.ids.is_empty()
+                && (row.ids.len() != steps.len() || row.ids.get(index) != Some(&id))
+            {
+                let reason = format!("BOM {} route changed after planning.", row.bom_number);
+                faults
+                    .report_header(error::missing_bom_operation(&durable_key, &reason), reason)?;
+                break;
+            }
+            let start_qty = mrp_core::qty::at_operation(
+                start_qty,
+                row.inputs
+                    .get(index)
+                    .copied()
+                    .unwrap_or(Decimal::ONE_HUNDRED),
+            );
             faults.line_number = step.try_get("line_number")?;
             operations.push(routes.operation(step, &durable_key, start_qty, None, &mut faults)?);
         }

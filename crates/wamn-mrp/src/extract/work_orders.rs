@@ -9,7 +9,7 @@ use chrono::NaiveDate;
 use mrp_core::{
     CapacityInput, CapacityOperation, DemandOccurrence, DemandRef, EnabledSupply, ExistingOrder,
     ExtKey, PlanningSnapshot, PoolNodeKey, RemainingOperation, StoredOperation, SupplyOccurrence,
-    SupplyType, qty,
+    SupplyType,
 };
 use rust_decimal::{Decimal, RoundingStrategy};
 use sqlx::{FromRow, PgConnection, Row};
@@ -31,6 +31,7 @@ pub(super) struct Input {
     bom_operation_line_id: Option<Uuid>,
     uom_id: Option<Uuid>,
     pub(super) need_date: NaiveDate,
+    #[sqlx(skip)]
     quantity: Option<Decimal>,
     referenced: bool,
 }
@@ -45,10 +46,10 @@ struct Output {
     site_location_id: Uuid,
     demand_pool_id: Uuid,
     bom_id: Option<Uuid>,
-    remaining: Decimal,
+    scrapped_quantity: Decimal,
+
     built_quantity: Decimal,
     quantity: Decimal,
-    // Units started without the lost ones.
     start_qty: Decimal,
     uom_id: Uuid,
     conversion_rate: Option<Decimal>,
@@ -63,16 +64,18 @@ pub(super) async fn load(
     timezone: &str,
     out: &mut Occurrences<'_>,
     scheduled: Option<(&BTreeSet<Uuid>, &BTreeSet<Uuid>)>,
+    progress: &crate::progress::Progress,
 ) -> Result<Vec<Input>, Error> {
     let mut pending = Vec::new();
     let (scheduled, ejected) = scheduled.unzip();
-    let jobs_with_inputs = load_inputs(db, timezone, out, &mut pending, scheduled).await?;
+    let jobs_with_inputs =
+        load_inputs(db, timezone, out, &mut pending, scheduled, progress).await?;
     let rows = sqlx::query_as::<_, Output>(
         "SELECT coalesce(f.mrp_start_date, f.release_date) AS mrp_start,
                 coalesce(f.mrp_due_date, f.available_date) AS mrp_due,
                 w.id, w.number, w.item_id, w.site_location_id, w.demand_pool_id, w.uom_id, w.bom_id,
-                greatest(0, w.quantity - w.built_quantity) AS remaining, w.built_quantity,
-                w.quantity, w.start_qty - w.scrapped_quantity AS start_qty, u.conversion_rate,
+                w.scrapped_quantity, w.built_quantity,
+                w.quantity, w.start_qty, u.conversion_rate,
                 w.built_quantity = 0 AND w.scrapped_quantity = 0 AND NOT EXISTS (
                     SELECT 1 FROM work_order_operation o
                     JOIN work_order_operation_line l ON l.work_order_operation_id = o.id
@@ -104,12 +107,22 @@ pub(super) async fn load(
     for row in rows {
         // Core requires each input to name an existing supply. A job with
         // no output left can still have material to consume.
-        if row.remaining.is_zero() && !jobs_with_inputs.contains(&row.id) {
+        if row.quantity <= row.built_quantity && !jobs_with_inputs.contains(&row.id) {
             continue;
         }
         let rate = row
             .conversion_rate
             .ok_or_else(|| error::wrong_work_order_uom(&row.number, None, Some(row.uom_id)))?;
+        let good = base_quantity(row.quantity, rate)?;
+        let built = base_quantity(row.built_quantity, rate)?;
+        let remaining = progress
+            .jobs
+            .get(&row.id)
+            .map_or_else(|| (good - built).max(Decimal::ZERO), |j| j.work.good);
+        let good = remaining + built;
+        if remaining.is_zero() && !jobs_with_inputs.contains(&row.id) {
+            continue;
+        }
         // Keep a hard endpoint without a date or free output.
         let rejected = ejected.is_some_and(|ids| ids.contains(&row.id));
         let mut supply = out.receipt(
@@ -117,7 +130,7 @@ pub(super) async fn load(
             row.id,
             format!("order:{}", row.id),
             node(row.item_id, row.site_location_id, row.demand_pool_id),
-            base_quantity(row.remaining, rate)?,
+            remaining,
             if rejected {
                 None
             } else {
@@ -134,16 +147,13 @@ pub(super) async fn load(
             .map(|(start, due)| mrp_core::MrpDates { start, due });
         supply.wanted_date = before(row.required_completion_date, row.planned_end_date);
         supply.bom_id = row.bom_id.map(key);
-        supply.received_qty = base_quantity(row.built_quantity, rate)?;
-        // Built units are good units. The rest of the units started is still to be processed.
-        let mut unprocessed = supply.remaining_qty;
-        if row.start_qty != row.quantity {
-            let start_qty = base_quantity(row.start_qty, rate)?;
+        supply.received_qty = built;
+        let start_qty = base_quantity(
+            mrp_core::qty::in_work(row.start_qty, row.scrapped_quantity),
+            rate,
+        )?;
+        if start_qty != good {
             supply.start_qty = Some(start_qty);
-            if !unprocessed.is_zero() {
-                let good = base_quantity(row.quantity, rate)?;
-                unprocessed = qty::ceil_ratio(unprocessed, start_qty, good)?;
-            }
         }
         supply.started = !row.unstarted;
         supply.start_date = row.planned_start_date;
@@ -169,10 +179,10 @@ pub(super) async fn load(
                 // The planned interval is over, but the job is not. The rates give
                 // the days that its open operations still need. Without rates, the
                 // job counts with its whole planned interval.
-                undated.insert(row.id, (out.supplies.len(), unprocessed));
+                undated.insert(row.id, out.supplies.len());
             }
         } else {
-            undated.insert(row.id, (out.supplies.len(), unprocessed));
+            undated.insert(row.id, out.supplies.len());
         }
         out.supplies.push(supply);
     }
@@ -184,6 +194,7 @@ pub(super) async fn load(
         estimate_durations(
             db,
             &undated,
+            progress,
             &mut out.supplies,
             out.snapshot.capacity.is_some(),
         )
@@ -194,6 +205,7 @@ pub(super) async fn load(
 
 #[derive(sqlx::FromRow)]
 struct Operation {
+    id: Uuid,
     work_order_id: Uuid,
     conversion_rate: Option<Decimal>,
     #[sqlx(flatten)]
@@ -208,7 +220,7 @@ async fn undated_operations(
     // Return NULL for invalid numbers so sqlx never decodes nonfinite decimals.
     Ok(sqlx::query_as::<_, Operation>(
         "WITH operations AS (
-             SELECT o.work_order_id, o.line_number, o.number, o.work_center_id, o.uom_id,
+             SELECT o.id,o.work_order_id, o.line_number, o.number, o.work_center_id, o.uom_id,
                     o.run_rate IS NOT NULL AS has_rate,
                     CASE WHEN o.run_rate > 0 AND o.run_rate < 'Infinity' THEN o.run_rate END AS rate,
                     CASE WHEN o.setup_time IS NULL THEN 0
@@ -218,10 +230,10 @@ async fn undated_operations(
              WHERE o.work_order_id = ANY($1) AND s.open
          )
          -- Only edit checks meet a site without a calendar. Runs have already stopped.
-         SELECT o.work_order_id, o.number, o.work_center_id,
+         SELECT o.work_order_id, o.number, o.work_center_id, o.id,
                 coalesce(c.workday_mask, 127::smallint) AS workday_mask, u.conversion_rate,
                 o.rate, o.setup
-         FROM operations o JOIN work_order w ON w.id = o.work_order_id
+         FROM operations o JOIN work_order w ON w.id = o.work_order_id JOIN unit_of_measure wu ON wu.id=w.uom_id
          JOIN item i ON i.id = w.item_id
          LEFT JOIN unit_of_measure u ON u.id = coalesce(o.uom_id, w.uom_id)
                                     AND u.uom_type_id = i.uom_type_id
@@ -257,17 +269,21 @@ pub(super) async fn undated_faults(
     snapshot: &PlanningSnapshot,
     faults: &mut Vec<super::CatalogFault>,
 ) -> Result<(), Error> {
-    let jobs = sqlx::query_scalar(concat!(
-        include_str!("open_inputs.sql"),
+    let progress = crate::progress::Progress::read(db).await?;
+    let mut ids = Vec::<Uuid>::new();
+    for input in progress.parts(db, timezone, snapshot.snapshot_date).await? {
+        if input.open
+            && input.row.try_get::<NaiveDate, _>("need_date")? <= snapshot.calc_horizon_date
+        {
+            ids.push(input.row.try_get("work_order_id")?);
+        }
+    }
+    let jobs = sqlx::query_scalar(
         "SELECT w.id FROM work_order w JOIN work_order_status s ON s.id = w.status_id
          WHERE s.open AND (w.planned_start_at IS NULL OR w.planned_end_at IS NULL)
-           AND (w.quantity > w.built_quantity OR w.id IN (
-               SELECT work_order_id FROM open_inputs WHERE need_date <= $3
-           ))"
-    ))
-    .bind(timezone)
-    .bind(snapshot.snapshot_date)
-    .bind(snapshot.calc_horizon_date)
+           AND (w.quantity > w.built_quantity OR w.id=ANY($1))",
+    )
+    .bind(ids)
     .fetch_all(&mut *db)
     .await?;
     let rows = undated_operations(db, jobs).await?;
@@ -292,27 +308,27 @@ pub(super) async fn undated_faults(
 /// If it has operations and none is open, it needs no more days.
 async fn estimate_durations(
     db: &mut PgConnection,
-    undated: &BTreeMap<Uuid, (usize, Decimal)>,
+    undated: &BTreeMap<Uuid, usize>,
+    progress: &crate::progress::Progress,
     supplies: &mut [SupplyOccurrence],
     plan_capacity: bool,
 ) -> Result<(), Error> {
     let rows = undated_operations(db, undated.keys().copied().collect()).await?;
     let seconds = duration::weekly_seconds(db, rows.iter().map(|o| &o.duration)).await?;
     for id in finished_jobs(db, undated.keys().copied().collect()).await? {
-        let supply = &mut supplies[undated[&id].0];
+        let supply = &mut supplies[undated[&id]];
         if supply.remaining_run_days.is_some() {
             supply.remaining_run_days = Some(0);
         }
     }
     for operations in rows.chunk_by(|a, b| a.work_order_id == b.work_order_id) {
         let first = &operations[0];
-        let (index, unprocessed) = undated[&first.work_order_id];
-        let supply = &mut supplies[index];
+        let supply = &mut supplies[undated[&first.work_order_id]];
         let no_shifts = operations
             .iter()
             .any(|op| !op.duration.has_shifts(&seconds));
         if supply.remaining_run_days.is_some() {
-            if !no_shifts && let Ok(days) = estimate(operations, unprocessed, &seconds) {
+            if !no_shifts && let Ok(days) = estimate(operations, progress, &seconds) {
                 supply.remaining_run_days = Some(days);
             }
             continue;
@@ -327,7 +343,7 @@ async fn estimate_durations(
             }
             continue;
         }
-        supply.remaining_run_days = Some(estimate(operations, unprocessed, &seconds)?);
+        supply.remaining_run_days = Some(estimate(operations, progress, &seconds)?);
     }
     Ok(())
 }
@@ -335,18 +351,23 @@ async fn estimate_durations(
 // Working days that the open operations need for the units still to process.
 fn estimate(
     operations: &[Operation],
-    unprocessed: Decimal,
+    progress: &crate::progress::Progress,
     seconds: &BTreeMap<Uuid, Decimal>,
 ) -> Result<u32, Error> {
     let mut total = Decimal::ZERO;
     for op in operations {
+        let units = if progress.jobs[&op.work_order_id].work.good.is_zero() {
+            Decimal::ZERO
+        } else {
+            progress.steps[&op.id].0.units
+        };
         let timing = op.duration.timing(seconds)?;
         let conversion = op
             .conversion_rate
             .ok_or_else(|| op.duration.invalid("incompatible operation unit"))?;
         // Divide by base units per operation unit and units per hour together
         // so a fractional operation quantity is never rounded separately.
-        total = unprocessed
+        total = units
             .checked_mul(Decimal::from(3600))
             .and_then(|n| n.checked_div(conversion.checked_mul(timing.rate)?))
             .and_then(|n| n.checked_add(timing.setup))
@@ -365,20 +386,21 @@ async fn load_inputs(
     out: &mut Occurrences<'_>,
     pending: &mut Vec<Input>,
     scheduled: Option<&BTreeSet<Uuid>>,
+    progress: &crate::progress::Progress,
 ) -> Result<BTreeSet<Uuid>, Error> {
-    // Physical issues already include scrap. Subtract them from gross demand
-    // in the line unit, then round only the final base-unit requirement.
-    let rows = sqlx::query(concat!(
-        include_str!("open_inputs.sql"),
-        "SELECT * FROM open_inputs ORDER BY id"
-    ))
-    .bind(timezone)
-    .bind(out.snapshot.snapshot_date)
-    .fetch_all(db)
-    .await?;
-
+    let mut rows = Vec::new();
+    for input in progress
+        .parts(db, timezone, out.snapshot.snapshot_date)
+        .await?
+    {
+        if input.open {
+            rows.push((input.row.try_get::<Uuid, _>("id")?, input));
+        }
+    }
+    rows.sort_unstable_by_key(|r| r.0);
     let mut jobs_with_inputs = BTreeSet::new();
-    for row in rows {
+    for (_, input) in rows {
+        let row = input.row;
         if let Some(jobs) = scheduled {
             let id = row.try_get("work_order_id")?;
             if !jobs.contains(&id) {
@@ -391,7 +413,8 @@ async fn load_inputs(
                 "input {line} has positive quantity_per_unit but no expected_quantity"
             )));
         }
-        let row = Input::from_row(&row)?;
+        let mut row = Input::from_row(&row)?;
+        row.quantity = input.quantity;
         if scheduled.is_some() || row.need_date <= out.snapshot.calc_horizon_date {
             jobs_with_inputs.insert(row.work_order_id);
         } else if !row.referenced || row.quantity == Some(Decimal::ZERO) {
@@ -586,14 +609,15 @@ pub(super) async fn load_capacity(
     let mut firms = Vec::new();
     let mut converted =
         load_bookings(db, timezone, scope.as_ref(), input, &mut hours, &mut firms).await?;
+    let (ids, inputs, open, bad) = hours.progress.columns();
     let steps = sqlx::query_as::<_, Step>(concat!(
         include_str!("capacity_steps.sql"),
-        include_str!("operation_progress.sql"),
+        ", progress AS (SELECT * FROM unnest($4::uuid[],$5::numeric[],$6::numeric[],$7::bool[]) AS p(work_operation_id,target_base,remaining,bad_unit))",
         include_str!("capacity_orders.sql")
     ))
     .bind(timezone)
     .bind(options.snapshot_at)
-    .bind(firms)
+    .bind(firms).bind(ids).bind(inputs).bind(open).bind(bad)
     .fetch_all(db)
     .await?;
 
@@ -661,7 +685,12 @@ pub(super) async fn load_capacity(
                         error::invalid_duration(&step.number, center, "duration out of range")
                     })?;
                 // Compare the full duration before removing setup or progress.
-                if timing.required_s(step.target_base)? != total {
+                let planned = hours
+                    .progress
+                    .steps
+                    .get(&operation)
+                    .map_or(step.target_base, |(s, _)| s.planned);
+                if timing.required_s(planned)? != total {
                     booked.clear();
                 }
                 days.push(booked);

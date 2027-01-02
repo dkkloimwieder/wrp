@@ -363,7 +363,9 @@ fn bulk_order(summary: &str, filters: Value, action: &BulkAction<'_>) -> Value {
 fn orders(paths: &mut Value, schemas: &mut Value, columns: &TableColumns) {
     let mut firm = schemas["mrp_firm_planned_order"]["properties"].clone();
     if let Some(fields) = firm.as_object_mut() {
-        // Only the table has the dates that a clear fills.
+        // Ranking fields and first dates belong to the table.
+        fields.remove("origin_split_index");
+        fields.remove("origin_admission_seq");
         fields.remove("first_need_date");
         fields.remove("refill_date");
     }
@@ -713,8 +715,8 @@ fn catalog_edits(paths: &mut Value, schemas: &Value, types: &TableColumns) {
                 );
             }
         }
-        if table == "item_source" {
-            row["properties"]["yield_pct"]["description"] = json!(super::YIELD);
+        if table == "bom_operation" {
+            row["properties"]["operation_yield_pct"]["description"] = json!(super::YIELD);
         }
         row
     };
@@ -834,6 +836,10 @@ fn record_rule(table: &str, field: &str) -> Value {
         ("work_center", "plan_capacity") => {
             json!({"description":"With false, MRP places work here without a limit on the total load."})
         }
+        ("bom_operation", "operation_yield_pct") => json!({"description":super::YIELD}),
+        ("bom_operation_line", "variable_consumption") => {
+            json!({"description":"The simulation can vary consumption of this line. The default is false."})
+        }
         ("bom_operation", "setup_time") => {
             json!({"description":"Seconds as a decimal string from 0 to 2147483647. Null means no setup. With capacity planning on, the setups of a route must also fit between today and 1830 days after the MRP calculation horizon at the regular hours of the work centers."})
         }
@@ -846,8 +852,8 @@ fn record_rule(table: &str, field: &str) -> Value {
         ("bom_operation_line", "quantity_per_unit") => {
             json!({"description":"Quantity in the unit of the line for one stock unit of the parent. Decimal string below 1000000000000 with up to six fractional places. An input that planning uses needs a positive value."})
         }
-        ("bom_operation_line", "scrap_allowance_rate") => {
-            json!({"description":"Extra share as a decimal string from 0 to 9.999999. For example, 0.05 adds 5 percent."})
+        ("bom_operation_line", "component_yield_pct") => {
+            json!({"description":"Percentage of parts usable, above 0 and at most 100, with up to six decimal places."})
         }
         ("sched_resource", "efficiency_factor") => {
             json!({"description":"Positive decimal string up to 999.9999 with up to four fractional places. At 0.5 a run takes twice as long."})
@@ -1267,13 +1273,13 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
         "schema":{"type":"integer","enum":[1,2],"default":1},
         "description":"Number of sites. With 2, D10-SITE-2 makes 100 shared assemblies for D10-SITE and receives all finished products from it by transfer. Supply the parameter at most once."
     }, {
-        "in":"query","name":"yield_pct",
+        "in":"query","name":"operation_yield_pct",
         "schema":{"type":"string","default":"100"},
-        "description":"Planned yield of every make source, as a decimal number above 0 and at most 100 with up to six decimal places. The unit type of the demo has whole units, so MRP rounds the units started up and the good units down. The value must leave one good unit in the largest order of each item. It must be at least 50 with max_order_factor 1 and at least 10 with max_order_factor 5. A lower value returns 422."
+        "description":"Planned yield of every operation, as a decimal number above 0 and at most 100 with up to six decimal places. The unit type of the demo has whole units, so MRP rounds the units started up and the good units down. The value must leave one good unit in the largest order of each item. It must be at least 70.710678 with max_order_factor 1 and at least 31.622776 with max_order_factor 5. A lower value returns 422."
     }, {
-        "in":"query","name":"scrap_allowance_pct",
-        "schema":{"type":"string","default":"0"},
-        "description":"Extra share of each BOM line with a bought component in percent, as a decimal number from 0 to 100 with up to four decimal places."
+        "in":"query","name":"component_yield_pct",
+        "schema":{"type":"string","default":"100"},
+        "description":"Usable share of each BOM line in percent, as a decimal number above 0 and at most 100 with up to six decimal places."
     }, {
         "in":"query","name":"vendors",
         "schema":{"type":"string","enum":["equal","varied"],"default":"equal"},

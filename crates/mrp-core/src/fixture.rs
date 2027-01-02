@@ -258,7 +258,8 @@ impl SnapshotBuilder {
             lead_time_days,
             lead_time_fixed_days: None,
             lead_time_per_unit_days: None,
-            yield_pct: Decimal::ONE_HUNDRED,
+            operation_ids: Vec::new(),
+            operation_yields: Vec::new(),
             min_order_qty: Decimal::ZERO,
             max_order_qty: None,
             order_multiple: None,
@@ -314,7 +315,9 @@ impl SnapshotBuilder {
             component_item_id: child.item_id.clone(),
             quantity_per_unit: per_unit.into(),
             comp_rate: Decimal::ONE,
-            scrap_allowance_rate: Decimal::ZERO,
+            operation_index: 0,
+            variable_consumption: false,
+            component_yield_pct: Decimal::ONE_HUNDRED,
         });
         id
     }

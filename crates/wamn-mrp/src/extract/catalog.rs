@@ -262,11 +262,13 @@ async fn collect(
     master::operation_faults(db, &operations, hours, faults).await?;
     setup_faults(&snapshot, &input, &replenishing, &operations, faults)?;
     let centers = BTreeSet::new();
+    let progress = crate::progress::Progress::read(db).await?;
     work_orders::load_capacity(
         db,
         &current.options,
         &timezone,
         super::WorkHours {
+            progress: &progress,
             schedule: &Default::default(),
             stored: None,
         },

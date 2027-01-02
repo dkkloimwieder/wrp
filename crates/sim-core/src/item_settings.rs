@@ -48,7 +48,7 @@ pub(crate) enum Supply {
     Make {
         /// Good units of 100 started units.
         yield_pct: Decimal,
-        /// Units of each part for one started unit, with the allowance.
+        /// Units of each part for one started unit, with the component yield.
         parts: Vec<(NodeKey, Decimal)>,
     },
 }
@@ -128,8 +128,7 @@ fn is_made(group: Option<ItemGroup>) -> bool {
 /// Returns the items at a site whose preferred source is a make source.
 ///
 /// A transfer counts as the source at its origin. Every other item is bought, also an item
-/// without a standard cost. The use of parts and the scrap allowance of a policy follow this
-/// rule, because the loss of a made part is its own scrap.
+/// without a standard cost.
 ///
 /// # Errors
 ///
@@ -172,7 +171,7 @@ impl ItemContext {
                         (node, part.quantity)
                     });
                     Supply::Make {
-                        yield_pct: source.yield_pct,
+                        yield_pct: source.item_yield(),
                         parts: parts.collect(),
                     }
                 }
@@ -199,7 +198,7 @@ impl ItemContext {
         &self.supplies
     }
 
-    /// Returns the items that a BOM uses in parts of a unit, without the allowance.
+    /// Returns the items that a BOM uses in parts of a unit, before the component yield.
     #[must_use]
     pub fn fractional(&self) -> &BTreeSet<ExtKey> {
         &self.fractional
@@ -446,12 +445,13 @@ fn quantity(stored: Decimal, change: Change<Decimal>) -> Result<Decimal, SimErro
     })
 }
 
-/// Changes a yield or an allowance, which stays a number with decimal places.
+/// Changes a yield, which stays a number with decimal places.
 fn rate(stored: Decimal, change: Change<Decimal>) -> Result<Decimal, SimError> {
     Ok(match change {
         Change::Set(value) => value,
         Change::Percent(percent) => round_quantity(plus_percent(stored, percent)?),
-    })
+    }
+    .clamp(Decimal::new(1, 6), Decimal::ONE_HUNDRED))
 }
 
 /// The key of a setting, its changes of the groups and its own changes of single items.
@@ -515,7 +515,7 @@ fn of_item(key: &str, durable_key: &str, error: &SimError) -> SimError {
 /// An entry of a single item wins over its group, for each setting alone. Its order period also
 /// wins over the combined days of the policy.
 ///
-/// The settings act in a fixed order. First come the yield, the allowance and the forecast,
+/// The settings act in a fixed order. First come the operation yield, the component yield and the forecast,
 /// then the safety stock, the period and the planning method. The order quantity, the
 /// reorder point and the maximum follow, so they also change calculated values. The answer
 /// has the order of the settings list.
@@ -523,7 +523,7 @@ fn of_item(key: &str, durable_key: &str, error: &SimError) -> SimError {
 /// # Errors
 ///
 /// Returns an error if a changed value is outside the numbers of MRP, if one BOM
-/// revision needs two different allowances, or if an entry names an unknown item or a
+/// revision needs two different component yields, or if an entry names an unknown item or a
 /// setting without an effect on it.
 pub fn apply(
     inputs: &mut PlanningInputs,
@@ -537,12 +537,12 @@ pub fn apply(
         return Ok(rows);
     }
     let entries = Entries::new(settings, &inputs.snapshot)?;
-    let own = entries.of(|entry| entry.planned_yield_pct);
-    let changes = (&settings.planned_yield_pct, own);
+    let own = entries.of(|entry| entry.operation_yield_pct);
+    let changes = (&settings.operation_yield_pct, own);
     change_yields(inputs, changes, context, (&entries, &mut rows))?;
-    let own = entries.of(|entry| entry.scrap_allowance_pct);
-    let changes = (&settings.scrap_allowance_pct, own);
-    change_allowances(inputs, changes, context, (&entries, &mut rows))?;
+    let own = entries.of(|entry| entry.component_yield_pct);
+    let changes = (&settings.component_yield_pct, own);
+    change_component_yields(inputs, changes, context, (&entries, &mut rows))?;
     let own = entries.of(|entry| entry.forecast_qty);
     let changes = (&settings.forecast_qty, own);
     change_forecasts(inputs, changes, context, (&entries, &mut rows))?;
@@ -700,7 +700,7 @@ fn change_yields(
     context: &ItemContext,
     (entries, rows): (&Entries<'_>, &mut Vec<ItemChange>),
 ) -> Result<(), SimError> {
-    let Some(mut setting) = Setting::new("planned_yield_pct", changes, own) else {
+    let Some(mut setting) = Setting::new("operation_yield_pct", changes, own) else {
         return Ok(());
     };
     let snapshot = &mut inputs.snapshot;
@@ -715,18 +715,37 @@ fn change_yields(
             continue;
         }
         if let Some((group, change)) = setting.change(&node, Some(group)) {
-            let before = source.yield_pct;
-            let after = rate(before, change)?.min(Decimal::ONE_HUNDRED);
-            yields.insert(source.id.clone(), after);
-            items
-                .entry((node, group))
-                .or_default()
-                .push((before, after));
+            let count = source
+                .bom_revision_id
+                .as_ref()
+                .and_then(|id| snapshot.capacity.as_ref()?.routes.get(id))
+                .map_or(
+                    source
+                        .operation_ids
+                        .len()
+                        .max(source.operation_yields.len()),
+                    Vec::len,
+                );
+            let mut steps = Vec::with_capacity(count);
+            for i in 0..count {
+                let before = source
+                    .operation_yields
+                    .get(i)
+                    .copied()
+                    .unwrap_or(Decimal::ONE_HUNDRED);
+                let after = rate(before, change)?;
+                steps.push(after);
+                items
+                    .entry((node.clone(), group))
+                    .or_default()
+                    .push((before, after));
+            }
+            yields.insert(source.id.clone(), steps);
         }
     }
     for source in &mut snapshot.sources {
-        if let Some(changed) = yields.get(&source.id) {
-            source.yield_pct = *changed;
+        if let Some(changed) = yields.remove(&source.id) {
+            source.operation_yields = changed;
         }
     }
     for ((node, group), values) in &items {
@@ -735,13 +754,13 @@ fn change_yields(
     setting.finish(entries, rows)
 }
 
-fn change_allowances(
+fn change_component_yields(
     inputs: &mut PlanningInputs,
     (changes, own): (&ItemChanges<Decimal>, BTreeMap<NodeKey, Own<Decimal>>),
     context: &ItemContext,
     (entries, rows): (&Entries<'_>, &mut Vec<ItemChange>),
 ) -> Result<(), SimError> {
-    let Some(mut setting) = Setting::new("scrap_allowance_pct", changes, own) else {
+    let Some(mut setting) = Setting::new("component_yield_pct", changes, own) else {
         return Ok(());
     };
     let snapshot = &mut inputs.snapshot;
@@ -767,24 +786,15 @@ fn change_allowances(
         if changes.any(|other| other.map(|(_, change)| change) != change) {
             return Err(error::invalid_start(format!(
                 "BOM revision {} makes several items, so all of them need the same \
-                 scrap allowance",
+                 component yield",
                 bom.id.0
             )));
         }
         let Some(change) = change else { continue };
-        let site = &bom.site_location_id;
-        // The loss of a made part is its own scrap, so its line keeps the stored value.
-        let lines = bom.components.iter_mut().filter(|line| {
-            let part = place(&line.component_item_id, site);
-            !is_made(context.group(&part))
-        });
-        for line in lines {
-            let before = in_range(line.scrap_allowance_rate.checked_mul(Decimal::ONE_HUNDRED))?;
+        for line in &mut bom.components {
+            let before = line.component_yield_pct;
             let after = rate(before, change)?;
-            // A stored allowance that stays the same keeps its form.
-            if after != before {
-                line.scrap_allowance_rate = after / Decimal::ONE_HUNDRED;
-            }
+            line.component_yield_pct = after;
             let lines = values.entry(bom.id.clone()).or_default();
             lines.push((before, after));
         }
@@ -1027,24 +1037,29 @@ fn rounded_needs(
             continue;
         };
         let group = context.group(node);
-        let yield_pct = if phantoms.contains(node) {
-            source.yield_pct
-        } else {
-            changed(&own.planned_yield_pct, group, source.yield_pct)
-        };
-        let loss = yield_pct < Decimal::ONE_HUNDRED;
+        let loss = (0..source
+            .operation_ids
+            .len()
+            .max(source.operation_yields.len()))
+            .any(|i| {
+                let stored = source
+                    .operation_yields
+                    .get(i)
+                    .copied()
+                    .unwrap_or(Decimal::ONE_HUNDRED);
+                let value = if phantoms.contains(node) {
+                    stored
+                } else {
+                    changed(&own.operation_yield_pct, group, stored)
+                };
+                value < Decimal::ONE_HUNDRED
+            });
         let more_starts = more_needs || loss && whole.contains(&node.item_id);
         for line in &bom.components {
             let item = &line.component_item_id;
             let part = place(item, &node.site_location_id);
-            let stored = line.scrap_allowance_rate * Decimal::ONE_HUNDRED;
-            // As in change_allowances, the line of a made part keeps its stored value.
-            let allowance = if is_made(context.group(&part)) {
-                stored
-            } else {
-                changed(&own.scrap_allowance_pct, group, stored)
-            };
-            let exact = !loss && allowance.is_zero() && !context.fractional.contains(item);
+            let pct = changed(&own.component_yield_pct, group, line.component_yield_pct);
+            let exact = !loss && pct == Decimal::ONE_HUNDRED && !context.fractional.contains(item);
             if more_starts || whole.contains(item) && !exact {
                 found.insert(part);
             }
@@ -1063,7 +1078,7 @@ fn no_effect(key: &str, rows: &[&ItemChange]) -> &'static str {
                 "because no item has one that the combined days of the policy do not replace"
             }
             "order_early_days" => "because MRP buys no item for a dated need",
-            "planned_yield_pct" => "because nobody makes such an item",
+            "operation_yield_pct" => "because nobody makes such an item",
             "planning_method" => "because no item has a purchase as its preferred source",
             _ => "because no item has one",
         },
@@ -1203,7 +1218,7 @@ pub fn warnings(
             if reorders && stock && kept_point {
                 kept.insert(name.clone());
             }
-            if changes(&own.planned_yield_pct, group)
+            if changes(&own.operation_yield_pct, group)
                 && !row.whole_units
                 && no_multiple.contains(&node)
                 && demand.is_whole(&node.item_id)

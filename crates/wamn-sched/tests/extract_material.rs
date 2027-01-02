@@ -43,7 +43,7 @@ impl Job {
             .work_order("assembly", f.item("assembly").await?, 1, 0, 2, 3)
             .await?;
         let part = f.item("part").await?;
-        let input = f.work_order_input(wo, 1, part, 2, 0, 0).await?;
+        let input = f.work_order_input(wo, 1, part, 2, 0, 100).await?;
         sqlx::query("UPDATE work_order_operation SET run_rate = 1")
             .execute(pool)
             .await?;
@@ -312,12 +312,12 @@ async fn converted_input_blocks_only_when_a_base_unit_balance_remains(pool: PgPo
             job,
             1,
             part,
-            Decimal::new(1_000_001, 6),
+            Decimal::new(990_001, 6),
             Decimal::new(1_100_001, 6),
-            Decimal::new(1, 1),
+            90,
         )
         .await?;
-    // A tenth of a millionth in line units rounds up at 5 and down at 4.
+    // A ninth of a millionth in line units rounds up at 5 and down at 4.
     for rate in [5, 12, 4] {
         sqlx::query("UPDATE unit_of_measure SET conversion_rate = $1 WHERE id = $2")
             .bind(Decimal::from(rate))
@@ -469,11 +469,11 @@ async fn phantom_assembly(
     .await?;
     let bom = f.bom("kit", kit).await?;
     f.make(kit, bom, 1).await?;
-    f.work_order_input(assembly, 1, kit, 1, 0, 0).await?;
+    f.work_order_input(assembly, 1, kit, 1, 0, 100).await?;
     if with_bolts {
         let bolt = f.item("bolt").await?;
         f.buy(bolt, 1).await?;
-        f.component(bom, 1, bolt, 2, 0).await?;
+        f.component(bom, 1, bolt, 2, 100).await?;
         f.stock("bolts", bolt, 2).await?;
     }
     let mrp = run_mrp(pool).await?;
@@ -518,7 +518,7 @@ async fn overdue_reserved_work_order_precedes_assembly(pool: PgPool) -> TestResu
     let assembly = assembly_order(&f).await?;
     let part = f.item("part").await?;
     f.buy(part, 1).await?;
-    let input = f.work_order_input(assembly, 1, part, 2, 0, 0).await?;
+    let input = f.work_order_input(assembly, 1, part, 2, 0, 100).await?;
     f.stock("stock", part, 1).await?;
     let supply = f.work_order("supply", part, 1, 0, -2, -1).await?;
     sqlx::query("UPDATE work_order_operation SET run_rate = 1")
@@ -1225,14 +1225,16 @@ async fn firm_planned_order_line_follows_its_bom_operation_into_the_work_order(
     let component: Uuid = sqlx::query_scalar(
         "INSERT INTO mrp_firm_planned_order_line
              (id, firm_planned_order_id, line_number, line_type, item_id,
-             site_location_id, demand_pool_id, bom_operation_line_id, quantity, need_date)
-         VALUES (uuidv7(), $1, 1, 'component', $2, $3, $4, $5, 1, '2026-01-05') RETURNING id",
+             site_location_id, demand_pool_id, bom_operation_line_id, consuming_operation_id,
+             quantity, need_date)
+         VALUES (uuidv7(), $1, 1, 'component', $2, $3, $4, $5, $6, 1, '2026-01-05') RETURNING id",
     )
     .bind(firm_planned_order)
     .bind(raw)
     .bind(job.f.site.id)
     .bind(job.f.demand_pool)
     .bind(line)
+    .bind(operation)
     .fetch_one(&pool)
     .await?;
     job.run = sqlx::query_scalar(
@@ -1318,7 +1320,7 @@ async fn stocked_input(pool: &PgPool, reserved: i32) -> TestResult<(Fixture, Uui
         .await?;
     let part = f.item("part").await?;
     f.buy(part, 1).await?;
-    let input = f.work_order_input(assembly, 1, part, 2, 0, 0).await?;
+    let input = f.work_order_input(assembly, 1, part, 2, 0, 100).await?;
     f.lot_stock("batch", part, 2, 6).await?;
     sqlx::query("UPDATE lot SET expiration_at = expiration_at + interval '12 hours'")
         .execute(pool)
@@ -1388,7 +1390,7 @@ async fn the_open_need_of_a_whole_item_equals_the_need_of_mrp(pool: PgPool) -> T
     let (_, _, mut options) = stocked_input(&pool, 0).await?;
     sqlx::raw_sql(
         "UPDATE unit_of_measure_type SET whole_units = true;
-         UPDATE work_order_operation_line SET expected_quantity = 4, scrap_allowance_rate = 0.02;
+         UPDATE work_order_operation_line SET expected_quantity = 4, component_yield_pct = 98.039216;
          UPDATE inventory SET quantity = 5",
     )
     .execute(&pool)
@@ -1657,12 +1659,12 @@ async fn kit_schedule(pool: &PgPool, convert: bool) -> TestResult<(RunOptions, U
     .execute(pool)
     .await?;
     let kit = f.item("kit").await?;
-    f.component(route, 1, kit, 2, 0).await?;
+    f.component(route, 1, kit, 2, 100).await?;
     let contents = f.bom("kit", kit).await?;
     f.make(kit, contents, 1).await?;
     let bolt = f.item("bolt").await?;
     f.buy(bolt, 1).await?;
-    f.component(contents, 1, bolt, 2, 0).await?;
+    f.component(contents, 1, bolt, 2, 100).await?;
     f.lot_stock("batch", bolt, 4, 6).await?;
     f.sales_line(f.sales_order("sale").await?, 1, assembly, 1, 0, 6)
         .await?;
@@ -1774,7 +1776,7 @@ async fn stocked_jobs_start_early_in_due_date_order(pool: PgPool) -> TestResult 
     f.make(product, route, 1).await?;
     let part = f.item("part").await?;
     f.buy(part, 1).await?;
-    f.component(route, 1, part, 1, 0).await?;
+    f.component(route, 1, part, 1, 100).await?;
     f.stock("parts", part, 2).await?;
     let sale = f.sales_order("sale").await?;
     f.sales_line(sale, 1, product, 1, 0, 4).await?;
@@ -1825,10 +1827,10 @@ async fn early_subassembly_waits_for_purchase_and_parent_waits_for_subassembly(
     let part = f.item("part").await?;
     let machining = f.bom("machine", part).await?;
     f.make(part, machining, 1).await?;
-    f.component(assembly, 1, part, 1, 0).await?;
+    f.component(assembly, 1, part, 1, 100).await?;
     let raw = f.item("raw").await?;
     f.buy(raw, 1).await?;
-    f.component(machining, 1, raw, 1, 0).await?;
+    f.component(machining, 1, raw, 1, 100).await?;
     f.purchase_line(f.purchase_order("purchase").await?, 1, raw, 1, 0, 2)
         .await?;
     f.sales_line(f.sales_order("sale").await?, 1, product, 1, 0, 6)
@@ -2202,7 +2204,7 @@ async fn shared_phantom_sale_uses_both_parts(pool: PgPool) -> TestResult {
     for (n, name) in [(1, "bolt"), (2, "nut")] {
         let part = f.item(name).await?;
         f.buy(part, 1).await?;
-        f.component(bom, n, part, 1, 0).await?;
+        f.component(bom, n, part, 1, 100).await?;
         if n == 1 {
             f.work_order("maker", part, 1, 0, 1, 2).await?;
             sqlx::query("UPDATE work_order_operation SET run_rate=1")
@@ -2278,6 +2280,56 @@ async fn receipt_at_24_uses_first_midnight(pool: PgPool) -> TestResult {
     assert_eq!(
         data.snapshot.orders[0].operations[0].material_status,
         MaterialStatus::ReadyAt(SchedTime(293 * 86400))
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn m4_schedule_uses_twenty_and_nineteen_hours(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    job.planned_order().await?;
+    sqlx::raw_sql(r#"UPDATE bom_operation SET run_rate=10,operation_yield_pct=95;
+        INSERT INTO bom_operation(bom_revision_id,line_number,number,work_center_id,type_id,status_id,run_rate,operation_yield_pct)
+        SELECT bom_revision_id,20,'bench',work_center_id,type_id,status_id,10,90 FROM bom_operation;
+        UPDATE mrp_planned_order SET quantity=171,start_qty=200;
+        INSERT INTO mrp_run_operation
+        SELECT p.mrp_run_id,o.bom_revision_id,o.id,row_number() OVER (ORDER BY o.line_number),o.operation_yield_pct,
+               CASE WHEN o.line_number=20 THEN 95 ELSE 100 END
+        FROM mrp_planned_order p JOIN bom_operation o ON o.bom_revision_id=p.bom_revision_id"#).execute(&pool).await?;
+    job.publish_mrp().await?;
+    let data = job.read().await?;
+    let order = data
+        .snapshot
+        .orders
+        .iter()
+        .find(|o| o.operations.len() == 2)
+        .ok_or("missing gear")?;
+    let hours: Vec<_> = order
+        .operations
+        .iter()
+        .map(|o| o.remaining_qty / Decimal::TEN)
+        .collect();
+    assert_eq!(hours, [Decimal::from(20), Decimal::from(19)]);
+    let result = schedule(&data.snapshot)?;
+    let mut seconds: Vec<_> = result.operations.iter().map(|o| o.run_s).collect();
+    seconds.sort();
+    assert!(seconds.ends_with(&[68400, 72000]), "{seconds:?}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn manual_total_overrides_the_converted_ratio(pool: PgPool) -> TestResult {
+    let (_, _, options) = stocked_input(&pool, 1).await?;
+    sqlx::raw_sql("UPDATE work_order SET start_qty=10,quantity=10;
+ UPDATE work_order_operation_line SET ratio_numerator=1,ratio_denominator=1,quantity_per_unit=1,expected_quantity=15,consumed_quantity=10").execute(&pool).await?;
+    let outcome = run(&pool, &options).await?;
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.contains("5 base units remaining")),
+        "{:?}",
+        outcome.warnings
     );
     Ok(())
 }

@@ -266,8 +266,8 @@ The standard costs, all stock values and the factory use the stored data for eve
 | `reorder_point_qty` | Reorder point | set, percent | from 0 | items with a reorder point |
 | `max_stock_qty` | Maximum stock | set, percent | above 0 | `min_max` items |
 | `order_early_days` | Order early | set | 0 to 366 | purchased items that MRP plans by need |
-| `planned_yield_pct` | Planned yield | set, percent | above 0 to 100 | make sources. Needs the event `assembly_scrap_pct`. |
-| `scrap_allowance_pct` | Scrap allowance | set, percent | 0 to 100 | BOM lines with a bought part, by the group of the parent. Needs the event `part_use_pct`. |
+| `operation_yield_pct` | Operation yield | set, percent | above 0 to 100 | each make operation |
+| `component_yield_pct` | Component yield | set, percent | above 0 to 100 | all lines by parent group |
 | `planning_method` | Planning method | set | only `rop` | purchased items whose preferred source is a purchase |
 | `forecast_qty` | Forecast quantity | percent | | forecast quantities |
 
@@ -284,12 +284,12 @@ One example for each mode:
 | single items | `{"items": [{"item": "D10-P0001", "site": "D10-SITE", "safety_stock_qty": {"percent": "20"}}]}` | only this item at this site has the change |
 
 - The groups are `purchased`, `assembly` and `finished`, as in the stock values. A transferred item has the group of its origin.
-- A percent is from -100 to 1000 with at most four decimal places. For `fixed_order_qty`, `max_stock_qty` and `planned_yield_pct`, the lowest value is -99.9999.
+- A percent is from -100 to 1000 with at most four decimal places. For `fixed_order_qty`, `max_stock_qty`, `operation_yield_pct` and `component_yield_pct`, the lowest value is -99.9999.
 - A percent of a whole quantity gives a whole quantity, rounded up. Other quantities have six decimal places. Days are rounded half up. Zero stays zero.
-- A planned yield ends at 100. A period has at least one day, but a stored zero stays zero.
-- The scrap allowance of a policy changes only lines with a bought part, because the planned yield covers the loss of made parts. If the preferred source of an item is a make source, also through a transfer, the item is made. A stored allowance on a made part stays.
+* Both yields have six decimal places. A percent change gives at least 0.000001 and at most 100. A period has at least one day, but a stored zero stays zero.
+* Both settings change only the plan. They need no event.
 - A changed quantity of an item with whole units must be whole. If a policy sets a safety stock of 10.5, the policy fails and the message names the items. If the largest order gives no good unit, the policy fails too. An example is a maximum of 1 with a yield of 99.
-- The changes act in this order: yield, allowance and forecast, safety stock, period, planning method, order quantity, reorder point and maximum, early days. So the quantities also act on calculated values.
+- The changes act in this order: both yields and forecast, safety stock, period, planning method, order quantity, reorder point and maximum, early days. So the quantities also act on calculated values.
 - Early days and periods can need data after the range of the stored items. If this data is wrong, for example after the end of a BOM revision, only this policy fails. If only its extra days need the data, they end early with a warning. The other policies do not change.
 - If a changed value breaks a rule of MRP, only this policy fails. The message names at most ten items. The first policy is the base, so its fault ends the run.
 
@@ -300,10 +300,10 @@ average daily demand = need in the simulated days / number of simulated days, wa
 ```
 
 - The need of an item is the open quantity of its sales with a need date in these days, plus its use as a part. A forecast does not count.
-- The use as a part follows the preferred source of each parent, with the stored yield and allowance. A transfer passes the need on to its origin.
+- The use as a part follows the preferred source of each parent, with the stored yields. A transfer passes the need on to its origin.
 - Only the common pool counts, because the safety stock and the reorder point belong to it. All policies use the same number.
-- A demand is whole for an item with whole units. If all sales and all BOM quantities of another item are whole, its demand is whole too. The allowance does not count here. A quantity calculated from a whole demand goes up to a whole one. 3 days of 4.3 are 13.
-- The average does not count that each order rounds up to whole units. A yield below 100, an allowance or a fraction in a BOM quantity makes the real need of small orders larger. One unit with an allowance of 2 percent needs 2 parts, but the average says 1.02. The run gives a warning with the number of items.
+- A demand is whole for an item with whole units. If all sales and all BOM quantities of another item are whole, its demand is whole too. The component yield does not count here. A quantity calculated from a whole demand goes up to a whole one. 3 days of 4.3 are 13.
+- The average does not count that each order rounds up to whole units. A yield below 100 or a fraction in a BOM quantity makes the real need of small orders larger. One unit with a component yield of 98 needs 2 parts, but the average is about 1.02. The run gives a warning with the number of items.
 
 **Order early.** A purchase arrives this number of site working days before its need. It is ordered earlier and lies in stock. The lead time does not change.
 If the time is too short, the days shrink, so no need comes later. The choice of the source, the quantity and the late messages stay the same. A refill of the safety stock comes early too.
@@ -628,9 +628,15 @@ An operation without work needs no station.
 
 ### Scrap
 
-With the event `assembly_scrap_pct`, one draw gives the loss of a job. The loss is spread over its operations in whole units. The end of each operation shows its part of the loss.
+Each job draws `random_scrap_pct` separately at each operation and for each BOM line. Multiply the arriving units by the fraction lost at that operation and by (1 + draw / 100). Cap the loss at the units available. Only the end of the operation reveals the loss. Post it before calculating later work and parts.
+On a line with `variable_consumption`, first multiply the BOM quantity by (1 + the `variable_consumption_pct` draw / 100). This applies to bought and made parts. Compute the extra need by dividing this base need by the component yield fraction and subtracting the base. Multiply only the extra by (1 + the scrap draw / 100), then add the base. A yield of 100 has no loss.
+Without events use the planned loss and parts at stored yields. Round a random quantity once at the end. For whole units the fraction is the probability of one more unit.
 
-- Later operations work on the units that are left. They take less time and need fewer parts. The parts that they do not need become free.
+MRP, posting and scheduling use `mrp_core::open_job`. A finished operation uses its actual loss. For an open operation take the larger of the planned and posted losses, up to the posted loss plus the units still unprocessed. Each next operation uses the balance for work and parts.
+MRP counts at most the ordered units and at most the forecast good units, less receipts. Round whole output down. Extra good units become free stock at receipt.
+Only real losses can cut claims and orders above the job. Their limit is the smaller of the order and the starts left after real losses, less receipts. A lower forecast affects the next plan only.
+
+* Later operations use the new balance. A smaller loss can increase their work and parts.
 - The need of fewer units comes from the BOM quantity and rounds once, as in MRP. It never comes from a need that is rounded already.
 - A job without units closes at once. Its other operations never run.
 
@@ -691,7 +697,7 @@ If the current schedule does not know a sale on its need date, the sale takes on
 | --- | --- |
 | Forecasts | Known from the start of the run |
 | Sales | Known from the start of the run. With `sales_known_days` N, known from N days before the need date. |
-| Item settings of the policy | They replace the stored values. The factory uses the real yield and the real part use of the random events. |
+| Item settings of the policy | The planner applies the changes. The factory and costs keep stored yields. |
 | Shipped sale | Stays in the input as a fulfilled quantity, so it still consumes its forecast |
 | Running operation | Known end. MRP counts open shift hours of the booked station from the actual start to the snapshot, even outside the slot. It uses the work center only when no station is booked. The scheduler gets the station closed until then. |
 | Later operation of a started job | Starts no earlier than the end of the previous one plus move, wait and queue time |
@@ -751,8 +757,8 @@ All numbers are decimal text, and `low` is at most `high`. Equal numbers are a f
 | --- | --- | --- | --- |
 | `setup_time_pct` | percent change, -100 to 1000 | 4 | Changes the setup seconds of an operation, rounded up to a whole second |
 | `run_time_pct` | percent change, -99.9999 to 1000 | 4 | Changes the run seconds of an operation, rounded up to a whole second |
-| `part_use_pct` | percent change, -100 to 1000 | 4 | Bought parts used = units in work * BOM quantity without allowance * (1 + percent / 100) |
-| `assembly_scrap_pct` | percent, 0 to 100 | 6 | Share of the started units that a job loses over all its operations. It replaces the planned yield. |
+| `variable_consumption_pct` | percent change, minus 100 to 1000 | 4 | Change the base quantity of each enabled line |
+| `random_scrap_pct` | percent change, minus 100 to 1000 | 4 | Change expected loss at each operation and line |
 | `late_purchases`, `late_transfers` | `percent` 0 to 100, `days` 0 to 100000 | 6 | Share of late orders and their calendar days late, at least 1 |
 | `station_stops` | `mean_open_hours` 0.000001 to 100000 | 6 | Mean open time from the end of a repair to the next stop, exponential distribution |
 | | `repair_hours` 0 to 100000 | 6 | Elapsed hours of the repair |
@@ -761,7 +767,7 @@ All numbers are decimal text, and `low` is at most `high`. Equal numbers are a f
 | | `days` 0 to 100000 | 6 | Calendar days of an outage, at least 1 |
 
 The value 0 means the planned time for `setup_time_pct` and `run_time_pct`.
-For `part_use_pct`, 0 is the BOM quantity without its allowance. For `assembly_scrap_pct`, 0 means no loss. It replaces the loss that the plan expects.
+Zero keeps the expected quantity or loss. Equal ranges on both sides of zero preserve the mean for even and normal draws before any cap. A long tail can change the mean.
 
 The optional key `distribution` of a variant decides which values of its range are common.
 It has no effect on the choice of the late orders and on the time between two stops.
@@ -777,13 +783,11 @@ With `long_tail`, the first days are the most common ones and the last day is ra
 
 - Open hours of a stop come from the calendar of the station. An idle station stops too.
 - A stopped operation continues after the repair, without a new setup.
-- Choose the range of `assembly_scrap_pct` for the number of levels in the BOMs, because each level loses its share. After 20 levels with a mean of 5 percent, 36 percent of the units are left. With a mean of 1 percent, 82 percent are left. So the example file uses 0 to 2 percent.
-- Only bought parts have a random use. The loss of made parts is their own scrap. Made parts use the BOM quantity without the allowance.
+* In `events.json`, random scrap varies from minus 50 to plus 50 percent of the stored operation loss.
 - For an item with whole units, the use is a whole number: the whole part, and one more unit with a probability equal to the fraction. 4.08 motors are 5 with a probability of 8 percent, and else 4.
 - The change 0 also draws. A job of 3 units with 0.5 brackets each uses 1 or 2 brackets. Without the event it takes its planned 2.
 - If the assigned and free units do not cover the real part use, the job is real. With `allow_short_production` it runs fewer units, see section 6. Without it, the operation takes nothing and waits, and the next MRP orders the missing units.
-- If the started units are whole, the scrapped units are whole too. The fraction becomes the probability of one more unit. The same generator decides at which operations the units are lost.
-- If the started units have a fraction, the scrapped units round half up to three decimal places. So a small rest loses nothing, and the orders for lost units end. A loss of 100 percent is always the complete lot.
+* A fractional unit of measure uses six decimal places. Each operation and line has its own draw.
 - A job without good units is possible. Its cost is a loss, and the next plan covers its needs again.
 - Purchases that are open at the start can be late too.
 
@@ -819,7 +823,7 @@ Station stops depend only on the seed, the trial and the station.
 A job and a transfer get their count when they become real. With a release ahead, this is the plan and not the start of the work.
 Therefore two policies see the same stops, and the third purchase of X is late in both or in neither. Two release windows can give one count to different lots. Two variants of an event use the same position in their range. So only the ranges make two conditions different.
 A second attempt uses the same value.
-The loss of a job is a percent of its started units. If short production starts fewer units, the number of lost units can differ between two policies.
+Each operation uses its own draw and the units that reach it. If short production starts fewer units, the number of lost units can differ between two policies.
 The generator uses whole numbers only, so each machine gives the same values.
 
 ### What work waited for
@@ -884,7 +888,7 @@ The standard values come from the used source.
 | --- | --- | --- |
 | Lot size | `cause_lot_size` | (setup hours used - S * setup hours / standard lot) * rates |
 | Run time | `cause_run_time` | (run hours used - S / run rate) * rates |
-| Material | `cause_material` | (parts used - parts planned for S with allowance) * standard cost of the part |
+| Material | `cause_material` | (parts used - parts planned for S with component loss) * standard cost of the part |
 | Scrap | `cause_scrap` | (S * Y - G) * Cu |
 | Source | `cause_source` | G * (Cu - Cp) |
 | Parts cost | `cause_parts_cost` | sum of parts used * (average cost - standard cost of the part) |
@@ -918,7 +922,7 @@ The job costs 400 + 800 + 736 = 1,936 for 92 good units. The standard cost is 20
 - The cost of jobs without good units is already in the job cost and in the five. `loss_value` shows it again for information.
 
 Example. Rates are 80 for one hour. Part P costs 4.00.
-A needs 2 P with 2 % allowance, setup 0.5 h, 20 units per hour, standard lot 10, yield 95. Its standard cost is 17.010526.
+A needs 2 P with component yield 98.039216, setup 0.5 h, 20 units per hour, standard lot 10, yield 95. Its standard cost is 17.010526.
 A job starts 20 units and gives 18. It uses 41 P, 0.55 h of setup and 1.1 h of run time.
 
 | | Value |
@@ -1385,7 +1389,7 @@ Ctrl-C during `run` cancels the run. After a cancel, also from another process, 
 - With `release_days` 0, a loss makes one level smaller at each plan. The next level follows at the next plan.
 - If a transfer leaves as the parts of a phantom, its need after a loss can be one part too high until the next plan.
 - If the parts of a running job are not enough, the units without parts are scrap at once. Their value has only the operations that are finished.
-- An allowance of a small order adds at least one unit. 4 motors with an allowance of 2 percent are 5. Without the event `part_use_pct`, the job uses all 5.
+* Four motors with a component yield of 98 need five whole motors without events.
 - A vendor has one price for an item and site. There are no price breaks and no prices by date, except with several sources.
 - One currency.
 - The start data of section 3 is not supported.
@@ -1522,8 +1526,8 @@ The order of the owner did not settle these points.
 
 70. The early days of a purchase act after the choice of the source and after the netting. So they change no quantity and no other order. With capacity on, a later plan finds the same purchases again.
 71. An open sale on any date in another pool keeps an item with planning by need. Otherwise nobody orders for this sale.
-72. If one BOM revision makes items of several groups, all these groups need the same scrap allowance. Otherwise the policy fails with a message.
-73. An item with several values counts with their mean in the averages, for example with several BOM lines or forecast rows. The scrap allowance is in percent there.
+72. If one BOM revision makes items of several groups, all these groups need the same component yield. Otherwise the policy fails with a message.
+73. An item with several values counts with their mean in the averages, for example with several BOM lines or forecast rows. The component yield is in percent there.
 74. Whether a demand is whole is one fact for the item at all its sites.
 75. An isolated part below a phantom that is not isolated counts for the pool of the made item. MRP uses the common pool there. Only the settings in days see this difference.
 76. A calculated order quantity covers at least two intervals between MRP runs, and one day is no order period. The order named the order period alone. With a quantity for only one interval, the orders equal the use and an empty stock stays empty.
@@ -1532,12 +1536,12 @@ The order of the owner did not settle these points.
 
 ### Lost units
 
-79. The own scrap of an order also counts as a reduced order.
+79. Count an order once if its actual losses reduce the ordered quantity.
 80. If the parts of a job allow no unit at its start, the job waits and is not canceled. The order wanted a cancel. A job for one pump with 1 kg of grease and a real use of 1.03 kg shows the reason. Each new job gets 1 kg again, so nobody ever makes the pump.
 81. The rule of the release starts only with a lost unit, and it uses each one up once at each level. So a late purchase or transfer never makes an order smaller, and no order gets smaller again on each day.
 82. With `release_days` 0, the rule of the release acts at the plan and not at the start. The scheduler places a lot only after its last part comes, so a lot without two motors has no start on its planned day.
 83. At the moment of the loss, a released order gets smaller. It does not matter whether the new units can come in time. Only the rule of the release asks for the time.
-84. The scrap allowance of a policy leaves out made parts, but MRP and the standard cost use each stored allowance. Otherwise the plans of the real app change.
+84. The component yield applies to made and bought parts. The policy changes only planning values.
 85. A canceled order gives its booked hours back. A job that lost all its units after work keeps them, as each finished job.
 86. A job that starts with fewer units starts a whole number, also of an item in kilograms. In millionths, 100 kg with too few parts became 97.087379 kg, then 2.827787, 0.082363 and so on. Each of these orders needs a setup and a purchase.
 87. If nothing is left of a part, the order ends, also if its need for one millionth rounds to 0.
@@ -1563,3 +1567,26 @@ The order of the owner did not settle these points.
 101. The numbers of the check about the stock use the same rounding as the opening value of the run.
 102. The load of the check is an estimate. A policy that combines the needs of more days has fewer setups, so the load of the run can be lower.
 103. Fewer sales lines than items limit the items and give no fault. The settings keep the written number, so a copy with more orders sells more items again.
+
+
+### Factory examples
+
+Use the gear of M2 and M3. The press receives 200 units. For the cover tests the bench receives 190 and the cover yield is 95.
+
+| Case | Expected |
+| --- | --- |
+| S1. M2 without random scrap | press loses 10, bench loses 19, good 171 |
+| S2. Press, 200 started, range minus 40 to +40 | loses 6 to 14, average 10 |
+| S3. Press, 200 started, range 0 to +80 | loses 10 to 18, average 14 |
+| S4. Yield 100, any range | loses nothing |
+| S5. Covers of M3, range minus 40 to +40 | uses 196 to 204, average 200 |
+| S6. Covers of M3, variable consumption +10, no random scrap | 209 / 0.95 = 220 |
+| S7. Like S6, with a scrap draw of +40 | 209 + 11 x 1.4 = 224.4, so 224 or 225 |
+
+The child starts 10 for an order of 8. The press yield is 100 and the bench yield is 80. A released parent needs one child per unit. There is no free stock. Short production is on and no plan runs between operations. In r even a parent past its first operation loses nothing.
+
+| Case | Press loss | Parent after press | Bench loss | Child delivers | Parent makes |
+| --- | --- | --- | --- | --- | --- |
+| r | 1 | 8 | 1 | 8 | 8 |
+| s | 1 | 8 | 2 | 7 | 7 |
+| t | 3 | 7 | 0 | 7 | 7 |

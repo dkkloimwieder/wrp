@@ -129,12 +129,12 @@ fn a_name_has_the_values_of_each_event() {
         repair_hours,
     };
     let variants = EventVariants {
-        assembly_scrap_pct: vec![range(0, 8), range(3, 3)],
+        random_scrap_pct: vec![range(0, 8), range(3, 3)],
         ..EventVariants::default()
     };
     assert_eq!(
         names(&matrix(&stored(), &variants)),
-        ["Scrap of assemblies: 0 to 8 %", "Scrap of assemblies: 3 %"]
+        ["Random scrap: 0 to +8 %", "Random scrap: +3 %"]
     );
     let variants = EventVariants {
         station_stops: vec![

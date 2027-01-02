@@ -723,8 +723,8 @@ fn component_rate_must_be_positive() {
 #[test]
 fn scrap_allowance_cannot_be_negative() {
     let mut s = assembly();
-    s.boms[0].components[0].scrap_allowance_rate = Decimal::NEGATIVE_ONE;
-    invalid_qty(&s, "scrap_allowance_rate", Decimal::NEGATIVE_ONE);
+    s.boms[0].components[0].component_yield_pct = Decimal::NEGATIVE_ONE;
+    invalid_qty(&s, "component_yield_pct", Decimal::NEGATIVE_ONE);
 }
 
 #[test]

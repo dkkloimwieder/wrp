@@ -105,7 +105,8 @@ impl Factory {
         east.buy(wire, 3).await?;
         let motor = east.item("motor").await?;
         let bom = east.bom("motor", motor).await?;
-        east.component(bom, 1, wire, 3, Decimal::new(5, 2)).await?;
+        east.component(bom, 1, wire, 3, Decimal::new(95_238_095, 6))
+            .await?;
         east.make(motor, bom, 2).await?;
         west.policy(motor, slow_policy).await?;
         west.transfer(motor, east.site.id, 2).await?;
@@ -122,7 +123,7 @@ impl Factory {
         };
         west.policy(kit, phantom).await?;
         let kit_bom = west.bom("kit", kit).await?;
-        west.component(kit_bom, 1, bolt, 2, 0).await?;
+        west.component(kit_bom, 1, bolt, 2, 100).await?;
         west.make(kit, kit_bom, 0).await?;
 
         let pump = west.item("pump").await?;
@@ -133,10 +134,10 @@ impl Factory {
             ..pump_bom
         };
         let pump_lines = [
-            west.component(pump_bom, 1, shell, 1, Decimal::new(2, 2))
+            west.component(pump_bom, 1, shell, 1, Decimal::new(98_039_216, 6))
                 .await?,
-            west.component(second, 1, kit, 2, 0).await?,
-            west.component(second, 2, motor, 1, 0).await?,
+            west.component(second, 1, kit, 2, 100).await?,
+            west.component(second, 2, motor, 1, 100).await?,
         ];
         west.make(pump, pump_bom, 3).await?;
 
@@ -144,13 +145,13 @@ impl Factory {
         west.buy(slow, 60).await?;
         let valve = west.item("valve").await?;
         let valve_bom = west.bom("valve", valve).await?;
-        west.component(valve_bom, 1, slow, 1, 0).await?;
+        west.component(valve_bom, 1, slow, 1, 100).await?;
         west.make(valve, valve_bom, 1).await?;
         let gasket = west.item("gasket").await?;
         west.buy(gasket, 1).await?;
         let cap = west.item("cap").await?;
         let cap_bom = west.bom("cap", cap).await?;
-        west.component(cap_bom, 1, gasket, 1, 0).await?;
+        west.component(cap_bom, 1, gasket, 1, 100).await?;
         west.make(cap, cap_bom, 1).await?;
 
         run(
@@ -159,13 +160,13 @@ impl Factory {
              UPDATE item_planning_policy SET planning_method = 'none'
                  WHERE item_id = (SELECT id FROM item WHERE number = 'test-gasket');
              UPDATE work_center SET labor_rate = 30, overhead_rate = 50;
-             UPDATE item_source SET standard_lot_qty = 5, order_multiple = 1, max_order_qty = 6,
-                                    yield_pct = 90
+             UPDATE item_source SET standard_lot_qty = 5, order_multiple = 1, max_order_qty = 6
                  WHERE source_type = 'make'
                    AND item_id = (SELECT id FROM item WHERE number = 'test-pump');
              UPDATE item_source SET standard_lot_qty = 10
                  WHERE source_type = 'make' AND standard_lot_qty IS NULL;
              UPDATE item_source SET max_order_qty = 4 WHERE source_type = 'transfer';
+             UPDATE bom_operation SET operation_yield_pct=90 WHERE line_number=20 AND bom_revision_id IN (SELECT s.bom_revision_id FROM item_source s JOIN item i ON i.id=s.item_id WHERE i.number='test-pump');
              UPDATE bom_operation SET run_rate = 2.5, setup_time = 1800;
              UPDATE bom_operation SET run_rate = 1.3, setup_time = 2700.5
                  WHERE number LIKE 'test-motor%';

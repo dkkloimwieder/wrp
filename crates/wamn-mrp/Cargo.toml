@@ -25,7 +25,7 @@ mrp-core.workspace = true
 rust_decimal = { workspace = true, features = ["serde-str"] }
 serde.workspace = true
 serde_json.workspace = true
-sqlx.workspace = true
+sqlx = { workspace = true, features = ["json"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 uuid.workspace = true

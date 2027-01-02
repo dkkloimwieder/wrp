@@ -2,10 +2,9 @@
 //!
 //! Receipts lock the PO line, its release schedule, eligible allocation lines,
 //! then any work order inputs referenced by the new reservations.
-//! Builds lock the work order, its operation lines and downstream input lines
+//! Builds and losses lock the work order, its operations, its lines and downstream input lines
 //! together, allocation lines, then source inventory.
-//! A loss locks as a build does, and the operations of the order before their lines. It
-//! locks every reservation of the order, because each of them can get smaller.
+//! A loss locks every reservation of the order, because each of them can get smaller.
 //! All three lock the unit types and then the items right after the lines of the order, so a
 //! change to whole units waits for the posting.
 //! Builds and losses use FOR NO KEY UPDATE. A plan that is being stored and a receipt take
@@ -833,6 +832,7 @@ pub async fn post_build(pool: &PgPool, request: PostBuild) -> Result<BuildOutcom
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
     let order = open_work_order(&mut tx, request.work_order_id).await?;
+    lock_operations(&mut tx, order.id).await?;
     lock_inputs(&mut tx, order.id).await?;
     let inputs: Vec<_> = request
         .consumptions
@@ -883,7 +883,7 @@ pub async fn post_build(pool: &PgPool, request: PostBuild) -> Result<BuildOutcom
         consume_input(&mut tx, &order, line, at).await?;
     }
     check_stock(&mut tx, &stock, at).await?;
-    check_input_reservations(&mut tx, &groups, at).await?;
+    check_input_reservations(&mut tx, order.id, &groups, at).await?;
     let rolled = rollover(
         &mut tx,
         &locks,
@@ -922,13 +922,7 @@ pub async fn post_scrap(pool: &PgPool, request: PostScrap) -> Result<ScrapOutcom
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
     let order = open_work_order(&mut tx, request.work_order_id).await?;
-    let operations: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM work_order_operation WHERE work_order_id = $1
-         ORDER BY id FOR NO KEY UPDATE",
-    )
-    .bind(order.id)
-    .fetch_all(&mut *tx)
-    .await?;
+    let operations = lock_operations(&mut tx, order.id).await?;
     if !operations.contains(&request.operation_id) {
         return Err(error::unknown("work order operation", request.operation_id));
     }
@@ -976,18 +970,32 @@ pub async fn post_scrap(pool: &PgPool, request: PostScrap) -> Result<ScrapOutcom
     for line in groups.chunk_by(|a, b| a.input_line_id == b.input_line_id) {
         consume_input(&mut tx, &order, line, at).await?;
     }
-    let mut freed = free_inputs(&mut tx, &inputs, units.closed, at).await?;
+    let mut changes = BTreeMap::new();
+    let mut freed = free_inputs(&mut tx, order.id, &inputs, units.closed, at, &mut changes).await?;
+    let output = units
+        .claimable
+        .checked_mul(order_rate)
+        .ok_or_else(error::quantity)?;
+    freed.extend(free_output(&mut tx, order.id, output, at, &mut changes).await?);
+    if !changes.is_empty() {
+        let (ids, kept): (Vec<_>, Vec<_>) = changes.into_iter().unzip();
+        sqlx::query(
+            "UPDATE allocation_line a SET
+                 quantity = CASE WHEN consumed_quantity + c.kept > 0 THEN consumed_quantity + c.kept
+                                 ELSE quantity END,
+                 status_id = CASE WHEN c.kept > 0 THEN status_id
+                                  ELSE (SELECT id FROM allocation_line_status WHERE code =
+                                        CASE WHEN consumed_quantity > 0 THEN 'closed'
+                                             ELSE 'cancelled' END) END
+             FROM unnest($1::uuid[],$2::numeric[]) c(id,kept)
+             WHERE a.id=c.id",
+        )
+        .bind(ids)
+        .bind(kept)
+        .execute(&mut *tx)
+        .await?;
+    }
     check_stock(&mut tx, &stock, at).await?;
-    let output = if units.closed {
-        Decimal::ZERO
-    } else {
-        units
-            .quantity
-            .checked_sub(units.built_quantity)
-            .and_then(|n| n.max(Decimal::ZERO).checked_mul(order_rate))
-            .ok_or_else(error::quantity)?
-    };
-    freed.extend(free_output(&mut tx, order.id, output, at).await?);
     tx.commit().await?;
     Ok(ScrapOutcome {
         quantity: units.quantity,
@@ -1016,6 +1024,16 @@ async fn open_work_order(db: &mut PgConnection, id: Uuid) -> Result<Order, Error
         return Err(error::closed("work order"));
     }
     Ok(order)
+}
+
+async fn lock_operations(db: &mut PgConnection, order: Uuid) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT id FROM work_order_operation WHERE work_order_id = $1
+         ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(order)
+    .fetch_all(db)
+    .await
 }
 
 // Lock the input lines of a work order and return them. Include downstream demand keys in
@@ -1053,11 +1071,10 @@ async fn lock_stock(db: &mut PgConnection, stock: &[String]) -> Result<(), Error
 }
 
 /// Quantities of a work order after a loss, in the unit of the order.
-#[derive(FromRow)]
 struct UnitsLeft {
     quantity: Decimal,
     scrapped_quantity: Decimal,
-    built_quantity: Decimal,
+    claimable: Decimal,
     closed: bool,
 }
 
@@ -1067,46 +1084,55 @@ async fn lose_units(
     operation: Uuid,
     lost: Decimal,
 ) -> Result<UnitsLeft, Error> {
-    let process: Decimal = sqlx::query_scalar(
-        "SELECT greatest(0, start_qty - scrapped_quantity - built_quantity)
-         FROM work_order WHERE id = $1",
+    let (start, scrapped, built, quantity): (Decimal, Decimal, Decimal, Decimal) = sqlx::query_as(
+        "SELECT start_qty,scrapped_quantity,built_quantity,quantity FROM work_order WHERE id=$1",
     )
     .bind(order.id)
     .fetch_one(&mut *db)
     .await?;
+    let remaining = qty::in_work(start, scrapped);
+    let process = qty::in_work(remaining, built);
     if lost > process {
         return Err(error::scrap_above_process(&order.number, lost, process));
     }
+    let scrapped_quantity = scrapped + lost;
+    let (total, claimable) = qty::after_loss(quantity, start, scrapped_quantity, built);
     sqlx::query(
-        "UPDATE work_order_operation SET scrapped_quantity = scrapped_quantity + $2 WHERE id = $1",
-    )
-    .bind(operation)
-    .bind(lost)
-    .execute(&mut *db)
-    .await?;
-    Ok(sqlx::query_as(
-        "UPDATE work_order SET scrapped_quantity = scrapped_quantity + $2,
-             quantity = least(quantity, start_qty - scrapped_quantity - $2),
+        "WITH posted AS (
+             UPDATE work_order_operation SET scrapped_quantity = scrapped_quantity + $2 WHERE id = $4
+         )
+         UPDATE work_order SET scrapped_quantity = scrapped_quantity + $2,
+             quantity = $5,
              status_id = CASE WHEN $3 THEN (SELECT id FROM work_order_status WHERE code = 'closed')
                               ELSE status_id END
-         WHERE id = $1 RETURNING quantity, scrapped_quantity, built_quantity, $3 AS closed",
+         WHERE id = $1",
     )
     .bind(order.id)
     .bind(lost)
     .bind(lost == process)
-    .fetch_one(db)
-    .await?)
+    .bind(operation)
+    .bind(total)
+    .execute(db)
+    .await?;
+    Ok(UnitsLeft {
+        quantity: total,
+        scrapped_quantity,
+        claimable,
+        closed: lost == process,
+    })
 }
 
 // Free what the inputs of a work order do not need any more. Coming orders lose their
 // reservations before the stock does, and new reservations before old ones.
 async fn free_inputs(
     db: &mut PgConnection,
+    order: Uuid,
     inputs: &[Uuid],
     closed: bool,
     at: DateTime<Utc>,
+    changes: &mut BTreeMap<Uuid, Decimal>,
 ) -> Result<Vec<FreedReservation>, Error> {
-    let locks = input_reservations(db, inputs, at).await?;
+    let locks = input_reservations(db, order, inputs, at).await?;
     let mut freed = Vec::new();
     for lines in locks.chunk_by(|a, b| a.input_id == b.input_id) {
         let need = if closed {
@@ -1117,7 +1143,11 @@ async fn free_inputs(
             // Nobody knows the need, so the loss does not change it.
             continue;
         };
-        freed.extend(free_above(db, lines.iter().map(|row| &row.lock), need).await?);
+        freed.extend(free_above(
+            changes,
+            lines.iter().map(|row| &row.lock),
+            need,
+        )?);
     }
     Ok(freed)
 }
@@ -1128,6 +1158,7 @@ async fn free_output(
     order: Uuid,
     output: Decimal,
     at: DateTime<Utc>,
+    changes: &mut BTreeMap<Uuid, Decimal>,
 ) -> Result<Vec<FreedReservation>, Error> {
     let lines: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM allocation_line WHERE supply_work_order_id = $1")
@@ -1138,15 +1169,25 @@ async fn free_output(
         return Ok(Vec::new());
     }
     let timezone = planning_timezone(db).await?;
-    let locks = by_need(db, &lines, &timezone, at).await?;
-    free_above(db, locks.iter(), output).await
+    let mut locks = by_need(db, &lines, &timezone, at).await?;
+    // An order can reserve its own output. Count only what its input kept.
+    for lock in &mut locks {
+        if let Some(&kept) = changes.get(&lock.id) {
+            lock.remaining = kept;
+        }
+    }
+    free_above(
+        changes,
+        locks.iter().filter(|lock| !lock.remaining.is_zero()),
+        output,
+    )
 }
 
 // Keep the first reservations up to this quantity in base units and free the others. Return
 // the freed ones from the last to the first.
-async fn free_above(
-    db: &mut PgConnection,
-    locks: impl Iterator<Item = &Reservation>,
+fn free_above<'a>(
+    changes: &mut BTreeMap<Uuid, Decimal>,
+    locks: impl Iterator<Item = &'a Reservation>,
     mut keep: Decimal,
 ) -> Result<Vec<FreedReservation>, Error> {
     let mut freed = Vec::new();
@@ -1170,20 +1211,7 @@ async fn free_above(
             .and_then(|kept| keep.checked_sub(kept))
             .ok_or_else(|| lock.invalid_quantity())?
             .max(Decimal::ZERO);
-        sqlx::query(
-            "UPDATE allocation_line SET
-                 quantity = CASE WHEN consumed_quantity + $2 > 0 THEN consumed_quantity + $2
-                                 ELSE quantity END,
-                 status_id = CASE WHEN $2 > 0 THEN status_id
-                                  ELSE (SELECT id FROM allocation_line_status WHERE code =
-                                        CASE WHEN consumed_quantity > 0 THEN 'closed'
-                                             ELSE 'cancelled' END) END
-             WHERE id = $1",
-        )
-        .bind(lock.id)
-        .bind(kept)
-        .execute(&mut *db)
-        .await?;
+        changes.insert(lock.id, kept);
         freed.push(FreedReservation {
             allocation_line_id: lock.id,
             quantity: qty::checked_sub(lock.remaining, kept)
@@ -1408,6 +1436,7 @@ struct InputLock {
     input_id: Uuid,
     input_number: String,
     /// Open need of the input in base units. It is unknown without a quantity or a unit.
+    #[sqlx(skip)]
     need: Option<Decimal>,
 }
 
@@ -1415,43 +1444,42 @@ struct InputLock {
 // old reservations come before new ones.
 async fn input_reservations(
     db: &mut PgConnection,
+    order: Uuid,
     inputs: &[Uuid],
     at: DateTime<Utc>,
-) -> sqlx::Result<Vec<InputLock>> {
-    sqlx::query_as(concat!(
+) -> Result<Vec<InputLock>, Error> {
+    use sqlx::Row as _;
+    let mut locks: Vec<InputLock> = sqlx::query_as(concat!(
         "WITH active_lines AS (",
         include_str!("extract/active_allocation_lines.sql"),
         ")
-         SELECT l.*, i.id AS input_id, i.number AS input_number,
-                open_part_need(i.expected_quantity, i.quantity_per_unit, i.scrap_allowance_rate,
-                               i.consumed_quantity, u.conversion_rate, y.whole_units, w.start_qty,
-                               lost.scrapped_before) AS need
+         SELECT l.*, i.id AS input_id, i.number AS input_number
          FROM work_order_operation_line i
-         JOIN work_order_operation o ON o.id = i.work_order_operation_id
-         JOIN work_order w ON w.id = o.work_order_id
-         LEFT JOIN unit_of_measure u ON u.id = i.uom_id
-         LEFT JOIN unit_of_measure_type y ON y.id = u.uom_type_id
          JOIN active_lines l ON l.demand_work_order_operation_line_id = i.id
-         CROSS JOIN LATERAL (
-             -- OFFSET 0 keeps one result for each row. Without it, PostgreSQL calls open_part_need
-             -- for each line or repeats this sum. Most orders have no scrap.
-             SELECT CASE WHEN w.scrapped_quantity > 0 THEN (
-                        SELECT coalesce(sum(b.scrapped_quantity), 0) FROM work_order_operation b
-                        WHERE b.work_order_id = w.id AND b.line_number < o.line_number)
-                    ELSE 0 END AS scrapped_before OFFSET 0
-         ) lost
          WHERE i.id = ANY($2)
          ORDER BY i.id, l.supply_inventory_id IS NULL, l.created_at, l.id"
     ))
     .bind(at)
     .bind(inputs)
-    .fetch_all(db)
-    .await
+    .fetch_all(&mut *db)
+    .await?;
+    if !locks.is_empty() {
+        let job = crate::progress::Progress::read_order(db, order).await?;
+        let mut needs = BTreeMap::<Uuid, _>::new();
+        for line in job.parts(db, "UTC", at.date_naive()).await? {
+            needs.insert(line.row.try_get("id")?, line.quantity);
+        }
+        for line in &mut locks {
+            line.need = needs.get(&line.input_id).copied().flatten();
+        }
+    }
+    Ok(locks)
 }
 
 // Check each consumed input across all supplies after applying every withdrawal.
 async fn check_input_reservations(
     db: &mut PgConnection,
+    order: Uuid,
     groups: &[ConsumptionGroup],
     at: DateTime<Utc>,
 ) -> Result<(), Error> {
@@ -1459,7 +1487,7 @@ async fn check_input_reservations(
         return Ok(());
     }
     let inputs: Vec<_> = groups.iter().map(|c| c.input_line_id).collect();
-    let locks = input_reservations(db, &inputs, at).await?;
+    let locks = input_reservations(db, order, &inputs, at).await?;
     if locks.is_empty() {
         return Ok(());
     }

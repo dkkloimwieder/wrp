@@ -16,17 +16,16 @@
 //!   still covers its first need. Work orders are due at the due date of the plan.
 //!   Transfers have only one date.
 //! - Each item uses its family's active base unit. Frozen component
-//!   quantities already include scrap. They are rounded, so an input also gets the ratio
-//!   of the BOM line, which gives the need of fewer units after a loss. The ratio has the
-//!   allowance too. It is for one started unit. An input stays without a ratio if six
-//!   decimal places cannot hold it, if it is below a phantom, or if the BOM line does not
-//!   give the frozen quantity any more.
+//!   quantities include loss. A direct line keeps the quantity before loss and its yield.
+//!   Only exact ratios fit in six places. A phantom leaf keeps its gross quantity.
 //! - Copy the selected revision's active operations, including optional ones.
-//!   Inputs without a source in that route go under the first operation
-//!   with no source reference. Operations without inputs start at release.
+//!   Keep the saved operation even if the source line is gone. Report a fallback
+//!   to the first operation only if the saved operation is absent from the route.
+//!   Operations without inputs start at release.
 
 use chrono::NaiveDate;
 use mrp_core::{Calendar, CalendarDef, OrderType, schedule};
+use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -41,7 +40,7 @@ pub struct AvailabilityChange {
     pub operational_date: NaiveDate,
 }
 
-/// A frozen input assigned to the first active operation without a matching BOM line.
+/// A frozen input without a saved operation on the route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FallbackAssignment {
     /// Identifier of the frozen firm planned order line.
@@ -63,7 +62,7 @@ pub struct ConvertedOrder {
     pub created: bool,
     /// Change in availability at creation. Absent for unchanged dates and retries.
     pub availability_change: Option<AvailabilityChange>,
-    /// Unmatched inputs assigned by this call, in frozen line order. Empty on retries.
+    /// Fallbacks made by this call, in frozen line order. Empty on retries.
     pub fallback_assignments: Vec<FallbackAssignment>,
 }
 
@@ -196,12 +195,7 @@ async fn receipt_details(db: &mut PgConnection, id: Uuid) -> Result<ReceiptDetai
     }
     let row: Receipt = sqlx::query_as(
         "SELECT u.id AS uom_id, c.site_location_id, c.receipt_date, c.available_date,
-                coalesce((SELECT min(r.need_date) FROM mrp_supply s
-                 JOIN mrp_pegging g ON g.mrp_run_id = s.mrp_run_id AND g.supply_id = s.id
-                 JOIN mrp_requirement r ON r.mrp_run_id = g.mrp_run_id AND r.id = g.requirement_id
-                 WHERE s.mrp_run_id = c.origin_run_id
-                   AND s.planned_order_id = c.origin_planned_order_id),
-                         c.mrp_due_date) AS first_need,
+                coalesce(c.first_need_date,c.mrp_due_date) AS first_need,
                 coalesce(p.gr_processing_days, 0) AS gr_processing_days,
                 cal.id AS calendar_id, cal.workday_mask,
                 ARRAY(SELECT (e.exception_date, e.working_day) FROM calendar_exception e
@@ -371,45 +365,53 @@ async fn copy_operations(
     id: Uuid,
     job: Uuid,
 ) -> Result<Vec<FallbackAssignment>, Error> {
+    // Read all saved ratios together. Round the net total only once.
+    let rows:Vec<(Uuid,Decimal,Decimal,Decimal,bool)>=sqlx::query_as(
+        "SELECT l.id,f.start_qty,trim_scale(l.ratio_numerator),trim_scale(l.ratio_denominator),y.whole_units
+         FROM mrp_firm_planned_order_line l JOIN mrp_firm_planned_order f ON f.id=l.firm_planned_order_id
+         JOIN item i ON i.id=l.item_id JOIN unit_of_measure_type y ON y.id=i.uom_type_id
+         WHERE f.id=$1 AND l.ratio_numerator IS NOT NULL"
+    ).bind(id).fetch_all(&mut *db).await?;
+    let mut ids = Vec::new();
+    let mut totals = Vec::new();
+    let mut rates = Vec::new();
+    for (line, start, n, d, whole) in rows {
+        ids.push(line);
+        totals.push(mrp_core::qty::part_need(start, n, d, Decimal::ONE, whole)?);
+        rates.push(
+            n.checked_div(d)
+                .map(|r| r.round_dp(6))
+                .filter(|r| r.checked_mul(d) == Some(n)),
+        );
+    }
     // Resolve lineage once for both operation dates and input ownership. Only
     // the route comes from the BOM. Section 4.1 gives all inputs of a lot the
     // same need date, which extraction reads from their operation's start.
-    type CopyResult = (bool, bool, Vec<(Uuid, i32, i32)>);
-    let (has_operations, missing_unit, assignments): CopyResult = sqlx::query_as(concat!(
+    type CopyResult = (bool, bool, bool, Vec<(Uuid, i32, i32)>);
+    let (has_operations, missing_unit, changed_route, assignments): CopyResult = sqlx::query_as(concat!(
         "WITH route AS (
-             SELECT o.* FROM bom_operation o
+             SELECT o.*,coalesce(y.operation_yield_pct,100) AS saved_pct
+             FROM bom_operation o LEFT JOIN mrp_firm_operation y ON y.firm_planned_order_id=$1 AND y.bom_operation_id=o.id
              JOIN bom_operation_status s ON s.id = o.status_id
              JOIN work_order w ON w.bom_revision_id = o.bom_revision_id
              WHERE w.id = $2 AND s.code = 'active'
          ), inputs AS (
              SELECT l.*, b.id AS source_line_id,
-                    coalesce(b.bom_operation_id,
+                    r.id IS NULL AS fallback,
+                    coalesce(r.id,
                              (SELECT id FROM route ORDER BY line_number LIMIT 1)) AS operation_id
              FROM mrp_firm_planned_order_line l
-             LEFT JOIN (bom_operation_line b JOIN route r ON r.id = b.bom_operation_id)
-               ON b.id = l.bom_operation_line_id
+             LEFT JOIN route r ON r.id = l.consuming_operation_id
+             LEFT JOIN bom_operation_line b ON b.id = l.bom_operation_line_id AND b.bom_operation_id = r.id
              WHERE l.firm_planned_order_id = $1 AND l.line_type = 'component'
          ), ratios AS (
-             SELECT l.id, ratio.per_unit
-             FROM inputs l JOIN bom_operation_line b ON b.id = l.source_line_id AND b.item_id = l.item_id
-             JOIN unit_of_measure u ON u.id = b.uom_id
-             JOIN unit_of_measure_type y ON y.id = u.uom_type_id
-             JOIN work_order w ON w.id = $2 JOIN item made ON made.id = w.item_id
-             JOIN unit_of_measure stock ON stock.id = made.stock_uom_id
-             CROSS JOIN LATERAL (
-                 SELECT b.quantity_per_unit * u.conversion_rate * (1 + b.scrap_allowance_rate) AS parts
-             ) need
-             CROSS JOIN LATERAL (
-                 SELECT round(need.parts / stock.conversion_rate, 6) AS per_unit
-             ) ratio
-             WHERE ratio.per_unit * stock.conversion_rate = need.parts
-               AND open_need(ratio.per_unit * w.start_qty, y.whole_units) = l.quantity
+             SELECT * FROM unnest($3::uuid[],$4::numeric[],$5::numeric[]) r(id,expected,per_unit)
          ), operations AS (
              INSERT INTO work_order_operation
-                 (work_order_id, line_number, number, bom_operation_id, optional,
+                 (work_order_id, line_number, number, bom_operation_id, optional, operation_yield_pct,
                   work_center_id, location_id, setup_time, run_rate, quantity, uom_id,
                   planned_start_at, planned_end_at, type_id, status_id)
-             SELECT w.id, r.line_number, w.number || '-' || r.line_number, r.id, r.optional,
+             SELECT w.id, r.line_number, w.number || '-' || r.line_number, r.id, r.optional, r.saved_pct,
                     r.work_center_id, r.location_id, r.setup_time, r.run_rate, w.start_qty, w.uom_id,
                     coalesce((SELECT DISTINCT ", crate::day_start_sql!("need_date", "current_setting('TimeZone')"), " FROM inputs
                               WHERE operation_id = r.id), w.planned_start_at),
@@ -421,10 +423,11 @@ async fn copy_operations(
          ), components AS (
              INSERT INTO work_order_operation_line
                  (work_order_operation_id, line_number, number, item_id, demand_pool_id, uom_id,
-                  expected_quantity, quantity_per_unit, bom_operation_line_id, type_id, status_id,
+                  expected_quantity, quantity_per_unit, ratio_numerator, ratio_denominator, component_yield_pct, variable_consumption, bom_operation_line_id, type_id, status_id,
                   requirement_id)
              SELECT o.id, l.line_number, o.number || '-' || l.line_number,
-                    l.item_id, l.demand_pool_id, u.id, l.quantity, ratios.per_unit, l.source_line_id,
+                    l.item_id, l.demand_pool_id, u.id, coalesce(ratios.expected,l.quantity), CASE WHEN l.source_line_id IS NOT NULL THEN ratios.per_unit END,l.ratio_numerator,l.ratio_denominator,
+                    l.component_yield_pct,l.variable_consumption, l.source_line_id,
                     (SELECT id FROM work_order_operation_line_type WHERE code = 'input'),
                     (SELECT id FROM work_order_operation_line_status WHERE code = 'open'),
                     (SELECT id FROM operation_requirement WHERE code = 'material')
@@ -436,14 +439,20 @@ async fn copy_operations(
          )
          SELECT EXISTS (SELECT FROM operations),
                 EXISTS (SELECT FROM components WHERE uom_id IS NULL),
+                EXISTS(SELECT FROM mrp_firm_operation WHERE firm_planned_order_id=$1)
+                  AND ARRAY(SELECT bom_operation_id FROM mrp_firm_operation WHERE firm_planned_order_id=$1 ORDER BY position)
+                      <> ARRAY(SELECT id FROM route ORDER BY line_number),
                 ARRAY(SELECT (l.id, l.line_number, o.line_number)
                       FROM inputs l JOIN operations o ON o.bom_operation_id = l.operation_id
-                      WHERE l.source_line_id IS NULL ORDER BY l.line_number)"),
+                      WHERE l.fallback ORDER BY l.line_number)"),
     )
     .bind(id)
-    .bind(job)
+    .bind(job).bind(ids).bind(totals).bind(rates)
     .fetch_one(db)
     .await?;
+    if changed_route {
+        return Err(error::invalid_result("BOM route changed after planning"));
+    }
     if !has_operations {
         return Err(error::missing_bom_operation(id));
     }

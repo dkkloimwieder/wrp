@@ -510,37 +510,37 @@ async fn old_work_order_documents_need_no_units_started(pool: PgPool) -> Result<
 async fn import_names_the_yield_field_and_its_limits(pool: PgPool) -> Result<()> {
     let doc = demo()?;
     send(&pool, doc.clone(), 200).await?;
-    let source = |reason: &str| {
-        let rows = doc["item_source"].as_array().context("sources")?;
-        let row = rows.iter().find(|r| r["source_type"] == reason);
-        row.cloned().context("source")
-    };
-    let limits = "The yield must be above 0 and at most 100, with up to six decimal places.";
-    let only_make = "The yield must be 100, because only a make source can have a yield below 100.";
-    for (source_type, value, message) in [
-        ("buy", "90", only_make),
-        ("transfer", "90", only_make),
-        ("make", "0", limits),
-        ("make", "100.000001", limits),
-        ("make", "95.1234567", limits),
-        ("make", "95.12345678901234567890123456789012345", limits),
+    for (table, field) in [
+        ("bom_operation", "operation_yield_pct"),
+        ("bom_operation_line", "component_yield_pct"),
     ] {
-        let mut row = source(source_type)?;
-        row["yield_pct"] = json!(value);
-        let error = send(&pool, json!({"item_source":[row]}), 422).await?;
-        assert_eq!(
-            error["errors"],
-            json!([{"table":"item_source","row":0,"field":"yield_pct","message":message}])
-        );
+        let mut row = doc[table][0].clone();
+        for value in [
+            "0",
+            "100.000001",
+            "95.1234567",
+            "95.12345678901234567890123456789012345",
+        ] {
+            row[field] = json!(value);
+            let error = send(&pool, json!({(table):[row]}), 422).await?;
+            assert_eq!(
+                error["errors"],
+                json!([{"table":table,"row":0,"field":field,"message":"The yield must be above 0 and at most 100, with up to six decimal places."}])
+            );
+        }
+        row[field] = json!("95.123456");
+        send(&pool, json!({(table):[row]}), 200).await?;
+        let sql = match table {
+            "bom_operation" => {
+                "SELECT operation_yield_pct::text FROM bom_operation WHERE operation_yield_pct<>100"
+            }
+            _ => {
+                "SELECT component_yield_pct::text FROM bom_operation_line WHERE component_yield_pct<>100"
+            }
+        };
+        let stored: Vec<String> = sqlx::query_scalar(sql).fetch_all(&pool).await?;
+        assert_eq!(stored, ["95.123456"]);
     }
-    let mut row = source("make")?;
-    row["yield_pct"] = json!("95.123456");
-    send(&pool, json!({"item_source":[row]}), 200).await?;
-    let stored: Vec<String> =
-        sqlx::query_scalar("SELECT yield_pct::text FROM item_source WHERE yield_pct<>100")
-            .fetch_all(&pool)
-            .await?;
-    assert_eq!(stored, ["95.123456"]);
     Ok(())
 }
 

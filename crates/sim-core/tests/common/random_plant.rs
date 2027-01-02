@@ -180,7 +180,36 @@ pub fn plant(seed: u64) -> (Plant, Options<'static>) {
         events: None,
         short_production: false,
     };
-    (b.build(opening), options)
+    let mut plant = b.build(opening);
+    for line in plant
+        .catalog
+        .boms
+        .iter_mut()
+        .flat_map(|bom| &mut bom.components)
+    {
+        line.variable_consumption = true;
+    }
+    (plant, options)
+}
+
+/// Use enough real losses to exercise short production in small samples.
+pub fn stress(plant: &mut Plant) -> Events {
+    for source in &mut plant.catalog.sources {
+        if source.source_type == SourceType::Make {
+            let count = source
+                .bom_revision_id
+                .as_ref()
+                .and_then(|id| plant.routes.operations.get(id))
+                .copied()
+                .unwrap_or(1);
+            source.operation_yields = vec![units(100); count.saturating_sub(1)];
+            source.operation_yields.push(units(80));
+        }
+    }
+    Events {
+        random_scrap_pct: Some(Range::normal(units(50), units(250))),
+        ..all_events()
+    }
 }
 
 /// The plant of a seed with losses, limits for each order and whole units.
@@ -197,7 +226,16 @@ pub fn whole_plant(seed: u64) -> (Plant, Options<'static>) {
     }
     for source in &mut plant.catalog.sources {
         if source.source_type == SourceType::Make {
-            source.yield_pct = units([100, 99, 95, 80][c.below(4) as usize]);
+            let steps = source
+                .bom_revision_id
+                .as_ref()
+                .and_then(|id| plant.routes.operations.get(id))
+                .copied()
+                .unwrap_or(1);
+            source.operation_yields = vec![units(100); steps.saturating_sub(1)];
+            source
+                .operation_yields
+                .push(units([100, 99, 95, 80][c.below(4) as usize]));
         }
         source.max_order_qty = [None, Some(5), Some(20)][c.below(3) as usize].map(units);
         source.order_multiple = c.one_in(2).then(|| units(3));
@@ -208,7 +246,10 @@ pub fn whole_plant(seed: u64) -> (Plant, Options<'static>) {
         .iter_mut()
         .flat_map(|bom| &mut bom.components)
     {
-        line.scrap_allowance_rate = Decimal::new([0, 2, 10][c.below(3) as usize], 2);
+        line.component_yield_pct = Decimal::new(
+            [100_000_000, 98_039_216, 90_909_091][c.below(3) as usize],
+            6,
+        );
     }
     for sale in &mut plant.opening.sales {
         sale.quantity = units(1);
@@ -255,7 +296,9 @@ pub fn with_capacity(plant: &mut Plant) {
             };
             // A fixed time counts as setup, and then the units take almost no time.
             let (fixed_s, run_rate) = match step.run_duration {
-                RunDuration::RatePerHour(rate) => (0, rate),
+                RunDuration::RatePerHour(rate) | RunDuration::ConvertedRate { rate, .. } => {
+                    (0, rate)
+                }
                 RunDuration::FixedSeconds(seconds) => (seconds, units(1_000_000_000)),
             };
             CapacityOperation {
@@ -283,8 +326,8 @@ pub fn all_events() -> Events {
     Events {
         setup_time_pct: Some(Range::normal(units(-50), units(100))),
         run_time_pct: Some(Range::normal(units(-50), units(50))),
-        part_use_pct: Some(Range::normal(units(-10), units(20))),
-        assembly_scrap_pct: Some(Range::normal(units(0), units(40))),
+        variable_consumption_pct: Some(Range::normal(units(-10), units(20))),
+        random_scrap_pct: Some(Range::normal(units(0), units(40))),
         late_purchases: Some(late(30)),
         late_transfers: Some(late(30)),
         station_stops: Some(StopVariant {
@@ -303,8 +346,8 @@ pub fn all_variants() -> EventVariants {
     EventVariants {
         setup_time_pct: events.setup_time_pct.into_iter().collect(),
         run_time_pct: events.run_time_pct.into_iter().collect(),
-        part_use_pct: events.part_use_pct.into_iter().collect(),
-        assembly_scrap_pct: events.assembly_scrap_pct.into_iter().collect(),
+        variable_consumption_pct: events.variable_consumption_pct.into_iter().collect(),
+        random_scrap_pct: events.random_scrap_pct.into_iter().collect(),
         late_purchases: events.late_purchases.into_iter().collect(),
         late_transfers: events.late_transfers.into_iter().collect(),
         station_stops: events.station_stops.into_iter().collect(),

@@ -271,7 +271,48 @@ fn new_needs(
     Ok(found)
 }
 
-fn job_need(
+fn last_started(job: &Job) -> Option<usize> {
+    let started = job
+        .operations
+        .iter()
+        .rposition(|row| row.status != OperationStatus::Waiting || row.before_s != (0, 0));
+    let issued = job
+        .lines
+        .iter()
+        .filter(|l| !l.before.is_zero())
+        .map(|l| l.operation)
+        .max();
+    started.max(issued)
+}
+
+impl Job {
+    fn limit_claims(&mut self, id: JobId, effects: &mut LossEffects, fallen: &mut Fallen) {
+        let (total, claimable) = self.after_loss();
+        if total < self.facts.promised {
+            let supply = SupplyKey::Job(id);
+            fallen.push_back((supply, claimable));
+            if !self.loss_counted {
+                effects.reduced.push(supply);
+                self.loss_counted = true;
+            }
+        }
+    }
+
+    // Forecast a candidate size before committing a reduction.
+    pub(crate) fn with_units(&self, units: Decimal) -> Result<mrp_core::open_job::Work, SimError> {
+        let mut facts = self.facts.clone();
+        let lost = subtract(self.units(), units)?;
+        if let Some(i) = last_started(self) {
+            facts.steps[i].scrap = add(facts.steps[i].scrap, lost)?;
+        } else {
+            facts.started = units;
+        }
+        Ok(facts.forecast()?)
+    }
+}
+
+// Try the same posting that reduce_job would make.
+pub(crate) fn job_need(
     job: &Job,
     key: NeedKey,
     units: Decimal,
@@ -280,9 +321,26 @@ fn job_need(
     let NeedKey::JobLine(_, line) = key else {
         unreachable!("{key:?} is not a part of a job")
     };
-    let line = &job.lines[line];
-    let need = needs.need(&job.item_source_id, &line.path, &line.node, units)?;
-    Ok((need - line.before).max(Decimal::ZERO))
+    let work = job.with_units(units)?;
+    part_need(job, line, &work.steps, needs)
+}
+
+fn part_need(
+    job: &Job,
+    index: usize,
+    steps: &[mrp_core::open_job::Step],
+    needs: &impl PartNeeds,
+) -> Result<Decimal, SimError> {
+    let line = &job.lines[index];
+    if let Some((i, start, part)) = line.stored {
+        return Ok((part.balance(start, steps[i].material_input) - line.issued).max(Decimal::ZERO));
+    }
+    let input = steps[line.operation].units;
+    let need = match line.factors {
+        Some(part) => part.need(input, needs.is_whole(&line.node.item_id))?,
+        None => needs.need(&job.item_source_id, &line.path, &line.node, input)?,
+    };
+    Ok((need - line.before - line.issued).max(Decimal::ZERO))
 }
 
 impl World {
@@ -369,11 +427,48 @@ impl World {
         Ok(found)
     }
 
-    /// Scraps units of a job at the end of one of its operations.
+    // Keep the forecast of later steps when the loss is exactly as planned.
+    // Restarting the percentage product here would round it a second time.
+    pub(crate) fn complete_as_planned(
+        &mut self,
+        id: JobId,
+        index: usize,
+        short: bool,
+        needs: &impl PartNeeds,
+    ) -> Result<LossEffects, SimError> {
+        let job = found(self.jobs.get_mut(&id), "job", id);
+        let step = job.step(index);
+        let lost = step.loss.min(job.units());
+        let row = &mut job.operations[index];
+        row.scrapped = add(row.scrapped, lost)?;
+        let post = &mut job.facts.steps[index];
+        // The posting includes the built share. The trial pays only for work left.
+        post.scrap = subtract(step.material_input, step.output)?;
+        post.completed = step.input;
+        post.finished = true;
+        row.work = Some(mrp_core::open_job::Step {
+            open: Decimal::ZERO,
+            loss: Decimal::ZERO,
+            done: step.units,
+            ..step
+        });
+        let mut effects = LossEffects::default();
+        if !lost.is_zero() {
+            effects.scrapped.push((id, lost));
+            // A policy can promise more than the stored yields deliver.
+            if job.quantity + job.facts.built < job.facts.promised {
+                let mut fallen = Fallen::new();
+                job.limit_claims(id, &mut effects, &mut fallen);
+                self.spread(fallen, short, needs, &mut effects)?;
+            }
+        }
+        Ok(effects)
+    }
+
+    /// Posts an actual loss, including zero at completion.
     ///
-    /// The parts that the job has not taken follow the units that are left. The planned loss
-    /// is used first, so the good units fall only below it. The last claims on the job then
-    /// lose their units. With `short`, the orders behind these claims get smaller too.
+    /// Only a real shortage cuts the last claims.
+    /// With short production the orders behind these claims can shrink too.
     ///
     /// # Errors
     ///
@@ -392,7 +487,7 @@ impl World {
     ) -> Result<LossEffects, SimError> {
         let job = found(self.jobs.get_mut(&id), "job", id);
         assert!(
-            quantity > Decimal::ZERO && quantity <= job.units(),
+            quantity >= Decimal::ZERO && quantity <= job.units(),
             "{id:?} cannot lose {quantity} of {} units",
             job.units()
         );
@@ -403,7 +498,15 @@ impl World {
         );
         row.scrapped = add(row.scrapped, quantity)?;
         let mut effects = LossEffects::default();
-        effects.scrapped.push((id, quantity));
+        let post = &mut job.facts.steps[operation];
+        post.scrap = add(post.scrap, quantity)?;
+        post.finished = matches!(row.status, OperationStatus::Done(_));
+        if post.finished {
+            post.completed = row.work.map_or(post.completed, |step| step.input);
+        }
+        if !quantity.is_zero() {
+            effects.scrapped.push((id, quantity));
+        }
         let mut fallen = Fallen::new();
         self.fit_job(id, needs, &mut effects, &mut fallen)?;
         self.spread(fallen, short, needs, &mut effects)?;
@@ -627,7 +730,8 @@ impl World {
         let part = PartUse {
             numerator: need.open(),
             denominator: row.quantity,
-            allowance: Decimal::ZERO,
+            variable: false,
+            yield_factor: Decimal::ONE,
         };
         part.need(units, needs.is_whole(&need.node().item_id))
     }
@@ -684,20 +788,17 @@ impl World {
             units >= Decimal::ZERO && lost >= Decimal::ZERO,
             "{id:?} has fewer than {units} units"
         );
-        let started =
-            |row: &JobOperation| row.status != OperationStatus::Waiting || row.before_s != (0, 0);
-        // The parts from before the start also stay in the job.
-        let taken = job.lines.iter().filter(|line| !line.before.is_zero());
-        let taken = taken.map(|line| line.operation).max();
-        let last = job.operations.iter().rposition(started).max(taken);
+        let last = last_started(job);
         if lost > Decimal::ZERO {
             if let Some(last) = last {
                 // These units already passed an operation.
                 let row = &mut job.operations[last];
                 row.scrapped = add(row.scrapped, lost)?;
+                job.facts.steps[last].scrap = add(job.facts.steps[last].scrap, lost)?;
                 effects.scrapped.push((id, lost));
             } else {
                 job.start_qty = units;
+                job.facts.started = units;
             }
         }
         let runs = last
@@ -715,8 +816,7 @@ impl World {
         Ok(())
     }
 
-    // Lowers the need of each part that the job has not taken to the units in work, and
-    // the good units too.
+    // A smaller loss can raise both the receipt and the next need.
     fn fit_job(
         &mut self,
         id: JobId,
@@ -724,27 +824,43 @@ impl World {
         effects: &mut LossEffects,
         fallen: &mut Fallen,
     ) -> Result<(), SimError> {
-        let job = found(self.jobs.get(&id), "job", id);
-        let units = job.units();
+        let job = found(self.jobs.get_mut(&id), "job", id);
+        job.facts.whole = needs.is_whole(&job.node.item_id);
+        let work = job.facts.forecast()?;
         let mut rows = Vec::new();
-        for (index, line) in job.lines.iter().enumerate().filter(|(_, line)| !line.taken) {
-            let need = needs.need(&job.item_source_id, &line.path, &line.node, units)?;
-            let need = (need - line.before).max(Decimal::ZERO);
-            if need < line.needed {
+        for (index, line) in job.lines.iter().enumerate() {
+            // A job can take all its parts at the first operation. A later
+            // operation can still need more when extra units reach it.
+            if line.taken
+                && (job.operations[line.operation].status != OperationStatus::Waiting
+                    || job.operations[line.operation].work.is_none_or(|old| {
+                        old.material_input >= work.steps[line.operation].material_input
+                    }))
+            {
+                continue;
+            }
+            let need = part_need(job, index, &work.steps, needs)?;
+            if line.taken {
+                if !need.is_zero() {
+                    self.assignments.reopen(
+                        NeedKey::JobLine(id, index),
+                        line.node.clone(),
+                        line.need_date,
+                        need,
+                    );
+                    rows.push((index, need));
+                }
+            } else if need != line.needed {
                 rows.push((index, need));
             }
         }
+        for &(i, _) in &rows {
+            job.lines[i].taken = false;
+        }
+        job.limit_claims(id, effects, fallen);
+        job.set_work(work);
         for (index, need) in rows {
             effects.freed.extend(self.change_need(id, index, need)?);
-        }
-        let job = found(self.jobs.get_mut(&id), "job", id);
-        if units < job.quantity {
-            job.quantity = units;
-            let supply = SupplyKey::Job(id);
-            if !std::mem::replace(&mut job.reduced, true) {
-                effects.reduced.push(supply);
-            }
-            fallen.push_back((supply, units));
         }
         Ok(())
     }

@@ -106,8 +106,8 @@ fn describe(event: EventKey, variants: &EventVariants, number: u32) -> String {
     let text = match event {
         EventKey::SetupTimePct => events.setup_time_pct.map(change),
         EventKey::RunTimePct => events.run_time_pct.map(change),
-        EventKey::PartUsePct => events.part_use_pct.map(change),
-        EventKey::AssemblyScrapPct => events.assembly_scrap_pct.map(|r| span(r, plain, |_| " %")),
+        EventKey::VariableConsumptionPct => events.variable_consumption_pct.map(change),
+        EventKey::RandomScrapPct => events.random_scrap_pct.map(change),
         EventKey::LatePurchases => events.late_purchases.map(late),
         EventKey::LateTransfers => events.late_transfers.map(late),
         EventKey::StationStops => events.station_stops.map(stops),

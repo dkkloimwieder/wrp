@@ -83,7 +83,7 @@ impl Example {
             (4, items[2]),
             (5, items[2]),
         ] {
-            f.component(boms[user], 1, used, 1, 0).await?;
+            f.component(boms[user], 1, used, 1, 100).await?;
         }
         let sale = f.sales_order("sale").await?;
         let lines = [

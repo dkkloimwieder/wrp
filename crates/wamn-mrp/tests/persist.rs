@@ -81,7 +81,7 @@ async fn two_sites(pool: &PgPool) -> TestResult<Fixture> {
     let product = factory.item("pump").await?;
     factory.buy(part, 4).await?;
     let bom = factory.bom("pump-bom", product).await?;
-    factory.component(bom, 1, part, 2, 0).await?;
+    factory.component(bom, 1, part, 2, 100).await?;
     factory.make(product, bom, 3).await?;
     let mut dest = factory.clone();
     dest.site = factory.site("dest", factory.site.subsidiary, 127).await?;
@@ -382,8 +382,8 @@ async fn phantom_leaves_retain_parent_while_hold_and_shortage_stay_distinct(
         .execute(&pool)
         .await?;
     let bom = f.bom("kit-bom", kit).await?;
-    f.component(bom, 1, hold, 2, 0).await?;
-    f.component(bom, 2, missing, 1, 0).await?;
+    f.component(bom, 1, hold, 2, 100).await?;
+    f.component(bom, 2, missing, 1, 100).await?;
     f.make(kit, bom, 1).await?;
     f.sales_line(f.sales_order("sale").await?, 1, kit, 5, 0, 7)
         .await?;
@@ -477,11 +477,11 @@ async fn work_orders_and_firm_planned_orders_keep_their_inputs_and_external_pegs
     let assembly = f.item("pump").await?;
     let motor = f.item("motor").await?;
     let bom = f.bom("pump-bom", assembly).await?;
-    let component = f.component(bom, 1, motor, 2, 0).await?;
+    let component = f.component(bom, 1, motor, 2, 100).await?;
     let source = f.make(assembly, bom, 3).await?;
     f.buy(motor, 1).await?;
     let job = f.work_order("job", assembly, 4, 0, 2, 5).await?;
-    let input = f.work_order_input(job, 1, motor, 8, 0, 0).await?;
+    let input = f.work_order_input(job, 1, motor, 8, 0, 100).await?;
     let firm_planned_order: Uuid = sqlx::query_scalar(
         "INSERT INTO mrp_firm_planned_order
             (id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
@@ -979,7 +979,7 @@ async fn late_purchase_persists_the_quantity_and_date_for_review(pool: PgPool) -
     let pump = f.item("pump").await?;
     let gear = f.item("gear").await?;
     let bom = f.bom("pump-bom", pump).await?;
-    f.component(bom, 1, gear, 1, 0).await?;
+    f.component(bom, 1, gear, 1, 100).await?;
     f.make(pump, bom, 2).await?;
     f.buy(gear, 8).await?;
     f.sales_line(f.sales_order("sale").await?, 1, pump, 6, 0, 2)
@@ -1108,7 +1108,7 @@ async fn all_output_references_round_trip(pool: PgPool) -> TestResult {
     .await?;
     let item = firm.item_id;
     let job = f.work_order("job", item, 1, 0, 1, 2).await?;
-    let input = f.work_order_input(job, 1, item, 1, 0, 0).await?;
+    let input = f.work_order_input(job, 1, item, 1, 0, 100).await?;
     let origin = f.site("origin", f.site.subsidiary, 127).await?;
     let movement = f.transfer_order("movement", origin.id, 1, 2).await?;
     let line = f.transfer_line(movement, 1, item, 2, 1, 0).await?;

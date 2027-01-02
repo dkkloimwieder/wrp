@@ -249,6 +249,7 @@ impl PlanningSettings {
 /// One extraction for all planning days of its policies.
 struct Group {
     settings: PlanningSettings,
+    keep_operations: bool,
     days: BTreeSet<NaiveDate>,
     /// First date after the counted days.
     end_date: NaiveDate,
@@ -360,10 +361,17 @@ async fn read(
         if index == groups.len() {
             groups.push(Group {
                 settings: planning,
+                keep_operations: false,
                 days: BTreeSet::new(),
                 end_date: settings.end_date().unwrap_or(settings.start_date),
             });
         }
+        let items = &policy.item_settings;
+        groups[index].keep_operations |= items.operation_yield_pct.is_some()
+            || items
+                .items
+                .iter()
+                .any(|entry| entry.operation_yield_pct.is_some());
         groups[index].days.extend(settings.replan_dates(policy));
         group_of.push(index);
     }
@@ -597,6 +605,17 @@ async fn read(
         };
         let made_items = item_settings::made_items(&costed, &standard)?;
         let factory = Arc::new(FactoryData {
+            component_yields: costed
+                .boms
+                .iter()
+                .flat_map(|b| &b.components)
+                .map(|l| (l.bom_operation_line_id.clone(), l.component_yield_pct))
+                .collect(),
+            operation_yields: costed
+                .sources
+                .iter()
+                .map(|s| (s.id.clone(), s.operation_yields.clone()))
+                .collect(),
             clock,
             schedule,
             routes,
@@ -1283,8 +1302,13 @@ async fn read_long(
     let mut options = group.settings.options(start_at, given.rows.clone());
     options.read_through = days.last().map(|(_, shown)| *shown).max(through);
     loop {
-        let (mut read, hours) =
-            wamn_mrp::extract::extract_with_work(db, &options, &given.sales_date).await?;
+        let (mut read, hours) = wamn_mrp::extract::extract_with_work(
+            db,
+            &options,
+            &given.sales_date,
+            group.keep_operations,
+        )
+        .await?;
         if options.rows.without_stock {
             read.snapshot.opening_stock.clone_from(&given.stock);
         }

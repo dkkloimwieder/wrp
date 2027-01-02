@@ -27,7 +27,7 @@ use sim_core::input::{Case, StartData};
 use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
 use sim_core::settings::{
     ByGroup, Change, CombineDays, Condition, ItemSettings, PlanningChoice, Policy, PriorityRule,
-    Range, RunSettings,
+    RunSettings,
 };
 use sim_core::world::{QueuedOperation, World};
 use sqlx::PgPool;
@@ -586,16 +586,18 @@ async fn store_items(pool: &PgPool, changed: &PlanningSnapshot) -> TestResult {
         .await?;
     }
     for source in &changed.sources {
-        sqlx::query("UPDATE item_source SET yield_pct = $2 WHERE id = $1")
-            .bind(id(&source.id)?)
-            .bind(source.yield_pct)
-            .execute(pool)
-            .await?;
+        for (operation, pct) in source.operation_ids.iter().zip(&source.operation_yields) {
+            sqlx::query("UPDATE bom_operation SET operation_yield_pct=$2 WHERE id=$1")
+                .bind(id(operation)?)
+                .bind(pct)
+                .execute(pool)
+                .await?;
+        }
     }
     for line in changed.boms.iter().flat_map(|bom| &bom.components) {
-        sqlx::query("UPDATE bom_operation_line SET scrap_allowance_rate = $2 WHERE id = $1")
+        sqlx::query("UPDATE bom_operation_line SET component_yield_pct = $2 WHERE id = $1")
             .bind(id(&line.bom_operation_line_id)?)
-            .bind(line.scrap_allowance_rate)
+            .bind(line.component_yield_pct)
             .execute(pool)
             .await?;
     }
@@ -613,9 +615,6 @@ async fn compare_changed_items(pool: &PgPool, items: ItemSettings) -> TestResult
         policy.combine_days = Some(CombineDays::Item);
         policy.release_days = Some(0);
     }
-    let range = || vec![Range::normal(0.into(), 5.into())];
-    settings.event_variants.assembly_scrap_pct = range();
-    settings.event_variants.part_use_pct = range();
     let settings = factory::prepare(pool, settings).await?;
     let data = start_data(pool, &settings).await?;
     let changed = data.inputs(&data.cases[0])?;
@@ -642,8 +641,8 @@ async fn row_23_changed_items_give_the_plan_of_a_changed_database(pool: PgPool) 
     let items = ItemSettings {
         safety_stock_days: set(4),
         order_period_days: set(6),
-        planned_yield_pct: set_percent("80"),
-        scrap_allowance_pct: set_percent("10"),
+        operation_yield_pct: set_percent("80"),
+        component_yield_pct: set_percent("90"),
         planning_method: Some(ByGroup::All(Change::Set(PlanningChoice::Rop))),
         fixed_order_qty: Some(ByGroup::All(Change::Percent(factory::decimal("50")))),
         ..ItemSettings::default()
@@ -667,8 +666,8 @@ async fn row_23_whole_items_with_losses_give_the_orders_of_the_database(
     .execute(&pool)
     .await?;
     let items = ItemSettings {
-        planned_yield_pct: set_percent("95"),
-        scrap_allowance_pct: set_percent("2"),
+        operation_yield_pct: set_percent("95"),
+        component_yield_pct: set_percent("98"),
         ..ItemSettings::default()
     };
     let seen = compare_changed_items(&pool, items).await?;
@@ -937,7 +936,7 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
         }
         let transfer = world.order_transfer(trip_lot);
         world.dispatch(transfer, trip, none)?;
-        world.manual_orders();
+        world.manual_orders()?;
         world.check();
         Ok((world, id, transfer))
     };

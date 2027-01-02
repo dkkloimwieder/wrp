@@ -3,6 +3,7 @@ pub(crate) use wamn_import::tables::{CATALOG, OPERATIONS, SCHEDULING_INPUTS};
 pub(crate) const MRP: &[&str] = &[
     "mrp_planning_control",
     "mrp_firm_planned_order",
+    "mrp_firm_operation",
     "mrp_firm_planned_order_line",
     "mrp_firm_planned_order_load",
     "mrp_run",
@@ -16,6 +17,8 @@ pub(crate) fn mrp_load(table: &str) -> bool {
 }
 
 pub(crate) const MRP_RESULTS: &[&str] = &[
+    "mrp_run_operation",
+    "mrp_run_component",
     "mrp_planned_order",
     "mrp_supply",
     "mrp_requirement",

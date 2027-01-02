@@ -53,8 +53,14 @@ fn zero_output_and_a_loss_before_completion() {
             sales: vec![sale("1", &a, 4, 2)],
             ..Default::default()
         });
+        let mut plant = plant;
+        plant.catalog.sources[0].operation_yields = if finished {
+            vec![units(50)]
+        } else {
+            vec![units(75), units(100)]
+        };
         let mut r = settings(4, &["base"]);
-        r.event_variants.assembly_scrap_pct = vec![Range::normal(units(100), units(100))];
+        r.event_variants.random_scrap_pct = vec![Range::normal(units(100), units(100))];
         r.conditions = matrix(&r.conditions, &r.event_variants);
         let data = plant.start(r.clone(), plant.costs(&r));
         recorded_cases(&data, &NoRunWatch, |result, facts| {

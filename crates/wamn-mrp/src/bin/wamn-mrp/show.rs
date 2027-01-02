@@ -16,8 +16,8 @@ pub(super) fn origin(run: Uuid, snapshot_at: Option<DateTime<Utc>>) {
 
 pub(super) async fn firm_planned_order(pool: &PgPool, id: Uuid) -> Result<()> {
     let (status, run, snapshot_at): (String, Uuid, Option<DateTime<Utc>>) = sqlx::query_as(
-        "SELECT c.status, c.origin_run_id, r.snapshot_at
-         FROM mrp_firm_planned_order c LEFT JOIN mrp_run r ON r.id = c.origin_run_id
+        "SELECT c.status, c.origin_run_id, c.origin_snapshot_at
+         FROM mrp_firm_planned_order c
          WHERE c.id = $1",
     )
     .bind(id)

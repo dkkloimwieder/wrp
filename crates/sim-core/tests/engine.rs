@@ -31,7 +31,8 @@ const ALL_DAY: &[(i64, i64)] = &[(0, DAY_S)];
 const ONE_PART: PartUse = PartUse {
     numerator: Decimal::ONE,
     denominator: Decimal::ONE,
-    allowance: Decimal::ZERO,
+    variable: true,
+    yield_factor: Decimal::ONE,
 };
 
 fn decimal(text: &str) -> Decimal {
@@ -447,13 +448,17 @@ fn two_steps_of(run_s: u64, stock_of_p: i64) -> (Plant, [PoolNodeKey; 3]) {
         sales: vec![sale("1", &a, 10, 0)],
         ..Opening::default()
     });
+    let mut plant = plant;
+    for line in &mut plant.catalog.boms[0].components {
+        line.variable_consumption = true;
+    }
     (plant, [a, p, q])
 }
 
 #[test]
 fn row_38_a_job_waits_for_the_parts_that_it_really_needs() {
     let events = random(&Events {
-        part_use_pct: Some(times("1.1")),
+        variable_consumption_pct: Some(times("1.1")),
         ..Events::default()
     });
     for scope in [MaterialScope::Operation, MaterialScope::Order] {
@@ -491,7 +496,7 @@ fn row_38_a_job_waits_for_the_parts_that_it_really_needs() {
 #[test]
 fn a_job_that_needs_fewer_parts_gives_the_others_back() {
     let events = random(&Events {
-        part_use_pct: Some(times("0.8")),
+        variable_consumption_pct: Some(times("0.8")),
         ..Events::default()
     });
     let (mut plant, [a, p, _]) = two_steps(10);
@@ -512,11 +517,8 @@ fn a_job_that_needs_fewer_parts_gives_the_others_back() {
 
 #[test]
 fn row_39_the_next_plan_orders_the_missing_good_units() {
-    let events = random(&Events {
-        assembly_scrap_pct: Some(fixed("30")),
-        ..Events::default()
-    });
     let (plant, [a, ..]) = two_steps(20);
+    let events = common::losses::losing(&[(&a, 1, 1, 3)], &Events::default());
     let run = plant.run(&Options {
         days: 6,
         events: Some(&events),
@@ -533,11 +535,16 @@ fn row_39_the_next_plan_orders_the_missing_good_units() {
 
 #[test]
 fn row_40_a_lot_without_good_units_is_planned_again() {
-    let events = random(&Events {
-        assembly_scrap_pct: Some(fixed("100")),
-        ..Events::default()
-    });
     let (plant, [a, ..]) = two_steps(100);
+    let events = common::losses::losing(
+        &[
+            (&a, 1, 1, 10),
+            (&a, 2, 1, 10),
+            (&a, 3, 1, 10),
+            (&a, 4, 1, 10),
+        ],
+        &Events::default(),
+    );
     let run = plant.run(&Options {
         days: 4,
         events: Some(&events),
@@ -601,6 +608,10 @@ impl<F: FnMut(SchedTime, &World) -> (NewPlan, Schedule)> Planner for Script<F> {
 
     fn schedule(&mut self, _: NaiveDate, _: SchedTime, _: &World) -> Result<Schedule, SimError> {
         Ok(self.schedule.clone())
+    }
+
+    fn operation_yield(&self, _: &ExtKey, _: usize) -> rust_decimal::Decimal {
+        rust_decimal::Decimal::ONE_HUNDRED
     }
 
     fn part_use(&self, _: &ExtKey, _: &[Arc<str>]) -> Result<PartUse, SimError> {
@@ -1144,6 +1155,10 @@ impl Planner for TwoOrders {
             transfers: rows.collect(),
             ..Schedule::default()
         })
+    }
+
+    fn operation_yield(&self, _: &ExtKey, _: usize) -> rust_decimal::Decimal {
+        rust_decimal::Decimal::ONE_HUNDRED
     }
 
     fn part_use(&self, _: &ExtKey, _: &[Arc<str>]) -> Result<PartUse, SimError> {

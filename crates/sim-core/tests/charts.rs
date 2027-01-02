@@ -345,7 +345,14 @@ fn days_lines_and_items_agree_with_the_report() {
     let mut scrap = Decimal::ZERO;
     let (mut output, mut shipped, mut most_sites) = (Decimal::ZERO, Decimal::ZERO, 0);
     for seed in 0..12 {
-        let data = start(&plant(seed).0);
+        let mut plant = plant(seed).0;
+        // A yield of 100 cannot give a scrap value.
+        for source in &mut plant.catalog.sources {
+            if let Some(id) = &source.bom_revision_id {
+                source.operation_yields = vec![units(95); plant.routes.operations[id]];
+            }
+        }
+        let data = start(&plant);
         assert_eq!(data.chart_plan().unwrap().warnings(), [] as [String; 0]);
         let result = checked(&data);
         assert_eq!(result.charts.days.len(), 20);

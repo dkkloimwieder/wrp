@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::random_plant::{DAYS, all_events, plant, whole_plant, with_capacity};
+use common::random_plant::{DAYS, plant, stress, whole_plant, with_capacity};
 use common::{HOUR, Options, Plant, PlantBuilder, units};
 use cost_core::{CostInput, Rate};
 use mrp_core::{ExtKey, PoolNodeKey, SourceType};
@@ -90,7 +90,10 @@ fn example(shape: Shape) -> Example {
     input.rates.insert(ExtKey("M1".into()), hour);
     let makes = plant.catalog.sources.iter_mut();
     for source in makes.filter(|source| source.source_type == SourceType::Make) {
-        source.yield_pct = units(10_000) / units(shape.started);
+        source.operation_yields = vec![
+            units(100),
+            (units(10_000) / units(shape.started)).round_dp(6),
+        ];
         input.standard_lots.insert(source.id.clone(), units(100));
     }
     let mut settings = settings(shape.days, &["base"]);
@@ -231,10 +234,13 @@ fn row_12_the_planned_loss_has_a_value_but_reduces_no_order() {
 #[test]
 fn row_12_the_use_of_parts_stays_a_difference_of_the_material() {
     let used = |percent| Events {
-        part_use_pct: Some(Range::normal(units(percent), units(percent))),
+        variable_consumption_pct: Some(Range::normal(units(percent), units(percent))),
         ..Events::default()
     };
-    let example = example(SHAPE);
+    let mut example = example(SHAPE);
+    for line in &mut example.plant.catalog.boms[0].components {
+        line.variable_consumption = true;
+    }
     // The jobs use 10 percent more: 110 of P and 101.2 of Q for the 92 units.
     let trial = example.losing(&[(0, 8)], &used(10));
     let row = example.totals(&trial);
@@ -321,8 +327,8 @@ fn row_30_no_money_is_lost_with_scrap() {
         if seed % 3 == 0 {
             with_capacity(&mut plant);
         }
+        let events = RandomEvents::new(Trial { seed, number: 1 }, &stress(&mut plant)).unwrap();
         let basis = plant.costs(&settings(DAYS, &["base"]));
-        let events = RandomEvents::new(Trial { seed, number: 1 }, &all_events()).unwrap();
         options.events = Some(&events);
         for short_production in [false, true] {
             options.short_production = short_production;
@@ -360,11 +366,23 @@ fn row_30_the_difference_of_the_scrap_is_the_value_of_the_lost_units() {
             step.base_setup_s = 0;
         }
         let basis = plant.costs(&settings(DAYS, &["base"]));
-        let events = Events {
-            assembly_scrap_pct: Some(Range::normal(units(0), units(40))),
-            ..Events::default()
-        };
-        let events = RandomEvents::new(Trial { seed, number: 1 }, &events).unwrap();
+        // A job with no planned loss needs a posted loss for this comparison.
+        let losses = plant
+            .catalog
+            .sources
+            .iter()
+            .filter(|s| s.source_type == SourceType::Make)
+            .map(|s| Loss {
+                item: format!("number {}", s.item_id.0),
+                site: format!("number {}", s.site_location_id.0),
+                job: 1,
+                operation: 0,
+                units: Decimal::ONE,
+            })
+            .collect();
+        let events = RandomEvents::new(Trial { seed, number: 1 }, &Events::default())
+            .unwrap()
+            .with_losses(losses);
         options.events = Some(&events);
         let (trial, world) = run(&plant, &basis, &options);
         // The scrap of an open job counts, but its other costs do not yet.

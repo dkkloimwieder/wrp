@@ -31,7 +31,7 @@ const OPERATIONS: &str = "
     lot inventory allocation allocation_line demand_forecast production_execution
     production_execution_operation";
 const MRP: &str = "
-    mrp_planning_control mrp_run mrp_firm_planned_order mrp_firm_planned_order_line mrp_firm_planned_order_load";
+    mrp_planning_control mrp_run mrp_firm_planned_order mrp_firm_planned_order_line mrp_firm_planned_order_load mrp_firm_operation";
 const SCHEDULING: &str = "
     equipment sched_site_policy sched_resource sched_resource_group sched_resource_group_member
     sched_capability sched_resource_capability sched_setup_family sched_setup_matrix
@@ -39,7 +39,7 @@ const SCHEDULING: &str = "
     sched_work_order_operation_policy sched_work_order_operation_resource_req
     sched_work_order_operation_req_capability sched_run sched_planning_control";
 const MRP_RESULTS: &str = "
-    mrp_planned_order mrp_supply mrp_requirement mrp_pegging mrp_action_message mrp_planned_order_load mrp_capacity_load";
+    mrp_planned_order mrp_supply mrp_requirement mrp_pegging mrp_action_message mrp_planned_order_load mrp_capacity_load mrp_run_operation mrp_run_component";
 const SCHEDULING_RESULTS: &str = "
     sched_order sched_operation_schedule sched_transfer sched_resource_booking sched_capacity_load
     sched_capacity_load_capability sched_exception_message";
@@ -181,6 +181,19 @@ async fn check_results(
     let run_column = format!("{prefix}_run_id");
     for table in tables.split_whitespace() {
         let rows = data[table].as_array().ok_or("Expected array")?;
+        if matches!(table, "mrp_run_operation" | "mrp_run_component") {
+            let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT count(*) FROM {table} WHERE mrp_run_id=$1"
+            )))
+            .bind(run)
+            .fetch_one(pool)
+            .await?;
+            assert_eq!(i64::try_from(rows.len())?, count);
+            for row in rows {
+                assert_eq!(id(row, "mrp_run_id")?, run);
+            }
+            continue;
+        }
         if matches!(table, "mrp_planned_order_load" | "mrp_capacity_load") {
             assert!(
                 rows.is_empty(),

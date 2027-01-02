@@ -420,6 +420,7 @@ impl Replenishment<'_> {
             return Ok(None);
         };
         Ok(Some(Production {
+            source: self.source,
             input,
             route,
             snapshot: self.snapshot,

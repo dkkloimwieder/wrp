@@ -181,8 +181,8 @@ const OUTAGES: Shape = Shape::List(&Shape::Object(&[
 const EVENT_VARIANTS: &[Field] = &[
     optional("setup_time_pct", RANGES),
     optional("run_time_pct", RANGES),
-    optional("part_use_pct", RANGES),
-    optional("assembly_scrap_pct", RANGES),
+    optional("variable_consumption_pct", RANGES),
+    optional("random_scrap_pct", RANGES),
     optional("late_purchases", LATE),
     optional("late_transfers", LATE),
     optional("station_stops", STOPS),

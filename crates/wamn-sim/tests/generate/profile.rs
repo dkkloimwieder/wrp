@@ -412,7 +412,9 @@ fn a_thousandth_of_a_unit_more_passes_the_target_in_150_random_plants() {
         for (good, node) in plant.goods.iter().zip(&nodes) {
             shop.policy(node).combine_days = good.period;
             let source = shop.source(node);
-            source.yield_pct = good.yield_pct.into();
+            source.operation_yields =
+                vec![Decimal::ONE_HUNDRED; good.steps.len().saturating_sub(1)];
+            source.operation_yields.push(good.yield_pct.into());
             source.max_order_qty = good.largest.map(Decimal::from);
             source.min_order_qty = good.smallest.unwrap_or(0).into();
         }

@@ -411,12 +411,7 @@ impl OrderYield {
     }
 
     fn good_units(&self, start: Decimal) -> Result<Decimal, PlanError> {
-        let round = if self.whole_units {
-            qty::floor_ratio
-        } else {
-            qty::ceil_ratio
-        };
-        round(start, self.good, self.start)
+        qty::good_output(start, self.good, self.start, self.whole_units)
     }
 }
 

@@ -36,7 +36,7 @@ async fn gear(pool: &PgPool) -> Result<(Fixture, Uuid, Uuid)> {
     let gear = f.item("gear").await?;
     let blank = f.item("blank").await?;
     let bom = f.bom("route", gear).await?;
-    f.component(bom, 1, blank, 2, 0).await?;
+    f.component(bom, 1, blank, 2, 100).await?;
     f.make(gear, bom, 2).await?;
     f.buy(blank, 0).await?;
     sqlx::raw_sql(
@@ -46,7 +46,7 @@ async fn gear(pool: &PgPool) -> Result<(Fixture, Uuid, Uuid)> {
          INSERT INTO shift_calendar_window SELECT uuidv7(),id,d,'06:00','14:00',NULL
          FROM shift_calendar CROSS JOIN generate_series(0,6) d;
          UPDATE bom_operation SET run_rate=10,setup_time=3600;
-         UPDATE item_source SET yield_pct=80 WHERE source_type='make';",
+         UPDATE bom_operation SET operation_yield_pct=80;",
     )
     .execute(pool)
     .await?;
@@ -98,7 +98,7 @@ async fn firming_and_conversion_keep_both_quantities_and_the_booked_days(
 ) -> Result<()> {
     let firm = firm_gears(&pool).await?;
     // The released lot must not follow a later edit of its source.
-    sqlx::query("UPDATE item_source SET yield_pct=50 WHERE source_type='make'")
+    sqlx::query("UPDATE bom_operation SET operation_yield_pct=50")
         .execute(&pool)
         .await?;
     let before = capacity(&pool).await?;
@@ -147,8 +147,8 @@ async fn whole_units_stay_whole_from_the_plan_to_the_work_order(pool: PgPool) ->
     let (f, gear, _) = gear(&pool).await?;
     sqlx::raw_sql(
         "UPDATE unit_of_measure_type SET whole_units=true;
-         UPDATE item_source SET yield_pct=95 WHERE source_type='make';
-         UPDATE bom_operation_line SET quantity_per_unit=0.5,scrap_allowance_rate=0.02;",
+         UPDATE bom_operation SET operation_yield_pct=95;
+         UPDATE bom_operation_line SET quantity_per_unit=0.5,component_yield_pct=98.039216;",
     )
     .execute(&pool)
     .await?;
@@ -218,7 +218,7 @@ async fn hours_without_bookings_use_the_units_started(pool: PgPool) -> Result<()
 #[sqlx::test(migrations = "../../migrations")]
 async fn rounded_good_units_give_no_excess_after_conversion(pool: PgPool) -> Result<()> {
     let (f, gear, _) = gear(&pool).await?;
-    sqlx::query("UPDATE item_source SET yield_pct=95 WHERE source_type='make'")
+    sqlx::query("UPDATE bom_operation SET operation_yield_pct=95")
         .execute(&pool)
         .await?;
     let sale = f.sales_order("sale").await?;
@@ -297,7 +297,7 @@ async fn built_units_count_as_processed_units(pool: PgPool) -> Result<()> {
 async fn undated_jobs_estimate_the_units_to_process(pool: PgPool) -> Result<()> {
     let (f, gear, blank) = gear(&pool).await?;
     let job = f.work_order("job", gear, 80, 40, 0, 3).await?;
-    f.work_order_input(job, 1, blank, 5, 0, 0).await?;
+    f.work_order_input(job, 1, blank, 5, 0, 100).await?;
     // One unit takes one hour, and a day has eight hours.
     sqlx::raw_sql(
         "UPDATE work_order SET planned_start_at=NULL,planned_end_at=NULL;
@@ -348,8 +348,8 @@ async fn undated_jobs_estimate_the_units_to_process(pool: PgPool) -> Result<()> 
 #[sqlx::test(migrations = "../../migrations")]
 async fn stored_results_equal_the_plan(pool: PgPool) -> Result<()> {
     let (f, gear, _) = gear(&pool).await?;
-    sqlx::query(
-        "UPDATE item_source SET yield_pct=95,max_order_qty=33.333333 WHERE source_type='make'",
+    sqlx::raw_sql(
+        "UPDATE bom_operation SET operation_yield_pct=95; UPDATE item_source SET max_order_qty=33.333333 WHERE source_type='make'",
     )
     .execute(&pool)
     .await?;
@@ -359,7 +359,7 @@ async fn stored_results_equal_the_plan(pool: PgPool) -> Result<()> {
     let source = data
         .sources
         .iter()
-        .find(|s| s.yield_pct == 95.into())
+        .find(|s| s.item_yield() == 95.into())
         .context("source")?;
     assert_eq!(source.item_id, ExtKey(gear.to_string()));
     let expected = plan(&data)?;
@@ -390,7 +390,7 @@ async fn a_warning_for_later_demand_uses_the_units_started(pool: PgPool) -> Resu
     let good = (hours - Decimal::ONE) * Decimal::TEN;
     f.sales_line(sale, 1, gear, good, 0, need).await?;
     for (yield_pct, expected) in [(100, false), (80, true)] {
-        sqlx::query("UPDATE item_source SET yield_pct=$1 WHERE source_type='make'")
+        sqlx::query("UPDATE bom_operation SET operation_yield_pct=$1")
             .bind(Decimal::from(yield_pct))
             .execute(&pool)
             .await?;
@@ -415,13 +415,13 @@ async fn checks_limit_the_yield_and_the_units_started(pool: PgPool) -> Result<()
     let (f, gear, _) = gear(&pool).await?;
     f.work_order("job", gear, 10, 0, 0, 1).await?;
     for value in ["0", "-1", "100.01", "'NaN'", "95.1234567", "95.0000000"] {
-        let sql = format!("UPDATE item_source SET yield_pct={value} WHERE source_type='make'");
-        rejects(&pool, &sql, "item_source_yield_pct_check").await;
+        let sql = format!("UPDATE bom_operation SET operation_yield_pct={value}");
+        rejects(&pool, &sql, "bom_operation_operation_yield_pct_check").await;
     }
     rejects(
         &pool,
-        "UPDATE item_source SET yield_pct=99 WHERE source_type='buy'",
-        "item_source_yield_type_check",
+        "UPDATE bom_operation_line SET component_yield_pct=0",
+        "bom_operation_line_component_yield_pct_check",
     )
     .await;
     for value in ["9.999999", "'NaN'"] {
@@ -507,5 +507,406 @@ async fn migration_fills_old_orders_and_keeps_the_guard(pool: PgPool) -> Result<
         .unwrap_err()
         .to_string();
     assert_eq!(after, guarded);
+    Ok(())
+}
+
+async fn two_steps(pool: &PgPool, whole: bool) -> Result<()> {
+    let (f, item, plate) = gear(pool).await?;
+    let cover = f.item("cover").await?;
+    f.buy(cover, 0).await?;
+    sqlx::raw_sql("UPDATE bom_operation SET operation_yield_pct=95,setup_time=0;
+        UPDATE bom_operation_line SET quantity_per_unit=1;
+        INSERT INTO bom_operation(bom_revision_id,line_number,number,work_center_id,type_id,status_id,run_rate,operation_yield_pct)
+        SELECT bom_revision_id,20,'bench',work_center_id,type_id,status_id,10,90 FROM bom_operation;
+        INSERT INTO bom_operation_line(bom_operation_id,line_number,number,item_id,quantity_per_unit,uom_id,type_id,status_id,requirement_id,variable_consumption)
+        SELECT o.id,1,'cover',i.id,1,l.uom_id,l.type_id,l.status_id,l.requirement_id,true
+        FROM bom_operation o CROSS JOIN bom_operation_line l CROSS JOIN item i WHERE o.line_number=20 AND i.number='test-cover'").execute(pool).await?;
+    if whole {
+        sqlx::query("UPDATE unit_of_measure_type SET whole_units=true")
+            .execute(pool)
+            .await?;
+    }
+    let sale = f.sales_order("sale").await?;
+    f.sales_line(sale, 1, item, if whole { 10 } else { 171 }, 0, 12)
+        .await?;
+    if !whole {
+        let result = plan(&snapshot(pool).await?)?;
+        let order = result
+            .planned_orders
+            .iter()
+            .find(|o| o.order_type == mrp_core::OrderType::Work)
+            .context("gear")?;
+        assert_eq!((order.start_qty, order.quantity), (200.into(), 171.into()));
+        let mut hours = BTreeMap::new();
+        for load in result.planned_order_loads {
+            *hours.entry(load.bom_operation_id).or_insert(0) += load.load_s;
+        }
+        let mut seconds: Vec<_> = hours.into_values().collect();
+        seconds.sort();
+        assert_eq!(seconds, [68400, 72000]);
+        assert!(
+            result
+                .requirements
+                .iter()
+                .any(|r| r.node.item_id.0 == cover.to_string() && r.required_qty == 190.into())
+        );
+    }
+    sqlx::query("UPDATE bom_operation_line SET component_yield_pct=95 WHERE variable_consumption")
+        .execute(pool)
+        .await?;
+    let run = publish(pool).await?;
+    let (id,started,good):(Uuid,Decimal,Decimal)=sqlx::query_as("SELECT id,start_qty,quantity FROM mrp_planned_order WHERE mrp_run_id=$1 AND order_type='work'").bind(run).fetch_one(pool).await?;
+    let expected = if whole { 12 } else { 200 };
+    assert_eq!(
+        (started, good),
+        (expected.into(), if whole { 10.into() } else { 171.into() })
+    );
+    sqlx::raw_sql("UPDATE bom_operation SET operation_yield_pct=100; UPDATE bom_operation_line SET component_yield_pct=100,variable_consumption=false").execute(pool).await?;
+    let firm = firm_planned_order(pool, id).await?;
+    convert_firm_planned_order(pool, firm.id).await?;
+    if !whole {
+        let mut booked: Vec<i64> = capacity(pool)
+            .await?
+            .stored_operations
+            .iter()
+            .map(|s| s.days.values().sum())
+            .collect();
+        booked.sort();
+        assert_eq!(booked, [68400, 72000]);
+    }
+    let copy:(Decimal,Decimal,bool)=sqlx::query_as("SELECT o.operation_yield_pct,l.component_yield_pct,l.variable_consumption FROM work_order_operation o JOIN work_order_operation_line l ON l.work_order_operation_id=o.id WHERE o.line_number=20").fetch_one(pool).await?;
+    assert_eq!(copy, (90.into(), 95.into(), true));
+    let open = snapshot(pool).await?;
+    for part in [plate, cover] {
+        assert!(
+            open.demands
+                .iter()
+                .any(|d| d.node.item_id.0 == part.to_string() && d.quantity == expected.into())
+        );
+    }
+    if !whole {
+        sqlx::raw_sql("UPDATE work_order_operation SET status_id=(SELECT id FROM work_order_operation_status WHERE code='closed'),scrapped_quantity=8 WHERE line_number=10;
+            UPDATE work_order SET scrapped_quantity=8").execute(pool).await?;
+        let open = snapshot(pool).await?;
+        assert!(
+            open.demands
+                .iter()
+                .any(|d| d.node.item_id.0 == cover.to_string() && d.quantity == qty("202.105263"))
+        );
+        sqlx::raw_sql(
+            "UPDATE work_order_operation SET scrapped_quantity=20 WHERE line_number=10;
+            UPDATE work_order SET scrapped_quantity=20",
+        )
+        .execute(pool)
+        .await?;
+        let open = snapshot(pool).await?;
+        assert_eq!(open.supplies[0].remaining_qty, Decimal::from(162));
+        sqlx::raw_sql(
+            "UPDATE work_order SET planned_start_at=NULL,planned_end_at=NULL;
+            UPDATE work_order_operation SET run_rate=1 WHERE line_number=20",
+        )
+        .execute(pool)
+        .await?;
+        let open = snapshot(pool).await?;
+        assert_eq!(open.supplies[0].remaining_run_days, Some(23));
+        sqlx::query("UPDATE work_order SET built_quantity=81")
+            .execute(pool)
+            .await?;
+        let work = capacity(pool).await?;
+        assert_eq!(work.existing_orders[0].operations[0].remaining_s, 90 * 3600);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn m2_m3_m4_and_job_copies(pool: PgPool) -> Result<()> {
+    two_steps(&pool, false).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn m5_whole_parts(pool: PgPool) -> Result<()> {
+    two_steps(&pool, true).await
+}
+
+#[sqlx::test(migrations = false)]
+async fn migration_refuses_old_losses_firmed_orders_and_runs(pool: PgPool) -> Result<()> {
+    sqlx::raw_sql(
+        "CREATE TABLE bom_operation_line(scrap_allowance_rate numeric);
+        CREATE TABLE work_order_operation_line(scrap_allowance_rate numeric);
+        CREATE TABLE item_source(yield_pct numeric);
+        CREATE TABLE mrp_firm_planned_order(status text);
+        CREATE TABLE sim_run(id int)",
+    )
+    .execute(&pool)
+    .await?;
+    for (sql, reason) in [
+        (
+            "INSERT INTO bom_operation_line VALUES (0.01)",
+            "nonzero scrap",
+        ),
+        (
+            "INSERT INTO work_order_operation_line VALUES (0.01)",
+            "nonzero scrap",
+        ),
+        ("INSERT INTO item_source VALUES (90)", "source yield"),
+        (
+            "INSERT INTO mrp_firm_planned_order VALUES ('firmed')",
+            "firmed orders lack saved operations",
+        ),
+        ("INSERT INTO sim_run VALUES (1)", "simulation runs"),
+    ] {
+        let mut tx = pool.begin().await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *tx)
+            .await?;
+        let error = sqlx::raw_sql(include_str!(
+            "../../../migrations/0047_operation_yields.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        tx.rollback().await?;
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("INSERT INTO mrp_firm_planned_order VALUES ('converted'), ('cancelled')")
+        .execute(&mut *tx)
+        .await?;
+    let (checks, _) = include_str!("../../../migrations/0047_operation_yields.sql")
+        .split_once("ALTER TABLE item_source")
+        .context("missing migration checks")?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(checks))
+        .execute(&mut *tx)
+        .await?;
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn box_rounds_in_base_units(pool: PgPool) -> Result<()> {
+    let (f, item, _) = gear(&pool).await?;
+    f.work_order("box", item, 1, 0, 0, 3).await?;
+    sqlx::query("UPDATE unit_of_measure SET conversion_rate=10 WHERE id=$1")
+        .bind(f.case)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE work_order SET uom_id=$1")
+        .bind(f.case)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE work_order_operation SET operation_yield_pct=33.333333")
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        snapshot(&pool).await?.supplies[0].remaining_qty,
+        qty("3.333334")
+    );
+    Ok(())
+}
+
+async fn converted_part(pool: &PgPool, tiny: bool) -> Result<()> {
+    let (f, item, part) = gear(pool).await?;
+    sqlx::raw_sql(
+        "UPDATE bom_operation SET operation_yield_pct=100;
+ UPDATE bom_operation_line SET quantity_per_unit=1,component_yield_pct=80",
+    )
+    .execute(pool)
+    .await?;
+    if tiny {
+        sqlx::query("UPDATE bom_operation_line SET quantity_per_unit=0.000001")
+            .execute(pool)
+            .await?;
+    } else {
+        sqlx::query("UPDATE item SET stock_uom_id=$1 WHERE id=$2")
+            .bind(f.case)
+            .bind(item)
+            .execute(pool)
+            .await?;
+        sqlx::query("UPDATE unit_of_measure SET conversion_rate=3 WHERE id=$1")
+            .bind(f.case)
+            .execute(pool)
+            .await?;
+        sqlx::query("UPDATE unit_of_measure_type SET whole_units=true")
+            .execute(pool)
+            .await?;
+    }
+    let sale = f.sales_order("sale").await?;
+    f.sales_line(
+        sale,
+        1,
+        item,
+        if tiny { qty("0.4") } else { Decimal::ONE },
+        0,
+        10,
+    )
+    .await?;
+    publish(pool).await?;
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM mrp_planned_order WHERE order_type='work'")
+        .fetch_one(pool)
+        .await?;
+    let firm = firm_planned_order(pool, id).await?;
+    convert_firm_planned_order(pool, firm.id).await?;
+    let s = snapshot(pool).await?;
+    let need = s
+        .demands
+        .iter()
+        .find(|d| d.node.item_id.0 == part.to_string())
+        .context("positive need lost")?;
+    assert_eq!(
+        need.quantity,
+        if tiny { qty("0.000001") } else { Decimal::ONE }
+    );
+    Ok(())
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn exact_third(pool: PgPool) -> Result<()> {
+    converted_part(&pool, false).await
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn exact_micro(pool: PgPool) -> Result<()> {
+    converted_part(&pool, true).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn changed_route_refuses_conversion(pool: PgPool) -> Result<()> {
+    let id = firm_gears(&pool).await?;
+    sqlx::query("INSERT INTO bom_operation(bom_revision_id,line_number,number,work_center_id,type_id,status_id,run_rate)
+ SELECT bom_revision_id,1,'extra',work_center_id,type_id,status_id,10 FROM bom_operation").execute(&pool).await?;
+    let err = convert_firm_planned_order(&pool, id).await.unwrap_err();
+    assert!(err.to_string().contains("route"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn lock_before_inspection() {
+    let sql = include_str!("../../../migrations/0047_operation_yields.sql");
+    let before = sql.split("IF EXISTS").next().unwrap_or_default();
+    assert!(before.contains("LOCK TABLE"));
+    for table in [
+        "item_source",
+        "bom_operation_line",
+        "work_order_operation_line",
+        "mrp_firm_planned_order",
+        "sim_run",
+    ] {
+        assert!(before.contains(table));
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn phantom_belongs_to_bench(pool: PgPool) -> Result<()> {
+    let (f, item, leaf) = gear(&pool).await?;
+    let kit = f.item("kit").await?;
+    let bom = f.bom("kit", kit).await?;
+    f.make(kit, bom, 1).await?;
+    f.policy(
+        kit,
+        common::planning::Policy {
+            phantom: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    f.component(bom, 1, leaf, 1, 100).await?;
+    sqlx::query("UPDATE bom_operation SET run_rate=10,operation_yield_pct=95 WHERE id<>$1")
+        .bind(bom.operation)
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO bom_operation(bom_revision_id,line_number,number,work_center_id,type_id,status_id,run_rate,operation_yield_pct)
+ SELECT bom_revision_id,20,'bench',work_center_id,type_id,status_id,10,90 FROM bom_operation WHERE id<>$1").bind(bom.operation).execute(&pool).await?;
+    sqlx::query("UPDATE bom_operation_line SET item_id=$1,quantity_per_unit=1,bom_operation_id=(SELECT id FROM bom_operation WHERE number='bench') WHERE bom_operation_id<>$2").bind(kit).bind(bom.operation).execute(&pool).await?;
+    let sale = f.sales_order("sale").await?;
+    f.sales_line(sale, 1, item, 171, 0, 10).await?;
+    publish(&pool).await?;
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM mrp_planned_order WHERE order_type='work'")
+        .fetch_one(&pool)
+        .await?;
+    let firm = firm_planned_order(&pool, id).await?;
+    convert_firm_planned_order(&pool, firm.id).await?;
+    sqlx::raw_sql("UPDATE work_order_operation SET scrapped_quantity=20,status_id=(SELECT id FROM work_order_operation_status WHERE code='closed') WHERE line_number=10; UPDATE work_order SET scrapped_quantity=20").execute(&pool).await?;
+    let open = snapshot(&pool).await?;
+    assert!(
+        open.demands
+            .iter()
+            .any(|d| d.node.item_id.0 == leaf.to_string() && d.quantity == 180.into())
+    );
+    Ok(())
+}
+
+async fn ordinary_parts(pool: &PgPool, third: bool) -> Result<()> {
+    let (f, item, part) = gear(pool).await?;
+    sqlx::raw_sql("UPDATE bom_operation SET operation_yield_pct=100;UPDATE bom_operation_line SET quantity_per_unit=1;
+ INSERT INTO bom_operation(bom_revision_id,line_number,number,work_center_id,type_id,status_id,run_rate)
+ SELECT bom_revision_id,5,'first',work_center_id,type_id,status_id,10 FROM bom_operation").execute(pool).await?;
+    if third {
+        sqlx::query("UPDATE item SET stock_uom_id=$1 WHERE id=$2")
+            .bind(f.case)
+            .bind(item)
+            .execute(pool)
+            .await?;
+        sqlx::query("UPDATE unit_of_measure SET conversion_rate=3 WHERE id=$1")
+            .bind(f.case)
+            .execute(pool)
+            .await?;
+        sqlx::query("UPDATE unit_of_measure_type SET whole_units=true")
+            .execute(pool)
+            .await?;
+    }
+    let sale = f.sales_order("sale").await?;
+    f.sales_line(sale, 1, item, if third { 4 } else { 10 }, 0, 10)
+        .await?;
+    publish(pool).await?;
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM mrp_planned_order WHERE order_type='work'")
+        .fetch_one(pool)
+        .await?;
+    let firm = firm_planned_order(pool, id).await?;
+    convert_firm_planned_order(pool, firm.id).await?;
+    sqlx::raw_sql(if third{"UPDATE work_order_operation SET scrapped_quantity=1 WHERE line_number=5;UPDATE work_order SET scrapped_quantity=1,quantity=3"}else{"UPDATE work_order_operation_line SET expected_quantity=15,consumed_quantity=10"}).execute(pool).await?;
+    let open = snapshot(pool).await?;
+    let need = open
+        .demands
+        .iter()
+        .find(|d| d.node.item_id.0 == part.to_string())
+        .context("missing part")?;
+    assert_eq!(need.quantity, Decimal::from(if third { 1 } else { 5 }));
+    Ok(())
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn ordinary_third(pool: PgPool) -> Result<()> {
+    ordinary_parts(&pool, true).await
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn ordinary_manual_total(pool: PgPool) -> Result<()> {
+    ordinary_parts(&pool, false).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn changed_part(pool: PgPool) -> Result<()> {
+    let (f, item, part) = gear(&pool).await?;
+    let other = f.item("replacement").await?;
+    f.buy(other, 0).await?;
+    sqlx::raw_sql("UPDATE bom_operation SET operation_yield_pct=100;UPDATE bom_operation_line SET quantity_per_unit=1,component_yield_pct=80").execute(&pool).await?;
+    let sale = f.sales_order("sale").await?;
+    f.sales_line(sale, 1, item, 100, 0, 10).await?;
+    publish(&pool).await?;
+    let id = sqlx::query_scalar("SELECT id FROM mrp_planned_order WHERE order_type='work'")
+        .fetch_one(&pool)
+        .await?;
+    let firm = firm_planned_order(&pool, id).await?;
+    sqlx::query("UPDATE bom_operation_line SET item_id=$1")
+        .bind(other)
+        .execute(&pool)
+        .await?;
+    convert_firm_planned_order(&pool, firm.id).await?;
+    assert_eq!(
+        snapshot(&pool)
+            .await?
+            .demands
+            .iter()
+            .find(|d| d.node.item_id.0 == part.to_string())
+            .context("part")?
+            .quantity,
+        Decimal::from(125)
+    );
     Ok(())
 }

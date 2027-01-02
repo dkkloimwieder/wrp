@@ -1,5 +1,5 @@
 {
-  "note": "The numbers are invented. Random events with 20 trials for each policy. The policy no planned loss shows the effect of the three item settings.",
+  "note": "The numbers are invented. Random events with 20 trials for each policy. Use a catalog with operation yield 99 and component yield 98. The first two policies use those yields and plan purchases 5 days early. Only the third planner assumes no loss. The factory always uses the catalog yields.",
   "start_date": "2026-01-05",
   "warm_up_days": 180,
   "days": 120,
@@ -19,8 +19,6 @@
       "material_scope": "operation",
       "forecast_scenario": "baseline",
       "item_settings": {
-        "planned_yield_pct": {"set": "99"},
-        "scrap_allowance_pct": {"set": "2"},
         "order_early_days": {"purchased": {"set": 5}}
       }
     },
@@ -37,8 +35,6 @@
       "material_scope": "operation",
       "forecast_scenario": "baseline",
       "item_settings": {
-        "planned_yield_pct": {"set": "99"},
-        "scrap_allowance_pct": {"set": "2"},
         "order_early_days": {"purchased": {"set": 5}}
       }
     },
@@ -53,14 +49,18 @@
       "capacity_buffer_days": 0,
       "max_days_early": 0,
       "material_scope": "operation",
-      "forecast_scenario": "baseline"
+      "forecast_scenario": "baseline",
+      "item_settings": {
+        "operation_yield_pct": {"set": "100"},
+        "component_yield_pct": {"set": "100"}
+      }
     }
   ],
   "event_variants": {
     "setup_time_pct": [{"low": "-20", "high": "50"}],
     "run_time_pct": [{"low": "-10", "high": "25"}],
-    "part_use_pct": [{"low": "0", "high": "4"}],
-    "assembly_scrap_pct": [{"low": "0", "high": "2"}],
+    "variable_consumption_pct": [{"low": "0", "high": "4"}],
+    "random_scrap_pct": [{"low": "-50", "high": "50"}],
     "late_purchases": [
       {"percent": "20", "days": {"low": "1", "high": "15"}, "distribution": "long_tail"}
     ],

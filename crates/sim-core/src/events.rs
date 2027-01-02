@@ -4,15 +4,12 @@
 //! caller can ask at any time, in any order and more than one time. A second attempt of the
 //! same operation gets the same value. Two policies get the same value too.
 //!
-//! The functions take validated numbers. If an event is off, do not call its function. A
-//! change of 0 percent is not the same as "off", because "off" uses the planned quantity with
-//! its allowance.
+//! The functions take validated numbers.
 //!
 //! The [Distribution] of a range decides which of its values are common. Two ranges with the
 //! same distribution give the same place inside the range for the same key.
 //!
-//! Settings have at most six decimal places. All calculations use whole millionths, so the
-//! result is exact and the same on every machine. No floating point is used.
+//! The two material draws act before the final rounding.
 
 #![deny(clippy::float_arithmetic)]
 
@@ -36,9 +33,6 @@ const MAX_CHANGE: u32 = 1_000;
 const MAX_SETTING: u32 = 100_000;
 /// Millionths in 100 percent.
 const ALL_MICROS: u64 = 100 * MICROS;
-/// Divisor of a scrap percentage that leaves a thousandth of the scrapped units.
-const SCRAP_DIVISOR: Decimal = Decimal::from_parts(100_000, 0, 0, false, 0);
-
 /// A setting that the random events cannot use.
 #[derive(Debug)]
 pub struct EventError {
@@ -205,26 +199,6 @@ fn factor_micros(change: Decimal) -> Result<u64, EventError> {
     // Four places of a percent are six places of the factor, so this is exact.
     let percent = micros(change - low, Decimal::ZERO, high - low)?;
     Ok(percent / 100)
-}
-
-/// A range of percentages from 0 to 100.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PercentRange(Range);
-
-impl PercentRange {
-    /// Checks both ends of a range. They can be equal.
-    ///
-    /// # Errors
-    ///
-    /// Returns [EventError] if `low` is above `high`, or if a value is outside 0 to 100 or
-    /// has more than six decimal places.
-    pub fn new(
-        low: Decimal,
-        high: Decimal,
-        distribution: Distribution,
-    ) -> Result<Self, EventError> {
-        Range::up_to(Decimal::ONE_HUNDRED, low, high, distribution).map(Self)
-    }
 }
 
 /// A percentage from 0 to 100.
@@ -489,7 +463,7 @@ impl Factor {
     /// Returns `numerator * factor / denominator`, rounded half up to six decimal places.
     ///
     /// For the use of a part, `numerator` is the started units multiplied by the BOM quantity
-    /// without allowance and by the rate of the component unit. `denominator` is the stock rate
+    /// before component loss and by the rate of the component unit. `denominator` is the stock rate
     /// of the parent, or 1 without a conversion. Below a phantom, multiply both along the path.
     /// Do not divide or round before, or the result can differ from the quantity that MRP plans.
     ///
@@ -558,53 +532,91 @@ pub fn run_factor(trial: Trial, job: OrderKey<'_>, operation: i32, range: Change
 /// `path` has the durable key of each BOM line from the job to the part. It has more than one
 /// key if the part is below a phantom. If a durable key is empty, use the ID of the BOM line.
 #[must_use]
-pub fn part_use_factor(
+pub fn consumption_factor(
     trial: Trial,
     job: OrderKey<'_>,
     path: &[&str],
     range: ChangeRange,
 ) -> Factor {
-    draw_part_use(trial, job, path, range).0
-}
-
-/// Returns the factor of a part and the generator after its draw.
-fn draw_part_use(
-    trial: Trial,
-    job: OrderKey<'_>,
-    path: &[&str],
-    range: ChangeRange,
-) -> (Factor, Generator) {
     let texts = [&[job.item, job.site], path].concat();
-    let mut generator = draw(trial, EventType::PartUse, &texts, job.number, 0);
-    let factor = Factor(range.0.draw(&mut generator));
-    (factor, generator)
+    factor(trial, EventType::Consumption, &texts, job.number, 0, range)
 }
 
-/// Returns the units of one part that a job really uses.
-///
-/// The value is the one of [Factor::quantity] with the factor of [part_use_factor]. If the
-/// part is `whole`, the use is a whole number: the whole part of the value, and one more unit
-/// with a probability equal to the fraction. More units of the job never use fewer parts.
-///
-/// Returns `None` in the same cases as [Factor::quantity].
+fn rounded(value: Decimal, whole: bool, random: &mut Generator) -> Option<Decimal> {
+    if !whole {
+        return Some(
+            value.round_dp_with_strategy(6, rust_decimal::RoundingStrategy::MidpointAwayFromZero),
+        );
+    }
+    let position = Decimal::from(random.fraction());
+    let more = position < value.fract() * Decimal::from(1_u64 << Generator::FRACTION_BITS);
+    value.trunc().checked_add(Decimal::from(u8::from(more)))
+}
+
+/// Draw the loss on units still exposed at this operation.
+/// Returns no value for an invalid quantity or yield.
 #[must_use]
-pub fn used_units(
+pub fn operation_loss(
     trial: Trial,
     job: OrderKey<'_>,
-    path: &[&str],
+    operation: i32,
     range: ChangeRange,
-    numerator: Decimal,
-    denominator: Decimal,
+    input: Decimal,
+    pct: Decimal,
     whole: bool,
 ) -> Option<Decimal> {
-    let (factor, mut generator) = draw_part_use(trial, job, path, range);
-    let exact = factor.quantity(numerator, denominator)?;
-    if !whole {
-        return Some(exact);
+    if input < Decimal::ZERO || pct <= Decimal::ZERO || pct > Decimal::ONE_HUNDRED {
+        return None;
     }
-    let rest = u64::try_from(exact.fract() * Decimal::from(MICROS)).ok()?;
-    let more = u8::from(generator.chance(rest, MICROS));
-    exact.trunc().checked_add(more.into())
+    let mut random = draw(
+        trial,
+        EventType::OperationLoss,
+        &[job.item, job.site],
+        job.number,
+        operation,
+    );
+    let factor = Factor(range.0.draw(&mut random)).to_decimal();
+    let planned = (Decimal::ONE_HUNDRED - pct) / Decimal::ONE_HUNDRED;
+    let loss = input.checked_mul((planned * factor).min(Decimal::ONE))?;
+    rounded(loss, whole, &mut random).map(|n| n.min(input))
+}
+
+/// Apply variable consumption and then component loss to one line.
+/// Returns no value for invalid ratios or an overflow.
+#[must_use]
+pub fn material(
+    trial: Trial,
+    job: OrderKey<'_>,
+    path: &[&str],
+    part: crate::engine::PartUse,
+    units: Decimal,
+    ranges: (Option<ChangeRange>, Option<ChangeRange>),
+    whole: bool,
+) -> Option<Decimal> {
+    let texts = [&[job.item, job.site], path].concat();
+    let rng = |event| draw(trial, event, &texts, job.number, 0);
+    let change = |range: Option<ChangeRange>, event| {
+        range.map_or(Decimal::ONE, |r| {
+            Factor(r.0.draw(&mut rng(event))).to_decimal()
+        })
+    };
+    if units < Decimal::ZERO || part.numerator < Decimal::ZERO || part.denominator <= Decimal::ZERO
+    {
+        return None;
+    }
+    let variable = ranges
+        .0
+        .filter(|_| part.variable)
+        .map_or(Decimal::ONE, |range| {
+            consumption_factor(trial, job, path, range).to_decimal()
+        });
+    let base = units.checked_mul(part.numerator)?.checked_mul(variable)?;
+    let extra = (Decimal::ONE - part.yield_factor)
+        .checked_mul(change(ranges.1, EventType::ComponentLoss))?;
+    let total = base
+        .checked_mul(part.yield_factor.checked_add(extra)?)?
+        .checked_div(part.denominator.checked_mul(part.yield_factor)?)?;
+    rounded(total, whole, &mut rng(EventType::ConsumptionRound))
 }
 
 fn factor(
@@ -617,125 +629,4 @@ fn factor(
 ) -> Factor {
     let mut generator = draw(trial, event, texts, number, part);
     Factor(range.0.draw(&mut generator))
-}
-
-/// Returns the scrapped units of a lot.
-///
-/// The percentage is drawn one time for the lot. If the started units are whole, the scrapped
-/// units are whole too: the whole part, and one more unit with a probability equal to the
-/// fraction. Other lots round half up to three decimal places, so a small rest loses nothing
-/// and the chain of new orders for lost units ends. A loss of 100 percent, or a rounded loss
-/// above the started units, is the started units with all their places.
-///
-/// Returns `None` if the started quantity is negative or too large.
-#[must_use]
-pub fn scrapped_units(
-    trial: Trial,
-    job: OrderKey<'_>,
-    started: Decimal,
-    percent: PercentRange,
-) -> Option<Decimal> {
-    draw_scrap(trial, job, started, percent).map(|(units, _)| units)
-}
-
-/// Returns the scrapped units of a lot from its start until the end of one operation.
-///
-/// `operation` counts from one to `operations`. The last operation has the units of
-/// [scrapped_units], so the loss of a lot does not depend on the number of its operations.
-/// Each operation has the same mean share. If the started units are whole, each share is
-/// whole too. The value never falls from one operation to the next.
-///
-/// Returns `None` in the same cases as [scrapped_units].
-#[must_use]
-pub fn scrap_until(
-    trial: Trial,
-    job: OrderKey<'_>,
-    started: Decimal,
-    percent: PercentRange,
-    operation: u32,
-    operations: u32,
-) -> Option<Decimal> {
-    let (total, mut generator) = draw_scrap(trial, job, started, percent)?;
-    if operation >= operations {
-        return Some(total);
-    }
-    if started.normalize().scale() > 0 {
-        let part = total.checked_mul(operation.into())?;
-        return Some(
-            part.checked_div(operations.into())?
-                .trunc_with_scale(PLACES),
-        );
-    }
-    let total = u128::try_from(total.mantissa()).ok()?;
-    let units = share(total, generator.fraction(), operation, operations)?;
-    Decimal::try_from_i128_with_scale(i128::try_from(units).ok()?, 0).ok()
-}
-
-/// Returns the whole units of a loss until the end of an operation.
-///
-/// The exact share is `total * operation / operations`. The fraction, in units of 2^-53, moves
-/// all shares by the same part of a unit, so each unit goes to each operation equally often.
-fn share(total: u128, fraction: u64, operation: u32, operations: u32) -> Option<u128> {
-    let operations = u128::from(operations);
-    // Rounding down first is exact here, because the other term is whole.
-    let part = (u128::from(fraction) * operations) >> Generator::FRACTION_BITS;
-    let units = total.checked_mul(operation.into())?.checked_add(part)?;
-    Some(units / operations)
-}
-
-/// Returns the scrapped units of a lot and the generator after their draws.
-fn draw_scrap(
-    trial: Trial,
-    job: OrderKey<'_>,
-    started: Decimal,
-    percent: PercentRange,
-) -> Option<(Decimal, Generator)> {
-    let texts = [job.item, job.site];
-    let mut generator = draw(trial, EventType::Scrap, &texts, job.number, 0);
-    let percent = percent.0.draw(&mut generator);
-    let started = started.normalize();
-    if started.scale() > 0 {
-        // Thousandths of the result are the millionths of this product.
-        let steps = rounded_product(started, percent, SCRAP_DIVISOR)?;
-        let scrapped = if percent == ALL_MICROS {
-            started
-        } else {
-            steps.checked_mul(Decimal::ONE_THOUSAND)?.min(started)
-        };
-        return Some((scrapped.normalize(), generator));
-    }
-    let all = u128::from(ALL_MICROS);
-    let product = u128::try_from(started.mantissa())
-        .ok()?
-        .checked_mul(u128::from(percent))?;
-    let fraction = u64::try_from(product % all).ok()?;
-    let units = product / all + u128::from(generator.chance(fraction, ALL_MICROS));
-    let units = Decimal::try_from_i128_with_scale(i128::try_from(units).ok()?, 0).ok()?;
-    Some((units, generator))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn row_10_a_loss_spreads_over_the_operations() {
-        // Total loss, operations, random fraction in percent, loss of each operation.
-        let rows: [(u128, u32, u64, &[u128]); 8] = [
-            (8, 2, 25, &[4, 4]),
-            (1, 3, 10, &[0, 0, 1]),
-            (1, 3, 40, &[0, 1, 0]),
-            (1, 3, 70, &[1, 0, 0]),
-            (5, 2, 60, &[3, 2]),
-            (0, 3, 99, &[0, 0, 0]),
-            (7, 1, 50, &[7]),
-            (u128::from(u64::MAX), 1, 50, &[u64::MAX.into()]),
-        ];
-        for (total, operations, percent, losses) in rows {
-            let fraction = (1 << Generator::FRACTION_BITS) / 100 * percent;
-            let until = |operation| share(total, fraction, operation, operations).unwrap();
-            let found = (1..=operations).map(|k| until(k) - until(k - 1));
-            assert_eq!(found.collect::<Vec<_>>(), losses, "{total} at {percent}");
-        }
-    }
 }

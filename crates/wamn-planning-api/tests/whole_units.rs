@@ -358,7 +358,7 @@ async fn fractional_plan(pool: &PgPool) -> Result<String> {
     import(
         pool,
         json!({
-            "bom_operation_line":[{"number":"BOM-ROTOR-PLANT-A-10-1","scrap_allowance_rate":"0.0175"}],
+            "bom_operation_line":[{"number":"BOM-ROTOR-PLANT-A-10-1","component_yield_pct":"98.280098"}],
             "sales_order_line":[
                 {"number":"DEMO-SO1-1","ordered_quantity":"2"},
                 {"number":"DEMO-SO2-1","ordered_quantity":"4"}
@@ -508,7 +508,7 @@ async fn a_cancelled_receipt_counts_only_after_somebody_posts_it(pool: PgPool) -
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_fixed_quantity_names_its_order_without_a_good_unit(pool: PgPool) -> Result<()> {
     demo(&pool, true).await?;
-    sqlx::query("UPDATE item_source SET yield_pct=95 WHERE source_type='make'")
+    sqlx::query("UPDATE bom_operation SET operation_yield_pct=95")
         .execute(&pool)
         .await?;
     let policy: String = sqlx::query_scalar(

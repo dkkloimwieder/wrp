@@ -107,7 +107,7 @@ async fn a_small_catalog_has_whole_products_of_all_depths(pool: PgPool) -> Resul
 async fn all_items_give_the_same_answer_as_no_number(pool: PgPool) -> Result<()> {
     for query in [
         "",
-        "sites=2&max_order_factor=5&yield_pct=95&scrap_allowance_pct=2",
+        "sites=2&max_order_factor=5&operation_yield_pct=95&component_yield_pct=98",
     ] {
         let path = format!("/api/demo/catalog?{query}");
         let plain = call(&pool, "GET", &path, None, 200).await?;
@@ -253,7 +253,8 @@ async fn simulate(pool: &PgPool, settings: &Value) -> Result<Value> {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn two_small_sites_with_losses_can_be_planned(pool: PgPool) -> Result<()> {
-    let query = "items=300&sites=2&max_order_factor=5&yield_pct=95&scrap_allowance_pct=2";
+    let query =
+        "items=300&sites=2&max_order_factor=5&operation_yield_pct=95&component_yield_pct=98";
     post(&pool, "/api/import", &catalog(&pool, query).await?, 200).await?;
     for site in ["D10-SITE", "D10-SITE-2"] {
         let demand = json!({"site": site, "prefix": site, "start_date": "2026-07-04", "orders": 10,

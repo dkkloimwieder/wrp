@@ -285,6 +285,10 @@ impl<P: Planner> Planner for Watched<'_, P> {
         self.planner.knows_sale(sale, date)
     }
 
+    fn operation_yield(&self, source: &ExtKey, operation: usize) -> rust_decimal::Decimal {
+        self.planner.operation_yield(source, operation)
+    }
+
     fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
         self.planner.part_use(source, path)
     }
@@ -433,7 +437,14 @@ fn the_ledger_books_every_event_of_the_engine_without_a_loss_of_money() {
         if seed % 2 == 0 {
             let makes = plant.catalog.sources.iter_mut();
             for source in makes.filter(|s| s.source_type == SourceType::Make) {
-                source.yield_pct = units(80);
+                let steps = source
+                    .bom_revision_id
+                    .as_ref()
+                    .and_then(|id| plant.routes.operations.get(id))
+                    .copied()
+                    .unwrap_or(1);
+                source.operation_yields = vec![units(100); steps.saturating_sub(1)];
+                source.operation_yields.push(units(80));
             }
         }
         // A third of the runs has no events.
@@ -465,14 +476,15 @@ fn the_ledger_books_every_event_of_the_engine_without_a_loss_of_money() {
 #[test]
 fn row_14_units_and_costs_balance_with_scrap_and_extra_use() {
     let losses = Events {
-        part_use_pct: Some(Range::normal(units(0), units(30))),
-        assembly_scrap_pct: Some(Range::normal(units(0), units(40))),
+        variable_consumption_pct: Some(Range::normal(units(0), units(30))),
+        random_scrap_pct: Some(Range::normal(units(50), units(250))),
         ..Events::default()
     };
     let (mut scrapped, mut extra, mut reduced) = (Decimal::ZERO, 0, [0; 2]);
     for seed in 0..12 {
         let events = RandomEvents::new(Trial { seed, number: 1 }, &losses).unwrap();
         for (mut plant, mut options) in [plant(seed), whole_plant(seed)] {
+            common::random_plant::stress(&mut plant);
             options.events = Some(&events);
             if seed % 3 == 0 {
                 with_capacity(&mut plant);
@@ -606,8 +618,8 @@ fn row_34_events_that_are_off_change_nothing() {
         late_purchases: Some(none),
         late_transfers: Some(none),
         // These plants have no scrap allowance and a yield of 100 percent.
-        part_use_pct: Some(fixed(Decimal::ZERO)),
-        assembly_scrap_pct: Some(fixed(Decimal::ZERO)),
+        variable_consumption_pct: Some(fixed(Decimal::ZERO)),
+        random_scrap_pct: Some(fixed(Decimal::ZERO)),
         ..Events::default()
     };
     for seed in 0..40 {

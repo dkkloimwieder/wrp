@@ -118,10 +118,10 @@ fn shop(change: impl FnOnce(&mut Plant)) -> Shop {
         }
     }
     let boms = &mut plant.catalog.boms;
-    boms[0].components[1].scrap_allowance_rate = dec("0.03");
+    boms[0].components[1].component_yield_pct = dec("97.087379");
     let sources = plant.catalog.sources.iter_mut();
     for source in sources.filter(|source| source.source_type == SourceType::Make) {
-        source.yield_pct = units(if source.item_id.0 == "pump" { 90 } else { 100 });
+        source.operation_yields = vec![units(if source.item_id.0 == "pump" { 90 } else { 100 })];
     }
     change(&mut plant);
     Shop {
@@ -197,8 +197,8 @@ fn an_entry_of_an_item_wins_over_its_group() {
             "order_early_days": {"purchased": {"set": 1}},
             "items": [
                 entry("bolt", json!({"safety_stock_qty": {"set": "11"}, "order_early_days": {"set": 4}})),
-                entry("frame", json!({"order_period_days": {"set": 5}, "planned_yield_pct": {"set": "95"}})),
-                entry("pump", json!({"scrap_allowance_pct": {"set": "7"}}))
+                entry("frame", json!({"order_period_days": {"set": 5}, "operation_yield_pct": {"set": "95"}})),
+                entry("pump", json!({"component_yield_pct": {"set": "7"}}))
             ]
         }),
     );
@@ -208,9 +208,9 @@ fn an_entry_of_an_item_wins_over_its_group() {
     let early = ["bolt", "grease"].map(|name| changed.item(name).order_early_days);
     assert_eq!(early, [4, 1]);
     assert_eq!(changed.item("frame").combine_days, 5);
-    // The allowance belongs to the parent item, so the lines of the pump change.
+    // The component yield belongs to the parent item, so the lines of the pump change.
     let lines = &changed.inputs.snapshot.boms[0].components;
-    assert_eq!(lines[1].scrap_allowance_rate, dec("0.07"));
+    assert_eq!(lines[1].component_yield_pct, units(7));
 }
 
 #[test]
@@ -272,9 +272,9 @@ fn an_entry_without_an_item_or_an_effect_names_the_reason() {
         ),
         (
             "bolt",
-            "planned_yield_pct",
+            "operation_yield_pct",
             json!({"set": "90"}),
-            "Planned yield",
+            "Operation yield",
         ),
     ] {
         assert_eq!(
@@ -566,7 +566,7 @@ fn quantities_change_only_the_items_that_use_them() {
 }
 
 #[test]
-fn the_planner_assumes_another_yield_allowance_and_forecast() {
+fn the_planner_changes_both_yields_and_the_forecast() {
     let shop = shop(|plant| {
         let mut forecast = SnapshotBuilder::default();
         let pump = forecast.item("pump");
@@ -577,26 +577,29 @@ fn the_planner_assumes_another_yield_allowance_and_forecast() {
     let yields = |changed: &Changed| {
         let sources = changed.inputs.snapshot.sources.iter();
         let makes = sources.filter(|source| source.source_type == SourceType::Make);
-        makes.map(|source| source.yield_pct).collect::<Vec<_>>()
+        makes.map(|source| source.item_yield()).collect::<Vec<_>>()
     };
     let down = change(
         &shop.plant,
-        json!({"planned_yield_pct": {"percent": "-10"}}),
+        json!({"operation_yield_pct": {"percent": "-10"}}),
     );
     assert_eq!(yields(&down), [units(81), units(90)]);
     // A percent ends at 100.
-    let up = change(&shop.plant, json!({"planned_yield_pct": {"percent": "20"}}));
+    let up = change(
+        &shop.plant,
+        json!({"operation_yield_pct": {"percent": "20"}}),
+    );
     assert_eq!(yields(&up), [units(100); 2]);
     let row = up.row(ItemGroup::Assembly);
     assert_eq!(numbers(row), (1, 0, Some(units(100)), Some(units(100))));
     let group = change(
         &shop.plant,
-        json!({"planned_yield_pct": {"assembly": {"set": "75.5"}}}),
+        json!({"operation_yield_pct": {"assembly": {"set": "75.5"}}}),
     );
     assert_eq!(yields(&group), [units(90), dec("75.5")]);
     // Every other source keeps its yield of 100.
     let mut others = down.inputs.snapshot.sources.iter();
-    assert!(others.all(|s| s.source_type == SourceType::Make || s.yield_pct == units(100)));
+    assert!(others.all(|s| s.source_type == SourceType::Make || s.item_yield() == units(100)));
 
     let rates = |changed: &Changed| {
         let lines = changed
@@ -606,38 +609,38 @@ fn the_planner_assumes_another_yield_allowance_and_forecast() {
             .iter()
             .flat_map(|bom| &bom.components);
         lines
-            .map(|line| line.scrap_allowance_rate)
+            .map(|line| line.component_yield_pct)
             .collect::<Vec<_>>()
     };
     let zero = Decimal::ZERO;
     let more = change(
         &shop.plant,
-        json!({"scrap_allowance_pct": {"percent": "50"}}),
+        json!({"component_yield_pct": {"percent": "50"}}),
     );
-    assert_eq!(rates(&more), [zero, dec("0.045"), zero, zero]);
+    assert_eq!(rates(&more), [units(100); 4]);
     // The group is the one of the parent. The averages are in percent.
     assert_eq!(
         numbers(more.row(ItemGroup::Finished)),
-        (1, 1, Some(dec("1.5")), Some(dec("2.25")))
+        (1, 1, Some(dec("99.029126")), Some(units(100)))
     );
     let set = change(
         &shop.plant,
-        json!({"scrap_allowance_pct": {"assembly": {"set": "3"}}}),
+        json!({"component_yield_pct": {"assembly": {"set": "3"}}}),
     );
-    assert_eq!(rates(&set), [zero, dec("0.03"), zero, dec("0.03")]);
-    // The frame is made, so its loss is its own scrap. Its line keeps the stored allowance.
-    let all = json!({"scrap_allowance_pct": {"set": "10"}});
+    assert_eq!(
+        rates(&set),
+        [units(100), dec("97.087379"), units(100), units(3)]
+    );
+    // A change for all parts includes the made frame.
+    let all = json!({"component_yield_pct": {"set": "10"}});
     let set = change(&shop.plant, all.clone());
-    let ten = dec("0.1");
-    assert_eq!(rates(&set), [zero, ten, ten, ten]);
-    // The two lines with a bought part count, with 3 and 0 percent.
+    assert_eq!(rates(&set), [units(10); 4]);
     assert_eq!(
         numbers(set.row(ItemGroup::Finished)),
-        (1, 1, Some(dec("1.5")), Some(units(10)))
+        (1, 1, Some(dec("99.029126")), Some(units(10)))
     );
     let stored = shop_with_allowance_of_the_frame();
-    let kept = change(&stored.plant, all);
-    assert_eq!(rates(&kept), [dec("0.07"), ten, ten, ten]);
+    assert_eq!(rates(&change(&stored.plant, all)), [units(10); 4]);
 
     let forecasts = |percent: &str| {
         let changed = change(&shop.plant, json!({"forecast_qty": {"percent": percent}}));
@@ -649,7 +652,7 @@ fn the_planner_assumes_another_yield_allowance_and_forecast() {
 }
 
 fn shop_with_allowance_of_the_frame() -> Shop {
-    shop(|plant| plant.catalog.boms[0].components[0].scrap_allowance_rate = dec("0.07"))
+    shop(|plant| plant.catalog.boms[0].components[0].component_yield_pct = dec("93.457944"))
 }
 
 // Test 28 b of the scrap design.
@@ -693,23 +696,19 @@ fn row_28_the_preferred_source_decides_what_is_made() {
     ] {
         assert_eq!(plant.context().group(&key(node)), Some(group));
     }
-    // The allowance goes to all lines, because each part is bought.
-    let changed = change(&plant, json!({"scrap_allowance_pct": {"set": "5"}}));
+    // The component yield goes to all lines.
+    let changed = change(&plant, json!({"component_yield_pct": {"set": "5"}}));
     let lines = changed
         .inputs
         .snapshot
         .boms
         .iter()
         .flat_map(|bom| &bom.components);
-    assert!(
-        lines
-            .map(|line| line.scrap_allowance_rate)
-            .eq([dec("0.05"); 3])
-    );
+    assert!(lines.map(|line| line.component_yield_pct).eq([units(5); 3]));
 }
 
 #[test]
-fn a_shared_revision_cannot_have_two_allowances() {
+fn a_shared_revision_cannot_have_two_component_yields() {
     let shop = shop(|plant| {
         // Another item is made with the same parts as the frame, and nothing uses it.
         let row = plant.catalog.policies[1].clone();
@@ -722,13 +721,13 @@ fn a_shared_revision_cannot_have_two_allowances() {
         });
         plant.catalog.sources.push(twin);
     });
-    let own = json!({"scrap_allowance_pct": {"finished": {"set": "3"}}});
+    let own = json!({"component_yield_pct": {"finished": {"set": "3"}}});
     let error = try_change(&shop.plant, &policy(own)).err().unwrap();
     assert!(
         error.is_invalid_start() && error.to_string().contains("makes several items"),
         "{error}"
     );
-    let same = json!({"scrap_allowance_pct": {"finished": {"set": "3"}, "assembly": {"set": "3"}}});
+    let same = json!({"component_yield_pct": {"finished": {"set": "3"}, "assembly": {"set": "3"}}});
     let changed = change(&shop.plant, same);
     assert_eq!(changed.row(ItemGroup::Finished).items, 2);
 }
@@ -970,7 +969,7 @@ fn settings_that_act_less_than_expected_give_a_warning() {
         let mut run = run_settings(&[base, ("changed", items)]);
         let range = || vec![Range::normal(units(0), units(5))];
         run.event_variants = EventVariants {
-            assembly_scrap_pct: range(),
+            random_scrap_pct: range(),
             ..EventVariants::default()
         };
         shop.plant.changed(run).warnings
@@ -994,7 +993,7 @@ fn settings_that_act_less_than_expected_give_a_warning() {
     });
     assert_eq!(warnings(&shop, points), [fence]);
     assert_eq!(
-        warnings(&shop, json!({"planned_yield_pct": {"set": "85"}})),
+        warnings(&shop, json!({"operation_yield_pct": {"set": "85"}})),
         [
             fence,
             "2 items are used in whole units but have no order multiple, so a changed yield can \
@@ -1004,7 +1003,7 @@ fn settings_that_act_less_than_expected_give_a_warning() {
     // MRP plans only whole pumps, so nobody can start a part of one.
     shop.plant.make_whole(&ExtKey("pump".into()));
     assert_eq!(
-        warnings(&shop, json!({"planned_yield_pct": {"set": "85"}})),
+        warnings(&shop, json!({"operation_yield_pct": {"set": "85"}})),
         [
             fence,
             "1 item is used in whole units but has no order multiple, so a changed yield can \
@@ -1034,10 +1033,11 @@ fn calculated_quantities_warn_about_small_part_needs_of_whole_items() {
             for item in items {
                 plant.make_whole(&ExtKey((*item).into()));
             }
-            plant.catalog.boms[0].components[1].scrap_allowance_rate = dec(allowance);
+            plant.catalog.boms[0].components[1].component_yield_pct =
+                (units(100) / (units(1) + dec(allowance))).round_dp(6);
             for source in &mut plant.catalog.sources {
                 if source.item_id.0 == "pump" {
-                    source.yield_pct = yield_pct.into();
+                    source.operation_yields = vec![yield_pct.into()];
                 }
             }
         })
@@ -1083,21 +1083,21 @@ fn calculated_quantities_warn_about_small_part_needs_of_whole_items() {
     );
 
     // The values of the policy count, and they can also remove a loss.
-    let more = json!({"safety_stock_days": {"set": 3}, "scrap_allowance_pct": {"set": "2"}});
+    let more = json!({"safety_stock_days": {"set": 3}, "component_yield_pct": {"set": "2"}});
     assert_eq!(warning(&exact, more), bolt);
-    let lower = json!({"safety_stock_days": {"set": 3}, "planned_yield_pct": {"set": "99"}});
+    let lower = json!({"safety_stock_days": {"set": 3}, "operation_yield_pct": {"set": "99"}});
     assert_eq!(warning(&exact, lower), bolt);
-    let none = json!({"safety_stock_days": {"set": 3}, "scrap_allowance_pct": {"set": "0"}});
+    let none = json!({"safety_stock_days": {"set": 3}, "component_yield_pct": {"set": "100"}});
     assert_eq!(warning(&stored, none), None);
 
-    // The allowance of a policy leaves out the frame, because the site makes it.
+    // The policy can change the yield of the made frame too.
     let mut frames = whole_shop(&["frame"], 100, "0");
-    let more = json!({"safety_stock_days": {"set": 3}, "scrap_allowance_pct": {"set": "2"}});
-    assert_eq!(warning(&frames, more), None);
-    // So the policy cannot remove its stored allowance.
-    frames.plant.catalog.boms[0].components[0].scrap_allowance_rate = dec("0.07");
-    let none = json!({"safety_stock_days": {"set": 3}, "scrap_allowance_pct": {"set": "0"}});
-    assert_eq!(warning(&frames, none), with("1 item", "frame at site"));
+    let more = json!({"safety_stock_days": {"set": 3}, "component_yield_pct": {"set": "2"}});
+    assert_eq!(warning(&frames, more), with("1 item", "frame at site"));
+    // A yield of 100 removes the stored loss.
+    frames.plant.catalog.boms[0].components[0].component_yield_pct = dec("93.457944");
+    let none = json!({"safety_stock_days": {"set": 3}, "component_yield_pct": {"set": "100"}});
+    assert_eq!(warning(&frames, none), None);
 
     // Each order for frames rounds up, so the frame needs more steel than the average.
     let chain = whole_shop(&["pump", "frame", "steel"], 90, "0");
@@ -1120,12 +1120,12 @@ fn a_setting_without_an_effect_gives_the_same_trials_on_random_plants() {
         "safety_stock_qty": {"percent": "0"}, "order_period_days": {"percent": "0"},
         "fixed_order_qty": {"percent": "0"}, "reorder_point_qty": {"percent": "0"},
         "max_stock_qty": {"percent": "0"}, "order_early_days": {"set": 0},
-        "planned_yield_pct": {"percent": "0"}, "scrap_allowance_pct": {"percent": "0"},
+        "operation_yield_pct": {"percent": "0"}, "component_yield_pct": {"percent": "0"},
         "forecast_qty": {"percent": "0"}
     });
     let more = json!({
         "safety_stock_days": {"set": 4}, "order_early_days": {"set": 2},
-        "planned_yield_pct": {"set": "80"}, "scrap_allowance_pct": {"set": "25"}
+        "operation_yield_pct": {"set": "80"}, "component_yield_pct": {"set": "25"}
     });
     let mut other = 0;
     for seed in 0..12 {

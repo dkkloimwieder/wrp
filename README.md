@@ -415,11 +415,20 @@ The command reads `DATABASE_URL` or accepts `--database-url`.
 There are three example files. All their numbers are invented.
 
 - [no-events.json](crates/wamn-sim/examples/no-events.json) has one trial without random events. Its two policies compare a window of 7 days with one of 30 days for combined needs.
-- [events.json](crates/wamn-sim/examples/events.json) has 20 trials with station stops, late orders, scrap and other events. It has the same two policies, but they also plan a loss: a yield of 99 percent, a scrap allowance of 2 percent and purchases 5 days early.
-  Its third policy `no planned loss` is the first one without these three values. It shows their effect.
+- [events.json](crates/wamn-sim/examples/events.json) has 20 trials with station stops, late orders, scrap and other events. The first two policies use the catalog yields and plan purchases 5 days early.
+  The third policy, `no planned loss`, sets both planning yields to 100 and leaves purchase dates unchanged.
+  All three factories use the stored yields. Random scrap varies from minus 50 to plus 50 percent of the stored operation loss.
+  `variable_consumption_pct` changes only lines with `variable_consumption` turned on. The demo catalog has none.
 - [generated.json](crates/wamn-sim/examples/generated.json) makes its own sales orders and its own stock, so the database needs only a catalog with costs and at least one active customer. See [Generated orders and stock](#generated-orders-and-stock).
 
-A policy can plan a yield or a scrap allowance only if the run has the event for it, so the first file has none of these values.
+For `events.json`, create the catalog in an empty demo database before adding demand.
+
+```bash
+api=http://127.0.0.1:7820/api
+curl -fsS "$api/demo/catalog?items=300&operation_yield_pct=99&component_yield_pct=98" | curl -fsS --json @- "$api/import" | jq '.item'
+```
+
+A policy can set `operation_yield_pct` and `component_yield_pct` for its planner without events. The factory keeps the stored yields.
 The files name no priority rule, so they use the default of the simulation.
 
 ```bash
@@ -492,7 +501,9 @@ With capacity planning on, a later plan can start a job earlier, and `order_earl
 
 `check` shows the number of changed items and the average before and after. The [simulation document](docs/plan/wamn_sim_v0_1.md#item-settings) lists all settings and rules.
 
-Scrap can occur at each operation of a job. The planned loss is used first. Later operations then need less time and fewer parts.
+Each job draws `random_scrap_pct` separately at each operation and for each BOM line. Multiply the arriving units by the fraction lost at that operation and by (1 + draw / 100). Cap the loss at the units available. Only the end of the operation reveals the loss. Post it before calculating later work and parts.
+On a line with `variable_consumption`, first multiply the BOM quantity by (1 + the `variable_consumption_pct` draw / 100). This applies to bought and made parts. Compute the extra need by dividing this base need by the component yield fraction and subtracting the base. Multiply only the extra by (1 + the scrap draw / 100), then add the base. A yield of 100 has no loss.
+Without events use the planned loss and parts at stored yields. Round a random quantity once at the end. For whole units the fraction is the probability of one more unit.
 The report has a group "Lost units" with the value of the scrapped units and the number of orders with fewer units.
 The use of parts and the calculated settings are whole for items with [whole units](#use-whole-units).
 
@@ -701,16 +712,16 @@ curl -fsS "$api/mrp/table/mrp_planned_order?order_type=transfer&limit=5" | jq '.
 
 `GET /api/demo/catalog` accepts two percentages for the [simulation](#simulate-the-factory). Supply each one at most once.
 
-- `yield_pct` sets the planned yield of every make source. Use a number above 0 and at most 100 with up to six decimal places. The default is 100.
-- `scrap_allowance_pct` sets the scrap allowance of each BOM line with a bought component. The planned yield covers the loss of made parts. Use a number from 0 to 100 with up to four decimal places. The default is 0.
+* `operation_yield_pct` sets the yield at each operation.
+* `component_yield_pct` sets the usable share of each part. Both values are above 0 through 100 with up to six decimal places and default to 100.
 
 The unit type of the demo has [whole units](#use-whole-units). MRP rounds the units started of each order up and its good units down. It rounds the part need of each order line up.
-The yield must be at least 50 with `max_order_factor` 1 and at least 10 with `max_order_factor` 5. A lower value returns HTTP 422.
+The operation yield must be at least 70.710678 with `max_order_factor` 1 and at least 31.622776 with `max_order_factor` 5. A lower value returns HTTP 422.
 With `max_order_factor` 1, a yield of 99 percent starts 2 units for each good unit of the items with a maximum of 2. Use `max_order_factor` 5 or more with a yield.
 With both defaults the catalog does not change.
 
 ```bash
-curl -fsS "$api/demo/catalog?sites=2&max_order_factor=5&yield_pct=95&scrap_allowance_pct=2" |
+curl -fsS "$api/demo/catalog?sites=2&max_order_factor=5&operation_yield_pct=95&component_yield_pct=98" |
   curl -fsS --json @- "$api/import" | jq '.item'
 ```
 
@@ -1009,7 +1020,7 @@ curl -fsS --json '{"status":["scheduled","unscheduled"],"columns":["order.number
 
 Start with a row from `GET /api/catalog`. Send every editable field, including `null` for empty optional values.
 On PUT you can omit the keys or send their existing UUIDs. There is no version check. The last write wins, so sending a stale row can overwrite another editor's changes.
-`yield_pct` is required like every other field of a source. It is above 0 and at most 100, with up to six decimal places. Send 100 for buy, transfer and phantom items.
+Set yields on operations and component lines. A make source without operations has a yield of 100.
 Send quantities as decimal strings in the item's family base unit. Up to six fractional places are allowed, including trailing zeros such as `"12.250000"`. An item with [whole units](#use-whole-units) needs whole numbers.
 Each call returns HTTP 200 and the stored or deleted row. A missing or invalid field gives 422 with the field name and reason.
 An unknown path key gives 404. A required row gives 409 on deletion. If orders reference a source, provide another usable source if needed and set `active` to `false`.
@@ -1040,8 +1051,8 @@ Use these paths to change one record without an import. Other rows of the same s
 | PUT | `/item/{id}` | `unit_cost` |
 | PUT | `/work-center/{id}` | `plan_capacity`, `capacity_limit_pct`, `labor_rate`, `overhead_rate` |
 | PUT, DELETE | `/work-center-shift-calendar/{work_center_id}/{shift_calendar_id}` | None. PUT with `{}` adds the link. |
-| PUT | `/bom-operation/{id}` | `setup_time`, `run_rate`, `work_center_id`, `optional` |
-| PUT | `/bom-operation-line/{id}` | `quantity_per_unit`, `scrap_allowance_rate` |
+| PUT | `/bom-operation/{id}` | `setup_time`, `run_rate`, `work_center_id`, `optional`, `operation_yield_pct` |
+| PUT | `/bom-operation-line/{id}` | `quantity_per_unit`, `component_yield_pct`, `variable_consumption` |
 | PUT | `/sched-resource/{id}` | `efficiency_factor`, `active`, `shift_calendar_id` |
 | POST, PUT, DELETE | `/shift-calendar`, `/shift-calendar/{id}` | `name`, `active`. POST also needs `code`. |
 | POST, PUT, DELETE | `/shift-calendar-window`, `/shift-calendar-window/{id}` | `weekday`, `start_time`, `end_time`, `duration_s`. POST also needs `shift_calendar_id`. |
@@ -1090,7 +1101,7 @@ If a published plan is older than the change, firming a planned order with a fra
 The library function `wamn_mrp::ops::post_scrap` posts units that an operation of a work order lost. No HTTP call posts scrap, as for builds and receipts.
 
 - The planned loss is used first. An order starts 100 units for 95 good ones. With 3 lost units it keeps 95. With 8 it has 92.
-- Later operations then need parts and hours for fewer units. Reservations above the new need become free.
+* Later operations can need more or fewer parts and hours than planned. Release reservations above the new need.
 - If no unit is left, the order closes. The next MRP run plans only the missing units.
 
 An import can also set `scrapped_quantity`. The value of the work order must be the sum of its operations. Otherwise the service returns HTTP 422 and names the order.
@@ -1131,7 +1142,7 @@ The calculation starts at the lowest level.
 
 - Buy: the material cost is `unit_cost` of the source, or that of the item if it is empty. Labor and overhead are zero.
 - Transfer: the cost at the sending site. Freight is not included.
-- Make: the parts with their scrap allowance, plus `setup hours / standard_lot_qty + 1 / run_rate` hours at the rates of the work center for each operation. The planned yield of the source divides the sum. Labor and overhead of the parts stay in their own values.
+* Make costs use the parts and hours at each operation, including component loss. Divide the sum by the combined operation yield fraction. Keep labor and overhead of parts separate.
 - Phantom: only its parts, from its make source. Its operations add nothing.
 
 If an item has several sources, the source with the lowest priority number and then the smallest ID sets the cost.
@@ -1554,7 +1565,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0008](migrations/0008_max_days_early.sql) adds `max_days_early` to `sched_run`.
 - [0009](migrations/0009_material_scope.sql) adds `material_scope` to `sched_run`.
 - [0010](migrations/0010_sched_transfer.sql) creates `sched_transfer` and adds `sched_transfer_id` to `sched_exception_message`.
-- [0011](migrations/0011_planned_yield.sql) adds `yield_pct` to `item_source` and `start_qty` to work orders and to planned and firm planned orders.
+* Migration 0011 adds `start_qty` to work orders and to planned and firm planned orders.
   It rewrites all stored planned orders once, so it can take minutes on a database with millions of them.
 - [0012](migrations/0012_combine_days_setting.sql) adds `combine_days` to `system_setting` and `mrp_run`.
 - [0013](migrations/0013_cost.sql) adds `item.unit_cost`, the hourly rates of work centers, `item_source.standard_lot_qty` and the table `item_standard_cost`.
@@ -1565,7 +1576,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0018](migrations/0018_simulation_cases.sql) creates `sim_case` and adds the start of the calculation, its speed and the checksums of the start data to `sim_run`.
 - [0019](migrations/0019_sched_explanation.sql) creates `sched_start_reason`, `sched_gap`, `sched_center_day`, `sched_sale`, `sched_holder` and `sched_holder_sale` with the explanation of a finite schedule. It adds `explained` and five numbers of holders to `sched_run`.
 - [0020](migrations/0020_whole_units.sql) adds `whole_units` to `unit_of_measure_type` and the function `open_need`, which rounds the open need of a job.
-- [0021](migrations/0021_scrap.sql) adds `scrapped_quantity` to work orders and their operations and `scrapped_value` and `reduced_orders` to `sim_result`. The function `open_part_need` gives the open need of a job after a loss.
+- [0021](migrations/0021_scrap.sql) adds `scrapped_quantity` to work orders and their operations and `scrapped_value` and `reduced_orders` to `sim_result`.
 - [0022](migrations/0022_saved_stopped.sql) adds `saved_stopped` to `sched_run`.
 - [0023](migrations/0023_simulation_order_numbers.sql) adds the numbers of generated sales orders to `sim_line_result`.
 - [0024](migrations/0024_simulation_days.sql) creates `sim_item_daily` with the stock of every item at every site for each counted day of a simulation. New runs write it in place of the weekly `sim_item_stock`. It also creates `sim_center_daily` with the seconds of every work center for each counted day.
@@ -1585,6 +1596,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0040](migrations/0040_simulation_center_details.sql) saves daily gaps, waits and stops in open time.
 - [0041](migrations/0041_simulation_purchase_cost_days.sql) saves daily purchases, job differences and losses.
 - [0046](migrations/0046_sales_date.sql) adds the sales date choice to the system and each MRP run.
+* Migration 0047 stores each active route in `mrp_run_operation` and its lines in `mrp_run_component` once per revision and run. A firm order keeps `mrp_firm_operation` and its own `mrp_firm_planned_order_line` rows. Keep the operation order, both yields, the switch and the exact line ratio through conversion. Use these copies even after a BOM edit.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.
@@ -1641,8 +1653,8 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   With capacity on, the planner uses daily hours for make lots with rates on every active operation.
   It schedules other lots with their own lead times and calendars.
   The last lot to become available sets the source's available date.
-- Planned yield. `item_source.yield_pct` gives the good units per 100 units started of a make source.
-  MRP assumes that the last operation finds the scrap, so all inputs and all operations process the units started.
+* Multiply the operation yields in route order. Round the percentage half up to six places at each step. It must stay positive.
+  Each operation uses the units that reach it after earlier losses. This sets its hours and parts.
   `quantity` counts good units and `start_qty` counts units started. Purchases and transfers have equal quantities.
   The minimum, maximum, multiple and fixed order quantity limit the units started.
   For example, a need of 100 at a yield of 95 with a multiple of 1 starts 106 units and supplies 100.7. An item with whole units supplies 100.
@@ -1711,8 +1723,13 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   `system_setting.combine_days` or a run option can [replace this value for made items](#combine-the-needs-of-made-items).
   A combined work order takes longer because production time grows with quantity. Set `max_order_qty` on the source to limit each order.
 - Splitting. The engine rejects impossible positive lot sizes before netting. It schedules each lot separately. It covers the shortage through the last new lot and reuses surplus from each lot on its availability date.
-- Components. Gross demand includes a scrap allowance for expected loss. The engine multiplies before division and rounds each final requirement half-up once to six decimal places. For a part with whole units, it rounds up to a whole number once for each order line.
-- Consumption. Actual consumption includes scrap. The planner applies no second allowance to frozen gross inputs.
+* Divide the component need by its yield fraction. Multiply before division. Round once per line, half up to six places or up to whole units. Multiply the component yields along a phantom path.
+* Subtract actual consumption before rounding the remaining balance.
+
+MRP, posting and scheduling use `mrp_core::open_job`. A finished operation uses its actual loss. For an open operation take the larger of the planned and posted losses, up to the posted loss plus the units still unprocessed. Each next operation uses the balance for work and parts.
+MRP counts at most the ordered units and at most the forecast good units, less receipts. Round whole output down. Extra good units become free stock at receipt.
+Only real losses can cut claims and orders above the job. Their limit is the smaller of the order and the starts left after real losses, less receipts. A lower forecast affects the next plan only.
+
 - Phantoms. A phantom is a nonstock assembly. Only make sources satisfy its route
   requirement and take part in gap lookup. The planner still checks other active sources
   that touch the period and includes them in the sourcing graph. For example, it checks
@@ -2100,14 +2117,14 @@ The MRP document or an explicit user decision sets these rules.
 | 25 | Simulation status | Successful simulations finish as `completed`. Only authoritative candidates that fail the publication conditions get `stale`. | none |
 | 26 | Run admission | A dedicated connection holds the session advisory lock for one authoritative run. The next authoritative admission or timezone change marks abandoned authoritative runs `failed`. | none |
 | 27 | Site approval | Work conversion requires active site approval for the frozen BOM revision and retains the frozen inputs. If approval lapses, the firm planned order stays `firmed` for retry. | firm planned orders, quantities |
-| 28 | Operation assignment | Conversion copies active operations, including optional ones, and assigns unmatched inputs such as phantom leaves to the first active operation. At creation, it reports each fallback with the frozen firm planned order line ID, line number and operation number. | firm planned orders, dates |
+| 28 | Operation assignment | Conversion copies active operations, including optional ones. Keep the saved operation even if the BOM line is gone. If no operation was saved or it is no longer active on the route, use the first active operation and report the fallback. At creation, it reports each fallback with the frozen firm planned order line ID, line number and operation number. | firm planned orders, dates |
 | 29 | Intercompany transfers | For transfers between subsidiaries, conversion creates one transfer order. The firm planned order retains the intercompany flag, and both the catalog and the stand-in omit it from `transfer_order`. | firm planned orders |
 | 30 | Order availability | Unstarted work orders keep their full planned interval. If either planned date is missing, MRP can estimate the duration when every open operation has a rate. Firm planned orders keep frozen receiving time. If current processing changes availability at conversion, the command reports the frozen and new dates. | dates, coverage, firm planned orders |
 | 31 | Planning timezone | `system_setting.timezone` defaults to UTC. `set-timezone` fails during an authoritative MRP run. After publication, a timezone change affects later reads and conversions of frozen dates. | dates, firm planned orders |
 | 32a | Stable ties | For tied requirements and receipts, the planner sorts existing work, transfer, purchase and firm planned orders by UUIDv7 in creation order. New lots follow in planning sequence. Sales and forecasts keep their business keys. | allocation |
 | 32b | Firm planned order ties | Firming and conversion each assign new IDs, so ties follow the creation time of the new orders. If lots are firmed or converted out of planning sequence, ties can change once at firming and again at conversion. Within a firm planned order, the planner sorts frozen lines by line number. | allocation, firm planned orders |
 | 33 | Boundary dates | Extraction schedules from the display boundary and the next day, carrying both bounds and each POQ extension through parent routes. The cutoff includes the first bound and all dates before the second bound. | dates, quantities |
-| 34 | Partial consumption | In the line unit, remaining input equals `max(0, expected_quantity × (1 + scrap_allowance_rate) - consumed_quantity)`. Extraction converts this balance to base units and rounds half-up once to six places, or up to a whole number for an item with whole units. Exhaustion of a previously representable gross input leaves zero demand even with unfinished output. Units that an earlier operation lost need no input. | quantities |
+| 34 | Partial consumption | Divide the need at the operation by the component yield fraction. Subtract consumption in line units, convert to base units and round once. Stop at zero. | quantities |
 | 35 | Incompatible units | Extraction rejects incompatible units on retained outstanding inputs and identifies the work order, operation and input line. This includes future inputs with allocation references and every required level of a future dependency chain. | quantities, coverage, allocation |
 | 36a | Run control | Successful simulations use `completed`, and all sites share one database timezone. Release statuses cannot mean both open and closed. | dates, coverage |
 | 37 | Snapshot firming | Under v2.3, firming uses the published snapshot without revalidating live demand. Cancellation after publication does not prevent a planner from firming the order, and the next run reflects the change. | firm planned orders |

@@ -144,10 +144,12 @@ into UTC [start_at, end_at) intervals      SchedError>
 
    * **Work order inputs.** MRP and scheduling use the same calculation for the remaining quantity on an open input line with an item. Lines without an item, such as labor, require no material. MRP checks the ratio on every open input line. Scheduling checks it only on operations the extractor keeps (§2, point 10).
 
-     Compute `gross = expected_quantity × (1 + scrap_allowance_rate)` in the line unit. If `consumed_quantity` reaches or exceeds `gross`, the input is used up. Otherwise convert the balance to the base unit and round half-up once to six decimal places. For an item with whole units, round up to a whole number instead, as MRP does.
-     Units that an earlier operation lost need no parts at this operation. The SQL function `open_part_need` has the rule of section 4.2 of the MRP document for both.
+     MRP, posting and scheduling use `mrp_core::open_job`. A finished operation uses its actual loss. For an open operation take the larger of the planned and posted losses, up to the posted loss plus the units still unprocessed. Each next operation uses the balance for work and parts.
+     MRP counts at most the ordered units and at most the forecast good units, less receipts. Round whole output down. Extra good units become free stock at receipt.
+     Only real losses can cut claims and orders above the job. Their limit is the smaller of the order and the starts left after real losses, less receipts. A lower forecast affects the next plan only.
+     Divide the need at this operation by the component yield fraction, subtract consumption and convert to base units. Round once, half up to six places or up to whole units. Stop at zero.
+     Migration 0047 stores each active route in `mrp_run_operation` and its lines in `mrp_run_component` once per revision and run. A firm order keeps `mrp_firm_operation` and its own `mrp_firm_planned_order_line` rows. Keep the operation order, both yields, the switch and the exact line ratio through conversion. Use these copies even after a BOM edit.
 
-     `remaining = round((gross - consumed_quantity) × conversion_rate, 6)`
 
      A positive balance after rounding keeps the input open. If the balance rounds to zero but the gross quantity rounds to a positive value in base units, the input is used up. For outstanding inputs it retains for planning, MRP rejects an incompatible unit or a positive gross quantity that rounds to zero in base units. It skips these checks for inputs beyond the calculation horizon that it does not retain. Scheduling keeps inputs with either fault for the material check.
 
@@ -1543,7 +1545,7 @@ CREATE INDEX sched_exception_message_transfer_idx
 
   18. Expand a phantom kit with all components in stock. Check that the assembly starts immediately. For an empty kit, check that the assembly requires no material. Neither case gives a missing input warning.
 
-  19. Set `expected_quantity` to 1.000001, scrap to 10% and `consumed_quantity` to 1.100001. At conversion rates 1 and 4, MRP has no requirement and scheduling needs no material. At rates 5 and 12, both keep 0.000001 base units open. Without supply, the input blocks the operation. Check separately that a labor line without an item needs no material.
+  19. A line for 8 units at component yield 80 needs 10. After consumption of 9, one unit still blocks work without supply. A labor line without an item needs no material.
 
   20. Give an input a positive `quantity_per_unit` and leave `expected_quantity` null. MRP fails. Scheduling without an MRP run ejects the order and records `invalid_data` on the operation. Both messages name the input line.
 

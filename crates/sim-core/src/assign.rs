@@ -618,6 +618,30 @@ impl Assignments {
         Ok(rows)
     }
 
+    // A line already issued can need more after an operation ends.
+    // It has no claim on reserved stock until the next plan.
+    pub(crate) fn reopen(
+        &mut self,
+        key: NeedKey,
+        node: Arc<PoolNodeKey>,
+        need_date: NaiveDate,
+        open: Decimal,
+    ) {
+        let old = self.needs.insert(
+            key,
+            Need {
+                node,
+                rank: ReqId(u64::MAX),
+                need_date,
+                open,
+                reserved: Decimal::ZERO,
+                soft: Decimal::ZERO,
+                suppliers: Vec::new(),
+            },
+        );
+        assert!(old.is_none(), "{key:?} already has an open need");
+    }
+
     /// Changes the units of a need. Reserved units above the new number become free.
     ///
     /// Units of coming orders above it have no owner any more. The late claims end first.
@@ -841,7 +865,7 @@ pub struct LotLine {
     pub path: Vec<Arc<str>>,
     /// Date on which the lot needs the part.
     pub need_date: NaiveDate,
-    /// Planned units with allowance.
+    /// Planned units including component loss.
     pub quantity: Decimal,
 }
 

@@ -49,7 +49,7 @@ fn fault(code: FaultCode, field: &str, message: &str) -> (FaultCode, String, Str
 
 fn planner_events() -> Value {
     let range = json!([{"low": "1", "high": "2"}]);
-    json!({"assembly_scrap_pct": range, "part_use_pct": range})
+    json!({"random_scrap_pct": range, "variable_consumption_pct": range})
 }
 
 // ---- JSON ----
@@ -270,25 +270,12 @@ fn the_two_forms_of_the_safety_stock_exclude_each_other_for_each_group() {
 
 // Test 5 of the order.
 #[test]
-fn planned_scrap_needs_a_variant_of_its_event() {
+fn yield_changes_do_not_need_events() {
     let items =
-        json!({"planned_yield_pct": {"set": "90"}, "scrap_allowance_pct": {"percent": "10"}});
+        json!({"operation_yield_pct": {"set": "90"}, "component_yield_pct": {"percent": "10"}});
     let policy = || json!({"name": "base", "item_settings": items});
-    let missing = |field: &str, label: &str| {
-        fault(
-            FaultCode::MissingEvent,
-            &format!("policies[0].item_settings.{field}"),
-            &format!("needs at least one variant of the event {label}"),
-        )
-    };
     let run = |events: Value| faults(&read(policy(), json!({"event_variants": events})).unwrap());
-    assert_eq!(
-        run(json!({"part_use_pct": []})),
-        [
-            missing("planned_yield_pct", "Scrap of assemblies"),
-            missing("scrap_allowance_pct", "Random use of parts"),
-        ]
-    );
+    assert_eq!(run(json!({"variable_consumption_pct": []})), []);
     assert_eq!(run(planner_events()), []);
 }
 
@@ -466,8 +453,8 @@ fn the_list_has_every_field_of_the_types_and_no_other_one() {
             reorder_point_qty: number,
             max_stock_qty: number,
             order_early_days: days,
-            planned_yield_pct: number,
-            scrap_allowance_pct: number,
+            operation_yield_pct: number,
+            component_yield_pct: number,
             planning_method: Some(ByGroup::All(Change::Set(PlanningChoice::Rop))),
             forecast_qty: number,
             // An entry has the same settings, and the list of the settings does not name it.
@@ -610,15 +597,15 @@ fn choices_groups_and_events_of_the_list_match_the_rules() {
 fn the_list_has_the_form_of_the_contract() {
     let shown = |place, key| serde_json::to_value(setting(place, key).unwrap()).unwrap();
     assert_eq!(
-        shown(Place::ItemSettings, "planned_yield_pct"),
+        shown(Place::ItemSettings, "operation_yield_pct"),
         json!({
-            "key": "planned_yield_pct", "place": "item_settings", "label": "Planned yield",
-            "help": "Good units that the plan expects from 100 started units.",
+            "key": "operation_yield_pct", "place": "item_settings", "label": "Operation yield",
+            "help": "Good units per 100 units at each operation in the plan. The factory keeps the stored yield.",
             "unit": "percent", "type": "decimal", "modes": ["set", "percent"],
-            "min": "0.0001", "max": "100", "decimal_places": 4,
+            "min": "0.000001", "max": "100", "decimal_places": 6,
             "percent_min": "-99.9999", "percent_max": "1000",
             "choices": null, "groups": ["purchased", "assembly", "finished"],
-            "needs_event": "assembly_scrap_pct", "vary": true
+            "needs_event": null, "vary": true
         })
     );
     assert_eq!(
@@ -659,8 +646,8 @@ fn one_variant_each() -> EventVariants {
     EventVariants {
         setup_time_pct: vec![range],
         run_time_pct: vec![range],
-        part_use_pct: vec![range],
-        assembly_scrap_pct: vec![range],
+        variable_consumption_pct: vec![range],
+        random_scrap_pct: vec![range],
         late_purchases: vec![late],
         late_transfers: vec![late],
         station_stops: vec![StopVariant {

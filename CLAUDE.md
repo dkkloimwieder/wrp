@@ -191,7 +191,9 @@ The repository separates planning, database access, and migrations.
 - `crates/sim-core/src/engine/late.rs` goes back from each late sale to its first order, and `late_days.rs` divides the late days between the steps. The booked days of a line are always its late days. An assertion checks each line.
   If you add a step, give it a rule in `normal_end`. An earlier input must never give a later end.
 - `crates/sim-core/src/world/short.rs` has the rules for lost units. Only a lost unit can make a real order smaller, never a late date.
-  Read the units of a job with `Job::units()` and never with `start_qty`.
+  Read the units in work with `Job::units()`. Use `Job::step` for the forecast from `mrp_core::open_job`.
+  Use `mrp_core::qty::after_loss` for claims. A lower forecast alone never cuts a claim or a parent order.
+  After a real loss, refresh the forecast even if the loss is zero. A later operation can need more parts.
   `FactoryData.whole_items` has the items with whole units and `FactoryData.made_items` the items that a site makes. A new calculation of a quantity must keep whole items whole. The `Log` of the sim-core tests checks it.
 - `crates/sim-core/src/fixture/plant.rs` describes small plants for the simulation and for a database, and `fixture/changes.rs` compares two MRP runs of a plant.
   `crates/wamn-sim/tests/common/plant.rs` writes such a plant to a database and repeats there what the simulation does. `common/record.rs` records it. If you change a plant, both sides must stay equal.
@@ -205,7 +207,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0008_max_days_early.sql` adds `max_days_early` to `sched_run`.
 - `migrations/0009_material_scope.sql` adds `material_scope` to `sched_run`.
 - `migrations/0010_sched_transfer.sql` creates `sched_transfer` and adds `sched_transfer_id` to `sched_exception_message`.
-- `migrations/0011_planned_yield.sql` adds `yield_pct` to `item_source` and `start_qty` (units started) to work orders and to planned and firm planned orders.
+- `migrations/0011_planned_yield.sql` adds `start_qty` (units started) to work orders and to planned and firm planned orders.
 - `migrations/0012_combine_days_setting.sql` adds `combine_days` to `system_setting` and `mrp_run`.
 - `migrations/0013_cost.sql` adds unit costs, hourly rates, normal lots and the calculated table `item_standard_cost`. Only `calculate_standard_costs` writes that table.
 - `migrations/0014_simulation.sql` creates `sim_run`, `sim_result` and `sim_item_cost` for the runs and results of the factory simulation.
@@ -216,8 +218,8 @@ The repository separates planning, database access, and migrations.
   If a migration adds a table with start data, add it to `wamn-sim/src/fingerprint.rs`.
 - `migrations/0019_sched_explanation.sql` adds six tables with the explanation of a finite schedule and `explained` with the numbers of holders to `sched_run`. Keep these tables out of `SCHEDULING_RESULTS`, because the read of a whole run has a limit of rows.
 - `migrations/0020_whole_units.sql` adds `whole_units` to `unit_of_measure_type` and the SQL function `open_need`.
-- `migrations/0021_scrap.sql` adds `scrapped_quantity` to work orders and their operations, two results to `sim_result` and the SQL function `open_part_need`.
-  Use `open_part_need` for each open need of a job line, not `open_need`. Give its argument `scrapped_before` as a plain column from a `LATERAL` part with `OFFSET 0`. Otherwise PostgreSQL calls it for each line.
+- `migrations/0021_scrap.sql` adds `scrapped_quantity` to work orders and their operations, two results to `sim_result`.
+  Read job inputs with `wamn_mrp::progress::Progress::parts`.
   `start_qty` never changes. The units in work are `start_qty - scrapped_quantity`.
 - `migrations/0022_saved_stopped.sql` adds `saved_stopped` to `sched_run`. It is true if the limit of the explanation left some large holders without saved values.
 - `migrations/0023_simulation_order_numbers.sql` adds the numbers of the order and of the line to `sim_line_result`.
@@ -306,6 +308,16 @@ The repository separates planning, database access, and migrations.
   Use `sales_line_date` for sales lines. Releases keep `scheduled_at`.
   Fixed links use stored MRP need dates. Shared scheduling reads live dates with the sales date choice of the published MRP run.
   A simulation saves one choice for all policies.
+
+- `migrations/0047_operation_yields.sql` stores operation and component yields.
+  Save the route in `mrp_run_operation` and line settings in `mrp_run_component` once per run.
+  Firm orders use their own operations and lines even after the original run or a component disappears.
+  In the simulation, use the saved firm lines for the job and its parts.
+  Use `mrp_firm_operation` for the saved steps and `mrp_core::open_job` for the forecast.
+  Limit an open loss to posted loss plus unprocessed units. Extra good units become free at receipt.
+  Policy settings `operation_yield_pct` and `component_yield_pct` affect only planning and need no events.
+  Apply `variable_consumption_pct` first on enabled lines, then `random_scrap_pct` to stored losses.
+  Draw separately for each operation and line. Round once at the end.
 
 ### Scheduling milestone 3
 

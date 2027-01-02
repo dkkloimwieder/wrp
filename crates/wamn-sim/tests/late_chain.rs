@@ -63,11 +63,11 @@ impl Shop {
         base.stock("wires", wire, 100).await?;
         let motor = base.item("motor").await?;
         let bom = base.bom("motor", motor).await?;
-        base.component(bom, 1, wire, 1, 0).await?;
+        base.component(bom, 1, wire, 1, 100).await?;
         base.make(motor, bom, 1).await?;
         let pump = base.item("pump").await?;
         let bom = base.bom("pump", pump).await?;
-        base.component(bom, 1, motor, 1, 0).await?;
+        base.component(bom, 1, motor, 1, 100).await?;
         base.make(pump, bom, 1).await?;
         let sale = base.sales_order("sale").await?;
         base.sales_line(sale, 1, pump, 1, 0, need).await?;
@@ -103,12 +103,12 @@ impl Shop {
         self.base.buy(bolt, 35).await?;
         let gear = self.base.item("gear").await?;
         let bom = self.base.bom("gear", gear).await?;
-        self.base.component(bom, 1, bolt, 1, 0).await?;
+        self.base.component(bom, 1, bolt, 1, 100).await?;
         self.base.make(gear, bom, 1).await?;
         let sale = self.base.sales_order("late sale").await?;
         self.base.sales_line(sale, 1, gear, 1, 0, -1).await?;
         let job = self.base.work_order("stuck", gear, 1, 0, -3, -1).await?;
-        self.base.work_order_input(job, 1, bolt, 1, 0, 0).await?;
+        self.base.work_order_input(job, 1, bolt, 1, 0, 100).await?;
         sqlx::query("UPDATE work_order_operation SET run_rate = 0.125, setup_time = 0")
             .execute(&self.base.pool)
             .await?;
@@ -122,7 +122,7 @@ impl Shop {
     async fn add_item(&self, label: &str, need: i32) -> TestResult<Uuid> {
         let item = self.base.item(label).await?;
         let bom = self.base.bom(label, item).await?;
-        self.base.component(bom, 1, self.wire, 1, 0).await?;
+        self.base.component(bom, 1, self.wire, 1, 100).await?;
         self.base.make(item, bom, 1).await?;
         let sale = self.base.sales_order(&format!("{label} sale")).await?;
         self.base.sales_line(sale, 1, item, 1, 0, need).await?;
@@ -362,7 +362,7 @@ async fn row_267_a_started_overdue_job_still_needs_its_remaining_days(pool: PgPo
     // Ten motors take ten days. The job should be over, but it began on day -3.
     let f = &shop.base;
     let job = f.work_order("motors", shop.motor, 10, 0, -11, -1).await?;
-    f.work_order_input(job, 1, shop.wire, 10, 10, 0).await?;
+    f.work_order_input(job, 1, shop.wire, 10, 10, 100).await?;
     sqlx::query("UPDATE work_order_operation SET run_rate = 0.125, setup_time = 0")
         .execute(&pool)
         .await?;

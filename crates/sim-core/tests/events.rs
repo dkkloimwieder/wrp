@@ -10,9 +10,9 @@ use std::collections::BTreeSet;
 use mrp_core::qty::component_requirement;
 use rust_decimal::Decimal;
 use sim_core::events::{
-    ChangeRange, Factor, LateOrders, MeanHours, OrderKey, Percent, PercentRange, Range,
-    StationStops, TransferKey, part_use_factor, purchase_days_late, run_factor, scrap_until,
-    scrapped_units, setup_factor, station_stop, transfer_days_late, used_units,
+    ChangeRange, Factor, LateOrders, MeanHours, OrderKey, Percent, Range, StationStops,
+    TransferKey, consumption_factor, material, operation_loss, purchase_days_late, run_factor,
+    setup_factor, station_stop, transfer_days_late,
 };
 use sim_core::random::{Distribution, Trial};
 
@@ -40,8 +40,42 @@ fn factors(low: &str, high: &str) -> ChangeRange {
     ChangeRange::new(change(low), change(high), Distribution::Normal).unwrap()
 }
 
-fn percents(low: &str, high: &str) -> PercentRange {
-    PercentRange::new(number(low), number(high), Distribution::Normal).unwrap()
+fn used_units(
+    trial: Trial,
+    job: OrderKey<'_>,
+    path: &[&str],
+    range: ChangeRange,
+    numerator: Decimal,
+    denominator: Decimal,
+    whole: bool,
+) -> Option<Decimal> {
+    let line = sim_core::engine::PartUse {
+        numerator,
+        denominator,
+        variable: true,
+        yield_factor: Decimal::ONE,
+    };
+    material(
+        trial,
+        job,
+        path,
+        line,
+        Decimal::ONE,
+        (Some(range), None),
+        whole,
+    )
+}
+
+fn loss(n: u32, input: Decimal, pct: &str, range: ChangeRange) -> Option<Decimal> {
+    operation_loss(
+        TRIAL,
+        pump(n),
+        0,
+        range,
+        input,
+        number(pct),
+        input.is_integer(),
+    )
 }
 
 fn late(percent: &str, days: Range) -> LateOrders {
@@ -91,8 +125,8 @@ fn stored_keys_keep_their_events() {
     assert_eq!(factor.to_decimal(), number("1.091978"));
     let factor = setup_factor(TRIAL, pump(2), 10, factors("0.8", "1.5"));
     assert_eq!(factor.to_decimal(), number("1.048414"));
-    let factor = part_use_factor(TRIAL, pump(2), &["7", "8"], factors("1", "1.05"));
-    assert_eq!(factor.to_decimal(), number("1.023901"));
+    let factor = consumption_factor(TRIAL, pump(2), &["7", "8"], factors("1", "1.05"));
+    assert_eq!(factor.to_decimal(), number("1.029608"));
     let transfer = TransferKey {
         item: "PUMP",
         source_site: "EAST",
@@ -101,8 +135,8 @@ fn stored_keys_keep_their_events() {
     };
     let days = transfer_days_late(TRIAL, transfer, late("100", range("1", "90")));
     assert_eq!(days, 39);
-    let scrap = scrapped_units(TRIAL, pump(1), number("12.5"), percents("0", "13"));
-    assert_eq!(scrap, Some(number("1.006")));
+    let scrap = loss(1, number("12.5"), "93.5", factors("0", "2"));
+    assert_eq!(scrap, Some(number("0.689830")));
 }
 
 #[test]
@@ -171,7 +205,7 @@ fn row_43_mean_of_each_factor_range() {
         let found = [
             mean(draws().map(|k| setup_factor(TRIAL, k, 10, range).to_decimal())),
             mean(draws().map(|k| run_factor(TRIAL, k, 10, range).to_decimal())),
-            mean(draws().map(|k| part_use_factor(TRIAL, k, &["7"], range).to_decimal())),
+            mean(draws().map(|k| consumption_factor(TRIAL, k, &["7"], range).to_decimal())),
         ];
         for found in found {
             assert_near(found, number(expected), "0.01");
@@ -186,7 +220,7 @@ fn factors_depend_on_operation_and_component_path() {
     assert_eq!(run(10), run(10));
     assert_ne!(run(10), run(20));
     assert_ne!(run(10), setup_factor(TRIAL, pump(1), 10, range));
-    let part = |path: &[&str]| part_use_factor(TRIAL, pump(1), path, range);
+    let part = |path: &[&str]| consumption_factor(TRIAL, pump(1), path, range);
     assert_ne!(part(&["7"]), part(&["8"]));
     assert_ne!(part(&["7"]), part(&["7", "8"]));
     assert_ne!(part(&["7", "8"]), part(&["78"]));
@@ -256,12 +290,12 @@ fn transfer_delay_depends_on_the_direction() {
 
 #[test]
 fn row_41_mean_scrap_is_the_same_for_every_lot_size() {
-    let percent = percents("0", "10");
+    let percent = factors("0", "2");
     // One unit has a standard deviation of 4.4 times its mean, so it needs more lots.
     for (size, lots) in [(1, 1_000_000), (3, 100_000), (100, 100_000)] {
         let start = Decimal::from(size);
         let found = mean((0..lots).map(|n| {
-            let scrapped = scrapped_units(TRIAL, pump(n), start, percent).unwrap();
+            let scrapped = loss(n, start, "95", percent).unwrap();
             assert!(scrapped.is_integer());
             assert!((Decimal::ZERO..=start).contains(&scrapped));
             scrapped
@@ -272,8 +306,8 @@ fn row_41_mean_scrap_is_the_same_for_every_lot_size() {
 
 #[test]
 fn whole_lots_scrap_the_whole_part_and_sometimes_one_more() {
-    let five = percents("5", "5");
-    let scrapped = |n, start: &str| scrapped_units(TRIAL, pump(n), number(start), five).unwrap();
+    let five = factors("1", "1");
+    let scrapped = |n, start: &str| loss(n, number(start), "95", five).unwrap();
     // 5 % of 110 units is 5.5 units.
     let more = (0..DRAWS).filter(|&n| {
         let units = scrapped(n, "110");
@@ -286,57 +320,67 @@ fn whole_lots_scrap_the_whole_part_and_sometimes_one_more() {
         // Trailing zeros do not make a lot fractional.
         assert_eq!(scrapped(n, "110.000000"), scrapped(n, "110"));
         assert_eq!(scrapped(n, "0"), Decimal::ZERO);
-        // Other lots have no rule for whole units. They round half up at three places.
+        // Other lots have no rule for whole units. They round half up at six places.
         assert_eq!(scrapped(n, "10.5"), number("0.525"));
-        assert_eq!(scrapped(n, "10.51"), number("0.526"));
-        // A small rest loses nothing, so the orders for lost units end.
-        assert_eq!(scrapped(n, "0.01"), number("0.001"));
-        assert_eq!(scrapped(n, "0.009999"), Decimal::ZERO);
+        assert_eq!(scrapped(n, "10.51"), number("0.5255"));
+        assert_eq!(scrapped(n, "0.01"), number("0.0005"));
+        assert_eq!(scrapped(n, "0.009999"), number("0.0005"));
     }
 }
 
 #[test]
-fn row_10_the_operations_share_the_loss_of_their_lot() {
-    let percent = percents("0", "20");
-    let mut fractions = 0;
+fn row_10_each_operation_has_its_own_loss() {
+    let range = factors("0", "2");
+    let mut different = 0;
     for n in 0..10_000 {
-        let operations = 1 + n % 5;
         for start in ["100", "3", "10.5", "0.0000006"].map(number) {
-            let until = |operation| {
-                scrap_until(TRIAL, pump(n), start, percent, operation, operations).unwrap()
-            };
-            let ends: Vec<_> = (0..=operations).map(until).collect();
-            assert_eq!(ends[0], Decimal::ZERO);
-            // The lot loses the same units as with one operation.
-            let all = scrapped_units(TRIAL, pump(n), start, percent).unwrap();
-            assert_eq!(ends.last(), Some(&all));
-            assert!(ends.is_sorted(), "{ends:?}");
-            let whole = ends.iter().all(|units| units.is_integer());
-            assert!(whole || !start.is_integer(), "{ends:?}");
-            let on_grid = ends[..ends.len() - 1]
-                .iter()
-                .all(|units| units.scale() <= 6);
-            assert!(on_grid, "{ends:?}");
-            fractions += usize::from(!whole);
+            let mut input = start;
+            for step in 0..5 {
+                let drawn = |i| {
+                    operation_loss(
+                        TRIAL,
+                        pump(n),
+                        i,
+                        range,
+                        input,
+                        number("90"),
+                        start.is_integer(),
+                    )
+                    .unwrap()
+                };
+                let amount = drawn(step);
+                assert_eq!(drawn(step), amount);
+                assert!(amount >= Decimal::ZERO && amount <= input);
+                assert!(!start.is_integer() || amount.is_integer());
+                assert!(amount.scale() <= 6 || amount == input);
+                different += usize::from(amount != drawn(step + 1));
+                input -= amount;
+            }
         }
     }
-    assert!(fractions > 1_000);
+    assert!(different > 10_000);
 }
 
 #[test]
 fn row_10_each_operation_loses_a_single_unit_equally_often() {
-    let one = percents("1", "1");
-    let mut lost = [0_u32; 3];
-    for n in 0..DRAWS {
-        let until = |k| scrap_until(TRIAL, pump(n), number("100"), one, k, 3).unwrap();
-        let of = (0..3).filter(|k| until(k + 1) > until(*k));
-        let [operation] = of.collect::<Vec<_>>()[..] else {
-            unreachable!("one unit of 100 is lost")
-        };
-        lost[usize::try_from(operation).unwrap()] += 1;
-    }
-    for count in lost {
-        assert!(count.abs_diff(DRAWS / 3) < DRAWS / 100, "{lost:?}");
+    for step in 0..3 {
+        let count = (0..DRAWS)
+            .filter(|&n| {
+                operation_loss(
+                    TRIAL,
+                    pump(n),
+                    step,
+                    factors("1", "1"),
+                    Decimal::ONE,
+                    number("66.666667"),
+                    true,
+                ) == Some(Decimal::ONE)
+            })
+            .count();
+        assert!(
+            u32::try_from(count).unwrap().abs_diff(DRAWS / 3) < DRAWS / 100,
+            "{count}"
+        );
     }
 }
 
@@ -366,7 +410,7 @@ fn whole_units_keep_the_drawn_factor_and_never_fall_with_more_units() {
     let range = factors("0.9", "1.25");
     let (half, rate) = (number("0.5"), number("3"));
     for n in 0..200 {
-        let factor = part_use_factor(TRIAL, pump(n), &["7", "8"], range);
+        let factor = consumption_factor(TRIAL, pump(n), &["7", "8"], range);
         let mut last = Decimal::ZERO;
         for started in (0..40).map(Decimal::from) {
             let need = started * half;
@@ -390,28 +434,25 @@ fn whole_units_keep_the_drawn_factor_and_never_fall_with_more_units() {
 
 #[test]
 fn a_lot_can_lose_every_unit() {
-    let all = percents("100", "100");
+    let all = factors("2", "2");
     for start in ["1", "7", "0.333333", "123456789.5"] {
         let start = number(start);
-        assert_eq!(scrapped_units(TRIAL, pump(1), start, all), Some(start));
+        assert_eq!(loss(1, start, "50", all), Some(start));
     }
 }
 
 #[test]
 fn rounding_never_scraps_more_than_the_started_units() {
-    // Half up to three places would give more than the started quantity.
-    for (start, percent) in [("0.0000006", "100"), ("1.0005", "100"), ("0.0006", "99")] {
-        let start = number(start);
-        let percent = percents(percent, percent);
-        assert_eq!(scrapped_units(TRIAL, pump(1), start, percent), Some(start));
+    for start in ["0.0000006", "1.0005", "0.0006"].map(number) {
+        assert_eq!(loss(1, start, "50", factors("2", "2")), Some(start));
     }
 }
 
 #[test]
 fn row_42_part_use_equals_an_allowance_of_the_same_size() {
-    let two = number("0.02");
+    let pct = number("80");
     let used = |n, range, need: Decimal, stock_rate: Decimal| {
-        let factor = part_use_factor(TRIAL, pump(n), &["7"], range);
+        let factor = consumption_factor(TRIAL, pump(n), &["7"], range);
         factor.quantity(need, stock_rate).unwrap()
     };
     let fixed = factors("1.02", "1.02");
@@ -419,7 +460,7 @@ fn row_42_part_use_equals_an_allowance_of_the_same_size() {
     for stock_rate in ["1", "3", "6", "12", "0.45359237"].map(number) {
         for started in (1..=5000).map(|n| Decimal::new(n * 5, 5)) {
             let planned =
-                component_requirement(started, Decimal::ONE, Decimal::ONE, stock_rate, two)
+                component_requirement(started, number("0.816"), Decimal::ONE, stock_rate, pct)
                     .unwrap();
             let found = used(1, fixed, started, stock_rate);
             assert_eq!(found, planned, "{started} / {stock_rate}");
@@ -470,10 +511,10 @@ fn factors_round_seconds_up_and_quantities_half_up() {
 
 #[test]
 fn unusable_quantities_have_no_scrap() {
-    let two = percents("2", "2");
-    assert_eq!(scrapped_units(TRIAL, pump(1), number("-1"), two), None);
+    let two = factors("1", "1");
+    assert_eq!(loss(1, number("-1"), "98", two), None);
     // The largest whole Decimal is still exact.
-    let max = scrapped_units(TRIAL, pump(1), Decimal::MAX, two).unwrap();
+    let max = loss(1, Decimal::MAX, "98", two).unwrap();
     assert!((max - Decimal::MAX / number("50")).abs() <= Decimal::ONE);
 }
 
@@ -499,7 +540,7 @@ fn settings_outside_the_limits_are_errors() {
     assert!(error.is_too_precise());
     assert!(error.to_string().contains("more than 4 decimal places"));
 
-    let percent = |high| PercentRange::new(number("0"), number(high), normal);
+    let percent = |high| Percent::new(number(high));
     assert!(percent("100.5").unwrap_err().is_out_of_bounds());
     assert!(Percent::new(number("101")).unwrap_err().is_out_of_bounds());
     assert!(MeanHours::new(number("0")).unwrap_err().is_out_of_bounds());

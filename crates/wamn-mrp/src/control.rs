@@ -66,7 +66,10 @@ pub(crate) enum RunStage {
     SnapshotCommitPending,
     SnapshotRecorded {
         today: chrono::NaiveDate,
-        capacity: Option<mrp_core::CapacityInput>,
+        routes: std::collections::BTreeMap<mrp_core::ExtKey, Vec<crate::persist::RunOperation>>,
+        components: std::collections::BTreeMap<mrp_core::ExtKey, crate::persist::RunComponent>,
+        stock_rates: std::collections::BTreeMap<mrp_core::ExtKey, rust_decimal::Decimal>,
+        capacity: Option<Box<mrp_core::CapacityInput>>,
     },
     Persisted,
 }
@@ -339,7 +342,73 @@ pub(crate) async fn record_snapshot(
     // An uncertain commit must allow neither a different snapshot nor persistence.
     *stage = RunStage::SnapshotCommitPending;
     tx.commit().await?;
+    use crate::persist::{RunComponent, RunOperation, uuid};
+    let mut routes = std::collections::BTreeMap::new();
+    let mut components = std::collections::BTreeMap::new();
+    let sources: std::collections::BTreeMap<_, _> = extracted
+        .snapshot
+        .sources
+        .iter()
+        .filter_map(|s| Some((s.bom_revision_id.as_ref()?, s)))
+        .collect();
+    let stock_rates = extracted
+        .snapshot
+        .sources
+        .iter()
+        .filter_map(|s| Some((s.item_id.clone(), s.parent_stock_rate?)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let save = crate::extract::component_settings(&extracted.snapshot);
+    for bom in &extracted.snapshot.boms {
+        let Some(source) = sources.get(&bom.id) else {
+            continue;
+        };
+        let loss = !source.operation_yields.is_empty();
+        let revision = uuid(&bom.id)?;
+        if loss {
+            let mut rows = Vec::new();
+            for (index, (id, pct)) in source
+                .operation_ids
+                .iter()
+                .zip(&source.operation_yields)
+                .enumerate()
+            {
+                rows.push(RunOperation {
+                    bom_revision_id: revision,
+                    bom_operation_id: uuid(id)?,
+                    position: i32::try_from(index + 1)
+                        .map_err(|_| error::invalid_result("operation position"))?,
+                    operation_yield_pct: *pct,
+                    input_pct: source.input_pct(index),
+                });
+            }
+            routes.insert(bom.id.clone(), rows);
+        }
+        for line in &bom.components {
+            if loss || save(bom, line) {
+                let operation = source
+                    .operation_ids
+                    .get(line.operation_index)
+                    .ok_or_else(|| error::invalid_result("missing component operation"))?;
+                components.insert(
+                    line.bom_operation_line_id.clone(),
+                    RunComponent {
+                        bom_revision_id: revision,
+                        bom_operation_line_id: uuid(&line.bom_operation_line_id)?,
+                        consuming_operation_id: uuid(operation)?,
+                        quantity_per_unit: line.quantity_per_unit,
+                        conversion_rate: line.comp_rate,
+                        component_stock_rate: stock_rates.get(&line.component_item_id).copied(),
+                        component_yield_pct: line.component_yield_pct,
+                        variable_consumption: line.variable_consumption,
+                    },
+                );
+            }
+        }
+    }
     *stage = RunStage::SnapshotRecorded {
+        routes,
+        components,
+        stock_rates,
         today: extracted.snapshot.snapshot_date,
         // Validate against the original calendars and routes even after catalog edits.
         capacity: extracted
@@ -350,7 +419,8 @@ pub(crate) async fn record_snapshot(
                 work_centers: input.work_centers.clone(),
                 routes: input.routes.clone(),
                 ..Default::default()
-            }),
+            })
+            .map(Box::new),
     };
     Ok(())
 }

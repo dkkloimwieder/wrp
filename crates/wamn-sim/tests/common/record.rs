@@ -150,6 +150,10 @@ impl Planner for Office<'_> {
         self.planner.knows_sale(sale, date)
     }
 
+    fn operation_yield(&self, source: &ExtKey, operation: usize) -> rust_decimal::Decimal {
+        self.planner.operation_yield(source, operation)
+    }
+
     fn part_use(&self, source: &ExtKey, path: &[Arc<str>]) -> Result<PartUse, SimError> {
         self.planner.part_use(source, path)
     }
@@ -251,7 +255,7 @@ impl Observer for Floor<'_> {
             step,
             at,
             units,
-            quantity: row.quantity,
+            quantity: row.order_quantity(),
             left: row.units(),
             needs: open.iter().map(|line| line.needed).collect(),
         }));

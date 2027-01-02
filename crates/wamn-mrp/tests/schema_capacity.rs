@@ -38,6 +38,8 @@ async fn limits_and_run_output_guards(pool: PgPool) -> Result<()> {
          SELECT uuidv7(),r.id,s.item_id,s.site_location_id,default_demand_pool_id(),s.id,
                 'work',s.bom_id,s.bom_revision_id,1, 1,current_date,current_date,current_date,current_date,'mrp_shortage'
          FROM item_source s CROSS JOIN mrp_run r;
+         INSERT INTO mrp_run_operation SELECT r.id,o.bom_revision_id,o.id,1,98,100 FROM mrp_run r CROSS JOIN bom_operation o;
+         INSERT INTO mrp_run_component SELECT mrp_run_id,bom_revision_id,uuidv7(),bom_operation_id,1,1,1,98,false FROM mrp_run_operation;
          INSERT INTO mrp_planned_order_load SELECT p.mrp_run_id,p.id,o.id,o.work_center_id,current_date,10
          FROM mrp_planned_order p CROSS JOIN bom_operation o;
          INSERT INTO mrp_capacity_load SELECT r.id,w.id,current_date,10,20,20 FROM mrp_run r CROSS JOIN work_center w;
@@ -45,6 +47,8 @@ async fn limits_and_run_output_guards(pool: PgPool) -> Result<()> {
          SELECT uuidv7(),mrp_run_id,item_id,site_location_id,demand_pool_id,'capacity_delay','Test' FROM mrp_planned_order;"
     ).execute(&pool).await?;
     for statement in [
+        "UPDATE mrp_run_operation SET operation_yield_pct=0",
+        "UPDATE mrp_run_component SET component_yield_pct=101",
         "UPDATE mrp_capacity_load SET load_s=21",
         "UPDATE mrp_capacity_load SET load_s=19",
         "UPDATE mrp_capacity_load SET existing_s=0,load_s=0",
@@ -57,6 +61,10 @@ async fn limits_and_run_output_guards(pool: PgPool) -> Result<()> {
         .execute(&pool)
         .await?;
     for statement in [
+        "DELETE FROM mrp_run_operation",
+        "UPDATE mrp_run_component SET component_yield_pct=100",
+        "INSERT INTO mrp_run_operation SELECT mrp_run_id,bom_revision_id,uuidv7(),2,100,98 FROM mrp_run_operation",
+        "INSERT INTO mrp_run_component SELECT mrp_run_id,bom_revision_id,uuidv7(),bom_operation_id,1,1,1,100,false FROM mrp_run_operation",
         "DELETE FROM mrp_capacity_load",
         "UPDATE mrp_planned_order_load SET load_s=9",
         "INSERT INTO mrp_capacity_load SELECT mrp_run_id,work_center_id,current_date+1,10,0,5 FROM mrp_capacity_load",

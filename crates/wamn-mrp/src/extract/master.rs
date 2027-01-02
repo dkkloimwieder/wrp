@@ -200,7 +200,7 @@ async fn sources(db: &mut PgConnection, timezone: &str) -> Result<Vec<ItemSource
                      ELSE stock.conversion_rate END AS parent_stock_rate,
                 (s.effective_at AT TIME ZONE $1::text)::date AS effective_date,
                 (s.expiration_at AT TIME ZONE $1::text)::date AS expiration_date,
-                s.lead_time_days, s.yield_pct, s.min_order_qty, s.max_order_qty, s.order_multiple,
+                s.lead_time_days, s.min_order_qty, s.max_order_qty, s.order_multiple,
                 y.whole_units
          FROM item_source s JOIN item i ON i.id = s.item_id
          JOIN unit_of_measure_type y ON y.id = i.uom_type_id
@@ -244,7 +244,8 @@ async fn sources(db: &mut PgConnection, timezone: &str) -> Result<Vec<ItemSource
                 lead_time_days: days("lead_time_days", row.try_get("lead_time_days")?)?,
                 lead_time_fixed_days: None,
                 lead_time_per_unit_days: None,
-                yield_pct: row.try_get("yield_pct")?,
+                operation_ids: Vec::new(),
+                operation_yields: Vec::new(),
                 min_order_qty: row.try_get("min_order_qty")?,
                 max_order_qty: row.try_get("max_order_qty")?,
                 order_multiple: row.try_get("order_multiple")?,
@@ -323,6 +324,7 @@ pub(super) async fn load_routes(
     snapshot: &mut PlanningSnapshot,
     combine_days: Option<u32>,
     mut editing: Option<&mut super::catalog::Faults>,
+    keep_operations: bool,
 ) -> Result<Vec<Uuid>, Error> {
     let start = snapshot.snapshot_date;
     // The caller can ask for a longer range than the routes need.
@@ -395,12 +397,96 @@ pub(super) async fn load_routes(
                 id
             });
     }
+    let settings: BTreeSet<_> = {
+        let save = component_settings(snapshot);
+        snapshot
+            .boms
+            .iter()
+            .filter(|bom| bom.components.iter().any(|line| save(bom, line)))
+            .map(|bom| bom.id.clone())
+            .collect()
+    };
+    load_yields(
+        db,
+        &mut snapshot.sources,
+        selected.values().copied().collect(),
+        &settings,
+        keep_operations,
+    )
+    .await?;
     snapshot.boms.retain(|r| selected.contains_key(&r.id));
     Ok(selected.into_values().collect())
 }
 
+// Ordinary routes need no operation IDs unless they have a loss.
+pub(crate) fn component_settings(
+    snapshot: &PlanningSnapshot,
+) -> impl Fn(&BomRevisionDef, &BomComponentLine) -> bool {
+    let kits: BTreeSet<_> = snapshot
+        .policies
+        .iter()
+        .filter(|p| p.phantom)
+        .map(|p| (&p.item_id, &p.site_location_id))
+        .collect();
+    let kit_routes: BTreeSet<_> = snapshot
+        .sources
+        .iter()
+        .filter(|s| kits.contains(&(&s.item_id, &s.site_location_id)))
+        .filter_map(|s| s.bom_revision_id.as_ref())
+        .collect();
+    move |bom, line| {
+        line.variable_consumption
+            || line.component_yield_pct != Decimal::ONE_HUNDRED
+            || kit_routes.contains(&bom.id)
+            || kits.contains(&(&line.component_item_id, &bom.site_location_id))
+    }
+}
+
+async fn load_yields(
+    db: &mut PgConnection,
+    sources: &mut [ItemSource],
+    ids: Vec<Uuid>,
+    settings: &BTreeSet<ExtKey>,
+    keep_operations: bool,
+) -> Result<(), Error> {
+    // Unrated operations also affect the units of later steps.
+    let routes = sqlx::query_as::<_, (Uuid, Vec<Decimal>, Vec<Uuid>)>(
+        "SELECT o.bom_revision_id, array_agg(o.operation_yield_pct ORDER BY o.line_number),array_agg(o.id ORDER BY o.line_number)
+         FROM bom_operation o JOIN bom_operation_status s ON s.id=o.status_id
+         WHERE s.code='active' AND o.bom_revision_id=ANY($1)
+         GROUP BY o.bom_revision_id",
+    )
+    .bind(ids)
+    .fetch_all(&mut *db)
+    .await?;
+    let routes: BTreeMap<_, _> = routes
+        .into_iter()
+        .map(|(id, steps, ids)| {
+            (
+                key(id),
+                (steps, ids.into_iter().map(key).collect::<Vec<_>>()),
+            )
+        })
+        .collect();
+    for source in sources {
+        if let Some(id) = &source.bom_revision_id
+            && let Some((steps, ids)) = routes.get(id)
+        {
+            if steps.iter().any(|p| *p < Decimal::ONE_HUNDRED) {
+                source.operation_yields.clone_from(steps);
+            } else if !keep_operations && !settings.contains(id) {
+                continue;
+            }
+            // A simulation policy can change even a route with no stored loss.
+            source.operation_ids.clone_from(ids);
+        }
+    }
+    Ok(())
+}
+
 #[derive(sqlx::FromRow)]
 pub(super) struct Operation {
+    operation_yield_pct: Decimal,
     id: Uuid,
     bom_revision_id: Uuid,
     #[sqlx(flatten)]
@@ -413,6 +499,7 @@ fn estimate(
     seconds: &BTreeMap<Uuid, Decimal>,
 ) -> Result<(Decimal, Decimal), Error> {
     let (mut fixed, mut per_unit) = (Decimal::ZERO, Decimal::ZERO);
+    let mut pct = Decimal::ONE_HUNDRED;
     for op in operations {
         let timing = op.duration.timing(seconds)?;
         // Divide by seconds per site day without rounding the daily capacity.
@@ -423,11 +510,13 @@ fn estimate(
             .and_then(|n| n.checked_div(timing.weekly_seconds))
             .and_then(|d| fixed.checked_add(d))
             .ok_or_else(overflow)?;
-        per_unit = Decimal::from(3600)
+        let weighted = Decimal::from(36) * pct;
+        per_unit = weighted
             .checked_mul(timing.workdays)
             .and_then(|n| n.checked_div(timing.rate.checked_mul(timing.weekly_seconds)?))
             .and_then(|d| per_unit.checked_add(d))
             .ok_or_else(overflow)?;
+        pct = mrp_core::qty::combined_yield(pct, op.operation_yield_pct);
     }
     Ok((fixed, per_unit))
 }
@@ -522,7 +611,7 @@ pub(super) async fn operations(
     // Return NULL for invalid numbers so sqlx never decodes nonfinite decimals.
     Ok(sqlx::query_as::<_, Operation>(
         "WITH operations AS (
-             SELECT o.id, o.bom_revision_id, o.line_number, o.number, o.work_center_id,
+             SELECT o.id, o.bom_revision_id, o.operation_yield_pct, o.line_number, o.number, o.work_center_id,
                     o.run_rate IS NOT NULL AS has_rate,
                     CASE WHEN o.run_rate > 0 AND o.run_rate < 'Infinity' THEN o.run_rate END AS rate,
                     CASE WHEN o.setup_time IS NULL THEN 0
@@ -532,7 +621,7 @@ pub(super) async fn operations(
              WHERE o.bom_revision_id = ANY($1) AND s.code = 'active'
          )
          -- Only edit checks meet a site without a calendar. Runs have already stopped.
-         SELECT o.id, o.bom_revision_id, o.number, o.work_center_id,
+         SELECT o.id, o.bom_revision_id, o.operation_yield_pct, o.number, o.work_center_id,
                 coalesce(c.workday_mask, 127::smallint) AS workday_mask, o.rate, o.setup
          FROM operations o JOIN bom_revision r ON r.id = o.bom_revision_id
          LEFT JOIN location_calendar lc ON lc.site_location_id = r.site_location_id
@@ -624,16 +713,17 @@ async fn load_components(
     let rows = sqlx::query(
         "SELECT o.bom_revision_id, l.id, l.number, l.item_id,
                 coalesce(l.quantity_per_unit, $2) AS quantity_per_unit,
-                l.scrap_allowance_rate, coalesce(u.conversion_rate, $2) AS conversion_rate
-         FROM bom_operation o
-         JOIN bom_operation_status os ON os.id = o.status_id
+                l.variable_consumption, o.step, l.component_yield_pct, coalesce(u.conversion_rate, $2) AS conversion_rate
+         FROM (SELECT op.id, op.bom_revision_id, op.line_number,
+                      row_number() OVER (PARTITION BY op.bom_revision_id ORDER BY op.line_number) - 1 AS step
+               FROM bom_operation op JOIN bom_operation_status st ON st.id = op.status_id
+               WHERE st.code = 'active' AND op.bom_revision_id = ANY($1)) o
          JOIN bom_operation_line l ON l.bom_operation_id = o.id
          JOIN bom_operation_line_status ls ON ls.id = l.status_id
          JOIN bom_operation_line_type t ON t.id = l.type_id
          JOIN item i ON i.id = l.item_id
          LEFT JOIN unit_of_measure u ON u.id = l.uom_id AND u.uom_type_id = i.uom_type_id
-         WHERE o.bom_revision_id = ANY($1) AND t.code = 'input'
-           AND os.code = 'active' AND ls.code = 'active'
+         WHERE t.code = 'input' AND ls.code = 'active'
          ORDER BY o.bom_revision_id, o.line_number, l.line_number, l.id",
     )
     .bind(revisions.keys().copied().collect::<Vec<_>>())
@@ -653,7 +743,10 @@ async fn load_components(
             comp_rate: row
                 .try_get::<Option<_>, _>("conversion_rate")?
                 .ok_or_else(error::wrong_uom)?,
-            scrap_allowance_rate: row.try_get("scrap_allowance_rate")?,
+            operation_index: usize::try_from(row.try_get::<i64, _>("step")?)
+                .map_err(|_| error::invalid_result("operation index"))?,
+            variable_consumption: row.try_get("variable_consumption")?,
+            component_yield_pct: row.try_get("component_yield_pct")?,
         });
     }
     Ok(())

@@ -84,14 +84,24 @@ pub(crate) const RECORDS: &[Record] = &[
         table: "bom_operation",
         key: &["id"],
         fixed: &[],
-        fields: &["setup_time", "run_rate", "work_center_id", "optional"],
+        fields: &[
+            "setup_time",
+            "run_rate",
+            "work_center_id",
+            "optional",
+            "operation_yield_pct",
+        ],
         insert: Insert::Never,
     },
     Record {
         table: "bom_operation_line",
         key: &["id"],
         fixed: &[],
-        fields: &["quantity_per_unit", "scrap_allowance_rate"],
+        fields: &[
+            "quantity_per_unit",
+            "component_yield_pct",
+            "variable_consumption",
+        ],
         insert: Insert::Never,
     },
     Record {

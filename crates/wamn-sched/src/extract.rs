@@ -309,14 +309,14 @@ pub(crate) async fn extract_for_run(
         receiving_days: BTreeMap::new(),
         warnings: Vec::new(),
     };
-    work_orders::load(&mut tx, clock, &routes, options.fail_fast, &mut data).await?;
+    let work = work_orders::load(&mut tx, clock, &routes, options.fail_fast, &mut data).await?;
     if let Some(run) = options.mrp_run_id {
         advisory::load(&mut tx, clock, run, &routes, options, &mut data).await?;
         transfers::load(&mut tx, clock, run, options.fail_fast, &mut data).await?;
         if !data.snapshot.transfers.is_empty() {
             data.snapshot.local_days = local_days;
         }
-        material::load(&mut tx, clock, run, options, &mut data).await?;
+        material::load(&mut tx, clock, run, options, &mut data, &work).await?;
         receiving_days(&mut tx, clock, horizon_end_at, &mut data).await?;
     } else if options.material_mode == MaterialConstraintMode::On {
         data.warnings

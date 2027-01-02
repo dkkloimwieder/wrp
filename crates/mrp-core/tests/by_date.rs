@@ -102,8 +102,9 @@ fn plans_without_capacity_and_late_orders_keep_their_digest() {
 /// Makes almost every part need and every purchase a fraction.
 fn with_fractions(mut s: PlanningSnapshot) -> PlanningSnapshot {
     for line in s.boms.iter_mut().flat_map(|bom| &mut bom.components) {
-        line.quantity_per_unit *= Decimal::new(137, 2);
-        line.scrap_allowance_rate = Decimal::new(25, 3);
+        // Keep the exact ratio of 1.37 times 1.025 for the digest.
+        line.quantity_per_unit *= Decimal::new(11234, 4);
+        line.component_yield_pct = Decimal::from(80);
     }
     s
 }
@@ -212,7 +213,7 @@ fn each_quantity_of_a_plan_with_whole_units_is_whole() {
         assert!(found.is_empty(), "seed {seed}: {found:?}");
         for order in &result.planned_orders {
             let source = s.sources.iter().find(|x| x.id == order.item_source_id);
-            let good = order.start_qty * source.unwrap().yield_pct / Decimal::ONE_HUNDRED;
+            let good = order.start_qty * source.unwrap().item_yield() / Decimal::ONE_HUNDRED;
             assert_eq!(order.quantity, good.floor(), "seed {seed}");
             assert!(order.quantity >= Decimal::ONE, "seed {seed}");
         }

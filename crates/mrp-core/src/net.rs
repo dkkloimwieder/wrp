@@ -127,7 +127,7 @@ impl<'a> Catalog<'a> {
                         &line.component_item_id,
                         line.quantity_per_unit,
                         line.comp_rate,
-                        line.scrap_allowance_rate,
+                        line.component_yield_pct,
                     )
                 });
                 (&revision.id, lines)

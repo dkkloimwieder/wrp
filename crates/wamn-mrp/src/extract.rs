@@ -10,6 +10,7 @@ mod firm_planned_orders;
 mod forecasts;
 mod horizon;
 mod master;
+pub(crate) use master::component_settings;
 mod published;
 pub use master::cost::{cost_input, cost_snapshot};
 pub use published::{PublishedOperation, PublishedWork};
@@ -349,11 +350,13 @@ pub struct OpeningHours {
 }
 
 struct WorkHours<'a> {
+    progress: &'a crate::progress::Progress,
     schedule: &'a published::Schedule,
     stored: Option<&'a mut BTreeMap<ExtKey, BTreeMap<ExtKey, mrp_core::StoredOperation>>>,
 }
 
 /// Reads a simulation start with the bookings behind the MRP dates.
+/// Keep all operations if a policy can change their yields.
 ///
 /// # Errors
 ///
@@ -362,6 +365,7 @@ pub async fn extract_with_work(
     db: &mut PgConnection,
     options: &ExtractOptions,
     sales_date: &str,
+    keep_operations: bool,
 ) -> Result<(Extracted, OpeningHours), Error> {
     let mut work = OpeningHours::default();
     let (data, _) = read_inputs(
@@ -372,6 +376,7 @@ pub async fn extract_with_work(
         Some(Consumer::Simulation {
             work: &mut work,
             sales_date,
+            keep_operations,
         }),
     )
     .await?;
@@ -411,6 +416,7 @@ pub async fn schedule_material(
 enum Consumer<'a> {
     Simulation {
         work: &'a mut OpeningHours,
+        keep_operations: bool,
         sales_date: &'a str,
     },
     Schedule {
@@ -427,9 +433,18 @@ async fn read_inputs(
     mut editing: Option<&mut catalog::Faults>,
     consumer: Option<Consumer<'_>>,
 ) -> Result<(Extracted, Option<String>), Error> {
+    let keep_operations = matches!(
+        &consumer,
+        Some(Consumer::Simulation {
+            keep_operations: true,
+            ..
+        })
+    );
     let (mut work, scheduled, saved_sales_date) = match consumer {
         None => (None, None, None),
-        Some(Consumer::Simulation { work, sales_date }) => (Some(work), None, Some(sales_date)),
+        Some(Consumer::Simulation {
+            work, sales_date, ..
+        }) => (Some(work), None, Some(sales_date)),
         Some(Consumer::Schedule {
             scheduled,
             ejected,
@@ -544,8 +559,15 @@ async fn read_inputs(
         retained_orders: Default::default(),
     };
     let catalog_only = editing.is_some();
-    let revisions =
-        master::load_routes(db, &timezone, &mut snapshot, combine_days, editing).await?;
+    let revisions = master::load_routes(
+        db,
+        &timezone,
+        &mut snapshot,
+        combine_days,
+        editing,
+        keep_operations,
+    )
+    .await?;
     let mut warnings = Vec::new();
     if catalog_only {
         return Ok((
@@ -561,11 +583,17 @@ async fn read_inputs(
     let operations = master::operations(db, revisions).await?;
     let mut replenishing = BTreeSet::new();
     let mut missing_orders = 0;
+    let progress = if options.rows.sales.is_some() {
+        crate::progress::Progress::default()
+    } else {
+        crate::progress::Progress::read(db).await?
+    };
     let schedule = published::load(
         db,
         options,
         &timezone,
         snapshot_date,
+        &progress,
         work.as_deref_mut().map(|w| &mut w.published),
     )
     .await?;
@@ -583,6 +611,7 @@ async fn read_inputs(
             centers,
             &mut warnings,
             WorkHours {
+                progress: &progress,
                 schedule: &schedule,
                 stored: work.map(|w| &mut w.stored),
             },
@@ -621,7 +650,7 @@ async fn read_inputs(
             rows.push_demand(orders::given_sale(sale, common_pool));
         }
     } else {
-        pending_inputs = work_orders::load(db, &timezone, &mut rows, scheduled).await?;
+        pending_inputs = work_orders::load(db, &timezone, &mut rows, scheduled, &progress).await?;
         releases = orders::load(
             db,
             &timezone,

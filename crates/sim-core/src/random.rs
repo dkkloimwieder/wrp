@@ -69,16 +69,24 @@ pub enum EventType {
     PurchaseDelay,
     /// Late days of a transfer.
     TransferDelay,
-    /// Change of the used quantity of a part.
-    PartUse,
-    /// Scrapped units of a lot.
-    Scrap,
+    /// Reserved stream for the seed regression tests.
+    Reserved6,
+    /// Reserved stream for the seed regression tests.
+    Reserved7,
     /// One more unit of a sales line, if a condition changes the sales.
     SalesQuantity,
     /// Generated orders and stock. The first text of the key is the name of the generator.
     Generated,
     /// Time in which nothing of a vendor arrives.
     VendorOutage,
+    /// Change in the loss at an operation.
+    OperationLoss,
+    /// Change in the extra material on a line.
+    ComponentLoss,
+    /// Change in the base quantity on a line.
+    Consumption,
+    /// Final rounding of a line quantity.
+    ConsumptionRound,
 }
 
 impl EventType {
@@ -90,11 +98,15 @@ impl EventType {
             Self::RunTime => 3,
             Self::PurchaseDelay => 4,
             Self::TransferDelay => 5,
-            Self::PartUse => 6,
-            Self::Scrap => 7,
+            Self::Reserved6 => 6,
+            Self::Reserved7 => 7,
             Self::SalesQuantity => 8,
             Self::Generated => 9,
             Self::VendorOutage => 10,
+            Self::OperationLoss => 11,
+            Self::ComponentLoss => 12,
+            Self::Consumption => 13,
+            Self::ConsumptionRound => 14,
         }
     }
 }

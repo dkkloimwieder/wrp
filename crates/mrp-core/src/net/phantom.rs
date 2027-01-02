@@ -423,7 +423,7 @@ mod tests {
         snapshot.sources[0].min_order_qty = Decimal::TEN;
         let line = &mut snapshot.boms[0].components[0];
         line.comp_rate = Decimal::new(25, 1);
-        line.scrap_allowance_rate = Decimal::new(1, 1);
+        line.component_yield_pct = Decimal::new(90_909_091, 6);
         let result = net(&snapshot)?;
         // 5 kits * 2 bolts * 2.5 / 3 * 1.1 rounds to 9.166667.
         assert_eq!(

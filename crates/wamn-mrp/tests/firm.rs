@@ -63,7 +63,7 @@ async fn assembly(pool: &PgPool) -> sqlx::Result<Assembly> {
     let motor = f.item("motor").await?;
     f.buy(motor, 1).await?;
     let bom = f.bom("pump-bom", product).await?;
-    let motor_line = f.component(bom, 1, motor, 2, 0).await?;
+    let motor_line = f.component(bom, 1, motor, 2, 100).await?;
     let source = f.make(product, bom, 3).await?;
     f.sales_line(f.sales_order("sale").await?, 1, product, 10, 0, 10)
         .await?;
@@ -297,7 +297,7 @@ async fn firming_skips_line_inserts_only_for_purchases(pool: PgPool) -> TestResu
     let motor = factory.item("motor").await?;
     factory.buy(motor, 1).await?;
     let bom = factory.bom("pump-bom", pump).await?;
-    factory.component(bom, 1, motor, 2, 0).await?;
+    factory.component(bom, 1, motor, 2, 100).await?;
     factory.make(pump, bom, 3).await?;
     let mut depot = factory.clone();
     depot.site = factory.site("depot", factory.site.subsidiary, 127).await?;
@@ -411,10 +411,10 @@ async fn phantom_freezes_only_the_original_leaves_despite_bom_edits(pool: PgPool
     .await?;
     let bom = a.f.bom("kit-bom", kit).await?;
     a.f.make(kit, bom, 1).await?;
-    a.f.component(a.bom, 2, kit, 3, 0).await?;
+    a.f.component(a.bom, 2, kit, 3, 100).await?;
     let bolt = a.f.item("bolt").await?;
     a.f.buy(bolt, 1).await?;
-    let leaf = a.f.component(bom, 1, bolt, 4, 0).await?;
+    let leaf = a.f.component(bom, 1, bolt, 4, 100).await?;
     let run_id = published(&pool).await?;
     sqlx::query("UPDATE bom_operation_line SET quantity_per_unit = 9 WHERE id = $1")
         .bind(leaf)
@@ -453,7 +453,7 @@ async fn empty_phantom_revision_adds_no_kit_line(pool: PgPool) -> TestResult {
     .await?;
     let empty = a.f.bom("empty-kit", kit).await?;
     a.f.make(kit, empty, 1).await?;
-    a.f.component(a.bom, 2, kit, 3, 0).await?;
+    a.f.component(a.bom, 2, kit, 3, 100).await?;
     // The motor also has no pegs, but its uncovered demand must survive.
     a.f.policy(
         a.motor,
@@ -831,7 +831,8 @@ async fn fractional_plan(pool: &PgPool) -> TestResult<(Uuid, Uuid)> {
     let motor = f.item("motor").await?;
     f.buy(motor, 1).await?;
     let bom = f.bom("pump-bom", pump).await?;
-    f.component(bom, 1, motor, 1, Decimal::new(175, 4)).await?;
+    f.component(bom, 1, motor, 1, Decimal::new(98_280_098, 6))
+        .await?;
     f.make(pump, bom, 3).await?;
     f.sales_line(f.sales_order("sale").await?, 1, pump, 4, 0, 10)
         .await?;

@@ -9,7 +9,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::losses::{finished, losing, rate, taken};
-use common::random_plant::{all_events, plant, whole_plant, with_capacity};
+use common::random_plant::{plant, stress, whole_plant, with_capacity};
 use common::{HOUR, Options, Plant, PlantBuilder, hour, units};
 use mrp_core::{PoolNodeKey, SupplyType};
 use rust_decimal::Decimal;
@@ -28,18 +28,26 @@ fn decimal(text: &str) -> Decimal {
 /// The use of parts is random, but it has no change.
 fn part_use_of_zero() -> Events {
     Events {
-        part_use_pct: Some(Range::normal(units(0), units(0))),
+        variable_consumption_pct: Some(Range::normal(units(0), units(0))),
         ..Events::default()
     }
 }
 
 /// Ten hours a day, two operations of ten hours, and two parts for each unit at the second one.
 fn two_operations() -> (Plant, [PoolNodeKey; 2]) {
+    gear(false)
+}
+
+fn gear(plate: bool) -> (Plant, [PoolNodeKey; 2]) {
     let mut b = PlantBuilder::new(60);
     let [a, p] = ["A", "P"].map(|name| b.item(name));
     b.station("M1", &a.site_location_id, &[(0, 10 * HOUR)], &[]);
     let steps = vec![rate(10, "M1", 10), rate(20, "M1", 10)];
-    b.make(&a, 1, steps, &[(&p, units(2), 1)]);
+    let mut parts = vec![(&p, units(2), 1)];
+    if plate {
+        parts.push((&p, units(1), 0));
+    }
+    b.make(&a, 1, steps, &parts);
     b.catalog.buy(&p, 2);
     let mut plant = b.build(Opening {
         stock: vec![(p.clone(), units(200))],
@@ -49,6 +57,7 @@ fn two_operations() -> (Plant, [PoolNodeKey; 2]) {
     for item in [&a, &p] {
         plant.make_whole(&item.item_id);
     }
+    plant.catalog.boms[0].components[0].variable_consumption = true;
     (plant, [a, p])
 }
 
@@ -95,7 +104,11 @@ fn row_11_later_operations_work_on_fewer_units_and_take_fewer_parts() {
             (units(100), units(100))
         );
         assert_eq!(
-            (job.quantity, job.reduced, job.units()),
+            (
+                job.quantity,
+                job.quantity < job.facts.promised - job.facts.built,
+                job.units()
+            ),
             (units(92), true, units(92))
         );
         assert_eq!([0, 1, 2].map(|k| job.units_at(k)), [100, 92, 92].map(units));
@@ -173,7 +186,7 @@ fn row_11_the_planned_loss_is_used_first() {
         plant.opening.stock = vec![(p.clone(), units(400))];
         let makes = plant.catalog.sources.iter_mut();
         for source in makes.filter(|row| row.item_id == a.item_id) {
-            source.yield_pct = units(95);
+            source.operation_yields = vec![units(100), units(95)];
         }
         let events = losing(&[(&a, 1, 0, lost)], &Events::default());
         let run = plant.run(&Options {
@@ -183,7 +196,13 @@ fn row_11_the_planned_loss_is_used_first() {
         });
         let (job, good) = finished(&run, &a)[0];
         assert_eq!((job.start_qty, good), (units(106), units(106 - lost)));
-        assert_eq!((job.quantity, job.reduced), (units(quantity), reduced));
+        assert_eq!(
+            (
+                job.quantity,
+                job.quantity < job.facts.promised - job.facts.built
+            ),
+            (units(quantity), reduced)
+        );
         // The parts follow the units in work and not the good units.
         assert_eq!(taken(&run, &p)[0].1, units(2 * (106 - lost)));
         assert_eq!(run.log.reduced.len(), usize::from(reduced));
@@ -192,27 +211,28 @@ fn row_11_the_planned_loss_is_used_first() {
 
 #[test]
 fn row_11_the_need_of_fewer_units_rounds_once() {
-    let part = |numerator: &str, denominator: i64, allowance: &str| PartUse {
+    let part = |numerator: &str, denominator: i64, survival: &str| PartUse {
         numerator: decimal(numerator),
         denominator: units(denominator),
-        allowance: decimal(allowance),
+        variable: false,
+        yield_factor: decimal(survival),
     };
     for (part, started, whole, need) in [
-        (part("0.5", 1, "0"), 3, true, "2"),
-        (part("0.5", 1, "0"), 2, true, "1"),
-        (part("0.1", 1, "0"), 95, true, "10"),
-        (part("0.1", 1, "0"), 91, true, "10"),
-        (part("0.1", 1, "0"), 90, true, "9"),
-        (part("0.01", 1, "0"), 101, true, "2"),
-        (part("0.01", 1, "0"), 100, true, "1"),
-        (part("2", 1, "0"), 99, true, "198"),
-        (part("2", 1, "0.02"), 92, true, "188"),
-        (part("2", 1, "0.02"), 92, false, "187.68"),
-        (part("1", 3, "0"), 1, false, "0.333333"),
-        (part("1", 1, "0"), 0, true, "0"),
+        (part("0.5", 1, "1"), 3, true, "2"),
+        (part("0.5", 1, "1"), 2, true, "1"),
+        (part("0.1", 1, "1"), 95, true, "10"),
+        (part("0.1", 1, "1"), 91, true, "10"),
+        (part("0.1", 1, "1"), 90, true, "9"),
+        (part("0.01", 1, "1"), 101, true, "2"),
+        (part("0.01", 1, "1"), 100, true, "1"),
+        (part("2", 1, "1"), 99, true, "198"),
+        (part("1.632", 1, "0.8"), 92, true, "188"),
+        (part("1.632", 1, "0.8"), 92, false, "187.68"),
+        (part("1", 3, "1"), 1, false, "0.333333"),
+        (part("1", 1, "1"), 0, true, "0"),
         // Six decimal places cannot show this need, so it is the smallest quantity.
-        (part("0.0000001", 1, "0"), 1, false, "0.000001"),
-        (part("0.0000001", 1, "0"), 1, true, "1"),
+        (part("0.0000001", 1, "1"), 1, false, "0.000001"),
+        (part("0.0000001", 1, "1"), 1, true, "1"),
     ] {
         let found = part.need(units(started), whole).unwrap();
         assert_eq!(found, decimal(need), "{part:?} for {started}");
@@ -235,7 +255,7 @@ fn row_11_the_need_of_all_units_is_the_planned_one() {
         }
         let sources = plant.catalog.sources.iter_mut();
         for source in sources.filter(|row| row.item_id.0 == "B") {
-            source.yield_pct = units(100);
+            source.operation_yields = vec![units(100)];
         }
         let run = plant.run(&options);
         let prepared = plant.prepare(&options);
@@ -321,14 +341,14 @@ fn row_13_a_job_without_units_ends_at_once() {
         let made = finished(&run, &gate);
         assert_eq!(made.len(), 1);
         assert_eq!((made[0].0.quantity, made[0].1), (units(100), units(100)));
-        assert!(!made[0].0.reduced);
+        assert!(made[0].0.quantity == made[0].0.facts.promised);
         assert!(run.shipped(0).is_some());
     }
 }
 
 #[test]
-fn row_28_only_bought_parts_have_a_random_use() {
-    // Ten units of A need ten made M and ten bought P. Both lines have an allowance.
+fn row_28_the_switch_applies_to_bought_and_made_parts() {
+    // Ten units of A need ten made M and ten bought P. Both lines lose one part in six.
     let mut b = PlantBuilder::new(60);
     let [a, m, p] = ["A", "M", "P"].map(|name| b.item(name));
     b.station("M1", &a.site_location_id, &[(0, 10 * HOUR)], &[]);
@@ -343,14 +363,21 @@ fn row_28_only_bought_parts_have_a_random_use() {
     });
     for bom in &mut plant.catalog.boms {
         for line in &mut bom.components {
-            line.scrap_allowance_rate = decimal("0.2");
+            line.component_yield_pct = decimal("83.333333");
         }
     }
     let more = Events {
-        part_use_pct: Some(Range::normal(units(50), units(50))),
+        variable_consumption_pct: Some(Range::normal(units(50), units(50))),
         ..Events::default()
     };
-    for (events, of_made, of_bought) in [(None, 12, 12), (Some(more), 10, 15)] {
+    for (events, enabled, of_made, of_bought) in [
+        (None, true, 12, 12),
+        (Some(more.clone()), false, 12, 18),
+        (Some(more), true, 18, 18),
+    ] {
+        for line in &mut plant.catalog.boms[0].components {
+            line.variable_consumption = enabled || line.component_item_id == p.item_id;
+        }
         let events =
             events.map(|events| RandomEvents::new(Trial { seed: 1, number: 1 }, &events).unwrap());
         let run = plant.run(&Options {
@@ -376,7 +403,12 @@ fn row_30_started_units_are_good_or_scrapped() {
         if seed % 3 == 0 {
             with_capacity(&mut plant);
         }
-        let events = RandomEvents::new(Trial { seed, number: 1 }, &all_events()).unwrap();
+        let mut losses = stress(&mut plant);
+        losses.random_scrap_pct = Some(Range::normal(units(50), units(500)));
+        for source in &mut plant.catalog.sources {
+            source.operation_yields.reverse();
+        }
+        let events = RandomEvents::new(Trial { seed, number: 1 }, &losses).unwrap();
         options.events = Some(&events);
         let run = plant.run(&options);
         for (_, id, job, good) in &run.log.finished {
@@ -402,4 +434,265 @@ fn row_30_started_units_are_good_or_scrapped() {
     }
     println!("{middle} units lost before the last operation, {empty} jobs without the last one");
     assert!(middle > units(100) && empty > 0);
+}
+
+#[test]
+fn s1_each_operation_loses_its_planned_units() {
+    let (mut plant, [a, p]) = two_operations();
+    plant.opening.sales = vec![sale("1", &a, 171, 6)];
+    plant.opening.stock = vec![(p, units(380))];
+    plant.catalog.sources[0].operation_yields = vec![units(95), units(90)];
+    plant.catalog.boms[0].components[0].operation_index = 1;
+    let run = plant.run(&Options {
+        days: 9,
+        ..Options::default()
+    });
+    let losses: Vec<_> = run.log.scrapped.iter().map(|row| row.2).collect();
+    assert_eq!(losses, [units(10), units(19)]);
+    assert_eq!(run.log.finished[0].3, units(171));
+}
+
+#[test]
+fn a_plan_without_loss_does_not_change_stored_yields() {
+    let (mut plant, [a, p]) = two_operations();
+    plant.opening.sales = vec![sale("1", &a, 100, 6)];
+    plant.opening.stock = vec![(p.clone(), units(400))];
+    plant.catalog.sources[0].operation_yields = vec![units(90), units(80)];
+    plant.catalog.boms[0].components[0].component_yield_pct = units(75);
+    let options = Options {
+        days: 9,
+        replan_days: 9,
+        ..Options::default()
+    };
+    let mut prepared = plant.prepare(&options);
+    let snapshot = &mut prepared.inputs.snapshot;
+    snapshot.sources[0].operation_yields = vec![units(100); 2];
+    snapshot.boms[0].components[0].component_yield_pct = units(100);
+    let run = plant.run_prepared(&prepared, &options);
+    let job = &run.log.finished[0].2;
+    assert_eq!(job.start_qty, units(100));
+    assert_eq!(job.operations[0].scrapped, units(10));
+    assert_eq!(job.operations[1].scrapped, units(18));
+    assert_eq!(run.log.finished[0].3, units(72));
+    assert_eq!(taken(&run, &p)[0].1, units(240));
+}
+
+#[test]
+fn m5_keeps_fractional_work_until_output() {
+    let (mut plant, [a, p]) = two_operations();
+    plant.opening.sales = vec![sale("1", &a, 10, 3)];
+    plant.opening.stock = vec![(p, units(12))];
+    let cover = &mut plant.catalog.boms[0].components[0];
+    cover.operation_index = 1;
+    cover.quantity_per_unit = units(1);
+    cover.component_yield_pct = units(95);
+    plant.catalog.sources[0].operation_yields = vec![units(95), units(90)];
+    let run = plant.run(&Options {
+        days: 6,
+        ..Options::default()
+    });
+    let (_, _, job, good) = &run.log.finished[0];
+    assert_eq!(job.units_at(1), decimal("11.4"));
+    assert_eq!(job.lines[0].needed, units(12));
+    let seconds = match &job.operations[1].status {
+        OperationStatus::Done(step) => Some(step.run_s),
+        _ => None,
+    };
+    assert_eq!((seconds, *good), (Some(4104), units(10)));
+}
+
+#[test]
+fn fractional_promise_survives_intermediate_work() {
+    let (mut plant, [a, _]) = two_operations();
+    for row in &mut plant.catalog.policies {
+        row.whole_units = false;
+    }
+    for row in &mut plant.catalog.sources {
+        row.whole_units = false;
+    }
+    plant.opening.sales = vec![sale("1", &a, 10, 3)];
+    plant.catalog.sources[0].operation_yields = vec![units(95), units(100)];
+    let run = plant.run(&Options {
+        days: 6,
+        ..Options::default()
+    });
+    let (_, _, job, good) = &run.log.finished[0];
+    assert_eq!(job.start_qty, decimal("10.526316"));
+    assert_eq!(job.units_at(1), decimal("10.0000002"));
+    assert_eq!(*good, decimal("10.000001"));
+}
+
+#[test]
+fn extra_parts_come_from_free_stock_or_wait_for_a_delivery() {
+    for scope in [MaterialScope::Operation, MaterialScope::Order] {
+        for late in [false, true] {
+            let (mut plant, [a, p]) = two_operations();
+            plant.opening.sales = vec![sale("1", &a, 80, 1)];
+            for source in plant
+                .catalog
+                .sources
+                .iter_mut()
+                .filter(|s| s.item_id == a.item_id)
+            {
+                source.operation_yields = vec![units(80), units(100)];
+            }
+            if late {
+                plant.opening.stock = vec![(p.clone(), units(160))];
+                plant.opening.purchases = vec![purchase("rest", &p, 38, 3)];
+            }
+            let events = losing(&[(&a, 1, 0, 1)], &Events::default());
+            let run = plant.run(&Options {
+                days: 6,
+                replan_days: 6,
+                scope,
+                events: Some(&events),
+                ..Options::default()
+            });
+            let issues = taken(&run, &p);
+            let day = if late { 3 } else { 1 };
+            let expected = if scope == MaterialScope::Order {
+                vec![(hour(0, 0), units(160)), (hour(day, 0), units(38))]
+            } else {
+                vec![(hour(day, 0), units(198))]
+            };
+            assert_eq!(issues, expected);
+            assert_eq!(finished(&run, &a)[0].1, units(99));
+        }
+    }
+}
+
+#[test]
+fn s2_to_s7_factory_draws() {
+    use sim_core::random::Distribution::{Even, Normal};
+    for (name, press, scrap, variable, low, high, mean) in [
+        ("S2", 95, Some((-40, 40)), None, 6, 14, "10"),
+        ("S3", 95, Some((0, 80)), None, 10, 18, "14"),
+        ("S4", 100, Some((-100, 200)), None, 0, 0, "0"),
+        ("S5", 100, Some((-40, 40)), None, 196, 204, "200"),
+        ("S6", 100, None, Some((10, 10)), 220, 220, "220"),
+        ("S7", 100, Some((40, 40)), Some((10, 10)), 224, 225, "224.4"),
+        ("both", 95, Some((-40, 40)), Some((-10, 10)), 0, 0, "0"),
+    ] {
+        let both = name == "both";
+        let cover = low >= 196;
+        let (mut plant, [a, p]) = gear(both);
+        plant.opening.sales = vec![sale(
+            "1",
+            &a,
+            if both {
+                171
+            } else if press == 95 || cover {
+                190
+            } else {
+                200
+            },
+            6,
+        )];
+        plant.opening.stock = vec![(p.clone(), units(400))];
+        plant.catalog.sources[0].operation_yields =
+            vec![units(press), units(if both { 90 } else { 100 })];
+        let line = &mut plant.catalog.boms[0].components[0];
+        line.operation_index = 1;
+        line.quantity_per_unit = units(1);
+        line.component_yield_pct = units(95);
+        line.variable_consumption = variable.is_some();
+        if both {
+            let plate = &mut plant.catalog.boms[0].components[1];
+            plate.operation_index = 0;
+            plate.variable_consumption = false;
+            plate.component_yield_pct = units(80);
+            plant.opening.stock = vec![(p.clone(), units(600))];
+        }
+        for distribution in [Even, Normal] {
+            let range = |(l, h)| Range {
+                low: units(l),
+                high: units(h),
+                distribution,
+            };
+            let events = Events {
+                random_scrap_pct: scrap.map(range),
+                variable_consumption_pct: variable.map(range),
+                ..Events::default()
+            };
+            let mut min = units(500);
+            let mut max = units(0);
+            let mut sum = units(0);
+            let mut losses = units(0);
+            let mut bench = units(0);
+            let mut plates = units(0);
+            let draws = if low == high && !both { 32 } else { 1024 };
+            for number in 1..=draws {
+                let draws = RandomEvents::new(Trial { seed: 6631, number }, &events).unwrap();
+                let run = plant.run(&Options {
+                    days: 9,
+                    replan_days: 9,
+                    events: Some(&draws),
+                    ..Options::default()
+                });
+                let job = &run.log.finished[0].2;
+                let loss = job.operations[0].scrapped;
+                let issues = taken(&run, &p);
+                let used = issues.last().unwrap().1;
+                assert!(loss.is_integer() && used.is_integer());
+                let second = job.operations[1].scrapped;
+                if both {
+                    let plate = issues[0].1;
+                    assert!(plate.is_integer() && (units(230)..=units(270)).contains(&plate));
+                    let input = units(200) - loss;
+                    assert!(
+                        second.is_integer()
+                            && ((input * decimal("0.06")).floor()
+                                ..=(input * decimal("0.14")).ceil())
+                                .contains(&second)
+                    );
+                    plates += plate;
+                    bench += second;
+                } else {
+                    assert_eq!(second, Decimal::ZERO);
+                }
+                let value = if both {
+                    assert!((units(6)..=units(14)).contains(&loss));
+                    let input = units(200) - loss;
+                    assert!(
+                        used >= (input
+                            * decimal("0.9")
+                            * (Decimal::ONE + decimal("0.6") / units(19)))
+                        .floor()
+                    );
+                    assert!(
+                        used <= (input
+                            * decimal("1.1")
+                            * (Decimal::ONE + decimal("1.4") / units(19)))
+                        .ceil()
+                    );
+                    losses += loss;
+                    used
+                } else if cover {
+                    used
+                } else {
+                    loss
+                };
+                if !both {
+                    assert!(
+                        (units(low)..=units(high)).contains(&value),
+                        "{name} {value}"
+                    );
+                }
+                min = min.min(value);
+                max = max.max(value);
+                sum += value;
+            }
+            let avg = sum / Decimal::from(draws);
+            let lost = losses / Decimal::from(draws);
+            eprintln!("{name} {distribution:?} {draws} {min} {max} {avg} press {lost}");
+            if both {
+                assert!((bench / Decimal::from(draws) - units(19)).abs() < decimal("0.5"));
+                assert!((plates / Decimal::from(draws) - units(250)).abs() < units(2));
+                assert!((lost - units(10)).abs() < decimal("0.3"));
+                assert!((avg - units(200)).abs() < units(2));
+            } else {
+                assert!((avg - decimal(mean)).abs() < decimal("0.3"));
+            }
+        }
+    }
 }

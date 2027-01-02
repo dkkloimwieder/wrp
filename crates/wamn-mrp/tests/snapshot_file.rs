@@ -24,7 +24,7 @@ async fn extracted_snapshot_replays_the_same_plan_and_writes_identical_bytes(
     let assembly = origin.item("pump").await?;
     origin.buy(part, 2).await?;
     let bom = origin.bom("pump-bom", assembly).await?;
-    origin.component(bom, 1, part, 2, 0).await?;
+    origin.component(bom, 1, part, 2, 100).await?;
     origin.make(assembly, bom, 2).await?;
 
     let stock = origin.stock("motors", part, 4).await?;
@@ -32,7 +32,7 @@ async fn extracted_snapshot_replays_the_same_plan_and_writes_identical_bytes(
     let line = origin.purchase_line(po, 1, part, 6, 0, 2).await?;
     origin.purchase_release(line, 1, 6, 2).await?;
     let work = origin.work_order("wo", assembly, 5, 0, 2, 4).await?;
-    let input = origin.work_order_input(work, 1, part, 10, 0, 0).await?;
+    let input = origin.work_order_input(work, 1, part, 10, 0, 100).await?;
     let header = origin.allocation("reservation").await?;
     origin
         .lock(

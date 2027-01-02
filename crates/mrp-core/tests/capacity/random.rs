@@ -676,7 +676,7 @@ fn yields_reach_every_order_and_booking() {
             .filter(|s| s.source_type == mrp_core::SourceType::Make)
             .zip([950, 333, 1000, 805].into_iter().cycle())
         {
-            source.yield_pct = Decimal::new(yield_pct, 1);
+            source.operation_yields = vec![Decimal::new(yield_pct, 1)];
         }
         let capacity = s.capacity.take();
         for mode in [None, capacity] {
@@ -700,7 +700,10 @@ fn yields_reach_every_order_and_booking() {
                 }) else {
                     continue;
                 };
-                for step in &input.routes[order.bom_revision_id.as_ref().unwrap()] {
+                for (index, step) in input.routes[order.bom_revision_id.as_ref().unwrap()]
+                    .iter()
+                    .enumerate()
+                {
                     let booked: i64 = result
                         .planned_order_loads
                         .iter()
@@ -710,7 +713,15 @@ fn yields_reach_every_order_and_booking() {
                         })
                         .map(|l| l.load_s)
                         .sum();
-                    assert_eq!(booked, step.required_s(order.start_qty).unwrap());
+                    assert_eq!(
+                        booked,
+                        step.required_s(if index == 0 {
+                            order.start_qty
+                        } else {
+                            order.start_qty * source.operation_yields[0] / Decimal::ONE_HUNDRED
+                        })
+                        .unwrap()
+                    );
                 }
             }
         }

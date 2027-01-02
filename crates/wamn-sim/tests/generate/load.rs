@@ -20,11 +20,11 @@ fn pumps() -> (Shop, PoolNodeKey, PoolNodeKey) {
     b.make(&frame, &[("B", 1_800, 20)], &[(&steel, 1)]);
     b.rows.buy(&steel, 3);
     let mut shop = b.build();
-    shop.source(&pump).yield_pct = 80.into();
+    shop.source(&pump).operation_yields = vec![80.into()];
     for bom in &mut shop.snapshot.boms {
         for line in &mut bom.components {
             if line.component_item_id == frame.item_id {
-                line.scrap_allowance_rate = dec("0.05");
+                line.component_yield_pct = dec("95.238095");
             }
         }
     }

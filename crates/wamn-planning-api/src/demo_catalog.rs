@@ -29,8 +29,8 @@ struct Parameters {
     items: Option<usize>,
     max_order_factor: Option<u32>,
     sites: Option<u32>,
-    yield_pct: Option<String>,
-    scrap_allowance_pct: Option<String>,
+    operation_yield_pct: Option<String>,
+    component_yield_pct: Option<String>,
     #[serde(default)]
     vendors: Vendors,
 }
@@ -113,8 +113,8 @@ fn vary(source: &mut Value, item: &Item, vendor: usize) -> Result<(), Error> {
 
 /// Percentages for the simulation, each absent for its default value.
 struct Losses {
-    yield_pct: Option<Decimal>,
-    scrap_allowance_rate: Option<Decimal>,
+    operation_yield_pct: Option<Decimal>,
+    component_yield_pct: Option<Decimal>,
 }
 
 #[derive(Deserialize)]
@@ -163,16 +163,26 @@ fn local_code(site: &str, code: &str) -> String {
 /// No MRP run can plan such an item. `least` is the smallest maximum order of a made item.
 fn check_yield(percent: Decimal, least: u32, factor: u32) -> Result<(), Error> {
     let started = Decimal::from(least) * Decimal::from(factor);
-    if percent * started >= Decimal::ONE_HUNDRED {
+    // The smallest lot in the demo goes through two operations.
+    let enough = |pct| mrp_core::qty::combined_yield(pct, pct) * started >= Decimal::ONE_HUNDRED;
+    if enough(percent) {
         return Ok(());
     }
-    let limit = (Decimal::ONE_HUNDRED / started)
-        .round_dp_with_strategy(6, RoundingStrategy::AwayFromZero)
-        .normalize();
+    let mut low = 1;
+    let mut high = 100_000_000;
+    while low < high {
+        let middle = (low + high) / 2;
+        if enough(Decimal::new(middle, 6)) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    let limit = Decimal::new(low, 6).normalize();
     Err(Error::new(
         StatusCode::UNPROCESSABLE_ENTITY,
         format!(
-            "yield_pct must be at least {limit} with max_order_factor {factor}. \
+            "operation_yield_pct must be at least {limit} with max_order_factor {factor}. \
              Below it, the largest order of an item has no whole good unit."
         ),
     ))
@@ -230,7 +240,10 @@ fn document(
     let mut items: Vec<Item> = read(include_str!("../demo/item.csv"))?;
     let mut lines: Vec<Line> = read(include_str!("../demo/bom.csv"))?;
     let made = items.iter().filter(|item| item.vendor.is_none());
-    if let (Some(percent), Some(least)) = (losses.yield_pct, made.map(|i| i.max_order_qty).min()) {
+    if let (Some(percent), Some(least)) = (
+        losses.operation_yield_pct,
+        made.map(|i| i.max_order_qty).min(),
+    ) {
         check_yield(percent, least, max_order_factor)?;
     }
     // The complete list decides, so a part has the same sources in each catalog.
@@ -265,12 +278,6 @@ fn document(
         .iter()
         .filter(|line| moved.contains(&line.parent))
         .map(|line| line.component.clone())
-        .collect();
-    // The planned yield covers the loss of made parts.
-    let bought: BTreeSet<String> = items
-        .iter()
-        .filter(|item| item.vendor.is_some())
-        .map(|item| item.number.clone())
         .collect();
     let home = |number: &str| {
         if moved.contains(number) {
@@ -493,9 +500,7 @@ fn document(
             source["bom"] = json!(bom);
             // A normal lot fills two shifts. The factor changes only the limit.
             source["standard_lot_qty"] = json!(item.max_order_qty.to_string());
-            if let Some(percent) = losses.yield_pct {
-                source["yield_pct"] = json!(percent.to_string());
-            }
+
             add(
                 "bom",
                 json!({"number":bom,"type":"standard","status":"active"}),
@@ -527,14 +532,15 @@ fn document(
         let op = format!("{}-OP{}", r.parent, r.operation);
         if op != previous {
             let site = home(&r.parent);
-            add(
-                "bom_operation",
-                json!({
-                    "number":op,"bom_revision":format!("{}-REV",r.parent),"line_number":r.operation,
-                    "work_center":{"site_location":site,"number":local_code(site, &r.work_center)},
-                    "type":"standard","status":"active","setup_time":r.setup_time,"run_rate":r.run_rate
-                }),
-            );
+            let mut operation = json!({
+                "number":op,"bom_revision":format!("{}-REV",r.parent),"line_number":r.operation,
+                "work_center":{"site_location":site,"number":local_code(site, &r.work_center)},
+                "type":"standard","status":"active","setup_time":r.setup_time,"run_rate":r.run_rate
+            });
+            if let Some(pct) = losses.operation_yield_pct {
+                operation["operation_yield_pct"] = json!(pct.to_string());
+            }
+            add("bom_operation", operation);
             previous = op.clone();
             line = 0;
         }
@@ -544,10 +550,8 @@ fn document(
             "type":"input","status":"active","requirement":"material",
             "item":r.component,"quantity_per_unit":r.quantity,"uom":UNIT
         });
-        if let Some(rate) = losses.scrap_allowance_rate
-            && bought.contains(&r.component)
-        {
-            input["scrap_allowance_rate"] = json!(rate.to_string());
+        if let Some(rate) = losses.component_yield_pct {
+            input["component_yield_pct"] = json!(rate.to_string());
         }
         add("bom_operation_line", input);
     }
@@ -575,24 +579,22 @@ fn losses(params: &Parameters) -> Result<Losses, Error> {
                 )
             })
     };
-    let yield_pct = read(
-        "yield_pct",
-        &params.yield_pct,
+    let operation_yield_pct = read(
+        "operation_yield_pct",
+        &params.operation_yield_pct,
         "above 0 and at most 100 with up to six decimal places.",
         |n| n > Decimal::ZERO && n <= Decimal::ONE_HUNDRED && n.normalize().scale() <= 6,
     )?;
     // The rate of a BOM line has six decimal places.
-    let allowance = read(
-        "scrap_allowance_pct",
-        &params.scrap_allowance_pct,
-        "from 0 to 100 with up to four decimal places.",
-        |n| (Decimal::ZERO..=Decimal::ONE_HUNDRED).contains(&n) && n.normalize().scale() <= 4,
+    let component_yield_pct = read(
+        "component_yield_pct",
+        &params.component_yield_pct,
+        "above 0 and at most 100 with up to six decimal places.",
+        |n| n > Decimal::ZERO && n <= Decimal::ONE_HUNDRED && n.normalize().scale() <= 6,
     )?;
     Ok(Losses {
-        yield_pct: yield_pct.filter(|n| *n != Decimal::ONE_HUNDRED),
-        scrap_allowance_rate: allowance
-            .filter(|n| !n.is_zero())
-            .map(|n| (n / Decimal::ONE_HUNDRED).normalize()),
+        operation_yield_pct: operation_yield_pct.filter(|n| *n != Decimal::ONE_HUNDRED),
+        component_yield_pct: component_yield_pct.filter(|n| *n != Decimal::ONE_HUNDRED),
     })
 }
 
@@ -600,7 +602,7 @@ pub(crate) async fn get(uri: Uri) -> Result<Json<Value>, Error> {
     let invalid = || {
         Error::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Supply each parameter once: items as a whole number from 50 to 10000, max_order_factor as a whole number from 1 to 1000, sites as 1 or 2, yield_pct and scrap_allowance_pct as decimal numbers, vendors as equal or varied.",
+            "Supply each parameter once: items as a whole number from 50 to 10000, max_order_factor as a whole number from 1 to 1000, sites as 1 or 2, operation_yield_pct and component_yield_pct as decimal numbers, vendors as equal or varied.",
         )
     };
     let Query(params) = Query::<Parameters>::try_from_uri(&uri).map_err(|_| invalid())?;

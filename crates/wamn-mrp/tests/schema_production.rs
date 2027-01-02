@@ -32,21 +32,20 @@ fn assert_rejection(
     );
 }
 
-async fn assert_scrap_rate_range(pool: &PgPool, sql: &'static str) -> Result<(), sqlx::Error> {
+async fn assert_yield_range(pool: &PgPool, sql: &'static str) -> Result<(), sqlx::Error> {
     let rate: String = sqlx::query_scalar(sql)
-        .bind("9.999999")
+        .bind("99.999999")
         .fetch_one(pool)
         .await?;
-    assert_eq!(rate, "9.999999", "{sql}");
+    assert_eq!(rate, "99.999999", "{sql}");
 
-    // PostgreSQL reports numeric overflow before evaluating named constraints.
-    let result = sqlx::query(sql).bind("10").execute(pool).await;
+    let result = sqlx::query(sql).bind("101").execute(pool).await;
     let code = result
         .as_ref()
         .err()
         .and_then(sqlx::Error::as_database_error)
         .and_then(|error| error.code());
-    assert_eq!(code.as_deref(), Some("22003"), "{sql} returned {result:?}");
+    assert_eq!(code.as_deref(), Some("23514"), "{sql} returned {result:?}");
     Ok(())
 }
 
@@ -148,12 +147,12 @@ async fn manufacturing_definition(pool: &PgPool) -> Result<(), sqlx::Error> {
          FROM (VALUES (10), (20)) AS ops(n);
 
          INSERT INTO bom_operation_line (bom_operation_id, line_number, number, type_id, status_id,
-                                         requirement_id, item_id, quantity_per_unit, scrap_allowance_rate, uom_id)
+                                         requirement_id, item_id, quantity_per_unit, component_yield_pct, uom_id)
          SELECT (SELECT id FROM bom_operation WHERE line_number = 10), n, 'M-A-1-10-' || n,
                 (SELECT id FROM bom_operation_line_type WHERE code = 'input'),
                 (SELECT id FROM bom_operation_line_status WHERE code = 'active'),
                 (SELECT id FROM operation_requirement WHERE code = 'material'),
-                (SELECT id FROM item WHERE number = 'PART' || n), 2, 0.125,
+                (SELECT id FROM item WHERE number = 'PART' || n), 2, 88.888889,
                 (SELECT id FROM unit_of_measure WHERE code = 'EA')
          FROM (VALUES (1), (2)) AS lines(n);",
     )
@@ -209,8 +208,8 @@ async fn bom_revisions_require_site_membership(pool: PgPool) -> Result<(), sqlx:
     rejects(
         &pool,
         CHECK,
-        "bom_operation_line_scrap_allowance_rate_check",
-        "UPDATE bom_operation_line SET scrap_allowance_rate = -0.000001",
+        "bom_operation_line_component_yield_pct_check",
+        "UPDATE bom_operation_line SET component_yield_pct = -0.000001",
     )
     .await;
     rejects(
@@ -237,15 +236,15 @@ async fn bom_revisions_require_site_membership(pool: PgPool) -> Result<(), sqlx:
     .execute(&pool)
     .await?;
     let zero: bool = sqlx::query_scalar(
-        "SELECT scrap_allowance_rate = 0 FROM bom_operation_line WHERE number = 'M-A-1-20-1'",
+        "SELECT component_yield_pct = 100 FROM bom_operation_line WHERE number = 'M-A-1-20-1'",
     )
     .fetch_one(&pool)
     .await?;
-    assert!(zero, "BOM scrap allowance should default to zero");
-    assert_scrap_rate_range(
+    assert!(zero, "BOM yield should default to 100");
+    assert_yield_range(
         &pool,
-        "UPDATE bom_operation_line SET scrap_allowance_rate = $1::text::numeric
-         WHERE number = 'M-A-1-10-1' RETURNING scrap_allowance_rate::text",
+        "UPDATE bom_operation_line SET component_yield_pct = $1::text::numeric
+         WHERE number = 'M-A-1-10-1' RETURNING component_yield_pct::text",
     )
     .await?;
     Ok(())
@@ -271,11 +270,11 @@ async fn work_order_keeps_its_plan_and_optional_lineage(pool: PgPool) -> Result<
                 work_center_id, '2026-12-21 00:00Z', id FROM bom_operation;
 
          INSERT INTO work_order_operation_line (work_order_operation_id, line_number, number, type_id,
-             status_id, requirement_id, item_id, expected_quantity, scrap_allowance_rate, uom_id, bom_operation_line_id)
+             status_id, requirement_id, item_id, expected_quantity, component_yield_pct, uom_id, bom_operation_line_id)
          SELECT (SELECT id FROM work_order_operation WHERE line_number = 10), line_number, 'WO-10-' || line_number,
                 (SELECT id FROM work_order_operation_line_type WHERE code = 'input'),
                 (SELECT id FROM work_order_operation_line_status WHERE code = 'open'),
-                requirement_id, item_id, 10, scrap_allowance_rate, uom_id, id
+                requirement_id, item_id, 10, component_yield_pct, uom_id, id
          FROM bom_operation_line WHERE line_number = 1;
 
          INSERT INTO work_order_operation_line (work_order_operation_id, line_number, number, type_id,
@@ -305,7 +304,7 @@ async fn work_order_keeps_its_plan_and_optional_lineage(pool: PgPool) -> Result<
     assert_eq!(inputs, [(1, true), (2, false)]);
 
     let defaults: (bool, bool) = sqlx::query_as(
-        "SELECT scrap_allowance_rate = 0, consumed_quantity = 0
+        "SELECT component_yield_pct = 100, consumed_quantity = 0
          FROM work_order_operation_line WHERE number = 'WO-10-2'",
     )
     .fetch_one(&pool)
@@ -313,12 +312,12 @@ async fn work_order_keeps_its_plan_and_optional_lineage(pool: PgPool) -> Result<
     assert_eq!(
         defaults,
         (true, true),
-        "scrap and consumption should default to zero"
+        "yield should default to 100 and consumption to zero"
     );
-    assert_scrap_rate_range(
+    assert_yield_range(
         &pool,
-        "UPDATE work_order_operation_line SET scrap_allowance_rate = $1::text::numeric
-         WHERE number = 'WO-10-2' RETURNING scrap_allowance_rate::text",
+        "UPDATE work_order_operation_line SET component_yield_pct = $1::text::numeric
+         WHERE number = 'WO-10-2' RETURNING component_yield_pct::text",
     )
     .await?;
 
@@ -378,8 +377,8 @@ async fn work_order_keeps_its_plan_and_optional_lineage(pool: PgPool) -> Result<
             "UPDATE work_order_operation_line SET quantity_per_unit = -1",
         ),
         (
-            "work_order_operation_line_scrap_allowance_rate_check",
-            "UPDATE work_order_operation_line SET scrap_allowance_rate = -0.000001",
+            "work_order_operation_line_component_yield_pct_check",
+            "UPDATE work_order_operation_line SET component_yield_pct = -0.000001",
         ),
     ] {
         rejects(&pool, CHECK, constraint, sql).await;

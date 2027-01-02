@@ -30,6 +30,10 @@ use crate::{SimError, conditions, error, item_settings};
 /// Data of the factory that every policy shares.
 #[derive(Debug, Clone)]
 pub struct FactoryData {
+    /// Component yields before policy changes.
+    pub component_yields: BTreeMap<ExtKey, Decimal>,
+    /// Operation yields by source before policy changes.
+    pub operation_yields: BTreeMap<ExtKey, Vec<Decimal>>,
     /// Dates of the run and its extra days, past the horizon of the last plan.
     pub clock: SimClock,
     /// Calendars, stations and routes in seconds of the run.
@@ -69,7 +73,7 @@ impl FactoryData {
 /// can share them.
 #[derive(Debug, Clone)]
 pub struct PlanningInputs {
-    /// Master data for every planning day. Stock, orders and demand are empty.
+    /// Master data for every planning day. Firm parts stay until open orders are loaded.
     pub snapshot: PlanningSnapshot,
     /// Sales lines and releases with their quantities on the start date.
     pub sales: Vec<DemandOccurrence>,
@@ -217,11 +221,22 @@ impl PlanningInputs {
             });
         }
 
-        let (forecasts, sales): (Vec<_>, Vec<_>) = std::mem::take(&mut snapshot.demands)
-            .into_iter()
-            // The factory gives the needs of its real orders to each plan.
-            .filter(|row| row.enables_supply.is_none())
-            .partition(|row| matches!(row.demand, DemandRef::Forecast(_)));
+        let mut forecasts = Vec::new();
+        let mut sales = Vec::new();
+        for row in std::mem::take(&mut snapshot.demands) {
+            if row.enables_supply.is_none() {
+                if matches!(row.demand, DemandRef::Forecast(_)) {
+                    forecasts.push(row);
+                } else {
+                    sales.push(row);
+                }
+            } else if matches!(row.demand, DemandRef::FirmPlannedOrderLine(_))
+                && row.bom_operation_line_id.is_some()
+            {
+                // Keep the saved quantities until the factory has its jobs.
+                snapshot.demands.push(row);
+            }
+        }
         for row in &sales {
             let line = match &row.demand {
                 DemandRef::SalesOrderLine(id) => id,

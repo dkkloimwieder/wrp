@@ -141,9 +141,9 @@ pub struct PartUse {
     pub bom_operation_line_id: ExtKey,
     /// Part consumed.
     pub component_item_id: ExtKey,
-    /// Base units for one started unit, with the scrap allowance of every line on the path.
+    /// Base units for one started unit, with the component loss of every line on the path.
     pub quantity: Decimal,
-    /// Base units for one started unit without any scrap allowance.
+    /// Base units for one started unit without component loss.
     pub net_quantity: Decimal,
     /// Standard cost of one base unit of the part at the producing site.
     pub cost: Cost,
@@ -152,6 +152,8 @@ pub struct PartUse {
 /// Time and rates of one operation that a make source pays for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationCost {
+    /// Share of starts reaching this operation.
+    pub input_rate: Decimal,
     /// BOM operation key.
     pub bom_operation_id: ExtKey,
     /// Work center of the operation.

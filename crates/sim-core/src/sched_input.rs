@@ -183,8 +183,9 @@ impl SchedInput<'_, '_> {
             let durable_key = id.work_key();
             let route = job_route(self.shop.route(&job.bom_revision_id)?, job);
             let mut operations = operations(&route[first..], job.units());
-            for (step, own) in operations.iter_mut().zip(&job.operations[first..]) {
-                step.remaining_qty = own.open_units(job.units());
+            for (index, step) in operations.iter_mut().enumerate() {
+                let i = first + index;
+                step.remaining_qty = job.step(i).open;
             }
             let (node, date) = (&job.node, job.receipt_date);
             let shop = self.shop;
@@ -269,7 +270,13 @@ impl SchedInput<'_, '_> {
             let (Some(revision), Some(due_at)) = (&lot.bom_revision_id, lot.due_at) else {
                 return Err(error::invalid_plan(format!("{durable_key} has no route")));
             };
-            let operations = operations(self.shop.route(revision)?, lot.start_qty);
+            let mut operations = operations(self.shop.route(revision)?, lot.start_qty);
+            if operations.len() > 1 {
+                let source = self.input.source(&lot.item_source_id)?;
+                for (i, step) in operations.iter_mut().enumerate().skip(1) {
+                    step.remaining_qty *= source.input_pct(i) / Decimal::ONE_HUNDRED;
+                }
+            }
             let (node, date) = (&lot.node, lot.receipt_date);
             let shop = self.shop;
             let order = shop.order_text(&durable_key, "planned order", node, lot.quantity, date);

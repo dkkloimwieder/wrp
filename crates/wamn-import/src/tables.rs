@@ -145,6 +145,7 @@ pub const ORDERS: &[&str] = &[
     "transfer_order",
     "transfer_order_line",
     "mrp_firm_planned_order",
+    "mrp_firm_operation",
     "mrp_firm_planned_order_line",
     "mrp_firm_planned_order_load",
     "work_order",

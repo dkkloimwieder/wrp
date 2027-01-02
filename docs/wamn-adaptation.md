@@ -16,9 +16,9 @@ The default is `operation`. The value `order` requires `material_mode = 'on'`.
 Keep `sched_transfer`, its triggers and `sched_exception_message.sched_transfer_id` from [migration 0010](../migrations/0010_sched_transfer.sql).
 Keep the six tables of the explanation, their triggers and the new columns of `sched_run` from [migration 0019](../migrations/0019_sched_explanation.sql).
 Keep `sched_run.saved_stopped` and its check from [migration 0022](../migrations/0022_saved_stopped.sql).
-Keep the columns and checks from [migration 0011](../migrations/0011_planned_yield.sql). See [planned yield](#planned-yield).
+Keep the start quantities from migration 0011 and apply migration 0047.
 Keep the column and the function from [migration 0020](../migrations/0020_whole_units.sql). See [whole units](#whole-units).
-Keep the columns, the checks and the function from [migration 0021](../migrations/0021_scrap.sql). See [scrap](#scrap).
+Keep the scrap columns and checks from migration 0021.
 
 The Planning API in `wamn-planning-api` is a stand-in.
 In WAMN, generated operations replace the read calls and the import.
@@ -77,11 +77,15 @@ MRP estimates lead time for each lot from its quantity. With no active operation
 
 ### Planned yield
 
-The base catalog has no planned yield. Add these columns to the WAMN mapping.
+Migration 0047 refuses a nonzero stored allowance, a source yield below 100, an order with status `firmed` or an existing simulation run. Converted and cancelled orders can stay. It converts no old values. Both new yields default to 100 and must be above zero through 100 with up to six decimal places. Copy the operation yield to each work order operation and the component yield and switch to each work order line.
+
+Migration 0047 stores each active route in `mrp_run_operation` and its lines in `mrp_run_component` once per revision and run. A firm order keeps `mrp_firm_operation` and its own `mrp_firm_planned_order_line` rows. Keep the operation order, both yields, the switch and the exact line ratio through conversion. Use these copies even after a BOM edit.
 
 | Column | Type | Meaning |
 | --- | --- | --- |
-| `item_source.yield_pct` | `numeric NOT NULL DEFAULT 100` | Good units per 100 units started. Above 0 and at most 100, with up to six decimal places. Only a make source can differ from 100. |
+| `bom_operation.operation_yield_pct` | numeric | Good units per 100 entering this step |
+| `bom_operation_line.component_yield_pct` | numeric | Usable units per 100 parts |
+| `bom_operation_line.variable_consumption` | boolean | Allow the simulation to vary use. Default false |
 | `work_order.start_qty` | `numeric(18, 6) NOT NULL` | Units started in the unit of the order. `quantity` holds the good units. |
 | `mrp_planned_order.start_qty`, `mrp_firm_planned_order.start_qty` | `numeric(18, 6) NOT NULL` | Units started in base units. Equal to `quantity` for purchases and transfers. |
 
@@ -123,10 +127,10 @@ With `true`, each stored quantity of an item of this type is a whole number in t
 - A loss must be exact with six decimal places in the unit of the work order. Used parts must be exact in the units of the input line, the stock and each partly used reservation. One piece of a carton of 12 is refused, and three pieces are accepted.
 - If the rest of a reservation in pallets or cartons is not exact, the reservation keeps only whole ones. The next reservations keep the rest.
   After the loss of one unit, a single pallet of 96 pieces is free, because nothing changes the unit of a reservation.
-- The SQL function `open_part_need` gives the open need of a job line. MRP, the postings and the scheduler use it.
-  Its last argument has the units that earlier operations lost. Give this sum as a plain column from a `LATERAL` part with `OFFSET 0`. Otherwise PostgreSQL calls the function for each line, which takes many times as long.
-- Conversion stores the need of one started unit in `work_order_operation_line.quantity_per_unit`. Without this ratio, the need after a loss comes from the rounded need of the conversion.
-  It can then be one part too high for each line, but never too low. This concerns orders converted before migration 0021, ratios such as 1 / 3 and parts below a phantom.
+MRP, posting and scheduling use `mrp_core::open_job`. A finished operation uses its actual loss. For an open operation take the larger of the planned and posted losses, up to the posted loss plus the units still unprocessed. Each next operation uses the balance for work and parts.
+MRP counts at most the ordered units and at most the forecast good units, less receipts. Round whole output down. Extra good units become free stock at receipt.
+Only real losses can cut claims and orders above the job. Their limit is the smaller of the order and the starts left after real losses, less receipts. A lower forecast affects the next plan only.
+Conversion stores an exact ratio. Use it when it explains the expected quantity. A manual change takes precedence.
 - The import refuses a work order whose `scrapped_quantity` is not the sum of its operations.
 - A build or a loss locks its rows `FOR NO KEY UPDATE`. So it does not wait for a run that stores its plan. A receipt still locks its purchase line and the releases `FOR UPDATE`.
 
@@ -333,7 +337,7 @@ The planner cannot recover rows that the caller omits.
   interval, including backups. Supply each transfer origin and each make source's
   BOM revision and components. The graph combines their links even when the sources
   never share a day. The planner skips the revision check for nonphantom nodes with method `none`.
-- Yield. Copy `item_source.yield_pct` to `ItemSource.yield_pct`. Serde reads a missing value as 100 and omits 100 on write.
+* Yield. Copy operation percentages in route order to `ItemSource.operation_yields`. An empty list gives 100 percent.
   For an existing order with a yield loss, set `SupplyOccurrence.start_qty` to the units started for the whole order in base units.
   All other supply quantities are good units.
 - Priority. Copy `item_source.priority` to `ItemSource.priority` as a `u32`.
@@ -481,7 +485,7 @@ Conservation means assignments cannot exceed supply or demand. The planner retur
 if an internal check fails. Use `PlanError::is_internal_invariant()` to identify these failures.
 
 Preserve intermediate precision. Round each final component requirement half-up once to six decimal places. For an item with whole units, round it up once to a whole number.
-For work orders, apply the scrap allowance once in the line unit. Subtract actual consumption before conversion to base units.
+For work orders divide the line need by its component yield fraction. Subtract consumption before conversion to base units.
 If the initial positive requirement rounds to zero in base units, reject it. A simulation goes on with 0.000001 instead, because scrap can leave very small orders.
 If the gross input rounds to a positive quantity and the balance rounds to zero, the job has no remaining demand for that input.
 Material issues can precede production. Never rebuild existing work order inputs from the BOM or infer consumption from remaining output.
@@ -512,7 +516,7 @@ During an authoritative run, `set-timezone` fails because it requests the same a
 Simulations can run concurrently. After publication, conversion uses the current timezone to map frozen dates to local midnight.
 
 Preserve the frozen manufacturing revision and input quantities. Require active site approval and enforce work center site membership.
-If a frozen input lacks a matching source line, assign it to the first active operation. Keep its frozen line number.
+Keep the saved operation even if the BOM line is gone. If no operation was saved or it is no longer active on the route, use the first active operation and report the fallback. Keep its frozen line number.
 The firm planned order line retains the original BOM reference. The work order input has no BOM
 reference in this case.
 When conversion creates the order, report each fallback with its frozen line ID, line number and

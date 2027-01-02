@@ -74,11 +74,11 @@ fn chain() -> Chain {
     b.rows.buy(&far_wire, 5);
     let mut shop = b.build();
     shop.policy(&kit).phantom = true;
-    shop.source(&pump).yield_pct = 50.into();
+    shop.source(&pump).operation_yields = vec![50.into()];
     for bom in &mut shop.snapshot.boms {
         for line in &mut bom.components {
             if line.component_item_id == wire.item_id {
-                line.scrap_allowance_rate = dec("0.1");
+                line.component_yield_pct = dec("90.909091");
             }
         }
     }

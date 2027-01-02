@@ -48,15 +48,15 @@ async fn tied_inputs_follow_work_order_ids_then_planned_lots(pool: PgPool) -> Te
     let kit = f.item("kit").await?;
     let part = f.item("part").await?;
     let bom = f.bom("kit-bom", kit).await?;
-    f.component(bom, 1, part, 1, 0).await?;
+    f.component(bom, 1, part, 1, 100).await?;
     f.make(kit, bom, 1).await?;
     f.buy(part, 0).await?;
     let first = f.work_order("Z", kit, 1, 0, 2, 3).await?;
     let second = f.work_order("A", kit, 1, 0, 2, 3).await?;
     assert!(first.id < second.id);
     // Insert inputs in reverse order as well.
-    f.work_order_input(second, 1, part, 1, 0, 0).await?;
-    f.work_order_input(first, 1, part, 1, 0, 0).await?;
+    f.work_order_input(second, 1, part, 1, 0, 100).await?;
+    f.work_order_input(first, 1, part, 1, 0, 100).await?;
     f.sales_line(f.sales_order("sale").await?, 1, kit, 3, 0, 3)
         .await?;
 
@@ -111,7 +111,7 @@ async fn either_built_output_or_consumed_input_counts_as_progress(pool: PgPool) 
     f.uom = f.case;
     let built = f.work_order("built", assembly, 2, 1, -1, 1).await?;
     let issued = f.work_order("issued", assembly, 2, 0, -1, 1).await?;
-    f.work_order_input(issued, 1, motor, 1, 1, 0).await?;
+    f.work_order_input(issued, 1, motor, 1, 1, 100).await?;
     let snapshot = extract(&pool, &options()).await?.snapshot;
     for (job, received) in [(issued, 0), (built, 12)] {
         let output = snapshot
@@ -162,9 +162,9 @@ async fn partial_job_uses_site_workdays_and_input_line_pool(pool: PgPool) -> Tes
         .bind(at(1))
         .execute(&pool)
         .await?;
-    let manual = f.work_order_input(job, 1, motor, 20, 6, 0).await?;
-    f.work_order_input(job, 2, motor, 3, 4, 0).await?;
-    f.work_order_input(job, 3, motor, 5, 5, 0).await?;
+    let manual = f.work_order_input(job, 1, motor, 20, 6, 100).await?;
+    f.work_order_input(job, 2, motor, 3, 4, 100).await?;
+    f.work_order_input(job, 3, motor, 5, 5, 100).await?;
 
     let s = extract(&pool, &options()).await?.snapshot;
     // From Monday Day 0 only Tue, Thu and Fri count. Wednesday is closed.
@@ -224,7 +224,7 @@ async fn saturday_start_projects_tuesday_without_a_component_delay(pool: PgPool)
         .execute(&pool)
         .await?;
     let job = f.work_order("WO", assembly, 1, 0, 5, 8).await?;
-    f.work_order_input(job, 1, motor, 2, 0, 0).await?;
+    f.work_order_input(job, 1, motor, 2, 0, 100).await?;
     f.stock("motors", motor, 2).await?;
 
     let mut s = extract(&pool, &options()).await?.snapshot;
@@ -267,7 +267,7 @@ async fn loaded_make_route_does_not_replace_edited_job_inputs(pool: PgPool) -> T
     let motor = f.item("motor").await?;
     f.buy(motor, 2).await?;
     let bom = f.bom("current", assembly).await?;
-    let original = f.component(bom, 1, motor, 99, 0).await?;
+    let original = f.component(bom, 1, motor, 99, 100).await?;
     f.make(assembly, bom, 3).await?;
     let job = f.work_order("WO", assembly, 1, 0, 2, 5).await?;
     sqlx::query("UPDATE work_order SET bom_id = $2, bom_revision_id = $3 WHERE id = $1")
@@ -276,7 +276,7 @@ async fn loaded_make_route_does_not_replace_edited_job_inputs(pool: PgPool) -> T
         .bind(bom.revision)
         .execute(&pool)
         .await?;
-    let line = f.work_order_input(job, 1, motor, 2, 0, 0).await?;
+    let line = f.work_order_input(job, 1, motor, 2, 0, 100).await?;
     sqlx::query("UPDATE work_order_operation_line SET bom_operation_line_id = $2 WHERE id = $1")
         .bind(line)
         .bind(original)
@@ -305,7 +305,7 @@ async fn incompatible_input_unit_identifies_the_work_order_and_line(pool: PgPool
     let (mut f, assembly, motor) = setup(&pool).await?;
     let job = f.work_order("WO", assembly, 1, 0, 2, 6).await?;
     (f.uom, _) = f.units("length").await?;
-    f.work_order_input(job, 7, motor, 2, 0, 0).await?;
+    f.work_order_input(job, 7, motor, 2, 0, 100).await?;
 
     let Err(error) = extract(&pool, &options()).await else {
         return Err("extraction accepted an incompatible work order input unit".into());
@@ -340,7 +340,7 @@ async fn future_only_output_lock_does_not_pull_in_unreserved_inputs(pool: PgPool
     .await?;
     // Neither the sale nor the unreserved input needs evaluation by Day 11.
     (f.uom, _) = f.units("length").await?;
-    f.work_order_input(job, 1, motor, 1, 0, 0).await?;
+    f.work_order_input(job, 1, motor, 1, 0, 100).await?;
     let mut opts = options();
     opts.display_horizon_days = 1;
     let s = extract(&pool, &opts).await?.snapshot;
@@ -363,7 +363,7 @@ async fn reserved_future_input_with_wrong_unit_stops_extraction(pool: PgPool) ->
     let job = f.work_order("WO", assembly, 1, 0, 20, 21).await?;
     let mut length = f.clone();
     (length.uom, _) = f.units("length").await?;
-    let input = length.work_order_input(job, 7, motor, 5, 0, 0).await?;
+    let input = length.work_order_input(job, 7, motor, 5, 0, 100).await?;
     f.lock(
         f.allocation("reserved").await?,
         1,
@@ -418,7 +418,9 @@ async fn incompatible_output_unit_identifies_the_work_order(pool: PgPool) -> Tes
 async fn frozen_input_uses_its_own_units_and_scrap_once(pool: PgPool) -> TestResult {
     let (f, assembly, motor) = setup(&pool).await?;
     let bom = f.bom("template", assembly).await?;
-    let original = f.component(bom, 1, motor, 99, Decimal::new(5, 1)).await?;
+    let original = f
+        .component(bom, 1, motor, 99, Decimal::new(66_666_667, 6))
+        .await?;
     let job = f.work_order("WO", assembly, 5, 1, 2, 6).await?;
     sqlx::query("UPDATE work_order SET bom_id = $2, bom_revision_id = $3 WHERE id = $1")
         .bind(job.id)
@@ -429,7 +431,7 @@ async fn frozen_input_uses_its_own_units_and_scrap_once(pool: PgPool) -> TestRes
     let mut cases = f.clone();
     cases.uom = f.case;
     let line = cases
-        .work_order_input(job, 1, motor, 3, 1, Decimal::new(1, 1))
+        .work_order_input(job, 1, motor, 3, 1, Decimal::new(90_909_091, 6))
         .await?;
     sqlx::query("UPDATE work_order_operation_line SET bom_operation_line_id = $2 WHERE id = $1")
         .bind(line)
@@ -451,7 +453,7 @@ async fn frozen_input_uses_its_own_units_and_scrap_once(pool: PgPool) -> TestRes
 async fn scrap_remains_until_physical_issues_reach_the_gross_quantity(pool: PgPool) -> TestResult {
     let (f, assembly, motor) = setup(&pool).await?;
     let job = f.work_order("WO", assembly, 10, 5, 2, 6).await?;
-    let rate = Decimal::new(1, 1);
+    let rate = Decimal::new(90_909_091, 6);
     let open = f.work_order_input(job, 1, motor, 100, 105, rate).await?;
     f.work_order_input(job, 2, motor, 100, 110, rate).await?;
     f.work_order_input(job, 3, motor, 100, 111, rate).await?;
@@ -471,7 +473,7 @@ async fn fractional_scrap_survives_until_final_base_unit_rounding(pool: PgPool) 
     let job = f.work_order("WO", assembly, 1, 0, 2, 6).await?;
     f.uom = f.case;
     let net = Decimal::new(3, 6);
-    f.work_order_input(job, 1, motor, net, net, Decimal::new(1, 1))
+    f.work_order_input(job, 1, motor, net, net, Decimal::new(90_909_091, 6))
         .await?;
     let s = extract(&pool, &options()).await?.snapshot;
     // 0.0000003 cases of twelve leave 0.0000036 base units before rounding.
@@ -492,7 +494,7 @@ async fn set_whole_units(pool: &PgPool, whole: bool) -> sqlx::Result<()> {
 async fn the_open_need_of_a_whole_item_rounds_up_once(pool: PgPool) -> TestResult {
     let (f, assembly, motor) = setup(&pool).await?;
     let job = f.work_order("WO", assembly, 4, 0, 2, 6).await?;
-    let rate = Decimal::new(2, 2);
+    let rate = Decimal::new(98_039_216, 6);
     // Each line needs 4.08 units. The last job took more.
     for (line, consumed) in [(1, 0), (2, 2), (3, 4), (4, 5)] {
         f.work_order_input(job, line, motor, 4, consumed, rate)
@@ -525,7 +527,7 @@ async fn a_reservation_can_cover_the_whole_open_need(pool: PgPool) -> TestResult
     let (f, assembly, motor) = setup(&pool).await?;
     let job = f.work_order("WO", assembly, 4, 0, 0, 4).await?;
     let input = f
-        .work_order_input(job, 1, motor, 4, 0, Decimal::new(2, 2))
+        .work_order_input(job, 1, motor, 4, 0, Decimal::new(98_039_216, 6))
         .await?;
     let reserved = f.stock("reserved", motor, 4).await?;
     let free = f.stock("free", motor, 1).await?;
@@ -773,7 +775,7 @@ async fn work_order_duration_requires_active_shifts_with_working_time(pool: PgPo
 async fn missing_dates_use_local_job_start_then_day_zero(pool: PgPool) -> TestResult {
     let (f, assembly, motor) = setup(&pool).await?;
     let job = f.work_order("WO", assembly, 4, 0, 3, 7).await?;
-    f.work_order_input(job, 1, motor, 8, 0, 0).await?;
+    f.work_order_input(job, 1, motor, 8, 0, 100).await?;
     sqlx::query("UPDATE work_order_operation SET planned_start_at = NULL WHERE id = $1")
         .bind(job.operation)
         .execute(&pool)
@@ -824,7 +826,7 @@ async fn plannable_operation_and_input_statuses_can_have_other_codes(pool: PgPoo
     f.operation_status = "in_progress";
     let job = f.work_order("WO", assembly, 2, 0, 0, 2).await?;
     f.order_status = "in_progress";
-    let line = f.work_order_input(job, 1, motor, 2, 0, 0).await?;
+    let line = f.work_order_input(job, 1, motor, 2, 0, 100).await?;
     let s = extract(&pool, &options()).await?.snapshot;
     assert_eq!(s.demands.len(), 1);
     assert_eq!(
@@ -864,7 +866,7 @@ async fn only_open_jobs_operations_and_input_lines_count(pool: PgPool) -> TestRe
         let mut inactive = f.clone();
         inactive.order_status = status;
         let job = inactive.work_order(status, assembly, 5, 0, 1, 3).await?;
-        f.work_order_input(job, 1, motor, 10, 0, 0).await?;
+        f.work_order_input(job, 1, motor, 10, 0, 100).await?;
     }
     assert!(
         extract(&pool, &options())
@@ -877,12 +879,14 @@ async fn only_open_jobs_operations_and_input_lines_count(pool: PgPool) -> TestRe
     let mut bypassed = f.clone();
     bypassed.operation_status = "bypassed";
     let skip = bypassed.work_order("skip", assembly, 5, 0, 1, 3).await?;
-    f.work_order_input(skip, 1, motor, 10, 0, 0).await?;
+    f.work_order_input(skip, 1, motor, 10, 0, 100).await?;
     let job = f.work_order("open", assembly, 5, 0, 1, 3).await?;
     let mut cancelled = f.clone();
     cancelled.order_status = "cancelled";
-    cancelled.work_order_input(job, 1, motor, 10, 0, 0).await?;
-    let output = f.work_order_input(job, 2, motor, 8, 0, 0).await?;
+    cancelled
+        .work_order_input(job, 1, motor, 10, 0, 100)
+        .await?;
+    let output = f.work_order_input(job, 2, motor, 8, 0, 100).await?;
     sqlx::query(
         "UPDATE work_order_operation_line SET requirement_id = NULL,
                  type_id = (SELECT id FROM work_order_operation_line_type WHERE code = 'output')
@@ -905,7 +909,7 @@ async fn zero_output_is_retained_only_for_an_open_input(pool: PgPool) -> TestRes
     let complete = f.work_order("built", assembly, 10, 10, 0, 2).await?;
     let empty = extract(&pool, &options()).await?.snapshot;
     assert!(empty.supplies.is_empty());
-    f.work_order_input(complete, 1, motor, 20, 19, 0).await?;
+    f.work_order_input(complete, 1, motor, 20, 19, 100).await?;
     let s = extract(&pool, &options()).await?.snapshot;
     assert_eq!(s.supplies.len(), 1);
     assert_eq!(s.supplies[0].id, key(complete.id));
@@ -925,7 +929,7 @@ async fn row_09_posted_build_leaves_seven_assemblies_and_fourteen_motors(
 ) -> TestResult {
     let (f, assembly, motor) = setup(&pool).await?;
     let job = f.work_order("WO", assembly, 10, 0, 0, 4).await?;
-    let input = f.work_order_input(job, 1, motor, 20, 0, 0).await?;
+    let input = f.work_order_input(job, 1, motor, 20, 0, 100).await?;
     let inventory_id = f.stock("motors", motor, 20).await?;
     post_build(
         &pool,
@@ -1014,8 +1018,8 @@ async fn horizon_limits_inputs_but_retains_later_receipts(pool: PgPool) -> TestR
     // Day 5 plus the longest route (10 days) ends on Day 15.
     let at_end = cases.work_order("at-end", assembly, 3, 1, 15, 19).await?;
     let later = f.work_order("after", assembly, 4, 0, 16, 20).await?;
-    let on_time = f.work_order_input(at_end, 1, motor, 7, 0, 0).await?;
-    f.work_order_input(later, 1, motor, 8, 0, 0).await?;
+    let on_time = f.work_order_input(at_end, 1, motor, 7, 0, 100).await?;
+    f.work_order_input(later, 1, motor, 8, 0, 100).await?;
     let s = extract(&pool, &opts).await?.snapshot;
     assert_eq!(s.calc_horizon_date, day(15));
     assert_eq!(s.demands.len(), 1);
@@ -1037,8 +1041,8 @@ async fn reordered_jobs_and_lines_give_the_same_snapshot(pool: PgPool) -> TestRe
     let (f, assembly, motor) = setup(&pool).await?;
     for (label, count) in [("first", 3), ("second", 5)] {
         let job = f.work_order(label, assembly, count, 1, 0, 2).await?;
-        f.work_order_input(job, 2, motor, 9, 1, 0).await?;
-        f.work_order_input(job, 1, motor, 4, 2, 0).await?;
+        f.work_order_input(job, 2, motor, 9, 1, 100).await?;
+        f.work_order_input(job, 1, motor, 4, 2, 100).await?;
     }
     let before = extract(&pool, &options()).await?.snapshot;
     assert_eq!(before.supplies.len(), 2);
@@ -1056,9 +1060,9 @@ async fn reordered_jobs_and_lines_give_the_same_snapshot(pool: PgPool) -> TestRe
          INSERT INTO work_order_operation SELECT * FROM operations ORDER BY id DESC;
          INSERT INTO work_order_operation_line
              (id, work_order_operation_id, line_number, number, type_id, status_id, requirement_id,
-              item_id, demand_pool_id, expected_quantity, consumed_quantity, scrap_allowance_rate, uom_id)
+              item_id, demand_pool_id, expected_quantity, consumed_quantity, component_yield_pct, uom_id)
          SELECT id, work_order_operation_id, line_number, number, type_id, status_id, requirement_id,
-                item_id, demand_pool_id, expected_quantity, consumed_quantity, scrap_allowance_rate, uom_id
+                item_id, demand_pool_id, expected_quantity, consumed_quantity, component_yield_pct, uom_id
          FROM lines ORDER BY id DESC",
     ).execute(&pool).await?;
     assert_eq!(before, extract(&pool, &options()).await?.snapshot);
@@ -1080,11 +1084,11 @@ async fn input_rounds_half_up_once_and_rejects_a_vanishing_requirement(pool: PgP
     // 0.000001 quarter units with 100% allowance give exactly half a
     // millionth of a base unit. Rounding before scrap would lose the line.
     let line = fractional
-        .work_order_input(job, 1, motor, Decimal::new(1, 6), 0, 1)
+        .work_order_input(job, 1, motor, Decimal::new(1, 6), 0, 50)
         .await?;
     let s = extract(&pool, &options()).await?.snapshot;
     assert_eq!(s.demands[0].quantity, Decimal::new(1, 6));
-    sqlx::query("UPDATE work_order_operation_line SET scrap_allowance_rate = 0 WHERE id = $1")
+    sqlx::query("UPDATE work_order_operation_line SET component_yield_pct = 100 WHERE id = $1")
         .bind(line)
         .execute(&pool)
         .await?;
@@ -1096,7 +1100,7 @@ async fn input_rounds_half_up_once_and_rejects_a_vanishing_requirement(pool: PgP
     // An issue cannot hide a gross requirement that was already too small.
     sqlx::query(
         "UPDATE work_order_operation_line
-         SET scrap_allowance_rate = 0.10, consumed_quantity = 0.000001 WHERE id = $1",
+         SET component_yield_pct = 90.909091, consumed_quantity = 0.000001 WHERE id = $1",
     )
     .bind(line)
     .execute(&pool)
@@ -1141,7 +1145,7 @@ async fn cancelled_input_lock_cannot_hide_a_vanishing_future_requirement(
     .fetch_one(&pool)
     .await?;
     let qty = Decimal::new(1, 6);
-    let input = f.work_order_input(job, 1, motor, qty, 0, 0).await?;
+    let input = f.work_order_input(job, 1, motor, qty, 0, 100).await?;
     let mut opts = options();
     opts.display_horizon_days = 1;
     assert!(

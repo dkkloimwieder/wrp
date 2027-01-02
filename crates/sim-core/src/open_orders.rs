@@ -10,7 +10,7 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use mrp_core::{
     ExtKey, ItemSource, NodeKey, OrderType, PlanningSnapshot, PoolNodeKey, SourceType,
-    SupplyOccurrence, SupplyType, qty, sources_for,
+    SupplyOccurrence, SupplyType, sources_for,
 };
 use rust_decimal::Decimal;
 use sched_core::SchedTime;
@@ -26,6 +26,14 @@ use crate::world::{
 /// What the planning data does not say about an open work order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkProgress {
+    /// Original postings at trial start.
+    pub facts: Option<mrp_core::open_job::Facts>,
+    /// Frozen operation yields of a firm order.
+    pub frozen: Vec<Decimal>,
+    /// IDs of the saved steps in order.
+    pub frozen_ids: Vec<ExtKey>,
+    /// Saved material lines of a firm order.
+    pub firm_lines: Vec<FirmLine>,
     /// Whether the scheduler sees work or material consumption before the trial.
     pub started: bool,
     /// Valid booked days by BOM operation for work without a slot.
@@ -63,12 +71,18 @@ pub struct PublishedSlot {
 /// One operation of an open work order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationProgress {
+    /// Yield of the open operation, or 100 after completion.
+    pub operation_yield_pct: Decimal,
+    /// Posted loss of an open operation, in base units.
+    pub posted_loss: Decimal,
     /// Number of the line in the order.
     pub line_number: i32,
     /// Operation of the BOM, if known.
     pub bom_operation_id: Option<ExtKey>,
-    /// Base units that the operation still works on. Zero means that it is over.
-    pub open_qty: Decimal,
+    /// Completed units reported by executions.
+    pub completed: Decimal,
+    /// The operation has ended.
+    pub finished: bool,
     /// Whether it is over without work, because somebody bypassed or canceled it.
     pub skipped: bool,
     /// What the order has in another way than the BOM, for example its run rate.
@@ -78,6 +92,12 @@ pub struct OperationProgress {
 /// One part of an open work order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartProgress {
+    /// Stored switch for changes to the quantity.
+    pub variable: bool,
+    /// Stored quantities of a converted part.
+    pub stored: Option<mrp_core::open_job::Part>,
+    /// Component yield copied at conversion.
+    pub component_yield_pct: Decimal,
     /// Number of the item.
     pub item: String,
     /// Item, site and pool of the part.
@@ -123,6 +143,23 @@ struct Leaf<'a> {
     lines: Vec<&'a ExtKey>,
 }
 
+/// A component as it was saved at firming.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirmLine {
+    /// Stable line identity.
+    pub id: ExtKey,
+    /// Operation that consumes the component.
+    pub operation: Option<ExtKey>,
+    /// Source of the material.
+    pub node: PoolNodeKey,
+    /// Saved material date.
+    pub date: NaiveDate,
+    /// Rounded need including losses.
+    pub quantity: Decimal,
+    /// Exact factors to use after a change in the units reaching this step.
+    pub factors: Option<crate::engine::PartUse>,
+}
+
 struct Loader<'a> {
     snapshot: &'a PlanningSnapshot,
     factory: &'a FactoryData,
@@ -149,6 +186,7 @@ impl PlanningInputs {
         progress: &BTreeMap<ExtKey, WorkProgress>,
     ) -> Result<NotLoaded, SimError> {
         let orders = std::mem::take(&mut self.open_orders);
+        self.snapshot.demands.clear();
         if orders.is_empty() {
             return Ok(NotLoaded::default());
         }
@@ -294,9 +332,8 @@ impl<'a> Loader<'a> {
             }))
     }
 
-    // A firm planned order has no progress. It gets the operations and the parts of the BOM.
     // Returns nothing for an order without a unit to make.
-    fn job(&self, row: &SupplyOccurrence, order: Option<&WorkProgress>) -> Loaded<Option<Job>> {
+    fn job(&self, row: &'a SupplyOccurrence, order: Option<&WorkProgress>) -> Loaded<Option<Job>> {
         let firm = WorkProgress::default();
         let order = order.unwrap_or(&firm);
         let Some(receipt_date) = row.fixed_receipt_date else {
@@ -326,42 +363,85 @@ impl<'a> Loader<'a> {
         }
         let route = self.shop.route(revision)?;
         let mut leaves = Vec::new();
-        if let Err(reason) = self.leaves(revision, None, &mut Vec::new(), &mut leaves) {
+        let frozen = row.supply_type == SupplyType::FirmPlannedOrder;
+        if !frozen && let Err(reason) = self.leaves(revision, None, &mut Vec::new(), &mut leaves) {
             return Ok(Err(reason));
         }
         let whole = |item: &ExtKey| self.factory.whole_items.contains(item);
 
         // The good units that are left, and the units in work for them.
-        let mut good = row.remaining_qty;
-        let mut total = good + row.received_qty;
+        let mut total = row.remaining_qty + row.received_qty;
         let mut started = row.start_qty.unwrap_or(total);
         if let Some(lost) = order.from_bom {
             // The order started the units of a new order of MRP. A loss above the expected one
             // makes the order smaller, as in the factory.
-            started = source.starts_for(total)?.units() - lost;
-            total = total.min(started);
-            good = total - row.received_qty;
-            if good <= Decimal::ZERO {
+            started = source.starts_for(total)?.units();
+            total = total.min(started - lost);
+            if total <= row.received_qty {
                 return Ok(Ok(None));
             }
         }
-        let exact = if started == total {
-            good
-        } else {
-            qty::ceil_ratio(good, started, total)?
+        let is_firm = order.operations.is_empty();
+        if !order.frozen_ids.is_empty()
+            && order
+                .frozen_ids
+                .iter()
+                .map(|id| &id.0)
+                .ne(route.iter().map(|op| &op.op_id.0))
+        {
+            return Ok(Err("its BOM route changed after planning".into()));
+        }
+        let pct = |i: usize| {
+            order
+                .operations
+                .get(i)
+                .map(|o| o.operation_yield_pct)
+                .or_else(|| order.frozen.get(i).copied())
+                .or_else(|| {
+                    if frozen {
+                        None
+                    } else {
+                        source.operation_yields.get(i).copied()
+                    }
+                })
+                .unwrap_or(Decimal::ONE_HUNDRED)
         };
+        let facts = order
+            .facts
+            .clone()
+            .unwrap_or_else(|| mrp_core::open_job::Facts {
+                started: if is_firm { started } else { order.start_qty },
+                promised: total,
+                built: row.received_qty,
+                rate: Decimal::ONE,
+                whole: whole(&node.item_id),
+                steps: (0..route.len())
+                    .map(|i| {
+                        let op = order.operations.get(i);
+                        mrp_core::open_job::Posting {
+                            yield_pct: pct(i),
+                            completed: op.map_or(Decimal::ZERO, |o| o.completed),
+                            // Without a route history the known loss precedes all further work.
+                            scrap: op
+                                .map(|o| o.posted_loss)
+                                .or(order.from_bom.filter(|_| i == 0))
+                                .unwrap_or_default(),
+                            finished: op.is_some_and(|o| o.finished || o.skipped),
+                            target: None,
+                        }
+                    })
+                    .collect(),
+            });
+        let work = facts.forecast()?;
+        let good = work.good;
+        let exact = work.steps.first().map_or(started, |s| s.units);
         let units = if whole(&node.item_id) {
             exact.ceil()
         } else {
             exact
         };
-        let is_firm = order.operations.is_empty();
-        let done = |index: usize| {
-            let row = order.operations.get(index);
-            row.map_or(Decimal::ZERO, |row| {
-                (units - row.open_qty).max(Decimal::ZERO)
-            })
-        };
+        let input = |index: usize| work.steps[index].units;
+        let done = |index: usize| work.steps[index].done;
         if !is_firm {
             let mut last = None;
             for (index, step) in order.operations.iter().enumerate() {
@@ -384,8 +464,12 @@ impl<'a> Loader<'a> {
                     )));
                 }
                 if last
-                    .replace(done(index))
-                    .is_some_and(|last| done(index) > last)
+                    .replace(if step.finished {
+                        order.start_qty
+                    } else {
+                        step.completed
+                    })
+                    .is_some_and(|last| step.completed > last)
                 {
                     return Ok(Err(format!(
                         "its operation {number} is ahead of the one before it"
@@ -395,19 +479,52 @@ impl<'a> Loader<'a> {
             if order.operations.len() != route.len() {
                 return Ok(Err("it does not have all operations of the BOM".into()));
             }
-            if order.operations.iter().all(|row| row.open_qty.is_zero()) {
+            if work.steps.iter().all(|row| row.open.is_zero()) {
                 return Ok(Err(
                     "no operation is open. Post the units or close the order".into(),
                 ));
             }
         }
         // Earlier operations are over. The next one takes what they did not take.
-        let first = (0..order.operations.len()).find(|index| done(*index) < units);
+        let first = work.steps.iter().position(|s| !s.open.is_zero());
         let first = first.unwrap_or(0);
         let release_date = row
             .start_date
             .unwrap_or_else(|| self.factory.clock.start_date());
-        let mut lines = Vec::with_capacity(leaves.len());
+        let mut lines = Vec::with_capacity(leaves.len() + order.firm_lines.len());
+        for line in &order.firm_lines {
+            let position = match &line.operation {
+                Some(id) => match route.iter().position(|op| op.op_id.0 == id.0) {
+                    Some(i) => i,
+                    None => return Ok(Err("its BOM route changed after planning".into())),
+                },
+                None => 0,
+            };
+            let Some(at_step) = work.steps.get(position) else {
+                return Ok(Err("it has no operation for its part".into()));
+            };
+            let factors = line.factors.unwrap_or(crate::engine::PartUse {
+                numerator: line.quantity,
+                denominator: at_step.material_input,
+                variable: false,
+                yield_factor: Decimal::ONE,
+            });
+            lines.push(JobLine {
+                node: Arc::new(line.node.clone()),
+                operation: position,
+                path: vec![Arc::from(line.id.0.as_str())],
+                need_date: line.date,
+                factors: Some(factors),
+                stored: None,
+                planned: line.quantity,
+                needed: line.quantity,
+                issued: Decimal::ZERO,
+                before: Decimal::ZERO,
+                units: Decimal::ZERO,
+                taken: false,
+                value: Decimal::ZERO,
+            });
+        }
         let mut parts: Vec<_> = order.parts.iter().map(Some).collect();
         for leaf in &leaves {
             let place = parts.iter().position(|part| {
@@ -428,12 +545,45 @@ impl<'a> Loader<'a> {
                 return Ok(Err(format!("it does not have the part {name} of the BOM")));
             }
             let path: Vec<Arc<str>> = leaf.lines.iter().map(|id| self.line_key(id)).collect();
-            let part_use = self.shop.part_use(&source.id, &path)?;
-            let planned = part_use.need(units, whole(leaf.item))?;
+            let position = part.map_or(leaf.operation, |line| line.operation);
+            let at_operation = input(position);
+            let stored = part.and_then(|p| p.stored);
+            let start = order.start_qty;
+            let part_use = if let Some(stored) = stored {
+                let (numerator, denominator) = stored.factors(start);
+                crate::engine::PartUse {
+                    numerator,
+                    denominator,
+                    variable: part.is_some_and(|p| p.variable),
+                    yield_factor: stored.pct / Decimal::ONE_HUNDRED,
+                }
+            } else {
+                let mut factors = self.shop.part_use(&source.id, &path)?;
+                if path.len() == 1
+                    && let Some(line) = part
+                {
+                    factors.variable = line.variable;
+                    factors.yield_factor = line.component_yield_pct / Decimal::ONE_HUNDRED;
+                }
+                factors
+            };
+            let planned = if let Some(stored) = stored {
+                stored.gross(start, at_operation)
+            } else {
+                part_use.need(at_operation, whole(leaf.item))?
+            };
             let needed = part.map_or(planned, |part| part.open_qty);
             let mut before = Decimal::ZERO;
             if let Some(part) = part {
-                let total = part_use.need(order.start_qty, whole(leaf.item))?;
+                let at_step = work
+                    .steps
+                    .get(position)
+                    .map_or(order.start_qty, |s| s.material_input);
+                let total = if let Some(stored) = part.stored {
+                    stored.gross(order.start_qty, at_step)
+                } else {
+                    part_use.need(at_step, whole(leaf.item))?
+                };
                 let own = if whole(leaf.item) {
                     part.total_qty.ceil()
                 } else {
@@ -441,7 +591,7 @@ impl<'a> Loader<'a> {
                 };
                 // The quantity of a line can have fewer decimal places than the BOM.
                 let limit = (total / Decimal::ONE_THOUSAND).max(Decimal::new(2, 6));
-                if !needed.is_zero() && (own - total).abs() > limit {
+                if part.stored.is_none() && !needed.is_zero() && (own - total).abs() > limit {
                     return Ok(Err(format!(
                         "its part {name} has another need than in the BOM"
                     )));
@@ -455,12 +605,17 @@ impl<'a> Loader<'a> {
                 ..node.clone()
             };
             lines.push(JobLine {
+                stored: part
+                    .and_then(|p| p.stored)
+                    .map(|p| (position, order.start_qty, p)),
+                factors: Some(part_use),
                 node: Arc::new(part.map_or(own, |part| part.node.clone())),
                 operation: part
                     .map_or(leaf.operation, |part| part.operation)
                     .max(first),
                 path,
                 need_date: part.map_or(release_date, |part| part.need_date),
+                issued: Decimal::ZERO,
                 planned: planned.max(needed),
                 needed,
                 before,
@@ -484,13 +639,11 @@ impl<'a> Loader<'a> {
             let done_qty = done(index);
             // The rest of a unit that is rounded up is no work of the past.
             let mut before = step.clone();
-            before.remaining_qty = order
-                .operations
-                .get(index)
-                .filter(|row| !row.skipped)
-                .map_or(Decimal::ZERO, |row| {
-                    (exact - row.open_qty).max(Decimal::ZERO)
-                });
+            before.remaining_qty = if order.operations.get(index).is_some_and(|o| o.skipped) {
+                Decimal::ZERO
+            } else {
+                done_qty
+            };
             let status = if index < first {
                 OperationStatus::Done(OperationRun {
                     station: None,
@@ -506,6 +659,7 @@ impl<'a> Loader<'a> {
             };
             let slot = order.scheduled.get(&step.line_number);
             operations.push(JobOperation {
+                work: work.steps.get(index).copied(),
                 scrapped: Decimal::ZERO,
                 published_start: slot.map(|s| s.start_date),
                 scheduled_start_at: slot.map(|s| s.start),
@@ -516,7 +670,7 @@ impl<'a> Loader<'a> {
                 } else {
                     let run_s = sched_core::run_s(&row.durable_key, &before, Decimal::ONE)?;
                     // An operation in progress makes its setup again.
-                    let is_over = done_qty >= units;
+                    let is_over = done_qty >= input(index);
                     (if is_over { step.base_setup_s } else { 0 }, run_s)
                 },
                 done_qty,
@@ -532,7 +686,8 @@ impl<'a> Loader<'a> {
             start_qty: units,
             planned_start_qty: units,
             quantity: good,
-            reduced: false,
+            facts,
+            loss_counted: false,
             release_date,
             receipt_date,
             wanted_date: row.wanted_date,

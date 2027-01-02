@@ -1,7 +1,7 @@
 //! Values of goods and jobs, with the numbers of a calculation by hand.
 //!
 //! Rates are 30 for labor and 50 for overhead. P costs 4.00.
-//! A needs 2 P with an allowance of 2 %, setup 0.5 h, 20 units an hour,
+//! A needs 1.632 P at 80 % component yield, setup 0.5 h, 20 units an hour,
 //! standard lot 10, yield 95 %. B needs 1 A and 3 P. Its first source has
 //! setup 1 h, 10 units an hour, standard lot 5 and yield 90 %. The second one
 //! makes 8 units an hour with yield 80 %. At the second site, A is bought
@@ -51,13 +51,13 @@ fn example_for(warm_up_days: u32, days: u32) -> Example {
     let [a, b] = ["A", "B"].map(|name| c.plan.item(name));
     let make_a = c.made(
         &a,
-        &[(&p, "2", "0.02")],
+        &[(&p, "1.632", "80")],
         &[("W", "0.5", "20")],
         "10",
         "95",
         1,
     );
-    let parts = [(&a, "1", "0"), (&p, "3", "0")];
+    let parts = [(&a, "1", "100"), (&p, "3", "100")];
     let first_b = c.made(&b, &parts, &[("W", "1", "10")], "5", "90", 1);
     let second_b = c.made(&b, &parts, &[("W", "1", "8")], "5", "80", 2);
     let calendar = c.plan.calendar(127);
@@ -380,7 +380,14 @@ fn the_last_units_take_the_whole_value() {
     let part = c.bought("P", "0");
     let a = c.plan.item("A");
     // One unit takes a third of an hour, so three units are worth 1.
-    c.made(&a, &[(&part, "1", "0")], &[("W", "0", "3")], "1", "100", 1);
+    c.made(
+        &a,
+        &[(&part, "1", "100")],
+        &[("W", "0", "3")],
+        "1",
+        "100",
+        1,
+    );
     let (basis, _) = c.basis(0, 10);
     let sales = ["1", "2", "3"].map(|name| sale(name, &a, 1, 0));
     let mut factory = Factory::new(&basis, &[(&a, "3")], Vec::new(), sales.into(), &[]);
@@ -438,7 +445,7 @@ fn a_purchase_from_another_source_has_only_a_source_difference() {
     c.center("W", "30", "50", Vec::new());
     let p = c.bought("P", "4");
     let a = c.plan.item("A");
-    c.made(&a, &[(&p, "2", "0")], &[("W", "0", "20")], "1", "100", 1);
+    c.made(&a, &[(&p, "2", "100")], &[("W", "0", "20")], "1", "100", 1);
     let buy = c.plan.buy(&a, 1);
     c.price(&a, "15");
     c.change(&buy, |s| s.priority = 2);
@@ -496,7 +503,14 @@ fn missing_costs_stop_the_run_before_it_starts() {
     c.center("W", "30", "50", Vec::new());
     let part = c.bought("P", "4");
     let a = c.plan.item("A");
-    c.made(&a, &[(&part, "2", "0")], &[("W", "0", "20")], "1", "100", 1);
+    c.made(
+        &a,
+        &[(&part, "2", "100")],
+        &[("W", "0", "20")],
+        "1",
+        "100",
+        1,
+    );
     let (basis, _) = c.basis(0, 10);
     let mut world = World::new(Opening {
         stock: vec![(p, Decimal::ONE)],
@@ -534,7 +548,7 @@ fn results_before_the_end_of_the_warm_up_do_not_count() {
     c.center("W", "30", "50", Vec::new());
     let p = c.bought("P", "4");
     let a = c.plan.item("A");
-    let source = c.made(&a, &[(&p, "1", "0")], &[("W", "0", "1")], "1", "100", 1);
+    let source = c.made(&a, &[(&p, "1", "100")], &[("W", "0", "1")], "1", "100", 1);
     let (basis, clock) = c.basis(1, 1);
     let mut factory = Factory::new(&basis, &[(&p, "10")], Vec::new(), Vec::new(), &["W"]);
     let run = |factory: &mut Factory<'_>, hours: u64| {

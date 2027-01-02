@@ -229,9 +229,9 @@ async fn splits(f: &Fixture) -> sqlx::Result<Uuid> {
 async fn firm_splits(pool: &PgPool, count: i32) -> sqlx::Result<()> {
     sqlx::query("INSERT INTO mrp_firm_planned_order
         (id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
-         item_source_id, order_type, bom_id, bom_revision_id, quantity, start_qty, release_date, receipt_date, available_date)
+         item_source_id, order_type, bom_id, bom_revision_id, quantity, start_qty, release_date, receipt_date, available_date, origin_split_index)
         SELECT uuidv7(), mrp_run_id, id, item_id, site_location_id, demand_pool_id, item_source_id,
-               order_type, bom_id, bom_revision_id, quantity, quantity, release_date, receipt_date, available_date
+               order_type, bom_id, bom_revision_id, quantity, quantity, release_date, receipt_date, available_date, split_index
         FROM mrp_planned_order ORDER BY id LIMIT $1")
         .bind(count).execute(pool).await?;
     Ok(())
@@ -260,14 +260,22 @@ async fn split_keys_follow_split_index_after_swapping_ids(pool: PgPool) -> TestR
         if firm {
             firm_splits(&pool, 2).await?;
         }
-        for _ in 0..2 {
+        let mut saved = None;
+        for pass in 0..if firm { 3 } else { 2 } {
             let ids: Vec<Uuid> = sqlx::query_scalar(
                 "SELECT coalesce(f.id, p.id) FROM mrp_planned_order p
                  LEFT JOIN mrp_firm_planned_order f ON f.origin_planned_order_id = p.id
-                 ORDER BY p.split_index",
+                 ORDER BY coalesce(f.origin_split_index,p.split_index)",
             )
             .fetch_all(&pool)
             .await?;
+            if firm {
+                match pass {
+                    0 => saved = Some(ids.clone()),
+                    1 => assert_eq!(saved.as_ref(), Some(&ids)),
+                    _ => assert_ne!(saved.as_ref(), Some(&ids)),
+                }
+            }
             let data = extract(&pool, &options).await?;
             assert_eq!(data.snapshot.orders.len(), 2);
             for order in data.snapshot.orders {
@@ -282,9 +290,12 @@ async fn split_keys_follow_split_index_after_swapping_ids(pool: PgPool) -> TestR
                     format!("{source}:test-part/test-site/COMMON/2026-01-05/2026-01-06/2{suffix}")
                 );
             }
-            sqlx::query("UPDATE mrp_planned_order SET split_index = 3 - split_index")
-                .execute(&pool)
-                .await?;
+            let swap = if firm && pass == 1 {
+                "UPDATE mrp_firm_planned_order SET origin_split_index = 3 - origin_split_index"
+            } else {
+                "UPDATE mrp_planned_order SET split_index = 3 - split_index"
+            };
+            sqlx::query(swap).execute(&pool).await?;
         }
     }
     Ok(())
@@ -318,7 +329,7 @@ async fn swap_orders(pool: PgPool, split: bool) -> TestResult {
         .await?;
     for name in ["A", "B"] {
         let assembly = f.work_order(name, product, 1, 0, 1, 2).await?;
-        f.work_order_input(assembly, 1, part, 1, 0, 0).await?;
+        f.work_order_input(assembly, 1, part, 1, 0, 100).await?;
     }
     // Build the two unit supplies with their own pegs, then publish either
     // two independent first lots or the two halves of one shortage.

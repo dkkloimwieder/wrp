@@ -242,7 +242,16 @@ pub fn plant(seed: u64, features: Features<'_>) -> PlanningSnapshot {
     }
     for source in &mut s.sources {
         if has('y') && source.lead_time_fixed_days.is_some() && g.take(2) == 0 {
-            source.yield_pct = [80, 90, 95][usize::try_from(g.take(3)).unwrap()].into();
+            // The old fixture loses units only after all the work.
+            let count = source
+                .bom_revision_id
+                .as_ref()
+                .and_then(|id| c.routes.get(id))
+                .map_or(1, Vec::len);
+            source.operation_yields = vec![Decimal::ONE_HUNDRED; count.saturating_sub(1)];
+            source
+                .operation_yields
+                .push([80, 90, 95][usize::try_from(g.take(3)).unwrap()].into());
         }
     }
     for policy in &mut s.policies {

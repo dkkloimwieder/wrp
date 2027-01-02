@@ -112,7 +112,7 @@ fn refill_total(gap: Decimal, p: &ItemPlanningPolicy, source: &ItemSource) -> De
     let low = up(source.min_order_qty).max(step);
     let high = source.max_order_qty.map(|q| (q / step).floor() * step);
     let good = |starts: Decimal| {
-        let units = starts * source.yield_pct / Decimal::from(100) / unit;
+        let units = starts * source.item_yield() / Decimal::from(100) / unit;
         if p.whole_units {
             units.floor() * unit
         } else {
@@ -123,7 +123,7 @@ fn refill_total(gap: Decimal, p: &ItemPlanningPolicy, source: &ItemSource) -> De
     let target = if fixed {
         p.fixed_order_qty.unwrap()
     } else {
-        gap * Decimal::from(100) / source.yield_pct
+        gap * Decimal::from(100) / source.item_yield()
     };
     let starts = up(target);
     let lots = high.map_or(Decimal::ONE, |cap| (starts / cap).ceil());
@@ -136,7 +136,7 @@ fn refill_total(gap: Decimal, p: &ItemPlanningPolicy, source: &ItemSource) -> De
                 break;
             }
             let needed = gap - supplied + good(low);
-            let qty = up(needed * Decimal::from(100) / source.yield_pct);
+            let qty = up(needed * Decimal::from(100) / source.item_yield());
             supplied += good(high.map_or(qty, |cap| qty.min(cap))) - good(low);
         }
         supplied
@@ -309,7 +309,7 @@ fn balances(seed: u64, s: &PlanningSnapshot, result: &PlanningResult, counts: &m
                         source.min_order_qty,
                         source.max_order_qty,
                         source.order_multiple,
-                        source.yield_pct
+                        source.item_yield()
                     );
                 }
             }
