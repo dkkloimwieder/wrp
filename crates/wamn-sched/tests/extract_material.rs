@@ -1225,14 +1225,16 @@ async fn firm_planned_order_line_follows_its_bom_operation_into_the_work_order(
     let component: Uuid = sqlx::query_scalar(
         "INSERT INTO mrp_firm_planned_order_line
              (id, firm_planned_order_id, line_number, line_type, item_id,
-             site_location_id, demand_pool_id, bom_operation_line_id, quantity, need_date)
-         VALUES (uuidv7(), $1, 1, 'component', $2, $3, $4, $5, 1, '2026-01-05') RETURNING id",
+             site_location_id, demand_pool_id, bom_operation_line_id, consuming_operation_id,
+             quantity, need_date)
+         VALUES (uuidv7(), $1, 1, 'component', $2, $3, $4, $5, $6, 1, '2026-01-05') RETURNING id",
     )
     .bind(firm_planned_order)
     .bind(raw)
     .bind(job.f.site.id)
     .bind(job.f.demand_pool)
     .bind(line)
+    .bind(operation)
     .fetch_one(&pool)
     .await?;
     job.run = sqlx::query_scalar(

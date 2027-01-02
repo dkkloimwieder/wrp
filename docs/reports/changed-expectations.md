@@ -218,6 +218,11 @@ missing and the other is outside the route. The CLI test
 `conversion_reports_dates_and_fallbacks_only_on_creation` now clear the saved
 operation to exercise a real fallback. Both still check operation 10 and a silent retry.
 
+In `firm_planned_order_line_follows_its_bom_operation_into_the_work_order`, the
+fixture now saves operation 20 as firming does when the matching BOM line still exists.
+The one unit of raw material stays at operation 20 after conversion, so the first
+operation needs no material and the schedule gives no warning.
+
 In `a_run_continues_the_open_orders`, the 5 pumps need 4 bolts each.
 All 20 bolts move from step index 0 to index 1 with the kit.
 Closing the first operation used to mark the bolts taken with 6 units already used.
