@@ -338,7 +338,7 @@ async fn an_order_with_its_own_values_has_a_name_and_a_reason(pool: PgPool) -> T
         return Err("not one job".into());
     };
     assert!(job.operations.iter().all(|row| row.before_s == (0, 0)));
-    assert_eq!(job.operations[1].open_units(job.units()), Decimal::ZERO);
+    assert_eq!(job.step(1).open, Decimal::ZERO);
     start_run(&pool, short().into())
         .await?
         .complete(|_| {})
@@ -496,10 +496,7 @@ async fn compare_jobs(pool: &PgPool, whole: bool) -> TestResult {
             ),
             (left, input, waiting)
         );
-        assert_eq!(
-            job.operations[0].open_units(job.expected_units(0)),
-            observed.steps[0].open
-        );
+        assert_eq!(job.step(0).open, observed.steps[0].open);
         let sql:(Decimal,Decimal,Decimal,Decimal)=sqlx::query_as(
         "WITH results AS (SELECT w.start_qty-lost.before AS input,w.built_quantity,
         open_part_need(l.expected_quantity,l.quantity_per_unit,l.component_yield_pct,0,1,$2,w.start_qty,lost.before,l.ratio_numerator,l.ratio_denominator) AS need,
@@ -521,12 +518,7 @@ async fn compare_jobs(pool: &PgPool, whole: bool) -> TestResult {
             .find(|l| l.node.item_id.0 == f.bolt.to_string())
             .ok_or("missing bolts")?;
         assert_eq!(
-            (
-                job.start_qty,
-                job.expected_units(1),
-                job.quantity,
-                bolts.needed
-            ),
+            (job.start_qty, job.step(1).units, job.quantity, bolts.needed),
             (work, waiting, left, need),
             "{id}"
         );

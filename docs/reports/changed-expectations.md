@@ -245,3 +245,13 @@ M1 through M6 and S1 retain their approved numbers. The generated schedule compa
 The fourth job in the incompatible order fixture now lacks its motor line. The old fixture changed the total to one and removed the exact ratio. That is a valid manual total even without a ratio. The test still requires five named refusals. Separate cases cover manual totals including zero.
 
 A completed press with no actual loss can deliver 100 against 90 promised. The bench previously recorded ten as scrap. It now records zero, and the ten extra join free stock. Receipt rounding alone never produces scrap.
+
+## Simulation after a posted operation loss
+
+In `sim-core/tests/open_orders.rs`, `complete_press` checks both states.
+With the press open, 90% times 66.666667% rounds to 60.000000% of 100.
+The third operation takes 60 × 360 = 21,600 seconds.
+With the press closed and 10 lost, the next operation starts with 90 actual units.
+90 × 0.66666667 = 60.0000003. At 360 seconds per unit the duration is
+21,600.000108 seconds, which rounds up to 21,601. The former expectation of
+21,600 for the posted loss kept the press in the planned product.

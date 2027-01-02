@@ -238,10 +238,12 @@ pub struct Job {
     pub planned_start_qty: Decimal,
     /// Good units that the job is expected to make.
     ///
-    /// Only a lost unit makes this number smaller. The planned loss is used first.
+    /// The latest forecast is capped at the unreceived order quantity.
     pub quantity: Decimal,
-    /// Whether the good units fell at least once.
-    pub reduced: bool,
+    /// Actual postings including work before the trial.
+    pub facts: mrp_core::open_job::Facts,
+    /// Count an order only once in the loss statistics.
+    pub(crate) loss_counted: bool,
     /// Planned release date, which never changes.
     pub release_date: NaiveDate,
     /// Planned receipt date, which never changes.
@@ -274,59 +276,29 @@ impl Job {
         mrp_core::qty::in_work(self.start_qty, self.scrapped())
     }
 
-    /// Units expected at a waiting operation, including the effect of running work.
-    pub fn expected_units(&self, index: usize) -> Decimal {
-        if !self.reduced && self.start_qty == self.planned_start_qty {
-            if let Some(step) = self.operations.get(index).and_then(|o| o.opening) {
-                return step.units;
-            }
-            return if index == 0 {
-                self.start_qty
-            } else {
-                self.planned_output(index - 1)
-            };
-        }
-        let rows = self
-            .operations
-            .iter()
-            .take(index)
-            .filter(|o| !matches!(o.status, OperationStatus::Done(_)));
-        mrp_core::qty::expected_units(
-            self.units(),
-            rows.map(|o| {
-                (
-                    o.operation_yield_pct.unwrap_or(Decimal::ONE_HUNDRED),
-                    o.posted_loss,
-                )
-            }),
-        )
+    /// Order header after posting actual scrap, before forecasting later losses.
+    #[cfg(feature = "test-util")]
+    pub fn order_quantity(&self) -> Decimal {
+        let scrap = self.facts.steps.iter().map(|s| s.scrap).sum();
+        self.facts
+            .promised
+            .min(mrp_core::qty::in_work(self.facts.started, scrap))
     }
 
-    /// Planned loss left after postings, before rounding the receipt.
-    pub(crate) fn planned_loss(&self, index: usize) -> Decimal {
-        if self.operations[index].operation_yield_pct == Some(Decimal::ONE_HUNDRED) {
-            return Decimal::ZERO;
-        }
-        if !self.reduced
-            && self.start_qty == self.planned_start_qty
-            && let Some(step) = self.operations[index].opening
-        {
-            return step.loss.min(self.units());
-        }
-        mrp_core::qty::in_work(self.units(), self.planned_output(index))
+    /// Current forecast of work at an operation.
+    ///
+    /// # Panics
+    ///
+    /// The factory must have copied the route at release and the index must be on it.
+    pub fn step(&self, index: usize) -> mrp_core::open_job::Step {
+        found(self.operations[index].work, "forecast for operation", index)
     }
 
-    fn planned_output(&self, index: usize) -> Decimal {
-        let first = if self.reduced { index } else { 0 };
-        mrp_core::qty::expected_units(
-            self.units_at(first),
-            self.operations[first..=index].iter().map(|o| {
-                (
-                    o.operation_yield_pct.unwrap_or(Decimal::ONE_HUNDRED),
-                    o.posted_loss,
-                )
-            }),
-        )
+    fn set_work(&mut self, work: mrp_core::open_job::Work) {
+        self.quantity = work.good;
+        for (operation, step) in self.operations.iter_mut().zip(work.steps) {
+            operation.work = Some(step);
+        }
     }
 
     /// Returns the position of the first operation that has not started.
@@ -348,12 +320,8 @@ impl Job {
 /// One operation of a job.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobOperation {
-    /// Forecast at trial start, before new losses or reductions.
-    pub opening: Option<mrp_core::open_job::Step>,
-    /// Frozen percentage for this job. An absent value means no loss.
-    pub operation_yield_pct: Option<Decimal>,
-    /// Loss already deducted from the units at the start of the trial.
-    pub posted_loss: Decimal,
+    /// Forecast after the latest posting.
+    pub work: Option<mrp_core::open_job::Step>,
     /// Original local date of a slot imported at the start of the trial.
     pub published_start: Option<NaiveDate>,
     /// Start in the current schedule. Absent if the schedule has no place for it.
@@ -374,27 +342,17 @@ pub struct JobOperation {
 }
 
 impl JobOperation {
-    /// Returns how many of these units of the job the operation still works on.
-    pub fn open_units(&self, units: Decimal) -> Decimal {
-        if let Some(step) = self.opening
-            && (units == step.units || units == step.units.ceil())
-        {
-            return step.open;
-        }
-        (units - self.done_qty).max(Decimal::ZERO)
-    }
-
     /// Whether these units of the job pass the operation without work.
     ///
     /// They finished it before the start, or somebody bypassed it.
-    pub(crate) fn is_passed(&self, units: Decimal) -> bool {
+    pub(crate) fn is_passed(&self) -> bool {
         let worked = match &self.status {
             OperationStatus::Waiting => false,
             OperationStatus::Running(run) | OperationStatus::Done(run) => {
                 run.setup_s > 0 || run.run_s > 0
             }
         };
-        !worked && !self.done_qty.is_zero() && self.open_units(units).is_zero()
+        !worked && !self.done_qty.is_zero() && self.work.is_some_and(|s| s.open.is_zero())
     }
 }
 
@@ -447,6 +405,8 @@ pub struct WorkSegment {
 /// One part of a job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobLine {
+    /// Original operation, starts and line of a stored job, including previous issues.
+    pub stored: Option<(usize, Decimal, mrp_core::open_job::Part)>,
     /// Component factors at release.
     pub factors: Option<crate::engine::PartUse>,
     /// Item, site and pool of the part.
@@ -459,13 +419,15 @@ pub struct JobLine {
     pub need_date: NaiveDate,
     /// Units with allowance for all units that the plan wanted to start.
     pub planned: Decimal,
-    /// Units that the job really needs.
+    /// Units issued during the trial, including parts taken in advance.
+    pub issued: Decimal,
+    /// Units of the next or most recent issue.
     pub needed: Decimal,
     /// Units that the job took before the start of the run. They are not in `needed`.
     pub before: Decimal,
     /// Units of the job when it took the part. Zero before.
     pub units: Decimal,
-    /// Whether the job has its parts or needs none. It takes all units of a line at once.
+    /// Whether the job has its parts or needs none.
     pub taken: bool,
     /// Value of the parts when the job took them.
     pub value: Decimal,
@@ -568,11 +530,21 @@ impl World {
     }
 
     /// Models manual orders without a source plan or a published schedule.
+    ///
+    /// # Errors
+    ///
+    /// Returns a quantity error if the manual route cannot be forecast.
     #[cfg(feature = "test-util")]
-    pub fn manual_orders(&mut self) {
+    pub fn manual_orders(&mut self) -> Result<(), SimError> {
         self.set_queues(BTreeMap::new(), Vec::new());
         for job in self.jobs.values_mut() {
             job.mrp_dates = None;
+            for (post, op) in job.facts.steps.iter_mut().zip(&job.operations) {
+                if matches!(op.status, OperationStatus::Done(_)) {
+                    post.finished = true;
+                }
+            }
+            job.set_work(job.facts.forecast()?);
             for op in &mut job.operations {
                 op.published_start = None;
                 op.scheduled_start_at = None;
@@ -583,6 +555,7 @@ impl World {
             transfer.mrp_dates = None;
             transfer.scheduled = None;
         }
+        Ok(())
     }
 
     /// Builds the factory at the start of a trial.
@@ -743,13 +716,16 @@ impl World {
         &mut self,
         id: JobId,
         planner: &impl crate::engine::Planner,
+        whole: &std::collections::BTreeSet<ExtKey>,
     ) -> Result<(), SimError> {
         let Some(job) = self.jobs.get_mut(&id) else {
             unreachable!("new job")
         };
-        for (i, step) in job.operations.iter_mut().enumerate() {
-            step.operation_yield_pct = Some(planner.operation_yield(&job.item_source_id, i));
+        job.facts.whole = whole.contains(&job.node.item_id);
+        for (i, step) in job.facts.steps.iter_mut().enumerate() {
+            step.yield_pct = planner.operation_yield(&job.item_source_id, i);
         }
+        job.set_work(job.facts.forecast()?);
         for line in &mut job.lines {
             line.factors = Some(planner.part_use(&job.item_source_id, &line.path)?);
         }
@@ -1375,12 +1351,14 @@ impl World {
                 NeedKey::JobLine(id, index),
             );
             lines.push(JobLine {
+                stored: None,
                 factors: None,
                 node: line.node,
                 operation: line.operation,
                 path: line.path,
                 need_date: line.need_date,
                 planned: line.quantity,
+                issued: Decimal::ZERO,
                 needed: line.quantity,
                 before: Decimal::ZERO,
                 units: Decimal::ZERO,
@@ -1412,7 +1390,24 @@ impl World {
                 start_qty: row.start_qty,
                 planned_start_qty: row.start_qty,
                 quantity: row.quantity,
-                reduced: false,
+                loss_counted: false,
+                facts: mrp_core::open_job::Facts {
+                    started: row.start_qty,
+                    promised: row.quantity,
+                    built: Decimal::ZERO,
+                    rate: Decimal::ONE,
+                    whole: false,
+                    steps: vec![
+                        mrp_core::open_job::Posting {
+                            yield_pct: Decimal::ONE_HUNDRED,
+                            completed: Decimal::ZERO,
+                            scrap: Decimal::ZERO,
+                            finished: false,
+                            target: None,
+                        };
+                        row.operations
+                    ],
+                },
                 release_date: row.release_date,
                 receipt_date: row.receipt_date,
                 wanted_date: None,
@@ -1488,7 +1483,8 @@ impl World {
                 continue;
             };
             let line = &mut job.lines[index];
-            line.value = value(&line.node, quantity)?;
+            line.value = add(line.value, value(&line.node, quantity)?)?;
+            line.issued = add(line.issued, quantity)?;
             line.taken = true;
             line.units = units;
             self.assignments

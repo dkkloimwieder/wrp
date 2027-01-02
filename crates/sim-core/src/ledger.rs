@@ -645,15 +645,15 @@ impl<'a> Ledger<'a> {
                 cost.parts_at_standard = plus(cost.parts_at_standard, standard)?;
                 held = add(held, value)?;
             }
-            if !line.taken {
+            if line.issued.is_zero() {
                 continue;
             }
             cost.parts = add(cost.parts, line.value)?;
             cost.parts_at_standard = plus(
                 cost.parts_at_standard,
-                times(line.needed, self.standard(place))?,
+                times(line.issued, self.standard(place))?,
             )?;
-            held = add(held, self.at_standard(place, line.needed)?)?;
+            held = add(held, self.at_standard(place, line.issued)?)?;
         }
         for (index, operation) in job.operations.iter().enumerate() {
             let done = match &operation.status {
@@ -716,7 +716,7 @@ impl<'a> Ledger<'a> {
         // A line without a need counts as taken, but no unit has a part of it.
         for line in &job.lines {
             let (parts, units) = if !line.units.is_zero() {
-                (add(line.needed, line.before)?, line.units)
+                (add(line.issued, line.before)?, line.units)
             } else if !line.before.is_zero() {
                 (line.before, job.units_at(line.operation))
             } else {

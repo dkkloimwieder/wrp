@@ -95,7 +95,11 @@ fn row_11_later_operations_work_on_fewer_units_and_take_fewer_parts() {
             (units(100), units(100))
         );
         assert_eq!(
-            (job.quantity, job.reduced, job.units()),
+            (
+                job.quantity,
+                job.quantity < job.facts.promised - job.facts.built,
+                job.units()
+            ),
             (units(92), true, units(92))
         );
         assert_eq!([0, 1, 2].map(|k| job.units_at(k)), [100, 92, 92].map(units));
@@ -183,7 +187,13 @@ fn row_11_the_planned_loss_is_used_first() {
         });
         let (job, good) = finished(&run, &a)[0];
         assert_eq!((job.start_qty, good), (units(106), units(106 - lost)));
-        assert_eq!((job.quantity, job.reduced), (units(quantity), reduced));
+        assert_eq!(
+            (
+                job.quantity,
+                job.quantity < job.facts.promised - job.facts.built
+            ),
+            (units(quantity), reduced)
+        );
         // The parts follow the units in work and not the good units.
         assert_eq!(taken(&run, &p)[0].1, units(2 * (106 - lost)));
         assert_eq!(run.log.reduced.len(), usize::from(reduced));
@@ -321,7 +331,7 @@ fn row_13_a_job_without_units_ends_at_once() {
         let made = finished(&run, &gate);
         assert_eq!(made.len(), 1);
         assert_eq!((made[0].0.quantity, made[0].1), (units(100), units(100)));
-        assert!(!made[0].0.reduced);
+        assert!(made[0].0.quantity == made[0].0.facts.promised);
         assert!(run.shipped(0).is_some());
     }
 }
@@ -463,4 +473,43 @@ fn fractional_promise_survives_intermediate_work() {
     assert_eq!(job.start_qty, decimal("10.526316"));
     assert_eq!(job.units_at(1), decimal("10.0000002"));
     assert_eq!(*good, decimal("10.000001"));
+}
+
+#[test]
+fn extra_parts_come_from_free_stock_or_wait_for_a_delivery() {
+    for scope in [MaterialScope::Operation, MaterialScope::Order] {
+        for late in [false, true] {
+            let (mut plant, [a, p]) = two_operations();
+            plant.opening.sales = vec![sale("1", &a, 80, 1)];
+            for source in plant
+                .catalog
+                .sources
+                .iter_mut()
+                .filter(|s| s.item_id == a.item_id)
+            {
+                source.operation_yields = vec![units(80), units(100)];
+            }
+            if late {
+                plant.opening.stock = vec![(p.clone(), units(160))];
+                plant.opening.purchases = vec![purchase("rest", &p, 38, 3)];
+            }
+            let events = losing(&[(&a, 1, 0, 1)], &Events::default());
+            let run = plant.run(&Options {
+                days: 6,
+                replan_days: 6,
+                scope,
+                events: Some(&events),
+                ..Options::default()
+            });
+            let issues = taken(&run, &p);
+            let day = if late { 3 } else { 1 };
+            let expected = if scope == MaterialScope::Order {
+                vec![(hour(0, 0), units(160)), (hour(day, 0), units(38))]
+            } else {
+                vec![(hour(day, 0), units(198))]
+            };
+            assert_eq!(issues, expected);
+            assert_eq!(finished(&run, &a)[0].1, units(99));
+        }
+    }
 }

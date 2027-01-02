@@ -607,7 +607,13 @@ fn row_15_a_loss_below_a_released_job_makes_it_smaller_and_frees_its_parts() {
         (job.start_qty, job.planned_start_qty),
         (units(98), units(100))
     );
-    assert_eq!((job.quantity, job.reduced), (units(98), true));
+    assert_eq!(
+        (
+            job.quantity,
+            job.quantity < job.facts.promised - job.facts.built
+        ),
+        (units(98), true)
+    );
 
     let run = chain.run(&events, false, 14);
     let [_, wires, motors, pumps, _] = chain.planned(&run, 11);

@@ -355,7 +355,7 @@ impl Names<'_> {
             rows.push(OrderView {
                 order_type: OrderType::Work,
                 source: job.item_source_id.0.clone(),
-                quantity: job.quantity,
+                quantity: job.order_quantity(),
                 release_date: job.release_date,
                 receipt_date: job.receipt_date,
                 due_at: self.time(job.due_at),

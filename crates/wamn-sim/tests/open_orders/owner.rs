@@ -198,7 +198,7 @@ async fn run(pool: PgPool, case: Case) -> TestResult {
         let (w, s, _) = replan(&before)?;
         let (num, j) = w.jobs().first_key_value().ok_or("job")?;
         assert_eq!(receipt(&s, &num.key().0), 8.into());
-        assert_eq!(j.operations[1].open_units(j.expected_units(1)), 10.into());
+        assert_eq!(j.step(1).open, 10.into());
         assert_eq!(
             j.lines
                 .iter()
@@ -273,7 +273,7 @@ async fn run(pool: PgPool, case: Case) -> TestResult {
         .operations
         .iter()
         .enumerate()
-        .map(|(n, o)| o.open_units(job.expected_units(n)))
+        .map(|(n, _)| job.step(n).open)
         .collect();
     let inputs = data.inputs(&data.cases[0])?;
     let factory = data.factory_of(&data.cases[0]);
@@ -484,7 +484,7 @@ pub(crate) async fn part_case(pool: &PgPool, n: i32, expected: i32) -> TestResul
         .operations
         .iter()
         .enumerate()
-        .map(|(i, o)| o.open_units(job.expected_units(i)))
+        .map(|(i, _)| job.step(i).open)
         .collect();
     let good = if n == 4 { 3 } else { n };
     assert_eq!(receipt(&db, &id.to_string()), Decimal::from(good));

@@ -373,12 +373,7 @@ impl<'a> PlanInput<'a> {
                     .as_ref()
                     .and_then(|rows| rows.get(index))
                     .map_or(&empty, |b| &b.days);
-                let open_s = open_s(
-                    operation,
-                    step,
-                    operation.open_units(job.expected_units(index)),
-                    now,
-                )?;
+                let open_s = open_s(operation, step, job.step(index).open, now)?;
                 let (open_s, days) = match self.work_dates {
                     ReleasedWorkDates::Planned => (open_s, Cow::Borrowed(booked)),
                     ReleasedWorkDates::Schedule => {
@@ -790,7 +785,7 @@ fn transfer_goods(id: TransferId, transfer: &OrderedTransfer) -> DemandOccurrenc
 }
 
 fn has_units(line: &JobLine) -> bool {
-    !line.before.is_zero() || line.taken && !line.needed.is_zero()
+    !line.before.is_zero() || !line.issued.is_zero()
 }
 
 // Seconds that one operation of a job still needs for its units, at the rates of MRP.
@@ -881,12 +876,7 @@ fn existing_order(
 ) -> Result<ExistingOrder, SimError> {
     let mut operations = Vec::new();
     for (index, (operation, step)) in job.operations.iter().zip(route).enumerate() {
-        let remaining_s = open_s(
-            operation,
-            step,
-            operation.open_units(job.expected_units(index)),
-            now,
-        )?;
+        let remaining_s = open_s(operation, step, job.step(index).open, now)?;
         if remaining_s > 0 {
             if let Some(op) = job.booked.as_ref().and_then(|booked| booked.get(index)) {
                 days.push(op.days.clone());

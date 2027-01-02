@@ -278,7 +278,7 @@ pub(crate) async fn read(
     }
     for (id, job) in progress_rows.jobs {
         if let Some(order) = progress.get_mut(&key(id)) {
-            order.work = Some(job.work);
+            order.facts = Some(job.facts);
         }
     }
     Ok(OpenWork {

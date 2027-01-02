@@ -1881,29 +1881,23 @@ impl<'a, P: Planner> Engine<'a, P> {
             self.checks.add(Check::Start(Place::Station(*index)));
         }
         // Nobody worked on units that only pass the operation, so none of them is lost there.
-        let works = !job.operations[operation].is_passed(job.units());
-        if works {
-            let whole = self.whole_items.contains(&job.node.item_id);
-            let receipt = |units| qty::good_output(units, Decimal::ONE, Decimal::ONE, whole);
-            let random = self.random.filter(|random| random.has_scrap());
-            let lost = if let Some(random) = random {
+        let works = !job.operations[operation].is_passed();
+        if let Some(random) = self.random.filter(|r| r.has_scrap()) {
+            let lost = if works {
                 let key = self.order_key(&job.node, job.count)?;
                 random.scrapped_at(key, job, operation)?.min(job.units())
             } else {
-                job.planned_loss(operation)
+                Decimal::ZERO
             };
-            if lost > Decimal::ZERO {
-                // Until receipt the exact work can be just below the rounded promise.
-                if random.is_none() && receipt(job.units() - lost)? >= job.quantity {
-                    self.world.planned_loss(id, operation, lost)?;
-                    self.observer.scrapped(&self.world, id, lost)?;
-                } else {
-                    let needs = needs_of(self.planner, self.whole_items);
-                    let effects =
-                        self.world
-                            .scrap(id, operation, lost, self.short_production, &needs)?;
-                    self.follow_loss(now, effects)?;
-                }
+            let needs = needs_of(self.planner, self.whole_items);
+            let effects = self
+                .world
+                .scrap(id, operation, lost, self.short_production, &needs)?;
+            self.follow_loss(now, effects)?;
+        } else {
+            let lost = self.world.complete_as_planned(id, operation)?;
+            if !lost.is_zero() {
+                self.observer.scrapped(&self.world, id, lost)?;
             }
         }
         if is_last || self.world.jobs()[&id].units().is_zero() {
@@ -1978,20 +1972,13 @@ impl<'a, P: Planner> Engine<'a, P> {
     // Closes a job after its last operation, or as soon as it has no units.
     fn close_job(&mut self, now: SchedTime, id: JobId) -> Result<(), SimError> {
         let job = &self.world.jobs()[&id];
-        let good = if self.random.is_some_and(|random| random.has_scrap()) {
-            job.units()
-        } else if !job.reduced
-            && job.start_qty == job.planned_start_qty
-            && let Some(good) = job.operations.last().and_then(|op| op.opening?.receipt)
-        {
-            good
+        let good = if job.units().is_zero() {
+            Decimal::ZERO
         } else {
-            qty::good_output(
-                job.units(),
-                Decimal::ONE,
-                Decimal::ONE,
-                self.whole_items.contains(&job.node.item_id),
-            )?
+            job.operations
+                .last()
+                .and_then(|op| op.work?.receipt)
+                .unwrap_or(job.quantity)
         };
         let usable_at = self.ready_after(now, &job.node)?;
         self.forget_places(id);
@@ -2163,25 +2150,10 @@ impl<'a, P: Planner> Engine<'a, P> {
             let route = self.routes[revision.0.as_str()];
             step.clone_from(&job_route(route, &self.world.jobs()[&id])[operation]);
         }
-        let planned_loss = !self.random.is_some_and(|r| r.has_scrap());
-        let open = |jobs: &BTreeMap<JobId, Job>, units| match work {
-            WorkRef::Job(id) => {
-                let job = &jobs[&id];
-                let step = &job.operations[operation];
-                if !job.reduced
-                    && job.start_qty == job.planned_start_qty
-                    && planned_loss
-                    && units == all
-                    && let Some(opening) = step.opening
-                {
-                    opening.open
-                } else {
-                    step.open_units(units)
-                }
-            }
-            WorkRef::Planned(_) => units,
+        step.remaining_qty = match work {
+            WorkRef::Job(id) => self.world.jobs()[&id].step(operation).open,
+            WorkRef::Planned(_) => all,
         };
-        step.remaining_qty = open(self.world.jobs(), all);
         let mut run = match place {
             Place::NoStation => None,
             Place::Station(index) => {
@@ -2218,7 +2190,8 @@ impl<'a, P: Planner> Engine<'a, P> {
         if let (Some(planned), Place::Station(index)) = (&run, place) {
             let mut run_s = planned.run_s;
             if units < all {
-                step.remaining_qty = open(self.world.jobs(), units);
+                step.remaining_qty =
+                    self.world.jobs()[&id].with_units(units)?.steps[operation].open;
                 let name = format!("{id:?}");
                 run_s = sched_core::run_s(&name, &step, self.stations[index].efficiency)?;
             }
@@ -2554,7 +2527,7 @@ impl<'a, P: Planner> Engine<'a, P> {
         let delay = self.world.lots().get(&lot);
         let delay = delay.and_then(|lot| lot.capacity_delay.clone());
         let id = self.observer.create_job(&mut self.world, lot)?;
-        self.world.copy_yields(id, self.planner)?;
+        self.world.copy_yields(id, self.planner, self.whole_items)?;
         self.waits.add_job(&self.world, id, released_at, delay);
         let today = self.clock.date_at(now)?;
         let row = &self.world.jobs()[&id];
@@ -2614,7 +2587,7 @@ impl<'a, P: Planner> Engine<'a, P> {
                 used.ok_or_else(|| error::arithmetic_overflow("number of used parts"))?
             };
             // The parts from before the start are in this number.
-            parts.push((index, (used - line.before).max(Decimal::ZERO)));
+            parts.push((index, (used - line.before - line.issued).max(Decimal::ZERO)));
         }
         Ok(Some(parts))
     }

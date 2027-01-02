@@ -10,7 +10,7 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use mrp_core::{
     EnabledSupply, ExtKey, ItemSource, NodeKey, OrderType, PlanningSnapshot, PoolNodeKey,
-    SourceType, SupplyOccurrence, SupplyType, qty, sources_for,
+    SourceType, SupplyOccurrence, SupplyType, sources_for,
 };
 use rust_decimal::Decimal;
 use sched_core::SchedTime;
@@ -26,8 +26,8 @@ use crate::world::{
 /// What the planning data does not say about an open work order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkProgress {
-    /// Forward forecast calculated from the postings at trial start.
-    pub work: Option<mrp_core::open_job::Work>,
+    /// Original postings at trial start.
+    pub facts: Option<mrp_core::open_job::Facts>,
     /// Frozen operation yields of a firm order.
     pub frozen: Vec<Decimal>,
     /// IDs of the saved steps in order.
@@ -370,59 +370,17 @@ impl<'a> Loader<'a> {
         let whole = |item: &ExtKey| self.factory.whole_items.contains(item);
 
         // The good units that are left, and the units in work for them.
-        let mut good = row.remaining_qty;
-        let mut total = good + row.received_qty;
+        let mut total = row.remaining_qty + row.received_qty;
         let mut started = row.start_qty.unwrap_or(total);
         if let Some(lost) = order.from_bom {
             // The order started the units of a new order of MRP. A loss above the expected one
             // makes the order smaller, as in the factory.
-            started = source.starts_for(total)?.units() - lost;
-            total = total.min(started);
-            good = total - row.received_qty;
-            if good <= Decimal::ZERO {
+            started = source.starts_for(total)?.units();
+            total = total.min(started - lost);
+            if total <= row.received_qty {
                 return Ok(Ok(None));
             }
         }
-        let calculated;
-        let work = if let Some(work) = &order.work {
-            good = work.good;
-            work
-        } else {
-            calculated = mrp_core::open_job::Facts {
-                started: if order.operations.is_empty() {
-                    started
-                } else {
-                    order.start_qty
-                },
-                promised: total,
-                built: row.received_qty,
-                rate: Decimal::ONE,
-                whole: whole(&node.item_id),
-                steps: order
-                    .operations
-                    .iter()
-                    .map(|o| mrp_core::open_job::Posting {
-                        yield_pct: o.operation_yield_pct,
-                        completed: o.completed,
-                        scrap: o.posted_loss,
-                        finished: o.finished || o.skipped,
-                        target: None,
-                    })
-                    .collect(),
-            }
-            .forecast()?;
-            &calculated
-        };
-        let exact = if let Some(step) = work.steps.first() {
-            step.units
-        } else {
-            qty::remaining_work(started, good, total)?
-        };
-        let units = if whole(&node.item_id) {
-            exact.ceil()
-        } else {
-            exact
-        };
         let is_firm = order.operations.is_empty();
         let frozen = row.supply_type == SupplyType::FirmPlannedOrder;
         if !order.frozen_ids.is_empty()
@@ -449,26 +407,42 @@ impl<'a> Loader<'a> {
                 })
                 .unwrap_or(Decimal::ONE_HUNDRED)
         };
-        let posted = |i: usize| {
-            order.operations.get(i).map_or(Decimal::ZERO, |o| {
-                if total == good {
-                    o.posted_loss
-                } else {
-                    o.posted_loss * good / total
-                }
-            })
+        let facts = order
+            .facts
+            .clone()
+            .unwrap_or_else(|| mrp_core::open_job::Facts {
+                started: if is_firm { started } else { order.start_qty },
+                promised: total,
+                built: row.received_qty,
+                rate: Decimal::ONE,
+                whole: whole(&node.item_id),
+                steps: (0..route.len())
+                    .map(|i| {
+                        let op = order.operations.get(i);
+                        mrp_core::open_job::Posting {
+                            yield_pct: pct(i),
+                            completed: op.map_or(Decimal::ZERO, |o| o.completed),
+                            // Without a route history the known loss precedes all further work.
+                            scrap: op
+                                .map(|o| o.posted_loss)
+                                .or(order.from_bom.filter(|_| i == 0))
+                                .unwrap_or_default(),
+                            finished: op.is_some_and(|o| o.finished || o.skipped),
+                            target: None,
+                        }
+                    })
+                    .collect(),
+            });
+        let work = facts.forecast()?;
+        let good = work.good;
+        let exact = work.steps.first().map_or(started, |s| s.units);
+        let units = if whole(&node.item_id) {
+            exact.ceil()
+        } else {
+            exact
         };
-        let input = |n, index: usize| {
-            work.steps.get(index).map_or_else(
-                || qty::expected_units(n, (0..index).map(|i| (pct(i), posted(i)))),
-                |step| step.units,
-            )
-        };
-        let done = |index: usize| {
-            work.steps
-                .get(index)
-                .map_or(Decimal::ZERO, |step| step.done)
-        };
+        let input = |index: usize| work.steps[index].units;
+        let done = |index: usize| work.steps[index].done;
         if !is_firm {
             let mut last = None;
             for (index, step) in order.operations.iter().enumerate() {
@@ -540,7 +514,7 @@ impl<'a> Loader<'a> {
             }
             let path: Vec<Arc<str>> = leaf.lines.iter().map(|id| self.line_key(id)).collect();
             let position = part.map_or(leaf.operation, |line| line.operation);
-            let at_operation = input(units, position);
+            let at_operation = input(position);
             let saved = leaf
                 .lines
                 .last()
@@ -631,6 +605,9 @@ impl<'a> Loader<'a> {
                 ..node.clone()
             };
             lines.push(JobLine {
+                stored: part
+                    .and_then(|p| p.stored)
+                    .map(|p| (position, order.start_qty, p)),
                 factors: Some(part_use),
                 node: Arc::new(part.map_or(own, |part| part.node.clone())),
                 operation: part
@@ -638,6 +615,7 @@ impl<'a> Loader<'a> {
                     .max(first),
                 path,
                 need_date: part.map_or(release_date, |part| part.need_date),
+                issued: Decimal::ZERO,
                 planned: planned.max(needed),
                 needed,
                 before,
@@ -681,9 +659,7 @@ impl<'a> Loader<'a> {
             };
             let slot = order.scheduled.get(&step.line_number);
             operations.push(JobOperation {
-                opening: work.steps.get(index).copied(),
-                operation_yield_pct: Some(pct(index)),
-                posted_loss: posted(index),
+                work: work.steps.get(index).copied(),
                 scrapped: Decimal::ZERO,
                 published_start: slot.map(|s| s.start_date),
                 scheduled_start_at: slot.map(|s| s.start),
@@ -694,7 +670,7 @@ impl<'a> Loader<'a> {
                 } else {
                     let run_s = sched_core::run_s(&row.durable_key, &before, Decimal::ONE)?;
                     // An operation in progress makes its setup again.
-                    let is_over = done_qty >= input(units, index);
+                    let is_over = done_qty >= input(index);
                     (if is_over { step.base_setup_s } else { 0 }, run_s)
                 },
                 done_qty,
@@ -710,7 +686,8 @@ impl<'a> Loader<'a> {
             start_qty: units,
             planned_start_qty: units,
             quantity: good,
-            reduced: false,
+            facts,
+            loss_counted: false,
             release_date,
             receipt_date,
             wanted_date: row.wanted_date,

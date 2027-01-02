@@ -937,7 +937,7 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
         }
         let transfer = world.order_transfer(trip_lot);
         world.dispatch(transfer, trip, none)?;
-        world.manual_orders();
+        world.manual_orders()?;
         world.check();
         Ok((world, id, transfer))
     };

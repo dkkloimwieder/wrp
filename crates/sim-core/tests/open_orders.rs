@@ -139,7 +139,7 @@ fn untouched(plant: &Plant, node: &PoolNodeKey) -> WorkProgress {
         total_qty: units(5),
     });
     WorkProgress {
-        work: None,
+        facts: None,
         started: false,
         bom_revision_id: None,
         due_date: None,
@@ -270,8 +270,8 @@ fn a_unit_that_is_rounded_up_has_no_finished_work() {
 
     let job = orders.pumps();
     assert_eq!(job.start_qty, units(2));
-    for row in &job.operations {
-        assert_eq!((row.open_units(units(2)), row.before_s), (open, (0, 0)));
+    for (i, row) in job.operations.iter().enumerate() {
+        assert_eq!((job.step(i).open, row.before_s), (open, (0, 0)));
     }
 }
 
@@ -386,17 +386,19 @@ fn copies_drive_waiting_work_and_posted_loss() {
     let mut orders = Orders::new();
     orders.plant.catalog.sources[1].operation_yields = vec![units(80), units(100)];
     orders.progress[1].operations[0].operation_yield_pct = units(95);
-    let mut job = orders.pumps();
-    job.start_qty = units(100);
-    assert_eq!(job.expected_units(1), units(95));
-    job.start_qty = units(95);
-    job.operations[0].operation_yield_pct = Some(units(90));
-    job.operations[0].posted_loss = units(5);
-    assert_eq!(job.expected_units(1), units(90));
-    job.start_qty = units(200);
-    job.operations[0].posted_loss = Decimal::ZERO;
-    job.operations[0].operation_yield_pct = Some(units(95));
-    assert_eq!(job.expected_units(1) * units(360), units(68400));
+    let mut facts = orders.pumps().facts;
+    facts.started = units(100);
+    assert_eq!(facts.forecast().unwrap().steps[1].units, units(95));
+    facts.steps[0].yield_pct = units(90);
+    facts.steps[0].scrap = units(5);
+    assert_eq!(facts.forecast().unwrap().steps[1].units, units(90));
+    facts.started = units(200);
+    facts.steps[0].scrap = Decimal::ZERO;
+    facts.steps[0].yield_pct = units(95);
+    assert_eq!(
+        facts.forecast().unwrap().steps[1].units * units(360),
+        units(68400)
+    );
 }
 
 #[test]
@@ -518,7 +520,7 @@ fn partial_output_scales_posted_scrap() {
     progress.operations[0].posted_loss = units(5);
     progress.operations[0].operation_yield_pct = units(90);
     let job = orders.pumps();
-    assert_eq!(job.expected_units(1), units(45));
+    assert_eq!(job.step(1).units, units(45));
     assert_eq!(job.operations[1].done_qty, Decimal::ZERO);
 }
 
@@ -576,7 +578,7 @@ fn one_built() {
     progress.operations[0].posted_loss = units(0);
     progress.operations[0].operation_yield_pct = units(90);
     let job = orders.pumps();
-    assert_eq!(job.expected_units(1), units(89));
+    assert_eq!(job.step(1).units, units(89));
     assert_eq!(job.operations[1].done_qty, Decimal::ZERO);
 }
 
@@ -603,7 +605,7 @@ fn bench_loss() {
     progress.operations[1].posted_loss = units(5);
     progress.operations[0].operation_yield_pct = units(90);
     let job = orders.pumps();
-    assert_eq!(job.expected_units(1), units(85));
+    assert_eq!(job.step(1).units, units(85));
     assert_eq!(job.operations[1].done_qty, Decimal::ZERO);
 }
 
@@ -630,17 +632,18 @@ fn complete_press() {
     progress.operations[0].posted_loss = units(0);
     progress.operations[0].operation_yield_pct = units(90);
     progress.operations[0].finished = true;
-    let mut job = orders.pumps();
-    // A new factory order has no postings from before the trial.
-    for op in &mut job.operations {
-        op.opening = None;
-    }
-    job.operations.push(job.operations[1].clone());
-    job.operations[0].scrapped = units(10);
-    job.operations[1].operation_yield_pct = Some(Decimal::new(66_666667, 6));
-    assert_eq!(job.expected_units(0), units(100));
-    assert_eq!(job.expected_units(1), units(90));
-    assert_eq!((job.expected_units(2) * units(360)).ceil(), units(21600));
+    let mut facts = orders.pumps().facts;
+    facts.steps.push(facts.steps[1].clone());
+    facts.steps[1].yield_pct = Decimal::new(66_666667, 6);
+    facts.steps[0].finished = false;
+    let planned = facts.forecast().unwrap();
+    assert_eq!((planned.steps[2].units * units(360)).ceil(), units(21600));
+    facts.steps[0].finished = true;
+    facts.steps[0].scrap = units(10);
+    let work = facts.forecast().unwrap();
+    assert_eq!(work.steps[0].input, units(100));
+    assert_eq!(work.steps[1].units, units(90));
+    assert_eq!((work.steps[2].units * units(360)).ceil(), units(21601));
 }
 
 #[test]

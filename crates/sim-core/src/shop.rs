@@ -25,12 +25,7 @@ use crate::{SimError, error};
 /// As in the scheduler of the database, the passive times are those of the operations with
 /// work: the time after one of them and the time before the next one.
 pub(crate) fn job_route<'a>(route: &'a [SchedOperation], job: &Job) -> Cow<'a, [SchedOperation]> {
-    let passed: Vec<_> = job
-        .operations
-        .iter()
-        .enumerate()
-        .map(|(i, row)| row.is_passed(job.expected_units(i)))
-        .collect();
+    let passed: Vec<_> = job.operations.iter().map(|row| row.is_passed()).collect();
     if !passed.contains(&true) {
         return Cow::Borrowed(route);
     }
@@ -471,7 +466,7 @@ impl<'a> Shop<'a> {
                         Some(step) => step.clone(),
                         None => self.step(&job.bom_revision_id, index)?.clone(),
                     };
-                    step.remaining_qty = operation.open_units(job.expected_units(index));
+                    step.remaining_qty = job.step(index).open;
                     self.first_end(&step, start)?
                 }
             };

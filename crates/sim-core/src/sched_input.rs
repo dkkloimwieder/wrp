@@ -185,7 +185,7 @@ impl SchedInput<'_, '_> {
             let mut operations = operations(&route[first..], job.units());
             for (index, step) in operations.iter_mut().enumerate() {
                 let i = first + index;
-                step.remaining_qty = job.operations[i].open_units(job.expected_units(i));
+                step.remaining_qty = job.step(i).open;
             }
             let (node, date) = (&job.node, job.receipt_date);
             let shop = self.shop;

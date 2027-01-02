@@ -189,7 +189,8 @@ The repository separates planning, database access, and migrations.
 - `crates/sim-core/src/engine/late.rs` goes back from each late sale to its first order, and `late_days.rs` divides the late days between the steps. The booked days of a line are always its late days. An assertion checks each line.
   If you add a step, give it a rule in `normal_end`. An earlier input must never give a later end.
 - `crates/sim-core/src/world/short.rs` has the rules for lost units. Only a lost unit can make a real order smaller, never a late date.
-  Read the units of a job with `Job::units()` and never with `start_qty`.
+  Read the units in work with `Job::units()`. Use `Job::step` for the forecast from `mrp_core::open_job`.
+  After a real loss, refresh the forecast even if the loss is zero. A later operation can need more parts.
   `FactoryData.whole_items` has the items with whole units and `FactoryData.made_items` the items that a site makes. A new calculation of a quantity must keep whole items whole. The `Log` of the sim-core tests checks it.
 - `crates/sim-core/src/fixture/plant.rs` describes small plants for the simulation and for a database, and `fixture/changes.rs` compares two MRP runs of a plant.
   `crates/wamn-sim/tests/common/plant.rs` writes such a plant to a database and repeats there what the simulation does. `common/record.rs` records it. If you change a plant, both sides must stay equal.

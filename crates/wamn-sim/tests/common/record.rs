@@ -255,7 +255,7 @@ impl Observer for Floor<'_> {
             step,
             at,
             units,
-            quantity: row.quantity,
+            quantity: row.order_quantity(),
             left: row.units(),
             needs: open.iter().map(|line| line.needed).collect(),
         }));

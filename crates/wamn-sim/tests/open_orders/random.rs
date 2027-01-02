@@ -605,12 +605,8 @@ async fn compare(pool: PgPool, len: usize, whole: bool, plain: bool) -> TestResu
                 .map(|l| (l.node.item_id.0.clone(), l.needed))
                 .collect();
             assert_eq!(actual, needs);
-            for (i, step) in state.operations.iter().enumerate() {
-                assert_eq!(
-                    step.open_units(state.expected_units(i)),
-                    units[i],
-                    "{key} step {i}"
-                );
+            for (i, _) in state.operations.iter().enumerate() {
+                assert_eq!(state.step(i).open, units[i], "{key} step {i}");
             }
         }
         let order = rescheduled
@@ -813,4 +809,5 @@ async fn one_start_at_a_third(pool: PgPool) -> TestResult {
     assert_eq!(*good, Decimal::new(333334, 6));
     Ok(())
 }
+mod during;
 pub(super) mod owner;
